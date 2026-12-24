@@ -1,13 +1,13 @@
 //===- BrowserExports.cpp - C-linkage exports for Browser module -----------===//
 //
-// The C exports for elm/browser's `Browser` and `Debugger` kernels. Natively there is no DOM,
-// navigation or debugger. `element`, `document` and `application` pass their argument through, so a
-// program referencing elm/browser links. The kernels behind `Browser.Dom` Tasks that can fail
-// (`getViewportOf`, `setViewportOf`, `getElement`, `focus`, `blur`) return a Task failing with
-// `NotFound id`: natively no element has that id. Every other one ends the program with
-// "<Elm function> is not supported natively" and exit status 1 (`unsupportedNatively`, decision D9 of
-// plans/kernel-lib-bug-fixes.md), except `Debugger.unsafeCoerce`, which returns its argument as it does
-// in JavaScript. Their contracts are on the declarations in `KernelExports.h`.
+// Many of the `Browser` and `Debugger` kernels of elm/browser work on a web page, which a native program does not
+// have. A native program that refers to one links only if it has a definition, so this file has definitions even for
+// kernels that can do nothing. `KernelExports.h` gives their contracts.
+//
+// `element`, `document` and `application` return the program record they are given and start nothing, and
+// `unsafeCoerce` returns its argument, as it does in JavaScript. The `Browser.Dom` Tasks that can fail are about an
+// element with a given id. Natively there is no page to find it in, so they fail with `NotFound id`. The rest have no
+// error to give, so they end the process through `unsupportedNatively`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -21,8 +21,8 @@ using namespace Elm::Kernel;
 
 namespace {
 
-/// Returns a Task that fails with `Browser.Dom.NotFound id`. `Browser.Dom.Error` has one constructor with one
-/// field, a box: ctor 0 with the String `id` in a boxed field.
+/// Returns a Task that fails with the `Browser.Dom` error `NotFound id`, where `id` is a String. A GC point.
+/// The error is constructor 0 with one boxed field, which must match the declaration of `Error` in `Browser.Dom`.
 HPtr notFound(HPtr id) {
     HPointer error = alloc::custom(0, {alloc::boxed(Export::decode(id.toBits()))}, 0);
     return Elm_Kernel_Scheduler_fail(HPtr::fromBits(Export::encode(error)));
@@ -140,7 +140,7 @@ HPtr Elm_Kernel_Browser_call(HPtr functionName, HPtr id) {
 }
 
 //===----------------------------------------------------------------------===//
-// Debugger Module (elm/browser) - Browser debugging tools
+// Debugger Module (elm/browser)
 //===----------------------------------------------------------------------===//
 
 HPtr Elm_Kernel_Debugger_init(HPtr value) {

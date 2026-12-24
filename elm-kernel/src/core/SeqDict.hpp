@@ -1,8 +1,42 @@
-//===- SeqDict.hpp - Walking and checking an eco/system SeqDict -----------===//
+//===- SeqDict.hpp - Checking the structure of an eco/system SeqDict ------===//
 //
-// The layout and the entry walk `forEachSeqDictEntry` live in the runtime
-// (runtime/src/allocator/SeqDictLayout.hpp), which the value hash shares. This header adds the
-// structural validator, which Utils.cpp runs when ECO_SEQDICT_VALIDATE=1.
+// A SeqDict holds each of its entries in two structures that must agree, and a mistake in the code that maintains
+// them can go unnoticed: walking the entries reads only one of the two. This component is `validateSeqDict`, which
+// checks one SeqDict's structure and says what is wrong with it. It is a debugging aid. The C++ code behind `==` runs
+// it on both operands when it compares two distinct SeqDict objects and the environment variable ECO_SEQDICT_VALIDATE
+// is 1, and aborts if either fails.
+//
+// The two structures are the order array, which holds the entries in insertion order, and a hash trie, which finds a
+// key. `SeqDictLayout.hpp` describes the first, and the `Entry hash index key value` object that both share. Here a
+// *slot* of the order array is one of its elements, and an entry is *live* if a slot holds it.
+//
+// A node of the trie is one of two constructors, in this order:
+//   - `Branch bitmap slots`. Each level of branches uses the next five bits of the hash, its *chunk*, lowest bits
+//     first. Bit b of `bitmap` is set if something lies under chunk b, and the `JsArray` `slots` has one element per
+//     set bit, in bit order. An element is `Data entry` or `Sub node`, the two constructors of the Elm type `Slot`.
+//   - `Collision hash entries`, a list of entries that all have that hash.
+//
+// These are the rules it checks. Most failure messages name the one that was broken:
+//   - O1: every order slot is `Nothing` or an entry whose index is the slot's, and the `size` stored beside the order
+//     array is the number of entries in it.
+//   - O2: the trie reaches each live entry once and nothing else, and what it reaches is the very object in the order
+//     slot, not a copy.
+//   - T1: each bitmap agrees with its slot array, no branch lies deeper than the 32 bits of the hash, and each entry
+//     lies under the chunks of its hash.
+//   - T2: the root is a branch, and no other branch holds nothing, only one `Data`, or only one `Sub` of a collision.
+//   - T3: a collision holds at least two entries, all with its hash, in ascending order of index.
+//
+// Among what is not checked: that an entry's hash is the hash of its key, that the keys differ, that the `length` and
+// `startShift` of the order array's `Array` are right, and that a branch at the last level, where two bits of the hash
+// are left, uses only chunks 0 to 3.
+//
+// The compiler does not keep `Slot`, or the `Maybe` of the order array, in a fixed form for C++ to read. It may make a
+// `Data` or `Sub` the word of its one field with the constructor's index in the word's tag bits, and a `Just entry`
+// the entry itself, and it chooses for each type the program uses. So this code must accept every form, and tells them
+// apart by heap tags, field counts and word tag bits. An Int is read by its slot kind, raw or boxed. Nodes and entries
+// have several fields, so they are always `Custom` objects.
+//
+// Nothing here has a GC point, so the raw pointers it holds stay valid throughout.
 //
 //===----------------------------------------------------------------------===//
 
@@ -19,21 +53,14 @@
 
 namespace Elm::Kernel {
 
-// ===== Structural validator =====================================================================
-//
-// `validateSeqDict` checks the invariants of plans/seq-data-structures-performance.md §4.2: O1 (every
-// order slot is `Nothing` or an entry whose index is the slot's), O2 (the trie reaches exactly the live
-// entries, each the very object in its order slot), T1 (bitmaps agree with their slot arrays, every
-// entry sits under its hash's chunks), T2 (no branch below the root holds no slot, one `Data`, or one
-// collision) and T3 (a collision holds 2+ entries of its hash in ascending index order). It reads every
-// word by its heap tag, its word tag bits and its slot kinds, so it pins no representation of `Node`,
-// `Slot`, `Entry` or `Maybe`. Utils.cpp runs it on both operands of `==` when ECO_SEQDICT_VALIDATE=1.
-
 namespace SeqDictValidate {
 
+/// Returns the address of the object `p` refers to. `p` must refer to a heap object. The pointer is valid until the
+/// next GC point.
 inline void* res(HPointer p) { return Allocator::resolveFast(p); }
 
-/// Reads an Int held in a slot of kind `kind`: unboxed, or a boxed `ElmInt`.
+/// Reads the Int in the slot `s` of kind `kind`, raw or boxed, into `out`. Returns false, leaving `out` as it was, if
+/// the slot holds anything else.
 inline bool readInt(Unboxable s, u32 kind, i64& out) {
     if (kind == 1) { out = s.i; return true; }
     if (kind != 0 || alloc::isConstant(s.p)) return false;
@@ -43,24 +70,39 @@ inline bool readInt(Unboxable s, u32 kind, i64& out) {
     return true;
 }
 
+/// Reads the hash and the index of the entry `e`. Returns false if either is not an Int, and `hash` may then have been
+/// written. `e` must be a `Custom` of at least two fields.
 inline bool entryFields(Custom* e, i64& hash, i64& index) {
     return readInt(e->values[0], customSlotKind(e, 0), hash) && readInt(e->values[1], customSlotKind(e, 1), index);
 }
 
+/// What one check of a SeqDict has found so far: the contents of the order array, and which of its entries the trie
+/// has reached.
+///
+/// It holds raw pointers into the SeqDict, so it is valid only until the next GC point. `entryAt` must be complete,
+/// and `seen` as long, before any part of the trie is checked.
 struct State {
-    std::vector<Custom*> entryAt; // the entry in each order slot, or null for Nothing
-    std::vector<bool> seen;       // whether the trie reached the slot
-    size_t reached = 0;
-    std::string* why = nullptr;
+    std::vector<Custom*> entryAt; ///< The entry in each order slot, or null if none was found there.
+    std::vector<bool> seen;       ///< Whether the trie has reached the entry in each order slot.
+    size_t reached = 0;           ///< How many entries the trie has reached.
+    std::string* why = nullptr;   ///< Where the failure message goes, a string that must outlive this, or null.
+    /// Stores the failure message `m` in `*why`, if `why` is not null, and returns false.
     bool fail(const std::string& m) { if (why) *why = m; return false; }
 };
 
+/// Calls `f` on the word of each element of `hp`, a `JsArray` of order slots, in order, `Nothing` included.
+///
+/// An embedded constant is taken as an empty array. `f` must not reach a GC point.
 template <typename F> void eachSlotIn(HPointer hp, F& f) {
     if (alloc::isConstant(hp)) return;
     auto* arr = static_cast<ElmArray*>(res(hp));
     for (u32 i = 0; i < arr->length; ++i) f(arr->elements[i].p);
 }
 
+/// Calls `f` on the word of each order slot below the nodes in `hp`, a `JsArray` of an elm/core `Array`'s tree nodes,
+/// in order, `Nothing` included.
+///
+/// An embedded constant is taken as an empty array. `f` must not reach a GC point.
 template <typename F> void eachSlotInTree(HPointer hp, F& f) {
     if (alloc::isConstant(hp)) return;
     auto* nodes = static_cast<ElmArray*>(res(hp));
@@ -71,8 +113,12 @@ template <typename F> void eachSlotInTree(HPointer hp, F& f) {
     }
 }
 
-/// Checks that `e` is the live entry of its order slot, with hash `hash`, under the path bits `prefix`
-/// of the `bits` hash bits consumed so far.
+/// Checks an entry the trie reached and, if it passes, records it in `st` as reached. Returns false, with the reason
+/// passed to `st.fail`, if the check fails.
+///
+/// The check is that `e` is the object in the order slot its index names, has not been reached before, and has a hash
+/// whose lowest `bits` bits are `prefix`, the chunks on the path to it. From 32 bits on, the low 32 are compared. `e`
+/// must be a `Custom` of at least two fields.
 inline bool checkEntry(State& st, Custom* e, u32 bits, u32 prefix) {
     i64 hash, idx;
     if (!entryFields(e, hash, idx)) return st.fail("unreadable trie entry");
@@ -86,8 +132,13 @@ inline bool checkEntry(State& st, Custom* e, u32 bits, u32 prefix) {
     return true;
 }
 
-/// A `Slot` word: tagged (index 1 in bits 43-52 is `Sub`, 0 is `Data`) or a boxed one-field Custom
-/// (ctor 0 `Data`, 1 `Sub`). Sets `isSub` and returns the entry or node object.
+/// Returns the entry or node in `word`, an element of a branch's slot array, and sets `isSub` to whether it is a node.
+/// The pointer is valid until the next GC point.
+///
+/// `word` must refer to a heap object, and so must the field if that object is a `Custom` of one field. If `word` has
+/// tag bits, it is a `Sub` in the form of its node's own word: a `Data` in that form has index 0, which sets none.
+/// Without tag bits, a `Custom` of one field is a `Data` or a `Sub` by its constructor index, a `Custom` of two
+/// fields is taken as a node, and any other object as an entry, unchecked.
 inline Custom* readSlot(HPointer word, bool& isSub) {
     u64 bits = hpBits(word);
     u32 tag = wordTag(bits);
@@ -97,12 +148,26 @@ inline Custom* readSlot(HPointer word, bool& isSub) {
         isSub = obj->ctor == 1;
         return static_cast<Custom*>(res(obj->values[0].p));
     }
-    isSub = obj->header.tag == Tag_Custom && obj->header.size == 2; // an untagged node pointer
+    isSub = obj->header.tag == Tag_Custom && obj->header.size == 2;
     return obj;
 }
 
+/// Checks the trie node `node` and everything below it, recording in `st` the entries reached. Returns false,
+/// with the reason passed to `st.fail`, at the first check that fails.
+///
+/// `shift` is five times the number of branches above the node, and `prefix` is the value of the hash bits used on
+/// the path to it. `isRoot` says whether the node is the root, which may be a branch of any size. If the node is a
+/// branch, its second field must refer to a `JsArray`, which is not tested.
+///
+/// At a `shift` of 30 only two bits of a 32-bit hash are left, so there the path keeps only the low two bits of a
+/// chunk. That the chunk itself is at most 3 is not checked.
 inline bool checkNode(State& st, Custom* node, u32 shift, u32 prefix, bool isRoot);
 
+/// Checks the collision `node` and its entries, recording in `st` the entries reached. Returns false, with the
+/// reason passed to `st.fail`, at the first check that fails.
+///
+/// `node` must be a `Custom` of two fields, the second a list of entries. `bits` and `prefix` describe the path to it
+/// as for `checkEntry`.
 inline bool checkCollision(State& st, Custom* node, u32 bits, u32 prefix) {
     i64 h, prevIdx = -1;
     if (!readInt(node->values[0], customSlotKind(node, 0), h)) return st.fail("unreadable Collision");
@@ -155,8 +220,17 @@ inline bool checkNode(State& st, Custom* node, u32 shift, u32 prefix, bool isRoo
 
 } // namespace SeqDictValidate
 
-/// Checks the structure of the SeqDict `seqDict`; on failure returns false and, when `why` is given,
-/// says what is wrong.
+/// Returns whether the SeqDict `seqDict` passes the checks of its structure that the file comment lists.
+///
+/// On failure, `*why` is set to a message about the first failure found. On success it is left as it was. `why` may
+/// be null.
+///
+/// `seqDict` must not be null and must be a `Custom` built as a SeqDict. The check is for a SeqDict whose objects are
+/// of the right types but do not fit together: it tests few of the types, so a word that refers to the wrong kind of
+/// object can crash it.
+///
+/// A check that passes has visited every order slot and every node of the trie. The check allocates only C++ memory
+/// and never collects.
 inline bool validateSeqDict(Custom* seqDict, std::string* why) {
     using namespace SeqDictValidate;
     State st;
@@ -165,6 +239,7 @@ inline bool validateSeqDict(Custom* seqDict, std::string* why) {
     Custom* array = SeqDictDetail::orderArray(seqDict);
     if (array == nullptr) return st.fail("order record has no Array (O1)");
     auto* order = static_cast<Record*>(res(seqDict->values[1].p));
+    // `size` is found by its form, as the record's one Int, so its position does not matter.
     i64 size = -1;
     for (u32 i = 0; i < order->header.size; ++i) {
         i64 n;

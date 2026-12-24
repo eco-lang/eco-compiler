@@ -1,29 +1,27 @@
-//===- TensorMaxExports.cpp - Eco.Kernel.TensorMax (spike, native only) ----===//
+// Lets an Elm program run a small tensor graph on Modular MAX, an engine that compiles and runs tensor graphs.
 //
-// The kernel behind the spike's `Tensor.Graph.run`
-// (plans/eco-0.3.0-elm-explorations-13-tensor-max-study.md):
+// This is the native kernel behind `run` in the Elm module `Tensor.Graph`. Elm sees it as
 //
 //     run : String -> List Tensor -> Task ( Int, String ) Tensor
 //
-// `run ops inputs` returns a Task; making it does nothing. Running it (on the eco thread, synchronously:
-// a first compile blocks the scheduler for MAX's compile time, 10-30 s) does what MaxRun.hpp describes:
-// parse and check the op list against the input tensors, write and verify the `mo` text, compile it or take
-// it from the process cache, run it on COPIES of the tensors' elements (ruling M9), and copy the output into
-// a new tensor. The failure is `( kind, message )`: kind 0 MAX unavailable, 1 refused, 2 failed;
-// Tensor.Graph turns it into its `Error`.
+// where the String is an op list, the text form of a graph described in MoGraph.hpp, and `input <k>` in it names the
+// element of the List at index k, counted from 0. MaxRun does the work of checking, compiling and running the graph,
+// and knows nothing of the eco heap. This file is the other half: it gives MaxRun views of the Elm tensors, and makes
+// an Elm tensor of the bytes that come back. MAX itself is given copies of the elements, for the reason that MaxRun.hpp
+// gives, so it cannot write into the Elm tensors.
 //
-// GC: the body reads each tensor's dtype, shape and element pointer without allocating, and MaxRun copies the
-// elements before anything else happens, so no Elm-heap pointer is held across a GC point. The only
-// allocations are the result tensor (after MAX has finished and its output was copied into a std::vector),
-// the Task that carries it (`succeed` roots it), and the error string and tuple on failure.
+// A failure is `( kind, message )`, and `Tensor.Graph` turns the kind into a constructor of its `Error`:
 //
-// The compile and run times of every call go to stderr, one line, prefixed `tensor-max:`.
+//   0  `MaxUnavailable`: MAX could not be used.
+//   1  `Refused`: the op list is malformed, or its graph is not supported. A C++ exception that reaches the
+//      `ECO_SYSTEM_BODY_GUARD` around the Task's body is also given this kind, by that macro.
+//   2  `Failed`: any other failure that MaxRun reports.
 //
-// MAX is found through $ECO_MAX_PACKAGE_ROOT, or the package root this file was compiled with
-// (-DECO_MAX_PACKAGE_ROOT, set by build.sh to the build tree's max-env), and must be the version eco pins
-// (-DECO_MAX_VERSION).
+// The JavaScript twin, `src/Eco/Kernel/TensorMax.js`, does not use MAX, and always fails with kind 0.
 //
-//===----------------------------------------------------------------------===//
+// The views point straight into the Elm heap and are not rooted, so nothing may allocate there while they are in use.
+// That holds because MaxRun does not use that heap, and the Task's body does not allocate on it until it has finished
+// with the views.
 
 #include "eco-system/Core/Core.hpp"
 #include "MaxRun.hpp"
@@ -34,9 +32,13 @@
 #include <vector>
 
 #ifndef ECO_MAX_PACKAGE_ROOT
+/// The MAX package to use if the environment variable of the same name is unset or empty: the `modular` directory of an
+/// installed `max` wheel, normally given on the compiler's command line. Empty means that there is none, and the
+/// variable then has to name one for MAX to be found.
 #define ECO_MAX_PACKAGE_ROOT ""
 #endif
 #ifndef ECO_MAX_VERSION
+/// The version that MAX must report, normally given on the compiler's command line. Empty accepts any version.
 #define ECO_MAX_VERSION ""
 #endif
 
@@ -45,7 +47,16 @@ namespace tmax = eco::tensormax;
 
 namespace {
 
-/// The Task body: `captured` is `( ops, inputs )`.
+/// Runs the graph once and returns a Task that succeeds with its output, a new tensor, or fails with
+/// `( kind, message )` as the file comment describes. This is the body of the Task that `Eco_Kernel_TensorMax_run`
+/// makes.
+///
+/// `captured` is the pair `( ops, inputs )` and need not be rooted. The call blocks the eco thread, and with it every
+/// Elm process, until `tmax::run` returns. That includes loading MAX, if this run is the one that does, and compiling
+/// the graph, which is expected to take many seconds, unless the model comes from MaxRun's process cache.
+///
+/// When `tmax::run` returns, whatever the status, one line starting with `tensor-max:` is written to stderr with the
+/// times of its steps. A GC point.
 HPointer tensorMaxRunBody(HPointer captured) {
     ECO_SYSTEM_BODY_GUARD(SErr,
         HPointer opsHP, inputsHP;
@@ -54,10 +65,10 @@ HPointer tensorMaxRunBody(HPointer captured) {
             opsHP = t->a.p;
             inputsHP = t->b.p;
         }
-        const std::string ops = toStdString(opsHP); // allocates no Elm value
+        const std::string ops = toStdString(opsHP);
 
-        // Views of the tensors: dtype, shape, element pointer. No Elm allocation from here until MaxRun has
-        // copied the elements.
+        // `inputsHP` and the element pointers in the views are not rooted, so nothing may allocate on the Elm heap
+        // while they are in use.
         std::vector<tmax::InputView> inputs;
         for (alloc::ListCursor c(inputsHP); !c.done(); c.next()) {
             const ElmTensor* t = alloc::tensorOf(c.current().p);
@@ -83,7 +94,6 @@ HPointer tensorMaxRunBody(HPointer captured) {
         case tmax::RunStatus::Ok: break;
         }
 
-        // The result: a new tensor of the logical shape, filled from the copy of MAX's output.
         i64 dims[kTensorMaxRank] = {};
         for (size_t i = 0; i < r.shape.size(); i++) dims[i] = static_cast<i64>(r.shape[i]);
         alloc::BlankTensor out = alloc::allocTensorBlank(r.dtype, static_cast<u32>(r.shape.size()), dims);
@@ -96,7 +106,10 @@ HPointer tensorMaxRunBody(HPointer captured) {
 
 extern "C" {
 
-/// `run ops inputs`: the Task above, with `( ops, inputs )` as its payload. Allocates the pair and the Task.
+/// Returns a Task that, each time it runs, runs the graph of the op list `ops`, an Elm String, on `inputs`, a List of
+/// tensors. The file comment gives its Elm type and its failures.
+///
+/// Making the Task checks nothing and does not use MAX. A GC point, for the eco thread only.
 uint64_t Eco_Kernel_TensorMax_run(uint64_t ops, uint64_t inputs) {
     ECO_KERNEL_GUARD(
         HPointer payload = alloc::tuple2(alloc::boxed(dec(ops)), alloc::boxed(dec(inputs)), 0);

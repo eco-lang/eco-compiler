@@ -1,30 +1,51 @@
-// The lazy JIT's scheduler under ThreadSanitizer (plans/eco-run-jit-05-lazy-engine.md, step 8.2;
-// speculation: plans/eco-run-jit-06-speculative-lowering.md, step 3).
+// Races `UnitScheduler` and `LoadLatch` against fake work, in a program built with ThreadSanitizer.
 //
-// 10,000 units are made by a fake `Lower` that sleeps 0-50 us and a fake `Publish` that writes
-// the unit's slot with a release store, as the engine publishes a unit. A demanding thread asks
-// for units in a random order and reads each slot with an acquire load after `demand` returns: it
-// must hold the unit's body value. Rounds run with 1, 2 and 8 compile threads; exit rounds call
-// `finishForExit` from another thread at a random point and check that nothing is made
-// afterwards. Speculative rounds (2, 3 and 8 threads, policy plan, a held budget of 1 or 4 units,
-// seeds) fail 2 % of speculative lowerings and honour the cancellation flag; they check that a
-// unit is lowered at most once, or twice when its speculative lowering failed, that every
-// demanded unit is published, and that the held-byte totals stay consistent. Bounded rounds
-// (bounded speculation) add a reach of 1 or 2 under refs, checked against the graph, and a
-// quiet window of 100-200 us, so speculation goes quiet and is re-armed by first calls many
-// times; every round checks that a thread enters the speculative role at most once.
+// The scheduler decides which compile thread of the lazy JIT lowers and links which unit, normally one or
+// more functions that are compiled together. The latch lets threads wait for a load that runs beside the
+// program. A missing lock or a wrong order in either could go unnoticed in a real run, because it does harm
+// only when the threads happen to meet in an unlucky way. The target `jit-scheduler-tsan` builds this
+// program without LLVM. It does not run it.
 //
-// Tier rounds (plans/eco-run-tiering-06-tier-scheduler.md, HEAP_106): threads in {2, 4, 8},
-// speculative threads in {0, 1, 3} where they fit, k from `tierThreadCount`. A fake tier `lower`
-// sleeps 0-200 us and fails 2 %; the fake tier `publish` writes a second value into the slot with
-// a release store. A monitor thread calls `requestTierUp` on random units, or forced mode is on.
-// Each round checks that no unit is tier-lowered or tier-published twice, that tier jobs run only
-// on tier-role threads (or the speculative thread under the fallback) and tier links only on
-// thread 0, that a Hot unit's slot holds the tier value, that the two admissions never admit
-// more background jobs than the fake memory allows, that `waitTierIdle` ends with nothing queued,
-// and that nothing tier-related runs after `finishForExit`. Entry rounds (HEAP_108): see
-// `entryRound`. Parts rounds (plans/eco-run-tiering-12-lazy-cached-startup.md, B1): see
-// `partsRound`. Latch rounds (tiering 12, A5): see `latchRound`. Prints "ok".
+// Nothing is compiled or linked. A round makes a scheduler, a latch or both, with fake callbacks. The
+// callback that lowers sleeps for a short random time in most rounds. The one that publishes a unit
+// normally stores the unit's value in its slot, an atomic word, with a release store: the unit's
+// number plus 1 at tier 0, and `kUnits` more than that at tier 1. In the demand, exit, speculative and
+// tier rounds, a thread calls `demand` for one unit after another, and after each call that returns it
+// reads the unit's slot with an acquire load. Such a thread is called a demander. Seeds are fixed, but the
+// interleaving of the threads differs from run to run.
+//
+// A check that does not hold prints "FAIL" and calls `std::exit(1)`. A data race is reported by
+// ThreadSanitizer, not by these checks, so "ok" and status 0 do not say that there was no race: its
+// warnings must be looked for in the output as well.
+//
+// What the rounds establish:
+//
+// - `demandRound`: once `demand` returns, the slot holds the unit's value, and there are as many
+//   publications as units. Two demanders overlap on a tenth of the units.
+// - `partsRound`: `runPartsBeforeMain` accepts the call, and its caller sees what each part wrote to plain memory.
+// - `exitRound`: `finishForExit`, called while another thread demands units, leaves the slot of each
+//   published unit filled, and no unit is published in the 5 ms after it.
+// - `speculativeRound`: a unit is lowered at most once, or twice if its speculative job failed, not
+//   counting cancelled jobs, and is published at most once. The size of the held objects and the number
+//   of entries into the speculative role stay within bounds. With a limited reach, only units within that
+//   many reference steps of a seed or of a unit in the demander's list are lowered ahead.
+// - `tierRound`: a unit is lowered successfully at tier 1 at most once and published there at most once,
+//   on the threads that have those roles. The slot of a `Hot` unit holds the tier-1 value, no more
+//   speculative and tier jobs run at once than the fake memory allows, the totals add up, and no tier-1
+//   lowering or link begins in the 5 ms after `finishForExit`.
+// - `entryRound`: the entry of a loop is lowered successfully at most once and linked at most once, with
+//   links on thread 0 only, and its state and the totals agree with that.
+// - `latchRound`: a wait that succeeds sees what the load wrote, the exit does not return while the
+//   load runs, and a load held until exit does not run.
+//
+// Among what is not tested: a first call or a start-up unit that cannot be lowered, sync mode, the
+// `select` set, `stopTiering`, `abandonTier`, a `prepare` that fails, LLVM fatal errors and the parking
+// of threads, `LoadLatch::park` and a load that fails. Tier-1 and loop-entry requests stop before
+// `finishForExit` is called, so none races with it. At most two threads call `demand` on a scheduler at a
+// time, so at most two first calls wait at a time, whatever the number of compile threads.
+//
+// Nothing checks that a unit was speculated, that a request led to tier-1 work, or that a loop entry was
+// armed, so a scheduler that did none of these would pass.
 
 #include "EcoLoadLatch.h"
 #include "EcoUnitScheduler.h"
@@ -47,14 +68,22 @@ using eco::jit::UnitState;
 
 namespace {
 
+/// The number of units in a demand, exit or tier round. It is also what a unit's tier-1 value has above its
+/// tier-0 value.
 constexpr uint32_t kUnits = 10000;
 
+/// Prints `what` and `u` on stderr and calls `std::exit(1)`. `u` is printed as a unit, but some callers pass
+/// a loop site, a count or 0. May be called on any thread.
 [[noreturn]] void fail(const char *what, uint32_t u) {
     std::fprintf(stderr, "FAIL: %s (unit %u)\n", what, u);
     std::exit(1);
 }
 
-// One round: every unit demanded once (in a random order), with `threads` compile threads.
+/// Demands each unit in a random order, with `threads` compile threads and no speculation, and checks its
+/// slot when `demand` returns. A second demander asks for a tenth of the units, starting from the other end
+/// of the same order.
+///
+/// At the end the number of publications must equal the number of units.
 void demandRound(unsigned threads, uint32_t seed) {
     std::vector<std::atomic<uint64_t>> slots(kUnits);
     std::atomic<uint32_t> made{0};
@@ -73,7 +102,6 @@ void demandRound(unsigned threads, uint32_t seed) {
     std::vector<uint32_t> order(kUnits);
     for (uint32_t u = 0; u < kUnits; ++u) order[u] = u;
     std::shuffle(order.begin(), order.end(), std::mt19937(seed));
-    // A second demander overlaps the first on a tenth of the units.
     std::thread second([&] {
         for (uint32_t k = 0; k < kUnits; k += 10) {
             uint32_t u = order[kUnits - 1 - k];
@@ -89,10 +117,13 @@ void demandRound(unsigned threads, uint32_t seed) {
     if (made != kUnits) fail("a unit was made twice or not at all", made);
 }
 
-// A parts round (tiering 12, B1): unit 0 (the data unit) runs `parts` parts before main through
-// runPartsBeforeMain; each part writes its own plain (non-atomic) result, which the caller reads
-// once the call returned, as the data unit assembles its slices; then the start-up units run and
-// the rest are demanded after main.
+/// Has unit 0 run `parts` parts through `runPartsBeforeMain` while it is lowered, and checks that the call is
+/// accepted and that the result of each part is there when it returns.
+///
+/// Each part sleeps 0-30 us and writes a plain, not atomic, value, so ThreadSanitizer would report a call
+/// that did not order those writes before its caller's reads. Three more units are then published before main
+/// and the others are demanded after it. For the first three only success is checked, and for the others only
+/// that `demand` returns.
 void partsRound(unsigned threads, uint32_t parts, uint32_t seed) {
     std::vector<uint64_t> results(parts, 0);
     std::atomic<uint32_t> bad{0};
@@ -124,9 +155,14 @@ void partsRound(unsigned threads, uint32_t parts, uint32_t seed) {
     for (uint32_t u = 4; u < 64; ++u) s.demand(u, u);
 }
 
-// An exit round: units demanded until another thread calls finishForExit at a random point.
-// After it returns, nothing is in flight and nothing more is made. The scheduler is leaked on
-// purpose: a demand that raced with the exit blocks for ever, as in a process that is exiting.
+/// Calls `finishForExit` up to 20 ms after a detached demander has started to ask for the units in order.
+///
+/// Afterwards the slot of each published unit must hold its value, and the number of publications must not
+/// change for 5 ms. A later publication would be missed. `finishForExit` is then called again, which must
+/// return.
+///
+/// The scheduler and what its callbacks use are leaked on purpose: the demander may be inside `demand` for a
+/// unit that will not be made. It then blocks for ever, in `demand` or in the handler set here.
 void exitRound(unsigned threads, uint32_t seed) {
     auto *slots = new std::vector<std::atomic<uint64_t>>(kUnits);
     auto *made = new std::atomic<uint32_t>(0);
@@ -143,7 +179,6 @@ void exitRound(unsigned threads, uint32_t seed) {
             ++*made;
             return true;
         });
-    // A demand that races with the exit blocks for ever, as in a process that is exiting.
     s->setAfterExitHandler([](const char *) {
         for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
     });
@@ -163,18 +198,34 @@ void exitRound(unsigned threads, uint32_t seed) {
     for (uint32_t u = 0; u < kUnits; ++u)
         if (s->state(u) == UnitState::Published && (*slots)[u].load(std::memory_order_acquire) != u + 1)
             fail("a published unit's slot is stale", u);
-    s->finishForExit();   // idempotent
+    s->finishForExit();
 }
 
-// A speculative round: `threads` compile threads, policy plan, a held budget of `budgetUnits`
-// units (each held unit counts one byte), the units of `seeds` first. A demander asks for a
-// random third of the units in a random order while speculation runs; then `finishForExit` is
-// called from another thread at a random point (some rounds: after every demand).
+/// Demands a random third of the units, in a random order, while the other `threads - 1` compile threads
+/// lower units ahead under `policy`, three seeds first. Then calls `finishForExit` and checks what was done.
+///
+/// `budgetUnits` is the limit on held objects, each of which counts as one byte. `reach` and `quiet` are as
+/// in `SpeculationOptions`. With `exitEarly` the exit comes up to 30 ms after the demander has started,
+/// otherwise after its last demand. About 2 % of the speculative jobs that are not cancelled fail.
+///
+/// Speculative jobs must be given a cancel flag, and other jobs none. For each unit it checks how often it
+/// was lowered, how often its speculative job failed and how often it was published. Without `exitEarly`, the
+/// demanded units must be published. Two bounds are looser than what the scheduler promises: held objects may
+/// exceed the budget by one unit for each compile thread, and entries into the speculative role are only
+/// counted in total. That lowering stops at the exit is checked for 5 ms. The counts of lowerings, this last
+/// check included, leave out cancelled jobs.
+///
+/// With `Refs` and a limited `reach`, each unit that a speculative job took must be within `reach` steps of a
+/// seed or of a unit in the demander's list. After an early exit the list includes units that were never
+/// demanded, so the check is weaker then. With a finite `quiet`, nothing checks that speculation did stop and
+/// start again.
+///
+/// An early round leaks the scheduler, for the reason given at `exitRound`.
 void speculativeRound(unsigned threads, unsigned budgetUnits, bool exitEarly, uint32_t seed,
                       eco::jit::SpeculatePolicy policy = eco::jit::SpeculatePolicy::Plan,
                       uint32_t reach = UINT32_MAX,
                       std::chrono::steady_clock::duration quiet = std::chrono::steady_clock::duration::max()) {
-    constexpr uint32_t kSpecUnits = 3000;
+    constexpr uint32_t kSpecUnits = 3000;   // the units of this round, fewer than `kUnits`
     auto *slots = new std::vector<std::atomic<uint64_t>>(kSpecUnits);
     auto *lowered = new std::vector<std::atomic<uint32_t>>(kSpecUnits);
     auto *specFailedUnits = new std::vector<std::atomic<uint32_t>>(kSpecUnits);
@@ -188,7 +239,8 @@ void speculativeRound(unsigned threads, unsigned budgetUnits, bool exitEarly, ui
     spec.reach = reach;
     spec.quiet = quiet;
     spec.enterSpeculativeRole = [roles] { ++*roles; };
-    // Refs: a seeded random graph, each unit referring to up to 6 others.
+    // Returns a random reference graph in which each unit refers to at most 6. It depends only on
+    // `seed`, so the check of `reach` below can build the same graph again.
     auto graph = [seed, kSpecUnits] {
         std::mt19937 rng(seed * 31 + 7);
         std::vector<std::vector<uint32_t>> g(kSpecUnits);
@@ -267,8 +319,7 @@ void speculativeRound(unsigned threads, unsigned budgetUnits, bool exitEarly, ui
     if (t.specUsed > t.specLowered) fail("more speculative units used than lowered", t.specUsed);
     if (t.heldPeakBytes > budgetUnits + threads) fail("the held budget was exceeded", (uint32_t)t.heldPeakBytes);
     if (roles->load() > threads - 1) fail("a thread entered the speculative role twice", roles->load());
-    // Bounded reach: every unit lowered ahead (seeds apart) is within `reach` reference steps of
-    // a demanded unit or a seed.
+    // `dist` is the number of steps from the nearest starting point, up to `reach`.
     if (policy == eco::jit::SpeculatePolicy::Refs && reach != UINT32_MAX) {
         const auto g = graph();
         std::vector<uint32_t> dist(kSpecUnits, UINT32_MAX);
@@ -285,25 +336,43 @@ void speculativeRound(unsigned threads, unsigned budgetUnits, bool exitEarly, ui
         for (uint32_t u = 0; u < kSpecUnits; ++u)
             if ((*speculated)[u].load() && dist[u] == UINT32_MAX) fail("a unit beyond reach was speculated", u);
     }
-    // After the exit nothing more is lowered.
     uint64_t sum = 0;
     for (uint32_t u = 0; u < kSpecUnits; ++u) sum += (*lowered)[u].load();
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
     uint64_t sum2 = 0;
     for (uint32_t u = 0; u < kSpecUnits; ++u) sum2 += (*lowered)[u].load();
     if (sum != sum2) fail("a unit was lowered after finishForExit", (uint32_t)sum2);
-    s->finishForExit();   // idempotent
-    if (!exitEarly) delete s;   // joins the threads (an early-exit round leaks it: its demander may block)
+    s->finishForExit();
+    if (!exitEarly) delete s;   // joins the threads
 }
 
-// One tier round (HEAP_106).
-// `profiled` (plans/jit-runtime-opt-02-cached-profiles.md, JitRunProfile): a joiner thread calls
-// `profileJoined(true)` (the run profile's join, early facts) at a random time while the monitor asks
-// for half its units at the low bar (the second queue class).
-// `parked` (U21, the warm-run tier stall): the module loads on a LoadLatch at a random time;
-// `moduleReady` asks the latch, `prepare` must find it ended (and waits on it), and until the facts
-// are prepared jobs run `lookup`, which finds half its units (an object, as `lower`'s) and defers the
-// others, which are parked and lowered once the facts are prepared.
+/// Demands a random third of the units while hot units are lowered again at tier 1, then calls
+/// `finishForExit` and checks what tiering did.
+///
+/// `threads` is the number of compile threads and `S` how many of them speculate, under the `Plan` policy.
+/// `tierThreadCount` gives the number of tier threads, k, and if that is 0 a speculative thread does the tier
+/// work, which is the fallback. A round with neither returns at once.
+///
+/// A monitor thread asks for random units to be tiered, most of them not published or already chosen. With
+/// `forced`, an eligible unit is also queued when it is published, unless the exit has begun. One published
+/// before main is queued at the start of main instead. One unit in 97 is not eligible. A tier-1 lowering
+/// sleeps 0-200 us and gives up on 2 % of the units. Speculative and tier jobs are both admitted against one
+/// fake memory, and each job checks that no more run at once than it allows.
+///
+/// With `exitEarly` the exit comes up to 30 ms after the threads have started. Otherwise it comes after the
+/// last demand and after `waitTierIdle` has found no tier work left, and then each queued unit must have been
+/// published or abandoned. The monitor is stopped before the exit in both cases. An early round leaks the
+/// scheduler, for the reason given at `exitRound`.
+///
+/// `profiled` adds what a run profile does: at a random time a thread calls `profileJoined(true)`, which
+/// allows the split facts to be built before any unit is hot, and the monitor makes about half its requests
+/// with `lowBar`, which go to a second queue. The split facts are what `prepare` builds and `lower` needs.
+/// Here nothing is built, and they count as ready when `prepare` has returned.
+///
+/// `parked` makes the program's module load on a `LoadLatch` that takes up to 4 ms. `prepare` must not be
+/// called before that load has ended. Until the split facts are ready, jobs call `lookup`, which finds about
+/// half its units and defers the others. Before the exit, a deferred unit is parked. It is queued again when
+/// the facts are ready, unless the exit comes first. Nothing checks that a unit was parked during the round.
 void tierRound(unsigned threads, unsigned S, bool forced, bool exitEarly, uint32_t seed, bool profiled = false,
                bool parked = false) {
     using eco::jit::TierLowerResult;
@@ -311,15 +380,15 @@ void tierRound(unsigned threads, unsigned S, bool forced, bool exitEarly, uint32
     constexpr uint32_t n = kUnits;
     const unsigned k = eco::jit::tierThreadCount(threads, S, threads + 2);
     const bool fallback = k == 0 && S >= 1;
-    if (k == 0 && !fallback) return;   // nothing to tier with
+    if (k == 0 && !fallback) return;
     auto *slots = new std::vector<std::atomic<uint64_t>>(n);
     auto *tierLowered = new std::vector<std::atomic<uint32_t>>(n);
     auto *tierPublished = new std::vector<std::atomic<uint32_t>>(n);
-    auto *background = new std::atomic<int>(0);     // speculative and tier jobs running
+    auto *background = new std::atomic<int>(0);     // speculative and tier jobs asleep in a callback
     auto *afterExit = new std::atomic<bool>(false);
     auto *prepares = new std::atomic<uint32_t>(0);
     auto *roles = new std::atomic<uint32_t>(0);
-    constexpr int kMemoryJobs = 3;                  // the fake memory: at most this many at once
+    constexpr int kMemoryJobs = 3;                  // the background jobs that fit in the fake memory
     eco::jit::SpeculationOptions spec;
     spec.policy = S ? eco::jit::SpeculatePolicy::Plan : eco::jit::SpeculatePolicy::Off;
     spec.speculativeThreads = S;
@@ -418,7 +487,7 @@ void tierRound(unsigned threads, unsigned S, bool forced, bool exitEarly, uint32
     s->setAfterExitHandler([](const char *) {
         for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
     });
-    // A few units are published before main: forced mode queues them at markMainStarted.
+    // Units published before main, which forced mode queues at `markMainStarted`.
     for (uint32_t u = 1; u < 20; ++u) s->demand(u, u);
     s->markMainStarted();
     std::vector<uint32_t> order(n);
@@ -433,7 +502,6 @@ void tierRound(unsigned threads, unsigned S, bool forced, bool exitEarly, uint32
             if (v != u + 1 && v != u + 1 + kUnits) fail("stale slot (tier)", u);
         }
     });
-    // The monitor: random units, published or not; most requests are refused.
     std::thread joiner([s, seed, profiled] {
         if (!profiled) return;
         std::this_thread::sleep_for(std::chrono::microseconds(std::mt19937(seed * 31)() % 5000));
@@ -462,7 +530,7 @@ void tierRound(unsigned threads, unsigned S, bool forced, bool exitEarly, uint32
     monitor.join();
     joiner.join();
     if (!exitEarly) {
-        // the monitor may have queued more after the wait: drain once more, with no requester left
+        // The monitor may have queued more after the first wait. Now nothing makes requests.
         if (!s->waitTierIdle(std::chrono::seconds(120))) fail("waitTierIdle reached its limit", 1);
         for (uint32_t u = 0; u < n; ++u) {
             const TierState st = s->tierState(u);
@@ -500,24 +568,33 @@ void tierRound(unsigned threads, unsigned S, bool forced, bool exitEarly, uint32
     if (roles->load() > k) fail("more threads entered the tier role than k", roles->load());
     if (S == 0 && roles->load() != 0) fail("a tier thread entered the role without speculation", roles->load());
     if (parked && !exitEarly && t.tierParked > 0 && t.tierParkedMaxNs == 0) fail("parked time not counted", 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));   // anything running now fails above
-    s->finishForExit();   // idempotent
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));   // a tier job that begins now calls `fail`
+    s->finishForExit();
     if (latch)
         latch->stopForExit();
     if (!exitEarly) {
         delete s;
-        delete latch;   // joins its thread
+        delete latch;
     }
 }
 
-// Entry rounds (plans/eco-run-tiering-11-lazy-loop-entries.md, HEAP_108): as a tier round, with
-// entry jobs beside the unit jobs. A requester thread asks for random entry sites (as the monitor
-// forwards seen requests) while a monitor asks for random units. The fake `lowerEntry` sleeps
-// 0-200 us, fails 2 % and honours the cancellation flag; the fake `publishEntry` (thread 0 only)
-// arms or refuses. Each round checks that no site is lowered or linked twice, links only on
-// thread 0 and only after its lowering, that `droppedEntry` is told of each site at most once,
-// that the entry totals add up to what was queued after a drain, and that nothing runs after
-// `finishForExit`.
+/// Requests the entries of random loops, and tier 1 for random units, for up to 30 ms, then calls
+/// `finishForExit` and checks what became of each loop.
+///
+/// Each unit has four loops, each with a number, its site. There is no speculation. Lowering an entry sleeps
+/// 0-200 us, fails for 2 % and may be cancelled. Linking arms the entry, or refuses it at every fifth site.
+/// Units are lowered at no cost at both tiers. Only 200 are published, and entries are requested for the
+/// others too, because the scheduler does not test the unit's state.
+///
+/// The callbacks check that a site is lowered successfully at most once and linked at most once, after its
+/// lowering and on thread 0, that `droppedEntry` is told of it at most once, and that no tier-1 lowering or
+/// link of a unit or entry begins in the 5 ms after `finishForExit`. At the end a site must be `Armed` or
+/// `Refused` exactly if it was linked, and the totals of those two states must match. Which thread lowers an
+/// entry is not checked.
+///
+/// Unless `exitEarly` is set, `waitTierIdle` comes before the exit, and then each queued site must be armed,
+/// refused or failed. The requesting threads end before the exit in both cases. An early round leaks the
+/// scheduler, though no call of `demand` is blocked in it.
 void entryRound(unsigned threads, bool exitEarly, uint32_t seed) {
     using eco::jit::EntryState;
     using eco::jit::TierLowerResult;
@@ -617,16 +694,21 @@ void entryRound(unsigned threads, bool exitEarly, uint32_t seed) {
 
 }  // namespace
 
-// One latch round (A5, the background module load): a load that sleeps 0-200 us writes a plain
-// value (the "module") and opens the latch; `waiters` threads wait at random points and read the
-// value after a successful wait (TSan: the latch orders the write before the reads). Holds: none,
-// until main (opened at a random point), until exit (never runs). With `exitEarly` the exit
-// (`stopForExit`) comes at a random point: a load not started never runs, a load in progress
-// ends before the exit returns, and every wait ends.
+/// Starts a load that sleeps 0-200 us and writes a plain value, and lets `waiters` threads wait for it, each
+/// from a random moment on. A wait that succeeds must see the value, and because it is not atomic,
+/// ThreadSanitizer would report a latch that did not order the write before the read.
+///
+/// `hold` says what the load waits for. `mainStarted` is called in each round, before any exit, so an exit
+/// before `mainStarted` is not tested. With `exitEarly`, or if the load is held until exit, `stopForExit` is
+/// called after a further sleep of up to 400 us, and must not return while the load runs. Otherwise it is
+/// called after the last wait.
+///
+/// At the end the load must have run at most once, and not at all if it was held until exit. If it ran, all
+/// waits must have succeeded, and if not, none. A wait that never ended would hang the round.
 void latchRound(unsigned waiters, eco::jit::ModuleLoadHold hold, bool exitEarly, uint32_t seed) {
     std::mt19937 rng(seed);
     auto us = [&](unsigned hi) { return std::chrono::microseconds(rng() % (hi + 1)); };
-    int module = 0;                         // written by the load only
+    int module = 0;                         // written by the load, without a lock
     std::atomic<int> runs{0}, ended{0};
     const auto loadSleep = us(200);
     auto latch = std::make_unique<eco::jit::LoadLatch>();
@@ -676,9 +758,11 @@ void latchRound(unsigned waiters, eco::jit::ModuleLoadHold hold, bool exitEarly,
         fail("a wait did not end", 0);
     if (runs.load() == 1 ? refused.load() != 0 : ok.load() != 0)
         fail("waits disagree with the load", 0);
-    latch.reset();   // joins
+    latch.reset();
 }
 
+/// Runs the rounds one after another, each with a seed of its own, prints "ok" and ends with status 0. The
+/// arguments are not read. A check that fails ends the process earlier, in `fail`.
 int main() {
     uint32_t seed = 1;
     for (unsigned threads : {1u, 2u, 8u}) {
@@ -692,15 +776,15 @@ int main() {
     for (unsigned threads : {2u, 3u, 8u})
         for (bool early : {false, true})
             speculativeRound(threads, 4, early, seed++, eco::jit::SpeculatePolicy::Refs);
-    // Bounded speculation: refs within reach 1 and 2, and every policy with a quiet window short
-    // enough to go quiet and re-arm many times during a round.
+    // Bounded speculation: `Refs` with a reach of 1 or 2, and `Plan`, both with a quiet window short
+    // enough that speculation can stop between two first calls.
     using namespace std::chrono_literals;
     for (unsigned threads : {2u, 3u, 8u})
         for (bool early : {false, true}) {
             speculativeRound(threads, 4, early, seed++, eco::jit::SpeculatePolicy::Refs, 1 + threads % 2, 200us);
             speculativeRound(threads, 4, early, seed++, eco::jit::SpeculatePolicy::Plan, UINT32_MAX, 100us);
         }
-    // Tier rounds: sampled (the monitor requests) and forced, drained and with an early exit.
+    // Tier rounds in which only the monitor queues units, and forced ones.
     for (unsigned threads : {2u, 4u, 8u})
         for (unsigned S : {0u, 1u, 3u}) {
             if (S >= threads) continue;
@@ -708,14 +792,14 @@ int main() {
                 for (bool early : {false, true})
                     tierRound(threads, S, forced, early, seed++);
         }
-    // Run-profile tier rounds (jit-runtime-opt 02): the join and low-bar requests beside them.
+    // Tier rounds with a run profile.
     for (unsigned threads : {2u, 4u, 8u})
         for (unsigned S : {0u, 1u}) {
             if (S >= threads) continue;
             for (bool early : {false, true})
                 tierRound(threads, S, false, early, seed++, true);
         }
-    // Parked tier rounds (U21): the module loads in the background; lookups before the facts.
+    // Tier rounds in which the module loads in the background.
     for (unsigned threads : {2u, 4u, 8u})
         for (unsigned S : {0u, 1u}) {
             if (S >= threads) continue;
@@ -724,15 +808,12 @@ int main() {
                     for (int k = 0; k < 2; ++k)
                         tierRound(threads, S, forced, early, seed++, false, true);
         }
-    // Parts rounds (tiering 12): the data unit's slices in parallel before main.
     for (unsigned threads : {1u, 2u, 8u})
         for (uint32_t parts : {1u, 30u, 200u})
             partsRound(threads, parts, seed++);
-    // Entry rounds: entry jobs beside unit jobs, drained and with an early exit.
     for (unsigned threads : {2u, 4u, 8u})
         for (bool early : {false, true})
             entryRound(threads, early, seed++);
-    // Latch rounds (tiering 12, A5).
     for (unsigned waiters : {1u, 4u, 8u})
         for (auto hold : {eco::jit::ModuleLoadHold::None, eco::jit::ModuleLoadHold::UntilMain,
                           eco::jit::ModuleLoadHold::UntilExit})
@@ -741,5 +822,5 @@ int main() {
                     latchRound(waiters, hold, early, seed++);
     std::printf("ok\n");
     std::fflush(stdout);
-    std::_Exit(0);   // detached demanders of the exit rounds may still be blocked
+    std::_Exit(0);   // no cleanup: threads of the early-exit rounds may still be alive
 }

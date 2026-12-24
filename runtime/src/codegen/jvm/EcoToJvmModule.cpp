@@ -24,13 +24,14 @@ namespace eco::jvm {
 
 namespace {
 
-// Function attributes the lowering knows; any other is reported once as a warning.
+/// Returns whether `n` is a function attribute that the JVM lowering expects. It uses some of these and has no need of
+/// the others.
 bool knownFuncAttr(llvm::StringRef n) {
     static const char *known[] = {
         "sym_name", "function_type", "sym_visibility", "arg_attrs", "res_attrs", "is_kernel",
         "eco.logical_param_types", "eco.logical_result_types", "eco.caf_memo", "eco.shadow_roots",
         "eco.gc_leaf",
-        "eco.list_chunks", // Lists are plain Cons on the JVM; the templates do not need it.
+        "eco.list_chunks", // Not used: it turns on chunked lists in the native lowering.
         "eco.flags_type", "eco.flags_schema",
     };
     for (const char *k : known) {
@@ -41,12 +42,15 @@ bool knownFuncAttr(llvm::StringRef n) {
     return false;
 }
 
-// ----- Template outlining (JVM_CGEN_014) -----
+// ----- Template outlining -----
 
-// An upper bound of the bytecode bytes of an SSA-form method once in stack form (every op at its longest
-// encoding with a wide load per operand, a wide store per result, a parallel copy per goto operand, a
-// default-initialised local per value, branch relaxation): a method within the budget by this bound is
-// not measured.
+/// Returns a generous estimate of how many bytes of bytecode the SSA-form method `m` will take.
+///
+/// It is much cheaper than `measuredSize`, and serves to leave alone the many methods that are clearly small enough.
+/// Each op is charged for a long encoding, a load of each operand, a store of each result with an initial value for
+/// its local, and a long branch to each successor. It is meant to be no less than the real size. If it were less, a
+/// method over the budget could be left with its templates in place, which would make the program slower but not
+/// wrong.
 size_t sizeBound(ir::MethodOp m) {
     size_t b = 16;
     m.walk([&](mlir::Operation *op) {
@@ -61,9 +65,13 @@ size_t sizeBound(ir::MethodOp m) {
     return b;
 }
 
-// The bytecode bytes of member `i` of `cw` (an SSA-form method) in stack form, at least its length in its
-// class (methodCodeLength on a stackified copy, before jvm-peephole, which only removes code); SIZE_MAX
-// when it cannot be measured.
+/// Returns an estimate of how many bytes of bytecode member `i` of `cw`, a method in SSA form, takes, or `SIZE_MAX`
+/// if that cannot be measured, for example because it is more than the 65,535 bytes that a JVM method may have. `cls`
+/// is the internal name of the class. The method is not changed.
+///
+/// A copy is brought into stack form and measured by `ir::methodCodeLength`, whose result is a close estimate. The copy
+/// has not been through `jvm-peephole`, which normally shortens a method but can lengthen one. If the copy cannot be
+/// brought into stack form, that is also reported as an MLIR error on it.
 size_t measuredSize(ClassBuilder &cw, size_t i, llvm::StringRef cls) {
     auto m = mlir::dyn_cast_or_null<ir::MethodOp>(cw.member(i));
     if (!m) {
@@ -77,7 +85,17 @@ size_t measuredSize(ClassBuilder &cw, size_t i, llvm::StringRef cls) {
     return len ? *len : SIZE_MAX;
 }
 
-// Converts every program class with the partition in `syms`. Returns false on an error.
+/// Makes the program classes of `syms`, with their methods, the fields of CAFs (JvmSymbols.h) and the String literals.
+///
+/// A function is converted with its list templates expanded in place. If that expands at least one template and the
+/// method is over `opts.arm_budget`, the function is converted again at outlining level 1
+/// (`FunctionConverter::setOutline`), and at level 2 if the method is still over the budget and still has a template
+/// expanded in it. A budget of 0 turns this off. The first form whose own method is within the budget is kept. Its
+/// helpers are not measured. If there is none, and there has been no error so far, the function is converted once
+/// more with the templates in place.
+///
+/// Returns whether it succeeded, and adds a message to `errors` for each error. An error in one function does not stop
+/// the conversion of the others.
 bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, const equality::EqPlan &eqs,
                     const ConvertOptions &opts, ModuleBuilder &builder, std::vector<std::string> &errors) {
     bool ok = true;
@@ -87,12 +105,11 @@ bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, co
         cw.setSourceFile("eco-program");
         ClassLiterals lits;
         lits.cls = cls;
-        FunctionConverter::OutlineState outline; // The class's template helpers (JVM_CGEN_014).
+        FunctionConverter::OutlineState outline; // Shared by the class's functions, which can share helpers.
         auto it = syms.members.find(cls);
         for (size_t idx : it->second) {
             const FuncSym &f = syms.funcs[idx];
             if (f.caf) {
-                // A scalar CAF's field has its result's type, with a boolean flag beside it.
                 const char *desc = f.caf_scalar ? descOf(f.results[0]) : rt::ObjDesc;
                 if (Status s = cw.addField(Acc::Private | Acc::Static, f.caf_field, desc); !s) {
                     errors.push_back("@" + f.name + ": " + s.error().message);
@@ -105,10 +122,9 @@ bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, co
                     }
                 }
             }
-            // Template outlining (JVM_CGEN_014): converted with its templates inline; when that method is
-            // over the budget, converted again with its mapN and filter_map instances outlined, then with
-            // every outlinable instance outlined, keeping the first form within the budget, else the inline
-            // form (outlining cannot make it fit: it is left as it is).
+            // Everything that converting the function adds comes after the first `before` members, so an attempt is
+            // undone by cutting the class back to them and restoring `outline`, which must describe only helpers that
+            // are in the class. Literals that an attempt added to `lits` stay.
             size_t before = cw.memberCount();
             FunctionConverter::OutlineState saved = outline;
             auto convert = [&](int level) {
@@ -151,7 +167,7 @@ bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, co
                 if (out2 == 0) {
                     continue;
                 }
-                // The function's own method comes after its new helpers.
+                // The function's own method is added last, after any new helpers.
                 last_size = measuredSize(cw, cw.memberCount() - 1, cls);
                 fits = last_size <= budget;
                 if (debug) {
@@ -160,7 +176,7 @@ bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, co
                                  << " templates outlined (level " << level << ")\n";
                 }
                 if (inl2 == 0) {
-                    break; // Nothing left inline: level 2 would convert the same.
+                    break; // No template is expanded in the method now, so level 2 would give the same.
                 }
             }
             if (!fits && debug) {
@@ -196,7 +212,6 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
     out = ConvertedProgram();
     size_t errors_before = errors.size();
 
-    // Top-level ops.
     mlir::Operation *type_table = nullptr;
     std::set<std::string> warned;
     for (mlir::Operation &op : module.getBody()->getOperations()) {
@@ -208,11 +223,12 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
                     out.warnings.push_back("ignoring unknown function attribute '" + an.str() + "'");
                 }
             }
-            // @__eco_register_ports (flags, effect managers) is lowered like any other function: its
-            // kernel calls bind to eco.kernel.elm, and a kernel the JVM does not provide (a port
-            // registration, say) is a link error naming the method when it runs.
+            // No function is special here, not even @__eco_register_ports, which sets up ports and effect managers.
+            // Whether the Java method of a kernel function exists is not checked in the conversion. If it does not,
+            // the JVM throws a link error, which names the method or its missing class, when a call of it is
+            // executed.
         } else if (n == "eco.global") {
-            // Checked by buildSymbolMap.
+            // `buildSymbolMap` checks these.
         } else if (n == "eco.type_table") {
             if (type_table) {
                 errors.push_back("more than one eco.type_table in the module");
@@ -223,12 +239,9 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
         }
     }
 
-    // Symbols and classes.
     SymbolMap syms;
     closures::ClosurePlan plan;
-    // The module's layout classes (values-and-shapes.md §2.4), needed by the equality plan and emitted below.
     std::vector<std::string> shape_keys = shapes::collectLayoutKeys(module);
-    // Typed equality (H14 stage 2): the eq$ methods the module's typed eco.value.eq sites call.
     equality::EqPlan eqs;
     eqs.build(module, opts.partition.package, shape_keys);
     {
@@ -238,7 +251,6 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
             errors.insert(errors.end(), errs.begin(), errs.end());
             return false;
         }
-        // The closure classes and every closure site's form (closures-and-calls.md), before any function.
         if (!plan.build(module, syms, opts.partition.package, errs)) {
             errors.insert(errors.end(), errs.begin(), errs.end());
             return false;
@@ -249,16 +261,13 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
         }
     }
 
-    // Closure classes (closures-and-calls.md §5, §7): eco/program/Fn, one class per closure key, typed PAPs.
     if (std::string e = plan.emitClasses(builder); !e.empty()) {
         errors.push_back(e);
         return false;
     }
 
-    // Shape classes (values-and-shapes.md §2.4): one per narrow record/constructor layout of the module, in key
-    // order.
-    // A layout built with hash_slot also gets its hash-slotted subclass <Layout>$H, and its own
-    // class (when the program makes it) is then not final.
+    // A constructor layout with a slotted class, the subclass whose objects keep their own hash, has a class that is
+    // not final.
     std::vector<std::string> slotted = shapes::collectSlottedLayouts(module);
     for (const std::string &key : shape_keys) {
         bool open = key[0] == 'C' && std::binary_search(slotted.begin(), slotted.end(), key.substr(2));
@@ -272,13 +281,11 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
         }
     }
 
-    // The typed equality class <pkg>Eq (none when no eco.value.eq carries a type_id).
     if (std::string e = eqs.emitClass(builder); !e.empty()) {
         errors.push_back(e);
         return false;
     }
 
-    // Globals class (non-CAF eco.global).
     if (!syms.global_order.empty()) {
         std::unique_ptr<ClassBuilder> cw_owner = builder.newClass(syms.globals_class);
         ClassBuilder &cw = *cw_owner;
@@ -293,9 +300,8 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
         }
     }
 
-    // Main class. Compiler output's @main returns !eco.value; a hand-written fixture's may return a
-    // primitive or nothing, which, as natively, is ignored (EcoMain.run adapts the handle to
-    // ()Object: a primitive is boxed, void gives null).
+    // The result of @main may be an object, a primitive or absent: `EcoMain.run` adapts the handle, boxing a primitive
+    // and taking null for no result.
     const FuncSym *main_fn = syms.lookup("main");
     if (!main_fn || main_fn->kernel || !main_fn->params.empty() || main_fn->results.size() > 1 || main_fn->wide) {
         errors.push_back("the module has no @main() taking no arguments");
@@ -310,12 +316,12 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
         std::unique_ptr<ClassBuilder> cw_owner = builder.newClass(opts.main_class);
         ClassBuilder &cw = *cw_owner;
         cw.setSourceFile("eco-program");
-        // <clinit>: the shape classes' registration (values-and-shapes.md §3.2), before anything can build a
-        // shape; then TypeTable.register(chunks), before any code can print (lowering.md §5).
+        // The JVM runs the static initialiser before `main`, and so before any Elm code.
         {
             std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Static, "<clinit>", "()V");
             MethodBuilder &cb = *cb_owner;
             shapes::emitRegistrations(cb, shape_keys);
+            // A string constant of a class file can hold no more than 65,535 bytes.
             std::vector<std::string> chunks = splitUtf8(payload, 65535);
             cb.iconst(static_cast<i32>(chunks.size()));
             cb.anewarray(rt::String);
@@ -334,7 +340,6 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
             }
             (void)cw.addMethod(std::move(*m));
         }
-        // main(String[]): EcoMain.run(handle to @main, args).
         {
             std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Public | Acc::Static, "main", "([Ljava/lang/String;)V");
             MethodBuilder &cb = *cb_owner;

@@ -1,8 +1,7 @@
-//===- EcoRunProfile.cpp - Run profiles kept between runs (JitRunProfile) -===//
+//===- EcoRunProfile.cpp - Which units were hot in earlier runs -----------===//
 //
-// See EcoRunProfile.h and plans/jit-runtime-opt-02-cached-profiles.md, Design 3 and 4. Pure
-// functions over bytes and values: no file, no thread, no static state (the writer's rule of
-// EcoRunCache.cpp, whose threads call them).
+// A change to these functions must not make them keep state between calls, because the header lets several threads call
+// them at once.
 //
 //===----------------------------------------------------------------------===//
 
@@ -20,8 +19,10 @@ namespace eco::run::cache {
 
 namespace {
 
+/// The first line of a file, without its newline. It names the format and its version.
 constexpr llvm::StringLiteral kVersionLine = "eco-run-profile=1";
 
+/// Returns the `n` bytes at `p` as lower-case hex digits. `p` may be null only if `n` is 0.
 std::string hexOf(const uint8_t *p, size_t n) {
     static const char hx[] = "0123456789abcdef";
     std::string s;
@@ -33,10 +34,13 @@ std::string hexOf(const uint8_t *p, size_t n) {
     return s;
 }
 
+/// Returns whether `s` is one or more lower-case hex digits.
 bool isLowerHex(llvm::StringRef s) {
     return !s.empty() && s.find_first_not_of("0123456789abcdef") == llvm::StringRef::npos;
 }
 
+/// Sets `out` to the key written as the 64 lower-case hex digits `hex`. For any other text, returns false and leaves
+/// `out` unchanged.
 bool keyFromHex(llvm::StringRef hex, ProfileKey &out) {
     if (hex.size() != 64 || !isLowerHex(hex))
         return false;
@@ -49,13 +53,15 @@ bool keyFromHex(llvm::StringRef hex, ProfileKey &out) {
     return true;
 }
 
+/// Returns the BLAKE3 hash of `bytes` as lower-case hex digits.
 std::string digestHex(llvm::StringRef bytes) {
     const auto d = llvm::BLAKE3::hash(
         llvm::ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()));
     return hexOf(d.data(), d.size());
 }
 
-// A decimal number below `limit` (all digits, no sign, no leading '+').
+/// Returns whether `s` is 1 to 20 decimal digits and nothing else, and the number they give is below `limit`.
+/// `out` holds the number if so, and must not be used otherwise.
 bool number(llvm::StringRef s, uint64_t limit, uint64_t &out) {
     if (s.empty() || s.size() > 20 || s.find_first_not_of("0123456789") != llvm::StringRef::npos)
         return false;
@@ -64,11 +70,13 @@ bool number(llvm::StringRef s, uint64_t limit, uint64_t &out) {
     return out < limit;
 }
 
+/// Returns the `section` line of `s`, with its newline.
 std::string sectionLine(const ProfileSection &s) {
     return "section engine=" + s.engine + " runs=" + std::to_string(s.runs) + " run_ms=" +
            std::to_string(s.runMs) + " written=" + std::to_string(s.written) + "\n";
 }
 
+/// Returns the `u` line of `r`, with its newline. A head longer than `kProfileHeadMax` is written as empty.
 std::string recordLine(const ProfileRecord &r) {
     char masks[32];
     std::snprintf(masks, sizeof masks, " seen=%02x hot=%02x", r.seen, r.hot);
@@ -79,7 +87,7 @@ std::string recordLine(const ProfileRecord &r) {
     return l;
 }
 
-// The newest hot bit's age (0 = the latest run), 8 when there is none.
+/// Returns how many runs before the latest one the unit was last hot, by its mask `hot`, or 8 if the mask is 0.
 int newestHot(uint8_t hot) { return hot ? std::countr_zero((unsigned)hot) : 8; }
 
 } // namespace
@@ -148,7 +156,6 @@ RunProfile mergeRunProfile(const RunProfile &old, llvm::StringRef engine, const 
         sec = &out.sections.back();
         sec->engine = engine.str();
     }
-    // 1. Every record shifts; the section counts one more run.
     for (ProfileRecord &r : sec->records) {
         r.seen = (uint8_t)(r.seen << 1);
         r.hot = (uint8_t)(r.hot << 1);
@@ -159,7 +166,6 @@ RunProfile mergeRunProfile(const RunProfile &old, llvm::StringRef engine, const 
     std::map<ProfileKey, size_t> at;
     for (size_t i = 0; i < sec->records.size(); ++i)
         at[sec->records[i].key] = i;
-    // 2-3. The observations: hot creates, seen only marks; the observed means decay by 1/2.
     for (const ProfileObservation &o : s.observations) {
         auto it = at.find(o.key);
         if (it == at.end()) {
@@ -179,7 +185,7 @@ RunProfile mergeRunProfile(const RunProfile &old, llvm::StringRef engine, const 
         }
         ProfileRecord &r = sec->records[it->second];
         if ((r.seen & 1) != 0)
-            continue;   // a key observed twice in one snapshot counts once
+            continue;   // The snapshot lists the unit twice.
         r.seen |= 1;
         r.ord = (r.ord + o.ord) / 2;
         r.firstMs = (r.firstMs + o.firstMs) / 2;
@@ -190,11 +196,9 @@ RunProfile mergeRunProfile(const RunProfile &old, llvm::StringRef engine, const 
                 r.head = o.head;
         }
     }
-    // 4. Records no run of the window saw are dropped.
     sec->records.erase(std::remove_if(sec->records.begin(), sec->records.end(),
                                       [](const ProfileRecord &r) { return r.seen == 0; }),
                        sec->records.end());
-    // 5. The record cap, in eviction order.
     if (sec->records.size() > kProfileRecordsMax) {
         std::sort(sec->records.begin(), sec->records.end(), profileKeepsBefore);
         sec->records.resize(kProfileRecordsMax);
@@ -203,11 +207,12 @@ RunProfile mergeRunProfile(const RunProfile &old, llvm::StringRef engine, const 
 }
 
 std::string encodeRunProfile(const RunProfile &p, llvm::StringRef own) {
+    // A section to be written, and how many bytes it will take. Records are dropped from the end of `recs`.
     struct Sec {
         const ProfileSection *s;
-        std::vector<const ProfileRecord *> recs;   // keep order
-        std::vector<size_t> lineBytes;
-        size_t bytes = 0;                          // the section line and its kept records
+        std::vector<const ProfileRecord *> recs;   // Sorted by profileKeepsBefore.
+        std::vector<size_t> lineBytes;             // The length of each line of `recs`.
+        size_t bytes = 0;                          // The length of `line` and of the lines of `recs`.
         std::string line;
     };
     std::vector<Sec> secs;
@@ -228,7 +233,7 @@ std::string encodeRunProfile(const RunProfile &p, llvm::StringRef own) {
         }
         secs.push_back(std::move(x));
     }
-    // The least recently written section other than `own`, or -1.
+    // Returns the index of the least recently written section other than `own`, or -1 if there is none.
     auto oldestOther = [&]() -> int {
         int at = -1;
         for (size_t i = 0; i < secs.size(); ++i)
@@ -239,10 +244,10 @@ std::string encodeRunProfile(const RunProfile &p, llvm::StringRef own) {
     while (secs.size() > kProfileSectionsMax) {
         int i = oldestOther();
         if (i < 0)
-            i = 0;   // more than kProfileSectionsMax sections of `own` cannot be made by merge
+            i = 0;   // Every section left has the key `own`, which breaks the convention of RunProfile.
         secs.erase(secs.begin() + i);
     }
-    const size_t fixed = kVersionLine.size() + 1 + 4 + 64 + 1;   // the version and end lines
+    const size_t fixed = kVersionLine.size() + 1 + 4 + 64 + 1;   // The version line and the end line.
     auto total = [&] {
         size_t t = fixed;
         for (const Sec &x : secs)
@@ -257,13 +262,13 @@ std::string encodeRunProfile(const RunProfile &p, llvm::StringRef own) {
             secs.erase(secs.begin() + i);
             continue;
         }
-        // Only `own` is left: its records in eviction order.
+        // No section but `own` is left, so its records go, from the last.
         Sec *o = nullptr;
         for (Sec &x : secs)
             if (x.s->engine == own)
                 o = &x;
         if (!o || o->recs.empty())
-            break;   // a section line alone is far below the bound
+            break;   // Nothing more to drop. With a key of 64 digits, a section line is far below the limit.
         size -= o->lineBytes.back();
         o->bytes -= o->lineBytes.back();
         o->lineBytes.pop_back();
@@ -290,7 +295,7 @@ llvm::Expected<RunProfile> decodeRunProfile(llvm::StringRef bytes) {
         return bad("larger than " + std::to_string(kProfileMaxBytes) + " bytes");
     if (bytes.empty() || bytes.back() != '\n')
         return bad("truncated");
-    // The end line: the last line, BLAKE3 of everything before it.
+    // The digest in the end line is checked before any other line is parsed.
     llvm::StringRef body = bytes.drop_back();
     const size_t nl = body.rfind('\n');
     if (nl == llvm::StringRef::npos)
@@ -339,7 +344,7 @@ llvm::Expected<RunProfile> decodeRunProfile(llvm::StringRef bytes) {
                     if (!number(v, 1ull << 40, n))
                         return bad("bad written");
                     s.written = (int64_t)n;
-                }   // unknown fields: ignored
+                }   // Other fields are ignored.
             }
             if (!haveEngine || !engines.insert(s.engine).second)
                 return bad(haveEngine ? "duplicate section" : "section without engine");
@@ -394,7 +399,7 @@ llvm::Expected<RunProfile> decodeRunProfile(llvm::StringRef bytes) {
                             return bad("bad hot_ms");
                         r.hotMs = n;
                     }
-                }   // unknown fields: ignored
+                }   // Other fields are ignored.
             }
             if (!haveSeen || !haveHot)
                 return bad("record without seen or hot");
@@ -407,7 +412,7 @@ llvm::Expected<RunProfile> decodeRunProfile(llvm::StringRef bytes) {
         }
         if (kind == "end")
             return bad("end line before the end");
-        // Unknown line kinds (and empty lines): ignored.
+        // Lines of any other kind are ignored, empty ones included.
     }
     return out;
 }

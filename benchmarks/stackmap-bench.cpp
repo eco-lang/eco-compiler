@@ -1,44 +1,67 @@
-// Measures and checks the runtime's stack map table (runtime/src/allocator/StackMap.cpp) against the
-// stack map section of a real ELF binary, as plans/lazy-stackmap-index.md describes (measurement M2),
-// and, from arm 5 on, against many sections added one by one
-// (plans/eco-run-jit-04-multi-section-stackmap.md).
+// A stack walk asks `Elm::StackMap` for the record of each frame, so a slow answer lengthens every collection
+// that walks the stack, and a wrong one can corrupt the heap. This program times `StackMap` on the stack map
+// section of a real executable, and checks its answers against a second decoder that shares no code with it.
+// It can also make up sections, and then checks the answers against what it made up.
 //
-// It reads `.llvm_stackmaps` from the file (not from a running image), decodes it with its own
-// reference decoder, independent of `StackMap`, and then, through the `StackMap` API selected by
-// `BENCH_API`, times the parse, the first query and the lookups a stack walk makes. With `--verify` it
-// compares every record with the reference; with `--threads N` it runs the first query and the lookups
-// from N threads at once (for ThreadSanitizer builds). If every function address in the section is 0
-// (a PIE, whose stack map is relocated at load), it first gives the functions distinct synthetic
-// addresses and prints `synthetic addresses: yes`.
+// A *record* belongs to one return address, and lists the locations of the values recorded for it. A stack map
+// section is a sequence of *blobs*, each with its own header, function table and records.
 //
-// BENCH_API selects the API generation the source tree has:
-//   0  the eager parser:        parse, hasRecords, findRecord -> const StackMapRecord*
-//   1  PR #41 as submitted:     parseInPlace, hasRecords, findRecord -> const StackMapRecord*
-//   2  plan steps 2 and 3:      parseInPlace, lookup(), StackMapLookup::find -> const StackMapRecord*
-//   4  plan step 4 (final):     parseInPlace, lookup(), StackMapLookup::find -> StackMapRecordRef
-//   5  several sections:        arm 4, plus addSection, removeSection(s), verifySections, and:
-//        --sections N       re-serialize the records into N sections of contiguous functions (N = 0:
-//                           one section per blob of the file) and add them (Ownership::Borrow)
-//        --synthetic N,R    instead of an ELF: N sections of R records, dense function addresses
-//        --add-threads T    spread the adds over T threads; --shuffle: add in a fixed random order
-//        --interleave       with --sections N: deal the functions round-robin (every span overlaps)
-//        --churn            with --threads N (N >= 2): thread 0 removes and re-adds the last section
-//                           (the last 300 when there are more than 400, so each round crosses a merge)
-//                           1,000 times while the others look every section up; prints `churn OK`
-//      It prints add_us, add_mean_us, add_max_us, first_query_us, hit_ns, miss_ns, outside_ns,
-//      lookup_ns and heap_per_section (glibc).
+// It reads `.llvm_stackmaps` from an ELF file on disk, not from a running image. In a position-independent
+// executable the function addresses there can all be 0, to be filled in at load. Many records would then
+// collide, so the functions are given made-up addresses that keep their records apart, and the program prints
+// `synthetic addresses: yes`.
 //
-// Build against the tree to measure (the eager arm against a copy of the old StackMap.hpp/.cpp):
-//   clang++ -std=c++20 -O2 -g -UNDEBUG -DBENCH_API=5 -Iruntime/src/allocator \
+// Up to three kinds of address are looked up. A *hit* has a record. A *miss* is one byte past a hit and has
+// none. An *outside* address, used only under `BENCH_API` 5, is meant to lie below all the records, where
+// `StackMap` can reject it without a search.
+//
+// The program is compiled for one version of the `StackMap` interface, chosen by the macro `BENCH_API`:
+//   0  `parse`, `hasRecords`, and `findRecord` returning a `const StackMapRecord*`
+//   1  as 0, with `parseInPlace` in place of `parse`
+//   2  `parseInPlace`, `lookup`, and `StackMapLookup::find` returning a `const StackMapRecord*`
+//   4  as 2, with `find` returning a `StackMapRecordRef`
+//   5  as 4, with `addSection`, `removeSections`, `verifySections` and `numSections`
+// 3 is not a version of its own: it is not refused, and compiles as 4. The `StackMap` in this source tree fits 4 and
+// 5. The others need sources that have that interface. Every version also needs `numRecords` and `numFunctions`, and
+// those from 2 on need `StackMapLookup::empty`.
+//
+// By default the whole section is parsed at once (`runParse`). Under `BENCH_API` 5, `--sections` or
+// `--synthetic` selects a second mode, which adds many sections one by one (`runSections`).
+//
+// The ELF file is given as a plain argument, and is required unless `--synthetic` is given. Options:
+//   --verify           before the lookups are timed, check that every record is as the reference decoder read it, or as
+//                      it was made up, and that every miss has no record
+//   --passes K         make K passes (20 by default) for each of `hit_ns`, `miss_ns` and, under `BENCH_API` 5,
+//                      `outside_ns`. A pass looks up every hit, every miss, or one outside address as many times as
+//                      there are hits.
+//   --threads N        parsed whole: from N threads at once, make the first query and look up every hit once, and
+//                      nothing else, so `--verify` and `--passes` have no effect. With sections it matters to
+//                      `--churn` only.
+// With `BENCH_API` 5 also:
+//   --sections N       write the records into at most N new sections, each of functions with neighbouring
+//                      addresses, and add those. With N = 0, add each blob of the file as a section.
+//   --interleave       with `--sections N`, N at least 2: deal the functions out in turn, so that the spans
+//                      of sections can overlap
+//   --synthetic N,R    make up N sections of R records each. An ELF file is then not read, and `--sections` and
+//                      `--interleave` do not change the sections, though `--interleave` is still refused without
+//                      `--sections` of at least 2.
+// The next three have an effect only in the second mode. In the first they are accepted and ignored.
+//   --add-threads T    share the adds among T threads
+//   --shuffle          shuffle the list of sections to add, with a fixed seed. With `--add-threads` above 1
+//                      the adds can still take effect in an order that varies.
+//   --churn            with `--threads N`, N at least 2: remove and add sections on one thread while the other
+//                      N - 1 look records up (`runChurn`). `--verify` and `--passes` then have no effect.
+//
+// The exit status is 2 if the command line was refused or the input could not be read, 1 if a check failed or a
+// section could not be added, and 0 if the run ends without either. When `StackMap` refuses a section parsed whole,
+// that alone is not a failed check: without `--threads` it is only printed, as `parsed=0`, and the status can be 0.
+//
+// It is built by hand, from the root of the source tree, and needs `<elf.h>`. Each command is one line, broken here:
+//   clang++ -std=c++20 -O2 -g -UNDEBUG -DBENCH_API=5 -Iruntime/src/allocator
 //       benchmarks/stackmap-bench.cpp runtime/src/allocator/StackMap.cpp -pthread -o stackmap-bench
-// Run:
-//   stackmap-bench <elf> [--verify] [--threads N] [--passes K]
-//   stackmap-bench (<elf> | --synthetic N,R) [--sections N] [--interleave] [--add-threads T] [--shuffle]
-//       [--verify] [--threads N --churn]                                                   (arm 5)
-// ThreadSanitizer (g++; the clang here has no TSan runtime):
-//   g++ -std=c++20 -O1 -g -fsanitize=thread -DBENCH_API=5 ... -o stackmap-bench-tsan
-//
-// Linux only (reads ELF64 with <elf.h>).
+// `--threads` and `--churn` are meant for a ThreadSanitizer build too:
+//   g++ -std=c++20 -O1 -g -fsanitize=thread -DBENCH_API=5 -Iruntime/src/allocator
+//       benchmarks/stackmap-bench.cpp runtime/src/allocator/StackMap.cpp -pthread -o stackmap-bench-tsan
 
 #include "StackMap.hpp"
 
@@ -71,9 +94,13 @@ using Elm::StackMapLocation;
 namespace {
 
 // ---------------------------------------------------------------------------------------------
-// The API adapters: parse, the first query, and visiting one record's locations.
+// One set of functions over every version of the `StackMap` interface that `BENCH_API` can select.
 // ---------------------------------------------------------------------------------------------
 
+/// Makes the `size` bytes at `data` the only section of `m`, and returns whether `StackMap` accepted them.
+///
+/// Unless `BENCH_API` is 0, `m` reads the bytes in place, so they must stay valid and unchanged for as long as it
+/// is used. The `StackMap` of this source tree refuses a null `data`.
 bool doParse(StackMap& m, const uint8_t* data, size_t size) {
 #if BENCH_API == 0
     return m.parse(data, size, 0);
@@ -82,6 +109,8 @@ bool doParse(StackMap& m, const uint8_t* data, size_t size) {
 #endif
 }
 
+/// Returns whether `m` holds any record. Asked first after a parse, this is the query that makes the `StackMap` of
+/// this source tree index the section.
 bool firstQuery(const StackMap& m) {
 #if BENCH_API <= 1
     return m.hasRecords();
@@ -90,18 +119,24 @@ bool firstQuery(const StackMap& m) {
 #endif
 }
 
-// What one walk holds while it looks frames up.
+/// What one stack walk holds while it looks up its frames: a `StackMapLookup`, or, for the interfaces without one,
+/// the map itself.
+///
+/// It must be destroyed before the map. One that holds a lookup must also be destroyed on the thread that made it.
 struct Query {
 #if BENCH_API <= 1
-    const StackMap* map;
+    const StackMap* map;  ///< Not null and not owned.
+    /// Creates a query on `m`, which must outlive it.
     explicit Query(const StackMap& m) : map(&m) {}
 #else
     Elm::StackMapLookup lookup;
+    /// Takes a lookup on `m`, which must outlive it.
     explicit Query(const StackMap& m) : lookup(m.lookup()) {}
 #endif
 };
 
-// Calls `f(loc)` for each location of the record at `ra`; returns whether there is one.
+/// Calls `f` with each location, in order, of the record whose return address is `ra`, and returns whether there is
+/// such a record. The `const StackMapLocation&` that `f` receives is valid only during that call.
 template <class F>
 inline bool visit(const Query& q, uint64_t ra, F&& f) {
 #if BENCH_API <= 1
@@ -129,15 +164,19 @@ inline bool visit(const Query& q, uint64_t ra, F&& f) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Reading the section, and the reference decoder.
+// Reading the section, the reference decoder, and the measuring helpers.
 // ---------------------------------------------------------------------------------------------
 
+/// Prints `msg` to stderr and exits with status 2.
 [[noreturn]] void die(const std::string& msg) {
     std::fprintf(stderr, "stackmap-bench: %s\n", msg.c_str());
     std::exit(2);
 }
 
-// Reads the bytes of `.llvm_stackmaps` from the ELF64 file at `path` into 8-byte-aligned storage.
+/// Returns the bytes of the first `.llvm_stackmaps` section of the ELF64 file at `path`, and sets `size` to their
+/// number. Ends the program through `die` if the file cannot be read, is not an ELF64 file, or has no such section.
+///
+/// The bytes are held in 64-bit words so that they are aligned to 8. The last word is padded with zeros.
 std::vector<uint64_t> readStackMapSection(const std::string& path, size_t& size) {
     std::ifstream in(path, std::ios::binary);
     if (!in)
@@ -168,6 +207,8 @@ std::vector<uint64_t> readStackMapSection(const std::string& path, size_t& size)
     die(path + " has no .llvm_stackmaps section");
 }
 
+/// Reads a `T` in host byte order from `pos` bytes after `p`, which need not be aligned, and advances `pos` past it.
+/// Nothing checks that the bytes are there. `p` must not be null. `T` must be trivially copyable.
 template <class T>
 T rd(const uint8_t* p, size_t& pos) {
     T v;
@@ -176,13 +217,19 @@ T rd(const uint8_t* p, size_t& pos) {
     return v;
 }
 
+/// What the records should be: the answers that `StackMap` is checked against.
 struct Reference {
-    std::map<uint64_t, std::vector<StackMapLocation>> records;  // later duplicate wins
-    size_t functions = 0;
+    std::map<uint64_t, std::vector<StackMapLocation>> records;  ///< The locations of each record, by return address.
+    size_t functions = 0;  ///< Function entries, including those without records.
 };
 
-// Decodes every blob with the eager parser's rules: blobs at 8-byte boundaries until fewer than 16
-// bytes remain or a version byte is not 3; records beyond the function entries' counts dropped.
+/// Decodes the `size` bytes at `d` without using `StackMap`. `d` may be null if `size` is 0.
+///
+/// The rules are meant to be those by which `StackMap` indexes a section. Blobs start at multiples of 8 bytes, and
+/// decoding ends where fewer than 16 bytes remain or a version byte is not 3. Records beyond those that a blob's
+/// function entries account for are dropped. Of two records with one return address, the later is kept.
+///
+/// The section must be well formed. Only the room for each blob's header is checked.
 Reference referenceDecode(const uint8_t* d, size_t size) {
     Reference ref;
     size_t pos = 0;
@@ -231,9 +278,9 @@ Reference referenceDecode(const uint8_t* d, size_t size) {
     return ref;
 }
 
-// Returns whether every function address in the section is 0, as in a PIE (eco executables are),
-// whose stack map is relocated at load: read from the file, every return address would then be its
-// instruction offset and most records would collide.
+/// Returns whether every function address in the section is 0, as when the file leaves them to be filled in at load.
+/// It is also true of a section without functions. Blobs are walked as `referenceDecode` walks them. `d` may be null
+/// if `size` is 0.
 bool allFunctionAddressesZero(const uint8_t* d, size_t size) {
     size_t pos = 0;
     while (pos + 16 <= size) {
@@ -262,9 +309,11 @@ bool allFunctionAddressesZero(const uint8_t* d, size_t size) {
     return true;
 }
 
-// Gives every function of the section a distinct synthetic address, in place: a running address
-// from 0x7f0000000000, advanced past each function's largest record instruction offset plus 16,
-// rounded up to 16. Blobs are walked as `referenceDecode` walks them.
+/// Overwrites the address of every function in the section, so that no two functions have a return address in
+/// common. Blobs are walked as `referenceDecode` walks them. `d` may be null if `size` is 0.
+///
+/// The first address is 0x7f0000000000. Each later one is the address of the function before it, plus the largest
+/// instruction offset in that earlier function's records, plus 16, rounded up to a multiple of 16.
 void synthesizeAddresses(uint8_t* d, size_t size) {
     uint64_t next = 0x7f0000000000ull;
     size_t pos = 0;
@@ -310,12 +359,16 @@ void synthesizeAddresses(uint8_t* d, size_t size) {
     }
 }
 
+/// Returns what `loc` adds to a checksum: its register number plus its offset if it is an `Indirect` location, and
+/// otherwise 0.
 inline uint64_t mix(const StackMapLocation& loc) {
     return loc.kind == StackMapLocation::Indirect
                ? static_cast<uint64_t>(loc.dwarfRegNum) + static_cast<uint64_t>(static_cast<int64_t>(loc.offset))
                : 0;
 }
 
+/// Looks up every address in `addrs` through one `Query`, as a single stack walk would, and returns the sum of `mix`
+/// over the locations found. Sets `found` to the number of addresses that have a record.
 uint64_t walkAll(const StackMap& m, const std::vector<uint64_t>& addrs, size_t& found) {
     Query q(m);
     uint64_t sum = 0;
@@ -325,11 +378,13 @@ uint64_t walkAll(const StackMap& m, const std::vector<uint64_t>& addrs, size_t& 
     return sum;
 }
 
+/// Returns the time in microseconds on a steady clock. Only differences between two results mean anything.
 double nowUs() {
     using namespace std::chrono;
     return duration<double, std::micro>(steady_clock::now().time_since_epoch()).count();
 }
 
+/// Returns the largest resident set size that the process has had so far, in KiB.
 long maxRssKb() {
     rusage ru{};
     getrusage(RUSAGE_SELF, &ru);
@@ -338,31 +393,36 @@ long maxRssKb() {
 
 
 // ---------------------------------------------------------------------------------------------
-// Options and the parse path (every arm).
+// Options, checks and timings, and the mode that parses the section whole.
 // ---------------------------------------------------------------------------------------------
 
+/// The command line. The file comment describes the options.
 struct Options {
-    std::string path;          // the ELF, or empty with --synthetic
+    std::string path;          ///< The ELF file. May be empty, and is not read, if `synthN` is not 0.
     bool verify = false;
-    int threads = 0;
+    int threads = 0;           ///< 0 if `--threads` was not given.
     int passes = 20;
-    long sections = -1;        // --sections N (-1: parseInPlace)
-    long synthN = 0;           // --synthetic N,R
-    long synthR = 0;
-    int addThreads = 1;
+    long sections = -1;        ///< If `synthN` is 0: negative to parse the section whole, 0 for one section per blob.
+    long synthN = 0;           ///< The number of made-up sections, or 0 to read the ELF file.
+    long synthR = 0;           ///< Records in each made-up section.
+    int addThreads = 1;        ///< Values below 1 count as 1.
     bool shuffle = false;
     bool interleave = false;
     bool churn = false;
 };
 
-// The addresses the timing loops query: every record (shuffled) and each record's address + 1 that is not a
-// record itself.
+/// The hits and misses to look up, and the checksum expected of the hits.
+///
+/// All misses but the highest lie within the span of the return addresses, so `StackMap` cannot reject them by the
+/// span of the whole set.
 struct Probes {
-    std::vector<uint64_t> hits;
-    std::vector<uint64_t> misses;
-    uint64_t refSum = 0;
+    std::vector<uint64_t> hits;    ///< The return address of every record.
+    std::vector<uint64_t> misses;  ///< Each hit plus 1, unless that is a hit too.
+    uint64_t refSum = 0;           ///< The sum of `mix` over every location of every record.
 };
 
+/// Builds the probes for the records of `ref`. Hits and misses are each shuffled, with a fixed seed so that every run
+/// looks them up in the same order.
 Probes probesOf(const Reference& ref) {
     Probes p;
     p.hits.reserve(ref.records.size());
@@ -380,7 +440,12 @@ Probes probesOf(const Reference& ref) {
     return p;
 }
 
-// Checks every record of `ref` and every absent address through `m`; prints the result.
+/// Checks `m` against `ref`, prints the result with the first few differences, and returns whether there were none.
+///
+/// It compares the number of records, all four fields of each location of each record, and, if `checkFunctions` is
+/// true, the number of functions. It checks that no address in `pr.misses` has a record. Under `BENCH_API` 5 it also
+/// requires `StackMap::verifySections` to succeed. An address with records in two sections aborts the process before
+/// that, when it is looked up.
 bool verifyAll(const StackMap& m, const Reference& ref, const Probes& pr, bool checkFunctions) {
     int errors = 0;
     if (m.numRecords() != ref.records.size()) {
@@ -421,8 +486,12 @@ bool verifyAll(const StackMap& m, const Reference& ref, const Probes& pr, bool c
     return true;
 }
 
-// Times `passes` walks over the hits and over the misses; prints hit_ns and miss_ns. Returns whether the
-// checksum matched.
+/// Times `passes` walks over the hits and as many over the misses, and returns whether the checksum of the hits was
+/// the expected one.
+///
+/// Prints `hit_ns` and `miss_ns`, the mean time for each address in nanoseconds. For a hit that includes reading the
+/// record's locations. `passes` must be at least 1 and there must be a hit, or the printed times mean
+/// nothing. This is not checked.
 bool timeHitsAndMisses(const StackMap& m, const Probes& pr, int passes) {
     size_t found = 0;
     uint64_t sum = 0;
@@ -444,7 +513,12 @@ bool timeHitsAndMisses(const StackMap& m, const Probes& pr, int passes) {
 }
 
 #if BENCH_API >= 5
-// Prints outside_ns (an address below every span) and lookup_ns (one lookup() and its destruction).
+/// Prints two mean times in nanoseconds: `outside_ns`, to look up the address `outside`, and `lookup_ns`, to take a
+/// `StackMapLookup` and destroy it.
+///
+/// `outside` should be below every return address in `m`. Nothing checks that. Each of the `passes` walks looks it up
+/// as many times as there are hits. `passes` must be at least 1 and there must be a hit, or `outside_ns` means
+/// nothing. This is not checked either.
 void timeOutsideAndLookup(const StackMap& m, const Probes& pr, int passes, uint64_t outside) {
     std::vector<uint64_t> out(pr.hits.size(), outside);
     size_t found = 0;
@@ -463,6 +537,14 @@ void timeOutsideAndLookup(const StackMap& m, const Probes& pr, int passes, uint6
 }
 #endif
 
+/// Runs the mode that parses the `size` bytes at `data` as one section, checks and times it against `ref`, and
+/// returns the exit status. `data` may be null if `size` is 0.
+///
+/// With `--threads`, all the threads make the first query at once, which must find that there are records, and each
+/// then walks the hits, checking that all are found and that the checksum is right. Nothing is timed. Otherwise it
+/// prints `parse_us` and `first_query_us`, the times of the parse and of the first query in microseconds, and the peak
+/// resident size before the parse and after that query. It then verifies if asked to, and, unless that fails, times the
+/// lookups.
 int runParse(const Options& o, const uint8_t* data, size_t size, const Reference& ref) {
     const Probes pr = probesOf(ref);
     const long rssBefore = maxRssKb();
@@ -473,7 +555,7 @@ int runParse(const Options& o, const uint8_t* data, size_t size, const Reference
     double t1 = nowUs();
 
     if (o.threads > 0) {
-        // The first query races from every thread: the lazy arms build the index here.
+        // A map that indexes at its first query, as this source tree's does, has every thread racing to do so here.
         std::latch start(o.threads);
         std::atomic<int> bad{0};
         std::vector<std::thread> ts;
@@ -510,17 +592,20 @@ int runParse(const Options& o, const uint8_t* data, size_t size, const Reference
 
 #if BENCH_API >= 5
 // ---------------------------------------------------------------------------------------------
-// Arm 5: several sections.
+// The mode that adds many sections (`BENCH_API` 5).
 // ---------------------------------------------------------------------------------------------
 
-// One function and its records, re-serialized into a section of its own choosing.
+/// One function and its records, in a form that can be written into a new section.
 struct FnRecs {
     uint64_t address;
-    std::vector<std::pair<uint32_t, std::vector<StackMapLocation>>> recs;  // (instruction offset, locations)
+    std::vector<std::pair<uint32_t, std::vector<StackMapLocation>>> recs;  ///< (instruction offset, locations)
 };
 
-// The functions with records of a section, each record once (the later of two at one return address, as
-// the reference keeps), sorted by address.
+/// Returns the functions of the section that have records, in ascending order of address, each with its records in
+/// ascending order of instruction offset.
+///
+/// Records are read and dropped by the rules of `referenceDecode`, so of two with one return address only the later
+/// is returned. Function entries with the same address become one function. `d` may be null if `size` is 0.
 std::vector<FnRecs> functionsOf(const uint8_t* d, size_t size) {
     std::map<uint64_t, std::pair<uint64_t, uint32_t>> owner;  // ra -> (function address, offset)
     std::map<uint64_t, std::vector<StackMapLocation>> locsAt;
@@ -581,10 +666,13 @@ std::vector<FnRecs> functionsOf(const uint8_t* d, size_t size) {
     return out;
 }
 
-// Writes v3 blobs byte by byte (a copy of the test's SectionBuilder): functions, no constants, records with
-// their locations and no live-outs.
+/// A stack map section under construction: a sequence of complete version 3 blobs, empty at first.
+///
+/// The blobs have no constants and no live-outs, and give every function a stack size of 0.
 class SectionWriter {
 public:
+    /// Appends one blob that holds the functions `fns` and their records, in the order given. The records get the IDs
+    /// 0, 1, 2 and so on. No pointer may be null, and none is kept.
     void blob(const std::vector<const FnRecs*>& fns) {
         size_t nr = 0;
         for (const FnRecs* f : fns)
@@ -622,15 +710,19 @@ public:
             }
         }
     }
+    /// Returns the section so far. The reference is valid while the writer exists, and its contents change with the
+    /// next `blob`.
     const std::vector<uint8_t>& bytes() const { return bytes_; }
 
 private:
+    /// Appends the bytes of `v`, in host byte order. `T` must be trivially copyable.
     template <class T>
     void put(T v) {
         const size_t at = bytes_.size();
         bytes_.resize(at + sizeof v);
         std::memcpy(bytes_.data() + at, &v, sizeof v);
     }
+    /// Appends zeros until the length is a multiple of 8.
     void pad8() {
         while (bytes_.size() % 8)
             bytes_.push_back(0);
@@ -638,14 +730,19 @@ private:
     std::vector<uint8_t> bytes_;
 };
 
-// One section to add, in 8-byte-aligned storage, and the return addresses of its records.
+/// One section to add to a map, and the return addresses of its records.
+///
+/// Maps borrow its bytes, so it must outlive its place in every map it was added to.
 struct Sec {
-    std::vector<uint64_t> words;
-    size_t size = 0;
+    std::vector<uint64_t> words;  ///< The bytes, aligned to 8 and padded with zeros to a whole word.
+    size_t size = 0;              ///< The length in bytes, without the padding.
     std::vector<uint64_t> ras;
+    /// Returns a pointer to the first byte, valid until `words` is changed or destroyed. It may be null if there are
+    /// no bytes.
     const uint8_t* data() const { return reinterpret_cast<const uint8_t*>(words.data()); }
 };
 
+/// Returns a section with a copy of `bytes`, whose records have the return addresses `ras`.
 Sec secOf(const std::vector<uint8_t>& bytes, std::vector<uint64_t> ras) {
     Sec s;
     s.size = bytes.size();
@@ -655,6 +752,8 @@ Sec secOf(const std::vector<uint8_t>& bytes, std::vector<uint64_t> ras) {
     return s;
 }
 
+/// Returns the return address of every record of `fns`, in the order `SectionWriter::blob` writes them. No
+/// pointer may be null.
 std::vector<uint64_t> rasOf(const std::vector<const FnRecs*>& fns) {
     std::vector<uint64_t> out;
     for (const FnRecs* f : fns)
@@ -663,7 +762,11 @@ std::vector<uint64_t> rasOf(const std::vector<const FnRecs*>& fns) {
     return out;
 }
 
-// --sections N over the functions: contiguous runs, or dealt round-robin with --interleave.
+/// Writes `fns` into `n` new sections, or into one for each function if there are fewer functions than that. `n` must
+/// be at least 1.
+///
+/// Each section gets a run of neighbours in `fns`. With `interleave` the functions are dealt out in turn instead, so
+/// that the spans of sections can overlap.
 std::vector<Sec> cutSections(const std::vector<FnRecs>& fns, size_t n, bool interleave) {
     n = std::min(n, fns.size());
     std::vector<std::vector<const FnRecs*>> groups(n);
@@ -678,7 +781,9 @@ std::vector<Sec> cutSections(const std::vector<FnRecs>& fns, size_t n, bool inte
     return out;
 }
 
-// --sections 0: one section per blob of the read section, as byte slices.
+/// Returns one section for each blob in the `size` bytes at `d`, holding a copy of the blob's bytes. Blobs are walked
+/// as `referenceDecode` walks them. A return address that occurs twice in a blob is listed twice in `Sec::ras`.
+/// `d` may be null if `size` is 0.
 std::vector<Sec> blobSections(const uint8_t* d, size_t size) {
     std::vector<Sec> out;
     size_t pos = 0;
@@ -687,7 +792,7 @@ std::vector<Sec> blobSections(const uint8_t* d, size_t size) {
         if (pos + 16 > size || d[pos] != 3)
             break;
         const size_t start = pos;
-        // The blob's end: walk it as the reference decoder does.
+        // A blob does not record its length, so its end is found by walking it.
         pos += 4;
         const uint32_t nf = rd<uint32_t>(d, pos), nc = rd<uint32_t>(d, pos), nr = rd<uint32_t>(d, pos);
         std::vector<std::pair<uint64_t, uint64_t>> fns(nf);
@@ -724,8 +829,11 @@ std::vector<Sec> blobSections(const uint8_t* d, size_t size) {
     return out;
 }
 
-// --synthetic N,R: N sections of one function with R records of 4 Indirect locations each, function
-// addresses dense from 0x7f0000000000. Fills `ref` with their records.
+/// Makes up `n` sections, each of one function with `r` records, and adds the functions and records to `ref`.
+///
+/// Each record has 4 `Indirect` locations, whose offsets vary a little between records and between functions. The
+/// functions are packed closely from the address 0x7f0000000000 up: records are 16 bytes apart, and the next function
+/// starts 32 bytes after the last record. The spans of the sections do not overlap.
 std::vector<Sec> syntheticSections(long n, long r, Reference& ref) {
     std::vector<FnRecs> fns(static_cast<size_t>(n));
     uint64_t next = 0x7f0000000000ull;
@@ -756,6 +864,7 @@ std::vector<Sec> syntheticSections(long n, long r, Reference& ref) {
     return out;
 }
 
+/// Returns the number of bytes now allocated with `malloc`, as glibc reports them, or 0 with another C library.
 size_t heapInUse() {
 #if defined(__GLIBC__)
     const struct mallinfo2 mi = mallinfo2();
@@ -765,13 +874,26 @@ size_t heapInUse() {
 #endif
 }
 
-// Thread 0 removes the last sections in one call and re-adds them one by one, 1,000 times, while the other
-// threads look every section up. One section is churned, or, with more than 400 sections, the last 300,
-// so that every round's re-adds cross a merge of the recent level into the base while readers walk. A
-// round ends once a reader has found every churned record in one lookup taken after the round's adds.
+/// Removes and adds sections of `m` 1,000 times on the calling thread, while `threads` - 1 others look up every record
+/// and compare it with `ref`. Prints the result, starting `churn OK` or `churn FAILED`, and returns whether all went
+/// well.
+///
+/// `m` must hold exactly the sections `secs`, of which there must be at least one, under the ids `ids`. `threads` must
+/// be at least 2. The churned sections get new ids, which are written to `ids`.
+///
+/// Each round removes the churned sections in one call and adds them again one by one. They are the last section, or
+/// the last 300 if there are more than 400. The round ends when one lookup taken after the adds has found a record of
+/// each churned section that has any, or after 5 seconds without that. Running out of time is a failure, but the next
+/// round still follows.
+///
+/// A record that is wrong is a failure too, as is one that is missing from a section that is not churned, and a
+/// churned section of which a lookup sees only some records. A remove or an add that fails is one as well, and ends
+/// the rounds early.
 bool runChurn(StackMap& m, const std::vector<Sec>& secs, std::vector<StackMap::SectionId>& ids, const Reference& ref,
               int threads) {
     constexpr int kRounds = 1000;
+    // `StackMap` collects new sections in a small group of at most 256 and merges that into the rest when it
+    // overflows. Adding 300 therefore makes every round cross a merge while the readers walk.
     const size_t nChurn = secs.size() > 400 ? 300 : 1;
     const size_t firstChurn = secs.size() - nChurn;
     std::vector<uint64_t> others;
@@ -791,6 +913,8 @@ bool runChurn(StackMap& m, const std::vector<Sec>& secs, std::vector<StackMap::S
         return true;
     };
     std::atomic<bool> done{false};
+    // `gen` is the last round whose adds are done, and `seen` the last one for which a reader has found a record of
+    // each churned section that has any.
     std::atomic<uint64_t> gen{0}, seen{0};
     std::atomic<int> mismatches{0}, timeouts{0}, overlapped{0};
     std::vector<std::thread> readers;
@@ -868,6 +992,22 @@ bool runChurn(StackMap& m, const std::vector<Sec>& secs, std::vector<StackMap::S
     return ok;
 }
 
+/// Runs the mode that adds many sections to one map, checks and times it, and returns the exit status.
+///
+/// The sections come from the `size` bytes at `data`, whose decoding is `ref`. With `--synthetic` they are made up
+/// instead, `data` is not read, and `ref` must be empty. `data` may be null if `size` is 0.
+///
+/// If an add fails, it reports that and returns 1. Otherwise it prints, with times in microseconds:
+///
+/// - `add_us`, the elapsed time of all the adds, including starting and joining the threads that make them;
+/// - `add_mean_us` and `add_max_us`, the mean and the longest time of one add;
+/// - `first_query_us`, the time of the first query, by when every section is indexed already;
+/// - `heap_per_section`, the growth of the `malloc` heap over the adds and that query, in bytes for each section. The
+///   sections' own bytes are borrowed and not in it. It is `n/a` without glibc.
+///
+/// With `--churn` it then runs `runChurn` and does nothing more, or ends the program through `die` if `--threads` is
+/// below 2. Without `--churn` it verifies if asked to, and, unless that fails, times the lookups and checks that all
+/// the sections can be removed.
 int runSections(const Options& o, const uint8_t* data, size_t size, Reference ref) {
     std::vector<Sec> secs;
     if (o.synthN > 0) {
@@ -961,6 +1101,8 @@ int runSections(const Options& o, const uint8_t* data, size_t size, Reference re
 
 }  // namespace
 
+/// Reads the command line, decodes the section with the reference decoder unless sections are to be made up, and runs
+/// the mode that the options select. Returns the exit status that the file comment gives.
 int main(int argc, char** argv) {
     const char* usage =
         "usage: stackmap-bench (<elf> | --synthetic N,R) [--verify] [--threads N] [--passes K]"

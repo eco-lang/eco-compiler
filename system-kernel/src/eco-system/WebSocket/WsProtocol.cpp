@@ -1,8 +1,10 @@
 //===- WsProtocol.cpp - The WebSocket codec as a connection protocol ------===//
 //
-// Re-entrancy shapes this file. A port call (a write, an interest update) may run IO at once and call back into
-// the core (portData, portWritable). So input that arrives while the decoder runs is queued in pendingIn_ and
-// decoded by the outer call, and the write pump and the inflate pump each refuse to nest, guarded by a flag.
+// Re-entrancy shapes this file. A port call may run IO before it returns and call back into the core, for example
+// with `portData`, `portWritable` or `portClosed`, and so may the `done` of a write. So input that arrives while the
+// decoder runs is appended to `pendingIn_` and decoded by the outer call, and the write pump and the inflate pump each
+// refuse to nest, guarded by a flag. A reference into `outQ_` or `outStreams_` is not used after a call to `portWrite`,
+// which may have changed them.
 //
 //===----------------------------------------------------------------------===//
 
@@ -24,26 +26,29 @@ namespace Eco::System {
 
 namespace {
 
-// The reason given to requests that fail because the WebSocket is closing or closed.
+/// The reason given to requests that fail because the WebSocket is closing or closed.
 constexpr const char* kSocketClosed = "socket closed";
-// The ping and heartbeat deadline, in milliseconds, used where WsConfig::heartbeatTimeout is 0 or less.
+/// How long a ping waits for its pong, in milliseconds, when `WsConfig::heartbeatTimeout` is 0 or less.
 constexpr int64_t kDefaultPingTimeoutMs = 30000;
 
-// Returns the reactor's monotonic clock in milliseconds.
+/// Returns the time on the reactor's monotonic clock, in milliseconds.
 int64_t nowMs() { return IoReactor::instance().nowMs(); }
 
-// A thread's pool of masking-key bytes. The bytes are on the heap, not in the pool: the pool is a
-// `thread_local`, and a program loaded as a shared library (a Node addon, aot-port-host) must fit its
-// thread_locals in glibc's small static TLS surplus, or dlopen fails.
+/// A thread's pool of random bytes for masking keys.
+///
+/// The bytes are on the heap, not in the pool, because the pool is a `thread_local`. This code can be part of a shared
+/// library loaded with `dlopen`, whose `thread_local` data must then fit in the small space the C library reserves for
+/// it, or loading fails.
 struct MaskPool {
+    /// The size of the pool in bytes, and so how many are asked of the random number generator at a time.
     static constexpr size_t kSize = 4096;
-    std::unique_ptr<unsigned char[]> bytes;
-    size_t at = kSize;
+    std::unique_ptr<unsigned char[]> bytes;   ///< Null until first used.
+    size_t at = kSize;                        ///< The first unused byte; `kSize` when none is left.
 };
 static_assert(sizeof(MaskPool) <= 64, "MaskPool is a thread_local in static TLS: keep it small");
 
-// Writes the next 4-byte masking key to `out`, taken from a per-thread pool of 4096 bytes that wsRandomBytes
-// refills when it runs out.
+/// Writes a new random 4-byte masking key to `out`. The bytes come from the calling thread's `MaskPool`, which is
+/// refilled with `wsRandomBytes` when it runs out.
 void nextMask(unsigned char out[4]) {
     thread_local MaskPool pool;
     if (pool.at + 4 > MaskPool::kSize) {
@@ -55,7 +60,7 @@ void nextMask(unsigned char out[4]) {
     pool.at += 4;
 }
 
-// Returns the readable's failure reason for a connection failed with `code` and `text`.
+/// Returns the readable's failure reason for a connection failed with `code` and `text`.
 std::string reasonFor(int code, const std::string& text) {
     switch (code) {
     case ws::kCloseInvalidData:
@@ -69,10 +74,10 @@ std::string reasonFor(int code, const std::string& text) {
     }
 }
 
-// Returns the readable's errno for a connection failed with `code`.
+/// Returns the readable's errno for a connection failed with `code`.
 int errnoFor(int code) { return code == ws::kCloseMessageTooBig ? EMSGSIZE : EPROTO; }
 
-// Returns `n` as 8 big-endian bytes, the payload of a ping.
+/// Returns `n` as 8 big-endian bytes, the payload of a ping.
 std::string pingPayload(uint64_t n) {
     std::string p(8, '\0');
     for (int i = 7; i >= 0; --i) {
@@ -132,7 +137,7 @@ void WsCore::portData(const char* data, size_t n) {
     processing_ = true;
     size_t used = decoder_.feed(data, n, *this);
     if (used < n && !inputDone_ && !decoder_.failed()) {
-        // Stopped after a streamed message (held): the rest waits.
+        // Decoding stopped after a streamed message. The rest goes ahead of what arrived meanwhile.
         std::string rest(data + used, n - used);
         rest.append(pendingIn_);
         pendingIn_.swap(rest);
@@ -173,7 +178,6 @@ void WsCore::onControl(uint8_t opcode, std::string&& payload) {
     if (inputDone_) return;
     switch (opcode) {
     case ws::kOpPing:
-        // Straight to the port, so ahead of queued data.
         if (!closeQueued_) writeControl(ws::kOpPong, payload, nullptr);
         return;
     case ws::kOpPong: {
@@ -207,9 +211,8 @@ void WsCore::onControl(uint8_t opcode, std::string&& payload) {
         }
         setCloseInfo(code, reason, true);
         if (rxActive_ && !rxEndPending_) {
-            // A Close in the middle of a message: its body fails, the
-            // readable ends cleanly. (A message that arrived whole and is
-            // still inflating completes.)
+            // A Close in the middle of a message: its body fails, but the readable ends cleanly. A message that
+            // arrived in full and is still being inflated completes.
             if (body_ && !body_->messageDone) bodyFail(ECANCELED, kSocketClosed);
             abandonRx();
         }
@@ -237,8 +240,7 @@ void WsCore::onControl(uint8_t opcode, std::string&& payload) {
 
 void WsCore::portEof() {
     if (closeReceived_ || failed_) {
-        // The peer's FIN after the close handshake (client), or after we
-        // failed the connection: close our side too.
+        // For a client this is the ordinary end of the closing handshake: the server ends the transport first.
         if (!tcpClosing_ && port_) {
             tcpClosing_ = true;
             port_->portCloseGraceful(kDrainMs);
@@ -291,12 +293,10 @@ void WsCore::onDataEnd() {
     if (inputDone_ || !rxActive_) return;
     if (cfg_.streamed) {
         if (discardAfterMessage_) {
-            // The readable was cancelled during this message: later messages
-            // are discarded, so nothing needs to wait for this body.
+            // Later messages are discarded, so nothing needs to wait for this body.
             discardAfterMessage_ = false;
             decoder_.setDiscardData(true);
         } else {
-            // The next message waits until this body is finished.
             held_ = true;
             decoder_.stop();
         }
@@ -312,7 +312,7 @@ void WsCore::onDataEnd() {
 }
 
 void WsCore::deliverData(const char* p, size_t n) {
-    // A message that arrived whole may still be inflating after a Close.
+    // A message that arrived in full may still be inflating after a Close.
     if (!rxActive_ || failed_ || (inputDone_ && !rxEndPending_)) return;
     if (rxOpcode_ == ws::kOpText &&
         !rxUtf8_.feed(reinterpret_cast<const unsigned char*>(p), n)) {
@@ -329,7 +329,7 @@ void WsCore::deliverData(const char* p, size_t n) {
         return;
     }
     Body* b = body_.get();
-    if (!b || b->cancelled || b->end != ReadEnd::None) return;   // skipped: validated only
+    if (!b || b->cancelled || b->end != ReadEnd::None) return;   // checked, then dropped
     if (b->text) {
         b->partial.append(p, n);
         size_t k = ws::utf8CompletePrefix(b->partial.data(), b->partial.size());
@@ -350,7 +350,7 @@ void WsCore::deliverData(const char* p, size_t n) {
     deliverBody();
 }
 
-// deliverBody resumes a pump that stopped because the body was full.
+// When a full body stops the pump, `deliverBody` or `bodyCancel` starts it again.
 void WsCore::pumpInflate() {
     if (pumpingInflate_) return;
     pumpingInflate_ = true;
@@ -420,7 +420,6 @@ void WsCore::startBody(uint8_t opcode) {
     m.ready = false;
     m.bodySeq = body_->seq;
     msgQ_.push_back(std::move(m));
-    // The body's stream pair is created on the eco thread (bodyReady).
     WsEvent ev;
     ev.kind = WsEvent::Kind::BodyNeeded;
     ev.gen = cfg_.gen;
@@ -442,8 +441,6 @@ void WsCore::bodyReady(uint64_t seq, int64_t pairId) {
     }
     if (found && body_ && body_->seq == seq) body_->pairId = pairId;
     if (!found) {
-        // Nobody can receive this body any more (the readable was
-        // cancelled): let the eco thread drop its pair.
         WsEvent ev;
         ev.kind = WsEvent::Kind::BodyDispose;
         ev.gen = cfg_.gen;
@@ -495,7 +492,7 @@ void WsCore::bodyCancel(uint64_t seq) {
         r.err = ECANCELED;
         postChannelResult(std::move(r));
     }
-    // The rest of the message is still inflated and validated, then dropped.
+    // The rest is still inflated: it must be checked, and later messages may refer back to it.
     if (rxActive_ && rxCompressed_) pumpInflate();
     maybeFinishBody();
     checkPause();
@@ -533,7 +530,6 @@ void WsCore::deliverBody() {
         postChannelResult(std::move(r));
         if (b->endDelivered) break;
     }
-    // Room in the body: inflating may continue.
     if (rxActive_ && rxCompressed_ && inflater_ && (inflater_->hasInput() || rxEndPending_)) pumpInflate();
     checkPause();
     maybeFinishBody();
@@ -543,8 +539,6 @@ void WsCore::bodyFail(int err, const std::string& reason) {
     Body* b = body_.get();
     if (!b) return;
     if (b->end == ReadEnd::None) {
-        // What already arrived stays readable, then the failure (as messages
-        // received before a failure stay readable on the readable).
         b->end = ReadEnd::Error;
         b->err = err;
         b->reason = reason;
@@ -596,7 +590,7 @@ void WsCore::deliverReads() {
         r.op = ChannelResult::Op::Read;
         if (!msgQ_.empty()) {
             InMsg& m = msgQ_.front();
-            if (!m.ready) break;   // a streamed body's pair is being created
+            if (!m.ready) break;   // the body's channel pair is still being made
             msgQBytes_ -= m.tag <= 2 ? m.data.size() : 0;
             r.tag = m.tag;
             r.text = m.tag != 2;
@@ -635,16 +629,14 @@ void WsCore::readClose(uint64_t chan, uint64_t token) {
 void WsCore::readShutdown() {
     readShut_ = true;
     if (cfg_.streamed && decoder_.inMessage()) {
-        // A body is being received: it continues to its end; later messages
-        // are discarded.
+        // Discarding now would cut off the body being received.
         discardAfterMessage_ = true;
     } else {
         decoder_.setDiscardData(true);
-        // Whole mode: the message in progress is dropped. Streamed: a body
-        // whose message arrived whole (still inflating) completes.
+        // In streamed mode a body whose message arrived in full, but is still being inflated, completes.
         if (rxActive_ && !cfg_.streamed) abandonRx();
     }
-    // Announced bodies nobody will read are disposed when their pair exists.
+    // An announcement whose pair is not made yet is dealt with by `bodyReady`.
     std::deque<InMsg> q;
     q.swap(msgQ_);
     for (InMsg& m : q) {
@@ -668,8 +660,8 @@ void WsCore::readShutdown() {
         r.err = ECANCELED;
         postChannelResult(std::move(r));
     }
-    // A finished message whose body nobody announced any more: nothing to
-    // wait for (later messages are discarded).
+    // The announcement of this body was dropped before `bodyReady` gave the body its pair, so it will never be
+    // delivered.
     if (held_ && body_ && body_->pairId == 0) {
         body_->cancelled = true;
         maybeFinishBody();
@@ -732,7 +724,7 @@ void WsCore::reqWrite(uint64_t chan, uint64_t token, int64_t tag, bool, std::str
 void WsCore::queueMessage(uint8_t opcode, std::string bytes, uint64_t chan, uint64_t token) {
     OutItem it;
     it.size = bytes.size();
-    it.frame = std::move(bytes);   // the payload; compressed and fragmented lazily by pumpWrites
+    it.frame = std::move(bytes);   // compressed and cut into frames by `pumpWrites`
     it.chan = chan;
     it.token = token;
     it.opcode = opcode;
@@ -753,8 +745,6 @@ void WsCore::pumpWrites() {
             continue;
         }
         if (it.streamSeq != 0) {
-            // An outgoing stream: its chunks as non-FIN fragments, then
-            // the FIN frame; everything behind it waits.
             auto sit = outStreams_.find(it.streamSeq);
             if (sit == outStreams_.end()) {
                 outQ_.pop_front();
@@ -797,12 +787,9 @@ void WsCore::pumpWrites() {
                 continue;
             }
             if (!st.closing) break;   // waiting for the stream's next chunk
-            // The end of the message: a FIN frame (with the opcode when nothing
-            // was sent: an empty message, never compressed). A compressed one
-            // carries 0x00, the header of an empty stored block that the
-            // receiver's appended 00 00 ff ff completes;
-            // with an empty payload those 4 bytes would open a block that never
-            // ends, breaking the next message under context takeover.
+            // The 0x00 is the header of an empty stored block, completed by the 00 00 ff ff that the receiver appends.
+            // After an empty payload those 4 bytes would open a block that never ends, and under context takeover the
+            // next message would be read as part of it. A message with no pieces is sent uncompressed.
             bool first = !st.started;
             bool compressedEnd = st.compress && st.started;
             std::string frame = buildFrame(true, first ? st.opcode : ws::kOpContinuation,
@@ -838,7 +825,6 @@ void WsCore::pumpWrites() {
                 it.compressed = true;
             }
         }
-        // The opcode on the first fragment, continuations after; FIN on the last.
         size_t n = std::min(kFragment, it.frame.size() - it.offset);
         bool first = it.offset == 0;
         bool fin = it.offset + n >= it.frame.size();
@@ -868,7 +854,7 @@ void WsCore::openOutgoing(uint64_t seq, uint8_t opcode) {
     st.opcode = opcode;
     st.compress = cfg_.deflate;
     if (writeClosed_ || transportGone_) {
-        st.dead = true;   // writes fail; nothing is queued
+        st.dead = true;
         outStreams_.emplace(seq, std::move(st));
         return;
     }
@@ -885,7 +871,7 @@ void WsCore::outWrite(uint64_t seq, uint64_t chan, uint64_t token, std::string b
         postWriteResult(chan, token, ECANCELED, kSocketClosed, 0);
         return;
     }
-    if (bytes.empty()) {   // nothing to send: no zero-length fragment
+    if (bytes.empty()) {
         postWriteResult(chan, token, 0, std::string(), 0);
         return;
     }
@@ -919,13 +905,11 @@ void WsCore::outClose(uint64_t seq, uint64_t chan, uint64_t token) {
 
 void WsCore::outAbort(uint64_t seq) {
     auto sit = outStreams_.find(seq);
-    if (sit == outStreams_.end()) return;   // finished (FIN sent) or failed already
+    if (sit == outStreams_.end()) return;   // its last frame was sent, or it was forgotten
     if (sit->second.started && !failed_ && !closedPosted_ && !transportGone_) {
-        // A message cut off in the middle cannot be completed.
         failConnection(ws::kCloseInternalError, "an outgoing message stream was cancelled");
         return;
     }
-    // Nothing went out yet: drop the stream quietly.
     failStream(sit->second, "the message was cancelled");
     outStreams_.erase(sit);
     for (auto it = outQ_.begin(); it != outQ_.end(); ++it) {
@@ -967,8 +951,7 @@ void WsCore::postWriteResult(uint64_t chan, uint64_t token, int err, const std::
     postChannelResult(std::move(r));
 }
 
-// A dropped graceful Close's waiters complete with the Close that replaces
-// it, or when the connection ends.
+// The requests waiting for a dropped Close are answered by the Close that replaces it, or by `ended`.
 void WsCore::failQueued(const std::string& reason) {
     std::deque<OutItem> q;
     q.swap(outQ_);
@@ -976,7 +959,7 @@ void WsCore::failQueued(const std::string& reason) {
         if (it.streamSeq != 0) continue;
         if (!it.isClose) postWriteResult(it.chan, it.token, ECANCELED, reason, 0);
     }
-    // Outgoing streams: their pending writes and closes fail; later ones too.
+    // A failed stream stays in the map, dead, so that later requests on it fail until it is closed or aborted.
     for (auto& kv : outStreams_) failStream(kv.second, reason);
 }
 
@@ -998,8 +981,7 @@ void WsCore::writeClose(uint64_t chan, uint64_t token) {
 }
 
 void WsCore::writeShutdown() {
-    // A writable that failed because the WebSocket is closing or closed does
-    // not fail it again.
+    // Cancelling the writable of a WebSocket that is already closing must not turn an orderly close into a failure.
     if (writeClosed_ || failed_ || closedPosted_ || transportGone_) return;
     failConnection(ws::kCloseInternalError, "the writable was cancelled");
 }
@@ -1019,13 +1001,11 @@ void WsCore::queueGracefulClose(int code, const std::string& reason) {
     writeClosed_ = true;
     decoder_.setDiscardData(true);
     if (rxActive_ && !rxEndPending_) {
-        // Data after our Close is discarded: a body in progress fails (one
-        // that arrived whole and is still inflating completes).
+        // The rest of this message will be discarded. One that arrived in full and is still being inflated completes.
         if (body_ && !body_->messageDone) bodyFail(ECANCELED, kSocketClosed);
         abandonRx();
     }
-    // Nothing needs to wait behind a finished body any more (later data
-    // messages are discarded): keep handling control frames.
+    // With later messages discarded nothing needs to wait for a body, and the peer's Close must be decoded.
     releaseHold();
     std::string payload = ws::closePayload(code, reason);
     OutItem it;
@@ -1040,7 +1020,6 @@ void WsCore::queueGracefulClose(int code, const std::string& reason) {
 
 void WsCore::closeFrameWritten(int err) {
     if (err != 0) {
-        // The Close never got out: the handshake cannot complete cleanly, and the waiters stay for `ended`.
         if (!closedPosted_) {
             infoSet_ = true;
             closeCode_ = ws::kCloseAbnormal;
@@ -1065,8 +1044,7 @@ void WsCore::closeFrameWritten(int err) {
     finishIfDone();
 }
 
-// The client instead waits for the server's FIN (portEof), bounded by the
-// close-handshake deadline.
+// A client instead waits for the server to end the transport (`portEof`), bounded by the closing-handshake deadline.
 void WsCore::finishIfDone() {
     if (!closeWritten_ || !closeReceived_ || failed_) return;
     postClosed();
@@ -1121,8 +1099,7 @@ void WsCore::ended(int err, const std::string& reason, bool) {
     writeClosed_ = true;
     failQueued(kSocketClosed);
     if (!closeWritten_ && (!closeOps_.empty() || !closeWaiters_.empty())) {
-        // Our Close never got out: its waiters complete anyway (`closeWritten_` stays false, so a later
-        // `writeClose` fails ECANCELED as after any abnormal end).
+        // `closeWritten_` stays false: our Close was not written.
         std::vector<uint64_t> ops;
         ops.swap(closeOps_);
         for (uint64_t t : ops) postOpDone(t);
@@ -1271,7 +1248,7 @@ void WsCore::portTimer(int timerId) {
         }
         for (const Ping& p : expired) postPing(p.token, false, 0, "ETIMEDOUT", "ping ETIMEDOUT");
         if (hbPingSent_ && hbDeadline_ > 0 && hbDeadline_ <= t) {
-            if (rxBytes_ > rxAtPing_) {   // any byte received counts as alive
+            if (rxBytes_ > rxAtPing_) {   // any byte counts, not only the pong
                 hbPingSent_ = false;
                 hbDeadline_ = 0;
                 armHeartbeat(std::max(t, lastRxMs_ + cfg_.heartbeatInterval));
@@ -1284,8 +1261,7 @@ void WsCore::portTimer(int timerId) {
         return;
     }
     case Conn::kTimerCloseHandshake:
-        // The close handshake, or the client's wait for the server's FIN,
-        // took too long.
+        // The closing handshake took too long, or `Closed` was posted before and the transport is not gone yet.
         ended(ETIMEDOUT, kSocketClosed, true);
         if (port_ && !transportGone_) port_->portAbort();
         return;
@@ -1295,7 +1271,7 @@ void WsCore::portTimer(int timerId) {
 }
 
 // ---------------------------------------------------------------------------
-// WsProtocol (the core over a Conn)
+// WsProtocol
 // ---------------------------------------------------------------------------
 
 WsProtocol::~WsProtocol() { core_->detachPort(this); }

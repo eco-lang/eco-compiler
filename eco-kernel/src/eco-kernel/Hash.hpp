@@ -1,34 +1,31 @@
-//===- Hash.hpp - Native string hashing for Elm-side hash tables ---------===//
+//===- Hash.hpp - Hashes of Strings, of bytes and of the executable -------===//
 //
-// Hashing a String in Elm costs one closure call per character, so this
-// component computes the two String hashes the Elm side uses in a native loop
-// that does not allocate.
+// Hashing a String in Elm means folding a function over its characters, which is a lot of work for a hash that a table
+// needs at every lookup. This component does it in a C++ loop. It has two hashes of a String that give an Int, and a
+// 128-bit content hash of a run of bytes, for naming or checking contents, which it can also take of the running
+// executable's file.
 //
-// `Data.HashMap` keys its buckets on an Int the caller supplies, and callers
-// that key on names hash a String on every probe. The narrow hash returns
-// exactly what its JS twin returns. Its pure-Elm twin agrees for every seed
-// and a string with no surrogate code units. The twins live
-// outside this file and are kept in step by hand. The wide hash's JS twin
-// computes a different value.
+// The two String hashes run over the String's UTF-16 code units and differ in width.
 //
-// There are two hashes, and the difference between them is width.
-//
-// The *narrow* hash is in [0, 2^26) for every seed, so that two of
-// them can be packed into one Int as `a * 2^26 + b` without leaving the range
-// both a native i64 and a JS double represent exactly. It is
+// The *narrow* hash is in [0, 2^26) for every seed, so that two of them can be packed into one Int as `a * 2^26 + b`
+// and stay below 2^52, where a native Int and a JS double are both exact. It is
 //
 //     h_0     = seed mod 2^26
-//     h_{i+1} = (h_i * 33 + (c_i mod 2^26) + 7) mod 2^26
+//     h_{i+1} = (h_i * 33 + c_i + 7) mod 2^26
 //
-// over the UTF-16 code units c_i, with `mod` as Elm's `modBy` (never negative;
-// the seed is reduced as `((seed % 2^26) + 2^26) % 2^26`).
+// over the code units c_i, with `mod` as Elm's `modBy`, whose result is never negative here.
 //
-// The *wide* hash is 64-bit FNV-1a over the same code units. It is for callers
-// that use the hash only as a bucket key, where any i64 is acceptable and more
-// bits mean fewer collisions.
+// The *wide* hash uses all 64 bits of an Int, which makes collisions less likely. It is for choosing a bucket in a
+// table, where any Int will do.
 //
-// Both read the string through `Elm::StringOps` and never allocate, so the
-// pointer they are given stays valid for the whole call.
+// Eco programs that run on JavaScript or the JVM do not call this code but a twin of it (`Eco/Kernel/Hash.js`,
+// `eco.kernel.eco.Hash`), kept in step by hand. The narrow hash and the hash of bytes are the same on all three, for
+// a seed that a JS number holds exactly. The wide hash is not: each of the three computes it differently, so a wide
+// hash must not be stored for, or compared with, another host. The hash of the executable is always empty in the
+// twins.
+//
+// Nothing here allocates on the Elm heap, so on the thread that runs Elm code a call starts no collection, and the
+// addresses passed in stay valid throughout it.
 //
 //===----------------------------------------------------------------------===//
 
@@ -42,38 +39,40 @@ namespace Eco {
 namespace Kernel {
 namespace Hash {
 
-/// Returns the narrow hash of `str` from `seed`: the formula in the file
-/// comment, applied to each UTF-16 code unit of `str` in order.
+/// Returns the narrow hash of `str` from `seed`: the formula in the file comment, applied to each UTF-16 code unit of
+/// `str` in order. The result is in [0, 2^26) for every `seed`, negative ones included.
 ///
-/// `str` is the resolved address of an Elm String, or null for the empty
-/// string, which hashes to `seed mod 2^26`. It is only read, and only during
-/// the call. The result is in [0, 2^26) for every `seed`, negative ones
-/// included.
-///
-/// Callers that pack two hashes into one Int rely on the narrow range, so this
-/// function must not be widened.
+/// `str` is the resolved address of an Elm String of any form, or null for the empty String, which hashes to
+/// `seed mod 2^26`. It is only read, and only during the call.
 int64_t stringWithSeed(void* str, int64_t seed);
 
-/// Returns the wide hash of `str` from `seed`: 64-bit FNV-1a over the UTF-16
-/// code units of `str`, starting from the FNV offset basis XOR `seed`.
+/// Returns the wide hash of `str` from `seed`. The 64 bits are reinterpreted as a signed Int, so it may be negative.
 ///
-/// `str` is as for `stringWithSeed`; null hashes to the starting value. The
-/// result is the 64-bit hash reinterpreted as a signed Int, so it may be
-/// negative.
+/// It takes the step of 64-bit FNV-1a, an XOR and then a multiplication by the FNV prime, once for each UTF-16 code
+/// unit of `str`. It is not standard FNV-1a, which steps over bytes and starts from 14695981039346656037: the state
+/// here starts as 1469598103934665603 XOR `seed`.
+///
+/// `str` is as for `stringWithSeed`; null hashes to the starting state.
 int64_t string64(void* str, int64_t seed);
 
-/// Returns the 128-bit content hash of the `len` bytes at `data` (null when `len` is 0), as 32
-/// lowercase hex digits: MurmurHash3_x86_128 with seed 0, its four 32-bit lanes h1..h4 each
-/// written as 8 digits, most significant first. It is the hash of the incremental front end's
-/// fragments and slices (plans/incremental-front-end-04-mlir-fragment-cache.md, D4). It uses
-/// only 32-bit arithmetic, so its JS twin (Eco/Kernel/Hash.js) computes the same digits.
+/// Writes the 128-bit content hash of the `len` bytes at `data` to `out`, as 32 lowercase hex digits with no
+/// terminating null character.
+///
+/// The hash is MurmurHash3_x86_128 with seed 0. Its four 32-bit lanes are written in order, h1 to h4, each as 8 digits
+/// with the most significant first. It needs only 32-bit arithmetic, which is what lets JavaScript compute the same
+/// digits. It is not a cryptographic hash. `data` may be null when `len` is 0.
 void bytes128Hex(const uint8_t* data, uint64_t len, char out[32]);
 
-/// Returns `bytes128Hex` of the file of the running executable, as 32 hex digits, computed once per
-/// process; empty when the executable cannot be read. It is the compiler's build id in the stamp of
-/// the incremental front end's cache keys (plans/incremental-front-end-04-mlir-fragment-cache.md,
-/// "The reuse check"): a fix in the runtime or the encoder changes the binary without changing the
-/// compiler's sources, so a hash of the sources would not do.
+/// Returns the `bytes128Hex` digits of the file at the running executable's path, or the empty string if that path
+/// cannot be found or the file cannot be read.
+///
+/// It can serve as a build id. A change in the C++ runtime can change the executable without changing any Elm source,
+/// and a hash of the sources would miss it. When a JIT host runs an Elm program, the executable is the host.
+///
+/// The result is computed once, by reading the whole file into memory. Once a call has returned, later calls return
+/// the same string, whatever has happened to the file since. The function may be called from any thread, and a call
+/// made while another is computing the result waits for it. The reference is valid until the process's static objects
+/// are destroyed at exit.
 const std::string& executableHashHex();
 
 } // namespace Hash

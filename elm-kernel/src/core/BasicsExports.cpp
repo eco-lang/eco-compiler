@@ -1,4 +1,5 @@
-//===- BasicsExports.cpp - C-linkage exports for Basics module -------------===//
+// Defines the entry points that `KernelExports.h` declares for `Basics`. Most call a function from `Basics.hpp`. For
+// `add`, `sub`, `mul` and `pow`, the Int variants call one from `IntArith.hpp`, and the Float variants compute here.
 
 #include "../KernelExports.h"
 #include "../ExportHelpers.hpp"
@@ -47,48 +48,41 @@ double Elm_Kernel_Basics_log(double x) {
     return Basics::log(x);
 }
 
-// `add`, `sub`, `mul` and `pow` come in three forms: an `_Int` variant on raw `int64_t`, a `_Float`
-// variant on raw `double`, and a boxed form on two `HPtr` words that each refer to a heap `ElmInt` or
-// `ElmFloat`. The boxed form reads the tag of `a` only, calls the matching typed variant on the two
-// unboxed values, and allocates the boxed result after both values have been read, so nothing is
-// held across that allocation.
+// The helpers below serve the boxed forms of `add`, `sub`, `mul` and `pow`, whose operands and result are words that
+// refer to a heap `ElmInt` or `ElmFloat`. Allocating the result is a GC point, after which an unrooted operand may be
+// stale. Each boxed form reads both numbers out before it allocates, so it has nothing to root.
 //
-// The typed Int variants wrap modulo 2^64 on overflow (they compute in `uint64_t`). Their bodies are
-// `Elm::ecoIntAdd`, `ecoIntSub`, `ecoIntMul` and `ecoIntPow` (runtime allocator/IntArith.hpp).
+// Making the result aborts the process where `BoxPolicy.hpp` forbids primitive boxes.
 
 namespace {
 
 /// Returns the heap tag of the object `p` refers to.
 ///
-/// `p` must refer to a heap object. An Int or Float is never an embedded constant, so a boxed number
-/// always qualifies; an embedded constant would be dereferenced as an address.
+/// `p` must refer to a heap object, as the word of a boxed Int or Float does. An embedded constant has no object, and
+/// its null address would be read.
 static inline Elm::Tag tagOfBoxed(HPtr p) {
     void* obj = Elm::Kernel::Export::toPtr(p.toBits());
     return Elm::alloc::getTag(obj);
 }
 
-/// Returns the value of the heap `ElmInt` that `p` refers to. The tag is not checked.
+/// Returns the value of the `ElmInt` that `p` refers to. `p` must refer to one: the tag is not checked.
 static inline int64_t intOfBoxed(HPtr p) {
     void* obj = Elm::Kernel::Export::toPtr(p.toBits());
     return static_cast<Elm::ElmInt*>(obj)->value;
 }
 
-/// Returns the value of the heap `ElmFloat` that `p` refers to. The tag is not checked.
+/// Returns the value of the `ElmFloat` that `p` refers to. `p` must refer to one: the tag is not checked.
 static inline double floatOfBoxed(HPtr p) {
     void* obj = Elm::Kernel::Export::toPtr(p.toBits());
     return static_cast<Elm::ElmFloat*>(obj)->value;
 }
 
-/// Allocates a heap `ElmInt` holding `v` and returns its word. The allocation is a GC point.
-// REP_BOX_002 (plans/primitive-boxing-zero.md §6): the untyped `number` roots, which code generation never selects:
-// after monomorphization `number` is Int or Float, and KernelAbi picks add_Int, add_Float and their kin. No program
-// reaches this now (the corpus and self-build censuses count 0); with ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here
-// aborts.
+/// Allocates an `ElmInt` holding `v` and returns its word. This is a GC point, and aborts where boxes are forbidden.
 static inline HPtr boxInt(int64_t v) {
     return HPtr::fromBits(Elm::Kernel::Export::encode(Elm::alloc::allocInt(v)));
 }
 
-/// Allocates a heap `ElmFloat` holding `v` and returns its word. The allocation is a GC point.
+/// Allocates an `ElmFloat` holding `v` and returns its word. This is a GC point, and aborts where boxes are forbidden.
 static inline HPtr boxFloat(double v) {
     return HPtr::fromBits(Elm::Kernel::Export::encode(Elm::alloc::allocFloat(v)));
 }
@@ -147,7 +141,6 @@ double Elm_Kernel_Basics_mul_Float(double a, double b) {
     return a * b;
 }
 
-// A negative exponent gives 0. Otherwise this is exponentiation by squaring, wrapped modulo 2^64.
 int64_t Elm_Kernel_Basics_pow_Int(int64_t base, int64_t exp) {
     return Elm::ecoIntPow(base, exp);
 }

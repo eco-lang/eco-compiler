@@ -1,17 +1,69 @@
 //===- ClassFileTest.cpp - Tests of the JVM class-file and jar writer -------===//
 //
-// Writes classes exercising every CodeBuilder emit function, runs each on the
-// pinned JDK with -Xverify:all and compares its standard output with the
-// expected text, and runs `javap -v` on every class file (it must parse, show
-// major version 71, and show the instruction forms the test is about: wide,
-// goto_w, ldc_w, ldc2_w, tableswitch, lookupswitch, full_frame). Then writes
-// jars and runs them with `java -cp` and `java -jar`, checks they are byte-for-
-// byte reproducible and that JarInputStream accepts every entry's CRC, and
-// checks the writer's documented errors (negative tests, no JVM needed).
+// The class writer, the method builder and the jar writer of the JVM backend
+// produce binary files for a JVM to read. A wrong opcode, constant, stack-map
+// frame or header would go unnoticed until a JVM refused the file or ran it
+// wrongly. Most of these tests therefore write class files or jars, run them on
+// a real JDK, and compare what the programs print with what they should print.
+//
+// Most tests build one class, named after the test (`T01Arith` to `T12BadFrame`),
+// whose `main` prints a value for each thing under test. `Printer` emits the
+// print calls and collects the expected text beside them. `runClass` runs the
+// class with -Xverify:all, so that the JVM verifies the stack-map frames, and
+// checks the exit code and standard output. `javap` runs the JDK's disassembler
+// on the class file and checks that it succeeds, that the major version is 71,
+// and that given strings occur somewhere in its output. Those strings show that
+// an instruction form is present in the class, not where. `javap` is run on the
+// classes T01 to T11 only.
+//
+// What the tests check:
+//
+//   T01        the printed result of every arithmetic, conversion and comparison
+//              instruction, on one or a few operands each.
+//   T02        int, long, float, double, null, string, class and method-type
+//              constants, all but null also after the pool has passed index 255.
+//   T03        reading and writing locals in slots below and above 255, the zero
+//              or null a local starts with, the forms of iinc, and a loop, with
+//              both frame encodings in a method of 300 locals.
+//   T04        all conditional branches, over short distances and over more than
+//              32 KB.
+//   T05        tableswitch and lookupswitch at all four alignments and over more
+//              than 32 KB, and which of the two `intSwitch` chooses in two cases.
+//   T06        method handles of four kinds.
+//   T07        static fields and a class initialiser, and the error for a
+//              duplicate field.
+//   T08        constructors, one with a branch before the call of `super()`,
+//              instance fields, virtual, special and interface calls, type tests and
+//              the stack shuffles.
+//   T09        creating, writing and reading arrays of references and of each
+//              primitive type.
+//   T10        an uncaught exception.
+//   T11        loops, one starting at the first instruction of its method and one
+//              whose label is bound in unreachable code.
+//   T12        that the JVM does reject a class with a wrong frame when it is run
+//              in the way the other tests run theirs.
+//   Jars       the CRC-32, the manifest's format, that two writers filled in the
+//              same way give the same bytes, running from the jar and from the
+//              unpacked directory, reading the jar with `JarInputStream`, and
+//              refused entries.
+//   Negative   the errors of the pool, the builder and the descriptor parsers, and
+//              the conversion to modified UTF-8. No JVM is run.
+//   Determinism  that building one small class twice gives the same bytes.
+//
+// Among what is not tested: a branch whose offset is exactly at the 16-bit limit,
+// that `FrameEncoding::Full` writes every frame in full, methods that return a
+// float or a double, `invokeSpecial` of anything but a constructor, static calls
+// to interface methods, `readStoredJar`, writing a jar with the most entries
+// allowed, that a jar's bytes do not depend on the order of adding, and a failed
+// write.
 //
 // Usage: eco-jvm-classfile-test --java J --javac C --javap P --src DIR --out DIR
-// (target jvm-classfile-test passes the pinned JDK's tools). Exit status 0
-// iff every check passed.
+//
+// The first three are the JDK's tools, --src is the directory of `ZipCheck.java`,
+// and --out receives the classes, the jar and the tools' output, which are left
+// there. The target `jvm-classfile-test` passes the pinned JDK. The program needs
+// a POSIX shell. The exit status is 0 if every check passed, 1 if one failed and
+// 2 if an option is missing.
 //
 //===----------------------------------------------------------------------===//
 
@@ -38,14 +90,20 @@ namespace {
 
 // ========== Harness ==========
 
+/// The command-line options. `java`, `javac` and `javap` are the paths of the tools, `src` is the directory of
+/// `ZipCheck.java`, and `out` is the directory all output goes to.
 struct Config {
     std::string java, javac, javap, src, out;
 };
 
+/// The options of this run, which `main` fills in before the first test.
 Config cfg;
+/// The number of checks that have passed so far.
 int passed = 0;
+/// The number of checks that have failed so far. The exit status depends on it.
 int failed = 0;
 
+/// Counts a check as passed or failed and prints a line with its name. `detail` is printed only for a failure.
 void check(bool ok, const std::string &name, const std::string &detail = "") {
     if (ok) {
         passed++;
@@ -60,6 +118,7 @@ void check(bool ok, const std::string &name, const std::string &detail = "") {
     std::fflush(stdout);
 }
 
+/// Returns `s` in single quotes, as one word for a POSIX shell.
 std::string quote(const std::string &s) {
     std::string r = "'";
     for (char c : s) {
@@ -72,12 +131,13 @@ std::string quote(const std::string &s) {
     return r + "'";
 }
 
+/// The outcome of a shell command.
 struct RunResult {
-    int exit_code = -1;
-    std::string out;
+    int exit_code = -1; ///< -1 if the shell could not be started or did not exit normally.
+    std::string out;    ///< What it wrote to standard output.
 };
 
-// Runs a shell command, capturing standard output (standard error is redirected by the caller).
+/// Runs a shell command and waits for it. Its standard error is not captured, so `cmd` must redirect it if it matters.
 RunResult run(const std::string &cmd) {
     RunResult r;
     FILE *p = popen(cmd.c_str(), "r");
@@ -94,6 +154,7 @@ RunResult run(const std::string &cmd) {
     return r;
 }
 
+/// Returns the contents of a file, or an empty string if it cannot be opened.
 std::string readFile(const std::string &path) {
     std::ifstream f(path, std::ios::binary);
     std::stringstream ss;
@@ -101,9 +162,13 @@ std::string readFile(const std::string &path) {
     return ss.str();
 }
 
+/// Returns the directory that the test classes are written to and run from.
 std::string classesDir() { return cfg.out + "/classes"; }
 
-// Serializes a class into classes/<name>.class; returns false (and records a failure) on error.
+/// Finishes the class and writes it below `classesDir()`. Returns whether that worked, and records a failed check if
+/// not.
+///
+/// If `bytes_out` is not null, the bytes of the class are stored there on success. On failure it is left alone.
 bool save(ClassWriter &cw, std::vector<u8> *bytes_out = nullptr) {
     auto bytes = cw.finish();
     if (!bytes) {
@@ -121,7 +186,8 @@ bool save(ClassWriter &cw, std::vector<u8> *bytes_out = nullptr) {
     return true;
 }
 
-// Finishes a method into its class; records a failure on error.
+/// Finishes the method `cb` and adds it to `cw`, which must be the class `cb` was made for. Returns whether that
+/// worked, and records a failed check if not.
 bool addTo(ClassWriter &cw, CodeBuilder &cb) {
     auto m = cb.finish();
     if (!m) {
@@ -136,6 +202,8 @@ bool addTo(ClassWriter &cw, CodeBuilder &cb) {
     return true;
 }
 
+/// Describes where `got` first differs from `want`: the byte offset, and the line at that place in each. The line
+/// begins where the line of `want` does. The two strings should differ.
 std::string firstDiff(const std::string &want, const std::string &got) {
     size_t i = 0;
     while (i < want.size() && i < got.size() && want[i] == got[i]) {
@@ -151,7 +219,13 @@ std::string firstDiff(const std::string &want, const std::string &got) {
            "\", got \"" + (line_start <= got.size() ? lineAt(got, line_start) : "") + "\"";
 }
 
-// Runs `java -Xverify:all -cp <cp> <main>` and compares standard output (and the exit code).
+/// Runs `java` and records one check: that it exits with `expected_exit`, prints exactly `expected` to standard output
+/// and, unless `stderr_must_contain` is empty, writes that text to standard error. Other output on standard error is
+/// not a failure.
+///
+/// `cp_args` is the end of the command line, quoted for the shell: the class path, the main class and any arguments, or
+/// `-jar` and a jar. `name` names the check and the file in the output directory that keeps standard error. All classes
+/// are verified, only the first-tier JIT compiler is used, and standard output is UTF-8.
 void runJava(const std::string &name, const std::string &cp_args, const std::string &expected,
              int expected_exit = 0, const std::string &stderr_must_contain = "") {
     std::string err = cfg.out + "/" + name + ".stderr";
@@ -172,13 +246,18 @@ void runJava(const std::string &name, const std::string &cp_args, const std::str
     check(ok, "run " + name, detail);
 }
 
+/// Runs the `main` of the class `cls` from `classesDir()`, with the checks of `runJava`. `cls` is a name without a
+/// package.
 void runClass(const std::string &cls, const std::string &expected, int expected_exit = 0,
               const std::string &stderr_must_contain = "") {
     runJava(cls, "-cp " + quote(classesDir()) + " " + cls, expected, expected_exit, stderr_must_contain);
 }
 
-// Runs javap -v -p -c on a class file; it must succeed, show major version 71 and contain each
-// of `needles`.
+/// Disassembles the class `cls` from `classesDir()` and records one check: that `javap` succeeds without writing
+/// "Error" to standard error, and that its output shows major version 71 and contains each of `needles`.
+///
+/// The needles are searched for in the output for the whole class. The output is kept in `<cls>.javap` in the output
+/// directory.
 void javap(const std::string &cls, const std::vector<std::string> &needles = {}) {
     std::string path = classesDir() + "/" + cls + ".class";
     std::string err = cfg.out + "/" + std::string(std::filesystem::path(cls).filename()) + ".javap.stderr";
@@ -201,9 +280,13 @@ void javap(const std::string &cls, const std::vector<std::string> &needles = {})
 
 // ========== Emission helpers ==========
 
+/// The descriptor of a Java `main` method, `void main(String[])`.
 constexpr const char *MainDesc = "([Ljava/lang/String;)V";
+/// The access flags of `main` and of most other methods that the tests build.
 constexpr u16 PublicStatic = Acc::Public | Acc::Static;
 
+/// Returns the descriptor of the `PrintStream.println` overload that prints a value of type `t`, which must not be
+/// `Void`. References go to the overload for `Object`. The pointer refers to a string literal, so it stays valid.
 const char *printDesc(JType t) {
     switch (t) {
     case JType::Int:
@@ -219,20 +302,22 @@ const char *printDesc(JType t) {
     }
 }
 
-/**
- * A method that prints values, collecting the output it should produce.
- */
+/// A helper that emits print calls into a method and collects the output they should produce.
 struct Printer {
-    CodeBuilder &cb;
-    std::string expected;
+    CodeBuilder &cb;      ///< The method being built. The caller owns it, and it must outlive this.
+    std::string expected; ///< What the calls emitted so far should print.
 
-    // Prints the value `push` leaves on the stack (of type t); expects `want`.
+    /// Emits code that prints one value on a line of its own, and adds `want` and a newline to `expected`.
+    ///
+    /// `push` is called once, during this call, and must emit code that leaves one value of type `t` on the operand
+    /// stack. A `PrintStream` lies below it, so the code must not bind a label or branch.
     void print(JType t, const std::function<void()> &push, const std::string &want) {
         cb.getStatic("java/lang/System", "out", "Ljava/io/PrintStream;");
         push();
         cb.invokeVirtual("java/io/PrintStream", "println", printDesc(t));
         expected += want + "\n";
     }
+    /// Emits code that prints the string `s`, and expects `s`.
     void text(const std::string &s) {
         print(JType::Ref, [&] { cb.ldcString(s); }, s);
     }
@@ -240,6 +325,11 @@ struct Printer {
 
 // ========== T01: arithmetic, conversions, comparisons ==========
 
+/// Runs every arithmetic, conversion and comparison instruction of `Op`, and nop, and checks the printed results.
+///
+/// The operands include negative ones for integer division, remainder and the right shifts, an int shift by more than
+/// 31, conversions that saturate or cut off bits, and NaN for the float and double comparisons. Of those four
+/// comparison instructions, only dcmpl is also run on ordinary numbers. `javap` must show the source file name.
 void testArith() {
     ClassWriter cw("T01Arith");
     cw.setSourceFile("T01Arith.elm");
@@ -324,6 +414,11 @@ void testArith() {
 
 // ========== T02: constants and ldc / ldc_w / ldc2_w selection ==========
 
+/// Checks that constants arrive in the JVM with the right value.
+///
+/// The ints and longs include values at the borders between the instruction forms, the floats and doubles include -0.0
+/// and the doubles NaN, and the strings include U+0000 and a character above U+FFFF. A second group is loaded after the
+/// pool has grown past index 255. `javap` must show both ldc and ldc_w, and the other forms listed.
 void testConstants() {
     ClassWriter cw("T02Consts");
     CodeBuilder cb(cw, PublicStatic, "main", MainDesc);
@@ -350,7 +445,7 @@ void testConstants() {
     p.print(JType::Ref, [&] { cb.aconstNull(); }, "null");
     p.text("hello");
     p.text("h\xC3\xA9llo \xF0\x9F\x98\x80"); // "héllo 😀"
-    // "a\0b": modified UTF-8 encodes U+0000 as C0 80; Java sees three chars, the middle one 0.
+    // Modified UTF-8 encodes U+0000 as C0 80. Java must see three chars, the middle one 0.
     std::string nul("a\0b", 3);
     p.print(JType::Int, [&] { cb.ldcString(nul); cb.invokeVirtual("java/lang/String", "length", "()I"); }, "3");
     p.print(JType::Int, [&] {
@@ -358,7 +453,7 @@ void testConstants() {
         cb.iconst(1);
         cb.invokeVirtual("java/lang/String", "charAt", "(I)C");
     }, "0");
-    // A supplementary character is a surrogate pair: length 2, code point 0x1F600.
+    // A character above U+FFFF is a surrogate pair in Java, so its length is 2. The code point is 0x1F600.
     p.print(JType::Int, [&] {
         cb.ldcString("\xF0\x9F\x98\x80");
         cb.invokeVirtual("java/lang/String", "length", "()I");
@@ -377,7 +472,7 @@ void testConstants() {
         cb.invokeVirtual("java/lang/Class", "getName", "()Ljava/lang/String;");
     }, "[J");
     p.print(JType::Ref, [&] { cb.ldcMethodType("([Ljava/lang/Object;)Ljava/lang/Object;"); }, "(Object[])Object");
-    // Push the pool past index 255: later single-slot constants need ldc_w.
+    // Moves the pool past index 255. A new constant that is not a long or a double then needs ldc_w.
     for (int i = 0; i < 300; i++) {
         (void)cw.pool().utf8("filler" + std::to_string(i));
     }
@@ -401,8 +496,13 @@ void testConstants() {
 
 // ========== T03: many typed locals, wide forms, uniform frames ==========
 
-// static void locals(): 300 locals (int, long, double, reference, float, cycling) so longs and
-// doubles sit beyond slot 255; a loop with branches makes frames listing all of them.
+/// Adds to `cw` the method `static void <name>()`, which declares 300 locals and prints some of them, and appends the
+/// output it should produce to `expected`.
+///
+/// The types cycle through int, long, double, reference and float, so there is a local of each type beyond slot 255.
+/// The method reads such locals after storing to them, and all but the int before that too. It uses iinc in each of its
+/// forms, and runs a loop with an if/else inside, so frames at several labels describe all 300 locals. `enc` is how
+/// those frames are written.
 void buildLocals(ClassWriter &cw, const char *name, FrameEncoding enc, std::string &expected) {
     CodeBuilder cb(cw, PublicStatic, name, "()V", enc);
     Printer p{cb, ""};
@@ -422,15 +522,14 @@ void buildLocals(ClassWriter &cw, const char *name, FrameEncoding enc, std::stri
             if (!hi_float.valid() && l.type == JType::Float) hi_float = l;
         }
     }
-    Local lo_int = ls[0];   // slot 0
-    Local lo_long = ls[1];  // slots 1-2
-    Local mid_int = ls[5];  // a slot in 4..255
-    // Default values from the prologue.
+    Local lo_int = ls[0];   // Slot 0.
+    Local lo_long = ls[1];  // Slots 1 and 2.
+    Local mid_int = ls[5];  // Slot 7: too high for a one-byte form, low enough not to need wide.
+    // Nothing has been stored yet, so these are the values the prologue gives.
     p.print(JType::Long, [&] { cb.load(hi_long); }, "0");
     p.print(JType::Double, [&] { cb.load(hi_double); }, "0.0");
     p.print(JType::Ref, [&] { cb.load(hi_ref); }, "null");
     p.print(JType::Float, [&] { cb.load(hi_float); }, "0.0");
-    // Stores and loads in every form.
     cb.lconst(1234567890123LL);
     cb.store(hi_long);
     p.print(JType::Long, [&] { cb.load(hi_long); }, "1234567890123");
@@ -445,21 +544,20 @@ void buildLocals(ClassWriter &cw, const char *name, FrameEncoding enc, std::stri
     p.print(JType::Float, [&] { cb.load(hi_float); }, "0.5");
     cb.iconst(10);
     cb.store(hi_int);
-    cb.iinc(hi_int, 5);          // wide iinc (slot)
-    cb.iinc(hi_int, 1000);       // wide iinc (slot and delta)
+    cb.iinc(hi_int, 5);          // Wide because of the slot.
+    cb.iinc(hi_int, 1000);       // Wide because of the slot and the delta.
     p.print(JType::Int, [&] { cb.load(hi_int); }, "1015");
     cb.iconst(1);
     cb.store(lo_int);
-    cb.iinc(lo_int, 1000);       // wide iinc (delta)
-    cb.iinc(lo_int, 100000);     // load/add/store fallback
-    cb.iinc(lo_int, -1);         // plain iinc
+    cb.iinc(lo_int, 1000);       // Wide because of the delta.
+    cb.iinc(lo_int, 100000);     // Too large for iinc: a load, an add and a store.
+    cb.iinc(lo_int, -1);         // The short form.
     p.print(JType::Int, [&] { cb.load(lo_int); }, "101000");
     cb.lconst(7);
     cb.store(lo_long);
     cb.iconst(3);
     cb.store(mid_int);
-    // Loop: for (mid = 3; mid != 0; mid--) { hi_long += lo_long; hi_double += 1.0 } with an
-    // if/else inside, so frames at several labels (each listing all 300 locals).
+    // for (; mid != 0; mid--) { hi_long += lo_long; hi_double += mid is odd ? 10.0 : 1.0; }
     Label top = cb.newLabel(), done = cb.newLabel(), odd = cb.newLabel(), join = cb.newLabel();
     cb.bind(top);
     cb.load(mid_int);
@@ -493,6 +591,10 @@ void buildLocals(ClassWriter &cw, const char *name, FrameEncoding enc, std::stri
     addTo(cw, cb);
 }
 
+/// Runs the method of `buildLocals` with each frame encoding.
+///
+/// `javap` must show wide instructions, a full frame and a frame of the form "same". The first compact frame is a full
+/// one too, so this does not show that `FrameEncoding::Full` writes all frames in full.
 void testLocals() {
     ClassWriter cw("T03Locals");
     std::string expected;
@@ -504,7 +606,7 @@ void testLocals() {
     cb.returnValue();
     if (addTo(cw, cb) && save(cw)) {
         runClass("T03Locals", expected);
-        // javap spells wide-prefixed instructions <op>_w.
+        // javap writes an instruction with the wide prefix as <op>_w.
         javap("T03Locals", {"lload_w", "dload_w", "astore_w", "fload_w", "iinc_w", "lload_1",
                             "frame_type = 255 /* full_frame */", "/* same */", "StackMapTable"});
     }
@@ -512,14 +614,17 @@ void testLocals() {
 
 // ========== T04: branches, short and relaxed beyond 32 KB ==========
 
-// static int conds(int x, int y, Object o, Object q): bit k set iff condition k holds. Every
-// condition branches forward to a block after `filler` bytes of nops, which sets the bit and
-// jumps back; with filler > 32 KB every branch is relaxed (inverted conditional + goto_w, and
-// goto_w backwards), and a goto_w skips the (unreachable) filler.
+/// Adds to `cw` the method `static int <name>(int x, int y, Object o, Object q)`, which returns a number whose bit k is
+/// set if condition k holds. `condsExpected` lists the conditions in order.
+///
+/// Each condition branches forward to a block that sets its bit and jumps back. `filler` nops, which nothing reaches,
+/// lie between the conditions and the blocks. If `filler` is more than 32,767, every branch in the method has to be
+/// relaxed: a conditional branch becomes the opposite condition over a goto_w, and a goto becomes a goto_w.
 void buildConds(ClassWriter &cw, const char *name, u32 filler) {
     CodeBuilder cb(cw, PublicStatic, name, "(IILjava/lang/Object;Ljava/lang/Object;)I");
     Local x = cb.param(0), y = cb.param(1), o = cb.param(2), q = cb.param(3);
     Local r = cb.newLocal(JType::Int);
+    // One condition: what emits its branch, the block that sets its bit, and where that block jumps back to.
     struct Test {
         std::function<void(Label)> branch;
         Label target, back;
@@ -553,7 +658,7 @@ void buildConds(ClassWriter &cw, const char *name, u32 filler) {
     Label exit = cb.newLabel();
     cb.goTo(exit);
     for (u32 i = 0; i < filler; i++) {
-        cb.op(Op::Nop); // Unreachable: the builder gives it a frame.
+        cb.op(Op::Nop); // Unreachable, so the builder gives the first one a frame.
     }
     cb.iconst(0);
     cb.returnValue();
@@ -571,6 +676,8 @@ void buildConds(ClassWriter &cw, const char *name, u32 filler) {
     addTo(cw, cb);
 }
 
+/// Returns what a method of `buildConds` should return for `x` and `y`. `same` says whether `o` and `q` are the same
+/// object, and `o_null` whether `o` is null.
 int condsExpected(int x, int y, bool same, bool o_null) {
     bool c[16] = {x == 0, x != 0, x < 0,  x >= 0, x > 0,  x <= 0, x == y,   x != y,
                   x < y,  x >= y, x > y,  x <= y, same,   !same,  o_null,   !o_null};
@@ -581,6 +688,9 @@ int condsExpected(int x, int y, bool same, bool o_null) {
     return r;
 }
 
+/// Runs the 16 conditions of `buildConds` with short branches and with branches over more than 32 KB.
+///
+/// Among the four rows of inputs, each condition is true at least once and false at least once.
 void testBranches() {
     ClassWriter cw("T04Branch");
     buildConds(cw, "near", 0);
@@ -589,7 +699,7 @@ void testBranches() {
     Printer p{cb, ""};
     struct In {
         int x, y;
-        int o; // 0: null, 1: "a", 2: "b"
+        int o; // 0 is null, 1 is "a" and 2 is "b". The same for `q`.
         int q;
     };
     for (In in : {In{0, 0, 0, 0}, In{-3, 5, 1, 1}, In{7, 7, 1, 2}, In{9, -2, 2, 0}}) {
@@ -621,7 +731,12 @@ void testBranches() {
 
 // ========== T05: tableswitch / lookupswitch padding ==========
 
-// static int <name>(int): `nops` nops, then a switch over `keys` returning 100 + index, default -1.
+/// Adds to `cw` the method `static int <name>(int)`, which switches over `keys` and returns 100 plus the position of
+/// the argument in `keys`, or -1 if it is not there.
+///
+/// `nops` nops in front of the switch move it, and so change its padding. `table` chooses a tableswitch, for which
+/// `keys` must be consecutive and ascending, over a lookupswitch. If `gap` is not 0, that many unreachable nops, and a
+/// return of -2, separate the switch from its targets.
 void buildSwitch(ClassWriter &cw, const std::string &name, int nops, bool table, const std::vector<i32> &keys,
                  u32 gap = 0) {
     CodeBuilder cb(cw, PublicStatic, name, "(I)I");
@@ -638,7 +753,7 @@ void buildSwitch(ClassWriter &cw, const std::string &name, int nops, bool table,
         cb.tableSwitch(keys.front(), targets, dflt);
     } else {
         std::vector<std::pair<i32, Label>> cases;
-        for (size_t i = keys.size(); i-- > 0;) { // Unsorted on purpose.
+        for (size_t i = keys.size(); i-- > 0;) { // In descending order, which the builder must sort.
             cases.emplace_back(keys[i], targets[i]);
         }
         cb.lookupSwitch(cases, dflt);
@@ -661,7 +776,8 @@ void buildSwitch(ClassWriter &cw, const std::string &name, int nops, bool table,
     addTo(cw, cb);
 }
 
-// static int auto(int): intSwitch with the given keys.
+/// Adds to `cw` the method `static int <name>(int)`, which returns what a method of `buildSwitch` does but uses
+/// `intSwitch`, so the builder chooses the instruction. Each target stores its result and goes on to a common return.
 void buildAutoSwitch(ClassWriter &cw, const std::string &name, const std::vector<i32> &keys) {
     CodeBuilder cb(cw, PublicStatic, name, "(I)I");
     Local r = cb.newLocal(JType::Int);
@@ -687,6 +803,11 @@ void buildAutoSwitch(ClassWriter &cw, const std::string &name, const std::vector
     addTo(cw, cb);
 }
 
+/// Runs switches with keys that are present and keys that are not.
+///
+/// A table and a lookup switch each appear behind 0 to 3 nops, which gives all four paddings, and once more than 32 KB
+/// away from their targets. `javap` must show that `intSwitch` chose a tableswitch for the keys 1, 2, 3 and 5 and a
+/// lookupswitch for 1, 1000 and 100000.
 void testSwitches() {
     ClassWriter cw("T05Switch");
     std::vector<i32> dense = {10, 11, 12, 13, 14};
@@ -738,6 +859,8 @@ void testSwitches() {
 
 // ========== T06: MethodHandle constant + invokeExact ==========
 
+/// Loads method handles as constants and calls through them: a static and a virtual method and a static field's getter
+/// with `invokeExact`, and an interface method with `invoke`. Also checks the type of the first handle.
 void testMethodHandle() {
     ClassWriter cw("T06Handle");
     {
@@ -772,18 +895,17 @@ void testMethodHandle() {
         cb.load(mh);
         cb.invokeVirtual("java/lang/invoke/MethodHandle", "type", "()Ljava/lang/invoke/MethodType;");
     }, "(Object[])Object");
-    // A virtual handle to String.length, through invoke (adapting the receiver type).
+    // `invokeExact` requires the call site to have the type of the handle, (String)int, exactly.
     p.print(JType::Int, [&] {
         cb.ldcMethodHandle(RefKind::InvokeVirtual, "java/lang/String", "length", "()I");
         cb.ldcString("four");
         cb.invokeVirtual("java/lang/invoke/MethodHandle", "invokeExact", "(Ljava/lang/String;)I");
     }, "4");
-    // A static-field getter handle.
     p.print(JType::Ref, [&] {
         cb.ldcMethodHandle(RefKind::GetStatic, "java/lang/Boolean", "TRUE", "Ljava/lang/Boolean;");
         cb.invokeVirtual("java/lang/invoke/MethodHandle", "invokeExact", "()Ljava/lang/Boolean;");
     }, "true");
-    // An interface method handle: CharSequence.length.
+    // The call site passes a String where the handle takes a CharSequence, so this needs `invoke`, which converts.
     p.print(JType::Int, [&] {
         cb.ldcMethodHandle(RefKind::InvokeInterface, "java/lang/CharSequence", "length", "()I");
         cb.ldcString("seven!!");
@@ -800,6 +922,9 @@ void testMethodHandle() {
 
 // ========== T07: static fields and <clinit> ==========
 
+/// Checks static fields of the types long, Object, double and boolean: that `main` sees the values the class
+/// initialiser stored in the first two, and reads back what it writes to the others and to the first. Adding a field
+/// twice must fail.
 void testStatics() {
     ClassWriter cw("T07Static");
     check(cw.addField(Acc::Private | Acc::Static, "counter", "J").ok(), "addField counter");
@@ -841,12 +966,19 @@ void testStatics() {
 
 // ========== T08: objects, constructors, invokespecial, stack shuffles ==========
 
+/// Runs constructors, instance fields, virtual, special and interface calls, `instanceOf`, `checkcast` and the stack
+/// shuffles.
+///
+/// The class has two constructors. One branches after calling `super()`, the other before it, where the frame gives the
+/// receiver as `uninitializedThis`; `javap` must show that frame. The class also implements `Runnable` and is called
+/// through it. `checkcast` is run only on a value that has the type.
 void testObjects() {
     ClassWriter cw("T08Objects", "java/lang/Object", Acc::Public | Acc::Super);
     cw.addInterface("java/lang/Runnable");
     check(cw.addField(Acc::Private | Acc::Final, "value", "J").ok(), "addField value");
     {
-        // T08Objects(long v) { super(); value = v < 0 ? 0 : v; }  -- frames with `this` initialised.
+        // T08Objects(long v) { super(); value = v < 0 ? 0 : v; }
+        // The branches come after super(), so `this` is initialised in the frames.
         CodeBuilder cb(cw, Acc::Public, "<init>", "(J)V");
         Local v = cb.param(0);
         Local t = cb.newLocal(JType::Long);
@@ -871,7 +1003,8 @@ void testObjects() {
         addTo(cw, cb);
     }
     {
-        // T08Objects(int k): a branch *before* super(): the frame has uninitializedThis.
+        // T08Objects(int k) { value = k == 0 ? 0 : 5; super(); }
+        // The branch comes before super(), so `this` is uninitialised in the frame.
         CodeBuilder cb(cw, Acc::Public, "<init>", "(I)V");
         Local w = cb.newLocal(JType::Long);
         Label skip = cb.newLabel();
@@ -882,7 +1015,7 @@ void testObjects() {
         cb.bind(skip);
         cb.load(cb.thisLocal());
         cb.load(w);
-        cb.putField("T08Objects", "value", "J"); // Own field before super(): allowed.
+        cb.putField("T08Objects", "value", "J"); // The JVM allows this before super() for a field of the class itself.
         cb.load(cb.thisLocal());
         cb.invokeSpecial("java/lang/Object", "<init>", "()V");
         cb.returnValue();
@@ -959,12 +1092,12 @@ void testObjects() {
     p.print(JType::Int, [&] { cb.iconst(3); cb.iconst(4); cb.swap(); cb.op(Op::ISub); }, "1");
     p.print(JType::Long, [&] { cb.lconst(5); cb.dup2(); cb.op(Op::LAdd); }, "10");
     p.print(JType::Int, [&] {
-        cb.iconst(3); cb.iconst(4); cb.dup2();  // 3 4 3 4
+        cb.iconst(3); cb.iconst(4); cb.dup2();  // The stack is 3 4 3 4.
         cb.op(Op::IAdd); cb.op(Op::IAdd); cb.op(Op::IAdd);
     }, "14");
     p.print(JType::Int, [&] {
-        cb.iconst(2); cb.iconst(10); cb.dupX1(); // 10 2 10
-        cb.op(Op::ISub); cb.op(Op::IAdd);        // 10 + (2 - 10)
+        cb.iconst(2); cb.iconst(10); cb.dupX1(); // The stack is 10 2 10.
+        cb.op(Op::ISub); cb.op(Op::IAdd);        // 10 + (2 - 10).
     }, "2");
     p.print(JType::Int, [&] {
         cb.iconst(1); cb.iconst(2); cb.pop2(); cb.lconst(7); cb.pop2(); cb.iconst(5); cb.pop(); cb.iconst(9);
@@ -980,6 +1113,10 @@ void testObjects() {
 
 // ========== T09: arrays ==========
 
+/// Creates arrays of references, longs and each other primitive type, and checks an element written and read back. For
+/// the first two it also checks the length and an element that was never written.
+///
+/// The values stored in the byte, char and short arrays do not fit, so the results show that they were cut to size.
 void testArrays() {
     ClassWriter cw("T09Arrays");
     CodeBuilder cb(cw, PublicStatic, "main", MainDesc);
@@ -1007,6 +1144,7 @@ void testArrays() {
     p.print(JType::Long, [&] { cb.load(longs); cb.iconst(3); cb.op(Op::LALoad); }, "99");
     p.print(JType::Long, [&] { cb.load(longs); cb.iconst(0); cb.op(Op::LALoad); }, "0");
     p.print(JType::Int, [&] { cb.load(longs); cb.op(Op::ArrayLength); }, "4");
+    // One element type: its instructions, the type `println` gets, the value to store and what reading it back prints.
     struct Prim {
         ArrayElem elem;
         Op store, load;
@@ -1027,6 +1165,8 @@ void testArrays() {
         cb.iconst(2);
         cb.newArray(pr.elem);
         cb.store(arr);
+        // `arr` is declared as an Object, but this method has no frames, so the verifier still knows the array's type
+        // and the later load needs no cast. The cast here only exercises checkcast with array types.
         cb.load(arr);
         cb.checkcast(pr.elem == ArrayElem::Int ? "[I" : pr.elem == ArrayElem::Double ? "[D" :
                      pr.elem == ArrayElem::Float ? "[F" : pr.elem == ArrayElem::Byte ? "[B" :
@@ -1050,6 +1190,8 @@ void testArrays() {
 
 // ========== T10: athrow ==========
 
+/// Runs a `main` that prints a line and then throws. The JVM must exit with 1 and name the exception and its message on
+/// standard error. The branch around the throw is taken only if there are arguments, so it is verified but not taken.
 void testThrow() {
     ClassWriter cw("T10Throw");
     CodeBuilder cb(cw, PublicStatic, "main", MainDesc);
@@ -1074,6 +1216,8 @@ void testThrow() {
 
 // ========== T11: loops ==========
 
+/// Runs four loops: an int sum, a long factorial, `countdown`, whose loop starts at the first instruction of the
+/// method, and `back`, whose loop label is bound in unreachable code.
 void testLoops() {
     ClassWriter cw("T11Loops");
     CodeBuilder cb(cw, PublicStatic, "main", MainDesc);
@@ -1118,15 +1262,16 @@ void testLoops() {
     cb.goTo(top2);
     cb.bind(done2);
     p.print(JType::Long, [&] { cb.load(fact); }, "2432902008176640000");
-    // A loop whose head is the first instruction of a method with no declared locals: the frame
-    // there needs the leading nop.
+    // `countdown` has no locals and so no prologue. Its loop label would be at offset 0, where the builder does not
+    // write a frame, so the builder must put a nop first.
     cb.invokeStatic("T11Loops", "countdown", "()V");
     p.expected += "3\n2\n1\n";
     p.print(JType::Int, [&] { cb.iconst(3); cb.invokeStatic("T11Loops", "back", "(I)I"); }, "30");
     cb.returnValue();
     addTo(cw, cb);
     {
-        // static void countdown() { top: k = K--; print k; if (k > 1) goto top; } with K a static.
+        // static int K = 3;
+        // static void countdown() { do { println(K); K = K - 1; } while (K > 0); }
         check(cw.addField(Acc::Static, "K", "I").ok(), "addField K");
         CodeBuilder c2(cw, Acc::Static, "<clinit>", "()V");
         c2.iconst(3);
@@ -1149,8 +1294,9 @@ void testLoops() {
         addTo(cw, c3);
     }
     {
-        // static int back(int k): label B is bound in unreachable code before anything refers
-        // to it; a later backward branch targets it. r = 10 * k.
+        // static int back(int k) { int r = 0; while (k != 0) { r += 10; k--; } return r; }
+        // Label `b` is bound behind a goto, before any branch names it, so the builder takes the code there for
+        // unreachable and adds a frame point of its own at the offset where the label's frame goes too.
         CodeBuilder c4(cw, Acc::Static, "back", "(I)I");
         Local k = c4.param(0), r = c4.newLocal(JType::Int);
         Label a = c4.newLabel(), b = c4.newLabel();
@@ -1173,8 +1319,11 @@ void testLoops() {
 
 // ========== The harness detects verifier failures ==========
 
-// A Ref local declared java/lang/String holding an Integer is well-formed but ill-typed at the
-// frame; -Xverify:all must reject it, which shows the runs above really are verified.
+/// Checks that the JVM rejects a class with a wrong frame when `runClass` runs it, so that a class that runs in the
+/// other tests has passed the verifier.
+///
+/// The class stores an Integer in a local declared as a String. The builder does not track classes, so it accepts this,
+/// but the frame at the label then claims a String that is not there. The JVM must exit with 1 and a `VerifyError`.
 void testVerifierRejects() {
     ClassWriter cw("T12BadFrame");
     CodeBuilder cb(cw, PublicStatic, "main", MainDesc);
@@ -1193,8 +1342,11 @@ void testVerifierRejects() {
 
 // ========== Jars ==========
 
+/// The package of the jar's main class. It is long enough that the manifest's `Main-Class` line must be wrapped.
 const std::string LongPkg = "eco/test/jar/a_rather_long_package_name_that_forces_manifest_line_wrapping";
 
+/// Fills `jar` with two classes in different packages, a text file and an empty file, and sets the main class. The main
+/// class prints a string that it gets from the other class. Records a check for each entry.
 void buildJarClasses(JarWriter &jar) {
     {
         ClassWriter cw("eco/test/jar/util/Helper");
@@ -1221,8 +1373,13 @@ void buildJarClasses(JarWriter &jar) {
     jar.setMainClass(LongPkg + "/Main");
 }
 
+/// Checks the CRC-32 and the jar writer: reproducible bytes, the manifest's format, that the program runs with `-cp`
+/// and `-jar` and from the unpacked directory, that `JarInputStream` can read the jar, and which entries are refused.
+///
+/// The two jars compared are filled in the same order, so this does not show that the order of adding is irrelevant.
+/// Needs `javac` and the shell's `find` and `sort`.
 void testJars() {
-    // CRC known answer.
+    // The comment on `crc32` gives the checksum of these nine digits.
     const char *kat = "123456789";
     check(crc32(reinterpret_cast<const u8 *>(kat), 9) == 0xCBF43926u, "crc32 known answer");
     u32 part = crc32(reinterpret_cast<const u8 *>(kat), 4);
@@ -1261,7 +1418,9 @@ void testJars() {
     check(ds.ok(), "jar: writeToDirectory", ds.ok() ? "" : ds.error().message);
     runJava("dir-cp", "-cp " + quote(dir) + " " + main_dotted, "hello from a jar\n");
 
-    // JarInputStream checks each STORED entry's CRC and size.
+    // `ZipCheck` lists the jar with `JarInputStream`, which throws if the bytes of a stored entry that is not empty do
+    // not match the checksum in its header. It also prints the checksum of each entry it lists, which is compared
+    // below.
     std::string zc = cfg.out + "/zipcheck";
     RunResult jc = run(quote(cfg.javac) + " -d " + quote(zc) + " " + quote(cfg.src + "/ZipCheck.java") + " 2>&1");
     check(jc.exit_code == 0, "javac ZipCheck", jc.out);
@@ -1272,7 +1431,8 @@ void testJars() {
             return std::string(buf);
         };
         std::string want = "Main-Class: " + main_dotted + "\n";
-        // Entries in name order (ASCII): data.txt, empty, Main.class (long package), util/Helper.
+        // The expected list comes from the directory that the same writer unpacked, sorted by byte value, which is the
+        // order the jar must have. The sizes and checksums are computed here from the unpacked files.
         std::vector<std::pair<std::string, std::string>> listed;
         RunResult lr = run("cd " + quote(dir) + " && find . -type f ! -path ./META-INF/MANIFEST.MF | LC_ALL=C sort");
         std::istringstream ls(lr.out);
@@ -1284,18 +1444,16 @@ void testJars() {
         runJava("zipcheck", "-cp " + quote(zc) + " ZipCheck " + quote(jar_path), want);
     }
 
-    // Errors.
     JarWriter e;
     check(!e.addEntry("/abs", {}).ok(), "jar: absolute path rejected");
     check(!e.addEntry("a/../b", {}).ok(), "jar: '..' rejected");
     check(!e.addEntry("a//b", {}).ok(), "jar: empty segment rejected");
     check(!e.addEntry("META-INF/MANIFEST.MF", {}).ok(), "jar: explicit manifest rejected");
     check(e.addEntry("x", {}).ok() && !e.addEntry("x", {}).ok(), "jar: duplicate rejected");
-    // No ZIP64: the entry limit is an error naming it (a program of many closure classes; the
-    // compiler's jar has about 20,000 entries).
+    // One entry more than a jar without ZIP64 can hold is refused. The full jar is not written.
     JarWriter many;
     bool all_ok = true;
-    for (int i = 0; i < 65534; ++i) { // With the manifest: 65,535 entries.
+    for (int i = 0; i < 65534; ++i) { // The manifest is one entry more, which makes 65,535.
         all_ok = all_ok && many.addEntry("e" + std::to_string(i), {}).ok();
     }
     Status over = many.addEntry("one-more", {});
@@ -1305,8 +1463,10 @@ void testJars() {
 
 // ========== Negative tests (no JVM) ==========
 
+/// Returns whether `needle` occurs in `s`.
 bool contains(const std::string &s, const std::string &needle) { return s.find(needle) != std::string::npos; }
 
+/// Records a check that `err` holds an error and that its message contains each of `needles`.
 void expectError(const std::string &name, const std::optional<Error> &err, const std::vector<std::string> &needles) {
     bool ok = err.has_value();
     for (const auto &n : needles) {
@@ -1315,14 +1475,19 @@ void expectError(const std::string &name, const std::optional<Error> &err, const
     check(ok, name, err ? "message: " + err->message : "no error");
 }
 
+/// Returns a copy of the error in `r`, or an empty optional if `r` is a success.
 template <typename T>
 std::optional<Error> errorOf(const Result<T> &r) {
     return r.ok() ? std::nullopt : std::optional<Error>(r.error());
 }
 
+/// Checks that the pool, the builder, the class writer and the descriptor parsers report misuse and exceeded limits,
+/// mostly with parts of the message. Also checks what the conversion to modified UTF-8 and `parseMethodDescriptor`
+/// return for good input. Runs no JVM.
 void testNegative() {
     {
-        // Constant-pool overflow: sticky, reported by finish, and by a builder that needs a constant.
+        // The pool keeps its overflow error. A builder that asks for a constant afterwards reports it, and so does the
+        // class writer.
         ClassWriter cw("NegPool");
         u16 last = 0;
         for (int i = 0; i < 70000; i++) {
@@ -1342,7 +1507,7 @@ void testNegative() {
                     {"class NegPool", "constant pool overflow", "65534"});
     }
     {
-        // A Long needs two slots: at 65533 used it does not fit.
+        // A long takes two indices. With 65,533 in use, only one of the 65,534 is left.
         ClassWriter cw("NegPool2");
         while (cw.pool().slotsUsed() < 65533) {
             (void)cw.pool().integer(static_cast<i32>(cw.pool().slotsUsed()) + 1000000);
@@ -1359,7 +1524,8 @@ void testNegative() {
         expectError("method over 65535 bytes", errorOf(cb.finish()), {"NegBig.big()V", "code is 70001 bytes", "65535"});
     }
     {
-        // Relaxation pushes a method just under the limit over it.
+        // With short branches the method would take 65,533 bytes. The branches are too long for that, and relaxing the
+        // four adds 5 bytes each, which passes the limit.
         ClassWriter cw("NegRelax");
         CodeBuilder cb(cw, PublicStatic, "edge", "(I)V");
         Label end = cb.newLabel();
@@ -1454,12 +1620,11 @@ void testNegative() {
         check(s.ok() && !s2.ok() && contains(s2.error().message, "duplicate method g()V"), "duplicate method");
     }
     {
-        // Modified UTF-8 encodings.
         auto m0 = toModifiedUtf8(std::string("\0", 1));
         check(m0.ok() && *m0 == "\xC0\x80", "modified UTF-8 of U+0000 is C0 80");
         auto m1 = toModifiedUtf8("\xF0\x9F\x98\x80");
         check(m1.ok() && *m1 == "\xED\xA0\xBD\xED\xB8\x80", "modified UTF-8 of U+1F600 is a surrogate pair");
-        auto m2 = toModifiedUtf8("\xED\xA0\x80"); // A lone surrogate (WTF-8) is kept.
+        auto m2 = toModifiedUtf8("\xED\xA0\x80"); // An encoded lone surrogate, which strict UTF-8 forbids.
         check(m2.ok() && *m2 == "\xED\xA0\x80", "lone surrogate kept");
         check(modifiedUtf8Length("a\xF0\x9F\x98\x80") == std::optional<size_t>(7), "modifiedUtf8Length");
         check(!toModifiedUtf8("\xE0\x80\x80").ok(), "overlong UTF-8 rejected");
@@ -1475,7 +1640,8 @@ void testNegative() {
     }
 }
 
-// The same class written twice is byte-identical.
+/// Checks that building the same small class twice in one process gives the same bytes. An error in building its method
+/// is not noticed here.
 void testDeterminism() {
     auto build = [] {
         ClassWriter cw("Det");
@@ -1503,6 +1669,10 @@ void testDeterminism() {
 
 } // namespace
 
+/// Reads the options, runs all tests and prints the totals. Returns 0 if every check passed, 1 if one failed, and 2,
+/// without running a test, if an option is missing.
+///
+/// Options come in pairs of a name and a value. An unknown name is ignored.
 int main(int argc, char **argv) {
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string k = argv[i], v = argv[i + 1];

@@ -1,31 +1,51 @@
-// aot_port_host.cpp — the port host of the AOT E2E runner (aot_e2e_main.cpp).
+// A program compiled ahead of time to an executable has nobody at the other end of its ports. So that the end-to-end
+// tests that need a host can run ahead-of-time compiled too, they are built as shared libraries, and this program is
+// their host. It loads the library named by its first argument, serves the ports described below, runs the Elm program
+// through the embedding API (`eco/eco_embed.h`), and exits with the status described at the end of this comment.
 //
 //   usage: aot-port-host <program.so> [args...]
 //
-// A standalone executable has no host at the other end of its ports, so a test that
-// talks to the harness through ports is lowered to a shared library instead, and this
-// program runs it through the embedding API (runtime/include/eco/eco_embed.h). It gives
-// the program the generic port echo of the JIT harness (ElmE2ETestBase.hpp
-// installPortEchoBounce): every value sent out through `echoOut` is sent back in through
-// `echoIn`, kept as it is when the two ports have the same type and otherwise through the
-// JSON a JS host would see (the test JSON driver, test/support/EcoJsonDriver.hpp). The
-// library is loaded with dlopen, so one host serves every test, and every API function
-// is reached through a table filled with dlsym.
+// It decides nothing about whether a test passes. It relays and answers, the Elm program logs what it receives, and
+// whoever runs this program judges the output, which goes to this process's stdout and stderr.
 //
-// It also serves PortBytesEmitTest's emit harness (plans/native-bytes-ports-2.md §4 step 5) through the
-// port-handle, value and emit functions: every `emitOut` request is answered on `emitIn` and
-// `emitVerdict` as the JIT harness answers it. This host cannot see the runtime's emit counters, so its
-// verdict is always 1, and ops 7 and 8, which need the runtime's test hooks, are served as op 0.
+// It links nothing of the runtime. The library holds the runtime as well as the program, so one build of this host
+// serves every test: it opens the library with `dlopen` and calls the API through `api`, a table filled with `dlsym`.
+// The two test headers it includes make their API calls through the same table.
 //
-// The program is started with `args` as its command line, and with flags built from the JSON in
-// ECO_AOT_FLAGS_JSON if that is set (a stress program's StressFlags), else none. When its event
-// loop reports idle (eco_set_idle_hook: nothing left to do but wait for the host), the
-// host stops it, waits for it, and exits with the program's exit code. A program's
-// output goes to this process's stdout and stderr, which the runner captures.
+// The ports it serves, by the names the Elm programs give them. A program need not have them all, but
+// one that sends on `echoOut` must have an `echoIn`.
+//
+//     - `echoOut`: each value is sent back on `echoIn`. If the two ports have different types, the value is printed as
+//       JSON and read back as the type of `echoIn`.
+//     - `emitOut`: each payload is a request to emit Bytes on `emitIn` in one of several ways, chosen by its first byte
+//       (`onEmitRequest`). To emit is to supply a function that fills the payload (`eco_port_emit`). A verdict byte
+//       follows on `emitVerdict`. It is always 1 here: this host cannot see which path the runtime took for the emit,
+//       and does not look at the result of most emits. The host that runs the same tests in the JIT checks both.
+//     - The ports that `directharness::install` subscribes to, which test/support/DirectHarness.hpp describes.
+//
+// The program's flags are built from the JSON text in the environment variable `ECO_AOT_FLAGS_JSON`. If it is not set,
+// the program is started without flags.
+//
+// The host waits until it finds that the event loop's last report was idle, which means that the program has nothing
+// but the host to wait for or that its event loop has returned. It then asks the program to stop. Work that the program
+// does not know of, such as a thread of this host that has yet to emit, does not keep it busy, so a test that needs
+// such work must hold itself open, for instance with a timer. The event loop runs only for a `Platform.worker` program.
+// Any other never reports idle, and this host then waits for ever.
+//
+// The exit status is 127 for wrong usage, a library that cannot be loaded, an API function it lacks or a program that
+// cannot be started, 1 for flags that cannot be built, and the program's own if the program finishes.
+//
+// An echoed value that `echoIn` cannot take, or a `Debug.todo` that the Elm program reaches, calls `exit` with status 1
+// on the eco thread. If `main` is then waiting for the program to start or to become idle, the process does not end
+// with that status where the C library is glibc. The exit destroys the condition variable that `main` waits on, and
+// glibc blocks there, so the process hangs. If the thread that answers an `emitOut` request of operation 6
+// (`onEmitRequest`) has not been joined, the exit destroys its `std::thread` as well, which aborts the process if it
+// comes first.
 
 #include <eco/eco_embed.h>
 
-// The functions this host and the JSON driver call, each bound with dlsym from the program's library.
+/// Expands `X(f)` for each API function `f` that this file, the JSON driver or the direct-builder harness calls. A
+/// function missing here has no slot in `EmbedApi`, so a call of it does not compile.
 #define ECO_HOST_API(X)                                                                                              \
     X(eco_app_start) X(eco_app_stop) X(eco_app_join) X(eco_set_idle_hook) X(eco_port_get) X(eco_port_type)         \
     X(eco_port_send_value) X(eco_port_subscribe_value) X(eco_port_emit) X(eco_value_retain) X(eco_value_unref)     \
@@ -46,16 +66,26 @@
     X(eco_put_bytes_lent) X(eco_port_send_buffer) X(eco_builder_for_port) X(eco_put_string_utf16_lent)
 
 namespace {
+/// The API functions of the loaded library, one pointer for each name in `ECO_HOST_API`. `main` fills it in before it
+/// makes any other API call. A pointer is null until then, and usable for the rest of the process, because the library
+/// is never closed.
 struct EmbedApi {
+/// Declares the slot for the API function `f`: a pointer of the same name.
 #define ECO_HOST_API_SLOT(f) decltype(&::f) f = nullptr;
     ECO_HOST_API(ECO_HOST_API_SLOT)
 #undef ECO_HOST_API_SLOT
 };
+/// The table that every API call in this program goes through. It is written only before the Elm program starts, and
+/// may be read on any thread after that.
 EmbedApi api;
 }  // namespace
 
+// The two headers below call the API function `f` through these macros, which must be defined before each is included.
+
+/// Names the API function `f` as the JSON driver calls it: its slot in `api`.
 #define ECOJSON_CALL(f) (api.f)
 #include "support/EcoJsonDriver.hpp"
+/// Names the API function `f` as the direct-builder harness calls it: its slot in `api`.
 #define ECOH_CALL(f) (api.f)
 #include "support/DirectHarness.hpp"
 
@@ -74,15 +104,27 @@ EmbedApi api;
 
 namespace {
 
+/// A function that writes a payload to `out`, at most `capacity` bytes, and returns how many it wrote or `kFillCancel`.
+/// It has the signature of the API's `eco_bytes_fill`. Nothing uses this name.
 using Fill = size_t (*)(uint8_t* out, size_t capacity, void* user);
+/// The result by which a fill function says that there is no payload after all. It is the API's `ECO_FILL_CANCEL`.
 constexpr size_t kFillCancel = static_cast<size_t>(-1);
 
+/// Guards `idle`.
 std::mutex idleMutex;
+/// Notified after each change of `idle`.
 std::condition_variable idleChanged;
+/// Whether the program was idle at the last report of the idle hook, and false before the first. Read and written with
+/// `idleMutex` held.
 bool idle = false;
 
-// Runs on the eco thread. A value `echoIn` refuses ends the program as the JS backend's port does: the message
-// on stderr and exit status 1.
+/// Sends `payload`, a value from `echoOut`, back on `echoIn`: a copy of it if the two ports have the same type, and
+/// otherwise the value of `echoIn`'s type that the payload's JSON describes.
+///
+/// If `echoIn` cannot take the value, prints the reason on stderr and calls `std::exit(1)`, which can hang or abort the
+/// process, as the file comment says. That includes a program that has no `echoIn`. A send refused because the program
+/// has stopped is ignored, and so is a payload that could not be copied. This is a subscriber, called on the eco
+/// thread, and `payload` is valid only during the call.
 void echoBounce(const eco_value* payload, void* /*user*/) {
     eco_port* in = api.eco_port_get("echoIn");
     const eco_type want = api.eco_port_type(in);
@@ -105,18 +147,25 @@ void echoBounce(const eco_value* payload, void* /*user*/) {
     }
 }
 
-// ---- PortBytesEmitTest's emit harness ----
+// ---- The emit requests ----
 
+/// The handle of `emitIn`, on which the results go. `main` sets it before the program starts, and it stays valid for
+/// the rest of the process. It is null before then.
 eco_port* emitInPort = nullptr;
+/// The handle of `emitVerdict`, on which the verdicts go, set and valid as `emitInPort` is.
 eco_port* emitVerdictPort = nullptr;
-std::thread worker;  // The thread of the last op 5 or 6, joined by the next request.
+/// The thread of the last `emitOut` request of operation 6 (`onEmitRequest`), joined by the next request of any kind,
+/// or by `main` once the program has finished. Used on the eco thread, and by `main` only after that thread has ended.
+std::thread worker;
 
+/// The bytes that `fillReversed` reads. It does not own them: they must stay valid until the emit returns.
 struct Source {
     const uint8_t* data;
     size_t length;
 };
 
-// Writes the source's bytes reversed.
+/// Writes the bytes of the `Source` at `user` to `out`, last byte first, and returns how many there are. Writes nothing
+/// and cancels the emit if they do not fit.
 size_t fillReversed(uint8_t* out, size_t capacity, void* user) {
     const Source& src = *static_cast<const Source*>(user);
     if (src.length > capacity) return kFillCancel;
@@ -124,30 +173,53 @@ size_t fillReversed(uint8_t* out, size_t capacity, void* user) {
     return src.length;
 }
 
+/// Emits the `length` bytes at `data`, reversed, on `emitIn` with room for `capacity` bytes, and returns the
+/// `ECO_EMIT_*` result. No caller here looks at it. The bytes are read only during the call. May be called from any
+/// thread.
 int emitReversed(const uint8_t* data, size_t length, size_t capacity) {
     Source src{data, length};
     return api.eco_port_emit(emitInPort, capacity, fillReversed, &src);
 }
 
+/// Writes the one byte at `user` to `out`, which must have room for it, and returns 1.
 size_t fillByte(uint8_t* out, size_t, void* user) {
     out[0] = *static_cast<const uint8_t*>(user);
     return 1;
 }
 
+/// Emits the single byte `b` on `port`. The result of the emit is ignored. May be called from any thread.
 void emitByte(eco_port* port, uint8_t b) {
     api.eco_port_emit(port, 1, fillByte, &b);
 }
 
+/// Cancels the emit, writing nothing.
 size_t fillCancel(uint8_t*, size_t, void*) {
     return kFillCancel;
 }
 
+/// Makes a second emit from inside the first, which the API refuses, and writes the result of that one to `out` as the
+/// payload of the first. `out` must have room for one byte.
 size_t fillNested(uint8_t* out, size_t, void*) {
     uint8_t zero = 0;
     out[0] = static_cast<uint8_t>(api.eco_port_emit(emitInPort, 1, fillByte, &zero));
     return 1;
 }
 
+/// Answers one request from `emitOut`: a byte that chooses the operation, then a body. The answer is a payload on
+/// `emitIn` and then a verdict on `emitVerdict`, which is always 1. An empty request gets neither.
+///
+///     - 1: the body reversed, with a capacity half as large again as the body, plus 1.
+///     - 2: the body reversed, with a capacity of four times the body, plus 64.
+///     - 3: the one-byte result of an emit whose fill function cancels.
+///     - 4: the one-byte result of an emit made from inside a fill function.
+///     - 5: the body reversed, emitted from another thread while this call waits for it.
+///     - 6: the body reversed, emitted with its verdict from another thread, which this call does not wait for.
+///     - 0 and any other number: the body reversed, with a capacity of exactly its size. Operations 7 and 8 are among
+///       these. In the JIT host they force the runtime to give up writing the payload in its heap, and to collect
+///       before the payload is delivered, but that takes test hooks of the runtime that this host cannot reach.
+///
+/// First waits for the thread of an earlier operation 6. This is a subscriber, called on the eco thread, and `request`
+/// is valid only during the call.
 void onEmitRequest(const eco_value* request, void*) {
     if (worker.joinable()) worker.join();
     const uint8_t* all = nullptr;
@@ -169,7 +241,8 @@ void onEmitRequest(const eco_value* request, void*) {
             break;
         }
         case 6: {
-            // The result and the verdict come from the thread, after this callback, from a retained copy.
+            // The thread may still be running when this callback has returned and `request` is no longer valid, so it
+            // reads a copy of its own.
             eco_owned_value* owned = api.eco_value_retain(request);
             worker = std::thread([owned] {
                 eco_value root;
@@ -183,12 +256,14 @@ void onEmitRequest(const eco_value* request, void*) {
             });
             return;
         }
-        default: emitReversed(body, len, len); break;  // 0, and 7 and 8 without the runtime's hooks
+        default: emitReversed(body, len, len); break;
     }
     emitByte(emitVerdictPort, 1);
 }
 
-// Runs on the eco thread, maybe with the scheduler's lock held: it only records the state.
+/// Records whether the program is `busy` and wakes `main`. This is the idle hook. It runs on the eco thread, perhaps
+/// with the scheduler's lock held, so it must not call `eco_app_stop`, a port send or `eco_port_emit`: `main` does the
+/// stopping.
 void onActivity(int busy, void* /*user*/) {
     {
         std::lock_guard<std::mutex> lock(idleMutex);
@@ -197,6 +272,9 @@ void onActivity(int busy, void* /*user*/) {
     idleChanged.notify_all();
 }
 
+/// Sets `slot` to the address of the function `name` in the library `lib`, a handle from `dlopen`, and returns whether
+/// it was found. If not, `slot` is null and a message goes to stderr. `F` must be the function's own pointer type,
+/// which nothing checks.
 template <typename F>
 bool bind(void* lib, const char* name, F& slot) {
     slot = reinterpret_cast<F>(dlsym(lib, name));
@@ -206,6 +284,11 @@ bool bind(void* lib, const char* name, F& slot) {
 
 } // namespace
 
+/// Loads the library `argv[1]`, runs its program with the ports served, and returns the exit status that the file
+/// comment describes.
+///
+/// The arguments from `argv[1]` on are passed to `eco_app_start`, which does not hand them to the program: a program
+/// that asks for its command line gets this process's.
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: aot-port-host <program.so> [args...]\n");
@@ -216,11 +299,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "aot-port-host: dlopen %s: %s\n", argv[1], dlerror());
         return 127;
     }
+// Fills the slot for the API function `f`, or returns 127 from `main`.
 #define ECO_HOST_API_BIND(f) if (!bind(lib, #f, api.f)) return 127;
     ECO_HOST_API(ECO_HOST_API_BIND)
 #undef ECO_HOST_API_BIND
 
-    // Before the start: the program's init command may already send on `echoOut`.
+    // Before the start, so that what the program's `init` sends reaches the subscribers on the eco thread.
     api.eco_port_subscribe_value(api.eco_port_get("echoOut"), echoBounce, nullptr, nullptr);
     emitInPort = api.eco_port_get("emitIn");
     emitVerdictPort = api.eco_port_get("emitVerdict");
@@ -228,7 +312,7 @@ int main(int argc, char** argv) {
     directharness::install();
     api.eco_set_idle_hook(onActivity, nullptr);
 
-    // The flags, built by the program's flags type, which the library knows before it starts.
+    // The flags type is known as soon as the library is loaded, so the flags can be built before the start.
     eco_owned_value* flags = nullptr;
     if (const char* json = std::getenv("ECO_AOT_FLAGS_JSON")) {
         std::string error;

@@ -1,15 +1,18 @@
 //===- WsManager.cpp - The C++ effect manager of WebSocket ----------------===//
 //
-// The manager's state is in two tables. The taggers and the router, which are heap values, are kept as encoded words
-// in the single entry of a `Registry`, grouped by WebSocket id and kind. Everything else about a subscribed WebSocket
-// (whether a reader is attached, whether it has seen the end, the hold) is plain data in the `Aux` table, keyed on the
-// heap generation.
+// The manager keeps two tables of its own. The taggers and the router (the value through which the manager sends
+// messages to the program), which are heap values, are kept as encoded words in the single entry of a `Registry`, the
+// taggers grouped by WebSocket id and kind. Whether a reader is attached to a WebSocket, whether it has seen the end,
+// and the hold are plain data in the `Aux` table. Both tables are emptied at their first use after a heap reset.
+// Whether delivery of a close has begun is recorded in `WsTables`, with the close itself.
 //
-// `onEffects` never calls Elm code: it stores the new subscriptions and then reconciles every id it has heard of,
-// attaching or detaching the reader and taking or releasing the hold. Closes that a new `OnClose` subscription
-// should receive are delivered from the WebSocket event drain, which `requestWsWork` asks to call
-// `deliverHeldCloses`. Each delivery sends one message per tagger and runs the scheduler after each, and the taggers
-// are read once per delivery, so a subscription change made while it runs does not affect the delivery under way.
+// `onEffects` never calls Elm code: it stores the new subscriptions and then reconciles the WebSockets concerned,
+// attaching or detaching the reader and taking or releasing the hold. A close that a new `OnClose` subscription can
+// receive at once is delivered from the WebSocket event drain, which `requestWsWork` asks to call `deliverHeldCloses`.
+// One that an attached reader holds back is delivered by `readerFn`, when it is given the readable's end, unless the
+// reader is detached first. Each delivery sends one message per tagger and runs the scheduler after each, and the
+// taggers are read once per delivery, so a subscription change made while it runs does not affect the delivery under
+// way.
 //
 //===----------------------------------------------------------------------===//
 
@@ -33,20 +36,20 @@ namespace {
 
 using namespace WsManager;
 
-// The encoded taggers of the subscriptions that name one WebSocket, by kind, each in the order of the subscription
-// list `onEffects` was given.
+/// The encoded taggers of the subscriptions that name one WebSocket, by kind, each in the order of the subscription
+/// list `onEffects` was given.
 struct Subs {
     std::vector<uint64_t> messages;
     std::vector<uint64_t> closes;
 };
 
-// The manager's heap-holding state: the router of the last `onEffects` (0 before the first) and the taggers of every
-// subscribed WebSocket, by id.
+/// The manager's heap-holding state: the router of the last `onEffects` (0 before the first) and the taggers of every
+/// subscribed WebSocket, by id.
 struct ManagerState {
     uint64_t routerEnc = 0;
     std::map<int64_t, Subs> subs;
 
-    // Calls `f` on every encoded word the state holds, for the registry's scanner.
+    /// Calls `f` on every encoded word the state holds, for the registry's scanner.
     template <typename F>
     void forEachWord(F&& f) {
         f(routerEnc);
@@ -57,14 +60,14 @@ struct ManagerState {
     }
 };
 
-// Returns the registry that holds the manager's state. It is created on first use and never destroyed.
+/// Returns the registry that holds the manager's state. It is created on first use and never destroyed.
 Registry<ManagerState>& registry() {
     static auto* r = new Registry<ManagerState>("eco-system-websocket-manager");   // leaky
     return *r;
 }
 
-// Returns the manager's state, creating an empty one on first use and after a heap reset, which empties the registry.
-// The reference is valid until the next heap reset.
+/// Returns the manager's state, creating an empty one on first use and after a heap reset, which empties the registry.
+/// The reference is valid until the next heap reset.
 ManagerState& state() {
     static int64_t id = 0;
     auto& r = registry();
@@ -73,24 +76,24 @@ ManagerState& state() {
     return *r.find(id);
 }
 
-// What the manager knows about one WebSocket beyond its taggers.
+/// The manager's own plain data about one WebSocket: the state of its reader, and its hold.
 struct Aux {
-    bool attached = false;      // The subscription reader is attached to `readableId`.
-    int64_t readableId = 0;     // The readable the reader was attached to; meaningful only while `attached`.
-    HoldToken hold = kNoHold;   // The WebSocket's hold, or `kNoHold` when none is taken.
-    bool ended = false;         // The attached reader has seen the readable's end.
+    bool attached = false;      ///< The subscription reader was attached to `readableId` and not detached since.
+    int64_t readableId = 0;     ///< Meaningful only while `attached`.
+    HoldToken hold = kNoHold;   ///< `kNoHold` when none is taken.
+    bool ended = false;         ///< The reader has seen the readable's end or failure. Cleared by the next attach.
 };
 
-// The `Aux` entries, by WebSocket id, and the heap generation they belong to.
+/// The `Aux` entries, by WebSocket id, and the heap generation they belong to.
 struct AuxTable {
     std::map<int64_t, Aux> m;
     uint64_t gen = 0;
-    bool init = false;   // `gen` has been set from a first call of `aux`.
+    bool init = false;   ///< `gen` has been set, by the first call of `aux`.
 };
 
-// Returns the `Aux` entries of the current heap generation, discarding all of them first if the generation has changed
-// since the last call. The holds of discarded entries need no release: the scheduler voided every hold of the old heap
-// at the reset.
+/// Returns the `Aux` entries of the current heap generation, discarding all of them first if the generation has changed
+/// since the last call. The holds of discarded entries need no release, because a heap reset voids every hold
+/// (`Liveness.hpp`). The reference stays valid for the life of the process, though a later call may empty the map.
 std::map<int64_t, Aux>& aux() {
     static auto* t = new AuxTable();   // leaky
     uint64_t g = currentHeapGeneration();
@@ -102,8 +105,8 @@ std::map<int64_t, Aux>& aux() {
     return t->m;
 }
 
-// Returns the taggers of WebSocket `wsId`, or null if no subscription names it. The pointer is valid until the next
-// `onEffects` or heap reset, and running Elm code may cause either.
+/// Returns the taggers of WebSocket `wsId`, or null if no subscription names it. The pointer is valid until the next
+/// `onEffects` or heap reset, and running Elm code may cause an `onEffects`.
 const Subs* subsOf(int64_t wsId) {
     ManagerState& st = state();
     auto it = st.subs.find(wsId);
@@ -112,9 +115,10 @@ const Subs* subsOf(int64_t wsId) {
 
 // --- Delivery ---------------------------------------------------------------------
 
-// Applies each close tagger (if `closes`) or each message tagger of WebSocket `wsId` to `arg`, sends the result to the
-// program and runs the scheduler, one tagger at a time in subscription order. The taggers are those subscribed when
-// the call starts. Does nothing before the first `onEffects`. `arg` must be rooted by the caller.
+/// Applies each close tagger (if `closes`) or each message tagger of WebSocket `wsId` to `arg`, sends the result to the
+/// program and runs the scheduler, one tagger at a time in subscription order. The taggers are those subscribed when
+/// the call starts, even if Elm code run by the call changes the subscriptions. Does nothing before the first
+/// `onEffects`. `arg` must be rooted by the caller, because it is read again for each tagger.
 void deliver(int64_t wsId, bool closes, HPointer& arg) {
     std::vector<HPointer> taggers;
     HPointer router = alloc::listNil();
@@ -133,7 +137,7 @@ void deliver(int64_t wsId, bool closes, HPointer& arg) {
     rs.pushStackRootRange(taggers.data(), taggers.size(), ~0ULL);
     for (size_t i = 0; i < taggers.size(); ++i) {
         {
-            // The tagger's message, in its own kind (PLAT_MSG_001).
+            // The message is sent in the kind the tagger returned: a program's message may be a raw Int, Float or Char.
             const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(arg);
             const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(taggers[i], &taggerArg, 1);
             PlatformRuntime::instance().sendToApp(router, msgSlot);
@@ -147,18 +151,20 @@ void deliver(int64_t wsId, bool closes, HPointer& arg) {
 void deliverClose(int64_t wsId);
 bool reconcile(int64_t wsId);
 
-// Returns whether a close of WebSocket `wsId` must wait for the reader: one is attached and has not yet seen the
-// readable's end, so messages read before the close may still be queued for it.
+/// Returns whether a close of WebSocket `wsId` must wait for the reader: one is attached and has not yet seen the
+/// readable's end, so messages received before the close may still be on their way to it.
 bool closeWaitsForReader(int64_t wsId) {
     auto& table = aux();
     auto it = table.find(wsId);
     return it != table.end() && it->second.attached && !it->second.ended;
 }
 
-// The subscription reader (`ReaderFn`) of WebSocket `ctx`'s readable. It delivers each chunk as a
-// `( tag, text, bytes )` message. At the readable's end or failure it records that the end was seen, delivers the
-// close if the WebSocket has ended, its close is undelivered and some `OnClose` subscription names it, and
-// reconciles the WebSocket.
+/// Serves as the subscription reader (`ReaderFn`) of a WebSocket's readable. `ctx` is the WebSocket id itself, cast to
+/// a pointer, not an address.
+///
+/// Delivers each chunk to the message taggers as `( tag, text, bytes )`. At the readable's end or failure, records that
+/// the end was seen, delivers the close if the WebSocket has ended, its close is undelivered and some `OnClose`
+/// subscription names it, and reconciles the WebSocket. Calls Elm code.
 void readerFn(int64_t, ChannelResult& r, void* ctx) {
     int64_t wsId = static_cast<int64_t>(reinterpret_cast<intptr_t>(ctx));
     if (r.eof || r.err != 0) {
@@ -188,14 +194,14 @@ void readerFn(int64_t, ChannelResult& r, void* ctx) {
     deliver(wsId, /*closes=*/false, arg);
 }
 
-// Returns whether a delivery to the close taggers of WebSocket `wsId` would run any: an `OnClose` subscription names
-// it and `onEffects` has run.
+/// Returns whether a delivery to the close taggers of WebSocket `wsId` would run any: an `OnClose` subscription names
+/// it and `onEffects` has run.
 bool hasCloseTaggers(int64_t wsId) {
     const Subs* s = subsOf(wsId);
     return s && !s->closes.empty() && state().routerEnc != 0;
 }
 
-// Delivers `info` to the close taggers of WebSocket `wsId` as `( code, reason, clean )`.
+/// Delivers `info` to the close taggers of WebSocket `wsId` as `( code, reason, clean )`. Calls Elm code.
 void deliverCloseInfo(int64_t wsId, const WsCloseInfo& info) {
     HPointer reason = alloc::listNil(), arg = alloc::listNil();
     Elm::StackRootGuard g(&reason, &arg);
@@ -205,41 +211,46 @@ void deliverCloseInfo(int64_t wsId, const WsCloseInfo& info) {
     deliver(wsId, /*closes=*/true, arg);
 }
 
-// Delivers the end of WebSocket `wsId` to its close taggers, and marks it delivered, unless it has not ended, was
-// already delivered, or no tagger would run (a subscription dropped by an earlier delivery's Elm code leaves the close
-// held for a later subscriber). It is marked delivered before any tagger runs, so that a delivery started from
-// inside one does not deliver it again.
+/// Delivers the close of WebSocket `wsId` to its close taggers, and marks it delivered, unless the WebSocket has no
+/// entry or has not ended, its close was already delivered, or no tagger would run. In the last case, for
+/// example because Elm code run by an earlier delivery dropped the subscription, the close stays held for a later
+/// subscriber. Does not check whether a reader holds the close back; that is for the caller.
+///
+/// The close is marked delivered before any tagger runs, so that a delivery started from inside one does not deliver it
+/// again.
 void deliverClose(int64_t wsId) {
     WsEntry* e = findWs(wsId);
     if (!e || !e->closed || e->closeDelivered || !hasCloseTaggers(wsId)) return;
     e->closeDelivered = true;
-    WsCloseInfo info = e->info;   // Copied: the entry may be erased once Elm code runs.
+    WsCloseInfo info = e->info;   // Copied, because running Elm code may erase the entry.
     deliverCloseInfo(wsId, info);
 }
 
-// As `deliverClose`, for a WebSocket whose entry has been erased: delivers the close kept in its recently closed
-// record, if that has not been delivered, and marks the record delivered.
+/// Does as `deliverClose` for a WebSocket whose entry has been erased: delivers the close kept in its recently closed
+/// record, if there is one not yet delivered and a tagger would run, and marks the record delivered.
 void deliverRecentClose(int64_t wsId) {
     if (findWs(wsId)) return;
     WsRecentClose* r = wsRecentClose(wsId);
     if (!r || r->delivered || !hasCloseTaggers(wsId)) return;
     r->delivered = true;
-    WsCloseInfo info = r->info;   // Copied: the record may be dropped once Elm code runs.
+    WsCloseInfo info = r->info;   // Copied, because running Elm code may drop the record.
     deliverCloseInfo(wsId, info);
 }
 
-// Returns whether WebSocket `wsId` has no entry but an undelivered close in its recently closed record.
+/// Returns whether WebSocket `wsId` has no entry but an undelivered close in its recently closed record.
 bool recentCloseHeld(int64_t wsId) {
     if (findWs(wsId)) return false;
     const WsRecentClose* r = wsRecentClose(wsId);
     return r && !r->delivered;
 }
 
-// Brings WebSocket `wsId` in line with its subscriptions, without calling Elm code: attaches the reader if a message
-// subscription names it and none is attached, detaches it if none does, and takes or releases the hold as the file
-// comment of the header describes. Once nothing is left for the WebSocket, erases its `Aux` entry and asks
-// `wsTablesRetire` to erase its table entry if nothing else still needs it. Returns whether a close subscription is
-// waiting for a close that can be delivered now.
+/// Brings WebSocket `wsId` in line with its subscriptions, without calling Elm code, and returns whether a close
+/// subscription is waiting for a close that can be delivered now.
+///
+/// Tries to attach the reader if a message subscription names the WebSocket, no reader is attached and the table entry
+/// has a readable. Detaches the reader if no message subscription names the WebSocket, and takes or releases the hold
+/// as the header's file comment describes. If no subscription, reader or hold is then left, erases the `Aux` entry and
+/// calls `wsTablesRetire`, which may erase the table entry.
 bool reconcile(int64_t wsId) {
     const Subs* s = subsOf(wsId);
     bool hasMsg = s && !s->messages.empty();
@@ -259,7 +270,6 @@ bool reconcile(int64_t wsId) {
         a.attached = false;
     }
     bool waiting = a.attached && !a.ended;
-    // A retired WebSocket's close not yet delivered is held for a close subscription as an entry's is.
     bool recentHeld = hasClose && !e && recentCloseHeld(wsId);
     bool want = (hasMsg && e && (!e->closed || waiting)) ||
                 (hasClose && e && !(e->closed && e->closeDelivered)) || recentHeld;
@@ -277,9 +287,9 @@ bool reconcile(int64_t wsId) {
     return held;
 }
 
-// Delivers every close that a close subscription is waiting for and that no reader holds back, the closes kept for
-// retired WebSockets included, and reconciles each
-// WebSocket a close subscription names. It is the work `onEffects` asks the WebSocket event drain for.
+/// Delivers every close that a close subscription is waiting for and that no reader holds back, those of WebSockets
+/// whose entries have been erased included, and reconciles each WebSocket a close subscription named when the call
+/// started. It is the work `onEffects` asks the WebSocket event drain for. Calls Elm code.
 void deliverHeldCloses() {
     std::vector<int64_t> ids;
     for (auto& kv : state().subs) {
@@ -298,16 +308,17 @@ void deliverHeldCloses() {
 
 // --- Manager closures --------------------------------------------------------------
 
-// The evaluator of `init : Task Never ()`. Returns a Task that succeeds with Unit.
+/// Returns a Task that succeeds with Unit, the manager's state, which is never used. The evaluator of `init`.
 void* initEval(void*[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(alloc::unit())));
 }
 
-// The evaluator of `onEffects : Router -> List (MyCmd msg) -> List (MySub msg) -> () -> Task Never ()`. Replaces the
-// stored router and subscriptions with `args[0]` and `args[2]`, reconciles every WebSocket that was or is subscribed or
-// has an `Aux` entry, and asks the WebSocket event drain to deliver held closes if any are now due. Ignores the
-// commands and the state, and returns a Task that succeeds with Unit. A list element whose constructor tag is neither
-// `MySub` constructor's is skipped.
+/// Replaces the manager's router and subscriptions. The evaluator of `onEffects`, whose `args` are the router, the
+/// commands, the list of `MySub` and the state; the commands and the state are ignored.
+///
+/// Reconciles every WebSocket that was or is subscribed or has an `Aux` entry, and asks the WebSocket event drain to
+/// deliver held closes if any are now due. Returns a Task that succeeds with Unit. A list element whose constructor tag
+/// is neither `MySub` constructor's is skipped.
 void* onEffectsEval(void* args[]) {
     HPointer router = dec(args[0]);
     HPointer subs = dec(args[2]);
@@ -342,16 +353,17 @@ void* onEffectsEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(alloc::unit())));
 }
 
-// The evaluator of `onSelfMsg : Router -> Never -> () -> Task Never ()`. Returns a Task that succeeds with the state,
-// `args[2]`. No self message is ever sent.
+/// Returns a Task that succeeds with the state, `args[2]`. The evaluator of `onSelfMsg`, whose `args` are the router,
+/// the message and the state. This manager sends itself no messages.
 void* onSelfMsgEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(dec(args[2]))));
 }
 
 
-// The evaluator of `subMap : (a -> b) -> MySub a -> MySub b`. Returns a subscription with the same constructor and
-// WebSocket id whose tagger applies `f` to what the old tagger returns. A value whose constructor tag is neither
-// `MySub` constructor's is returned unchanged.
+/// Returns the subscription `args[1]` with its messages mapped by the function `args[0]`: the same constructor and
+/// WebSocket id, and a tagger that applies the function to what the old tagger returns. The evaluator of
+/// `subMap : (a -> b) -> MySub a -> MySub b`. A value whose constructor tag is neither `MySub` constructor's is
+/// returned unchanged.
 void* subMapEval(void* args[]) {
     HPointer f = dec(args[0]);
     HPointer sub = dec(args[1]);
@@ -361,14 +373,14 @@ void* subMapEval(void* args[]) {
     uint16_t ctor = 0;
     Elm::StackRootGuard g({&f, &sub, &old, &composed});
     {
-        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));   // no allocation in scope
+        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));   // nothing in this block allocates
         if (s->ctor != CTOR_ON_MESSAGE && s->ctor != CTOR_ON_CLOSE)
             return reinterpret_cast<void*>(enc(sub));
         ctor = s->ctor;
         wsId = s->values[SUB_WS_FIELD].i;
         old = s->values[SUB_TAGGER_FIELD].p;
     }
-    composed = Elm::Platform::composeTaggers(f, old);  // f (old x), each in its own kind
+    composed = Elm::Platform::composeTaggers(f, old);
     std::vector<Unboxable> fields{alloc::unboxedInt(wsId), alloc::boxed(composed)};
     return reinterpret_cast<void*>(enc(alloc::custom(ctor, fields, SUB_MASK)));
 }
@@ -392,8 +404,8 @@ using namespace Eco::System;
 
 namespace {
 
-// Allocates the manager's closures, keeping them rooted until all are allocated, and registers them under
-// "WebSocket". The cmdMap is the empty list, since the manager has no commands.
+/// Allocates the manager's closures and registers them under "WebSocket". The cmdMap is the empty list, which
+/// means none, since the manager has no commands.
 void registerWsManager() {
     HPointer initCl = alloc::listNil();
     HPointer effCl = alloc::listNil();

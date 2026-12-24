@@ -1,14 +1,21 @@
 //===- HttpServer.cpp - eco/system kernel module HttpServer ---------------===//
 //
-// Each body that reads its payload does so in a block scope, through raw pointers, copying what it needs into C++
-// values. Nothing in that scope allocates on the heap, so the pointers stay valid; only after the scope does the
-// body allocate, park its resume closure or call out.
+// A body reads its payload in a block of its own, through raw pointers into the Elm heap. Nothing in that block may
+// allocate on the heap, since an allocation can move the payload. The body allocates on the heap and parks its closure
+// only after the block. A function called inside it, such as `writeHtml`, must be one that does not allocate there.
 //
-// An asynchronous body parks its resume under a token with `Scheduler::parkResume`, which also takes the hold that
-// keeps the program running until the task completes. `token` and `counted` record that for
-// `ECO_SYSTEM_ASYNC_GUARD`, so that in the FErr bodies an exception afterwards fails the task and releases the hold;
-// in the `Never` bodies an exception is fatal. When nothing is left to wait for, `completeNow` resumes the task and
-// releases the hold itself. The bodies return `()` as the kill handle, so killing a task cancels nothing.
+// Unless it refuses its options at once, an asynchronous body parks `resume` with `Scheduler::parkResume`, which also
+// takes the hold that keeps the program running until the Task completes. It records both in `token` and `counted`,
+// from which `ECO_SYSTEM_ASYNC_GUARD` knows what to undo if an exception follows. From then on the token stands for the
+// Task: whoever is given it, a pool job or the HTTP tables, resumes the Task and releases the hold. If the tables do
+// not take it, because there is nothing to wait for, `completeNow` does both. A refusal calls `resume` directly, with
+// neither a parked closure nor a hold.
+//
+// A kill handle of `()` takes no parked closure away, so the completion of a pool job runs even when its Task was
+// killed.
+//
+// Two types named `ListenResult` are used. `HttpSrv::ListenResult`, which `createServer` gets from `listenOn`, does not
+// own its socket, so `CreateRes` does. The one of `Socket.hpp`, which `createServerWith` gets from `tcpListenOn`, does.
 //
 //===----------------------------------------------------------------------===//
 
@@ -39,14 +46,18 @@ namespace {
 using HttpSrv::ResponseData;
 using HttpSrv::ServerConfig;
 
-// The result of `createServer`'s pool job. It owns the listening fd in `listen.fd` until `createComplete` takes it
-// by setting it to -1, and, except on Windows, closes the fd when destroyed still holding it, as when the result is
-// dropped without completing. A move hands the fd over. `host` is the requested host name.
+/// The result of the pool job of `httpServerCreateServerBody`: the listening socket or the reason there is none, and
+/// the host name asked for.
+///
+/// It owns the socket in `listen.fd`. Moving hands the socket over and leaves the moved-from object owning none.
+/// Destroying a result that still owns a socket closes it, except on Windows, where no socket is opened. To keep the
+/// socket, set `listen.fd` to -1.
 struct CreateRes {
     HttpSrv::ListenResult listen;
     std::string host;
 
     CreateRes() = default;
+    /// Takes over the socket and the texts of `o`.
     CreateRes(CreateRes&& o) noexcept : listen(std::move(o.listen)), host(std::move(o.host)) {
         o.listen.fd = -1;
     }
@@ -59,33 +70,33 @@ struct CreateRes {
     }
 };
 
-// Returns `host:port` as the URL authority used for requests that carry no Host header. A host containing ':'
-// that is not already bracketed is bracketed as an IPv6 literal, and an empty host becomes "localhost".
+/// Returns `host:port`, used in the URL of a request that names no host. A `host` that contains a ':' is put in
+/// brackets, as an IPv6 address, unless it already starts with one. An empty `host` becomes "localhost".
 std::string authorityOf(const std::string& host, int64_t port) {
     std::string h = host.empty() ? std::string("localhost") : host;
     if (h.find(':') != std::string::npos && h.front() != '[') h = "[" + h + "]";
     return h + ":" + std::to_string(port);
 }
 
-// Returns a Task that succeeds with `( id, address, port )`. The mask 0x11 marks slots 0 and 2 as unboxed Ints,
-// at two bits per slot.
+/// Returns a Task that succeeds with `( id, address, port )`, the result of both ways to start a server.
 HPointer serverResult(int64_t id, const std::string& address, int64_t port) {
     HPointer text = alloc::allocStringFromUTF8(address);
-    // `text` goes straight into `tuple3`, which roots its boxed arguments across its allocation.
+    // `text` needs no root: `tuple3` roots it. The mask 0x11 marks the first and third slots as raw Ints.
     return succeed(alloc::tuple3(alloc::unboxedInt(id), alloc::boxed(text), alloc::unboxedInt(port), 0x11));
 }
 
-// Returns the Node-style message of the failed listen `r`: its `message`, or, for an errno failure,
-// "syscall CODE: text where" with the C library's strerror as the text. Eco thread only: strerror is not
-// synchronised, which is why the worker that ran `listenOn` leaves it to this function.
+/// Returns the message of the failed listen `r`: its own `message` or, for a system error,
+/// "syscall CODE: text where", with the C library's text for the errno. Must be called on the eco thread, since
+/// `strerror` is not safe to call on a worker.
 std::string listenFailureMessage(const HttpSrv::ListenResult& r) {
     if (r.sysErr == 0) return r.message;
     const char* m = std::strerror(r.sysErr);
     return r.syscall + " " + r.code + ": " + (m ? m : "") + " " + r.where;
 }
 
-// Builds `createServer`'s Task from its job's result on the eco thread: the FErr from listening, or the new
-// server's result after the fd is handed to `httpTablesStartServer`.
+/// Completes `httpServerCreateServerBody` on the eco thread from its job's `CreateRes`: starts the server on the
+/// socket, taking it out of the result, and returns the Task with the server's id and address. If the listen failed, it
+/// returns a failed Task instead.
 HPointer createComplete(PoolResult& pr) {
     auto& r = pr.as<CreateRes>();
     if (r.listen.fd < 0) return failFErr(r.listen.code, listenFailureMessage(r.listen));
@@ -98,8 +109,8 @@ HPointer createComplete(PoolResult& pr) {
     return serverResult(id, address, r.listen.boundPort);
 }
 
-// Returns the ALPN protocols a TLS server offers, in order of preference: "h2" when `http2`, then "http/1.1" when
-// `http1`. It is unused on Windows, where no TLS server is built.
+/// Returns the ALPN names of the protocols a TLS server serves, the preferred one first. Not used on Windows, where no
+/// TLS server is made.
 [[maybe_unused]] std::vector<std::string> httpServerAlpn(bool http1, bool http2) {
     std::vector<std::string> alpn;
     if (http2) alpn.push_back("h2");
@@ -107,27 +118,30 @@ HPointer createComplete(PoolResult& pr) {
     return alpn;
 }
 
-// The options of `createServerWith`, copied out of the heap. `maxConnections` is negative for no limit, and the
-// certificate chain and private key are empty without TLS.
+/// The options of `httpServerCreateServerWithBody`, copied out of the heap.
 struct WithSpec {
     std::string address;
     int64_t port = 0;
-    int64_t maxConnections = -1;
-    std::string certificateChain, privateKey;   // cfg.tls
+    int64_t maxConnections = -1;                ///< Negative means no limit.
+    std::string certificateChain, privateKey;   ///< PEM text, used only when `cfg.tls` is set.
     ServerConfig cfg;
 };
 
-// The result of `createServerWith`'s pool job. `listen.owned` closes the fd unless `createWithComplete` takes it.
-// `spec` has its certificate chain and private key cleared.
+/// The result of the pool job of `httpServerCreateServerWithBody`: a listening socket and what the server needs, or the
+/// reason there is none.
+///
+/// `listen` owns the socket and closes it when destroyed, unless `listen.owned.fd` has been set to -1. If the TLS
+/// settings could not be built, `code` is not empty, and `listen` and `spec` keep their defaults.
 struct WithRes {
     ListenResult listen;
-    WithSpec spec;
-    std::shared_ptr<TlsServerConfig> tls;   // null without TLS, or when building the context failed
-    std::string code, message;              // the TLS context failure when `code` is not empty
+    WithSpec spec;                          ///< The options, without the certificate chain and private key.
+    std::shared_ptr<TlsServerConfig> tls;   ///< Null without TLS, or when the settings could not be built.
+    std::string code, message;              ///< The failure to build the TLS settings; a failed listen is in `listen`.
 };
 
-// Builds `createServerWith`'s Task from its job's result on the eco thread: the TLS failure, the listen failure,
-// or the new server's result after the fd is handed to `httpTablesStartServer`.
+/// Completes `httpServerCreateServerWithBody` on the eco thread from its job's `WithRes`: starts the server on the
+/// socket, taking it out of the result, and returns the Task with the server's id and address. If the TLS settings or
+/// the listen failed, it returns a failed Task instead.
 HPointer createWithComplete(PoolResult& pr) {
     auto& r = pr.as<WithRes>();
     if (!r.code.empty()) return failFErr(r.code, r.message);
@@ -142,9 +156,12 @@ HPointer createWithComplete(PoolResult& pr) {
     return serverResult(id, address, r.listen.bound.port);
 }
 
-// Completes the task parked under `token` with `()` now: discards the parked closure, calls `resume`, and then
-// releases the hold and clears `token` and `counted`. The hold is released only after the resume has run, so the
-// program cannot be judged finished in between.
+/// Completes with `()` the Task whose closure `resume` is parked under `token`, releases its hold, and clears `token`
+/// and `counted`. No exception may follow in the caller, since its guard would take the cleared `token` to mean that
+/// `resume` has not been called.
+///
+/// `resume` must be rooted by the caller. The hold is released only after the resume has queued the process, so at no
+/// moment is there neither a hold nor a queued process to keep the program running.
 void completeNow(HPointer& resume, uint64_t& token, bool& counted) {
     auto& s = Scheduler::instance();
     (void)s.takePendingResume(token);
@@ -156,8 +173,8 @@ void completeNow(HPointer& resume, uint64_t& token, bool& counted) {
     counted = false;
 }
 
-// Appends to `data.headers` one `( name, value )` line for each value of each `( name, values )` pair in the list
-// `headers`. It does not allocate on the heap, so it may run inside a body's copy-out scope.
+/// Appends to `data.headers` one line for each value of each `( name, values )` pair in the Elm list `headers`, in
+/// order. Does not allocate on the Elm heap, so the caller's raw heap pointers stay good.
 void copyHeaders(HPointer headers, ResponseData& data) {
     for (alloc::ListCursor c(headers); !c.done(); c.next()) {
         Tuple2* h = asTuple2(c.current().p);
@@ -167,8 +184,11 @@ void copyHeaders(HPointer headers, ResponseData& data) {
     }
 }
 
-// Parks `resume` with its hold, recording that in `token` and `counted`, and asks `httpTablesRespond` to send
-// `data` for `key`, completing the task at once when the key is not in the table. Returns `()` as the kill handle.
+/// Answers request `key` with `data`, and completes the Task of `resume` once the transport has taken the response or
+/// it can no longer be sent, or at once when no request is waiting under `key`. Returns `()`, the kill handle.
+///
+/// `resume` is parked here, and `token` and `counted`, the caller's guard variables, are set to match. This function's
+/// own copy of `resume` is not rooted.
 HPointer submitResponse(int64_t key, ResponseData data, HPointer resume, uint64_t& token,
                         bool& counted);
 
@@ -219,11 +239,11 @@ HPointer httpServerCreateServerWithBody(HPointer captured, HPointer resume) {
             Tuple2* hm = asTuple2(target->b.p);
             spec.address = toStdString(ap->a.p);
             spec.port = ap->b.i;
-            protocols = hm->a.i;   // bit 0 HTTP/1.x, bit 1 HTTP/2
+            protocols = hm->a.i;
             spec.maxConnections = hm->b.i;
             hasTls = !alloc::isConstant(tlsHP);   // Nothing is an embedded constant
             if (hasTls) {
-                // Just ( certificateChain, privateKey ): ctor 0, one boxed value.
+                // Just, whose one value is the pair.
                 auto* just = static_cast<Custom*>(Allocator::resolveFast(tlsHP));
                 Tuple2* pair = asTuple2(just->values[0].p);
                 spec.certificateChain = toStdString(pair->a.p);
@@ -237,7 +257,7 @@ HPointer httpServerCreateServerWithBody(HPointer captured, HPointer resume) {
             spec.cfg.requestMs = times->c.i;
             spec.cfg.maxBodySize = sizes->a.i;
             spec.cfg.maxHeaderSize = sizes->b.i;
-            spec.cfg.maxConcurrentStreams = sizes->c.i;   // HTTP/2 only
+            spec.cfg.maxConcurrentStreams = sizes->c.i;
         }
         spec.cfg.tls = hasTls;
         spec.cfg.http1 = (protocols & 1) != 0;
@@ -272,11 +292,11 @@ HPointer httpServerCreateServerWithBody(HPointer captured, HPointer resume) {
             [spec = std::move(spec)]() -> PoolResult {   // runs on a worker: no heap access
                 WithRes r;
 #ifndef _WIN32
-                if (spec.cfg.tls) {   // the context first, so that a bad certificate opens no socket
+                if (spec.cfg.tls) {   // before the listen, so that a bad certificate opens no socket
                     TlsError err;
                     TlsServerMode mode;
-                    mode.alpnNoAck = spec.cfg.http1;  // a client offering no ALPN match is served HTTP/1.1
-                    mode.h2Ciphers = spec.cfg.http2;  // HTTP/2's TLS 1.2 cipher restriction (RFC 9113)
+                    mode.alpnNoAck = spec.cfg.http1;  // a client that offers neither protocol gets HTTP/1.x
+                    mode.h2Ciphers = spec.cfg.http2;  // HTTP/2 forbids many TLS 1.2 ciphers
                     r.tls = buildTlsServerConfig(spec.certificateChain, spec.privateKey,
                                                  httpServerAlpn(spec.cfg.http1, spec.cfg.http2),
                                                  err, mode);
@@ -332,7 +352,7 @@ HPointer httpServerRespondHtmlBody(HPointer captured, HPointer resume) {
             data.status = ks->b.i;
             Tuple3* hdn = asTuple3(outer->b.p);
             copyHeaders(hdn->a.p, data);
-            if (::Elm::hpBits(hdn->b.p) == ::Elm::hpBits(alloc::elmTrue()))   // Bool: a constant
+            if (::Elm::hpBits(hdn->b.p) == ::Elm::hpBits(alloc::elmTrue()))   // a Bool is an embedded constant
                 data.body = "<!DOCTYPE html>";
             // writeHtml neither allocates on the heap nor calls Elm, so `hdn` stays valid across the walk.
             ::Elm::Kernel::VirtualDom::writeHtml(enc(hdn->c.p), data.body);
@@ -362,7 +382,7 @@ HPointer httpServerCloseServerBody(HPointer captured, HPointer resume) {
     bool counted = false;
     ECO_SYSTEM_ASYNC_GUARD(Never, resume, token, counted,
         int64_t id = 0, deadlineMs = 0;
-        {
+        {   // no heap allocation in this scope
             Tuple2* t = asTuple2(captured);
             id = t->a.i;
             deadlineMs = t->b.i;

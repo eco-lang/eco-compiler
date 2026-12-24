@@ -1,17 +1,54 @@
-//===- EcoSystemCoreTest.cpp - Unit tests for EcoSystem_Core --------------===//
+// The services under eco/system (threads, event loop, streams, HTTP and WebSocket codecs) are C++ that an Elm program
+// reaches only through several layers. An end-to-end test that fails says little about which layer is at fault, and
+// many of the faults that matter, such as an event delivered for a closed descriptor, are hard to provoke from Elm at
+// all. These tests drive the services directly, without an Elm program. The file also holds `main` for the whole
+// `eco-system-core-test` binary, whose other sources are described in EcoSystemCoreTest.hpp.
 //
-// plans/eco-system-library.md Phase 2 step 2.8 (and the WS1 refactors of
-// plans/eco-system-websockets.md: Conn protocols, listener callback mode,
-// mapped stream pairs). No Elm program: the services
-// are driven directly and their result queues are popped by hand (the
-// scheduler loop never runs). A heap is initialised only because the
-// Scheduler singleton (embed-mode flag, pending-resume registry) needs one;
-// the guard/kill-handle tests allocate a few objects.
+// The main thread plays the eco thread, the one that owns the Elm heap and runs the Scheduler: `initCoreRuntime`
+// gives it both. The Scheduler's event loop never runs. A test instead takes results out of a service's queue itself,
+// or calls the drain that the event loop would have called. Where a service expects an Elm function, it gets a
+// closure over a C++ function. The stream tests allocate Elm values, and two of them run a minor collection. The
+// event loop for sockets, the `IoReactor`, does run, on its own thread, and `onReactor` is how a test runs code
+// there. HTTP servers listen on real loopback sockets.
 //
-// Build: cmake --build <dir> --target eco-system-core-test
-// Run:   <dir>/system-kernel/eco-system-core-test
+// The services are singletons whose queues outlive a test, so the tests run in the fixed order that `main` gives, and
+// a result one of them leaves behind may be seen by a later one. A failed check is counted and printed, and the test
+// goes on (CoreCheck.hpp).
 //
-//===----------------------------------------------------------------------===//
+// What the tests establish:
+//
+//   * `testErrnoNames`: the names of six errno values, and "UNKNOWN" for two numbers that are none.
+//   * `testPoolResult`, `testPool1000`, `testPoolExceptionAndCancel`: a job result moves its value and is empty
+//     afterwards; 1000 jobs each give one correct result; an exception becomes a `PoolException`; a queued job can be
+//     cancelled and a running one cannot.
+//   * `testFdChannel...`, `testChannelDrainDispatch`: reads, writes, end of input and close over a pipe; `shutdown`
+//     ends a blocked read; stderr is not closed; the drain hands a result to the registered dispatch.
+//   * `testSignalService...`: subscription counts, listeners and their order, chaining to the previous disposition
+//     and restoring it, and refusal in embed mode.
+//   * `testGuardsAndHelpers`, `testRegistry`: the failure Tasks that kernels build, the kill handle, and the ids of a
+//     `Registry`.
+//   * `testHttpServerWireFormat`: which headers and body `serializeH1` writes, and what `headersAskClose` accepts.
+//   * `testSocketUtil`: descriptor flags, address conversions and resolver error codes.
+//   * `testReactor...`: IO, idleness, many handlers, commands submitted by racing threads, keys that are out of date,
+//     timers, `closeAll` and `quiesce`.
+//   * `testMappedSource`, `testMappedReaderAttach`, `testMappedSink`: streams whose chunks a closure converts.
+//   * `testConnProtocolHandoff`, `testConnMultiTimer`, `testListenerCallbackMode`: changing the protocol of a
+//     connection without losing bytes, several deadlines on one connection, and the limit on open connections.
+//   * `testHttp1...`: pipelining, limits, malformed requests, upgrades, timeouts and server close over HTTP/1.x.
+//   * `testHttp2Protocol`: settings, request mapping, the server's own answers, resets, the stream limit and GOAWAY.
+//   * `testWsFrameCodec`, `testWsDeflate`, `testWsHttpHeads`: WebSocket frames, compression and HTTP heads.
+//   * `testChildScenarioHarness`: that a child scenario's exit status, output and crash are reported.
+//
+// Among what is not tested in this file: TLS and ALPN (HTTP/2 is served here over plain TCP); that an HTTP/1.x
+// connection sends no body after the answer to a HEAD request, which is checked only for `serializeH1`; the response
+// headers that reach an HTTP/2 client, other than `:status`; the end of a Task or of the program, since the event
+// loop does not run; a `Registry` after a heap reset; and, except after a 408 answer, that an HTTP/1.x connection
+// whose answer announces a close does close, since `readToEof` gives up after 5 seconds without saying so.
+//
+// The file needs POSIX, and in places Linux: it uses `SOCK_CLOEXEC`, `SOCK_NONBLOCK` and `MSG_NOSIGNAL` as they are,
+// and expects a 108-byte Unix path field and a network interface named "lo". Several tests wait for a fixed time to
+// see that nothing happens, and some bound how long a step takes, so a heavily loaded machine can make them fail, or
+// make a wait too short to notice a fault.
 
 #include "eco-system/Core/Core.hpp"
 #include "eco-system/Core/AsyncSources.hpp"
@@ -73,7 +110,8 @@
 #include "allocator/BoxPolicy.hpp"
 
 #if ECO_FORBID_PRIMITIVE_BOXES
-// A unit test, which boxes Ints on purpose: the box assert (REP_BOX_002) is for programs, so it is permitted here.
+/// A variable whose initialization lets this process make heap boxes for Int, Float and Char, which `BoxPolicy.hpp`
+/// makes a fatal error by default. An area file boxes an Int on purpose. The value itself is not used.
 static const bool g_unitTestPermitsBoxes = (eco_primitive_boxes_permitted = true);
 #endif
 
@@ -81,13 +119,15 @@ using namespace Eco::System;
 
 namespace {
 
-// CHECK and the counters are shared with the area files (<Area>Test.cpp) through CoreCheck.hpp.
 using CoreTest::g_checks;
 using CoreTest::g_failures;
 
+/// The clock for every wait and measured time in this file. It does not jump when the system time is changed.
 using Clock = std::chrono::steady_clock;
 
-// Polls `pop` until it yields `n` items or `timeoutMs` passes.
+/// Collects items from `pop` until there are `n` of them or `timeoutMs` has passed, and returns those it got, which
+/// may be fewer. `pop(T&)` must fill in its argument and return true, or return false when it has nothing. It is
+/// called about once a millisecond while it has nothing, and not at all if `n` is 0.
 template <typename T, typename Pop>
 std::vector<T> popN(size_t n, int timeoutMs, Pop pop) {
     std::vector<T> out;
@@ -103,6 +143,7 @@ std::vector<T> popN(size_t n, int timeoutMs, Pop pop) {
     return out;
 }
 
+/// Returns up to `n` results from the channel-results queue, waiting at most `timeoutMs` for them, as `popN` does.
 std::vector<ChannelResult> popChannel(size_t n, int timeoutMs = 5000) {
     return popN<ChannelResult>(n, timeoutMs,
                                [](ChannelResult& r) { return tryPopChannelResult(r); });
@@ -110,6 +151,7 @@ std::vector<ChannelResult> popChannel(size_t n, int timeoutMs = 5000) {
 
 // ---------------------------------------------------------------------------
 
+/// Checks `errnoName` for six errno values, and that two numbers that are not errno values give "UNKNOWN".
 void testErrnoNames() {
     std::printf("errno names\n");
     CHECK(std::string(errnoName(ENOENT)) == "ENOENT");
@@ -124,18 +166,24 @@ void testErrnoNames() {
 
 // ---------------------------------------------------------------------------
 
+/// A job result small enough for a `PoolResult` to hold without a separate allocation.
 struct SquareRes {
     uint64_t token;
     uint64_t square;
 };
 
+/// A job result too big for the buffer inside a `PoolResult`, which must then allocate it separately.
 struct BigRes {
     std::string text;
     char pad[200];
 };
 
+/// Stands in for a job's completion. These tests take results from the pool themselves, so nothing calls it. Its
+/// address is compared, to see that the pool passes it on.
 HPointer unusedComplete(PoolResult&) { return alloc::unit(); }
 
+/// Checks that a `PoolResult` knows the type it holds, that moving it hands over the value and leaves the source
+/// empty, for a value held inline and for one held separately, and that `reset` empties it.
 void testPoolResult() {
     std::printf("PoolResult\n");
     PoolResult a = PoolResult::of(SquareRes{3, 9});
@@ -148,19 +196,22 @@ void testPoolResult() {
 
     BigRes big;
     big.text = std::string(1000, 'x');
-    PoolResult c = PoolResult::of(std::move(big));    // heap-held
+    PoolResult c = PoolResult::of(std::move(big));    // held in a separate allocation
     PoolResult d;
     d = std::move(c);
     CHECK(c.empty());
     CHECK(d.as<BigRes>().text.size() == 1000);
 
-    PoolResult e = PoolResult::of(std::string("inline string"));   // inline-held
+    PoolResult e = PoolResult::of(std::string("inline string"));   // held inline
     PoolResult f = std::move(e);
     CHECK(f.as<std::string>() == "inline string");
     f.reset();
     CHECK(f.empty());
 }
 
+/// Checks that 1000 jobs give 1000 results, one for each token, each with the value its own job computed and the
+/// completion it was submitted with, and that the pool has between one and four threads. The order of the results is
+/// not checked.
 void testPool1000() {
     std::printf("SysWorkPool: 1000 jobs\n");
     auto& pool = SysWorkPool::instance();
@@ -191,6 +242,10 @@ void testPool1000() {
     CHECK(!pool.hasReady());
 }
 
+/// Checks that a job that throws gives a `PoolException` with the exception's message, under the job's token and error
+/// shape, and that `cancel` removes a job that is still queued, once, but not one that is running.
+///
+/// To keep a job queued, the test first blocks every worker with a job of its own.
 void testPoolExceptionAndCancel() {
     std::printf("SysWorkPool: exceptions and cancel\n");
     auto& pool = SysWorkPool::instance();
@@ -208,7 +263,7 @@ void testPoolExceptionAndCancel() {
         CHECK(items[0].result.as<PoolException>().what == "boom");
     }
 
-    // Occupy every worker, then queue one more job and cancel it (T7).
+    // Occupy every worker, then queue one more job and cancel it.
     std::mutex m;
     std::condition_variable cv;
     bool release = false;
@@ -248,6 +303,11 @@ void testPoolExceptionAndCancel() {
 
 // ---------------------------------------------------------------------------
 
+/// Checks two `FdChannel`s at the ends of one pipe: a short write and read, 1 MiB in pieces, the end of input after the
+/// writer closes, ECANCELED for a write requested after the close, and the answer to closing the reader.
+///
+/// It also checks that both ends of the pipe are close-on-exec, and that the descriptor of the read end is closed 20 ms
+/// after its channel has gone. The write end is not checked for that.
 void testFdChannelPipe() {
     std::printf("FdChannel: pipe read/write/close\n");
     int p[2];
@@ -272,7 +332,7 @@ void testFdChannelPipe() {
     CHECK(byToken[12].err == 0 && byToken[12].bytes == "hello" && !byToken[12].eof);
     CHECK(byToken[12].channelId == r->id());
 
-    // 1 MiB through a 64 KiB pipe: chunked writes interleaved with reads.
+    // More than a pipe holds by default, so the one write can finish only while reads make room for it.
     std::string big(1 << 20, '\0');
     for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<char>('a' + i % 26);
     w->requestWrite(20, big);
@@ -299,7 +359,6 @@ void testFdChannelPipe() {
     CHECK(writeDone);
     CHECK(got == big);
 
-    // Graceful close of the writer: Close result, then the reader sees EOF.
     w->close(30);
     auto closed = popChannel(1);
     CHECK(closed.size() == 1 && closed[0].op == ChannelResult::Op::Close &&
@@ -308,7 +367,6 @@ void testFdChannelPipe() {
     auto eof = popChannel(1);
     CHECK(eof.size() == 1 && eof[0].token == 31 && eof[0].eof && eof[0].err == 0);
 
-    // Requests after close are cancelled.
     w->requestWrite(32, "late");
     auto late = popChannel(1);
     CHECK(late.size() == 1 && late[0].token == 32 && late[0].err == ECANCELED);
@@ -319,16 +377,17 @@ void testFdChannelPipe() {
     CHECK(rc.size() == 1 && rc[0].token == 33 && rc[0].op == ChannelResult::Op::Close);
     delete r;
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    // The channel threads closed both ends.
     CHECK(::fcntl(p[0], F_GETFD) == -1 && errno == EBADF);
 }
 
+/// Checks that `shutdown` answers two reads that wait on an empty pipe with ECANCELED, in under a second, and that no
+/// result came before it. A second `shutdown` is made, but nothing after it is checked.
 void testFdChannelShutdownWakes() {
     std::printf("FdChannel: shutdown wakes a blocked read\n");
     int p[2];
     CHECK(makeCloexecPipe(p, false) == 0);
     auto* r = new FdChannel(p[0]);
-    r->requestRead(40, 10);   // no writer data: the thread blocks in poll
+    r->requestRead(40, 10);   // nothing is ever written, so the channel thread waits
     r->requestRead(41, 10);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     ChannelResult none;
@@ -340,11 +399,13 @@ void testFdChannelShutdownWakes() {
     CHECK(res.size() == 2);
     for (auto& x : res) CHECK(x.err == ECANCELED && (x.token == 40 || x.token == 41));
     CHECK(ms < 1000);
-    r->shutdown();   // idempotent
+    r->shutdown();   // a second call must be harmless
     delete r;
     ::close(p[1]);
 }
 
+/// Checks that closing a channel over descriptor 2 succeeds and leaves the descriptor open with the same flags.
+/// Descriptors 0 and 1 are not tried, despite the name.
 void testFdChannelStdioNeverClosed() {
     std::printf("FdChannel: fds 0-2 are never closed\n");
     int before = ::fcntl(2, F_GETFD);
@@ -358,9 +419,15 @@ void testFdChannelStdioNeverClosed() {
     CHECK(before != -1);
 }
 
+/// The results that `recordDispatch` has been given, in order. Main thread only.
 std::vector<ChannelResult> g_dispatched;
+/// A channel dispatch that keeps a copy of each result in `g_dispatched`.
 void recordDispatch(ChannelResult& r) { g_dispatched.push_back(r); }
 
+/// Checks that running the drain sources hands the result of a write to the function set with `setChannelDispatch`.
+///
+/// It leaves no dispatch set and empties the results queue, so that the tests that pop results by hand find none of
+/// its.
 void testChannelDrainDispatch() {
     std::printf("ChannelDrain: dispatch callback\n");
     int p[2];
@@ -371,7 +438,7 @@ void testChannelDrainDispatch() {
     auto deadline = Clock::now() + std::chrono::seconds(5);
     while (!channelResultsReady() && Clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    runDrainSources();   // what the scheduler loop would call
+    runDrainSources();   // what the event loop would call
     CHECK(g_dispatched.size() == 1 && g_dispatched[0].token == 60 &&
           g_dispatched[0].written == 3);
     setChannelDispatch(nullptr);
@@ -385,16 +452,19 @@ void testChannelDrainDispatch() {
 
 // ---------------------------------------------------------------------------
 
+/// Returns the handler now installed for `signo`, which may be `SIG_DFL` or `SIG_IGN`.
 void (*currentHandler(int signo))(int) {
     struct sigaction sa {};
     ::sigaction(signo, nullptr, &sa);
     return sa.sa_handler;
 }
 
+/// The signals that `recordSignal` has been called with, in order. Main thread only.
 std::vector<int> g_signals;
+/// A signal listener that adds the signal to `g_signals`.
 void recordSignal(int signo, void*) { g_signals.push_back(signo); }
 
-// Waits until the reader thread has queued at least one signal.
+/// Waits until the signal queue is not empty, for at most 5 seconds. Reports nothing if the time runs out.
 void waitSignalReady() {
     auto& svc = SignalService::instance();
     auto deadline = Clock::now() + std::chrono::seconds(5);
@@ -402,13 +472,20 @@ void waitSignalReady() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
-// Raises `signo` and runs the drain until it has been delivered.
+/// Raises `signo` on this thread, waits until a signal has been queued, and runs the signal drain once, which calls the
+/// listeners. If no signal arrives in time the drain still runs, and it is left to the caller's checks to notice.
 void raiseAndDrain(int signo) {
     CHECK(::raise(signo) == 0);
     waitSignalReady();
     signalDrain();
 }
 
+/// Checks subscriptions to SIGUSR1: the count, the installed handler and its `SA_RESTART` flag, a raised signal
+/// arriving in the queue, one listener called by the drain, and the default disposition back after the last
+/// `unsubscribe`.
+///
+/// It also checks that giving back too much, or removing a listener twice, changes no count, that a signal without a
+/// listener is dropped, and that SIGKILL and signal 0 are refused.
 void testSignalService() {
     std::printf("SignalService: SIGUSR1\n");
     auto& svc = SignalService::instance();
@@ -428,8 +505,7 @@ void testSignalService() {
     auto got = popN<int>(1, 5000, [&](int& s) { return svc.tryPop(s); });
     CHECK(got.size() == 1 && got[0] == SIGUSR1);
 
-    // Through the drain and a listener (the listener holds a third
-    // subscription).
+    // The listener takes a third subscription.
     auto lid = svc.addListener(SIGUSR1, &recordSignal, nullptr);
     CHECK(lid != 0);
     CHECK(svc.subscribers(SIGUSR1) == 3);
@@ -441,7 +517,7 @@ void testSignalService() {
     CHECK(svc.listenerCount(SIGUSR1) == 0);
     svc.removeListener(lid);   // unknown id: ignored
     CHECK(svc.subscribers(SIGUSR1) == 2);
-    raiseAndDrain(SIGUSR1);    // no listener: popped and dropped
+    raiseAndDrain(SIGUSR1);    // no listener is left to call
     CHECK(g_signals.size() == 1);
 
     svc.unsubscribe(SIGUSR1);
@@ -457,25 +533,38 @@ void testSignalService() {
     CHECK(!svc.subscribe(0));
 }
 
+/// What the listeners below were called with, in order: a letter for the listener, the text at its `ctx` if it has
+/// one, and the signal number.
 struct ListenerLog {
     std::vector<std::string> events;
 };
+/// The log that the listeners below write to. Main thread only.
 ListenerLog g_llog;
+/// The id of `listenerRemover`, which it removes. 0 until it is added.
 SignalService::ListenerId g_selfRemoving = 0;
+/// The id of the listener added after `listenerRemover`, which it removes too. 0 until it is added.
 SignalService::ListenerId g_victim = 0;
 
+/// Logs a call as "A". `ctx` is null or a C string, which is logged as well.
 void listenerA(int signo, void* ctx) {
     g_llog.events.push_back(std::string("A") + (ctx ? static_cast<const char*>(ctx) : "") +
                             std::to_string(signo));
 }
+/// Logs a call as "B".
 void listenerB(int signo, void*) { g_llog.events.push_back("B" + std::to_string(signo)); }
-// Removes itself and the victim listener registered after it.
+/// Logs a call as "R", then removes itself and the listener `g_victim`.
 void listenerRemover(int signo, void*) {
     g_llog.events.push_back("R" + std::to_string(signo));
     SignalService::instance().removeListener(g_selfRemoving);
     SignalService::instance().removeListener(g_victim);
 }
 
+/// Checks which listeners are called, and in what order: those of the signal raised, in the order they were added,
+/// and none of another signal's.
+///
+/// It also checks that a null function and SIGKILL are refused, that a listener may remove itself and a later one
+/// while it runs, in which case the later one is not called, and that both signals are at their default disposition
+/// once every listener is removed.
 void testSignalServiceListeners() {
     std::printf("SignalService: per-signal, multi-listener dispatch\n");
     auto& svc = SignalService::instance();
@@ -489,8 +578,6 @@ void testSignalServiceListeners() {
     CHECK(!svc.addListener(SIGUSR1, nullptr, nullptr));   // no function: rejected
     CHECK(!svc.addListener(SIGKILL, &listenerB, nullptr));
 
-    // SIGUSR1 reaches both of its listeners, in registration order, and not
-    // SIGUSR2's; SIGUSR2 reaches only its own.
     g_llog.events.clear();
     raiseAndDrain(SIGUSR1);
     CHECK(g_llog.events.size() == 2);
@@ -502,24 +589,21 @@ void testSignalServiceListeners() {
     raiseAndDrain(SIGUSR2);
     CHECK(g_llog.events.size() == 1 && g_llog.events[0] == "A" + std::to_string(SIGUSR2));
 
-    // Direct dispatch (what the drain does per event) needs no signal.
+    // `dispatch` is what the drain calls for each queued signal. It needs no signal to be raised.
     g_llog.events.clear();
     svc.dispatch(SIGUSR2);
     CHECK(g_llog.events.size() == 1);
 
-    // A listener that removes itself and a later listener: the later one is
-    // not called for this event, and both are gone afterwards.
     g_selfRemoving = svc.addListener(SIGUSR1, &listenerRemover, nullptr);
     g_victim = svc.addListener(SIGUSR1, &listenerB, nullptr);
     CHECK(svc.listenerCount(SIGUSR1) == 4);
     g_llog.events.clear();
     svc.dispatch(SIGUSR1);
-    CHECK(g_llog.events.size() == 3);   // A, B, R (the victim B is skipped)
+    CHECK(g_llog.events.size() == 3);   // A, B, R: the victim, also a B, is not called
     if (g_llog.events.size() == 3) CHECK(g_llog.events[2] == "R" + std::to_string(SIGUSR1));
     CHECK(svc.listenerCount(SIGUSR1) == 2);
     CHECK(svc.subscribers(SIGUSR1) == 2);
 
-    // Removing the last listener of a signal restores its disposition.
     svc.removeListener(a1);
     svc.removeListener(b1);
     svc.removeListener(a2);
@@ -529,15 +613,21 @@ void testSignalServiceListeners() {
     CHECK(currentHandler(SIGUSR2) == SIG_DFL);
 }
 
+/// How often `prevHandler` has run.
 std::atomic<int> g_prevHandlerHits{0};
+/// A signal handler that stands for one installed before the service took the signal over.
 extern "C" void prevHandler(int) { g_prevHandlerHits.fetch_add(1); }
 
+/// Checks `chainToPrevious` for a SIGUSR2 whose previous disposition was a handler, which runs once without the
+/// signal being queued, and for one that was ignored. In both cases the service's handler is installed afterwards,
+/// and removing the listener brings the previous disposition back.
+///
+/// A call without a subscription leaves the disposition alone. Chaining to the default action is not tried here,
+/// because for SIGUSR2 it would end the process.
 void testSignalServiceChainToPrevious() {
     std::printf("SignalService: chainToPrevious\n");
     auto& svc = SignalService::instance();
 
-    // Previous disposition is a handler: chaining runs it once, and ours is
-    // reinstalled afterwards (the event is NOT queued again).
     struct sigaction mine {};
     mine.sa_handler = &prevHandler;
     sigemptyset(&mine.sa_mask);
@@ -546,13 +636,12 @@ void testSignalServiceChainToPrevious() {
     CHECK(lid != 0);
     svc.chainToPrevious(SIGUSR2);
     CHECK(g_prevHandlerHits.load() == 1);
-    CHECK(currentHandler(SIGUSR2) != &prevHandler);   // ours again
+    CHECK(currentHandler(SIGUSR2) != &prevHandler);   // the service's handler
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     CHECK(!svc.hasReady());
     svc.removeListener(lid);
-    CHECK(currentHandler(SIGUSR2) == &prevHandler);   // restored on removal
+    CHECK(currentHandler(SIGUSR2) == &prevHandler);   // the previous one is back
 
-    // Previous disposition SIG_IGN: the process survives the raise.
     mine.sa_handler = SIG_IGN;
     ::sigaction(SIGUSR2, &mine, nullptr);
     lid = svc.addListener(SIGUSR2, &listenerB, nullptr);
@@ -561,7 +650,7 @@ void testSignalServiceChainToPrevious() {
     svc.removeListener(lid);
     CHECK(currentHandler(SIGUSR2) == SIG_IGN);
 
-    // Not subscribed: a no-op (SIG_IGN stays, nothing raised).
+    // Nobody is subscribed now.
     svc.chainToPrevious(SIGUSR2);
     CHECK(currentHandler(SIGUSR2) == SIG_IGN);
 
@@ -569,6 +658,8 @@ void testSignalServiceChainToPrevious() {
     ::sigaction(SIGUSR2, &mine, nullptr);
 }
 
+/// Checks that `unsubscribe` brings back SIG_IGN when that was the disposition before `subscribe`. A handler function
+/// is not used here, despite the name; `testSignalServiceChainToPrevious` covers one.
 void testSignalServiceRestoresCustomHandler() {
     std::printf("SignalService: restores a previous custom handler\n");
     auto& svc = SignalService::instance();
@@ -584,6 +675,8 @@ void testSignalServiceRestoresCustomHandler() {
     ::sigaction(SIGUSR2, &mine, nullptr);
 }
 
+/// Checks that in embed mode, where signals belong to the host program, `subscribe` and `addListener` are refused and
+/// SIGUSR1 keeps its default disposition. It turns embed mode off again.
 void testSignalServiceEmbedMode() {
     std::printf("SignalService: no-op in embed mode\n");
     auto& sched = Scheduler::instance();
@@ -592,39 +685,49 @@ void testSignalServiceEmbedMode() {
     CHECK(!svc.subscribe(SIGUSR1));
     CHECK(svc.subscribers(SIGUSR1) == 0);
     CHECK(currentHandler(SIGUSR1) == SIG_DFL);
-    svc.unsubscribe(SIGUSR1);   // matching no-op
+    svc.unsubscribe(SIGUSR1);   // matches the refused `subscribe`
     CHECK(currentHandler(SIGUSR1) == SIG_DFL);
-    CHECK(svc.addListener(SIGUSR1, &listenerB, nullptr) == 0);   // inactive
+    CHECK(svc.addListener(SIGUSR1, &listenerB, nullptr) == 0);   // refused
     CHECK(svc.listenerCount(SIGUSR1) == 0);
     CHECK(currentHandler(SIGUSR1) == SIG_DFL);
     sched.setEmbedMode(false);
 }
 
 // ---------------------------------------------------------------------------
-// Heap-touching helpers (a few allocations; no Elm program).
+// Kernel body helpers, which allocate Elm values
 
+/// The tokens `cancelYes` has been called with, in order. Main thread only.
 std::vector<uint64_t> g_cancelled;
+/// A `CancelFn` that records `token` and reports the work as cancelled, so that the kill handle releases the hold.
 bool cancelYes(uint64_t token) { g_cancelled.push_back(token); return true; }
 
+/// A kernel body that throws "disk on fire" inside a guard of shape `FErr`.
 HPointer throwingBody(HPointer) {
     ECO_SYSTEM_BODY_GUARD(FErr,
         throw std::runtime_error("disk on fire");
     )
 }
 
+/// A kernel body that throws "bad stream" inside a guard of shape `SErr`.
 HPointer throwingSErrBody(HPointer) {
     ECO_SYSTEM_BODY_GUARD(SErr,
-        std::vector<int> v{1, 2, 3};   // commas in the body are fine
+        std::vector<int> v{1, 2, 3};   // a comma splits a macro's arguments, and must do no harm
         (void)v;
         throw std::runtime_error("bad stream");
     )
 }
 
+/// Returns the constructor of the Task `task`, such as `Task_Fail`.
 uint16_t taskCtor(HPointer task) {
     auto* t = static_cast<Elm::Task*>(Allocator::instance().resolve(task));
     return static_cast<uint16_t>(t->ctor);
 }
 
+/// Checks the Tasks that the helpers of `Core.hpp` build: the failures of the `FErr` and `SErr` guards, `failErrno`,
+/// `failRun` and `succeedBytes`. Then checks that calling a kill handle discards the parked resume closure, calls the
+/// cancel function with the token, and releases the hold.
+///
+/// The `RunErr` and `Never` guards are not covered here.
 void testGuardsAndHelpers() {
     std::printf("Core helpers: guards, failures, kill handle\n");
 
@@ -668,7 +771,7 @@ void testGuardsAndHelpers() {
         Tuple3* inner = asTuple3(outer->c.p);
         CHECK(inner->a.i == 3);
         CHECK(toStdBytes(inner->b.p) == "out");
-        CHECK(alloc::isNil(inner->c.p));   // empty Bytes is the constant
+        CHECK(alloc::isNil(inner->c.p));   // empty Bytes is the constant Nil
         CHECK(toStdBytes(inner->c.p).empty());
     }
 
@@ -680,9 +783,8 @@ void testGuardsAndHelpers() {
         CHECK(toStdBytes(task->value.p) == std::string("\x00\x01\x02", 3));
     }
 
-    // T7: the kill handle discards the pending resume and calls cancel.
     auto& sched = Scheduler::instance();
-    // The hold is what the binding body would have acquired (parkResume).
+    // `parkResume` takes the hold, a token that keeps the program running, as an async kernel body would.
     int before = sched.pendingAsync();
     uint64_t token = sched.parkResume(alloc::unit(), HoldKind::Task, "test.killHandle");
     HPointer kh = makeKillHandle(token, &cancelYes);
@@ -690,14 +792,18 @@ void testGuardsAndHelpers() {
     Scheduler::callClosure1(kh, alloc::unit());
     CHECK(g_cancelled.size() == 1 && g_cancelled[0] == token);
     CHECK(alloc::isNil(sched.takePendingResume(token)));
-    CHECK(sched.pendingAsync() == before);   // cancel removed it: the handle released
+    CHECK(sched.pendingAsync() == before);   // `cancelYes` returned true, so the kill handle released it
 }
 
+/// A `Registry` entry with one heap word, `a`, which is 0 for none.
 struct TestEntry {
     uint64_t a = 0;
+    /// Gives `f` the entry's word.
     template <typename F> void forEachWord(F&& f) { f(a); }
 };
 
+/// Checks that a `Registry` gives two entries different ids, finds an entry by its id, and erases one without the
+/// other. It tests neither a collection nor a heap reset, although the text it prints speaks of generations.
 void testRegistry() {
     std::printf("Registry: ids and generation keying\n");
     static auto* reg = new Registry<TestEntry>("eco-system-core-test");
@@ -714,17 +820,27 @@ void testRegistry() {
 } // namespace
 
 // ---------------------------------------------------------------------------
-// HttpServer wire format (plans/eco-system-websockets.md §3.4 "Responses",
-// phase WS2: serializeH1). The connections themselves are tested on the
-// reactor further down (testHttp1*).
+// HTTP/1.1 responses as bytes. The `testHttp1...` tests further down cover the connections.
 // ---------------------------------------------------------------------------
 
+/// A short name for the HTTP server's namespace.
 namespace HttpSrvT = Eco::System::HttpSrv;
 
+/// Returns whether `sub` occurs in `s`.
 bool contains(const std::string& s, const std::string& sub) {
     return s.find(sub) != std::string::npos;
 }
 
+/// Checks the bytes `serializeH1` writes for a response: the status line, the user's headers in order, and its own
+/// Content-Length and Connection headers in place of the user's.
+///
+/// - A Transfer-Encoding, a header with a line break in its value and one with an empty name are left out. A Date
+///   given by the user is kept, and one is added where there is none.
+/// - A HEAD response has the length without the body. A 204 has neither, and a 304 has no length.
+/// - Status 42 and four 1xx statuses become 500, and 299 is sent with the reason "unknown".
+///
+/// It also checks two reason phrases from `statusReason`, and that `headersAskClose` finds "close" as an item of a
+/// Connection header in any case, and does not take "closed", or another header, for it.
 void testHttpServerWireFormat() {
     std::printf("HttpServer: serializeH1 wire format\n");
     HttpSrvT::ResponseData r;
@@ -771,11 +887,10 @@ void testHttpServerWireFormat() {
     CHECK(!contains(HttpSrvT::serializeH1(nc, ka), "Content-Length"));
 
     HttpSrvT::ResponseData odd;
-    odd.status = 42;   // out of range → 500
+    odd.status = 42;   // below 200
     CHECK(HttpSrvT::serializeH1(odd, close).rfind("HTTP/1.1 500 Internal Server Error\r\n", 0) == 0);
     odd.status = 299;
     CHECK(HttpSrvT::serializeH1(odd, close).rfind("HTTP/1.1 299 unknown\r\n", 0) == 0);
-    // A user 1xx (and 101 outside an upgrade) is never a final response: 500.
     for (int64_t st : {100, 101, 103, 199}) {
         odd.status = st;
         std::string o = HttpSrvT::serializeH1(odd, close);
@@ -791,6 +906,7 @@ void testHttpServerWireFormat() {
     CHECK(!HttpSrvT::headersAskClose({{"Connection", "closed"}}));
 }
 
+/// Connects a blocking TCP socket to `port` on 127.0.0.1 and returns it, or -1 on failure. The caller must close it.
 int connectTo(int port) {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -805,6 +921,8 @@ int connectTo(int port) {
     return fd;
 }
 
+/// Sends all of `s` on `fd`, blocking until the socket has taken it. On an error it returns with the rest unsent and
+/// says nothing, so a test notices only by what the other side does.
 void sendAll(int fd, const std::string& s) {
     size_t off = 0;
     while (off < s.size()) {
@@ -818,7 +936,8 @@ void sendAll(int fd, const std::string& s) {
     }
 }
 
-// Reads until EOF (or 5 s).
+/// Returns what arrives on `fd` until the end of input, an error, or 5 seconds have passed. The result does not say
+/// which it was, so a check of the bytes alone passes also when the other side never ends the connection.
 std::string readToEof(int fd) {
     std::string out;
     char buf[4096];
@@ -833,7 +952,8 @@ std::string readToEof(int fd) {
     return out;
 }
 
-// Reads until `needle` arrives (or 5 s), without waiting for EOF.
+/// Returns what arrives on `fd` until it contains `needle`, the input ends or fails, or 5 seconds have passed. Bytes
+/// that come with `needle` are included.
 std::string readUntil(int fd, const std::string& needle) {
     std::string out;
     char buf[4096];
@@ -850,11 +970,17 @@ std::string readUntil(int fd, const std::string& needle) {
 
 
 // ===========================================================================
-// SocketUtil and IoReactor (plans/eco-system-sockets.md S2)
+// SocketUtil and IoReactor
 // ===========================================================================
 
 namespace {
 
+/// Checks the helpers of `SocketUtil.hpp`, each group under its own heading below: the flags of created and accepted
+/// sockets, IP addresses to and from text, IPv4 addresses mapped into IPv6, Unix paths, and the codes for resolver
+/// errors.
+///
+/// The IPv6 socket is skipped if it cannot be created. A failed `inetToSockaddr` or `unixSockaddr` is also checked to
+/// leave its output empty. The test creates and removes a socket file under /tmp.
 void testSocketUtil() {
     std::printf("SocketUtil: fd flags, sockaddr conversion, sun_path, gai codes\n");
 
@@ -899,7 +1025,7 @@ void testSocketUtil() {
     ::close(plain);
     CHECK(setCloexec(-1) == EBADF);
     for (int fd : {c, afd, lfd}) if (fd >= 0) ::close(fd);
-    CHECK(kSendFlags == MSG_NOSIGNAL);   // Linux
+    CHECK(kSendFlags == MSG_NOSIGNAL);
 
     // --- inet text <-> sockaddr ---------------------------------------------
     auto roundTrip = [](const std::string& in, int64_t p, std::string& out) {
@@ -934,7 +1060,7 @@ void testSocketUtil() {
         uint32_t id = 0;
         CHECK(parseScope("lo", id) && id == lo);
     }
-    CHECK(roundTrip("fe80::1%4000000", 1, out) && out == "fe80::1%4000000");   // no such interface: decimal
+    CHECK(roundTrip("fe80::1%4000000", 1, out) && out == "fe80::1%4000000");   // no such interface, so the number stays
     CHECK(scopeName(0).empty());
     uint32_t sid = 0;
     CHECK(parseScope("0", sid) && sid == 0);
@@ -951,20 +1077,20 @@ void testSocketUtil() {
     CHECK(inetToSockaddr("::1::2", 1, bad) == EINVAL);
     CHECK(inetToSockaddr("127.0.0.1", 65536, bad) == EINVAL);
     CHECK(inetToSockaddr("127.0.0.1", -1, bad) == EINVAL);
-    CHECK(bad.len == 0 && bad.family() == AF_UNSPEC);   // untouched on failure
+    CHECK(bad.len == 0 && bad.family() == AF_UNSPEC);   // no failure wrote to it
 
-    // --- IPv4 -> IPv4-mapped IPv6 (§D.4) --------------------------------------
+    // --- IPv4 -> IPv4-mapped IPv6 ---------------------------------------------
     SockAddr m;
     CHECK(inetToSockaddr("127.0.0.1", 5, m) == 0);
     CHECK(mapIPv4ToIPv6(m));
     CHECK(m.family() == AF_INET6 && m.len == sizeof(struct sockaddr_in6));
     CHECK(sockaddrToInet(m, out, port) && out == "::ffff:127.0.0.1" && port == 5);
-    CHECK(!mapIPv4ToIPv6(m));   // already IPv6: unchanged
+    CHECK(!mapIPv4ToIPv6(m));   // already IPv6
     CHECK(sockaddrToInet(m, out, port) && out == "::ffff:127.0.0.1");
 
-    // --- Unix paths (§D.3) ----------------------------------------------------
+    // --- Unix paths -----------------------------------------------------------
     CHECK(unixPathMax() == sizeof(sockaddr_un::sun_path));
-    CHECK(unixPathMax() == 108);   // Linux
+    CHECK(unixPathMax() == 108);   // the size on Linux
     SockAddr u;
     std::string p107(107, 'a');
     CHECK(unixSockaddr(p107, u) == 0);
@@ -978,7 +1104,7 @@ void testSocketUtil() {
     CHECK(unixSockaddr(utf8, u2) == ENAMETOOLONG);
     CHECK(unixSockaddr(std::string("a\0b", 3), u2) == EINVAL);
     CHECK(unixSockaddr("", u2) == ENOENT);
-    CHECK(unixSockaddr(std::string(300, '\0'), u2) == ENAMETOOLONG);   // length first
+    CHECK(unixSockaddr(std::string(300, '\0'), u2) == ENAMETOOLONG);   // the length is checked before the NULs
     CHECK(u2.len == 0);
     {
         struct sockaddr_un unnamed{};
@@ -1001,7 +1127,7 @@ void testSocketUtil() {
     ::close(us);
     ::unlink(sockPath.c_str());
 
-    // --- getaddrinfo codes (§3.3.6) --------------------------------------------
+    // --- getaddrinfo codes -----------------------------------------------------
     CHECK(std::string(gaiCode(EAI_NONAME, 0)) == "ENOTFOUND");
 #ifdef EAI_NODATA
     CHECK(std::string(gaiCode(EAI_NODATA, 0)) == "ENOTFOUND");
@@ -1016,10 +1142,15 @@ void testSocketUtil() {
 
 // --- reactor helpers ---------------------------------------------------------
 
+/// Returns the reactor, the event loop that serves every socket from its own thread. The reference stays valid for
+/// the rest of the process.
 IoReactor& R() { return IoReactor::instance(); }
 
-// Runs fn on the reactor thread and waits for it (aborts after 10 s: the
-// command captures this frame by reference).
+/// Runs `fn` on the reactor thread and returns when it has finished. `fn` may refer to the caller's locals. It must not
+/// throw, and this must not be called on the reactor thread itself.
+///
+/// If `fn` has not finished within 10 seconds the process is aborted. Returning instead would leave the reactor with a
+/// command that refers to a stack frame that is gone.
 void onReactor(const std::function<void()>& fn) {
     std::mutex mu;
     std::condition_variable cv;
@@ -1039,6 +1170,8 @@ void onReactor(const std::function<void()>& fn) {
     }
 }
 
+/// Waits until `pred()` returns true, calling it about once a millisecond, and returns true. Returns false if that
+/// has not happened within `timeoutMs`. `pred` is called at least once, on the calling thread.
 template <typename P>
 bool waitUntil(P pred, int timeoutMs = 5000) {
     auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
@@ -1049,9 +1182,12 @@ bool waitUntil(P pred, int timeoutMs = 5000) {
     return true;
 }
 
+/// Creates a connected pair of blocking Unix stream sockets in `sv`, which the caller must close, and returns whether
+/// that worked.
 bool makePair(int sv[2]) { return ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0; }
 
-// Reads exactly n bytes from a blocking fd (poll-bounded).
+/// Returns the next `n` bytes that arrive on `fd`, and leaves later ones unread. Returns fewer if the input ends or
+/// fails, or `timeoutMs` passes first.
 std::string recvExactly(int fd, size_t n, int timeoutMs = 10000) {
     std::string out;
     char buf[65536];
@@ -1068,7 +1204,8 @@ std::string recvExactly(int fd, size_t n, int timeoutMs = 10000) {
     return out;
 }
 
-// True when the peer sees EOF (recv 0) within timeoutMs.
+/// Returns whether the input of `fd` ends within `timeoutMs`. Data that comes before the end is read and dropped. An
+/// error, such as a reset, gives false.
 bool peerSeesEof(int fd, int timeoutMs = 5000) {
     char buf[256];
     auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
@@ -1082,14 +1219,18 @@ bool peerSeesEof(int fd, int timeoutMs = 5000) {
     return false;
 }
 
-// Echoes everything back; closes on EOF/error or closeAll.
+/// A reactor handler that sends back what it reads on its fd, which it owns. It removes itself and closes the fd at
+/// the end of input, on an error, and on `closeAll`. Output not yet sent is then dropped.
+///
+/// The atomic members are for the test to read from its own thread.
 struct EchoHandler : IoHandler {
     int fd;
-    std::string out;   // reactor thread only
+    std::string out;   ///< Read and not yet sent back. Reactor thread only.
     std::atomic<int> readyCalls{0};
     std::atomic<int> closeAllCalls{0};
     std::atomic<bool> closed{false};
-    std::atomic<uint64_t> keySeen{0};
+    std::atomic<uint64_t> keySeen{0};   ///< The key that `startEcho` registered it under. 0 otherwise.
+    /// Creates a handler that owns `f`, which must be non-blocking. The caller must register it.
     explicit EchoHandler(int f) : fd(f) {}
 
     void onReady(bool r, bool, bool e) override {
@@ -1111,6 +1252,8 @@ struct EchoHandler : IoHandler {
         }
         flush();
     }
+    /// Sends as much of `out` as the socket takes, and asks to be told when it takes more if some is left.
+    /// Finishes on an error.
     void flush() {
         while (!out.empty()) {
             ssize_t n = ::send(fd, out.data(), out.size(), kSendFlags);
@@ -1125,9 +1268,10 @@ struct EchoHandler : IoHandler {
         }
         R().setInterest(key(), true, !out.empty());
     }
+    /// Removes the handler from the reactor and closes its fd. Does nothing if it is not registered.
     void finish() {
         if (key() == 0) return;
-        R().remove(key());   // rule 3: remove, then close
+        R().remove(key());   // before the close, as `IoHandler` requires
         ::close(fd);
         fd = -1;
         closed = true;
@@ -1138,6 +1282,8 @@ struct EchoHandler : IoHandler {
     }
 };
 
+/// Makes `fd` non-blocking, registers a new `EchoHandler` that owns it, with interest in reading, and returns the
+/// handler. Also checks that `IoReactor::add` returned a key and that the handler reports the same one.
 std::shared_ptr<EchoHandler> startEcho(int fd) {
     CHECK(setNonBlocking(fd) == 0);
     auto h = std::make_shared<EchoHandler>(fd);
@@ -1150,11 +1296,13 @@ std::shared_ptr<EchoHandler> startEcho(int fd) {
     return h;
 }
 
-// Counts calls; on readiness drops all interest WITHOUT reading (the N1 shape).
+/// A reactor handler that counts its calls and answers each by giving up all interest without reading, so whatever
+/// made the fd ready is still there. It owns its fd, which only `onCloseAll` closes.
 struct DropHandler : IoHandler {
     int fd;
     std::atomic<int> calls{0};
     std::atomic<bool> sawHangup{false};
+    /// Creates a handler that owns `f`. The caller must register it.
     explicit DropHandler(int f) : fd(f) {}
     void onReady(bool, bool, bool e) override {
         ++calls;
@@ -1168,12 +1316,17 @@ struct DropHandler : IoHandler {
     }
 };
 
-// Records readiness calls only.
+/// A reactor handler that counts its calls. With `readAndDrop` it also reads all there is, counting the bytes, and
+/// then gives up all interest. Without it, it leaves the data and its interest alone, and would be called over and
+/// over for a ready fd.
+///
+/// It owns its fd, which only `onCloseAll` closes. A test may close the fd itself and set the member to -1.
 struct CountHandler : IoHandler {
     int fd;
     std::atomic<int> calls{0};
     std::atomic<int64_t> bytes{0};
-    bool readAndDrop = false;   // read everything, then drop interest
+    bool readAndDrop = false;   ///< Chosen at construction.
+    /// Creates a handler that owns `f`, or none if it is -1, with `rd` as `readAndDrop`. The caller must register it.
     explicit CountHandler(int f, bool rd = false) : fd(f), readAndDrop(rd) {}
     void onReady(bool, bool, bool) override {
         ++calls;
@@ -1196,6 +1349,9 @@ struct CountHandler : IoHandler {
 
 // --- tests -------------------------------------------------------------------
 
+/// Checks an echo over a socket pair: 13 bytes, then 4 MiB, which is more than the socket buffers normally hold, so
+/// the handler must wait to write. When the peer ends its output, the handler closes its side without `onCloseAll`
+/// being called.
 void testReactorEcho() {
     std::printf("IoReactor: echo over a socketpair\n");
     int sv[2];
@@ -1204,8 +1360,7 @@ void testReactorEcho() {
     sendAll(sv[1], "hello reactor");
     CHECK(recvExactly(sv[1], 13) == "hello reactor");
 
-    // 4 MiB each way: the socket buffers fill, so the echo needs write
-    // interest (EPOLLOUT) and the peer must read while it writes.
+    // Written from a second thread, because the echo stalls unless this side reads meanwhile.
     std::string big(4u << 20, '\0');
     for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<char>((i * 131) ^ (i >> 9));
     std::thread writer([&] { sendAll(sv[1], big); });
@@ -1214,7 +1369,6 @@ void testReactorEcho() {
     CHECK(got.size() == big.size());
     CHECK(got == big);
 
-    // Half-close: the handler reads EOF, removes itself and closes.
     CHECK(::shutdown(sv[1], SHUT_WR) == 0);
     CHECK(waitUntil([&] { return h->closed.load(); }));
     CHECK(peerSeesEof(sv[1]));
@@ -1222,13 +1376,17 @@ void testReactorEcho() {
     ::close(sv[1]);
 }
 
+/// Checks that the reactor sleeps while a handler without interest has an fd whose peer has gone. The kernel can
+/// report such an fd as ready at every wait, which would make the loop spin.
+///
+/// The peer of the first handler closes while the handler has interest. The peer of the second, a TCP connection,
+/// resets it while the handler has none. In each case the loop may run at most 5 times in 200 ms, and the handler is
+/// called once or not at all. When the second handler takes an interest again, the error is reported to it.
 void testReactorIdleNoBusyLoop() {
     std::printf("IoReactor: idle fd with a closed / reset peer does not spin\n");
     auto& r = R();
 
-    // A: registered with interest; the peer closes; the handler is told once
-    // and drops its interest WITHOUT reading. The fd still has EOF pending;
-    // since it is no longer in the kernel set, the loop stays idle.
+    // The end of input stays unread, so the fd stays readable after the handler has dropped its interest.
     int sv[2];
     CHECK(makePair(sv));
     CHECK(setNonBlocking(sv[0]) == 0);
@@ -1245,8 +1403,7 @@ void testReactorIdleNoBusyLoop() {
     CHECK(it1 - it0 <= 5);
     CHECK(a->calls == 1);
 
-    // B: TCP, registered then unregistered, then the peer resets it (RST:
-    // EPOLLERR|EPOLLHUP, which epoll reports even with no requested events).
+    // epoll reports an error or a hang-up even for an fd registered with no events, so this fd must be out of its set.
     int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     SockAddr la;
     CHECK(inetToSockaddr("127.0.0.1", 0, la) == 0);
@@ -1263,11 +1420,11 @@ void testReactorIdleNoBusyLoop() {
     onReactor([&] {
         uint64_t k = r.add(b, server);
         CHECK(r.setInterest(k, true, false) == 0);
-        CHECK(r.setInterest(k, false, false) == 0);   // EPOLL_CTL_DEL
+        CHECK(r.setInterest(k, false, false) == 0);   // takes the fd out of the kernel's set
     });
     struct linger lg{1, 0};
     CHECK(::setsockopt(client, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) == 0);
-    ::close(client);   // RST
+    ::close(client);   // with the zero linger time, a reset
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     it0 = r.loopIterations();
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -1275,7 +1432,6 @@ void testReactorIdleNoBusyLoop() {
     std::printf("  reset: %llu iterations in 200 ms\n", static_cast<unsigned long long>(it1 - it0));
     CHECK(it1 - it0 <= 5);
     CHECK(b->calls == 0);
-    // Interest again: the pending error is now reported (level-triggered).
     onReactor([&] { CHECK(r.setInterest(b->key(), true, false) == 0); });
     CHECK(waitUntil([&] { return b->calls.load() == 1; }));
     CHECK(b->sawHangup.load());
@@ -1283,6 +1439,11 @@ void testReactorIdleNoBusyLoop() {
     ::close(lfd);
 }
 
+/// Checks that 1000 echo handlers at once each send back their own four messages, written in a shuffled order and
+/// read in another, and that all of them close when their peers do.
+///
+/// It raises the process's limit on open files if it must, and leaves it raised. If the hard limit does not allow
+/// 1000 pairs, it runs with fewer and records a failed check.
 void testReactorManyPairs() {
     constexpr int kWant = 1000;
     struct rlimit rl{};
@@ -1342,19 +1503,22 @@ void testReactorManyPairs() {
     writer.join();
     CHECK(ok == n * kRounds);
 
-    for (int fd : peers) ::close(fd);   // every handler sees EOF and closes itself
+    for (int fd : peers) ::close(fd);   // ends the input of every handler
     CHECK(waitUntil([&] {
         for (auto& h : hs) if (!h->closed.load()) return false;
         return true;
     }, 10000));
 }
 
+/// Checks that commands submitted by four threads, 20,000 from each, while an echo runs, are all run once, in the
+/// order each thread submitted them.
+///
+/// Then sends one byte and submits a request for read interest at the same time, 300 times. The byte must be reported
+/// every time, also when it arrived before the interest was set.
 void testReactorSubmitRacing() {
     std::printf("IoReactor: submit racing readiness\n");
-    // A: 4 threads x 20 000 submits while echo traffic runs: every command
-    // runs exactly once, in submission order per thread.
     constexpr int kThreads = 4, kPer = 20000;
-    std::vector<int> last(kThreads, -1);   // reactor thread only
+    std::vector<int> last(kThreads, -1);   // this, `count` and `bad` are used on the reactor thread only
     std::vector<int> count(kThreads, 0);
     int bad = 0;
     int sv[2];
@@ -1390,8 +1554,6 @@ void testReactorSubmitRacing() {
     ::close(sv[1]);
     CHECK(waitUntil([&] { return echo->closed.load(); }));
 
-    // B: interest submitted while the data races in: level-triggered
-    // registration reports data that arrived before the fd was added.
     int pv[2];
     CHECK(makePair(pv));
     CHECK(setNonBlocking(pv[0]) == 0);
@@ -1411,12 +1573,20 @@ void testReactorSubmitRacing() {
     ::close(pv[1]);
 }
 
+/// Checks that an event for a handler that has been removed reaches nobody, even when its slot in the reactor and its
+/// fd number are in use again. Three cases:
+///
+/// - Made-up events for an old key are dropped, and so are events for a direction the new handler has no interest in.
+///   `remove`, `setTimer` and `setInterest` accept an old key without harm, and `remove` accepts 0.
+/// - Of two handlers that are both ready, the first one called removes both, and the second is not called.
+/// - A handler is removed and its fd closed while data waits on it. A new handler with the same fd number gets only
+///   its own data.
+///
+/// The test requires the slot and the fd number to be reused, and records a failed check if they are not.
 void testReactorStaleGeneration() {
     std::printf("IoReactor: removed keys and stale generations are dropped\n");
     auto& r = R();
 
-    // A: synthetic events (the normal dispatch path) for a removed key whose
-    // slot and fd number were reused.
     int sv[2], sw[2];
     CHECK(makePair(sv));
     CHECK(setNonBlocking(sv[0]) == 0);
@@ -1427,7 +1597,7 @@ void testReactorStaleGeneration() {
     onReactor([&] {
         ka = r.add(a, sv[0]);
         CHECK(r.setInterest(ka, true, false) == 0);
-        r.remove(ka);   // rule 3: remove, then close
+        r.remove(ka);
         CHECK(a->key() == 0);
         ::close(sv[0]);
         a->fd = -1;
@@ -1436,7 +1606,7 @@ void testReactorStaleGeneration() {
         CHECK(setNonBlocking(sw[0]) == 0);
         b->fd = sw[0];
         kb = r.add(b, sw[0]);
-        r.injectEventForTest(ka, true, true, true);   // stale generation: dropped
+        r.injectEventForTest(ka, true, true, true);   // old key: dropped
         r.injectEventForTest(kb, true, false, false);  // no interest yet: dropped
         CHECK(r.setInterest(kb, true, false) == 0);
         r.injectEventForTest(kb, false, true, false);  // a direction it does not want: dropped
@@ -1454,9 +1624,11 @@ void testReactorStaleGeneration() {
     ::close(sw[1]);
     ::close(sv[1]);
 
-    // B: a real batch: two readable handlers, each removes (and closes) the
-    // other and itself on its first call. Both events come back from one
-    // epoll_wait; the second one must be dropped.
+    // Both fds are readable before they are registered, so one wait probably collects both events. Nothing forces
+    // that. If they come in separate waits, the second handler is gone before its event is collected, and the check
+    // still passes.
+    /// A handler that, when called, removes `other` and itself and closes both fds. `calls` is a counter the test
+    /// owns.
     struct KillOther : IoHandler {
         int fd = -1;
         std::shared_ptr<KillOther> other;
@@ -1497,9 +1669,7 @@ void testReactorStaleGeneration() {
     ::close(p1[1]);
     ::close(p2[1]);
 
-    // C: real kernel, fd-number reuse: A is put in the kernel set with data
-    // pending, then (in the same command, before any wait) removed and its
-    // fd closed; B gets the same fd number. Only B may hear about it.
+    // All within one command, so the reactor makes no wait between adding the first handler and adding the second.
     int q[2], q2[2];
     CHECK(makePair(q));
     CHECK(setNonBlocking(q[0]) == 0);
@@ -1530,9 +1700,16 @@ void testReactorStaleGeneration() {
     ::close(q2[1]);
 }
 
+/// Checks that timers fire in the order of their deadlines and never early, and that one set again fires again.
+///
+/// Among nine handlers without an fd, one timer is cancelled, one is replaced by a later one, one is removed with its
+/// handler, one is set in the past, and one is set again twice from inside `onTimer`. The last is left out of the
+/// order that is checked, because its later deadlines depend on when it was called.
 void testReactorTimers() {
     std::printf("IoReactor: timers (ordering, replace, cancel, remove, re-arm)\n");
     auto& r = R();
+    /// One call of `onTimer`: the handler, the time of the call, and the deadline that was set. Times are
+    /// `IoReactor::nowMs`.
     struct Fired {
         int id;
         int64_t at;
@@ -1540,10 +1717,11 @@ void testReactorTimers() {
     };
     std::mutex mu;
     std::vector<Fired> fired;
+    /// A handler with only a timer, which adds a `Fired` to the list at `fired` under `mu`, both owned by the test.
     struct TimerHandler : IoHandler {
         int id = 0;
         int64_t deadline = 0;
-        int rearm = 0;      // times to re-arm, period 15 ms
+        int rearm = 0;      ///< How many more times to set the timer again, 15 ms after a call.
         std::mutex* mu = nullptr;
         std::vector<Fired>* fired = nullptr;
         void onReady(bool, bool, bool) override {}
@@ -1583,12 +1761,12 @@ void testReactorTimers() {
         set(4, base + 30);
         r.setTimer(hs[4]->key(), 0);   // cancelled
         set(5, base + 10);
-        set(5, base + 65);             // replaced (one timer per handler)
+        set(5, base + 65);             // replaces the earlier deadline
         set(6, base + 25);
-        r.remove(hs[6]->key());        // removed with its timer
+        r.remove(hs[6]->key());        // must not fire
         set(7, base + 5);
-        set(8, base - 5);              // already passed: fires on the next iteration
-        CHECK(r.setInterest(hs[1]->key(), true, false) == 0);   // timer-only: no-op
+        set(8, base - 5);              // already passed
+        CHECK(r.setInterest(hs[1]->key(), true, false) == 0);   // has no fd, so this does nothing
     });
     CHECK(waitUntil([&] {
         std::lock_guard<std::mutex> lk(mu);
@@ -1612,6 +1790,9 @@ void testReactorTimers() {
     onReactor([&] { for (auto& h : hs) r.remove(h->key()); });
 }
 
+/// Checks that `closeAll`, called from the main thread, has every handler closed by the time it returns, each told
+/// once, and that a timer pending on one of them does not fire. Then checks that it works from the reactor thread,
+/// and with no handler left.
 void testReactorCloseAll() {
     std::printf("IoReactor: closeAll\n");
     auto& r = R();
@@ -1623,6 +1804,7 @@ void testReactorCloseAll() {
         peers.push_back(sv[1]);
         hs.push_back(startEcho(sv[0]));
     }
+    /// A handler with only a timer, which counts its timer calls and its `onCloseAll` calls.
     struct TimerOnly : IoHandler {
         std::atomic<int> closes{0};
         std::atomic<int> timers{0};
@@ -1636,7 +1818,7 @@ void testReactorCloseAll() {
     auto t = std::make_shared<TimerOnly>();
     onReactor([&] { r.setTimer(r.add(t, -1), r.nowMs() + 300); });
 
-    r.closeAll();   // main thread: returns once every handler has closed
+    r.closeAll();   // waits for the reactor thread
     for (auto& h : hs) {
         CHECK(h->closeAllCalls == 1);
         CHECK(h->closed.load());
@@ -1647,9 +1829,9 @@ void testReactorCloseAll() {
         ::close(fd);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
-    CHECK(t->timers == 0);   // removed with its timer
+    CHECK(t->timers == 0);
 
-    // On the reactor thread it runs inline (no self-deadlock).
+    // On the reactor thread `closeAll` must do the work itself, since waiting for that thread would never end.
     int sv[2];
     CHECK(makePair(sv));
     auto h = startEcho(sv[0]);
@@ -1657,24 +1839,31 @@ void testReactorCloseAll() {
     CHECK(h->closeAllCalls == 1 && h->closed.load());
     CHECK(peerSeesEof(sv[1]));
     ::close(sv[1]);
-    r.closeAll();   // nothing registered
+    r.closeAll();   // no handler is left
 }
 
-// --- Stream additions (plans/eco-system-websockets.md §3.3, W16, WS1) ----------
+// --- Streams over a channel whose chunks a closure converts ---------------------
 //
-// The mapped pairs call real closures: native ones (allocClosureK with a C++
-// evaluator), applied by the stream table exactly as an Elm closure would
-// be. Bodies are called directly; the resume closure records the task.
+// The kernel bodies of the stream functions are called directly, each with a resume closure that records the Task it is
+// given. The closures are made from C++ functions, and the stream code applies them as it would an Elm function.
 
-std::vector<std::string> g_resumed;   // "ok:<String>" / "err:<kind>:<reason>"
+/// The outcome of each stream call that has completed, oldest first: "ok:" and the String it succeeded with, or
+/// "err:", the error's kind, ":" and its reason. Kind 0 is Closed, 1 a failure or cancellation, and 2 Locked.
+std::vector<std::string> g_resumed;
+/// How often `fromWireEval` has run.
 int g_fromWireCalls = 0;
+/// How often `toWireEval` has run.
 int g_toWireCalls = 0;
 
+/// Discards everything in the channel-results queue, so that a test starts without results of an earlier one.
 void drainResults() {
     ChannelResult tmp;
     while (tryPopChannelResult(tmp)) {}
 }
 
+/// The code of the recording resume closure: adds the outcome of the Task in `args[0]` to `g_resumed` and returns
+/// `()`. A Task that succeeded must hold a String, or `()`, which reads as "", and one that failed an error of a
+/// stream.
 void* recordResumeEval(void* args[]) {
     HPointer task = dec(args[0]);
     auto* t = static_cast<Elm::Task*>(Allocator::instance().resolve(task));
@@ -1687,7 +1876,7 @@ void* recordResumeEval(void* args[]) {
     return reinterpret_cast<void*>(enc(alloc::unit()));
 }
 
-// fromWire ( tag, text, bytes ) = "tag|text|bytes" (a String).
+/// The code of a closure that turns a chunk `( tag, text, bytes )` into the String "tag|text|bytes".
 void* fromWireEval(void* args[]) {
     std::string out;
     {
@@ -1698,7 +1887,8 @@ void* fromWireEval(void* args[]) {
     return reinterpret_cast<void*>(enc(alloc::allocStringFromUTF8(out)));
 }
 
-// toWire s = ( 1, s, empty ) when s starts with 'T', else ( 2, "", bytes s ).
+/// The code of a closure that turns a String into a chunk: text with tag 1 if it starts with 'T', and otherwise its
+/// bytes with tag 2.
 void* toWireEval(void* args[]) {
     std::string s = toStdString(dec(args[0]));
     ++g_toWireCalls;
@@ -1717,19 +1907,25 @@ void* toWireEval(void* args[]) {
     return reinterpret_cast<void*>(enc(t));
 }
 
+/// Returns a new closure of one argument, a heap word, that runs `fn`. The caller must root it across an allocation.
 HPointer nativeClosure1(EvalFunction fn) { return alloc::allocClosureK(fn, 1, PK_Boxed); }
 
-// A channel whose requests the test answers by hand.
+/// The requests made of a `TestChannel`, which the test answers by hand. The test shares it with the channel, so it
+/// can be read after the channel is destroyed.
 struct ChanLog {
-    std::deque<uint64_t> reads;   // pending read tokens
+    std::deque<uint64_t> reads;   ///< The tokens of the reads not yet answered, oldest first.
+    /// Every write requested: token, tag, whether it is text, and the bytes.
     std::vector<std::tuple<uint64_t, int64_t, bool, std::string>> writes;
-    std::vector<uint64_t> closes;
+    std::vector<uint64_t> closes;   ///< The token of each `close`.
     int shutdowns = 0;
     bool destroyed = false;
 };
 
+/// A `ByteChannel` that records its requests in a `ChanLog` and answers none of them, except that `shutdown` answers
+/// the pending reads with ECANCELED. Its destruction is recorded too.
 class TestChannel final : public ByteChannel {
 public:
+    /// Creates a channel that records in `log`, which must not be null.
     explicit TestChannel(std::shared_ptr<ChanLog> log) : log_(std::move(log)) {}
     ~TestChannel() override { log_->destroyed = true; }
     void requestRead(uint64_t token, size_t) override { log_->reads.push_back(token); }
@@ -1742,7 +1938,7 @@ public:
     void close(uint64_t token) override { log_->closes.push_back(token); }
     void shutdown() override {
         ++log_->shutdowns;
-        while (!log_->reads.empty()) {   // pending requests complete ECANCELED
+        while (!log_->reads.empty()) {
             ChannelResult r;
             r.channelId = id();
             r.token = log_->reads.front();
@@ -1757,7 +1953,8 @@ private:
     std::shared_ptr<ChanLog> log_;
 };
 
-// A plain channel (default requestWriteTagged).
+/// A `ByteChannel` that keeps the bytes of each write and answers nothing. It does not override `requestWriteTagged`,
+/// so it shows what the default does.
 class PlainTestChannel final : public ByteChannel {
 public:
     std::vector<std::string> writes;
@@ -1767,7 +1964,9 @@ public:
     void shutdown() override {}
 };
 
-// Answers the oldest pending read of `ch` and runs the channel drain.
+/// Answers the oldest pending read recorded in `log`, for the channel with id `chanId`, and runs the channel drain,
+/// which delivers the answer to the stream. The other arguments are the members of the `ChannelResult`. With no read
+/// pending it records a failed check and does nothing.
 void answerRead(const std::shared_ptr<ChanLog>& log, uint64_t chanId, int64_t tag, bool text,
                 const std::string& bytes, int err = 0, bool eof = false,
                 const std::string& reason = std::string()) {
@@ -1788,7 +1987,9 @@ void answerRead(const std::shared_ptr<ChanLog>& log, uint64_t chanId, int64_t ta
     channelDrain();
 }
 
-// Calls a stream body with `captured` and the recording resume.
+/// Calls the kernel body `body` with `captured`, the value holding its arguments, and a resume closure that records
+/// the outcome in `g_resumed`. The outcome may come before this returns or later. The kill handle that `body` returns
+/// is dropped.
 template <typename Body>
 void callBody(Body body, HPointer captured) {
     HPointer resume = alloc::listNil();
@@ -1797,7 +1998,8 @@ void callBody(Body body, HPointer captured) {
     body(captured, resume);
 }
 
-// `streamReadBody` takes the stream id raw (plans/primitive-boxing-elimination.md step 6b, makeAsyncBindingRaw).
+/// Asks for the next value of stream `id`, with the outcome recorded in `g_resumed`. It does not use `callBody`,
+/// because `streamReadBody` takes the id as a raw integer instead of a heap value.
 void streamRead(int64_t id) {
     HPointer resume = alloc::listNil();
     Elm::StackRootGuard g(&resume);
@@ -1805,6 +2007,7 @@ void streamRead(int64_t id) {
     streamReadBody(static_cast<uint64_t>(id), resume);
 }
 
+/// Writes the String `s` to stream `id`, or enqueues it if `enqueue` is set, with the outcome recorded in `g_resumed`.
 void streamWrite(int64_t id, const std::string& s, bool enqueue = false) {
     HPointer v = alloc::allocStringFromUTF8(s);
     Elm::StackRootGuard g(&v);
@@ -1812,10 +2015,15 @@ void streamWrite(int64_t id, const std::string& s, bool enqueue = false) {
     callBody(enqueue ? &streamEnqueueBody : &streamWriteBody, cap);
 }
 
+/// Returns the latest entry of `g_resumed`, or "<none>" if it is empty.
 std::string lastResumed() { return g_resumed.empty() ? std::string("<none>") : g_resumed.back(); }
 
-std::vector<std::pair<int64_t, std::string>> g_readerGot;   // (tag, text-or-bytes / "EOF" / "ERR:reason")
+/// What `testReader` has been given, oldest first. A chunk is its tag with "T:" or "B:", for text or bytes, and the
+/// data. The end of the source is -1 with "EOF", and a failure -2 with "ERR:" and the reason.
+std::vector<std::pair<int64_t, std::string>> g_readerGot;
 
+/// A subscription reader that records what it gets in `g_readerGot` and adds one to the `int` at `ctx`, which must
+/// not be null.
 void testReader(int64_t, ChannelResult& r, void* ctx) {
     ++*static_cast<int*>(ctx);
     if (r.eof) g_readerGot.emplace_back(-1, "EOF");
@@ -1823,6 +2031,18 @@ void testReader(int64_t, ChannelResult& r, void* ctx) {
     else g_readerGot.emplace_back(r.tag, std::string(r.text ? "T:" : "B:") + r.bytes);
 }
 
+/// Checks a mapped source, a stream whose chunks a closure turns into values when they are read.
+///
+/// - The source asks its channel for one chunk ahead, and for no more while that one waits. A waiting chunk is not
+///   converted until it is read.
+/// - A read that has to wait gets the next chunk, also when a minor collection comes in between.
+/// - A failed channel read fails the waiting read with its reason, and shuts the channel down once. The check of the
+///   next read passes also if that read records no outcome.
+/// - The end of input gives a waiting read Closed. The source is then erased from the table and its channel
+///   destroyed.
+/// - Cancelling the source shuts the channel down, and the source is erased once the read ahead has been answered.
+/// - Piped into an in-memory stream, chunks arrive there converted, and the end of the source closes that stream. No
+///   reader can be attached meanwhile.
 void testMappedSource() {
     std::printf("Stream: mapped source (fromWire, read-ahead, parked, errors, erase)\n");
     drainResults();
@@ -1832,59 +2052,56 @@ void testMappedSource() {
     auto* ch = new TestChannel(log);
     uint64_t chan = ch->id();
     HPointer fn = nativeClosure1(&fromWireEval);
-    int64_t id = createMappedSource(ch, enc(fn));   // fn's word is in the scanned pair now
-    CHECK(log->reads.size() == 1);                  // read-ahead
+    int64_t id = createMappedSource(ch, enc(fn));   // the stream roots the closure from here on
+    CHECK(log->reads.size() == 1);
     CHECK(streamIsUncountedToken(log->reads.front()));
 
-    // A chunk arrives with no consumer: kept as POD, not mapped, no new read.
+    // Nobody has read yet.
     answerRead(log, chan, 1, true, "hi");
     CHECK(g_fromWireCalls == 0 && log->reads.empty());
 
-    // An immediate read maps it; the next read-ahead goes out.
+    // The chunk is there, so this read completes at once.
     streamRead(id);
     CHECK(lastResumed() == "ok:1|hi|");
     CHECK(g_fromWireCalls == 1);
     CHECK(log->reads.size() == 1);
 
-    // A parked read gets the next chunk (binary) as soon as it arrives.
+    // Nothing is there, so this read is parked: it waits for the next chunk.
     size_t n0 = g_resumed.size();
     streamRead(id);
-    CHECK(g_resumed.size() == n0);   // parked
-    Allocator::instance().minorGC();  // the parked read and the scanned closure survive a GC
+    CHECK(g_resumed.size() == n0);
+    Allocator::instance().minorGC();  // may move the resume closure and the stream's closure
     answerRead(log, chan, 2, false, std::string("\x01\x02", 2));
     CHECK(lastResumed() == std::string("ok:2||\x01\x02", 8));
     CHECK(g_fromWireCalls == 2);
 
-    // Read-ahead is one chunk deep (backpressure): no request while one waits.
     answerRead(log, chan, 1, true, "a");
     CHECK(log->reads.empty());
     streamRead(id);
     CHECK(lastResumed() == "ok:1|a|");
 
-    // A read error fails the parked read with its reason and shuts the channel.
+    // The reason is in the encoded form that carries an origin, a code and a message.
     streamRead(id);
     answerRead(log, chan, 0, false, "", ECONNRESET, false, "read ECONNRESET");
-    CHECK(lastResumed() == std::string("err:1:\x01stream\x1f" "ECONNRESET\x1f" "read ECONNRESET"));   // Stream.Failed
+    CHECK(lastResumed() == std::string("err:1:\x01stream\x1f" "ECONNRESET\x1f" "read ECONNRESET"));
     CHECK(log->shutdowns == 1);
     streamRead(id);
-    CHECK(lastResumed() == std::string("err:1:\x01stream\x1f" "ECONNRESET\x1f" "read ECONNRESET"));   // Stream.Failed
+    CHECK(lastResumed() == std::string("err:1:\x01stream\x1f" "ECONNRESET\x1f" "read ECONNRESET"));
 
-    // EOF on a second source: a parked read gets Closed; the pair is erased
-    // and its channel destroyed.
+    // A second source, whose input ends.
     auto log2 = std::make_shared<ChanLog>();
     auto* ch2 = new TestChannel(log2);
     int64_t id2 = createMappedSource(ch2, enc(nativeClosure1(&fromWireEval)));
     streamRead(id2);
     answerRead(log2, ch2->id(), 0, false, "", 0, true);
     CHECK(lastResumed() == "err:0:");
-    CHECK(log2->closes.size() == 1 && log2->closes[0] == 0);   // released, uncounted
+    CHECK(log2->closes.size() == 1 && log2->closes[0] == 0);   // token 0: nobody waits for the answer
     CHECK(streamTable().find(id2) == nullptr);
     CHECK(log2->destroyed);
     streamRead(id2);
     CHECK(lastResumed() == "err:0:");
 
-    // cancelReadable: later reads give Closed; the read-ahead in flight is
-    // cancelled (its ECANCELED result releases the pair).
+    // A third source, cancelled while its read ahead is unanswered.
     auto log3 = std::make_shared<ChanLog>();
     auto* ch3 = new TestChannel(log3);
     int64_t id3 = createMappedSource(ch3, enc(nativeClosure1(&fromWireEval)));
@@ -1896,12 +2113,12 @@ void testMappedSource() {
         (void)streamCancelReadableBody(cap);
     }
     CHECK(log3->shutdowns == 1);
-    channelDrain();   // the cancelled read-ahead
+    channelDrain();   // delivers ECANCELED for the read ahead
     CHECK(streamTable().find(id3) == nullptr);
     streamRead(id3);
     CHECK(lastResumed() == "err:0:");
 
-    // Piped into an identity pair: chunks are mapped for the pipe.
+    // A fourth source, piped into an identity pair: a stream in memory that passes values on unchanged.
     auto log4 = std::make_shared<ChanLog>();
     auto* ch4 = new TestChannel(log4);
     int64_t src = createMappedSource(ch4, enc(nativeClosure1(&fromWireEval)));
@@ -1911,21 +2128,30 @@ void testMappedSource() {
         Elm::StackRootGuard g(&cap);
         HPointer task = streamIdentityBody(cap);
         auto* t = static_cast<Elm::Task*>(Allocator::instance().resolve(task));
-        dst = t->value.i;   // succeedInt: unboxed
+        dst = t->value.i;   // the Int is stored raw
     }
     CHECK(pipeStreams(src, dst));
-    CHECK(!attachReader(src, &testReader, nullptr));   // piped → refused
+    CHECK(!attachReader(src, &testReader, nullptr));   // refused while the pipe reads
     answerRead(log4, ch4->id(), 1, true, "p1");
     answerRead(log4, ch4->id(), 2, false, "p2");
     streamRead(dst);
     CHECK(lastResumed() == "ok:1|p1|");
     streamRead(dst);
     CHECK(lastResumed() == "ok:2||p2");
-    answerRead(log4, ch4->id(), 0, false, "", 0, true);   // EOF → the pipe closes dst
+    answerRead(log4, ch4->id(), 0, false, "", 0, true);   // the pipe then closes `dst`
     streamRead(dst);
     CHECK(lastResumed() == "err:0:");
 }
 
+/// Checks the rules for a subscription reader, a C++ callback that takes a mapped source's chunks in place of Elm
+/// reads.
+///
+/// - It cannot be attached while a read waits, or a second time while it is attached. While it is attached, a read
+///   fails as Locked, and a cancel fails.
+/// - A chunk that came before it was attached reaches it first, from the channel drain and not from inside
+///   `attachReader`. Chunks reach it unconverted.
+/// - Once it is detached, chunks wait for reads again. Detaching twice, or from a source that is gone, does no harm.
+/// - Attached again, it is told once of the end of input, and the source is then erased.
 void testMappedReaderAttach() {
     std::printf("Stream: subscription reader (attach/detach rules)\n");
     drainResults();
@@ -1938,56 +2164,61 @@ void testMappedReaderAttach() {
     uint64_t chan = ch->id();
     int64_t id = createMappedSource(ch, enc(nativeClosure1(&fromWireEval)));
 
-    // Parked read → attach refused.
+    // This read waits.
     streamRead(id);
     CHECK(!attachReader(id, &testReader, &calls));
     answerRead(log, chan, 1, true, "m1");
     CHECK(lastResumed() == "ok:1|m1|");
 
-    // A chunk read ahead before attaching goes to the reader first, from
-    // the channel drain (never inside attachReader).
     answerRead(log, chan, 1, true, "m2");
     CHECK(log->reads.empty());
     CHECK(attachReader(id, &testReader, &calls));
     CHECK(calls == 0);
     CHECK(!attachReader(id, &testReader, &calls));   // already attached
     streamRead(id);
-    CHECK(lastResumed() == "err:2:");                // Locked while attached
-    channelDrain();                                  // the kick
+    CHECK(lastResumed() == "err:2:");                // Locked
+    channelDrain();                                  // delivers the chunk that was waiting
     CHECK(calls == 1 && g_readerGot.back() == std::make_pair(int64_t{1}, std::string("T:m2")));
     CHECK(log->reads.size() == 1);
-    answerRead(log, chan, 2, false, "m3");           // straight to the reader
+    answerRead(log, chan, 2, false, "m3");           // goes to the reader at once
     CHECK(calls == 2 && g_readerGot.back() == std::make_pair(int64_t{2}, std::string("B:m3")));
-    CHECK(log->reads.size() == 1);                   // as fast as the reader takes them
-    CHECK(g_fromWireCalls == 1);                     // the reader bypasses fromWire
+    CHECK(log->reads.size() == 1);                   // the next chunk is asked for
+    CHECK(g_fromWireCalls == 1);                     // only the read of "m1" converted a chunk
     {
         HPointer reason = alloc::allocStringFromUTF8("x");
         Elm::StackRootGuard g(&reason);
         HPointer cap = alloc::tuple2(alloc::boxed(reason), alloc::unboxedInt(id), 0x4);
         Elm::StackRootGuard g2(&cap);
-        HPointer task = streamCancelReadableBody(cap);   // Locked
+        HPointer task = streamCancelReadableBody(cap);
         auto* t = static_cast<Elm::Task*>(Allocator::instance().resolve(task));
         CHECK(t->ctor == Elm::alloc::Task_Fail);
     }
 
-    // Detach, then read: later chunks queue and are read as usual.
     detachReader(id);
-    detachReader(id);   // no-op
+    detachReader(id);   // already detached
     answerRead(log, chan, 1, true, "m4");
     CHECK(calls == 2);
     streamRead(id);
     CHECK(lastResumed() == "ok:1|m4|");
 
-    // Re-attach; the end reaches the reader once (eof), then the pair goes.
     CHECK(attachReader(id, &testReader, &calls));
     answerRead(log, chan, 0, false, "", 0, true);
     CHECK(calls == 3 && g_readerGot.back().second == "EOF");
     CHECK(log->closes.size() == 1 && log->closes[0] == 0);
-    CHECK(streamTable().find(id) == nullptr);   // done: erased (the reader saw the end)
-    detachReader(id);                           // no-op on a missing pair
+    CHECK(streamTable().find(id) == nullptr);   // erased, now that the reader has seen the end
+    detachReader(id);                           // the source no longer exists
     CHECK(log->destroyed);
 }
 
+/// Checks a mapped sink, a stream that converts each value written to it into a tagged chunk for its channel.
+///
+/// - A write completes only when the channel answers it, also when a minor collection comes in between. An enqueued
+///   value is converted and written to the channel. The check of its outcome passes also if the enqueue records none.
+/// - A write that the channel fails has its reason, and shuts the channel down. A later write is not converted. The
+///   check of its outcome passes also if it records none.
+///
+/// It also checks the default `ByteChannel::requestWriteTagged`: a write with tag 0 is an ordinary write, and one with
+/// tag 1 is answered with ENOTSUP.
 void testMappedSink() {
     std::printf("Stream: mapped sink (toWire, tagged writes, completion, errors)\n");
     drainResults();
@@ -1998,7 +2229,6 @@ void testMappedSink() {
     uint64_t chan = ch->id();
     int64_t id = createMappedSink(ch, enc(nativeClosure1(&toWireEval)));
 
-    // write: completes when the channel completes it.
     streamWrite(id, "Thello");
     CHECK(g_toWireCalls == 1);
     CHECK(log->writes.size() == 1);
@@ -2018,13 +2248,11 @@ void testMappedSink() {
     }
     CHECK(lastResumed() == "ok:");
 
-    // enqueue: completes on acceptance; binary value.
     streamWrite(id, "bin", /*enqueue=*/true);
     CHECK(lastResumed() == "ok:");
     CHECK(log->writes.size() == 2 && std::get<1>(log->writes[1]) == 2 &&
           !std::get<2>(log->writes[1]) && std::get<3>(log->writes[1]) == "bin");
 
-    // A failed write errors the writable: this and later writes fail.
     streamWrite(id, "Tz");
     {
         ChannelResult r;
@@ -2036,13 +2264,12 @@ void testMappedSink() {
         postChannelResult(std::move(r));
         channelDrain();
     }
-    CHECK(lastResumed() == std::string("err:1:\x01stream\x1f" "EPIPE\x1f" "write EPIPE"));   // Stream.Failed
+    CHECK(lastResumed() == std::string("err:1:\x01stream\x1f" "EPIPE\x1f" "write EPIPE"));
     CHECK(log->shutdowns == 1);
     streamWrite(id, "Tq");
-    CHECK(lastResumed() == std::string("err:1:\x01stream\x1f" "EPIPE\x1f" "write EPIPE"));   // Stream.Failed
-    CHECK(g_toWireCalls == 3);   // an errored writable does not map
+    CHECK(lastResumed() == std::string("err:1:\x01stream\x1f" "EPIPE\x1f" "write EPIPE"));
+    CHECK(g_toWireCalls == 3);   // the last write was not converted
 
-    // ByteChannel's default requestWriteTagged: tag 0 → requestWrite, else ENOTSUP.
     drainResults();
     PlainTestChannel plain;
     plain.requestWriteTagged(1, 0, false, "raw");
@@ -2053,33 +2280,41 @@ void testMappedSink() {
           res[0].op == ChannelResult::Op::Write && res[0].channelId == plain.id());
 }
 
-// --- Conn protocols (plans/eco-system-websockets.md §3.2, WS1) ----------------
+// --- Conn protocols -------------------------------------------------------------
 
+/// What the protocols `ProtoLine` and `ProtoEcho` have been told, for the test to read. The entries of the first
+/// start with "A:" and those of the second with "B:".
 struct ProtoLog {
     std::mutex mu;
-    std::vector<std::string> events;
-    std::string leftover;      // ProtoLine: the bytes read past its line
+    std::vector<std::string> events;   ///< Oldest first. Guarded by `mu`.
+    /// The bytes `ProtoLine` read past its line. Written before `lineDone` is set, and may be read once that is true.
+    std::string leftover;
     std::atomic<bool> lineDone{false};
     std::atomic<bool> closed{false};
+    /// Adds `e` to the events. May be called from any thread.
     void add(std::string e) {
         std::lock_guard<std::mutex> lk(mu);
         events.push_back(std::move(e));
     }
+    /// Returns a copy of the events so far. May be called from any thread.
     std::vector<std::string> snapshot() {
         std::lock_guard<std::mutex> lk(mu);
         return events;
     }
+    /// Returns whether `e` is among the events so far. May be called from any thread.
     bool has(const std::string& e) {
         std::lock_guard<std::mutex> lk(mu);
         return std::find(events.begin(), events.end(), e) != events.end();
     }
 };
 
-// Hands out at most `chunk` bytes per read of what it slurped off the
-// socket: the rest is buffered plaintext no fd event announces (as TLS's
-// SSL_has_pending).
+/// A transport that empties the socket at the first read, and hands out at most `chunk` bytes per call. The rest
+/// waits in the transport, where no readiness of the fd announces it, as decrypted bytes can wait in a TLS transport.
+///
+/// The connection owns the fd, which must outlive the transport.
 class ChunkTransport final : public Transport {
 public:
+    /// Creates a transport over the non-blocking socket `fd`. `chunk` must be greater than 0.
     ChunkTransport(int fd, size_t chunk) : fd_(fd), chunk_(chunk) {}
     ssize_t read(char* buf, size_t n) override {
         wantRead = wantWrite = false;
@@ -2127,13 +2362,15 @@ public:
 private:
     int fd_;
     size_t chunk_;
-    std::string buf_;
+    std::string buf_;   ///< Read from the socket and not yet handed out.
     bool eof_ = false;
 };
 
-// Reads one line, then stops reading and keeps what came after it.
+/// A protocol that reads one line, then wants no more input. It logs the line, puts what came after it in the same
+/// delivery in `ProtoLog::leftover`, and sets `lineDone`.
 class ProtoLine final : public ConnProtocol {
 public:
+    /// Creates a protocol that reports to `log`, which must not be null.
     explicit ProtoLine(std::shared_ptr<ProtoLog> log) : log_(std::move(log)) {}
     void onOpen(Conn&) override { log_->add("A:open"); }
     void onData(Conn&, std::string_view bytes) override {
@@ -2156,9 +2393,12 @@ private:
     bool done_ = false;
 };
 
-// Echoes; closes gracefully once `expect` bytes arrived.
+/// A protocol that logs what it is told and sends back what it receives. It closes the connection gracefully at the
+/// end of input, or once it has received `expect` bytes, and aborts it on an error.
 class ProtoEcho final : public ConnProtocol {
 public:
+    /// Creates a protocol that reports to `log`, which must not be null. An `expect` of 0 means that no number of
+    /// bytes ends it.
     ProtoEcho(std::shared_ptr<ProtoLog> log, size_t expect) : log_(std::move(log)), expect_(expect) {}
     void onOpen(Conn&) override { log_->add("B:open"); }
     void onData(Conn& c, std::string_view bytes) override {
@@ -2185,7 +2425,8 @@ private:
     size_t got_ = 0;
 };
 
-// An open server Conn over `fd` (plain or the given transport).
+/// Returns an open server connection over `fd`, which it owns and which is made non-blocking. `t` is its transport
+/// over `fd`, or null for the plain one. Also checks that the connection is open.
 std::shared_ptr<Conn> openConn(int fd, std::unique_ptr<Transport> t) {
     CHECK(setNonBlocking(fd) == 0);
     std::shared_ptr<Conn> c;
@@ -2198,31 +2439,40 @@ std::shared_ptr<Conn> openConn(int fd, std::unique_ptr<Transport> t) {
     return c;
 }
 
+/// Checks that a connection passes from one protocol to the next without losing input.
+///
+/// The peer sends a line and ten more bytes at once. The transport takes them all, so nothing more will be announced
+/// for the socket. The first protocol reads the line and two bytes past it. The second must get those two bytes, and
+/// then the rest that is still in the transport, in order, and send all ten back. The connection then closes, and the
+/// close hook runs.
+///
+/// A second connection is taken from the `FaceProtocol`, which serves the two streams of an Elm socket. The new
+/// protocol gets the leftover given to it, and a stream read requested afterwards fails with ECANCELED and the reason
+/// set for that.
 void testConnProtocolHandoff() {
     std::printf("Conn: protocol hand-off with leftover and transport-buffered bytes\n");
     int sv[2];
     CHECK(makePair(sv));
-    // Everything arrives before the Conn reads: one read slurps it all.
+    // Sent before the connection exists, so that the first read takes it all.
     sendAll(sv[1], "UPGRADE\nhelloworld");
     auto log = std::make_shared<ProtoLog>();
     auto c = openConn(sv[0], std::make_unique<ChunkTransport>(sv[0], 5));
     onReactor([&] {
-        CHECK(c->face() != nullptr);   // a new Conn runs the stream faces
+        CHECK(c->face() != nullptr);   // a new `Conn` has a `FaceProtocol`
         c->addCloseHook([log](Conn&) { log->closed = true; });
         c->setProtocol(std::make_unique<ProtoLine>(log), std::string());
     });
     CHECK(waitUntil([&] { return log->lineDone.load(); }));
-    // "UPGRA" + "DE\nhe": the line, "he" read past it; "lloworld" is still
-    // in the transport (the socket is drained: no fd event will come).
+    // The deliveries were "UPGRA" and "DE\nhe". "lloworld" is still in the transport.
     CHECK(log->leftover == "he");
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     onReactor([&] {
-        CHECK(c->face() == nullptr);   // not a FaceProtocol any more
+        CHECK(c->face() == nullptr);   // the current protocol is `ProtoLine`
         c->setProtocol(std::make_unique<ProtoEcho>(log, 10), log->leftover);
     });
     CHECK(recvExactly(sv[1], 10) == "helloworld");
-    CHECK(peerSeesEof(sv[1]));   // closeGraceful: the echo, then FIN
-    ::close(sv[1]);              // the Conn drains to EOF and closes
+    CHECK(peerSeesEof(sv[1]));   // after the echo, the connection ends its output
+    ::close(sv[1]);              // lets the connection finish its close
     CHECK(waitUntil([&] { return log->closed.load(); }));
     auto ev = log->snapshot();
     std::vector<std::string> expectPrefix{"A:open", "A:line:UPGRADE", "B:open", "B:data:he",
@@ -2237,8 +2487,6 @@ void testConnProtocolHandoff() {
     CHECK(std::count(ev.begin(), ev.end(), std::string("B:written:0")) == 3);
     CHECK(c->phase() == Conn::Phase::Closed);
 
-    // A Socket.Connection hand-off with nothing parked: face requests made
-    // afterwards fail at once (ECANCELED with the detached reason).
     int sp[2];
     CHECK(makePair(sp));
     auto c2 = openConn(sp[0], nullptr);
@@ -2246,7 +2494,7 @@ void testConnProtocolHandoff() {
     onReactor([&] {
         CHECK(c2->face() && c2->face()->idle());
         c2->setFaceDetachedReason("upgraded");
-        c2->setProtocol(std::make_unique<ProtoEcho>(log2, 0), "x");   // leftover only
+        c2->setProtocol(std::make_unique<ProtoEcho>(log2, 0), "x");   // "x" is the leftover
     });
     CHECK(recvExactly(sp[1], 1) == "x");
     drainResults();
@@ -2256,23 +2504,27 @@ void testConnProtocolHandoff() {
           res[0].reason == "upgraded");
     sendAll(sp[1], "abc");
     CHECK(recvExactly(sp[1], 3) == "abc");
-    ::close(sp[1]);   // EOF → ProtoEcho closes
+    ::close(sp[1]);   // the end of input makes `ProtoEcho` close
     CHECK(waitUntil([&] { return c2->phase() == Conn::Phase::Closed; }));
     CHECK(log2->has("B:eof"));
 }
 
-// Records each timer with the time it fired.
+/// A protocol that sets several deadlines when it opens and records each one that fires. It wants no input.
+///
+/// The heartbeat deadline is set again, once, when it first fires.
 class ProtoTimers final : public ConnProtocol {
 public:
+    /// One call of `onTimer`: the timer id, the time of the call, and the deadline that was set. Times are
+    /// `IoReactor::nowMs`.
     struct Fired {
         int id;
         int64_t at;
         int64_t deadline;
     };
     std::mutex mu;
-    std::vector<Fired> fired;
-    int64_t base = 0;
-    int64_t want[Conn::kMaxTimers] = {};
+    std::vector<Fired> fired;   ///< Guarded by `mu`.
+    int64_t base = 0;   ///< The time at which the protocol opened.
+    int64_t want[Conn::kMaxTimers] = {};   ///< The deadline last set for each timer id, or 0 for none.
     bool rearmed = false;
 
     void onOpen(Conn& c) override {
@@ -2284,7 +2536,7 @@ public:
         set(Conn::kTimerIdle, 60);
         set(Conn::kTimerHeartbeat, 20);
         set(Conn::kTimerHeaders, 40);
-        set(Conn::kTimerPong, 40);             // ties with 3: id order
+        set(Conn::kTimerPong, 40);             // the same time as the headers deadline
         set(Conn::kTimerCloseHandshake, 30);
         set(Conn::kTimerCloseHandshake, 0);    // cancelled
         set(Conn::kTimerRequest, 10);
@@ -2312,6 +2564,11 @@ public:
     bool wantsRead() const override { return false; }
 };
 
+/// Checks that the deadlines of one connection fire once each, never early, in order of time and, for two at the same
+/// time, of timer id.
+///
+/// One deadline that was cancelled does not fire, one that was replaced fires at its later time, and one set again
+/// from `onTimer` fires again. A deadline reads as 0 while its callback runs. After `abort`, none fires.
 void testConnMultiTimer() {
     std::printf("Conn: several deadlines on one reactor timer (order, tie, replace, cancel, re-arm)\n");
     int sv[2];
@@ -2334,10 +2591,8 @@ void testConnMultiTimer() {
         }
     }
     CHECK(!early);
-    // The fixed deadlines fire in deadline order (Pong after Headers on their tie: id order). The
-    // re-armed heartbeat is left out of the order: its deadline is its first firing + 15 ms, so
-    // where it lands among the others depends on how late the reactor woke, i.e. on host load.
-    // It must fire exactly once more.
+    // The second heartbeat is left out of the order. Its deadline is 15 ms after the first one fired, so its place
+    // among the others depends on how late the reactor woke.
     std::vector<int> fixedOrder;
     int heartbeats = 0;
     for (int id : order) {
@@ -2347,7 +2602,6 @@ void testConnMultiTimer() {
     CHECK(heartbeats == 2);
     CHECK((fixedOrder == std::vector<int>{Conn::kTimerHeartbeat, Conn::kTimerHeaders, Conn::kTimerPong,
                                           Conn::kTimerRequest, Conn::kTimerIdle}));
-    // A deadline cancelled after arming never fires; abort clears them.
     onReactor([&] {
         c->setDeadline(Conn::kTimerIdle, R().nowMs() + 30);
         c->setDeadline(Conn::kTimerIdle, 0);
@@ -2364,6 +2618,12 @@ void testConnMultiTimer() {
     ::close(sv[1]);
 }
 
+/// Checks a listener in callback mode, where a function gives each accepted connection its protocol, with a limit of
+/// one open connection.
+///
+/// A second client can connect and send, but gets no answer for 300 ms and no protocol is made for it. Once the first
+/// connection has closed, the second is accepted and answered. The count of open connections is 1 in between and 0 at
+/// the end.
 void testListenerCallbackMode() {
     std::printf("Listener: callback mode (protocol factory, maxConnections credit)\n");
     int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -2393,14 +2653,14 @@ void testListenerCallbackMode() {
     int c1 = dial();
     sendAll(c1, "one");
     CHECK(recvExactly(c1, 3) == "one");
-    int c2 = dial();   // completes in the backlog; not accepted (1 open of max 1)
+    int c2 = dial();   // the kernel completes the connect; the listener does not accept it yet
     sendAll(c2, "two");
     CHECK(recvExactly(c2, 3, 300).empty());
     int64_t open = -1;
     onReactor([&] { open = l->openConnections(); });
     CHECK(open == 1);
     CHECK(made == 1);
-    ::shutdown(c1, SHUT_WR);   // EOF → closeGraceful → closed → credit back
+    ::shutdown(c1, SHUT_WR);   // makes `ProtoEcho` close the connection
     CHECK(peerSeesEof(c1));
     ::close(c1);
     CHECK(recvExactly(c2, 3) == "two");
@@ -2415,19 +2675,25 @@ void testListenerCallbackMode() {
 }
 
 // ---------------------------------------------------------------------------
-// Http.Server on the reactor (plans/eco-system-websockets.md §3.4, WS2):
-// Http1Protocol behind a callback-mode listener, driven over real sockets.
-// The main-thread tables are bypassed: the Request / ConnGone events are
-// popped from the HttpTables queue by hand and answered with http1Respond
-// on the reactor, as the respond kernel does.
+// HTTP/1.x connections of an Http.Server: `Http1Protocol` behind a listener in callback mode, driven over real sockets.
+//
+// The eco thread's tables of servers and requests are not used. The tests take the events from the queue in front of
+// them, and answer a request with `http1Respond` on the reactor thread. A `Request` event is one request that waits
+// for an answer. A `ConnGone` event says that a connection has ended while a request on it was unanswered.
 // ---------------------------------------------------------------------------
 
+/// A listening server under test, made by `startH1` or `startH2`. Nothing closes it when this is destroyed: a test
+/// closes `l` on the reactor thread. `rs` and `l` are null and `port` is 0 if it could not listen.
 struct H1Server {
     int port = 0;
     std::shared_ptr<HttpSrvT::ServerReactorState> rs;
     std::shared_ptr<ListenerHandler> l;
 };
 
+/// Starts an HTTP/1.x server on a free port of 127.0.0.1, with server id 99 and generation 7, and returns it. `tweak`
+/// is called once to change the default settings first.
+///
+/// Also checks that the listening socket is non-blocking and close-on-exec.
 H1Server startH1(const std::function<void(HttpSrvT::ServerConfig&)>& tweak) {
     H1Server s;
     HttpSrvT::ListenResult lr = HttpSrvT::listenOn("127.0.0.1", 0);
@@ -2451,19 +2717,26 @@ H1Server startH1(const std::function<void(HttpSrvT::ServerConfig&)>& tweak) {
     return s;
 }
 
+/// Returns up to `n` events of the HTTP servers, waiting at most `timeoutMs` for them, as `popN` does.
 std::vector<HttpSrvT::HttpEvent> popHttp(size_t n, int timeoutMs = 5000) {
     return popN<HttpSrvT::HttpEvent>(n, timeoutMs, [](HttpSrvT::HttpEvent& e) {
         return HttpSrvT::httpTablesPopEventForTest(e);
     });
 }
 
-// One Request event (or a default one, with a failed CHECK).
+/// Returns the next event, which is checked to be a `Request`. If none comes within 5 seconds, records a failed check
+/// and returns an empty event.
 HttpSrvT::HttpEvent popRequest() {
     auto evs = popHttp(1);
     CHECK(evs.size() == 1 && evs[0].kind == HttpSrvT::HttpEvent::Kind::Request);
     return evs.empty() ? HttpSrvT::HttpEvent{} : std::move(evs[0]);
 }
 
+/// Answers the request of `ev` with `status`, `headers` and `body`, on the reactor thread, and returns whether the
+/// connection accepted the answer. It serves both `Http1Protocol` and `Http2Protocol`.
+///
+/// If `doneErr` is not null, it receives the result of the write, 0 or an errno, once that is known, which may be
+/// after this returns. It stays as it was if the answer is not accepted.
 bool h1Respond(const HttpSrvT::HttpEvent& ev, int64_t status, const std::string& body,
                std::vector<std::pair<std::string, std::string>> headers = {},
                std::shared_ptr<std::atomic<int>> doneErr = nullptr) {
@@ -2481,14 +2754,16 @@ bool h1Respond(const HttpSrvT::HttpEvent& ev, int64_t status, const std::string&
     return ok;
 }
 
+/// Returns how often `sub`, which must not be empty, occurs in `s`, overlapping occurrences included.
 size_t countOf(const std::string& s, const std::string& sub) {
     size_t n = 0;
     for (size_t i = s.find(sub); i != std::string::npos; i = s.find(sub, i + 1)) ++n;
     return n;
 }
 
-// Sends `req` on a fresh connection and reads to EOF: for requests the
-// server answers itself (400, 413, ...). No Request event may follow.
+/// Sends `req` on a new connection to `port` and returns all that comes back until the connection ends, or for at
+/// most 5 seconds. It is for requests that the server answers itself and then closes. It does not check that no
+/// `Request` event is posted.
 std::string rejected(int port, const std::string& req) {
     int c = connectTo(port);
     sendAll(c, req);
@@ -2497,6 +2772,18 @@ std::string rejected(int port, const std::string& req) {
     return out;
 }
 
+/// Checks how HTTP/1.x connections stay open and end, and how requests are read from them.
+///
+/// - Of three requests sent at once, the second is delivered only when the first is answered. The answers come in
+///   order, and the last, whose own headers ask for a close, announces one. A second answer to one request is
+///   refused.
+/// - An HTTP/1.0 request without a Host gets the server's address in its URL. Its answer announces a close, unless
+///   the request asks for keep-alive.
+/// - A chunked body that follows a header split over two writes is put together, and a repeated header is kept twice,
+///   in order.
+/// - A 204 answer has no Content-Length. A client that ends its output after a request still gets the answer.
+///
+/// A HEAD request is checked to get the length of the body. The test does not look for a body after it.
 void testHttp1KeepAlivePipeline() {
     std::printf("Http1: keep-alive, pipelining (one in flight, in order), HTTP/1.0, chunked, HEAD\n");
     H1Server a = startH1([](HttpSrvT::ServerConfig&) {});
@@ -2512,16 +2799,16 @@ void testHttp1KeepAlivePipeline() {
     HttpSrvT::HttpEvent e1 = popRequest();
     CHECK(e1.req.method == "GET" && e1.req.url == "http://h/one" && e1.req.flags == 1);
     CHECK(e1.req.upgrade.empty() && e1.serverId == 99 && e1.gen == 7 && e1.key > 0);
-    CHECK(popHttp(1, 150).empty());   // one in flight: /two waits for the answer
+    CHECK(popHttp(1, 150).empty());   // "/two" waits until "/one" is answered
     auto done1 = std::make_shared<std::atomic<int>>(-1);
     CHECK(h1Respond(e1, 200, "r1", {{"Content-Type", "text/plain"}}, done1));
-    CHECK(!h1Respond(e1, 200, "again"));   // answered already
+    CHECK(!h1Respond(e1, 200, "again"));   // a request is answered once
     HttpSrvT::HttpEvent e2 = popRequest();
     CHECK(e2.req.url == "http://h/two" && e2.key != e1.key);
     CHECK(h1Respond(e2, 404, "r2"));
     HttpSrvT::HttpEvent e3 = popRequest();
     CHECK(e3.req.method == "POST" && e3.req.url == "http://h:81/three?x=1" && e3.req.body == "abc");
-    CHECK(h1Respond(e3, 200, "r3", {{"Connection", "close"}}));   // the user closes it
+    CHECK(h1Respond(e3, 200, "r3", {{"Connection", "close"}}));   // the answer asks to close
     std::string all = readToEof(c);
     ::close(c);
     CHECK(waitUntil([&] { return done1->load() == 0; }));
@@ -2532,7 +2819,7 @@ void testHttp1KeepAlivePipeline() {
     CHECK(countOf(all, "Connection: close\r\n") == 1);
     CHECK(contains(all, "HTTP/1.1 404 Not Found\r\n"));
 
-    // HTTP/1.0: no Host needed (the server's authority), closes unless asked.
+    // HTTP/1.0
     c = connectTo(a.port);
     sendAll(c, "GET /old HTTP/1.0\r\n\r\n");
     HttpSrvT::HttpEvent e4 = popRequest();
@@ -2547,7 +2834,7 @@ void testHttp1KeepAlivePipeline() {
     HttpSrvT::HttpEvent e5 = popRequest();
     CHECK(h1Respond(e5, 200, "ka"));
     CHECK(contains(readUntil(c, "\r\n\r\nka"), "Connection: keep-alive\r\n"));
-    // ... and stays open for the next request: HEAD gets the length, no body.
+    // A second request on the same connection.
     sendAll(c, "HEAD /h HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
     HttpSrvT::HttpEvent e6 = popRequest();
     CHECK(e6.req.method == "HEAD" && e6.req.isHead);
@@ -2556,7 +2843,7 @@ void testHttp1KeepAlivePipeline() {
     CHECK(contains(r6, "Content-Length: 4\r\n"));
     ::close(c);
 
-    // A chunked body split over two writes; repeated headers kept in order.
+    // The pause makes it likely that the server reads the two parts separately.
     c = connectTo(a.port);
     sendAll(c, "POST /c HTTP/1.1\r\nHost: h\r\nX-Dup: 1\r\nX-D");
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -2571,11 +2858,11 @@ void testHttp1KeepAlivePipeline() {
     CHECK(h1Respond(e7, 204, "ignored"));
     std::string r7 = readUntil(c, "\r\n\r\n");
     CHECK(r7.rfind("HTTP/1.1 204 No Content\r\n", 0) == 0 && !contains(r7, "Content-Length"));
-    // The peer half-closes after a request: it is answered, then closed.
+    // The client ends its output while it waits for the answer.
     sendAll(c, "GET /last HTTP/1.1\r\nHost: h\r\n\r\n");
     ::shutdown(c, SHUT_WR);
     HttpSrvT::HttpEvent e8 = popRequest();
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));   // the FIN is seen meanwhile
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));   // time for the server to notice the end of input
     CHECK(h1Respond(e8, 200, "last"));
     std::string r8 = readToEof(c);
     CHECK(contains(r8, "Connection: close\r\n\r\nlast"));
@@ -2583,13 +2870,22 @@ void testHttp1KeepAlivePipeline() {
     onReactor([&] { a.l->close(); });
 }
 
+/// Checks the requests that a server with small limits refuses by itself, and the status it gives.
+///
+/// - 413 for a body over the limit, by its Content-Length or by the chunks received, without a 100 Continue in the
+///   case that asked for one. 417 for an unknown expectation. 431 for a long header and for a long URL.
+/// - 400 for eight requests with a missing, repeated or invalid Host, and for eight that are malformed or whose
+///   length can be read in two ways, which a proxy in front might read differently.
+/// - Some answer for a version of 2.0. Its status is not checked.
+///
+/// An accepted expectation gets 100 Continue before the body is sent, and four valid Host values are delivered. After
+/// all this, no `Request` event is left over from the refused ones.
 void testHttp1Limits() {
     std::printf("Http1: limits, 100-continue, Host rules, strict parsing\n");
     H1Server a = startH1([](HttpSrvT::ServerConfig& c) {
         c.maxHeaderSize = 2048;
         c.maxBodySize = 1000;
     });
-    // 100-continue: sent once the head is parsed, then the body.
     int c = connectTo(a.port);
     sendAll(c, "PUT /up HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nExpect: 100-Continue\r\n\r\n");
     CHECK(readUntil(c, "\r\n\r\n") == "HTTP/1.1 100 Continue\r\n\r\n");
@@ -2617,7 +2913,6 @@ void testHttp1Limits() {
     CHECK(rejected(a.port, "GET /" + std::string(3000, 'u') + " HTTP/1.1\r\nHost: h\r\n\r\n")
               .rfind("HTTP/1.1 431 ", 0) == 0);
 
-    // Host (§3.4): missing (1.1), duplicate, invalid → 400.
     const char* badHosts[] = {
         "GET / HTTP/1.1\r\n\r\n",
         "GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n",
@@ -2633,7 +2928,6 @@ void testHttp1Limits() {
         CHECK(out.rfind("HTTP/1.1 400 Bad Request\r\n", 0) == 0);
         if (out.rfind("HTTP/1.1 400 ", 0) != 0) std::fprintf(stderr, "    (host case: %s)\n", req);
     }
-    // Valid hosts are accepted.
     for (const char* host : {"[::1]:8080", "127.0.0.1", "xn--bcher-kva.example:1", "a%41b"}) {
         c = connectTo(a.port);
         sendAll(c, std::string("GET /h HTTP/1.1\r\nHost: ") + host + "\r\n\r\n");
@@ -2644,7 +2938,7 @@ void testHttp1Limits() {
         ::close(c);
     }
 
-    // Request smuggling and malformed requests: strict llhttp → 400 + close.
+    // Malformed requests, and requests whose end is ambiguous.
     const char* smuggles[] = {
         "NOT AN HTTP REQUEST\r\n\r\n",
         "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
@@ -2661,14 +2955,23 @@ void testHttp1Limits() {
         if (out.rfind("HTTP/1.1 400 ", 0) != 0) std::fprintf(stderr, "    (smuggle case %zu: %s)\n", std::strlen(req), out.substr(0, 40).c_str());
     }
     CHECK(rejected(a.port, "GET / HTTP/2.0\r\nHost: h\r\n\r\n").rfind("HTTP/1.1 ", 0) == 0);
-    CHECK(popHttp(1, 100).empty());   // none of them reached "Elm"
+    CHECK(popHttp(1, 100).empty());   // no refused request was delivered
     onReactor([&] { a.l->close(); });
 }
 
+/// Checks requests that ask to leave HTTP, and clients that vanish.
+///
+/// - An upgrade request is delivered with the first protocol it names, in lower case, and waits as pending. An
+///   ordinary answer declines it and announces a close.
+/// - Taking a pending upgrade over gives the bytes that followed the request. The request is then no longer pending,
+///   and ending the connection posts no `ConnGone`.
+/// - An upgrade request with a body, and a CONNECT, are delivered as ordinary requests, and their answers announce a
+///   close.
+/// - A reset while a request waits posts `ConnGone` with the request's key, and an answer is then refused.
 void testHttp1UpgradeConnectGone() {
     std::printf("Http1: upgrade pending / declined / hand-off head, CONNECT, ConnGone\n");
     H1Server a = startH1([](HttpSrvT::ServerConfig&) {});
-    // Declined upgrade: Connection: close, then closed.
+    // Declined.
     int c = connectTo(a.port);
     sendAll(c, "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: WebSocket, foo\r\n"
                "Connection: keep-alive, Upgrade\r\n\r\nEXTRA");
@@ -2687,7 +2990,7 @@ void testHttp1UpgradeConnectGone() {
     CHECK(r1.rfind("HTTP/1.1 426 Upgrade Required\r\n", 0) == 0);
     CHECK(contains(r1, "Connection: close\r\n\r\nno"));
 
-    // The hand-off hook (WS5): the bytes read past the request.
+    // Taken over.
     c = connectTo(a.port);
     sendAll(c, "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nFRAME1");
     HttpSrvT::HttpEvent e2 = popRequest();
@@ -2704,10 +3007,10 @@ void testHttp1UpgradeConnectGone() {
         }
     });
     CHECK(head == "FRAME1" && !after);
-    CHECK(popHttp(1, 100).empty());   // taken: no ConnGone for it
+    CHECK(popHttp(1, 100).empty());   // no `ConnGone`
     ::close(c);
 
-    // An upgrade request with a body is a normal request (no token), closed after.
+    // With a body.
     c = connectTo(a.port);
     sendAll(c, "POST /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: upgrade\r\n"
                "Content-Length: 2\r\n\r\nhi");
@@ -2717,7 +3020,6 @@ void testHttp1UpgradeConnectGone() {
     CHECK(contains(readToEof(c), "Connection: close"));
     ::close(c);
 
-    // CONNECT: delivered without a token, closed after the response.
     c = connectTo(a.port);
     sendAll(c, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n");
     HttpSrvT::HttpEvent e4 = popRequest();
@@ -2728,7 +3030,7 @@ void testHttp1UpgradeConnectGone() {
     CHECK(r4.rfind("HTTP/1.1 200 OK\r\n", 0) == 0 && contains(r4, "Connection: close"));
     ::close(c);
 
-    // A reset while the request waits: ConnGone with its key; respond then fails.
+    // With a zero linger time, closing resets the connection.
     c = connectTo(a.port);
     sendAll(c, "GET /gone HTTP/1.1\r\nHost: h\r\n\r\n");
     HttpSrvT::HttpEvent e5 = popRequest();
@@ -2742,6 +3044,16 @@ void testHttp1UpgradeConnectGone() {
     onReactor([&] { a.l->close(); });
 }
 
+/// Checks the timeouts of an HTTP/1.x connection and what closing the server does to its connections.
+///
+/// - A request whose headers, or whose body, does not end in time gets 408, and a kept connection closes without a
+///   further answer when nothing follows. Each takes no less than its timeout, give or take 50 ms, and under 3
+///   seconds. Neither the headers timeout nor the keep-alive timeout ends a connection whose request waits for its
+///   answer. The wait is too short to show the same of the request timeout.
+/// - A new connection that sends nothing gets no answer. The check would also pass if the server never closed it.
+/// - Closing the server sends nothing more to an idle connection, refuses new ones, and lets a waiting request be
+///   answered with `Connection: close`. When the deadline given for that passes, `ConnGone` is posted and the client
+///   gets no answer.
 void testHttp1TimeoutsAndClose() {
     std::printf("Http1: headers / request / keep-alive timeouts, server close\n");
     H1Server b = startH1([](HttpSrvT::ServerConfig& c) {
@@ -2750,7 +3062,7 @@ void testHttp1TimeoutsAndClose() {
         c.keepAliveMs = 200;
     });
     auto t0 = Clock::now();
-    std::string r = rejected(b.port, "GET / HTTP/1.1\r\nHost: h\r\n");   // never ends its head
+    std::string r = rejected(b.port, "GET / HTTP/1.1\r\nHost: h\r\n");   // the headers never end
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
     CHECK(r.rfind("HTTP/1.1 408 Request Timeout\r\n", 0) == 0 && contains(r, "Connection: close"));
     CHECK(ms >= 150 && ms < 3000);
@@ -2759,11 +3071,10 @@ void testHttp1TimeoutsAndClose() {
     ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
     CHECK(r.rfind("HTTP/1.1 408 ", 0) == 0);
     CHECK(ms >= 350 && ms < 3000);
-    // Keep-alive timeout: answered, then closed silently when idle.
     int c = connectTo(b.port);
     sendAll(c, "GET / HTTP/1.1\r\nHost: h\r\n\r\n");
     HttpSrvT::HttpEvent e = popRequest();
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));   // no timer while Elm answers
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));   // longer than the header and keep-alive timeouts
     CHECK(h1Respond(e, 200, "one"));
     t0 = Clock::now();
     std::string all = readToEof(c);
@@ -2771,13 +3082,11 @@ void testHttp1TimeoutsAndClose() {
     CHECK(countOf(all, "HTTP/1.1 ") == 1 && contains(all, "Connection: keep-alive\r\n\r\none"));
     CHECK(ms >= 150 && ms < 3000);
     ::close(c);
-    // A fresh connection that never sends a byte: closed after headersTimeout.
     c = connectTo(b.port);
     CHECK(readToEof(c).empty());
     ::close(c);
 
-    // closeServer: idle connections close at once, in-flight ones finish
-    // with Connection: close; the port is free.
+    // One idle connection and one with a request waiting, when the server closes.
     H1Server a = startH1([](HttpSrvT::ServerConfig&) {});
     int idle = connectTo(a.port);
     sendAll(idle, "GET /i HTTP/1.1\r\nHost: h\r\n\r\n");
@@ -2793,15 +3102,15 @@ void testHttp1TimeoutsAndClose() {
         HttpSrvT::http1ServerClosing(a.rs, R().nowMs() + 2000);
         open = static_cast<int64_t>(a.rs->conns.size());
     });
-    CHECK(open == 2);   // both still open: the idle one drains (FIN sent) until our EOF
+    CHECK(open == 2);   // the idle one has ended its output, and waits for the client to end its own
     CHECK(readToEof(idle).empty());
     ::close(idle);
-    CHECK(connectTo(a.port) < 0);   // refused: the listener is closed
+    CHECK(connectTo(a.port) < 0);   // nothing listens there any more
     CHECK(h1Respond(eb, 200, "b"));
     std::string rb = readToEof(busy);
     CHECK(contains(rb, "Connection: close\r\n\r\nb"));
     ::close(busy);
-    // The deadline aborts what is still in flight.
+    // A request that is not answered before the deadline.
     H1Server d = startH1([](HttpSrvT::ServerConfig&) {});
     c = connectTo(d.port);
     sendAll(c, "GET /slow HTTP/1.1\r\nHost: h\r\n\r\n");
@@ -2818,14 +3127,16 @@ void testHttp1TimeoutsAndClose() {
     onReactor([&] { b.l->close(); });
 }
 
-// Must be the last reactor test: quiesce is irreversible.
+/// Checks that `quiesce` is acknowledged, that afterwards a submitted command does not run within 100 ms and the loop
+/// makes no further iteration, and that `closeAll` and a second `quiesce` return.
+///
+/// Nothing can use the reactor after this, so it must be the last test that `main` runs.
 void testReactorQuiesce() {
     std::printf("IoReactor: quiesce\n");
     auto& r = R();
     std::atomic<bool> ran{false};
     onReactor([] {});
-    // A generous acknowledgement timeout and no bound on the elapsed time: those would measure host
-    // load, not the handshake.
+    // The time is generous, and how long it takes is not checked, since that would depend on the machine's load.
     CHECK(r.quiesce(5000));
     r.submit([&ran] { ran = true; });
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -2833,53 +3144,64 @@ void testReactorQuiesce() {
     uint64_t it = r.loopIterations();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     CHECK(r.loopIterations() == it);
-    r.closeAll();   // quiesced: returns at once (a hang would trip the harness)
-    CHECK(r.quiesce(10));   // again: still acknowledged
+    r.closeAll();   // must return, although no command runs any more
+    CHECK(r.quiesce(10));   // still acknowledged
 }
 
 
 // ---------------------------------------------------------------------------
-// HTTP/2 (plans/eco-system-websockets.md §3.8, WS8): Http2Protocol behind a
-// plain callback-mode listener (the ALPN dispatch is covered end to end by
-// the HttpServerHttp2* tests), driven by an nghttp2 client session over a
-// blocking socket. Events are popped and answered as for Http1 above.
+// HTTP/2: `Http2Protocol` behind a listener in callback mode, driven by a client session of the nghttp2 library over a
+// blocking socket. There is no TLS, so the choice of HTTP/2 by ALPN is not exercised. Events are taken and answered as
+// for HTTP/1.x above. A stream here is one request and its response, named by an id.
 // ---------------------------------------------------------------------------
 
+/// What an `H2Client` has received on one stream. `code` is the HTTP/2 error code the stream closed with, and means
+/// something only once `closed` is set. Response headers other than `:status` are not kept.
 struct H2Resp {
     std::string status, body;
     bool closed = false;
     uint32_t code = 0;
 };
 
+/// An HTTP/2 client with one connection. It sends and receives only inside `request`, `pump` and `pumpUntil`.
+///
+/// It owns its socket and its nghttp2 session, and frees both when destroyed. nghttp2 keeps a pointer to it, so it
+/// must not be copied or moved, which nothing prevents.
 struct H2Client {
-    int fd = -1;
+    int fd = -1;   ///< A test that closes it early must set it to -1.
     nghttp2_session* s = nullptr;
-    std::map<int32_t, H2Resp> resp;
-    int64_t goaway = -1;
-    bool eof = false;
+    std::map<int32_t, H2Resp> resp;   ///< By stream id.
+    int64_t goaway = -1;   ///< The error code of the last GOAWAY received, or -1 for none.
+    bool eof = false;      ///< Whether the connection has ended, orderly or by an error.
 
+    /// Returns the client that nghttp2 passes to the callbacks as `ud`.
     static H2Client* self(void* ud) { return static_cast<H2Client*>(ud); }
+    /// Keeps the value of a `:status` field.
     static int onHeader(nghttp2_session*, const nghttp2_frame* f, const uint8_t* n, size_t nl,
                         const uint8_t* v, size_t vl, uint8_t, void* ud) {
         if (std::string(reinterpret_cast<const char*>(n), nl) == ":status")
             self(ud)->resp[f->hd.stream_id].status.assign(reinterpret_cast<const char*>(v), vl);
         return 0;
     }
+    /// Appends received DATA to the stream's body.
     static int onData(nghttp2_session*, uint8_t, int32_t sid, const uint8_t* d, size_t l, void* ud) {
         self(ud)->resp[sid].body.append(reinterpret_cast<const char*>(d), l);
         return 0;
     }
+    /// Records that a stream has closed, and its error code.
     static int onClose(nghttp2_session*, int32_t sid, uint32_t code, void* ud) {
         auto& r = self(ud)->resp[sid];
         r.closed = true;
         r.code = code;
         return 0;
     }
+    /// Records the error code of a GOAWAY.
     static int onFrame(nghttp2_session*, const nghttp2_frame* f, void* ud) {
         if (f->hd.type == NGHTTP2_GOAWAY) self(ud)->goaway = f->goaway.error_code;
         return 0;
     }
 
+    /// Connects to `port` on 127.0.0.1 and queues an empty SETTINGS frame, which the first request or pump sends.
     explicit H2Client(int port) {
         fd = connectTo(port);
         nghttp2_session_callbacks* cbs = nullptr;
@@ -2896,6 +3218,9 @@ struct H2Client {
         if (s) nghttp2_session_del(s);
         if (fd >= 0) ::close(fd);
     }
+    /// Sends a request with the header fields `h`, pseudo fields first, and returns its stream id, or a negative
+    /// nghttp2 error. With `end` the request is complete. Without it, the client's side of the stream stays open. It
+    /// does not wait for an answer.
     int32_t request(const std::vector<std::pair<std::string, std::string>>& h, bool end = true) {
         std::vector<nghttp2_nv> nva;
         for (const auto& kv : h) {
@@ -2908,7 +3233,8 @@ struct H2Client {
         pump(0);
         return id;
     }
-    // Sends what is queued, then reads for up to `ms` until `pred` holds.
+    /// Sends what is queued and handles what arrives until `pred()` returns true, and returns true. Returns false if
+    /// that has not happened when `ms` milliseconds have passed or the connection has ended.
     template <typename P>
     bool pumpUntil(int ms, P pred) {
         auto deadline = Clock::now() + std::chrono::milliseconds(ms);
@@ -2930,15 +3256,19 @@ struct H2Client {
             nghttp2_session_mem_recv2(s, reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(r));
         }
     }
+    /// Sends what is queued and handles what arrives for `ms` milliseconds. With 0 it only sends.
     void pump(int ms) {
         pumpUntil(ms, [] { return false; });
     }
 };
 
+/// Returns the four pseudo fields of a GET for `path` at https://h.test.
 std::vector<std::pair<std::string, std::string>> h2Get(const std::string& path) {
     return {{":method", "GET"}, {":scheme", "https"}, {":authority", "h.test"}, {":path", path}};
 }
 
+/// Starts a server that speaks only HTTP/2 on a free port of 127.0.0.1, with server id 98 and generation 7, and
+/// returns it. `tweak` is called once to change the default settings first.
 H1Server startH2(const std::function<void(HttpSrvT::ServerConfig&)>& tweak) {
     H1Server s;
     HttpSrvT::ListenResult lr = HttpSrvT::listenOn("127.0.0.1", 0);
@@ -2961,6 +3291,28 @@ H1Server startH2(const std::function<void(HttpSrvT::ServerConfig&)>& tweak) {
     return s;
 }
 
+/// Checks one HTTP/2 connection that carries many requests, and a second whose client may have only two open at a
+/// time.
+///
+/// On the first connection:
+///
+/// - The settings that the server sends, among them no limit on streams.
+/// - How a request is delivered: its URL, target and version, the two cookie fields joined, and no pseudo fields. The
+///   answer arrives, and a second answer is refused.
+/// - Status 103 is sent as 500, and a HEAD answer has no body. The server itself answers 400 to a Host that differs
+///   from the authority, 501 to a CONNECT for an unknown protocol, and 413 to a Content-Length over the limit, and
+///   delivers none of them.
+/// - A CONNECT for a websocket is delivered before its stream ends, and an ordinary answer to it closes the stream.
+///   The error code of that close is not checked.
+/// - An answer to a request that the client has reset is refused.
+/// - When the server closes, the client gets a GOAWAY without an error, the waiting request is still answered, and
+///   the connection ends.
+///
+/// On the second, the third request is delivered only after one of the first two is answered, and a reset of the
+/// connection posts `ConnGone` for both requests still waiting.
+///
+/// The answer to the first request has headers of its own, two of which HTTP/2 does not allow. That they are dropped,
+/// and the other one sent, is not checked.
 void testHttp2Protocol() {
     std::printf("Http2: settings, mapping, toH2Nv, own answers, reset keys, cap, GOAWAY, ConnGone\n");
     H1Server a = startH2([](HttpSrvT::ServerConfig& c) {
@@ -2979,7 +3331,7 @@ void testHttp2Protocol() {
         CHECK(nghttp2_session_get_remote_settings(cl.s, NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL) == 1);
         CHECK(nghttp2_session_get_remote_settings(cl.s, NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE) == 4096);
         CHECK(nghttp2_session_get_remote_settings(cl.s, NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS) ==
-              0xffffffffu);   // not sent (W19): the default, unlimited
+              0xffffffffu);   // not sent, so it reads as the default
         HttpSrvT::HttpEvent ev = popRequest();
         CHECK(ev.req.method == "GET");
         CHECK(ev.req.url == "https://h.test/a?q=1");
@@ -2998,10 +3350,8 @@ void testHttp2Protocol() {
         CHECK(cl.pumpUntil(2000, [&] { return cl.resp[id].closed; }));
         CHECK(cl.resp[id].status == "200" && cl.resp[id].body == "hi" && cl.resp[id].code == 0);
         CHECK(waitUntil([&] { return doneErr->load() == 0; }));
-        CHECK(!h1Respond(ev, 200, "again"));   // answered: unknown key
+        CHECK(!h1Respond(ev, 200, "again"));   // a request is answered once
 
-        // A user 1xx → 500; HEAD: no DATA; Host ≠ :authority → 400; unknown
-        // :protocol → 501; a body over maxBodySize → 413.
         int32_t one = cl.request(h2Get("/one"));
         HttpSrvT::HttpEvent e1 = popRequest();
         CHECK(h1Respond(e1, 103, ""));
@@ -3030,8 +3380,7 @@ void testHttp2Protocol() {
         CHECK(cl.resp[gid].status == "413");
         CHECK(popHttp(1, 100).empty());
 
-        // Extended CONNECT websocket: delivered on HEADERS with the token; a
-        // plain answer then RST_STREAM(NO_ERROR) (the request side is open).
+        // The client never ends its side of this stream, so only a reset by the server can close it.
         int32_t wid = cl.request({{":method", "CONNECT"}, {":protocol", "websocket"}, {":scheme", "https"},
                                   {":authority", "h.test"}, {":path", "/ws"},
                                   {"sec-websocket-version", "13"}}, false);
@@ -3041,14 +3390,12 @@ void testHttp2Protocol() {
         CHECK(cl.pumpUntil(2000, [&] { return cl.resp[wid].closed; }));
         CHECK(cl.resp[wid].status == "404" && cl.resp[wid].body == "no");
 
-        // A reset stream's key: respond reports it gone.
         int32_t rid = cl.request(h2Get("/r"));
         HttpSrvT::HttpEvent er = popRequest();
         nghttp2_submit_rst_stream(cl.s, NGHTTP2_FLAG_NONE, rid, NGHTTP2_CANCEL);
         cl.pump(100);
         CHECK(!h1Respond(er, 200, "late"));
 
-        // closeServer: GOAWAY(NO_ERROR); the request in flight is still answered.
         int32_t fid = cl.request(h2Get("/f"));
         HttpSrvT::HttpEvent ef = popRequest();
         onReactor([&] { HttpSrvT::http1ServerClosing(a.rs, R().nowMs() + 2000); });
@@ -3060,8 +3407,6 @@ void testHttp2Protocol() {
     }
     onReactor([&] { a.l->close(); });
 
-    // maxConcurrentStreams = 2: advertised; a third request waits until one
-    // of the first two is answered; a client gone → ConnGone for every key.
     H1Server b = startH2([](HttpSrvT::ServerConfig& c) { c.maxConcurrentStreams = 2; });
     {
         H2Client cl(b.port);
@@ -3073,13 +3418,13 @@ void testHttp2Protocol() {
         cl.pump(100);
         auto evs = popHttp(2);
         CHECK(evs.size() == 2);
-        CHECK(popHttp(1, 200).empty());   // held at the cap
+        CHECK(popHttp(1, 200).empty());   // the third request waits
         if (evs.size() == 2) CHECK(h1Respond(evs[0], 200, "1"));
         cl.pump(100);
         HttpSrvT::HttpEvent e3 = popRequest();
         CHECK(e3.req.url == "https://h.test/3");
         CHECK(!cl.resp[third].closed);
-        struct linger lg{1, 0};   // RST: the connection is gone (a FIN alone is a half-close)
+        struct linger lg{1, 0};   // a reset, since an orderly close would only end the client's side
         ::setsockopt(cl.fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
         ::close(cl.fd);
         cl.fd = -1;
@@ -3100,25 +3445,31 @@ void testHttp2Protocol() {
 
 
 // ---------------------------------------------------------------------------
-// WebSocket frame codec and HTTP heads (plans/eco-system-websockets.md §3.6,
-// Appendix D.1, D.4, D.5, WS4)
+// WebSocket frames, message compression and HTTP heads, all on strings, with no socket
+//
+// A decoder that fails gives a close code that says why: 1002 for a protocol error, 1007 for invalid data and 1009
+// for a message that is too big. RSV1 is the header bit that marks a compressed message.
 // ---------------------------------------------------------------------------
 
+/// A decoder sink that records each whole message and each control frame, in the order they arrive.
 struct WsSinkLog : ws::WsDecoder::Sink {
-    std::vector<std::pair<int, std::string>> events;   // opcode, payload
+    std::vector<std::pair<int, std::string>> events;   ///< Opcode and payload.
     void onMessage(uint8_t op, std::string&& p) override { events.emplace_back(op, std::move(p)); }
     void onControl(uint8_t op, std::string&& p) override { events.emplace_back(op, std::move(p)); }
 };
 
+/// Returns the string whose bytes are the low eight bits of the numbers in `xs`.
 std::string bytesOf(std::initializer_list<int> xs) {
     std::string s;
     for (int x : xs) s.push_back(static_cast<char>(x));
     return s;
 }
 
+/// The mask key for every masked frame that these tests encode. The known bytes in `testWsFrameCodec` were masked
+/// with it.
 const unsigned char kMask[4] = {0x37, 0xfa, 0x21, 0x3d};
 
-// Feeds `in` to a decoder one byte at a time; returns the decoder's failure code.
+/// Feeds `in` to `d` one byte at a time, until it fails, with `log` as the sink. Returns the fail code, or 0.
 int feedBytewise(ws::WsDecoder& d, const std::string& in, WsSinkLog& log) {
     for (char c : in) {
         if (d.failed()) break;
@@ -3127,6 +3478,8 @@ int feedBytewise(ws::WsDecoder& d, const std::string& in, WsSinkLog& log) {
     return d.failCode();
 }
 
+/// Decodes `in`, given all at once, with a new decoder and returns its fail code, or 0 if it does not fail. `server`
+/// says whether frames must be masked, as a server requires, and `max` is the largest message in bytes.
 int decodeFails(bool server, uint64_t max, const std::string& in) {
     ws::WsDecoder d(server, max);
     WsSinkLog log;
@@ -3134,9 +3487,19 @@ int decodeFails(bool server, uint64_t max, const std::string& in) {
     return d.failCode();
 }
 
+/// Checks the WebSocket frame codec: encoded frames against known bytes, and the decoder on valid and invalid input.
+///
+/// - Headers for payloads of 256 and 65,536 bytes, and the size of the header for 125 and 65,535. Masked and unmasked
+///   frames, fragments with a ping between them, and a message of 70,000 bytes are decoded.
+/// - The fail codes for headers that break the protocol, for messages over the limit, alone or summed over fragments,
+///   and for invalid UTF-8: a bad byte in a frame that has not fully arrived, and a message that ends inside a
+///   character.
+/// - A character split between fragments is accepted. While data is discarded, control frames still arrive.
+///
+/// Then the strict UTF-8 check and its truncation, the parsing of a Close frame's payload, and the size of one built
+/// with a reason that is too long.
 void testWsFrameCodec() {
     std::printf("testWsFrameCodec\n");
-    // RFC 6455 §5.7 examples.
     std::string hello = "Hello";
     CHECK(ws::encodeFrame(true, ws::kOpText, hello.data(), hello.size(), nullptr) ==
           bytesOf({0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f}));
@@ -3172,7 +3535,7 @@ void testWsFrameCodec() {
             CHECK(log.events[1].first == ws::kOpText && log.events[1].second == "Hello");
         }
     }
-    {   // A 64 KiB binary message (64-bit length) arrives whole.
+    {   // A binary message long enough to need the 64-bit length.
         std::string big(70000, '\x07');
         std::string in = ws::encodeFrame(true, ws::kOpBinary, big.data(), big.size(), kMask);
         ws::WsDecoder d(true, 1 << 20);
@@ -3180,30 +3543,30 @@ void testWsFrameCodec() {
         d.feed(in.data(), in.size(), log);
         CHECK(log.events.size() == 1 && log.events[0].second == big);
     }
-    // D.1 errors (1002), D.4 size (1009) and UTF-8 (1007).
+    // Protocol errors, then size, then UTF-8.
     CHECK(decodeFails(true, 100, ws::encodeFrame(true, ws::kOpText, "x", 1, nullptr)) == 1002);   // unmasked
     CHECK(decodeFails(false, 100, ws::encodeFrame(true, ws::kOpText, "x", 1, kMask)) == 1002);    // masked to a client
     CHECK(decodeFails(true, 100, bytesOf({0xC1, 0x80, 1, 2, 3, 4})) == 1002);                     // RSV1
     CHECK(decodeFails(true, 100, bytesOf({0xA1, 0x80, 1, 2, 3, 4})) == 1002);                     // RSV2
     CHECK(decodeFails(true, 100, bytesOf({0x83, 0x80, 1, 2, 3, 4})) == 1002);                     // opcode 3
     CHECK(decodeFails(true, 100, bytesOf({0x8B, 0x80, 1, 2, 3, 4})) == 1002);                     // opcode 11
-    CHECK(decodeFails(true, 1000, bytesOf({0x89, 0xFE, 0, 126, 1, 2, 3, 4})) == 1002);            // ping > 125
+    CHECK(decodeFails(true, 1000, bytesOf({0x89, 0xFE, 0, 126, 1, 2, 3, 4})) == 1002);            // long ping
     CHECK(decodeFails(true, 100, bytesOf({0x09, 0x80, 1, 2, 3, 4})) == 1002);                     // fragmented ping
-    CHECK(decodeFails(true, 100, bytesOf({0x82, 0xFF, 0x80, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4})) == 1002);   // MSB
-    CHECK(decodeFails(true, 100, bytesOf({0x80, 0x80, 1, 2, 3, 4})) == 1002);                     // lone continuation
+    CHECK(decodeFails(true, 100, bytesOf({0x82, 0xFF, 0x80, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4})) == 1002);   // top bit
+    CHECK(decodeFails(true, 100, bytesOf({0x80, 0x80, 1, 2, 3, 4})) == 1002);                     // nothing to continue
     CHECK(decodeFails(true, 100, ws::encodeFrame(false, ws::kOpText, "a", 1, kMask) +
                                      ws::encodeFrame(true, ws::kOpText, "b", 1, kMask)) == 1002);
     CHECK(decodeFails(true, 10, ws::encodeFrame(true, ws::kOpBinary, "0123456789x", 11, kMask)) == 1009);
     CHECK(decodeFails(true, 10, ws::encodeFrame(false, ws::kOpBinary, "012345", 6, kMask) +
                                     ws::encodeFrame(true, ws::kOpContinuation, "6789x", 5, kMask)) == 1009);
     CHECK(decodeFails(true, 10, ws::encodeFrame(true, ws::kOpBinary, "0123456789", 10, kMask)) == 0);
-    {   // Fail fast: an invalid byte in an unfinished frame of an unfinished message.
+    {   // An invalid byte in a frame that has not fully arrived.
         std::string frame = ws::encodeFrame(false, ws::kOpText, "a\xff" "bcdef", 7, kMask);
-        frame.resize(frame.size() - 3);   // the frame has not fully arrived
+        frame.resize(frame.size() - 3);
         CHECK(decodeFails(true, 100, frame) == 1007);
     }
-    CHECK(decodeFails(true, 100, ws::encodeFrame(true, ws::kOpText, "a\xe2\x82", 3, kMask)) == 1007);   // cut at the end
-    {   // A character split across fragments is fine.
+    CHECK(decodeFails(true, 100, ws::encodeFrame(true, ws::kOpText, "a\xe2\x82", 3, kMask)) == 1007);   // cut short
+    {   // A character split across fragments.
         std::string in = ws::encodeFrame(false, ws::kOpText, "\xf0\x9d", 2, kMask) +
                          ws::encodeFrame(true, ws::kOpContinuation, "\x84\x9e", 2, kMask);
         ws::WsDecoder d(true, 100);
@@ -3211,7 +3574,7 @@ void testWsFrameCodec() {
         d.feed(in.data(), in.size(), log);
         CHECK(!d.failed() && log.events.size() == 1 && log.events[0].second == "\xf0\x9d\x84\x9e");
     }
-    {   // Discarding: data skipped (even invalid UTF-8), control frames still delivered.
+    {   // Discarding: the text is over the limit and not UTF-8, and is skipped all the same.
         ws::WsDecoder d(true, 4);
         d.setDiscardData(true);
         WsSinkLog log;
@@ -3221,7 +3584,7 @@ void testWsFrameCodec() {
         CHECK(!d.failed() && log.events.size() == 1 && log.events[0].first == ws::kOpPong);
     }
 
-    // UTF-8 validator (strict).
+    // The UTF-8 check.
     CHECK(ws::validUtf8("plain ascii"));
     CHECK(ws::validUtf8("\xc3\xa9\xe2\x9c\x93\xf0\x9d\x84\x9e"));
     CHECK(!ws::validUtf8("\xc0\x80"));           // overlong
@@ -3233,7 +3596,7 @@ void testWsFrameCodec() {
     CHECK(ws::truncateUtf8("ab\xc3\xa9", 3) == "ab");
     CHECK(ws::truncateUtf8("ab\xc3\xa9", 4) == "ab\xc3\xa9");
 
-    // Close payloads (D.5).
+    // Close payloads.
     int code = 0, failCode = 0;
     std::string reason, failText;
     CHECK(ws::parseClose("", code, reason, failCode, failText) && code == 1005);
@@ -3249,11 +3612,17 @@ void testWsFrameCodec() {
     CHECK(ws::closeCodeSendable(4999) && !ws::closeCodeSendable(5000) && !ws::closeCodeSendable(999));
 }
 
-// --- WS6 / WS7: raw data mode, permessage-deflate engine (RFC 7692 §7.2.3) ---------
+// --- Raw data mode and message compression ------------------------------------------
 
+/// A decoder sink for raw data mode, in which the decoder passes on the payload in pieces without assembling
+/// messages.
+///
+/// The entries are "start <opcode>", with " z" added for a compressed message; "end " and all the payload bytes since
+/// the last end; "ctl <opcode>" for a control frame; and "whole <opcode>" for a whole message, which raw mode should
+/// not produce.
 struct WsRawLog : ws::WsDecoder::Sink {
-    std::vector<std::string> events;   // "start <op> <c>", "data <bytes>", "end", "ctl <op>"
-    std::string data;
+    std::vector<std::string> events;
+    std::string data;   ///< The payload of the message in progress.
     void onMessage(uint8_t op, std::string&&) override { events.push_back("whole " + std::to_string(op)); }
     void onControl(uint8_t op, std::string&&) override { events.push_back("ctl " + std::to_string(op)); }
     void onDataStart(uint8_t op, bool c) override {
@@ -3263,6 +3632,8 @@ struct WsRawLog : ws::WsDecoder::Sink {
     void onDataEnd() override { events.push_back("end " + data); data.clear(); }
 };
 
+/// Does the same as `decodeFails` for a server's decoder in raw data mode, with `allowRsv1` saying whether messages
+/// may be compressed.
 int rawDecodeFails(bool allowRsv1, uint64_t max, const std::string& in) {
     ws::WsDecoder d(true, max);
     d.setRawData(true);
@@ -3272,7 +3643,9 @@ int rawDecodeFails(bool allowRsv1, uint64_t max, const std::string& in) {
     return d.failCode();
 }
 
-// Inflates one message payload (all of it, in steps); "" + failed on an error.
+/// Inflates `payload` as one whole message with `inf`, and returns the output. `ok` is set to whether it succeeded;
+/// if not, the output up to the error is returned. `step` bounds the bytes made at a time, which is then checked, and
+/// 0 stands for `ws::kInflateStep`, which is not checked.
 std::string inflateAll(ws::Inflater& inf, const std::string& payload, bool& ok, size_t step = 0) {
     std::string out;
     ok = true;
@@ -3289,11 +3662,30 @@ std::string inflateAll(ws::Inflater& inf, const std::string& payload, bool& ok, 
     }
 }
 
+/// Checks the compression of messages, the decompression, and the decoder's rules for compressed frames.
+///
+/// Compression, with *context takeover* meaning that a message may refer back to earlier ones:
+///
+/// - "Hello" twice, compressed with and without context takeover, against known bytes, and inflated again. An empty
+///   message is one zero byte.
+/// - Payloads made in other ways: a stored block, a final block, after which the window is still usable, and two
+///   blocks.
+/// - A round trip with the smallest window, and for messages compressed in pieces, with and without context takeover.
+/// - 64 MiB of zeros, inflated in bounded steps and abandoned after 16 MiB, after which the inflater still works.
+/// - Invalid data gives an error with a text.
+///
+/// The decoder in raw data mode:
+///
+/// - It accepts RSV1 only on the first frame of a message, and only if compression was agreed.
+/// - It limits the size of an uncompressed message and not of a compressed one.
+/// - It delivers fragments unmasked and in order around a ping.
+///
+/// Last, `utf8CompletePrefix` finds where a text can be cut without splitting a character.
 void testWsDeflate() {
     std::printf("testWsDeflate\n");
     const std::string hello = "Hello";
     const std::string helloZ = bytesOf({0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00});
-    {   // §7.2.3.1 / §7.2.3.2: "Hello" twice without and with context takeover.
+    {   // Without context takeover both messages are the same bytes. With it, the second refers back to the first.
         ws::Deflater noCtx(15, true);
         std::string a, b;
         CHECK(noCtx.message(hello.data(), hello.size(), a) && a == helloZ);
@@ -3302,7 +3694,6 @@ void testWsDeflate() {
         std::string c, d;
         CHECK(ctx.message(hello.data(), hello.size(), c) && c == helloZ);
         CHECK(ctx.message(hello.data(), hello.size(), d) && d == bytesOf({0xf2, 0x00, 0x11, 0x00, 0x00}));
-        // The receiving side: a shared window decodes the second one.
         ws::Inflater inf(false);
         bool ok = false;
         CHECK(inflateAll(inf, c, ok) == hello && ok);
@@ -3311,7 +3702,7 @@ void testWsDeflate() {
         CHECK(inflateAll(fresh, a, ok) == hello && ok);
         CHECK(inflateAll(fresh, b, ok) == hello && ok);
     }
-    {   // An empty message is the single octet 00 (§7.2.3.6), both ways.
+    {   // An empty message, both ways.
         ws::Deflater dz(15, true);
         std::string e;
         CHECK(dz.message("", 0, e) && e == bytesOf({0x00}));
@@ -3319,21 +3710,20 @@ void testWsDeflate() {
         bool ok = false;
         CHECK(inflateAll(inf, e, ok).empty() && ok);
     }
-    {   // §7.2.3.3 a stored block, §7.2.3.4 BFINAL, §7.2.3.5 two blocks.
+    {   // A stored block, then a block marked as final.
         ws::Inflater inf(false);
         bool ok = false;
         CHECK(inflateAll(inf, bytesOf({0x00, 0x05, 0x00, 0xfa, 0xff, 0x48, 0x65, 0x6c, 0x6c, 0x6f, 0x00}), ok) ==
                   hello && ok);
         CHECK(inflateAll(inf, bytesOf({0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00}), ok) == hello && ok);
-        // After the final block the window is kept: a back-reference into it works.
+        // This payload refers back to the output of the final block.
         CHECK(inflateAll(inf, bytesOf({0xf2, 0x00, 0x11, 0x00, 0x00}), ok) == hello && ok);
         CHECK(inflateAll(inf, bytesOf({0xf2, 0x48, 0x05, 0x00, 0x00, 0x00, 0xff, 0xff, 0xca, 0xc9, 0xc9, 0x07,
                                        0x00}),
                          ok) == hello &&
               ok);
     }
-    {   // §7.2.3.1 fragmented compressed message through the decoder (raw mode,
-        // RSV1 on the first frame only), then inflated.
+    {   // "Hello" compressed, in two frames, with RSV1 on the first only. The sink joins them. Nothing is inflated.
         std::string in = bytesOf({0x41, 0x03, 0xf2, 0x48, 0xcd}) + bytesOf({0x80, 0x04, 0xc9, 0xc9, 0x07, 0x00});
         ws::WsDecoder d(false, 1 << 20);
         d.setRawData(true);
@@ -3346,7 +3736,7 @@ void testWsDeflate() {
             CHECK(log.events[1] == "end " + helloZ);
         }
     }
-    {   // Window bits 8 deflate with 9; the peer (window 15 inflate) decodes it.
+    {   // A window of 8 bits is asked for, and `Deflater` uses 9. The second message can refer back to the first.
         std::string text;
         for (int i = 0; i < 2000; ++i) text += "message " + std::to_string(i % 37) + " ";
         ws::Deflater d8(8, false);
@@ -3358,7 +3748,7 @@ void testWsDeflate() {
         CHECK(inflateAll(inf, z1, ok) == text && ok);
         CHECK(inflateAll(inf, z2, ok) == text && ok);
     }
-    {   // A streamed message: chunks with sync flushes, an empty FIN fragment.
+    {   // Twenty chunks of 1000 to 5999 random letters, inflated without the zero byte that should end them.
         std::mt19937 rng(7);
         std::string all;
         ws::Deflater dz(15, true);
@@ -3374,9 +3764,7 @@ void testWsDeflate() {
         bool ok = false;
         CHECK(inflateAll(inf, wire, ok, 4096) == all && ok);
     }
-    {   // A streamed message under context takeover: sync-flushed chunks and the
-        // final fragment 0x00 (§7.2.3.6), then a whole message that refers back
-        // into it: the shared window stays usable.
+    {   // Two chunks and the zero byte that ends the payload, then a whole message that refers back to them.
         ws::Deflater dz(15, false);
         std::string wire;
         std::string a = "streamed chunk one, ", b = "streamed chunk two";
@@ -3391,8 +3779,7 @@ void testWsDeflate() {
         CHECK(inflateAll(inf, wire, ok) == a + b && ok);
         CHECK(inflateAll(inf, next, ok) == again && ok);
     }
-    {   // Bounded inflate: 64 MiB of zeros (a ~64 KiB payload) comes out in
-        // steps of at most the step size; the caller can stop early.
+    {   // A small payload that inflates to 64 MiB.
         std::string zeros(64 * 1024 * 1024, '\0');
         ws::Deflater dz(15, true);
         std::string bomb;
@@ -3415,7 +3802,7 @@ void testWsDeflate() {
         CHECK(steps >= 256);
         inf.abandonMessage();
         bool ok = false;
-        CHECK(inflateAll(inf, helloZ, ok) == hello && ok);   // usable after abandoning
+        CHECK(inflateAll(inf, helloZ, ok) == hello && ok);   // the inflater can be used again
     }
     {   // Invalid compressed data.
         ws::Inflater inf(true);
@@ -3423,12 +3810,13 @@ void testWsDeflate() {
         inflateAll(inf, bytesOf({0xff, 0xff, 0xff, 0xff}), ok);
         CHECK(!ok && !inf.error().empty());
     }
-    // RSV1 rules in the decoder (D.1).
+    // RSV1 in the decoder.
     CHECK(rawDecodeFails(true, 100, bytesOf({0xC1, 0x80, 1, 2, 3, 4})) == 0);       // first frame
-    CHECK(rawDecodeFails(false, 100, bytesOf({0xC1, 0x80, 1, 2, 3, 4})) == 1002);   // not negotiated
+    CHECK(rawDecodeFails(false, 100, bytesOf({0xC1, 0x80, 1, 2, 3, 4})) == 1002);   // compression not agreed
     CHECK(rawDecodeFails(true, 100, bytesOf({0xC9, 0x80, 1, 2, 3, 4})) == 1002);    // on a ping
-    CHECK(rawDecodeFails(true, 100, bytesOf({0x41, 0x80, 1, 2, 3, 4, 0xC0, 0x80, 1, 2, 3, 4})) == 1002);   // continuation
-    // Size: uncompressed messages checked from the header, compressed ones not.
+    // On a continuation frame.
+    CHECK(rawDecodeFails(true, 100, bytesOf({0x41, 0x80, 1, 2, 3, 4, 0xC0, 0x80, 1, 2, 3, 4})) == 1002);
+    // The size limit, for an uncompressed message and a compressed one.
     CHECK(rawDecodeFails(true, 4, ws::encodeFrame(true, ws::kOpBinary, "12345", 5, kMask)) == 1009);
     CHECK(rawDecodeFails(true, 4, ws::encodeFrame(true, ws::kOpBinary, true, "12345", 5, kMask)) == 0);
     {   // Raw mode: fragments with a ping between them, delivered unmasked.
@@ -3450,7 +3838,7 @@ void testWsDeflate() {
             CHECK(log.events[4] == "end ");
         }
     }
-    // Code-point boundaries (streamed text bodies).
+    // Where a text can be cut between characters.
     CHECK(ws::utf8CompletePrefix("abc", 3) == 3);
     CHECK(ws::utf8CompletePrefix("ab\xc3", 3) == 2);
     CHECK(ws::utf8CompletePrefix("ab\xc3\xa9", 4) == 4);
@@ -3460,9 +3848,18 @@ void testWsDeflate() {
     CHECK(ws::utf8CompletePrefix("", 0) == 0);
 }
 
+/// Checks the HTTP parts of a WebSocket's opening handshake.
+///
+/// - The accept value for one known key, and the length of a new key, whose randomness is not checked.
+/// - Where a head ends, with CR LF and with LF line ends.
+/// - Request heads are parsed, with blanks trimmed from values and repeated names kept. A folded header, a space
+///   before the colon, a double space, a bad version and a line that is no request are refused.
+/// - A response head is parsed, also without a reason, and one with a bad status is refused.
+/// - A written response drops headers with line breaks in them and has its own Content-Length and Connection. One
+///   request head is compared as a whole.
 void testWsHttpHeads() {
     std::printf("testWsHttpHeads\n");
-    CHECK(wsAcceptFor("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");   // RFC 6455 §1.3
+    CHECK(wsAcceptFor("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     CHECK(wsNewKey().size() == 24);
     CHECK(httpHeadLength("GET / HTTP/1.1\r\nHost: x\r\n") == 0);
     CHECK(httpHeadLength("GET / HTTP/1.1\r\nHost: x\r\n\r\nrest") == 27);
@@ -3501,8 +3898,8 @@ void testWsHttpHeads() {
 std::vector<std::string> g_coreMainArgv;
 
 void initCoreRuntime() {
-    // The Scheduler singleton needs a heap on this (the main) thread, and must
-    // be constructed here, before any service thread can touch it.
+    // The Scheduler needs a heap on the thread that creates it. It is created here so that no service thread is the
+    // first to ask for it.
     auto& a = Allocator::instance();
     a.initialize();
     a.initThread();
@@ -3511,8 +3908,8 @@ void initCoreRuntime() {
 
 namespace {
 
-// Self-test of the child-scenario harness (ChildScenario.hpp): exit status, stdout/stderr
-// capture, extra environment, a crashing child.
+/// The scenario "selftest/exit-3": prints a line to stdout, with the value of `ECO_CORE_SELFTEST_VALUE`, and one to
+/// stderr, sets up the runtime, and returns 3.
 int scenarioSelfTestExit() {
     const char* v = std::getenv("ECO_CORE_SELFTEST_VALUE");
     std::printf("selftest stdout %s\n", v ? v : "(unset)");
@@ -3521,15 +3918,20 @@ int scenarioSelfTestExit() {
     return 3;
 }
 
+/// The scenario "selftest/abort": aborts.
 int scenarioSelfTestAbort() {
     std::abort();
 }
 
+/// Adds the two scenarios that `testChildScenarioHarness` runs.
 void registerHarnessSelfTestScenarios() {
     ChildScenario::add("selftest/exit-3", scenarioSelfTestExit);
     ChildScenario::add("selftest/abort", scenarioSelfTestAbort);
 }
 
+/// Checks the harness that the areas run their child scenarios with (ChildScenario.hpp): it reports a child's exit
+/// status, its output on stdout and stderr, and its end by a signal, and passes it an environment variable. A
+/// scenario that does not exist gives exit status 2.
 void testChildScenarioHarness() {
     std::printf("testChildScenarioHarness\n");
     auto r = ChildScenario::runChildScenario("selftest/exit-3", {{"ECO_CORE_SELFTEST_VALUE", "42"}});
@@ -3542,6 +3944,7 @@ void testChildScenarioHarness() {
     CHECK(m.exited && m.exitCode == 2);
 }
 
+/// Prints the command line options and the names of the areas to stdout. `self` is the name of the program.
 void usage(const char* self) {
     std::printf("usage: %s [--only <area>]   (an area: run only its checks, not the tests of this file)\n"
                 "       %s --child <scenario>   (run one child scenario, exit with its status)\n"
@@ -3554,9 +3957,14 @@ void usage(const char* self) {
 
 }  // namespace
 
+/// Runs the tests and returns 0 if no check failed and 1 if one did, or 2 for a bad command line.
+///
+/// With no argument it runs the tests of this file, then every area, then `testReactorQuiesce`. With `--only <area>`
+/// it runs that area alone. The self-test of the child-scenario harness runs in both cases. For `--child <name>` and
+/// `--list-scenarios`, `ChildScenario::dispatch` does the work and ends the process.
 int main(int argc, char** argv) {
     g_coreMainArgv.assign(argv, argv + argc);
-    // Child scenarios first: `--child <name>` runs one and exits (ChildScenario.hpp).
+    // Before anything is set up, because a child scenario must start without a runtime.
     registerHarnessSelfTestScenarios();
     for (const auto& a : kCoreAreas) a.registerScenarios();
     ChildScenario::dispatch(argc, argv);
@@ -3623,7 +4031,6 @@ int main(int argc, char** argv) {
         testWsDeflate();
     }
 
-    // The area files (<Area>Test.cpp). They run before testReactorQuiesce, which is irreversible.
     testChildScenarioHarness();
     for (const auto& a : kCoreAreas) {
         if (!onlyArea.empty() && onlyArea != a.name) continue;
@@ -3632,7 +4039,7 @@ int main(int argc, char** argv) {
     }
 
     if (runExisting) {
-        testReactorQuiesce();   // last reactor test: irreversible
+        testReactorQuiesce();   // last, since nothing can use the reactor after it
     }
 
     std::printf("\n%d checks, %d failures\n", g_checks.load(), g_failures.load());

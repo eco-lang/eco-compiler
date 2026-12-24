@@ -24,12 +24,13 @@
 #include "TlaTrace.hpp"   // a probe compiled only in trace builds
 
 namespace Elm {
-ECO_TLA_TRACE_ONLY(namespace gc { extern bool tla_m6; })   // GCHelperPool.cpp
+ECO_TLA_TRACE_ONLY(namespace gc { extern bool tla_m6; })   // Defined in GCHelperPool.cpp; the probe below tests it.
 namespace p1 {
 
-// The census's access to old-generation mark bits; `OldGenSpace` befriends it.
+/// The census's access to the mark bits of an old generation, which `OldGenSpace` grants by friendship.
 struct P1CensusAccess {
-    // Returns whether `obj` is in a block of `og` and marked there now.
+    /// Returns whether `obj` is in a block of `og` and marked there now. The mark is read without synchronization,
+    /// so no thread may be marking.
     static bool markedNow(const OldGenSpace& og, const void* obj) {
         const BlockId id = og.blockIdFor(obj);
         if (!id.valid()) return false;
@@ -39,82 +40,89 @@ struct P1CensusAccess {
 
 namespace {
 
-// Flushes stderr so the violation message is seen, then aborts.
+/// Flushes stderr, so that the message just printed is seen, and aborts the process.
 [[noreturn]] void censusAbort() {
     std::fflush(stderr);
     std::abort();
 }
 
-// One sampled object in detector O's table, with its hash and signature as
-// last verified.
+/// One sampled object in detector O's table, with its hash and signature as they were when it was last checked, or
+/// when it was recorded if it has not been checked since.
+///
+/// The entry does not keep the object alive. It must be removed before the object is freed or moved, which is what
+/// `onMarkEnd`, `invalidate` and `forget` are for.
 struct OEntry {
     char*    obj;
     uint32_t size;
-    uint32_t hash;     // low 32 bits of hashObject
-    uint64_t sig;      // wordSignature
+    uint32_t hash;     ///< The low 32 bits of `hashObject`.
+    uint64_t sig;      ///< The `wordSignature`.
 };
 
-// A detector W write site: the helper's name, compared by pointer, and the
-// return address of its call to `noteWrite`.
+/// A detector W write site: the name of the helper that wrote, and the return address of its call to `noteWrite`.
 struct WKey {
-    const char* helper;
+    const char* helper;   ///< The caller's string, not a copy; it must outlive the census.
     uintptr_t   ret;
+    /// Returns whether both are the same site. The names are compared by address, not by their characters.
     bool operator==(const WKey& o) const { return helper == o.helper && ret == o.ret; }
 };
-// Hashes a `WKey` from both of its fields.
+/// The hash function for `WKey`. It agrees with `==` in taking the helper's name by address.
 struct WKeyHash {
+    /// Returns the hash of `k`, from both of its fields.
     size_t operator()(const WKey& k) const {
         return std::hash<uintptr_t>()(k.ret) ^ (reinterpret_cast<uintptr_t>(k.helper) << 1);
     }
 };
 
-// All census state for the process. `mu` guards the tables, the counters
-// (except the builder-path increment of `w_calls` in `noteWrite`) and
-// `report_registered`; the mode and sampling fields are written once at construction or by the
-// unlocked test setters.
+/// All the state of detectors O and W, of which the process has one, never freed.
+///
+/// `mu` guards the tables, the evaluator ids, `report_registered` and the counters, except that `noteWrite` adds a
+/// write into a builder to `w_calls` without it. The remaining fields are read without the lock: the settings, which
+/// are written when the census is made and by the test setters, and `forked_child`.
 struct Census {
     std::mutex mu;
-    int env_mode = -1;
-    int forced_mode = -1;      // -1: no override
+    int env_mode = -1;         ///< The mode the environment selects; `census` sets it.
+    int forced_mode = -1;      ///< The mode a test set; negative means none.
     uint32_t env_sample = 16;
-    uint32_t forced_sample = 0;   // 0: no override
+    uint32_t forced_sample = 0;   ///< The rate a test set; 0 means none.
     uint32_t every = 64;
     bool report_registered = false;
 
+    /// Detector O's entries for each old generation. The key is only compared, never followed.
     std::unordered_map<const OldGenSpace*, std::vector<OEntry>> tables;
     uint64_t o_recorded = 0, o_checked = 0, o_mismatched = 0, o_dropped = 0;
     uint64_t o_invalidations = 0;
-    std::unordered_map<uint64_t, uint64_t> o_hits;       // censusKey -> count
+    std::unordered_map<uint64_t, uint64_t> o_hits;       ///< `censusKey` to the number of mismatches.
 
     uint64_t w_calls = 0, w_violations = 0;
-    std::unordered_map<WKey, uint64_t, WKeyHash> w_hits;
-    std::unordered_map<WKey, uint8_t, WKeyHash> w_old;    // 1 = old-gen target seen
+    std::unordered_map<WKey, uint64_t, WKeyHash> w_hits;    ///< Violations at each site.
+    /// The sites with a violation outside the calling thread's nursery.
+    std::unordered_map<WKey, uint8_t, WKeyHash> w_old;
 
-    std::unordered_map<uintptr_t, uint32_t> eval_id;      // EvaluatorDesc* -> id
-    std::vector<uintptr_t> eval_fn;                       // id -> generic fn
-    // Set in a forked child. The tables name objects of the parent's heaps, so
-    // the child skips the exit report; the other entry points do not check it.
+    std::unordered_map<uintptr_t, uint32_t> eval_id;      ///< `EvaluatorDesc*` to id, an index in `eval_fn`.
+    std::vector<uintptr_t> eval_fn;                       ///< Each id's generic function, or 0 if it has none.
+    /// Set in a forked child. The tables it inherits name objects of the parent's heaps, so the child skips the exit
+    /// report. Only `atexitReport` tests this.
     bool forked_child = false;
 };
 
-// The census fork layer (`gc::kForkCensus`), whose locks are taken after
-// `thread_mutex_` and before the helper pool's. The census mutex and detector N's are held across
-// `fork()` so the child's copy of the tables is consistent and both mutexes are
-// free there. The hooks reach the census through `g_census_for_fork`, which is
-// null until the census is constructed, rather than through `census()`, whose
-// first call would construct it inside a fork handler.
+// The census fork layer (`gc::kForkCensus`). The census mutex and detector N's are held across `fork()`, so that no
+// other thread is halfway through changing the tables when the child's copy is made. `gc::ForkLayer` fixes where these
+// locks come in the order of all the layers' locks: after `Allocator::thread_mutex_` and before the helper pool's.
+
+/// The census as the fork handlers reach it, or null until it has been made. They do not call `census()`, whose first
+/// call would make the census inside a fork handler.
 std::atomic<Census*> g_census_for_fork{nullptr};
-// Locks the census mutex, if the census exists, then detector N's.
+/// Locks the census mutex, if the census exists, and then detector N's.
 void censusForkPrepare() {
     if (Census* c = g_census_for_fork.load(std::memory_order_acquire)) c->mu.lock();
     nurseryCensusForkPrepare();
 }
-// Unlocks both mutexes in the parent, in the reverse order.
+/// Unlocks both mutexes in the parent, in the reverse order.
 void censusForkParent() {
     nurseryCensusForkParent();
     if (Census* c = g_census_for_fork.load(std::memory_order_acquire)) c->mu.unlock();
 }
-// Re-creates both mutexes, unlocked, in the child and marks it forked.
+/// Re-creates both mutexes, unlocked, in the child, and sets `Census::forked_child`.
 void censusForkChild() {
     nurseryCensusForkChild();
     if (Census* c = g_census_for_fork.load(std::memory_order_acquire)) {
@@ -122,13 +130,17 @@ void censusForkChild() {
         c->forked_child = true;
     }
 }
-// The census fork layer's three handlers.
+/// The census fork layer's three handlers. `gc::registerForkLayer` keeps a pointer to this.
 const gc::ForkHooks kCensusHooks{&censusForkPrepare, &censusForkParent, &censusForkChild};
 
-// Returns the census, constructing it on the first call: reads and checks the
-// environment, aborting on an invalid value, and registers the fork layer.
+/// Returns the census, which is never freed. The first call makes it, reads its settings from the environment and
+/// registers the fork layer.
+///
+/// That call aborts if `ECO_P1_CENSUS` holds anything else than 0, 1 or 2, if `strtoul` does not read a power of two
+/// from 1 to 65536 from `ECO_P1_CENSUS_SAMPLE`, or if it reads 0 from `ECO_P1_CENSUS_EVERY`. In those two, text after
+/// the number is ignored. An unset or empty variable is not an error.
 Census& census() {
-    // Leaked on purpose: must outlive every heap and still exist at atexit.
+    // Never freed, because it must outlive every heap and still exist in `atexitReport`.
     static Census* g = [] {
         auto* c = new Census;
         const char* m = std::getenv("ECO_P1_CENSUS");
@@ -143,7 +155,7 @@ Census& census() {
             if (alias != nullptr && alias[0] == '1') {
                 c->env_mode = 1;
             } else {
-                c->env_mode = ECO_HEAP_VALIDATE ? 2 : 1;   // the tripwire in validate builds
+                c->env_mode = ECO_HEAP_VALIDATE ? 2 : 1;   // A validate build stops at the first violation.
             }
         }
         if (const char* s = std::getenv("ECO_P1_CENSUS_SAMPLE"); s && *s) {
@@ -169,14 +181,14 @@ Census& census() {
     return *g;
 }
 
-// Returns `h` combined with word `w`.
+/// Returns the running hash `h` extended by word `w`.
 inline uint64_t mix(uint64_t h, uint64_t w) {
     h = (h ^ w) * 0x9E3779B97F4A7C15ull;
     return h ^ (h >> 29);
 }
 
-// Returns the mask of header word 0 covering color, age and builder, the bits
-// the collector and the builder protocol change on a survivor.
+/// Returns the mask of the color, age and builder bits in an object's first word, which holds its header. These may
+/// change on a survivor without that being a violation.
 uint64_t gcHeaderMask() {
     static const uint64_t mask = [] {
         Header h;
@@ -191,7 +203,7 @@ uint64_t gcHeaderMask() {
     return mask;
 }
 
-// Returns word `i` of `obj`, with the `gcHeaderMask` bits cleared in word 0.
+/// Returns word `i` of `obj`, with the `gcHeaderMask` bits cleared in word 0.
 inline uint64_t loadWord(const char* obj, size_t i) {
     uint64_t w;
     std::memcpy(&w, obj + 8 * i, 8);
@@ -199,14 +211,14 @@ inline uint64_t loadWord(const char* obj, size_t i) {
     return w;
 }
 
-// The word of an object that holds a String's hash slot (HEAP_088) or a Custom's or Record's (HEAP_090), and
-// the bits of the slot in it. Either slot may be filled after the object survived a collection, so the census
-// ignores it.
+/// Where an object keeps its hash slot, the place in some Strings, Customs and Records that caches a hash of the
+/// contents. The slot may be filled after the object has survived a collection, so the census ignores it.
 struct SlotMask {
-    size_t word = SIZE_MAX;
-    uint64_t bits = 0;
+    size_t word = SIZE_MAX;   ///< The index of the word the slot is in; `SIZE_MAX` if the object has no slot.
+    uint64_t bits = 0;        ///< The bits of that word to ignore.
 };
 
+/// Returns where the hash slot of the object at `obj` is.
 inline SlotMask slotMask(const char* obj) {
     SlotMask m;
     if (const u32* slot = stringHashSlot(const_cast<char*>(obj))) {
@@ -220,30 +232,33 @@ inline SlotMask slotMask(const char* obj) {
     return m;
 }
 
-// Returns word `i` of `obj` as `loadWord` does, with the hash slot bits of `m` cleared.
+/// Returns word `i` of `obj` as `loadWord` does, with the hash slot that `m` describes cleared too. `m` must be the
+/// `slotMask` of `obj`.
 inline uint64_t loadWordMasked(const char* obj, size_t i, const SlotMask& m) {
     const uint64_t w = loadWord(obj, i);
     return i == m.word ? (w & ~m.bits) : w;
 }
 
-// Returns whether `p` is in the sample of one address in `s`, `s` being a
-// power of two; every address is when `s` is at most 1.
+/// Returns whether the object at `p` is in the sample, which holds about one address in `s`, chosen by a hash of the
+/// address. `s` must be 0 or a power of two; when it is 0 or 1, every address is in the sample.
 inline bool sampled(const void* p, uint32_t s) {
     if (s <= 1) return true;
     const uint64_t a = reinterpret_cast<uintptr_t>(p) >> 3;
     return ((a * 0x9E3779B97F4A7C15ull) >> 40 & (s - 1)) == 0;
 }
 
-// Returns the key of `o_hits`: tag in bits 48-55, sub-key in bits 16-47, word
-// in bits 0-15.
+/// Returns the key of `Census::o_hits` for a mismatch: `tag` in bits 48-55, `sub`, the `subKeyLocked` of the object,
+/// in bits 16-47, and `word`, the first word whose signature byte differs, or 0xFFFF if none does, in bits 0-15.
 inline uint64_t censusKey(int tag, uint32_t sub, uint16_t word) {
     return (static_cast<uint64_t>(tag & 0xFF) << 48) |
            (static_cast<uint64_t>(sub) << 16) | word;
 }
 
-// Returns the sub-key of `obj` for `o_hits`: a Custom's constructor, a
-// Closure's evaluator id (assigned on first sight, so its generic function can
-// be named in the report), or 0. Requires `g.mu`.
+/// Returns the number that `censusKey` takes as `sub` for a mismatch of `obj`: a Custom's constructor, the id of a
+/// Closure's evaluator, or 0 for any other tag.
+///
+/// An evaluator gets its id the first time it is seen here, and its generic function is recorded then, so that the
+/// report can name it. The caller must hold `g.mu`.
 uint32_t subKeyLocked(Census& g, const char* obj) {
     const Header* h = reinterpret_cast<const Header*>(obj);
     if (h->tag == Tag_Custom) {
@@ -264,8 +279,8 @@ uint32_t subKeyLocked(Census& g, const char* obj) {
     return 0;
 }
 
-// Writes `symbol+0xoffset` for `addr` into `buf`, or `?` when `dladdr` finds no
-// symbol, and returns `buf`.
+/// Writes the name of the symbol that `addr` is in, and the offset from its start, into `buf` as `symbol+0xoffset`,
+/// or `?` if `addr` is 0 or `dladdr` finds no symbol. Returns `buf`. `n` is the size of `buf`, and longer text is cut.
 const char* symbolFor(uintptr_t addr, char* buf, size_t n) {
     Dl_info info{};
     if (addr && dladdr(reinterpret_cast<void*>(addr), &info) && info.dli_sname) {
@@ -277,7 +292,8 @@ const char* symbolFor(uintptr_t addr, char* buf, size_t n) {
     return buf;
 }
 
-// Re-hashes every entry of `t` as `verifyOldGen` describes. Requires `g.mu`.
+/// Checks every entry of the table `t` as `verifyOldGen` describes, except that it does so in mode 0 too, where a
+/// mismatch is counted as in mode 1. The caller must hold `g.mu`.
 void verifyTableLocked(Census& g, std::vector<OEntry>& t, const char* where) {
     const int m = mode();
     for (OEntry& e : t) {
@@ -301,13 +317,13 @@ void verifyTableLocked(Census& g, std::vector<OEntry>& t, const char* where) {
                 word == 0xFFFF ? -1 : static_cast<int>(word));
             censusAbort();
         }
-        e.hash = static_cast<uint32_t>(h);   // count one write once
+        e.hash = static_cast<uint32_t>(h);   // so that the next check does not count this write again
         e.sig = sig;
     }
 }
 
-// Prints the one-line counter summary to `f`, labelled with `minors`.
-// Requires `g.mu`.
+/// Prints the counters to `f` on one line, which gives `minors` as the number of minor collections. The caller must
+/// hold `g.mu`.
 void printSummaryLocked(Census& g, FILE* f, uint64_t minors) {
     size_t entries = 0;
     for (auto& kv : g.tables) entries += kv.second.size();
@@ -320,9 +336,12 @@ void printSummaryLocked(Census& g, FILE* f, uint64_t minors) {
         (unsigned long long)g.w_calls, (unsigned long long)g.w_violations);
 }
 
-// Prints the summary, the 50 most frequent detector O keys, every detector W
-// site, and the address of `eco_alloc_custom` as an anchor for resolving the
-// printed addresses offline. Requires `g.mu`.
+/// Prints the census report to `f`: the summary line, the 50 most frequent kinds of detector O mismatch, and every site
+/// with a detector W violation. The summary line gives the number of minor collections as 0, because it is not known
+/// here.
+///
+/// The last line is the address of `eco_alloc_custom` in this process. Its difference from the function's address in
+/// the binary is how far the binary was moved when it was loaded. The caller must hold `g.mu`.
 void printTablesLocked(Census& g, FILE* f) {
     printSummaryLocked(g, f, 0);
     std::vector<std::pair<uint64_t, uint64_t>> rows(g.o_hits.begin(), g.o_hits.end());
@@ -351,8 +370,8 @@ void printTablesLocked(Census& g, FILE* f) {
                  (unsigned long)reinterpret_cast<uintptr_t>(&eco_alloc_custom));
 }
 
-// Verifies every table one last time and, unless the mode is 0, prints the
-// tables. Registered with `atexit`; does nothing in a forked child.
+/// Checks every table one last time, which in mode 2 aborts at a mismatch, and prints the report to stderr unless the
+/// mode is 0. Does nothing in a forked child. It runs at exit, once `registerReportLocked` has registered it.
 void atexitReport() {
     Census& g = census();
     if (g.forked_child) return;
@@ -364,7 +383,7 @@ void atexitReport() {
     std::fflush(stderr);
 }
 
-// Registers `atexitReport` with `atexit`, the first time only. Requires `g.mu`.
+/// Registers `atexitReport` to run at exit, the first time it is called. The caller must hold `g.mu`.
 void registerReportLocked(Census& g) {
     if (!g.report_registered) {
         g.report_registered = true;
@@ -399,8 +418,7 @@ uint64_t hashObject(const char* obj, size_t size) {
 }
 
 uint64_t wordSignature(const char* obj, size_t size) {
-    // One byte per word for the first 8 words (a collision hides a changed
-    // word 1 time in 256).
+    // With one byte for each word, a changed word keeps its byte, and so goes unseen, about 1 time in 256.
     uint64_t sig = 0;
     const size_t n = std::min<size_t>(size / 8, 8);
     const SlotMask m = slotMask(obj);
@@ -487,17 +505,19 @@ void forget(const OldGenSpace& og) {
     g.tables.erase(it);
 }
 
+// Not inlined, because the site it records is its own return address.
 __attribute__((noinline)) void noteWrite(void* obj, const char* helper) {
     if (obj == nullptr || mode() == 0) return;
     const uintptr_t ret = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     const Header* h = reinterpret_cast<const Header*>(obj);
     if (h->builder) {
-        census().w_calls++;   // unlocked: a statistic only
+        census().w_calls++;   // Without the lock: the count is only a statistic.
         return;
     }
     Allocator& A = Allocator::instance();
     const bool in_nursery = A.isInNursery(obj);
-    // A young large object (HEAP_062) is judged like a nursery object, by age.
+    // A young large object is outside the nursery, but it has not been promoted, so it is judged by age as a nursery
+    // object is.
     ThreadLocalHeap* tlh = A.getCurrentThreadHeap();
     const bool young_large =
         !in_nursery && tlh != nullptr && tlh->getOldGen().isYoungLarge(obj);

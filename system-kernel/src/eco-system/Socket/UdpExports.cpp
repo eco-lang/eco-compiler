@@ -1,16 +1,23 @@
 //===- UdpExports.cpp - C exports of Eco.Kernel.Socket (UDP) --------------===//
 //
-// The C-linkage functions compiled Elm code calls for the UDP kernels of `Socket.Udp`. Each one decodes its
-// arguments, packs them into one heap payload and returns a Task binding whose step is the matching body in Udp.cpp;
-// nothing happens until the Task runs. The argument types follow the Elm type of the kernel: an Int arrives as a raw
-// `int64_t`, and everything else (Bool, String, Bytes, tuples) as an encoded `uint64_t` word.
+// Natively compiled Elm code calls the bind, send, receive, close and membership kernels of the module `Socket.Udp`
+// through the functions here, by symbol name. Each packs its arguments into one value, the *payload*, and returns a
+// Task that captures it. The matching body declared in Udp.hpp does the work, each time the Task runs. An export itself
+// does no IO.
 //
-// Payload layouts (kind masks are 2 bits per slot, 1 meaning an unboxed Int):
-//   udpBind          tuple2( boxed target, boxed settings )             mask 0
-//   udpSend          tuple3( boxed to, boxed data, Int socketId )       mask 0x10
+// The parameters follow the kernel's Elm type, given above each function: an Int arrives as a raw `int64_t`, and
+// anything else (Bool, String, Bytes, tuple) as an encoded heap word. In those types `FErr` is `( code, message )`, two
+// Strings, `UdpT` is `( socketId, ( address, port ) )` and `DgramT` is `( data, ( fromAddress, fromPort ) )`.
+//
+// The payload layouts are agreed by hand with the bodies in Udp.cpp, which read the slots by position:
+//
+//   udpBind          tuple2( target, settings )                         mask 0
+//   udpSend          tuple3( to, data, Int socketId )                   mask 0x10
 //   udpReceive,
-//   udpClose         boxed ElmInt socket id
-//   udpMembership    tuple2( boxed ( join, group, iface ), Int id )     mask 0x4 (inner 0)
+//   udpClose         the socket id, a raw Int captured without a tuple
+//   udpMembership    tuple2( ( join, group, iface ), Int socketId )     mask 0x4, and 0 for the inner tuple3
+//
+// A tuple's mask gives the kind of each slot in two bits, slot 0 lowest: 1 is a raw Int, and 0 is a heap word.
 //
 //===----------------------------------------------------------------------===//
 
@@ -21,8 +28,8 @@ using namespace Eco::System;
 extern "C" {
 
 // udpBind : ( String, Int ) -> ( Bool, Bool, Bool ) -> Task FErr UdpT
-/// Returns the Task that binds a UDP socket to the address `target`, with the options `settings`
-/// (reuseAddress, broadcast, ipv6Only).
+/// Returns a Task that binds a new UDP socket to `target`, an `( address, port )`, with `settings`, which are
+/// `( reuseAddress, broadcast, ipv6Only )`, as `udpBindBody` describes.
 uint64_t Eco_Kernel_Socket_udpBind(uint64_t target, uint64_t settings) {
     ECO_KERNEL_GUARD(
         HPointer t = dec(target);
@@ -34,7 +41,8 @@ uint64_t Eco_Kernel_Socket_udpBind(uint64_t target, uint64_t settings) {
 }
 
 // udpSend : ( String, Int ) -> Bytes -> Int -> Task FErr ()
-/// Returns the Task that sends `data` as one datagram from socket `socketId` to the address `to`.
+/// Returns a Task that sends `data` as one datagram from socket `socketId` to `to`, an `( address, port )`, as
+/// `udpSendBody` describes.
 uint64_t Eco_Kernel_Socket_udpSend(uint64_t to, uint64_t data, int64_t socketId) {
     ECO_KERNEL_GUARD(
         HPointer t = dec(to);
@@ -47,7 +55,7 @@ uint64_t Eco_Kernel_Socket_udpSend(uint64_t to, uint64_t data, int64_t socketId)
 }
 
 // udpReceive : Int -> Task FErr DgramT
-/// Returns the Task that receives the next datagram on socket `socketId`.
+/// Returns a Task that takes the next datagram of socket `socketId`, as `udpReceiveBody` describes.
 uint64_t Eco_Kernel_Socket_udpReceive(int64_t socketId) {
     ECO_KERNEL_GUARD(
         return enc(makeAsyncBindingRaw<udpReceiveBody>(static_cast<uint64_t>(socketId), Elm::PK_Int));
@@ -55,7 +63,7 @@ uint64_t Eco_Kernel_Socket_udpReceive(int64_t socketId) {
 }
 
 // udpClose : Int -> Task Never ()
-/// Returns the Task that closes socket `socketId`.
+/// Returns a Task that closes socket `socketId`, as `udpCloseBody` describes.
 uint64_t Eco_Kernel_Socket_udpClose(int64_t socketId) {
     ECO_KERNEL_GUARD(
         return enc(makeBindingRaw<udpCloseBody>(static_cast<uint64_t>(socketId), Elm::PK_Int));
@@ -63,12 +71,13 @@ uint64_t Eco_Kernel_Socket_udpClose(int64_t socketId) {
 }
 
 // udpMembership : Bool -> String -> String -> Int -> Task FErr ()
-/// Returns the Task that makes socket `socketId` join (`join` True) or leave the multicast group `group`, on the
-/// interface `iface` names, as `UdpHandler::membership` describes.
+/// Returns a Task that makes socket `socketId` join (`join` True) or leave the multicast group `group`, on the network
+/// interface that `iface` chooses, as `udpMembershipBody` describes. `group` is the text of an address, and `iface` is
+/// one or empty.
 uint64_t Eco_Kernel_Socket_udpMembership(uint64_t join, uint64_t group, uint64_t iface,
                                          int64_t socketId) {
     ECO_KERNEL_GUARD(
-        HPointer j = dec(join);   // True/False: embedded constants
+        HPointer j = dec(join);   // An embedded constant, True or False.
         HPointer gr = dec(group);
         HPointer i = dec(iface);
         HPointer args = alloc::listNil();

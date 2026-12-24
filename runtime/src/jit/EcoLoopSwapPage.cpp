@@ -12,12 +12,13 @@
 namespace eco::jit {
 
 namespace {
-// The words are written by JIT code with plain stores and read here with
-// atomic builtins on the same memory, as the counter words are.
+/// Returns the word at `p`, read with a relaxed atomic load. JIT code may be writing the
+/// word at the same time.
 uint64_t relaxedLoad(const uint64_t *p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
 
-// The loop word's values (HEAP_108; EcoObjectLowering.h's kLoopWordNever and
-// kLoopWordLimit, repeated here to keep this file LLVM-free).
+/// The loop word's value for "no entry will come", and the smallest value that is an
+/// entry's address. They must equal `kLoopWordNever` and `kLoopWordLimit` of
+/// `EcoObjectLowering.h`, which this file does not include.
 constexpr uint64_t kNever = 65535, kLimit = 65536;
 } // namespace
 
@@ -59,7 +60,7 @@ std::unique_ptr<SwapPage> SwapPage::createLazy(CodeSlab &slab, uint32_t areaWord
                                                const std::vector<uint32_t> &wordsPerUnit,
                                                std::string &error) {
     std::vector<uint64_t> region(wordsPerUnit.size(), 0);
-    uint64_t words = (uint64_t)areaWords + 2;   // the area, requests, wait
+    uint64_t words = (uint64_t)areaWords + 2;   // The area, the requests word and the wait word.
     for (size_t u = 0; u < wordsPerUnit.size(); ++u)
         if (wordsPerUnit[u]) {
             region[u] = words;
@@ -123,7 +124,9 @@ void LoopRequestScanner::add(const Site &site) {
 std::vector<LoopRequestScanner::Site> LoopRequestScanner::scan(bool always) {
     std::vector<Site> seen;
     std::lock_guard<std::mutex> lock(mutex_);
-    // Read before the words: a request counted here has its word's 0 visible.
+    // Read before the loop words, so that they show the requests already counted, as
+    // `SwapPage::requests` explains. A request made after this load changes the requests
+    // word again, so a later scan finds it if this one does not.
     const uint64_t now = page_.requests();
     if (!always && !added_ && now == last_)
         return seen;

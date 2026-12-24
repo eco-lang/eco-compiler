@@ -1,26 +1,22 @@
 //===- HttpStream.cpp - eco/system kernel module HttpStream ---------------===//
 //
-// Two pieces of machinery, both on the eco thread: the send body, which
-// starts a transfer, and the drain, which takes the transfer's event off the
-// service's queue and resumes the task.
+// There are two pieces of machinery, both on the eco thread: the send body, which starts a transfer, and the drain,
+// which takes the events that answer transfers off the service's queue and resumes the waiting tasks.
 //
-// Nothing allocates on the GC heap until the request has been copied out of
-// the payload into an `HttpRequestSpec`, so the payload's fields can be read
-// in place without rooting. Headers are elm/http `Header` values
-// (`type Header = Header String String`): a Custom whose two fields are
-// Strings, read the same way as elm/http's own kernel reads them.
+// The send body copies the whole request out of its payload into an `HttpRequestSpec` before it allocates anything on
+// the Elm heap. Until then no object can move, so the payload is read without rooting any part of it.
 //
-// For a stream body, a `ChannelSink` is made over the transfer's upload side
-// and the Readable is piped into it with `pipeStreams`, which reads the
-// stream with the stream table's own machinery and no Elm task. When the
-// Readable ends the sink is closed, which ends the chunked body. When the
-// Readable fails the sink is cancelled, which aborts the transfer. When the
-// transfer ends first, the sink fails and the pipe cancels the Readable.
+// For a stream body, a channel sink is made over the transfer's upload side, and `pipeStreams` pipes the Readable into
+// it with no Elm task waiting for the pipe:
+//   * When the Readable ends, the sink is closed, which ends the request body.
+//   * When the Readable fails, the sink is cancelled, which aborts the transfer unless it has finished.
+//   * When the transfer ends first, the sink fails at a write or close that is waiting, or else at the next one. The
+//     pipe then cancels the Readable, unless it had already begun to close the sink.
 //
-// The task's hold is taken when its resume is parked, and the event that
-// answers the transfer carries the token; the drain releases the hold after
-// handling the event. After a Bad/GoodStatus result, any further hold comes
-// from work on the body stream, which Stream owns.
+// Parking the task's resume takes a hold, which keeps the program running while the task waits. The token it is parked
+// under is also the transfer's, and comes back in the event. The drain releases the hold once it has handled the
+// event, or the kill handle does if it stops the event from being posted. Once the task has its result, this component
+// holds nothing more for the request. Any hold taken for the response body or the pipe is the stream code's own.
 //
 //===----------------------------------------------------------------------===//
 
@@ -44,22 +40,23 @@ namespace {
 
 // --- Copy-out (no allocation) ------------------------------------------------
 
-// Returns whether `b` is the True constant.
+/// Returns whether the Elm Bool `b` is True.
 bool isElmTrue(HPointer b) {
     return ::Elm::hpBits(b) == ::Elm::hpBits(alloc::elmTrue());
 }
 
-// Returns the Int in a tuple slot whose kind is `kind`: the raw value when
-// the kind is 1 (unboxed Int), otherwise the boxed `ElmInt` it points to.
+/// Returns the Int in the tuple slot `u`, whose kind is `kind`: the slot's own bits for kind 1 (a raw Int), and
+/// otherwise the value of the `ElmInt` it refers to. Does not allocate.
 int64_t slotInt(const Unboxable& u, u32 kind) {
     if (kind == 1) return u.i;
     return static_cast<ElmInt*>(Allocator::resolveFast(u.p))->value;
 }
 
-// Copies the payload `captured` (laid out as `httpStreamSendBody` describes)
-// into `spec`, and sets `streamId` to the Readable of a stream body, or -1
-// for any other body kind. Allocates nothing on the GC heap. A header list
-// element that resolves to null is skipped.
+/// Copies the request in `captured`, laid out as `httpStreamSendBody` says, into `spec`, and sets `streamId` to the
+/// stream id of a stream body, or to -1 for any other kind of body.
+///
+/// `spec` must be newly made, since header fields are added to those it has. Allocates nothing on the Elm heap, so
+/// `captured` need not be rooted.
 void decodeSend(HPointer captured, HttpRequestSpec& spec, int64_t& streamId) {
     HPointer reqAndHeaders, bodyAndDiscard;
     {
@@ -92,6 +89,7 @@ void decodeSend(HPointer captured, HttpRequestSpec& spec, int64_t& streamId) {
     spec.url = toStdString(urlHP);
     if (spec.timeoutMs < 0) spec.timeoutMs = 0;
 
+    // An elm/http `Header` is a `Custom` with two String fields, the name and the value.
     for (alloc::ListCursor c(headers); !c.done(); c.next()) {
         void* hp = Allocator::resolveFast(c.current().p);
         Custom* h = static_cast<Custom*>(hp);
@@ -123,7 +121,7 @@ void decodeSend(HPointer captured, HttpRequestSpec& spec, int64_t& streamId) {
 
 // --- Result ------------------------------------------------------------------
 
-// Builds a `List ( String, String )` of `hs`, in the same order.
+/// Builds the Elm `List ( String, String )` of the fields in `hs`, in the same order. Allocates.
 HPointer buildHeaderList(const HttpHeaderList& hs) {
     alloc::RootedSlots slots(hs.size());
     HPointer name = alloc::listNil();
@@ -137,9 +135,11 @@ HPointer buildHeaderList(const HttpHeaderList& hs) {
     return alloc::listFromPointers(slots);
 }
 
-// Builds the task's result for `ev`, with `streamId` as the body's Readable:
-// `( kind, badUrl, ( ( status, statusText, url ), headers, streamId ) )`.
-// Int slots are unboxed, so the masks are 0x1, 0x10 and 0x1.
+/// Builds the task's result for `ev`, in the layout `httpStreamSendBody` gives, with `streamId` as the body's
+/// Readable. Allocates.
+///
+/// The Int slots are raw. A tuple's mask has two bits of kind for each slot, so 0x1 marks the first slot as an Int and
+/// 0x10 the third.
 HPointer buildResult(const HttpEvent& ev, int64_t streamId) {
     HPointer statusText = alloc::listNil();
     HPointer url = alloc::listNil();
@@ -160,9 +160,8 @@ HPointer buildResult(const HttpEvent& ev, int64_t streamId) {
                          alloc::boxed(mid), 0x1);
 }
 
-// Resumes `resume` with a Task that succeeds with the result for `ev` and
-// `streamId`. `resume` must be rooted by the caller, since building the
-// result allocates.
+/// Calls the resume closure `resume` with a Task that succeeds with the result for `ev` and `streamId`. Allocates and
+/// calls into the scheduler, so the caller must have rooted `resume`.
 void resumeWith(HPointer& resume, const HttpEvent& ev, int64_t streamId) {
     HPointer task = alloc::listNil();
     Elm::StackRootGuard g(&task);
@@ -173,12 +172,15 @@ void resumeWith(HPointer& resume, const HttpEvent& ev, int64_t streamId) {
 
 // --- Drain (eco thread) ------------------------------------------------------
 
-// Delivers every queued `HttpEvent`: releases its task's hold, and resumes
-// the task, first making a Readable over the download side for a Bad/
-// GoodStatus event. An event whose task was killed aborts its transfer
-// instead. A Bad/GoodStatus event with no transfer is delivered as
-// NetworkError. An exception while handling an event is fatal. Calls
-// `Scheduler::drain` afterwards if any task was resumed.
+/// Handles every queued `HttpEvent`: resumes the task that waits for it, if any, with the result, and then releases the
+/// task's hold. It is the drain function of this component's drain source.
+///
+/// For BadStatus and GoodStatus it first makes the Readable over the response body. Such an event without a transfer
+/// would be delivered as NetworkError. If no resume is parked under the event's token, because the task was killed or
+/// the heap was reset, nobody can read the body, and the transfer is aborted instead.
+///
+/// An exception while an event is handled ends the process, rather than unwinding into the event loop. If any task was
+/// resumed, runs `Scheduler::drain` at the end.
 void httpStreamDrain() {
     auto& svc = HttpStreamService::instance();
     auto& sched = Scheduler::instance();
@@ -189,7 +191,6 @@ void httpStreamDrain() {
         try {
             HPointer resume = sched.takePendingResume(ev.token);
             if (alloc::isNil(resume)) {
-                // Killed after the event was posted: nobody gets the body.
                 if (ev.transfer) HttpStreamService::abort(*ev.transfer);
                 continue;
             }
@@ -201,14 +202,14 @@ void httpStreamDrain() {
                 hasBody = false;
             }
             if (hasBody) {
-                (void)streamTable();   // makes sure the channel dispatch exists before the channel
+                (void)streamTable();   // its first call installs the handler of channel results
                 streamId = createChannelSource(
                     new HttpTransferChannel(ev.transfer, HttpTransferChannel::Dir::Download));
             }
             resumeWith(resume, ev, streamId);
             resumed = true;
         } catch (const std::exception& e) {
-            ::Eco::Kernel::reportFatal(e.what());   // never unwind into the scheduler loop
+            ::Eco::Kernel::reportFatal(e.what());
         } catch (...) {
             ::Eco::Kernel::reportFatal("unknown native exception in the Http.Stream drain");
         }
@@ -216,13 +217,14 @@ void httpStreamDrain() {
     if (resumed) sched.drain();
 }
 
-// Returns whether the service has an event waiting for the drain.
+/// Returns whether an event waits for `httpStreamDrain`. It is the ready predicate of the drain source.
 bool httpStreamReady() {
     return HttpStreamService::instance().ready();
 }
 
-// The kill handle's cancel function: aborts the transfer created with `token`
-// and returns whether that resolved it, so no event will arrive.
+/// Aborts the transfer created with `token` if it is running, and returns whether that stopped its event from being
+/// posted. It is the kill handle's `CancelFn`: on true the handle releases the task's hold, and otherwise the drain
+/// does when it takes the event.
 bool cancelTransfer(uint64_t token) {
     return HttpStreamService::cancel(token);
 }
@@ -235,16 +237,14 @@ HPointer httpStreamSendBody(HPointer captured, HPointer resume) {
     ECO_SYSTEM_ASYNC_GUARD(Never, resume, token, counted,
         HttpRequestSpec spec;
         int64_t streamId = -1;
-        decodeSend(captured, spec, streamId);   // nothing allocates before this
+        decodeSend(captured, spec, streamId);   // must come before anything that allocates
 
         auto& sched = Scheduler::instance();
         auto& svc = HttpStreamService::instance();
         addDrainSource(&httpStreamDrain, &httpStreamReady);
 
         if (!::Elm::Platform::HttpService::isHttpToken(spec.method)) {
-            // An empty method, or one with a space, CR/LF or other separator, is not
-            // HTTP (and could inject a request line): nothing is sent, as elm/http's
-            // kernel (HttpService) refuses it too.
+            // Curl sends a method as it is given, so one with a line break could add lines to the request.
             HttpEvent ev;
             ev.kind = HttpOutcome::BadUrl;
             ev.badUrl = spec.url;
@@ -254,7 +254,7 @@ HPointer httpStreamSendBody(HPointer captured, HPointer resume) {
         if (spec.bodyKind == 2) {
             StreamPair* src = streamTable().find(streamId);
             if (src && streamReadLocked(src)) {
-                // The Readable is already being read, so it cannot be the body.
+                // `pipeStreams` would refuse this Readable, and the upload would then wait for bytes that never come.
                 HttpEvent ev;
                 ev.kind = HttpOutcome::NetworkError;
                 resumeWith(resume, ev, -1);
@@ -269,9 +269,9 @@ HPointer httpStreamSendBody(HPointer captured, HPointer resume) {
         if (stream) {
             int64_t sink = createChannelSink(
                 new HttpTransferChannel(transfer, HttpTransferChannel::Dir::Upload));
-            (void)pipeStreams(streamId, sink);   // read lock checked above (not existence); may allocate
+            (void)pipeStreams(streamId, sink);   // cannot refuse: neither side is in use. May call Elm
         }
-        svc.start(transfer);                    // on failure it posts NetworkError itself
+        svc.start(transfer);                    // if this fails, it posts a NetworkError event
         return makeKillHandle(token, &cancelTransfer);
     )
 }

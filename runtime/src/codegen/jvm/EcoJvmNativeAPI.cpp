@@ -1,14 +1,30 @@
 //===- EcoJvmNativeAPI.cpp - C entry of the in-process JVM lowering ---------===//
 //
-// The strong definition of `eco_jvm_lower_to_jar` (EcoNativeAPI.h), linked
-// into the unified `eco` from EcoJvmDriverStatic, which replaces the weak
-// stand-in of eco_native_stub.cpp (plans/jvm-phase2-08-driver.md item 3).
+// A program that contains this file can compile MLIR to a JVM jar in its own
+// process, without starting the command-line tool `eco-jvmc`. The file holds the
+// working definition of `eco_jvm_lower_to_jar`, whose contract is in
+// `EcoNativeAPI.h`. The compiling is done by `eco::jvm::lowerFileToJar`
+// (EcoJvmDriver.h), which `eco-jvmc` calls too.
 //
-// It finds the runtime jar to bundle as every host does (docs/jvm-backend.md
-// "eco make --output=x.jar"): the argument when non-empty, else the
-// environment variable ECO_JVM_RUNTIME_JAR, else `eco::config::resolveFile`
-// of `eco-runtime.jar` in subdirectory `jvm` (ECO_RUNTIME_DIR, then
-// `<exe>/../lib/eco-runtime/jvm/eco-runtime.jar`, then the build tree's jar).
+// What is left to do here is to turn a call with C strings into a `JarJob`, and
+// the `JarJobReport` back into a result code and text. Two choices are made on
+// the way. MLIR's diagnostics are collected instead of printed, so that those the
+// driver adds to its errors reach the caller's buffer. The other choice is which
+// runtime jar to use. That jar holds the Java runtime and the kernels, which are
+// the Java methods that implement Elm's kernel functions. The compiled Elm
+// program needs both in order to run. `JarJob` lets a caller name no runtime jar,
+// but this function always needs one: if there is no regular file at the path
+// chosen, it fails before it reads the MLIR.
+//
+// Errors and warnings start with `eco-jvmc: ` although that tool is not running.
+//
+// `eco_native_stub.cpp` holds a weak definition of the same function, which only
+// reports that jars cannot be written. The one here replaces it in a program
+// whose link takes in this object file. Naming its library, `EcoJvmDriverStatic`,
+// in the link is not always enough, as `EcoNativeAPI.h` explains, so the `eco`
+// binary links the whole library. This file is left out of the library if the
+// native backend is not built, because `eco/EcoBootConfig.h` is generated with
+// that backend.
 //
 //===----------------------------------------------------------------------===//
 
@@ -25,12 +41,15 @@
 #include <string>
 
 #ifndef ECO_JVM_RUNTIME_JAR_BUILD_PATH
+/// The path of the runtime jar in the build tree. The build defines this macro on the compiler's command line. The
+/// empty string here stands for no such path.
 #define ECO_JVM_RUNTIME_JAR_BUILD_PATH ""
 #endif
 
 namespace {
 
-// Copies `text` into `buf` (capacity `len`), truncated and always NUL-terminated when len > 0.
+/// Copies `text` into `buf`, which has room for `len` bytes, cutting it short to fit and ending it with a NUL. Does
+/// nothing if `buf` is null or `len` is 0.
 void copyOut(const std::string &text, char *buf, size_t len) {
     if (buf == nullptr || len == 0) {
         return;
@@ -40,7 +59,11 @@ void copyOut(const std::string &text, char *buf, size_t len) {
     buf[n] = '\0';
 }
 
-// The runtime jar to bundle, as the file comment says; empty when none is configured.
+/// Returns the path of the runtime jar to use, or an empty string if no place for it is known. The file may not exist.
+///
+/// The path is `given` unless that is null or empty, then the value of the environment variable `ECO_JVM_RUNTIME_JAR`
+/// unless that is unset or empty, and then what `eco::config::resolveFile` returns for `jvm/eco-runtime.jar`: a path
+/// under `ECO_RUNTIME_DIR` or in the installation, or the one in the build tree.
 std::string findRuntimeJar(const char *given) {
     if (given != nullptr && *given != '\0') {
         return given;

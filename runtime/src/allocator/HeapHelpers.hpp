@@ -1,48 +1,67 @@
-// Helpers that runtime and kernel C++ use to build and read Elm values on the garbage-collected heap
-// without being left holding a pointer that a collection has made stale.
+// C++ code in the runtime and the kernels makes Elm values and keeps references to them in ordinary variables, which
+// the garbage collector cannot see. This component gives that code functions to build and read each kind of Elm
+// value, and guards that show its variables to the collector, so that it is not left with a reference to an object
+// that has moved or been freed.
 //
-// Almost every allocation may run a collection, and a minor collection moves every nursery object it
-// keeps. It rewrites the HPointers it can find, its roots, and nothing else. An HPointer held in a C++
-// local, or a raw `void*` returned by `Allocator::resolve`, is therefore stale after any call that may
-// allocate, unless it was rooted. The exceptions are a large String or Bytes body, which is pinned and
-// never moves, and an object in `PermanentSpace`. This component owns the rules for working under that
-// fact, and the helpers below follow them:
+// A minor collection may move any object in the nursery, where most objects start, and a collection may free any heap
+// object that no *root* leads to. A root is a place that the collector knows of. The collector corrects the
+// references in roots and in the objects it keeps, and no others. The rules here follow from that, and they use three
+// terms:
 //
-// - Pattern 1, rooting across an allocation. Code that stores existing HPointers into a new object either
-//   calls a helper here that roots its own arguments (`cons`, `tuple2`, `tuple3`, `custom`, `record`,
-//   `justKind`, `just`, `ok`, `err`, `stackFrame`, `consChunkView`, `makeByteBufferSlice`,
-//   `listFromPointers`, `listFromUnboxables`, `arrayFromPointers`, `allocTask`, `allocTaskUnboxed`,
-//   `allocProcess`), or roots them itself with a `StackRootGuard`, a `StackRootRangeGuard` or a
-//   `RootedSlots` for as long as it holds them. A direct `Allocator::allocate` outside this file is safe
-//   only when nothing it stores is an HPointer the caller already held.
-// - Pattern 2, collect then build. A list made from a batch of values is built with `listFromPointers`
-//   or `listFromUnboxables`, which root the whole batch with one shadow-stack record, and not by a loop
-//   of `cons` calls over a `std::vector` that the collector cannot see.
-// - Pattern 3, raw pointers. A function given a resolved `void*` copies what it needs out of the object
-//   before it allocates.
+// - A *GC point* is a call that may run a collection. A function below is one when its comment says so. The others
+//   never collect. Inside a `NoCollectScope` that no `AllowCollectScope` has lifted, a GC point that has to collect
+//   aborts the process.
+// - An `HPointer` is *current* if no GC point has run since it was returned by a call, or read from a root or from an
+//   object whose address was itself good. An embedded constant is always current. Every `HPointer` given to a
+//   function here must be current.
+// - After a GC point, an `HPointer` in a variable that is not a root is *stale*: it must not be used, even to be
+//   stored. A raw address, such as `Allocator::resolveFast` returns, is stale too, even if the `HPointer` it came
+//   from is rooted. It must be taken again from the root.
 //
-// A *GC point*, below, is a call that may run a collection. An HPointer is *current* when no GC point has
-// run since it was read from a root or returned by an allocation. Most helpers allocate through
-// `eco_alloc_with_roots`, which roots the buffer of values it is given only on its slow path, the only
-// path that can collect; each helper reads the values it stores back out of that buffer after the call.
+// Embedded constants never go stale. A body of a large String or Bytes, an object in `PermanentSpace` or
+// `SnapshotSpace`, and a heap object outside the nursery are not moved by a collection, so an address in one stays
+// good for as long as the object lives. But code can seldom tell from a word which it has, and a collection may free
+// a body or a heap object once no root leads to it. So code should root every word it needs after a GC point.
 //
-// Values do not change once Elm code can see them, so the collector has no write barrier; `NurserySpace`
-// states the collector's side of that. The builder side is here. A helper that writes into an object
-// after allocating it (`arrayPush`, `arrayPushKind`, `closureCapture`, `ListChainWriter`,
-// `ListChainReverseWriter`) may write only into an object that has not yet survived a collection, or
-// into a *builder*. A builder is an object whose header `builder` bit is set. It must be young, in the
-// nursery or the young large-object space; a collection neither ages nor promotes it while the bit is set;
-// and the bit must be cleared before Elm code can reach the object. `mark_as_builder`, `clear_builder`,
-// `BuilderGuard`, `allocArrayBuilder`, `listChunkChain` and `finishChunkChain` set and clear the bit.
+// There are three ways to work under these rules:
 //
-// The rest of the file is constructors, accessors and predicates for each kind of value: embedded
-// constants, boxed primitives and `Unboxable` slots, Strings, lists (as cons cells and as chunked lists),
-// tuples, custom types and records, Bytes, arrays, closures, and tasks and processes. A field's slot kind
-// is 2 bits: 0 for a boxed HPointer, 1 for Int, 2 for Float and 3 for Char (Heap.hpp); Bool is always
-// boxed. Several helpers also have an overload taking `bool is_boxed`, in which `true` means kind 0 and
-// `false` means Int, never Float or Char.
+// - To keep a word across a GC point, root the variable that holds it with a `StackRootGuard`, a buffer of them with
+//   a `StackRootRangeGuard`, or a sequence that grows with a `RootedSlots`. A helper that stores words in a new
+//   object keeps them rooted while it allocates, unless its comment says otherwise. That does not correct the
+//   caller's own variables: those that the caller has not rooted are stale afterwards. Nor is the result of a helper
+//   rooted. If two arguments of one call are themselves calls that allocate, the result of the first is stale by the
+//   time the second has run.
+// - To build a list from many values, collect them in a `RootedSlots` or `RootedElems` and call `listFromPointers` or
+//   `listFromUnboxables`. A loop of `cons` calls over a plain `std::vector` of words is wrong, because each call may
+//   leave the words not yet used stale.
+// - To use the contents of an object after a GC point, copy them out before it, or resolve the object again from a
+//   root after it.
 //
-// Everything here uses the calling thread's heap and shadow stacks.
+// Most helpers allocate with `eco_alloc_with_roots`, which corrects the `HPointer`s in the buffer it is given. That
+// is why they copy their arguments into an array called `roots` and read them back after the call. No helper reports
+// that the Elm heap is full: the process aborts.
+//
+// An Elm value does not change, and the collector depends on it: nothing records a reference from an old object to a
+// young one, so a young reference written into an old object would be missed. (The hash slot that some objects carry
+// holds no reference, and may be filled later.) A function that writes into an existing object, such as `arrayPush`,
+// `closureCapture` or `ListChainWriter::put`, may therefore be used only on one that has not yet survived a
+// collection, or on a *builder*. A builder is a young object with the `builder` bit set in its header. A collection
+// may move it, but does not age or promote it, so it may be written until the bit is cleared, which must happen
+// before Elm code can reach the object.
+//
+// A field of a heap object that can hold either an `HPointer` or a raw number has a *slot kind* of 2 bits: 0 for a
+// boxed value, which is an `HPointer`, 1 for a raw Int, 2 for a raw Float and 3 for a raw Char. A Bool is always
+// boxed. The kind decides whether the collector follows such a field, so a wrong kind either hides a reference from
+// it or has it follow a number. The functions here do not check that a value matches the kind it is given, except
+// where a comment says so. Some functions take a `bool is_boxed` instead of a kind. There `false` means Int, never
+// Float or Char.
+//
+// A program must never make a heap object just to hold one Int, Float or Char, which this file calls a boxed Int,
+// Float or Char. `BoxPolicy.hpp` holds the check for that. A list or array of such values must hold them raw
+// (`ListKindCheck.hpp`).
+//
+// Everything that touches the heap or a root uses the calling thread's heap and shadow stacks (`RootSet`), so the
+// thread must have a heap (`Allocator::initThread`).
 
 #ifndef ECO_HEAP_HELPERS_H
 #define ECO_HEAP_HELPERS_H
@@ -65,36 +84,46 @@
 #include <vector>
 #include <initializer_list>
 
-// Whether the list builders here may produce chunked lists. False until `eco_enable_list_chunks` sets
-// it; that call is made at the start of `@main` only in programs compiled with chunked lists, so
-// helpers produce chunks only for code that can read them.
+/// Whether the list builders of the runtime, here and elsewhere, may produce chunk chains, which the section "Chunk
+/// chains" below describes.
+///
+/// It is false until `eco_enable_list_chunks` sets it, and is never cleared. `@main` begins with that call only in a
+/// program compiled with chunked lists, so chunks are built only for code that can read them.
 extern "C" bool eco_g_list_chunks;
 
-// Whether `cons` reports each call site to `eco_cons_site_tally`, for measurement runs
-// (`ECO_CONS_SITES`).
+/// Whether `cons` and `eco_alloc_cons` count each call with `eco_cons_site_tally`. It is set at program start if the
+/// environment variable `ECO_CONS_SITES` is set, and is for measurement only.
 extern "C" bool eco_g_cons_sites;
-// Counts one `cons` call from the return address `ra`. Defined in RuntimeExports.cpp.
+/// Counts one list cell against the return address `ra`, in a table of the calling thread. If `ECO_CONS_SITES` is
+/// set, an exit handler prints a total and the most frequent addresses to stderr. They cover the thread that runs the
+/// handler and the threads that have ended. Defined in RuntimeExports.cpp.
 extern "C" void eco_cons_site_tally(void *ra);
 
 namespace Elm {
 
 // Declared here because StringOps.hpp includes this header.
 namespace StringOps {
-// Builds a String from `data[0, len)` and stores it in `*out`, returning true. Returns false and leaves
-// `*out` alone when UTF-8 Strings are disabled in the allocator config, when `len` is 0 or above
-// 0xFFFFFFFF, or when any byte is non-ASCII. The result is a `Tag_StringUtf8Leaf` when the leaf is below
-// the large-object threshold, and otherwise a UTF-8 view over a new ByteBuffer. A GC point. `data` must
-// not point into the collected heap, because it is read after an allocation.
+/// Builds a String from the `len` bytes at `data` if they are all ASCII. Stores it in `*out` and returns true.
+///
+/// Returns false, and leaves `*out` alone, if any byte is not ASCII, if `len` is 0 or above 0xFFFFFFFF, or if UTF-8
+/// Strings are turned off in the allocator's configuration. The String is a UTF-8 leaf (`Tag_StringUtf8Leaf`), or,
+/// where a leaf would reach the large-object threshold, a UTF-8 view of new Bytes. A GC point when it builds a
+/// String. `data` is read after an allocation, so it must not point into the collected heap. `*out` is not rooted.
+/// `out` must not be null, and nor must `data` unless `len` is 0. Defined in StringOps.cpp.
 bool tryMakeAsciiString(const char* data, size_t len, HPointer* out);
 }
 
-// Returns the `EvaluatorDesc` for a closure built by C++ around the evaluator `fn`, interned once per
-// (`fn`, `stage_arity`, low 2 bits of `result_kind`) for the life of the process.
-//
-// Compiled code emits a descriptor for each of its evaluators; a kernel has only the function pointer,
-// so it gets one here. A kernel evaluator takes all its arguments boxed, so the descriptor's `kinds` is
-// 0 and every `sat` entry is null, which sends calls through the generic path. Takes a mutex. Defined in
-// RuntimeExports.cpp.
+/// Returns the descriptor for a closure that C++ code makes over the evaluator `fn`, which takes `stage_arity`
+/// arguments and returns a value of the slot kind in the low 2 bits of `result_kind`.
+///
+/// Compiled code has a descriptor for each of its evaluators as static data. C++ code has only the function, so it
+/// gets one here. Calls with the same `fn`, arity and kind return the same descriptor, which is never freed. It has
+/// no direct entries (`EvaluatorDesc::sat`), so a call that supplies the last arguments goes to `fn` with an array of
+/// all of them. Its `kinds` is 0, which does not mean that the parameters are boxed: a caller reads their kinds from
+/// the closure, where `setClosureParamKind` can make some of them raw.
+///
+/// Any thread may call this, since a mutex guards the table. Aborts if there is no memory. Defined in
+/// RuntimeExports.cpp.
 const EvaluatorDesc* ecoDescForKernelEvaluator(EvalFunction fn,
                                                unsigned stage_arity,
                                                unsigned char result_kind);
@@ -103,46 +132,41 @@ const EvaluatorDesc* ecoDescForKernelEvaluator(EvalFunction fn,
 // GC Stack Root Guard (RAII)
 // ============================================================================
 
-/**
- * A scope during which some HPointer variables are roots: a collection that moves what they point to
- * rewrites them in place.
- *
- * Use one when code holds an HPointer in a variable, calls something that may allocate, and uses the
- * variable afterwards:
- *
- *     HPointer cb = ...;
- *     HPointer t  = ...;
- *     {
- *         StackRootGuard guard(&cb, &t);
- *         Task* obj = ...;   // may collect; cb and t are rewritten
- *         obj->callback = cb;
- *         obj->task     = t;
- *     }
- *
- * The constructor pushes each address onto the calling thread's single-slot shadow stack, and the
- * destructor pops both of that thread's shadow stacks back to where they were at construction, so it
- * also pops any range the guarded scope pushed and did not pop. Each variable must outlive the guard.
- * Guards nest last-in first-out with every other user of those stacks. A guard can be neither copied
- * nor moved.
- */
+/// A scope in which up to four, or a list of, `HPointer` variables are roots: a collection that moves what one of
+/// them refers to rewrites the variable.
+///
+/// Use one when code has an `HPointer` in a variable, calls a GC point, and uses the variable afterwards:
+///
+///     HPointer text = ...;
+///     StackRootGuard guard(&text);
+///     HPointer other = alloc::allocString(...);   // May collect, and so rewrite `text`.
+///     return alloc::tuple2(alloc::boxed(text), alloc::boxed(other), 0);
+///
+/// The guard keeps the address of each variable, not its value, so the variable may be assigned while it is rooted,
+/// and must outlive the guard. Whenever a collection may run it must hold an `HPointer`: a current reference, an
+/// embedded constant or the null word, but not a raw Int or Float.
+///
+/// The destructor puts both of the thread's shadow stacks back as they were at construction. Guards, `RootedSlots`
+/// and other users of those stacks must therefore end in the reverse of the order in which they began, on the same
+/// thread. A guard can be neither copied nor moved.
 class StackRootGuard {
 public:
-    // Roots `*a`.
+    /// Roots `*a`. `a` must not be null.
     StackRootGuard(HPointer* a) : saved_(ecoRootMark()) {
         ecoRoot1Push(a);
     }
-    // Roots `*a` and `*b`.
+    /// Roots `*a` and `*b`. Neither may be null.
     StackRootGuard(HPointer* a, HPointer* b) : saved_(ecoRootMark()) {
         ecoRoot1Push(a);
         ecoRoot1Push(b);
     }
-    // Roots `*a`, `*b` and `*c`.
+    /// Roots `*a`, `*b` and `*c`. None may be null.
     StackRootGuard(HPointer* a, HPointer* b, HPointer* c) : saved_(ecoRootMark()) {
         ecoRoot1Push(a);
         ecoRoot1Push(b);
         ecoRoot1Push(c);
     }
-    // Roots `*a`, `*b`, `*c` and `*d`.
+    /// Roots `*a`, `*b`, `*c` and `*d`. None may be null.
     StackRootGuard(HPointer* a, HPointer* b, HPointer* c, HPointer* d)
         : saved_(ecoRootMark()) {
         ecoRoot1Push(a);
@@ -150,7 +174,7 @@ public:
         ecoRoot1Push(c);
         ecoRoot1Push(d);
     }
-    // Roots each variable `roots` points to, skipping null entries.
+    /// Roots each variable that `roots` names. A null entry is skipped.
     StackRootGuard(std::initializer_list<HPointer*> roots) : saved_(ecoRootMark()) {
         for (HPointer* r : roots) {
             // root-bounded: one push per pointer named at the call site; popped by the destructor
@@ -165,23 +189,22 @@ public:
     StackRootGuard& operator=(const StackRootGuard&) = delete;
 
 private:
-    EcoRootMark saved_;   // Both shadow stacks' restore points from before construction.
+    EcoRootMark saved_;   ///< Both shadow stacks' restore points from before construction.
 };
 
-/**
- * A scope during which a contiguous buffer of slots, such as the data of a `std::vector<HPointer>`,
- * holds roots.
- *
- * The constructor pushes one record onto the calling thread's range stack (`RootSet::pushStackRootRange`,
- * which pushes nothing for a null `base` or a `count` of 0), and the destructor pops that stack back to
- * where it was at construction. Bit `i` of `hpointer_mask` makes slot `i` a root; beyond slot 63 only an
- * all-ones mask makes a slot a root. The buffer must not move or shrink while the guard lives, since the
- * record keeps its address and count. The thread must have a heap. A guard can be neither copied nor
- * moved.
- */
+/// A scope in which the slots of a contiguous buffer, such as the data of a `std::vector<HPointer>`, are roots.
+///
+/// The guard keeps the buffer's address and length, so the buffer must not be moved, shrunk or freed before the guard
+/// ends. Its slots may be assigned meanwhile, and each rooted one must hold an `HPointer`, as for `StackRootGuard`.
+/// Slots added after construction are not roots; `RootedSlots` is for a sequence that grows.
+///
+/// The destructor puts the thread's range stack back as it was at construction, so the nesting rule of
+/// `StackRootGuard` applies. A guard can be neither copied nor moved.
 class StackRootRangeGuard {
 public:
-    // Roots the slots of `base[0, count)` that `hpointer_mask` selects.
+    /// Roots slot `i` of the `count` slots at `base` if bit `i` of `hpointer_mask` is set. A slot past 63 is a root
+    /// only if the mask is all ones, which roots every slot whatever `count` is. Does nothing if `base` is null or
+    /// `count` is 0.
     StackRootRangeGuard(HPointer* base, size_t count, uint64_t hpointer_mask) {
         auto& rs = Allocator::instance().getRootSet();
         saved_ = rs.stackRangePoint();
@@ -193,7 +216,7 @@ public:
     StackRootRangeGuard(const StackRootRangeGuard&) = delete;
     StackRootRangeGuard& operator=(const StackRootRangeGuard&) = delete;
 private:
-    size_t saved_;   // The range stack's restore point from before construction.
+    size_t saved_;   ///< The range stack's restore point from before construction.
 };
 
 namespace alloc {
@@ -202,8 +225,8 @@ namespace alloc {
 // Embedded Constants
 // ============================================================================
 
-// Returns the Empty constant (word 0x6), the one value of Unit, the empty record, Nil, Nothing, the empty
-// String and the empty Bytes. The five functions after it return the same word.
+/// Returns the Empty constant. It is the one value of Unit, the empty record, the empty list, the empty String, the
+/// empty Bytes and, for most Maybe types, `Nothing`. The functions after it with those names return the same word.
 inline HPointer empty() {
     HPointer p{};
     p.ptr_ind = 1;
@@ -211,22 +234,22 @@ inline HPointer empty() {
     return p;
 }
 
-// Returns `[]`, the Empty constant.
+/// Returns `[]`, the Empty constant.
 inline HPointer listNil()     { return empty(); }
-// Returns `()`, the Empty constant.
+/// Returns `()`, the Empty constant.
 inline HPointer unit()        { return empty(); }
-// Returns `Nothing`, the Empty constant.
+/// Returns `Nothing` as kernels exchange it, the Empty constant. In a Maybe type that the compiler has made nullable,
+/// `Nothing` may be another word (`spareWordFor`), which this does not return.
 inline HPointer nothing()     { return empty(); }
-// Returns `""`, the Empty constant. No String of length 0 is ever allocated (HEAP_071).
+/// Returns `""`, the Empty constant. A String object of length 0 must not be made.
 inline HPointer emptyString() { return empty(); }
-// Returns `{}`, the Empty constant.
+/// Returns `{}`, the Empty constant.
 inline HPointer emptyRecord() { return empty(); }
-// Returns the empty Bytes, the Empty constant. No ByteBuffer of length 0 is ever allocated (HEAP_071);
-// `resolveBytesOrNull` turns this value into a null pointer, which the Bytes readers here treat as
-// length 0.
+/// Returns the empty Bytes, the Empty constant. A Bytes object of length 0 must not be made. The readers of Bytes
+/// below take a null address for this value, which is what `resolveBytesOrNull` turns it into.
 inline HPointer emptyBytes()  { return empty(); }
 
-// Returns True, the constant word 0x5, whose low bit is the Bool's i1 value.
+/// Returns True, an embedded constant.
 inline HPointer elmTrue() {
     HPointer p{};
     p.ptr_ind = 1;
@@ -234,7 +257,7 @@ inline HPointer elmTrue() {
     return p;
 }
 
-// Returns False, the constant word 0x4.
+/// Returns False, an embedded constant.
 inline HPointer elmFalse() {
     HPointer p{};
     p.ptr_ind = 1;
@@ -242,32 +265,34 @@ inline HPointer elmFalse() {
     return p;
 }
 
-// Returns whether `ptr` is an embedded constant or a null-cons word rather than a heap pointer, by its
-// `ptr_ind` bit. The null word is not a constant.
+/// Returns whether `ptr` is an embedded constant, null-cons and spare words included, rather than a reference to a
+/// heap object. The null word is not a constant.
 inline bool isConstant(HPointer ptr) {
     return ptr.ptr_ind != 0;
 }
 
-// Returns whether `ptr` is the Empty constant, which is how `[]` is represented.
+/// Returns whether the list `ptr` is `[]`. The test is that of `isEmpty`.
 inline bool isNil(HPointer ptr) {
     return Elm::isEmptyBits(Elm::hpBits(ptr));
 }
 
-// Returns whether `ptr` is the Empty constant, which is how `""` is represented. A String object of
-// length 0, which no helper allocates, is not detected; `isZeroLengthString` tests for one.
+/// Returns whether the String `ptr` is `""`. The test is that of `isEmpty`, so a String object of length 0 is not
+/// found; `isZeroLengthString` finds one.
 inline bool isEmptyString(HPointer ptr) {
     return Elm::isEmptyBits(Elm::hpBits(ptr));
 }
 
-// Returns whether `ptr` is an embedded constant or a null-cons word; the same test as `isConstant`.
+/// Returns the same as `isConstant`.
 inline bool isEmbeddedConstant(HPointer ptr) {
     return ptr.ptr_ind != 0;
 }
 
-// Returns the object `ptr` refers to, as `Allocator::resolve` does, or null when `ptr` is an embedded
-// constant or a null-cons word (`ptr_ind` set), such as `Nothing`, `[]`, `""` or `True`, which has no
-// object behind it. `Allocator::resolve` itself never returns null and must not be given a constant, so
-// this is the call for a value that may be one; a null test after a plain `resolve` is dead code.
+/// Returns the address of the object `ptr` refers to, or null if `ptr` is an embedded constant, such as `[]`, `""` or
+/// `True`, which has no object.
+///
+/// Use it for a value that may be a constant. `Allocator::resolve` must not be given one, and never returns null, so
+/// a null test after it is no substitute. `ptr` must not be the null word; only `ECO_HEAP_VALIDATE` builds check
+/// that. The address is stale after a GC point.
 inline void* resolveOrNull(HPointer ptr) {
     if (ptr.ptr_ind != 0) return nullptr;
     return Allocator::resolveFast(ptr);
@@ -277,33 +302,36 @@ inline void* resolveOrNull(HPointer ptr) {
 // Semantic HPointer constant predicates
 // ============================================================================
 //
-// The word-level tests these build on (`hpBits`, `isConstantBits`, `isEmptyBits`) are in Heap.hpp.
+// The tests on words that these build on, such as `isEmptyBits`, are in Heap.hpp.
 
-// Returns whether `p` is the Empty constant. A null-cons word is not Empty.
+/// Returns whether `p` is the Empty constant, whatever constructor index it carries.
+///
+/// A spare word, and Empty tagged as the field of a bare constructor (`WORD_TAG_MASK`), are therefore accepted too.
+/// `isExactEmptyBits` accepts only the plain constant. A null-cons word is not accepted.
 inline bool isEmpty(HPointer p) {
     return Elm::isEmptyBits(Elm::hpBits(p));
 }
 
-// Returns whether `p` is `Nothing`, the Empty constant.
+/// Returns whether `p` is `Nothing` as kernels exchange it. The test is that of `isEmpty`, so it is no use on a Maybe
+/// type that the compiler has made nullable: there `Just ""` can be the word `""`, which this accepts.
 inline bool isNothing(HPointer p)   { return isEmpty(p); }
-// Returns whether `p` is `()`, the Empty constant.
+/// Returns whether `p` is `()`. The test is that of `isEmpty`.
 inline bool isUnit(HPointer p)      { return isEmpty(p); }
-// Returns whether `p` is `{}`, the Empty constant.
+/// Returns whether `p` is `{}`. The test is that of `isEmpty`.
 inline bool isEmptyRec(HPointer p)  { return isEmpty(p); }
 
-// Returns whether `p` is True or False: a constant whose code, 0 or 1, has bit 1 clear. Empty (2) and a
-// null-cons word (3) have bit 1 set.
+/// Returns whether `p` is True or False, whatever constructor index it carries.
 inline bool isBoolConst(HPointer p) {
     return p.ptr_ind != 0 && (p.constant & 2u) == 0;
 }
-// Returns the value of the Bool `p`, from bit 0 of its constant code. Meaningful only when `p` is True
-// or False.
+/// Returns the value of the Bool `p`. The result means nothing if `p` is not True or False; nothing checks it.
 inline bool boolValue(HPointer p) { return (p.constant & 1u) != 0; }
 
-// Checks, in `ECO_HEAP_VALIDATE` builds only, that `hp`, about to be written into a heap field, does
-// not point into a free part of the calling thread's nursery, and aborts if it does
-// (`Allocator::validateInNurserySafe`). Such a pointer is usually one held unrooted across an
-// allocation. Does nothing in other builds.
+/// Aborts, in `ECO_HEAP_VALIDATE` builds, if `hp` points into a free part of the calling thread's nursery. Such a
+/// word is usually one that was held unrooted across a GC point.
+///
+/// It is for a word about to be written into a heap field. A stale word that points anywhere else is not found. Does
+/// nothing in other builds.
 inline void validateNurseryHPtr(HPointer hp) {
 #if ECO_HEAP_VALIDATE
     Allocator::instance().validateInNurserySafe(hp);
@@ -312,7 +340,7 @@ inline void validateNurseryHPtr(HPointer hp) {
 #endif
 }
 
-// Does what `validateNurseryHPtr` does, for an HPointer held as a 64-bit word.
+/// Does what `validateNurseryHPtr` does, for an `HPointer` given as its 64-bit word.
 inline void validateNurseryHPtrBits(uint64_t bits) {
 #if ECO_HEAP_VALIDATE
     HPointer hp;
@@ -327,8 +355,10 @@ inline void validateNurseryHPtrBits(uint64_t bits) {
 // Primitive Allocation
 // ============================================================================
 
-// Allocates a boxed Int holding `value`, for a place that needs an Int as an HPointer; a field of kind
-// Int holds the value itself. A GC point.
+/// Allocates a boxed Int holding `value`. A GC point.
+///
+/// Aborts, in every build with `ECO_FORBID_PRIMITIVE_BOXES`, which is the default, unless the process has permitted
+/// such boxes (`eco_primitive_boxes_permitted`). A kernel should store the Int raw, in a slot of kind 1.
 inline HPointer allocInt(i64 value) {
     ElmInt* obj = static_cast<ElmInt*>(
         eco_alloc_with_roots(Tag_Int, sizeof(ElmInt), nullptr, 0, 0));
@@ -338,7 +368,7 @@ inline HPointer allocInt(i64 value) {
     return Allocator::instance().wrap(obj);
 }
 
-// Allocates a boxed Float holding `value`, for a place that needs a Float as an HPointer. A GC point.
+/// Allocates a boxed Float holding `value`, under the same check as `allocInt`. A GC point.
 inline HPointer allocFloat(f64 value) {
     ElmFloat* obj = static_cast<ElmFloat*>(
         eco_alloc_with_roots(Tag_Float, sizeof(ElmFloat), nullptr, 0, 0));
@@ -348,8 +378,7 @@ inline HPointer allocFloat(f64 value) {
     return Allocator::instance().wrap(obj);
 }
 
-// Allocates a boxed Char holding `value`, one code point (KERN_008), for a place that needs a Char as
-// an HPointer. A GC point.
+/// Allocates a boxed Char holding `value`, one Unicode code point, under the same check as `allocInt`. A GC point.
 inline HPointer allocChar(u32 value) {
     ElmChar* obj = static_cast<ElmChar*>(
         eco_alloc_with_roots(Tag_Char, sizeof(ElmChar), nullptr, 0, 0));
@@ -363,30 +392,30 @@ inline HPointer allocChar(u32 value) {
 // Unboxable Helpers
 // ============================================================================
 
-// Returns a slot holding the Int `value`.
+/// Returns a slot value holding the raw Int `value`, for a slot of kind 1.
 inline Unboxable unboxedInt(i64 value) {
     Unboxable u;
     u.i = value;
     return u;
 }
 
-// Returns a slot holding the Float `value`.
+/// Returns a slot value holding the raw Float `value`, for a slot of kind 2.
 inline Unboxable unboxedFloat(f64 value) {
     Unboxable u;
     u.f = value;
     return u;
 }
 
-// Returns a slot holding the Char `cp` (one code point, KERN_008), zero-extended to the whole 64-bit
-// word. Code that reads a Char
-// slot as a raw word relies on bits 32 to 63 being zero, so a Char slot is written through this.
+/// Returns a slot value holding the raw Char `cp`, one Unicode code point, for a slot of kind 3. Bits 32 to 63 of the
+/// word are 0, as code that reads the whole word expects, so write a Char slot with this and not through
+/// `Unboxable::c`.
 inline Unboxable unboxedChar(u32 cp) {
     Unboxable u;
     u.i = static_cast<i64>(cp);
     return u;
 }
 
-// Returns a slot holding the HPointer `ptr`.
+/// Returns a slot value holding `ptr`, for a slot of kind 0. It allocates nothing and roots nothing.
 inline Unboxable boxed(HPointer ptr) {
     Unboxable u;
     u.p = ptr;
@@ -397,16 +426,16 @@ inline Unboxable boxed(HPointer ptr) {
 // String Allocation
 // ============================================================================
 
-// Returns a String holding the `length` UTF-16 units at `chars`, or the Empty constant when `length` is
-// 0.
-//
-// A String whose object would be at least the large-object threshold is built by
-// `Allocator::allocLargeString`: a header in the nursery and a pinned body in the old generation. Any
-// other is one `Tag_String` leaf.
-//
-// A GC point, and the units are copied after the collections it may run (on the large path, possibly
-// more than one). `chars` must therefore not point into the collected heap, unless it points into a
-// rooted large body.
+/// Returns a String holding a copy of the `length` UTF-16 units at `chars`, or the Empty constant if `length` is 0. A
+/// GC point unless `length` is 0.
+///
+/// A String whose object would reach the large-object threshold is made by `Allocator::allocLargeString`, as a header
+/// object and a separate body that never moves. Any other is one `Tag_String` leaf.
+///
+/// The units are read after the last collection this can run, so `chars` must not point into the collected heap,
+/// unless it points into a large body whose String or Bytes a root keeps alive. `chars` must not be null unless
+/// `length` is 0. `length` must be at most `UINT32_MAX`, the most that the header can record. Nothing checks it, and
+/// a greater one gives a String with a wrong length. `allocByteBuffer`, by contrast, aborts.
 inline HPointer allocString(const u16* chars, size_t length) {
     if (length == 0) {
         return emptyString();
@@ -432,27 +461,25 @@ inline HPointer allocString(const u16* chars, size_t length) {
     return allocator.wrap(str);
 }
 
-/**
- * A new String whose units have not been written yet, with a pointer to write them through.
- *
- * `chars` is where the `length` units go; the caller writes all of them before anything else allocates.
- * For a leaf in the nursery, `chars` points into the object and is stale after the next allocation on
- * this thread, which may move it; for a large String it points into the pinned body and stays valid.
- * `hp` is the String itself, an HPointer the caller must root as any other. For `length` 0, `hp` is the
- * Empty constant and `chars` is null.
- */
+/// A new String whose units are still to be written, and the address to write them at.
+///
+/// `hp` is the String. It is not rooted. The caller must write all `length` units at `chars` before the String is
+/// read or Elm code can reach it.
+///
+/// For a leaf, `chars` points into the object and is stale after the next GC point, so the caller must write all the
+/// units before one. For a large String it points into the body, which does not move, and stays good while the String
+/// is reachable. For `length` 0, `hp` is the Empty constant and `chars` is null.
 struct BlankString {
     HPointer hp;
     u16* chars;
     u32 length;
 };
 
-// Allocates a String of `length` UTF-16 units without writing them, so that a caller can write the
-// units straight into the object rather than through a temporary buffer. The size split is as for
-// `allocString`. A GC point, so any HPointer the caller holds across it must be rooted.
-//
-// The result's `chars` is valid only as `BlankString` says. Until every unit is written, the String
-// holds garbage and must not be read or reach Elm code.
+/// Allocates a String of `length` UTF-16 units and leaves them unwritten, so that a caller can write them in place
+/// rather than build them elsewhere and copy them. A GC point unless `length` is 0.
+///
+/// The result is a leaf or a large String as for `allocString`, and `length` has the same unchecked limit.
+/// `BlankString` says what the caller must do with it.
 inline BlankString allocStringBlank(size_t length) {
     if (length == 0) {
         return BlankString{emptyString(), nullptr, 0};
@@ -464,7 +491,7 @@ inline BlankString allocStringBlank(size_t length) {
     GC_STATS_STRING_RECORD_ALLOC(total_size);
 
     if (total_size >= allocator.getLargeObjectThreshold()) {
-        // With null `chars`, allocLargeString leaves the body unwritten.
+        // Without units to copy, the body is left unwritten.
         HPointer hp = allocator.allocLargeString(nullptr, length);
         void* header_obj = Allocator::resolveFast(hp);
         LargeStringHeader* lh = static_cast<LargeStringHeader*>(header_obj);
@@ -480,19 +507,20 @@ inline BlankString allocStringBlank(size_t length) {
     return BlankString{hp, str->chars, static_cast<u32>(length)};
 }
 
-// Returns a String holding the units of `s`, as `allocString(const u16*, size_t)` does. `s` is C++
-// memory, so it is safe to read after a collection.
+/// Returns a String holding a copy of the units of `s`, as the overload above does, with the same limit on the
+/// length. A GC point unless `s` is empty.
 inline HPointer allocString(const std::u16string& s) {
     return allocString(reinterpret_cast<const u16*>(s.data()), s.size());
 }
 
-// Returns a String holding the text of the UTF-8 bytes `utf8`, or the Empty constant when it is empty.
-//
-// Input that `StringOps::tryMakeAsciiString` accepts (all ASCII, when UTF-8 Strings are enabled) becomes
-// one of the UTF-8 String forms. Anything else is decoded to UTF-16 leniently: a byte that cannot start a
-// sequence is dropped, continuation bytes are not checked, a sequence cut off by the end of the input
-// decodes with its missing bytes taken as zero, and a decoded value above 0x10FFFF is dropped. A GC
-// point.
+/// Returns a String holding the text of the UTF-8 bytes `utf8`, or the Empty constant if there is none. A GC point
+/// unless the result is Empty.
+///
+/// Text that is all ASCII becomes one of the UTF-8 forms (`StringOps::tryMakeAsciiString`) if those are turned on.
+/// Any other is decoded to UTF-16. Malformed input is not reported. A byte that cannot start a sequence is dropped,
+/// and so is a value above 0x10FFFF. Continuation bytes are not checked: the low 6 bits of whatever byte is there are
+/// used, or 0 past the end of the input. Overlong sequences and encoded surrogates are accepted. The result must have
+/// at most `UINT32_MAX` UTF-16 units, which is not checked.
 inline HPointer allocStringFromUTF8(const std::string& utf8) {
     if (utf8.empty()) {
         return emptyString();
@@ -538,16 +566,13 @@ inline HPointer allocStringFromUTF8(const std::string& utf8) {
             if (i + 3 < utf8.size()) codepoint |= (utf8[i + 3] & 0x3F);
             i += 4;
         } else {
-            // Invalid byte, skip
             i += 1;
             continue;
         }
 
-        // Convert codepoint to UTF-16
         if (codepoint <= 0xFFFF) {
             utf16.push_back(static_cast<char16_t>(codepoint));
         } else if (codepoint <= 0x10FFFF) {
-            // Surrogate pair
             codepoint -= 0x10000;
             utf16.push_back(static_cast<char16_t>(0xD800 | (codepoint >> 10)));
             utf16.push_back(static_cast<char16_t>(0xDC00 | (codepoint & 0x3FF)));
@@ -557,17 +582,18 @@ inline HPointer allocStringFromUTF8(const std::string& utf8) {
     return allocString(utf16);
 }
 
-// Returns the length in UTF-16 units of the String object `str`, in any of its six forms, from its
-// `header.size` (which for the all-ASCII UTF-8 forms is also the byte count), or 0 for null.
+/// Returns the length in UTF-16 units of the String object `str`, which may have any of the six String forms, or 0 if
+/// `str` is null. The type is not checked.
 inline size_t stringLength(void* str) {
     if (!str) return 0;
     return static_cast<Header*>(str)->size;
 }
 
-// Returns the UTF-16 units of `str`, which must be a `Tag_String` leaf or a `Tag_LargeStringHeader`
-// (asserted); a slice, rope or UTF-8 form is read through `StringOps`. For a large String the pointer is
-// into its pinned body; for a leaf it is into `str` itself and is stale once a collection may have
-// moved it.
+/// Returns the UTF-16 units of the String object `str`, which must be a `Tag_String` leaf or a
+/// `Tag_LargeStringHeader` (asserted) and not null. The other forms are read through `StringOps`.
+///
+/// For a leaf the pointer is into `str` and is stale after a GC point. For a large String it is into the body, and
+/// stays good while the String is reachable.
 inline const u16* stringData(void* str) {
     Header* hdr = static_cast<Header*>(str);
     if (hdr->tag == Tag_LargeStringHeader) {
@@ -582,9 +608,11 @@ inline const u16* stringData(void* str) {
 // List Allocation
 // ============================================================================
 
-// Returns the list `head :: tail`, as one cons cell whose head has slot kind `head_kind` (low 2 bits
-// used). `head`, when boxed, and `tail` are rooted across the allocation. A GC point. Under
-// ECO_HEAP_VALIDATE a kind-0 head that is a boxed Int, Float or Char aborts, naming `loc` (G1).
+/// Returns the list `head :: tail`, as one list cell. `head_kind` is the slot kind of `head` and must be at most 3. A
+/// GC point.
+///
+/// In `ECO_HEAP_VALIDATE` builds a boxed Int, Float or Char as `head` aborts, as `validateListSlotKind` describes,
+/// with a message that names the line of the call.
 inline HPointer cons(Unboxable head, HPointer tail, u8 head_kind ECO_G1_SITE_PARAM) {
     validateListSlotKind(head, head_kind ECO_G1_SITE);
     if (__builtin_expect(eco_g_cons_sites, 0))
@@ -602,8 +630,8 @@ inline HPointer cons(Unboxable head, HPointer tail, u8 head_kind ECO_G1_SITE_PAR
     return Allocator::instance().wrap(cell);
 }
 
-// Returns `head :: tail` with the head's kind boxed when `head_is_boxed` is true and Int when it is
-// false. A Float or Char head needs the kind overload. A GC point.
+/// Returns `head :: tail` as the overload above does, with a boxed `head` if `head_is_boxed` is true and otherwise an
+/// Int. A GC point. A Float or Char head needs the overload that takes a kind.
 inline HPointer cons(Unboxable head, HPointer tail, bool head_is_boxed ECO_G1_SITE_PARAM) {
     return cons(head, tail, static_cast<u8>(head_is_boxed ? 0 : 1) ECO_G1_SITE);
 }
@@ -612,20 +640,19 @@ inline HPointer cons(Unboxable head, HPointer tail, bool head_is_boxed ECO_G1_SI
 // Chunked-list allocation
 // ============================================================================
 //
-// A list's spine may mix two kinds of node. A cons cell (`Tag_Cons`) holds one element and the rest of the
-// list. A chunk view (`Tag_ConsChunk`) holds a run of elements stored in a backing (`Tag_ListBacking`),
-// an array of element slots of one kind. A view records its backing, the offset of its first element
-// there, the list's whole logical length `len` from this node to the end, and the node after its run,
-// `next`. The run is the elements from `offset` to the end of the backing, or the first `len` of them if
-// that is fewer. `::` always makes a cons cell; chunked lists come from the bulk builders here and in the
-// kernels, and only when `eco_g_list_chunks` is set.
+// A list is a chain of nodes of two kinds, which may be mixed. A list cell (`Cons`) holds one element. A chunk view
+// (`ConsChunk`) stands for a run of elements in a list backing (`ListBacking`), a block of element slots of one kind.
+// `ConsChunk` says how the run follows from the view's fields.
 //
-// A chunk is filled once while it is being built and is not written after that. A backing for boxed
-// elements is zeroed when allocated, so a collection that runs before it is filled sees null slots, which
-// it skips.
+// `cons` always makes a list cell. `listFromPointers`, `listFromInts` and `listFromUnboxables` may make chunk views,
+// and do so only when `eco_g_list_chunks` is set.
 
-// Allocates a backing of `capacity` element slots, all of slot kind `elem_kind` (low 2 bits used). Slots
-// of a boxed backing are zeroed; slots of any other kind are left unwritten. A GC point.
+/// Allocates a list backing with room for `capacity` elements of the slot kind in the low 2 bits of `elem_kind`. A GC
+/// point.
+///
+/// The slots of a boxed backing are null, so a collection that runs before they are filled is harmless. The backing
+/// is not a builder, so a caller that fills it after a GC point must make it one first. The slots of any other
+/// backing are left unwritten, which does the collector no harm.
 inline HPointer listBacking(u32 capacity, u8 elem_kind) {
     size_t size = sizeof(ListBacking) + capacity * sizeof(Unboxable);
     ListBacking* lb = static_cast<ListBacking*>(
@@ -640,9 +667,12 @@ inline HPointer listBacking(u32 capacity, u8 elem_kind) {
     return Allocator::instance().wrap(lb);
 }
 
-// Allocates a chunk view over `backing` starting at element `offset`, followed by `next`. `len` is the
-// logical length of the whole list the view starts, its own run included. `elem_kind` must be the
-// backing's kind; nothing checks it. `backing` and `next` are rooted across the allocation. A GC point.
+/// Allocates a chunk view (`ConsChunk`) whose run starts at element `offset` of `backing`, with the list `next` after
+/// the run. A GC point.
+///
+/// `len` is the length of the whole list that the view starts, `next` included. The low 2 bits of `elem_kind` must be
+/// the slot kind of the backing. The rules that `ConsChunk` states relate these arguments, and nothing here checks
+/// them.
 inline HPointer consChunkView(HPointer backing, u32 offset, u32 len,
                               HPointer next, u8 elem_kind) {
     uint64_t roots[2];
@@ -659,12 +689,11 @@ inline HPointer consChunkView(HPointer backing, u32 offset, u32 len,
     return Allocator::instance().wrap(cv);
 }
 
-// Returns the tail of the non-empty list `list`, or `[]` if `list` is not a cons cell or chunk view.
-//
-// For a cons cell, and for a view whose run has one element left, this is the stored next node and
-// nothing is allocated. For a longer run it allocates a new view one element further on, so it is then
-// a GC point. The fields it needs are read before that allocation, and `consChunkView` roots them.
-// `list` must not be a constant: it is resolved without a check.
+/// Returns the tail of the list `list`, or `[]` if `list` refers to an object that is not a list node. `list` must
+/// not be `[]`; nothing checks it in a build without assertions.
+///
+/// A GC point when `list` is a chunk view with more than one element left in its run, because that tail needs a new
+/// view. Otherwise the tail is the node stored after this one, and nothing is allocated.
 inline HPointer listTailOf(HPointer list) {
     void* obj = Allocator::resolveFast(list);
     Header* hdr = getHeader(obj);
@@ -684,35 +713,29 @@ inline HPointer listTailOf(HPointer list) {
     return listNil();
 }
 
-/**
- * A position in a list, from the front, that stays valid across collections, so the code walking the
- * list may allocate between steps.
- *
- *     alloc::RootedListCursor c(list);
- *     Unboxable head; u8 kind;
- *     while (c.read(head, kind)) {
- *         // May allocate. If kind is 0 and head.p is used after an allocation, root it first.
- *         c.advance();
- *     }
- *
- * The cursor roots its current node for its whole life and resolves it again at every `read` and
- * `advance`. Its rooting follows `StackRootGuard`'s rules: it must be destroyed on the thread that made
- * it, in last-in first-out order with other roots, and it can be neither copied nor moved. An element
- * returned by `read` is a copy and is not rooted. A node that is not a cons cell or chunk view ends the
- * walk.
- */
+/// A position in a list, moving from the front, for a walk during which the code may allocate.
+///
+///     alloc::RootedListCursor c(list);
+///     Unboxable head; u8 kind;
+///     while (c.read(head, kind)) {
+///         // May allocate. If `kind` is 0 and `head.p` is used after that, root it first.
+///         c.advance();
+///     }
+///
+/// The cursor roots its current node with a `StackRootGuard`, whose rules about nesting and threads apply, and it can
+/// be neither copied nor moved. It does not root the elements it returns, or the start of the list. An object that is
+/// not a list node ends the walk.
 struct RootedListCursor {
-    HPointer node;  // The current node; `[]` when the walk is over.
-    u32 idx;        // The current element's index within a chunk view's run; 0 in a cons cell.
-    Elm::StackRootGuard guard;  // Roots `node`.
+    HPointer node;  ///< The current node. The walk is over when it is not a list node.
+    u32 idx;        ///< The current element's index in the run of a chunk view; 0 in a list cell.
+    Elm::StackRootGuard guard;  ///< Roots `node`.
 
-    // Starts at the first element of `list`, which must be current.
+    /// Starts at the first element of `list`.
     explicit RootedListCursor(HPointer list)
         : node(list), idx(0), guard(&node) {}
 
-    // Stores the current element and its slot kind in `head` and `kind` and returns true, or returns
-    // false at the end of the list. Does not allocate. Calling it again without `advance` returns the
-    // same element.
+    /// Stores the current element in `head` and its slot kind in `kind`, and returns true. At the end of the list
+    /// returns false and leaves both alone. A second call without an `advance` between gives the same element.
     bool read(Unboxable& head, u8& kind) {
         while (true) {
             if (isNil(node) || node.ptr_ind != 0) return false;
@@ -743,8 +766,8 @@ struct RootedListCursor {
         }
     }
 
-    // Moves past the current element. Does not allocate. The next `read` moves on to the following node
-    // when a chunk view's run is used up.
+    /// Moves past the current element. Each call must follow a `read` that returned true: two calls in a row can pass
+    /// over only one element at the end of a run.
     void advance() {
         if (isNil(node) || node.ptr_ind != 0) return;
         void* obj = Allocator::resolveFast(node);
@@ -753,37 +776,34 @@ struct RootedListCursor {
             node = static_cast<Cons*>(obj)->tail;
             idx = 0;
         } else if (hdr->tag == Tag_ConsChunk) {
-            ++idx;  // read() rolls over into `next` when the run is exhausted
+            ++idx;  // `read` goes on to `next` when this is past the end of the run.
         } else {
             node = listNil();
         }
     }
 };
 
-/**
- * A position in a list, from the front, for a walk that does not allocate.
- *
- * The cursor keeps a raw pointer into the current chunk's backing and an unrooted HPointer to the rest
- * of the list, so it is stale after any allocation, which may move them. Code that must allocate during
- * a walk uses `RootedListCursor`, or copies out what it needs and starts a new cursor afterwards from a
- * rooted list. A node that is not a cons cell or chunk view ends the walk.
- */
+/// A position in a list, moving from the front, for a walk without a GC point.
+///
+/// The cursor holds a raw address in the current backing and an `HPointer` that is not rooted, so it is stale after a
+/// GC point, and `reset` with a current list is then the only thing to do with it. `RootedListCursor` is for a walk
+/// that allocates. An object that is not a list node ends the walk.
 struct ListCursor {
-    HPointer rest;      // The nodes not yet entered; `[]` at the end.
-    ListBacking* lb;    // The current chunk's backing; null in a cons cell.
-    u32 idx;            // The current element's index in `lb->elems`.
-    u32 chunkEnd;       // One past the last index of the current run in `lb->elems`.
-    Unboxable cellHead; // The current element when it is a cons cell's head.
-    u8 kind;            // The current element's slot kind.
-    bool inCell;        // Whether the current element is a cons cell's head.
+    HPointer rest;      ///< The first node not yet entered. Not rooted.
+    ListBacking* lb;    ///< The backing that holds the current element, in the heap; null in a list cell.
+    u32 idx;            ///< The current element's index in `lb->elems`.
+    u32 chunkEnd;       ///< One past the last index of the current run in `lb->elems`.
+    Unboxable cellHead; ///< The current element, when a list cell holds it.
+    u8 kind;            ///< The current element's slot kind.
+    bool inCell;        ///< Whether a list cell holds the current element.
     bool done_;
 
-    // Starts at the first element of `list`, which must be current.
+    /// Starts at the first element of `list`.
     explicit ListCursor(HPointer list) {
         reset(list);
     }
 
-    // Starts again at the first element of `list`, which must be current.
+    /// Starts again, at the first element of `list`.
     void reset(HPointer list) {
         rest = list;
         lb = nullptr;
@@ -795,15 +815,15 @@ struct ListCursor {
         advanceSpine();
     }
 
-    // Returns whether the walk has passed the last element.
+    /// Returns whether the walk has passed the last element.
     bool done() const { return done_; }
 
-    // Returns the current element. The cursor must not be `done()`.
+    /// Returns the current element. The cursor must not be `done()`; nothing checks it.
     Unboxable current() const { return inCell ? cellHead : lb->elems[idx]; }
-    // Returns the current element's slot kind. The cursor must not be `done()`.
+    /// Returns the slot kind of the current element. The cursor must not be `done()`.
     u8 currentKind() const { return kind; }
 
-    // Moves to the next element. The cursor must not be `done()`.
+    /// Moves to the next element. The cursor must not be `done()`.
     void next() {
         if (inCell) {
             advanceSpine();
@@ -816,8 +836,8 @@ struct ListCursor {
     }
 
 private:
-    // Enters the node `rest` names, skipping chunk views with an empty run, until it reaches an element or
-    // the end.
+    /// Enters nodes from `rest` on until one has an element, which becomes the current one, or the list ends. A view
+    /// with an empty run is passed over.
     void advanceSpine() {
         inCell = false;
         while (true) {
@@ -844,7 +864,6 @@ private:
                 u32 total = cv->len;
                 u32 k = run < total ? run : total;
                 if (k == 0) {
-                    // A view with an empty run is skipped.
                     rest = cv->next;
                     continue;
                 }
@@ -855,7 +874,6 @@ private:
                 rest = cv->next;
                 return;
             }
-            // Not a list node: treated as the end.
             done_ = true;
             return;
         }
@@ -863,9 +881,8 @@ private:
 };
 
 
-// Returns the number of elements in `list`, counting up to the first node that is neither a cons cell
-// nor a chunk view. Walks cons cells one at a time and stops at the first chunk view, whose `len` gives
-// the rest. Does not allocate.
+/// Returns the number of elements of `list`. A chunk view records the length of the list from there on, so only the
+/// list cells before the first view are walked. An object that is not a list node counts as the end.
 inline u32 listLogicalLen(HPointer list) {
     u32 n = 0;
     HPointer cur = list;
@@ -888,22 +905,23 @@ inline u32 listLogicalLen(HPointer list) {
 // Chunk chains
 // ============================================================================
 //
-// A batch too large for one backing is split across several, each wrapped in its own view, the views
-// linked through `next`. Such a list is a chunk chain.
+// A *chunk chain* is what the functions that build a list in one go make when they use chunks: one or more chunk
+// views linked by `next`, each with a backing of its own. There is more than one when the elements do not fit in a
+// backing below the large-object threshold. All the backings but the last are then full.
 
-// Returns the most elements a backing may hold while its size stays below the large-object threshold,
-// so that every backing in a chain is allocated in the nursery.
+/// Returns the most elements a backing can hold and still be smaller than the large-object threshold, so that it is
+/// allocated in the nursery.
 inline u32 listBackingMaxElems() {
     return static_cast<u32>(
         (Allocator::instance().getLargeObjectThreshold() - 1
          - sizeof(ListBacking)) / sizeof(Unboxable));
 }
 
-// Returns whether a chunk chain for `n` elements is small enough to build: whether an estimate of its
-// size, backings and views together, is at most a quarter of the calling thread's nursery capacity.
-//
-// A chain is built as builders, which a collection keeps in the nursery, so it must fit there with room
-// to spare. A caller whose batch does not fit builds cons cells instead.
+/// Returns whether a chunk chain of `n` elements is small enough to build: whether its size, estimated from above, is
+/// at most a quarter of the calling thread's nursery capacity.
+///
+/// A chain is made of builders, which a collection keeps in the nursery, so it must leave room for everything else
+/// there. A caller whose list does not fit builds it from list cells.
 inline bool chunkChainFits(u32 n) {
     const size_t links = n / listBackingMaxElems() + 1;
     const size_t bytes = static_cast<size_t>(n) * sizeof(Unboxable) +
@@ -911,22 +929,19 @@ inline bool chunkChainFits(u32 n) {
     return bytes * 4 <= Allocator::instance().nurseryCapacityBytes();
 }
 
-// Defined with the other builder helpers below.
+/// Declared here for the chunk chains, and defined with the other builder helpers below.
 inline void mark_as_builder(Header* h);
+/// Declared here for the chunk chains, and defined with the other builder helpers below.
 inline void clear_builder(Header* h);
 
-// Allocates an unfilled chunk chain for `n` elements of slot kind `kind`, followed by `next`, and returns
-// its first view; returns `next` itself when `n` is 0.
-//
-// The chain has ceil(n / `listBackingMaxElems()`) backings. The last one holds the remainder and every
-// other one is full. Each view's `len` counts the elements from it to the end, `next`'s included. `next`
-// is rooted across the allocations, which make this a GC point.
-//
-// Every backing and view is created as a builder, so a collection during the build or the fill neither
-// ages nor promotes it, and the fill is a legal write. The caller fills the chain with a
-// `ListChainWriter` or `ListChainReverseWriter` without allocating in between, then calls
-// `finishChunkChain(head, n)` before Elm code can reach the list. A boxed chain holds nulls until it is
-// filled.
+/// Allocates a chunk chain for `n` elements of slot kind `kind`, at most 3, with the list `next` after them. Returns
+/// its first view, or `next` if `n` is 0. A GC point unless `n` is 0.
+///
+/// The elements are not written. The caller must fill all of them, with a `ListChainWriter` or a
+/// `ListChainReverseWriter`, and then call `finishChunkChain(head, n)` before Elm code can reach the list. Until then
+/// every view and backing of the chain is a builder. The elements of a boxed chain are null until they are written.
+///
+/// The caller should first ask `chunkChainFits(n)`, which is not checked here.
 inline HPointer listChunkChain(u32 n, u8 kind, HPointer next) {
     if (n == 0) return next;
     u32 maxElems = listBackingMaxElems();
@@ -947,9 +962,8 @@ inline HPointer listChunkChain(u32 n, u8 kind, HPointer next) {
     return chain;
 }
 
-// Clears the builder bit of the views and backings of the chain `listChunkChain(n, ...)` returned as
-// `head`, leaving the list that follows them untouched. `n` must be the count the chain was built for.
-// Does not allocate.
+/// Clears the builder bit of every view and backing of a chain, which `listChunkChain` returned as `head` for `n`
+/// elements. The list after the chain is left alone. `n` must be the same number; nothing checks it.
 inline void finishChunkChain(HPointer head, u32 n) {
     u32 seen = 0;
     HPointer v = head;
@@ -963,24 +977,22 @@ inline void finishChunkChain(HPointer head, u32 n) {
     }
 }
 
-/**
- * A writer that fills a new chunk chain from its first element to its last.
- *
- * It keeps a raw pointer to the current backing and an unrooted HPointer to the next view, so nothing
- * may allocate while it is in use. Each `put` stores the next element. The caller must not `put` more
- * elements than the chain holds; nothing checks.
- */
+/// A writer that fills a new chunk chain from the first element to the last.
+///
+/// It holds a raw address and an `HPointer` that is not rooted, so there must be no GC point while it is in use. The
+/// chain must have been made by `listChunkChain` and not yet finished.
 struct ListChainWriter {
-    ListBacking* lb;     // The backing being filled; null before the first `put`.
-    HPointer nextView;   // The view whose backing is filled next.
-    u32 idx, run;        // The next index in `lb`, and `lb`'s capacity.
+    ListBacking* lb;     ///< The backing being filled, in the heap; null before the first `put`.
+    HPointer nextView;   ///< The view whose backing is filled next. Not rooted.
+    u32 idx, run;        ///< The next index in `lb`, and the capacity of `lb`.
 
-    // Starts at the first element of the chain whose first view is `headView`.
+    /// Starts at the first element of the chain whose first view is `headView`.
     explicit ListChainWriter(HPointer headView)
         : lb(nullptr), nextView(headView), idx(0), run(0) {}
 
-    // Stores `v` as the next element. Under ECO_HEAP_VALIDATE a boxed Int, Float or Char stored in a
-    // kind-0 backing aborts, naming `loc` (G1).
+    /// Stores `v` as the next element. It must have the chain's slot kind, and there must be an element left to
+    /// write; nothing checks either. In `ECO_HEAP_VALIDATE` builds a boxed Int, Float or Char put into a boxed chain
+    /// aborts, as `validateListSlotKind` describes.
     void put(Unboxable v ECO_G1_SITE_PARAM) {
         if (idx == run) {
             ConsChunk* cv =
@@ -990,7 +1002,7 @@ struct ListChainWriter {
             idx = 0;
             run = lb->header.size;
 #if P1_CENSUS_COMPILED
-            p1::noteWrite(lb, "listChainFill");   // A builder, so the write is legal.
+            p1::noteWrite(lb, "listChainFill");
 #endif
         }
         validateListSlotKind(v, static_cast<u8>(lb->header.unboxed & 0x3) ECO_G1_SITE);
@@ -998,21 +1010,18 @@ struct ListChainWriter {
     }
 };
 
-/**
- * A position in a list, walking from the last element to the first, that stays valid across
- * collections once its nodes are rooted.
- *
- * The constructor records every node of the list, one entry per cons cell or chunk view, without
- * allocating. The caller then roots those entries with `rootNodes` before anything allocates, and may
- * allocate between calls to `prev`, which resolves the current node again each time. An element `prev`
- * returns is a copy and is not rooted. A node that is not a cons cell or chunk view ends the list.
- */
+/// A position in a list, moving from the last element to the first.
+///
+/// The constructor records every node of the list. If the walk has a GC point, the caller must first call
+/// `rootNodes`. The cursor must then not be moved or destroyed, or its `nodes` changed, until the roots are popped,
+/// and a copy of it is not rooted. The elements that `prev` returns are not rooted either. An object that is not a
+/// list node ends the list.
 struct ListBackwardCursor {
-    std::vector<HPointer> nodes;  // The list's nodes, first to last.
-    size_t ni;                    // The node being read; counts down.
-    i64 idx;                      // The next element's index in node `ni`'s run, or -1 to move to the node before.
+    std::vector<HPointer> nodes;  ///< The list's nodes, first to last. Roots only after `rootNodes`.
+    size_t ni;                    ///< The index in `nodes` of the node being read; counts down.
+    i64 idx;                      ///< The next element's index in that node's run; -1 to go to the node before.
 
-    // Records the nodes of `list`, which must be current. Allocates C++ memory only.
+    /// Records the nodes of `list`. The C++ memory this takes is in proportion to their number.
     explicit ListBackwardCursor(HPointer list)
         : ni(0), idx(-1) {
         HPointer cur = list;
@@ -1032,15 +1041,17 @@ struct ListBackwardCursor {
         ni = nodes.size();
     }
 
-    // Pushes one record onto `rs`, the calling thread's root set, that roots every recorded node, or
-    // nothing if there are none. The caller takes `rs.stackRangePoint()` first and restores it when the
-    // walk is over, before the cursor is destroyed.
+    /// Makes every recorded node a root, with one range pushed onto the calling thread's range stack. `rs` must be
+    /// that thread's root set (asserted).
+    ///
+    /// Nothing here pops the range. The caller must take `rs.stackRangePoint()` before this call, and restore it
+    /// after the walk and before the cursor is destroyed.
     void rootNodes(RootSet& rs) {
         if (!nodes.empty()) rs.pushStackRootRange(nodes.data(), nodes.size(), ~0ULL);
     }
 
-    // Stores the next element, walking backwards, and its slot kind in `out` and `kind` and returns true,
-    // or returns false when every element has been returned. Does not allocate.
+    /// Stores the next element, going backwards, in `out` and its slot kind in `kind`, and returns true. Returns
+    /// false, and leaves both alone, when no element is left.
     bool prev(Unboxable& out, u8& kind) {
         while (true) {
             if (idx < 0) {
@@ -1080,20 +1091,18 @@ struct ListBackwardCursor {
     }
 };
 
-/**
- * A writer that fills a new chunk chain from its last element to its first, for a producer that meets
- * the elements in the reverse of list order.
- *
- * The constructor records a raw pointer to every backing of the chain, so nothing may allocate while
- * the writer is in use. The caller must not `put` more elements than the chain holds; nothing checks.
- */
+/// A writer that fills a new chunk chain from the last element to the first, for code that meets the elements in the
+/// reverse of list order.
+///
+/// It holds the raw address of every backing of the chain, so there must be no GC point while it is in use. The chain
+/// must have been made by `listChunkChain` and not yet finished.
 struct ListChainReverseWriter {
-    std::vector<ListBacking*> chunks;  // The chain's backings, first to last.
-    size_t ci;                         // The backing being filled; counts down.
-    u32 idx;                           // One past the next index to fill in `chunks[ci]`.
+    std::vector<ListBacking*> chunks;  ///< The chain's backings, in the heap, first to last.
+    size_t ci;                         ///< The index in `chunks` of the backing being filled; counts down.
+    u32 idx;                           ///< One past the next index to fill in `chunks[ci]`.
 
-    // Starts at the last element of the chain `listChunkChain(n, ...)` returned as `headView`. `n` must be
-    // the count the chain was built for, and not 0. Allocates C++ memory only.
+    /// Starts at the last element of a chain, which `listChunkChain` returned as `headView` for `n` elements. `n`
+    /// must be the same number, and not 0; nothing checks it.
     ListChainReverseWriter(HPointer headView, u32 n) : ci(0), idx(0) {
         u32 seen = 0;
         HPointer v = headView;
@@ -1102,7 +1111,7 @@ struct ListChainReverseWriter {
             ListBacking* lb =
                 static_cast<ListBacking*>(Allocator::resolveFast(cv->backing));
 #if P1_CENSUS_COMPILED
-            p1::noteWrite(lb, "listChainFill");   // A builder, so the write is legal.
+            p1::noteWrite(lb, "listChainFill");
 #endif
             chunks.push_back(lb);
             seen += lb->header.size;
@@ -1112,7 +1121,8 @@ struct ListChainReverseWriter {
         idx = chunks[ci]->header.size;
     }
 
-    // Stores `v` as the element before the one stored last. Checked as `ListChainWriter::put` is.
+    /// Stores `v` as the element before the one stored last, or as the last element if it is the first call. The
+    /// requirements and the check are those of `ListChainWriter::put`.
     void put(Unboxable v ECO_G1_SITE_PARAM) {
         if (idx == 0) {
             --ci;
@@ -1123,11 +1133,11 @@ struct ListChainReverseWriter {
     }
 };
 
-// Returns the list of the boxed values in `rooted`, first to last. Each value is read from `rooted` after
-// the allocations before it, so it is current when stored.
-//
-// When `eco_g_list_chunks` is set, there are at least LIST_CHUNK_MIN_ELEMS values and `chunkChainFits` allows, the list is
-// one chunk chain; otherwise it is cons cells. A GC point.
+/// Returns the list of the boxed values in `rooted`, from first to last, or `[]` if there are none. A GC point.
+///
+/// The elements are one chunk chain if `eco_g_list_chunks` is set, there are at least `LIST_CHUNK_MIN_ELEMS` of them
+/// and `chunkChainFits` allows it. Otherwise they are list cells. There must be at most `UINT32_MAX` values, which is
+/// not checked.
 inline HPointer listFromPointers(const RootedSlots& rooted ECO_G1_SITE_PARAM) {
     HPointer result = listNil();
     auto& rs = Allocator::instance().getRootSet();
@@ -1135,7 +1145,7 @@ inline HPointer listFromPointers(const RootedSlots& rooted ECO_G1_SITE_PARAM) {
     rs.pushStackRootRange(&result, 1, 1);
     const u32 n = static_cast<u32>(rooted.size());
 
-    // The values are read from the rooted buffer after the chain is allocated; the fill does not allocate.
+    // The values are read only after the chain is allocated, and the fill has no GC point.
     if (eco_g_list_chunks && n >= LIST_CHUNK_MIN_ELEMS && chunkChainFits(n)) {
         HPointer head = listChunkChain(n, 0, listNil());
         ListChainWriter w(head);
@@ -1156,19 +1166,18 @@ inline HPointer listFromPointers(const RootedSlots& rooted ECO_G1_SITE_PARAM) {
     return result;
 }
 
-// Returns the list of the HPointers in `elements`, first to last, or `[]` when it is empty, as the
-// `RootedSlots` overload does. The values must be current on entry; they are copied into a rooted
-// buffer before anything heap-allocates. A GC point.
+/// Returns the list of the boxed values in `elements`, as the overload above does. A GC point. It roots a copy of the
+/// values, so those in `elements` itself are stale afterwards.
 inline HPointer listFromPointers(const std::vector<HPointer>& elements ECO_G1_SITE_PARAM) {
     RootedSlots rooted(elements.size());
     for (HPointer hp : elements) rooted.push(hp);
     return listFromPointers(rooted ECO_G1_SITE);
 }
 
-// Returns the list of Ints in `elements`, first to last, or `[]` when it is empty. The list is one chunk
-// chain under the same conditions as `listFromPointers`, and cons cells otherwise. A GC point.
+/// Returns the list of the Ints in `elements`, from first to last, or `[]` if there are none. A GC point. The form of
+/// the list and the limit on the number of elements are those of `listFromPointers`.
 inline HPointer listFromInts(const std::vector<i64>& elements) {
-    // Int slots hold no pointers, so nothing needs rooting.
+    // The elements need no roots: they are not `HPointer`s.
     if (eco_g_list_chunks && elements.size() >= LIST_CHUNK_MIN_ELEMS &&
         chunkChainFits(static_cast<u32>(elements.size()))) {
         u32 n = static_cast<u32>(elements.size());
@@ -1189,8 +1198,8 @@ inline HPointer listFromInts(const std::vector<i64>& elements) {
     return result;
 }
 
-// Returns the list of Floats in `elements`, first to last, or `[]` when it is empty. The list is always
-// cons cells. A GC point.
+/// Returns the list of the Floats in `elements`, from first to last, or `[]` if there are none. A GC point. The list
+/// is always made of list cells.
 inline HPointer listFromFloats(const std::vector<f64>& elements) {
     HPointer result = listNil();
     for (auto it = elements.rbegin(); it != elements.rend(); ++it) {
@@ -1199,38 +1208,32 @@ inline HPointer listFromFloats(const std::vector<f64>& elements) {
     return result;
 }
 
-// Returns the slot kind for a value known only to be boxed or not: 0 when `is_boxed` is true, 1 (Int)
-// when it is false.
-//
-// A Float or Char value passed through this is given kind Int, which is wrong. Use it only where the
-// value can only be boxed or an Int; where the real kind is known, pass that.
+/// Returns the slot kind that an `is_boxed` flag stands for: 0, boxed, if it is true, and 1, Int, if it is false. It
+/// is wrong for a raw Float or Char, so where the real kind is known, use that.
 inline u8 kindFromBoxedFlag(bool is_boxed) {
     return is_boxed ? static_cast<u8>(0) : static_cast<u8>(1);
 }
 
-// Returns the list of the values in `elems`, each with its own slot kind, followed by `tail`; returns
-// `tail` when `elems` is empty. The kind is the full 2-bit slot kind, not a boxed flag, so Float and Char
-// elements keep their kinds.
-//
-// The elements are in `elems`' order, or in reverse order when `reversed` is true. `tail`, when it is a
-// heap pointer, and the boxed values are rooted, and each value is read from `elems` after the
-// allocations before it. When `eco_g_list_chunks` is set, there are at least 4 elements,
-// `chunkChainFits` allows and every element has the same kind, the elements are one chunk chain;
-// otherwise they are cons cells. A GC point.
+/// Returns the list of the values in `elems`, each with its own slot kind, followed by the list `tail`. The values
+/// are in the order of `elems`, or in the reverse order if `reversed` is true. A GC point unless `elems` is empty,
+/// when it returns `tail`.
+///
+/// The values become one chunk chain under the conditions that `listFromPointers` gives, if they also have one kind.
+/// Otherwise they are list cells. The limit on their number is the same.
 inline HPointer listFromUnboxables(
         const RootedElems& elems,
         HPointer tail = listNil(),
         bool reversed = false ECO_G1_SITE_PARAM) {
     if (elems.empty()) return tail;
 
-    // `elems` roots the boxed values; `result` is the one other root.
+    // `elems` keeps the boxed values rooted, so only `result` needs a root of its own.
     HPointer result = tail;
     auto& rs = Allocator::instance().getRootSet();
     size_t saved = rs.stackRangePoint();
     rs.pushStackRootRange(&result, 1, 1);
     const u32 n = static_cast<u32>(elems.size());
 
-    // The values are read from `elems` after the chain is allocated; the fill does not allocate.
+    // The values are read only after the chain is allocated, and the fill has no GC point.
     if (eco_g_list_chunks && n >= LIST_CHUNK_MIN_ELEMS && chunkChainFits(n) && elems.uniform()) {
         u8 kind = elems.kind(0);
         HPointer head = listChunkChain(n, kind, result);
@@ -1259,9 +1262,8 @@ inline HPointer listFromUnboxables(
     return result;
 }
 
-// Returns what the `RootedElems` overload returns for the (value, slot kind) pairs in `elems`. The boxed
-// values must be current on entry; they are copied into a rooted buffer before anything heap-allocates.
-// A GC point.
+/// Returns what the overload above does for the pairs in `elems`, each a value and its slot kind. A GC point unless
+/// `elems` is empty. It roots a copy of the boxed values, so those in `elems` itself are stale afterwards.
 inline HPointer listFromUnboxables(
         const std::vector<std::pair<Unboxable, u8>>& elems,
         HPointer tail = listNil(),
@@ -1276,9 +1278,8 @@ inline HPointer listFromUnboxables(
 // Tuple Allocation
 // ============================================================================
 
-// Returns the pair `(a, b)`. `unboxed_mask` holds the two slot kinds, 2 bits each, `a`'s in bits 0-1 and
-// `b`'s in bits 2-3; higher bits are ignored. The boxed fields are rooted across the allocation. A GC
-// point.
+/// Returns the pair `(a, b)`. Bits 0-1 of `unboxed_mask` are the slot kind of `a` and bits 2-3 that of `b`; higher
+/// bits are ignored. A GC point.
 inline HPointer tuple2(Unboxable a, Unboxable b, u32 unboxed_mask) {
     uint64_t roots[2] = { static_cast<uint64_t>(a.i), static_cast<uint64_t>(b.i) };
     uint64_t mask = 0;
@@ -1293,8 +1294,8 @@ inline HPointer tuple2(Unboxable a, Unboxable b, u32 unboxed_mask) {
     return Allocator::instance().wrap(tuple);
 }
 
-// Returns the triple `(a, b, c)`. `unboxed_mask` holds the three slot kinds, 2 bits each from bit 0 in
-// field order; bits above 5 are ignored. The boxed fields are rooted across the allocation. A GC point.
+/// Returns the triple `(a, b, c)`. Bits 0-1 of `unboxed_mask` are the slot kind of `a`, bits 2-3 that of `b` and bits
+/// 4-5 that of `c`; higher bits are ignored. A GC point.
 inline HPointer tuple3(Unboxable a, Unboxable b, Unboxable c, u32 unboxed_mask) {
     uint64_t roots[3] = {
         static_cast<uint64_t>(a.i),
@@ -1318,16 +1319,23 @@ inline HPointer tuple3(Unboxable a, Unboxable b, Unboxable c, u32 unboxed_mask) 
 // ============================================================================
 // Custom Type Allocation
 // ============================================================================
+//
+// These functions make a value in the plain form: a `Custom`, or, for a constructor without fields, a null-cons word.
+// `Nothing`, True and False are not null-cons words; `nothing`, `elmTrue` and `elmFalse` return them. Kernels
+// exchange values in this form. For types that no kernel sees, the compiler may choose another, in which a value of a
+// constructor with one field is that field's own word, or the word carries the constructor's index (`WORD_TAG_MASK`,
+// `spareWordFor`). Nothing here makes those.
 
 namespace detail {
-// Allocates a Custom or Record (`tag`) holding `values`, with field `i`'s slot kind given by `kindOf(i)`,
-// and writes the kinds and values. Aborts past the type's field limit. The caller sets anything else,
-// such as a Custom's constructor. `values` must not be empty.
-//
-// The boxed values are rooted across the allocation, in records of 64 slots when there are more than 64.
-// The first kinds go in the object's own bitmap and the rest in the extension kind words after the values
-// (HEAP_019); the allocation has already zeroed those words. `KindOf` is called with a field index and
-// must return the kind in its low 2 bits. A GC point.
+/// Allocates a `Custom` or a `Record` with the fields `values`, and writes the fields and their slot kinds. A GC
+/// point. The caller must set a `Custom`'s constructor. The address returned is stale after the next GC point.
+///
+/// `tag` must be `Tag_Custom` or `Tag_Record`, and `Obj` the type it stands for. `kindOf` is called with a field's
+/// index, more than once for each field, and must return the field's slot kind, 0 to 3, the same each time. It must
+/// not allocate on the Elm heap.
+///
+/// `values` should not be empty, because a constructor without fields and the empty record are not objects. Aborts if
+/// there are more than `CUSTOM_MAX_FIELDS` or `RECORD_MAX_FIELDS` fields.
 template <class Obj, class KindOf>
 inline Obj* allocWideContainer(Tag tag, const std::vector<Unboxable>& values, KindOf kindOf) {
     const bool isC = tag == Tag_Custom;
@@ -1335,8 +1343,7 @@ inline Obj* allocWideContainer(Tag tag, const std::vector<Unboxable>& values, Ki
     if (n > (isC ? CUSTOM_MAX_FIELDS : RECORD_MAX_FIELDS))
         ecoFatalWideObject(isC ? "alloc::custom" : "alloc::record", n);
     const size_t total_size = wideByteSize(tag, n);
-    // The roots' copy lives on the stack for up to 16 fields (a kernel's record or Custom), so most calls do not
-    // reach malloc (plans/native-vs-js-gaps-2.md M6).
+    // Up to 16 fields are copied to the C++ stack, so that most calls make no other allocation.
     uint64_t rootsInline[16];
     std::vector<uint64_t> rootsHeap;
     uint64_t* roots = rootsInline;
@@ -1363,6 +1370,7 @@ inline Obj* allocWideContainer(Tag tag, const std::vector<Unboxable>& values, Ki
     obj->unboxed = hdrBits;
     if (n > cap) {
         u64* ext = reinterpret_cast<u64*>(&obj->values[n]);
+        // The allocation has set these words to 0.
         for (u32 i = cap; i < n; ++i) {
             const u32 r = i - cap;
             ext[r / SLOTS_PER_EXT_WORD] |= u64(kindOf(i) & 3u) << (2 * (r % SLOTS_PER_EXT_WORD));
@@ -1373,17 +1381,17 @@ inline Obj* allocWideContainer(Tag tag, const std::vector<Unboxable>& values, Ki
 }
 } // namespace detail
 
-// Returns the value of constructor `ctor` of a custom type with fields `values`, whose slot kinds are
-// `kinds`, one per field. Aborts if there are more than `CUSTOM_MAX_FIELDS` fields. The boxed fields are
-// rooted across the allocation. A GC point when there are fields.
-//
-// A constructor with no fields is not a heap object: for empty `values` this returns the null-cons word
-// for `ctor`, which must be at most `NULL_CONS_MAX` (asserted), and allocates nothing.
+/// Returns the value of constructor `ctor` with the fields `values`, whose slot kinds are `kinds`. There must be one
+/// kind for each field (asserted). A GC point unless `values` is empty.
+///
+/// With fields, the result is a `Custom`, and more than `CUSTOM_MAX_FIELDS` of them abort. Without, it is the
+/// null-cons word for `ctor`, which must be at most `NULL_CONS_MAX` (asserted). That is not the value of `Nothing`,
+/// True or False.
 inline HPointer custom(u16 ctor, const std::vector<Unboxable>& values, const std::vector<u8>& kinds) {
     assert(kinds.size() == values.size());
     if (values.empty()) {
-        // A nullary constructor must have one representation (HEAP_044): equality decides by comparing
-        // words once either side is a constant, so a heap copy would compare unequal to the constant.
+        // A constructor without fields must have only one representation. Equality compares words once either side is
+        // a constant, so a heap object would be unequal to the constant.
         assert(ctor <= NULL_CONS_MAX && "nullary ctor index exceeds null_cons_idx capacity");
         return hpFromBits(nullConsWordFor(ctor));
     }
@@ -1393,13 +1401,14 @@ inline HPointer custom(u16 ctor, const std::vector<Unboxable>& values, const std
     return Allocator::instance().wrap(obj);
 }
 
-// Returns what the `kinds` overload returns, with the kinds of fields 0 to 23 given 2 bits each in
-// `unboxed_mask`, which must fit in 48 bits (asserted). Fields past 23 are boxed.
+/// Returns what the overload above does, with the slot kind of field `i` in bits `2i` and `2i + 1` of `unboxed_mask`.
+/// The mask covers fields 0 to 23 and must fit in 48 bits (asserted). Any further field is boxed. A GC point unless
+/// `values` is empty.
 inline HPointer custom(u16 ctor, const std::vector<Unboxable>& values, u64 unboxed_mask) {
     assert((unboxed_mask >> 48) == 0 && "Custom unboxed bitmap overflow (>48 bits)");
     if (values.empty()) {
         assert(ctor <= NULL_CONS_MAX && "nullary ctor index exceeds null_cons_idx capacity");
-        return hpFromBits(nullConsWordFor(ctor));   // HEAP_044, as above
+        return hpFromBits(nullConsWordFor(ctor));
     }
     Custom* obj = detail::allocWideContainer<Custom>(
         Tag_Custom, values, [&](uint32_t i) -> uint32_t {
@@ -1409,9 +1418,8 @@ inline HPointer custom(u16 ctor, const std::vector<Unboxable>& values, u64 unbox
     return Allocator::instance().wrap(obj);
 }
 
-// Returns constructor `ctor` of a custom type with the one field `value`, of slot kind `kind` (low 2
-// bits used): what `custom` returns for one field, allocated as `tuple2` is, without its vectors. A
-// boxed field is rooted across the allocation. A GC point.
+/// Returns the value of constructor `ctor` with the one field `value`, whose slot kind is the low 2 bits of `kind`.
+/// It is what `custom` returns, made without the `std::vector`s. A GC point.
 inline HPointer custom1(u16 ctor, Unboxable value, u8 kind) {
     const u64 k = static_cast<u64>(kind) & 0x3;
     uint64_t root = static_cast<uint64_t>(value.i);
@@ -1424,37 +1432,35 @@ inline HPointer custom1(u16 ctor, Unboxable value, u8 kind) {
     return Allocator::instance().wrap(obj);
 }
 
-// Returns `Just value`, where `value` has slot kind `kind` (low 2 bits used). A GC point.
+/// Returns `Just value`, where the slot kind of `value` is the low 2 bits of `kind`. A GC point.
 inline HPointer justKind(Unboxable value, u8 kind) {
     return custom1(0, value, kind);
 }
 
-// Returns `Just value`, with the value boxed when `is_boxed` is true and an Int when it is false. A GC
-// point.
+/// Returns `Just value`, where `value` is boxed if `is_boxed` is true and otherwise an Int. A GC point.
 inline HPointer just(Unboxable value, bool is_boxed) {
     return justKind(value, static_cast<u8>(is_boxed ? 0 : 1));
 }
 
-// Returns `Ok value` (constructor 0), with the value boxed when `is_boxed` is true and an Int when it is
-// false. A GC point.
+/// Returns `Ok value`, where `value` is boxed if `is_boxed` is true and otherwise an Int. A GC point.
 inline HPointer ok(Unboxable value, bool is_boxed) {
-    return custom1(0, value, is_boxed ? 0 : 1);  // Ok is ctor 0
+    return custom1(0, value, is_boxed ? 0 : 1);
 }
 
-// Returns `Err value` (constructor 1), with the value boxed when `is_boxed` is true and an Int when it is
-// false. A GC point.
+/// Returns `Err value`, where `value` is boxed if `is_boxed` is true and otherwise an Int. A GC point.
 inline HPointer err(Unboxable value, bool is_boxed) {
-    return custom1(1, value, is_boxed ? 0 : 1);  // Err is ctor 1
+    return custom1(1, value, is_boxed ? 0 : 1);
 }
 
 // ============================================================================
 // Record Allocation
 // ============================================================================
 
-// Returns the record with fields `values`, in the record type's field order, whose slot kinds are
-// `kinds`, one per field, or `{}` when `values` is empty. Aborts if there are more than
-// `RECORD_MAX_FIELDS` fields. The boxed fields are rooted across the allocation. A GC point when there
-// are fields.
+/// Returns the record with the fields `values`, whose slot kinds are `kinds`, or `{}` if there are none. A GC point
+/// unless `values` is empty.
+///
+/// The fields must be in the order that the compiler gives the record type. There must be one kind for each
+/// (asserted). More than `RECORD_MAX_FIELDS` fields abort.
 inline HPointer record(const std::vector<Unboxable>& values, const std::vector<u8>& kinds) {
     assert(kinds.size() == values.size());
     if (values.empty()) {
@@ -1465,8 +1471,8 @@ inline HPointer record(const std::vector<Unboxable>& values, const std::vector<u
     return Allocator::instance().wrap(obj);
 }
 
-// Returns what the `kinds` overload returns, with the kinds of fields 0 to 31 given 2 bits each in
-// `unboxed_mask`. Fields past 31 are boxed.
+/// Returns what the overload above does, with the slot kind of field `i` in bits `2i` and `2i + 1` of `unboxed_mask`.
+/// The mask covers fields 0 to 31. Any further field is boxed. A GC point unless `values` is empty.
 inline HPointer record(const std::vector<Unboxable>& values, u64 unboxed_mask) {
     if (values.empty()) {
         return emptyRecord();
@@ -1482,22 +1488,23 @@ inline HPointer record(const std::vector<Unboxable>& values, u64 unboxed_mask) {
 // ByteBuffer Allocation
 // ============================================================================
 
-// Reports that a Bytes value of `length` bytes was asked for, and aborts. A ByteBuffer's length is the u32
-// `header.size`, so no Bytes value holds more than `UINT32_MAX` bytes; the allocators below call this rather
-// than narrow a larger length.
+/// Prints that a Bytes value of `length` bytes is too large, and aborts. The header records the length in 32 bits, so
+/// a Bytes value has at most `UINT32_MAX` bytes.
 [[noreturn]] inline void byteBufferTooLarge(size_t length) {
     std::fprintf(stderr, "eco: a Bytes value of %zu bytes exceeds the 4 GiB Bytes limit\n", length);
     std::abort();
 }
 
-// Returns a Bytes value holding a copy of the `length` bytes at `data`, or the empty Bytes when `length`
-// is 0. With a null `data` nothing is copied, and the large path zeroes the body. A `length` over
-// `UINT32_MAX` aborts (`byteBufferTooLarge`).
-//
-// A Bytes value whose object would be at least the large-object threshold is built by
-// `Allocator::allocLargeByteBuffer`, as a nursery header and a pinned body; any other is one
-// `Tag_ByteBuffer`. A GC point, and the bytes are copied after the collections it may run. `data` must
-// therefore not point into the collected heap, unless it points into a rooted large body.
+/// Returns a Bytes value holding a copy of the `length` bytes at `data`, or the empty Bytes if `length` is 0. A GC
+/// point unless `length` is 0. A `length` above `UINT32_MAX` aborts.
+///
+/// A value whose object would reach the large-object threshold is made by `Allocator::allocLargeByteBuffer`, as a
+/// header object and a separate body that never moves. Any other is one `Tag_ByteBuffer`.
+///
+/// The bytes are read after the last collection this can run, so `data` must not point into the collected heap,
+/// unless it points into a large body whose String or Bytes a root keeps alive. `data` must not be null unless
+/// `length` is 0: the bytes would be zero in a large value and unwritten in a small one. Use `allocByteBufferZero` or
+/// `allocByteBufferBlank`.
 inline HPointer allocByteBuffer(const u8* data, size_t length) {
     if (length == 0) return emptyBytes();
     if (length > UINT32_MAX) byteBufferTooLarge(length);
@@ -1518,29 +1525,25 @@ inline HPointer allocByteBuffer(const u8* data, size_t length) {
     return allocator.wrap(buf);
 }
 
-/**
- * A new Bytes value whose bytes have not been written yet, with a pointer to write them through.
- *
- * `bytes` is where the `length` bytes go; the caller writes all of them before anything else allocates.
- * For a buffer in the nursery, `bytes` points into the object and is stale after the next allocation on
- * this thread; for a large buffer it points into the pinned body and stays valid. `hp` is the value
- * itself, an HPointer the caller must root as any other. For `length` 0, `hp` is the empty Bytes and
- * `bytes` is null.
- */
+/// A new Bytes value whose bytes are still to be written, and the address to write them at.
+///
+/// `hp` is the value. It is not rooted. The caller must write all `length` bytes at `bytes` before the value is read
+/// or Elm code can reach it.
+///
+/// For a small value, `bytes` points into the object and is stale after the next GC point, so the caller must write
+/// all the bytes before one. For a large value it points into the body, which does not move, and stays good while the
+/// value is reachable. For `length` 0, `hp` is the empty Bytes and `bytes` is null.
 struct BlankByteBuffer {
     HPointer hp;
     u8* bytes;
     u32 length;
 };
 
-// Allocates a Bytes value of `length` bytes and returns it with a pointer to write them through, so that
-// an encoder can write straight into the object. The size split and the `UINT32_MAX` limit are as for
-// `allocByteBuffer`. A GC point,
-// so any HPointer the caller holds across it must be rooted.
-//
-// Nothing is written to the bytes on either path (a large body is 0xD8-poisoned under ECO_HEAP_VALIDATE):
-// the caller writes every byte (plans/native-vs-js-gaps.md N3; the large path zeroed them before). The result's `bytes` is valid
-// only as `BlankByteBuffer` says.
+/// Allocates a Bytes value of `length` bytes and leaves them unwritten, so that a caller can write them in place. A
+/// GC point unless `length` is 0. A `length` above `UINT32_MAX` aborts.
+///
+/// The value is small or large as for `allocByteBuffer`. `BlankByteBuffer` says what the caller must do with it. In
+/// `ECO_HEAP_VALIDATE` builds the bytes of a large one start as 0xD8, which helps to show any that were missed.
 inline BlankByteBuffer allocByteBufferBlank(size_t length) {
     if (length == 0) return BlankByteBuffer{emptyBytes(), nullptr, 0};
     if (length > UINT32_MAX) byteBufferTooLarge(length);
@@ -1564,8 +1567,8 @@ inline BlankByteBuffer allocByteBufferBlank(size_t length) {
     return BlankByteBuffer{hp, buf->bytes, static_cast<u32>(length)};
 }
 
-// Returns a Bytes value of `length` zero bytes, or the empty Bytes when `length` is 0. A `length` over
-// `UINT32_MAX` aborts, as for `allocByteBuffer`. A GC point.
+/// Returns a Bytes value of `length` zero bytes, or the empty Bytes if `length` is 0. A GC point unless `length` is
+/// 0. A `length` above `UINT32_MAX` aborts.
 inline HPointer allocByteBufferZero(size_t length) {
     if (length == 0) return emptyBytes();
     if (length > UINT32_MAX) byteBufferTooLarge(length);
@@ -1574,7 +1577,7 @@ inline HPointer allocByteBufferZero(size_t length) {
     total_size = (total_size + 7) & ~7;
 
     if (total_size >= allocator.getLargeObjectThreshold()) {
-        // allocLargeByteBuffer zeroes when data == nullptr.
+        // A null `data` makes this zero the body.
         return allocator.allocLargeByteBuffer(nullptr, length);
     }
 
@@ -1587,25 +1590,26 @@ inline HPointer allocByteBufferZero(size_t length) {
     return allocator.wrap(buf);
 }
 
-// Returns the length in bytes of the Bytes object `buf`, in any of its three forms (`Tag_ByteBuffer`,
-// `Tag_LargeByteHeader`, `Tag_ByteBufferSlice`), from its `header.size`, or 0 for null, which is how
-// `resolveBytesOrNull` returns the empty Bytes.
+/// Returns the length in bytes of the Bytes object `buf`, which may have any of the three Bytes forms, or 0 if `buf`
+/// is null. The type is not checked.
 inline size_t byteBufferLength(void* buf) {
     if (!buf) return 0;
     Header* hdr = static_cast<Header*>(buf);
     return hdr->size;
 }
 
-// Returns the first byte of the Bytes object `buf`, in any of its three forms, or null for null. For a
-// large buffer, or a slice of one, the pointer is into the pinned body; otherwise it is into a nursery or
-// old-generation object and is stale once a collection may have moved it.
+/// Returns the address of the first byte of the Bytes object `buf`, which may have any of the three Bytes forms, or
+/// null if `buf` is null. The type is not checked.
+///
+/// For a large value, or a slice of one, the address is in the body, and stays good while the value is reachable.
+/// Otherwise it is in a heap object and is stale after a GC point.
 inline const u8* byteBufferData(void* buf) {
     if (!buf) return nullptr;
     Header* hdr = static_cast<Header*>(buf);
     if (hdr->tag == Tag_ByteBufferSlice) {
         ElmByteBufferSlice* slc = static_cast<ElmByteBufferSlice*>(buf);
         void* base = Allocator::resolveFast(slc->base);
-        // A slice made by `makeByteBufferSlice` never has a slice as its base.
+        // The base of a slice is never itself a slice.
         Header* basehdr = static_cast<Header*>(base);
         if (basehdr->tag == Tag_LargeByteHeader) {
             return largeBytesData(static_cast<LargeByteHeader*>(base)) + slc->offset;
@@ -1624,9 +1628,11 @@ inline const u8* byteBufferData(void* buf) {
 // Array Allocation
 // ============================================================================
 
-// Allocates an array with room for `capacity` elements, of length 0 and element kind boxed. It is not a
-// builder. The caller fills it with `arrayPush` or `arrayPushKind` before it survives a collection, or
-// uses `allocArrayBuilder` when the fill may allocate. A GC point.
+/// Allocates an array with room for `capacity` elements and none in use, whose slot kind is boxed until the first
+/// push sets it. A GC point.
+///
+/// The array is not a builder, so the caller must do all its pushes before the next GC point. If the fill may
+/// allocate, use `allocArrayBuilder`. `capacity` must be at most `UINT32_MAX`, which is not checked.
 inline HPointer allocArray(size_t capacity) {
     size_t total_size = sizeof(ElmArray) + capacity * sizeof(Unboxable);
     total_size = (total_size + 7) & ~7;
@@ -1644,20 +1650,20 @@ inline HPointer allocArray(size_t capacity) {
 // Builder Bit Helpers
 // ============================================================================
 //
-// A builder, as the file comment defines it, is an object a kernel may keep writing into across
-// allocations and calls back into Elm. The header bit keeps it young (HEAP_BUILDER_001), so a half-built
-// object never becomes an old-generation object pointing at young ones.
+// The file comment says what a builder is. The bit lets code go on filling an object across GC points and calls of
+// Elm code.
 
-// Makes the object whose header is `h` a builder: sets its `builder` bit and sets its age to 0, since a
-// builder's age must stay 0 (HEAP_BUILDER_002). The object must be young.
+/// Makes the object with the header `h` a builder: sets the bit, and sets the age to 0, which a builder must have.
+/// The object must be young, that is in the nursery or in the young large-object space, and must not have survived a
+/// collection except as a builder. Neither is checked. `h` must not be null.
 inline void mark_as_builder(Header* h) {
     h->builder = 1;
     h->age = 0;
 }
 
-// Clears the `builder` bit of the object whose header is `h`, after which it ages and may be promoted
-// like any other object. In `ECO_HEAP_VALIDATE` builds, asserts that the object is still young, in the
-// nursery or the young large-object space.
+/// Makes the object with the header `h` an ordinary object again, which a collection ages and may promote, and which
+/// must not be written after the next collection. `h` must not be null. `ECO_HEAP_VALIDATE` builds assert that the
+/// object is still young.
 inline void clear_builder(Header* h) {
 #if ECO_HEAP_VALIDATE
     assert((Allocator::instance().isInNursery(h) ||
@@ -1667,17 +1673,17 @@ inline void clear_builder(Header* h) {
     h->builder = 0;
 }
 
-/**
- * A scope during which an object is a builder, so that every way out of a kernel's fill clears the bit
- * before Elm code can reach the object (HEAP_BUILDER_003).
- *
- * The guard keeps the address of the caller's HPointer variable, not the object, and resolves it again
- * when it clears the bit, since a collection may have moved the object meanwhile. The variable must
- * therefore be rooted, and must outlive the guard. A guard can be neither copied nor moved.
- */
+/// A scope in which an object is a builder. The destructor clears the bit, so that no way out of the code that fills
+/// the object can leave it set.
+///
+/// The guard keeps the address of the caller's `HPointer` variable, and finds the object through it again when it
+/// clears the bit, because a collection may have moved the object. So the variable must be rooted if the scope has a
+/// GC point, must go on naming the same object, and must outlive the guard. The destructor must run before Elm code
+/// can reach the object, or `clear` must be called. A guard can be neither copied nor moved.
 class BuilderGuard {
 public:
-    // Makes the object `*hp` names a builder. `*hp` must be a young heap object, not a constant.
+    /// Makes the object that `*hp` names a builder. `hp` must not be null, and `*hp` must refer to an object that
+    /// `mark_as_builder` accepts, not be a constant.
     explicit BuilderGuard(HPointer* hp) : hp_(hp), active_(true) {
         void* obj = Allocator::resolveFast(*hp_);
         assert(obj && "BuilderGuard: object must resolve at construction");
@@ -1687,8 +1693,8 @@ public:
     BuilderGuard(const BuilderGuard&) = delete;
     BuilderGuard& operator=(const BuilderGuard&) = delete;
 
-    // Clears the builder bit now rather than at destruction, for a kernel that hands the object on before
-    // the guard's scope ends. Does nothing if called before.
+    /// Clears the bit now, for code that hands the object on before the guard ends. The destructor then does nothing,
+    /// and nor does a second call.
     void clear() {
         if (!active_) return;
         active_ = false;
@@ -1696,17 +1702,19 @@ public:
         clear_builder(static_cast<Header*>(obj));
     }
 
-    // Clears the builder bit, unless `clear` already has.
+    /// Clears the bit, unless `clear` has done so.
     ~BuilderGuard() { clear(); }
 
 private:
-    HPointer* hp_;   // The caller's variable naming the object.
-    bool active_;    // Whether the bit has yet to be cleared.
+    HPointer* hp_;   ///< The caller's variable, which names the object. Not null, and must outlive the guard.
+    bool active_;    ///< Whether the bit has yet to be cleared.
 };
 
-// Allocates an array as `allocArray` does and makes it a builder, for a kernel whose fill may allocate
-// or call back into Elm. The caller must clear the bit, with a `BuilderGuard` or `clear_builder`, before
-// Elm code can reach the array (HEAP_BUILDER_003). A GC point.
+/// Allocates an array as `allocArray` does and makes it a builder, for a fill that may allocate or call Elm code. A
+/// GC point.
+///
+/// The result is not rooted. The caller must clear the bit, with a `BuilderGuard` or `clear_builder`, before Elm code
+/// can reach the array.
 inline HPointer allocArrayBuilder(size_t capacity) {
     HPointer hp = allocArray(capacity);
     void* obj = Allocator::resolveFast(hp);
@@ -1715,14 +1723,14 @@ inline HPointer allocArrayBuilder(size_t capacity) {
     return hp;
 }
 
-// Returns an array holding the HPointers in `elements`, in order, with element kind boxed. The values must
-// be current on entry; they are copied into a rooted buffer before the allocation. A GC point.
+/// Returns an array of the boxed values in `elements`, in order. A GC point. It roots a copy of the values, so those
+/// in `elements` itself are stale afterwards. There must be at most `UINT32_MAX` of them, which is not checked.
 inline HPointer arrayFromPointers(const std::vector<HPointer>& elements) {
     size_t capacity = elements.size();
     size_t total_size = sizeof(ElmArray) + capacity * sizeof(Unboxable);
     total_size = (total_size + 7) & ~7;
 
-    // eco_alloc_with_roots roots at most 64 slots, so the copy is rooted with one all-ones record instead.
+    // `eco_alloc_with_roots` takes at most 64 roots, so the copy is rooted here instead.
     std::vector<HPointer> rooted = elements;
     Elm::StackRootRangeGuard guard(rooted.data(), rooted.size(), ~uint64_t{0});
 
@@ -1742,7 +1750,8 @@ inline HPointer arrayFromPointers(const std::vector<HPointer>& elements) {
     return Allocator::instance().wrap(arr);
 }
 
-// Returns an array holding the Ints in `elements`, in order, with element kind Int. A GC point.
+/// Returns an array of the raw Ints in `elements`, in order. A GC point. There must be at most `UINT32_MAX` of them,
+/// which is not checked.
 inline HPointer arrayFromInts(const std::vector<i64>& elements) {
     size_t capacity = elements.size();
     size_t total_size = sizeof(ElmArray) + capacity * sizeof(Unboxable);
@@ -1760,29 +1769,31 @@ inline HPointer arrayFromInts(const std::vector<i64>& elements) {
     return Allocator::instance().wrap(arr);
 }
 
-// Returns the number of elements in the array object `arr`.
+/// Returns the number of elements in use in the array object `arr`.
 inline size_t arrayLength(void* arr) {
     ElmArray* a = static_cast<ElmArray*>(arr);
     return a->length;
 }
 
-// Returns the number of elements the array object `arr` has room for.
+/// Returns the number of elements that the array object `arr` has room for.
 inline size_t arrayCapacity(void* arr) {
     ElmArray* a = static_cast<ElmArray*>(arr);
     return a->header.size;
 }
 
-// Appends `value` to the array object `arr` and returns true, or returns false if the array is full.
-//
-// All of an array's elements have one slot kind. The first push sets it, to boxed when `is_boxed` is true
-// and to Int when it is false; later pushes must agree, and nothing checks that they do. The caller keeps
-// HEAP_046 (a boxed Int, Float or Char never goes into a kind-0 array); `arrayPushConverted` does it for a
-// caller whose values may arrive boxed. `arr` must be a builder or must not yet have survived a
-// collection; only builds with the P1 census check. Does not allocate.
+/// Appends `value` to the array object `arr` and returns true, or returns false and changes nothing if the array is
+/// full.
+///
+/// All the elements of an array have one slot kind. The first push sets it, to boxed if `is_boxed` is true and
+/// otherwise to Int. A later push must agree with it, which is not checked. A boxed Int, Float or Char must not be
+/// stored in a boxed array. This function does not check that; `arrayPushConverted` unboxes one.
+///
+/// `arr` must be a builder or must not have survived a collection. Only a build with the write census (P1Census.hpp)
+/// can detect a breach.
 inline bool arrayPush(void* arr, Unboxable value, bool is_boxed) {
     ElmArray* a = static_cast<ElmArray*>(arr);
     if (a->length >= a->header.size) {
-        return false;  // At capacity
+        return false;
     }
 #if P1_CENSUS_COMPILED
     p1::noteWrite(arr, "arrayPush");
@@ -1801,8 +1812,7 @@ inline bool arrayPush(void* arr, Unboxable value, bool is_boxed) {
     return true;
 }
 
-// Appends `value`, of slot kind `kind` (low 2 bits used), as `arrayPush` does: the first push sets the
-// array's kind and later pushes must agree, unchecked; the caller keeps HEAP_046.
+/// Appends `value`, whose slot kind is the low 2 bits of `kind`, as `arrayPush` does and under the same rules.
 inline bool arrayPushKind(void* arr, Unboxable value, u8 kind) {
     ElmArray* a = static_cast<ElmArray*>(arr);
     if (a->length >= a->header.size) return false;
@@ -1821,21 +1831,22 @@ inline bool arrayPushKind(void* arr, Unboxable value, u8 kind) {
     return true;
 }
 
-// Returns element `index` of the array object `arr`. `index` must be less than the length; nothing
-// checks.
+/// Returns element `index` of the array object `arr`; `arrayElementKind` says which member is live. `index` must be
+/// less than the length, which is not checked.
 inline Unboxable arrayGet(void* arr, size_t index) {
     ElmArray* a = static_cast<ElmArray*>(arr);
     return a->elements[index];
 }
 
-// Returns whether the elements of the array object `arr` are unboxed, that is, whether its one element
-// kind is not boxed.
+/// Returns whether the elements of the array object `arr` are raw Ints, Floats or Chars. For an array that has never
+/// had an element this is normally false, and says nothing about later ones.
 inline bool arrayIsUnboxed(void* arr) {
     ElmArray* a = static_cast<ElmArray*>(arr);
     return (a->header.unboxed & 0x3) != 0;
 }
 
-// Returns the slot kind of every element of the array object `arr`.
+/// Returns the slot kind that every element of the array object `arr` has. For an array that has never had an element
+/// it is normally 0.
 inline u32 arrayElementKind(void* arr) {
     ElmArray* a = static_cast<ElmArray*>(arr);
     return a->header.unboxed & 0x3;
@@ -1845,12 +1856,16 @@ inline u32 arrayElementKind(void* arr) {
 // Closure Allocation
 // ============================================================================
 
-// Allocates a closure over the kernel evaluator `evaluator` with room for `max_values` arguments and
-// none yet captured. Aborts if `max_values` exceeds `CLOSURE_MAX_ARITY`. A GC point.
-//
-// `result_kind` is the slot kind `evaluator` returns (low 2 bits used), kept in the closure so that code
-// calling it reads the result correctly. The closure's descriptor comes from `ecoDescForKernelEvaluator`.
-// Arguments are added with `closureCapture` before the closure survives a collection.
+/// Allocates a closure over `evaluator`, a function that takes `max_values` arguments, with no argument applied yet.
+/// A GC point. Aborts if `max_values` is above `CLOSURE_MAX_ARITY`.
+///
+/// The low 2 bits of `result_kind` say what `evaluator` returns: 0 an `HPointer` word, 1 an Int, 2 a Float, 3 a Char.
+/// It must be right, because a caller calls `evaluator` through a function type chosen by it. `evaluator` must not be
+/// null if the closure is ever called.
+///
+/// Every parameter starts as boxed, and is then passed to `evaluator` as an `HPointer` word. `closureCapture` applies
+/// the first arguments and `setClosureParamKind` makes a later parameter raw. Their comments say until when they may
+/// be used.
 inline HPointer allocClosureK(EvalFunction evaluator, u32 max_values,
                                u8 result_kind) {
     if (max_values > CLOSURE_MAX_ARITY) {
@@ -1858,11 +1873,10 @@ inline HPointer allocClosureK(EvalFunction evaluator, u32 max_values,
                      max_values, CLOSURE_MAX_ARITY);
         std::abort();
     }
-    // max_values value slots, then K extension kind words (HEAP_078).
+    // The extension kind words follow the value slots.
     const u32 K = extWords(max_values, CLOSURE_HDR_SLOTS);
     size_t total_size = sizeof(Closure) + (static_cast<size_t>(max_values) + K) * sizeof(Unboxable);
 
-    // Nothing to root: the arguments come later, and the evaluator is not a heap value.
     Closure* cl = static_cast<Closure*>(
         eco_alloc_with_roots(Tag_Closure, total_size, nullptr, 0, 0));
     cl->header.size = max_values + K;
@@ -1871,7 +1885,7 @@ inline HPointer allocClosureK(EvalFunction evaluator, u32 max_values,
     cl->result_kind = result_kind & 0x3;
     cl->unboxed = 0;
     cl->evaluator = ecoDescForKernelEvaluator(evaluator, max_values, result_kind);
-    // closureCapture never writes an extension word, so every slot past the own bitmap is boxed (HEAP_077).
+    // Zero means boxed. `closureCapture` never writes these words.
     u64* ext = reinterpret_cast<u64*>(&cl->values[max_values]);
     for (u32 j = 0; j < K; ++j) ext[j] = 0;
 #if ECO_HEAP_VALIDATE
@@ -1881,17 +1895,22 @@ inline HPointer allocClosureK(EvalFunction evaluator, u32 max_values,
     return Allocator::instance().wrap(cl);
 }
 
-// Allocates a closure as `allocClosureK` does, for an evaluator that returns a boxed value. A GC point.
+/// Allocates a closure as `allocClosureK` does, for an `evaluator` that returns an `HPointer` word. A GC point.
 inline HPointer allocClosure(EvalFunction evaluator, u32 max_values) {
     return allocClosureK(evaluator, max_values, /*result_kind=*/0);
 }
 
-// Sets the kind of the parameter at `slot` of the closure object `closure`, a slot no argument fills yet, so that
-// a raw Int, Float or Char given there is passed to the evaluator raw instead of boxed
-// (plans/primitive-boxing-zero.md §3.1). A runtime-built closure starts with every parameter boxed
-// (`allocClosureK`); `closureCapture` sets only the bits of the slot it fills, so a kind set here for a later slot
-// stays. `slot` must be at or past `n_values`, below `max_values` and below `CLOSURE_HDR_SLOTS` (20), or this aborts,
-// in every build. `closure` must not yet have survived a collection, as for `closureCapture`. Does not allocate.
+/// Sets the slot kind, 0 to 3, of the parameter at `slot` of the closure object `closure`, which has no argument
+/// there yet. An Int, Float or Char applied there later then reaches the evaluator raw, so the evaluator must expect
+/// it. Without this it would have to be boxed, which aborts wherever `allocInt` does.
+///
+/// Aborts, in every build, if the slot has an argument already, or is not below `max_values` and below
+/// `CLOSURE_HDR_SLOTS`, or if `kind` is above 3. An argument that `closureCapture` puts in the slot afterwards must
+/// be of the kind set here. A boxed one does not reset it, so the collector would not follow the reference.
+/// `ECO_HEAP_VALIDATE` builds abort at the capture.
+///
+/// `closure` must be a builder or must not have survived a collection. Only a build with the write census can detect
+/// a breach.
 inline void setClosureParamKind(void* closure, u32 slot, u8 kind) {
     Closure* cl = static_cast<Closure*>(closure);
     if (slot < cl->n_values || slot >= cl->max_values || slot >= CLOSURE_HDR_SLOTS || kind > 3) {
@@ -1905,13 +1924,15 @@ inline void setClosureParamKind(void* closure, u32 slot, u8 kind) {
     cl->unboxed = bitmapSetKind(cl->unboxed, slot, static_cast<u64>(kind));
 }
 
-// Appends `value`, of kind `kind`, as the next argument of the closure object `closure` and returns
-// true, or returns false if the closure already holds `max_values` arguments.
-//
-// Only the first `CLOSURE_HDR_SLOTS` (20) slots have kinds in the closure's own bitmap, and this never
-// writes an extension kind word, so a capture of any kind but boxed at slot 20 or beyond aborts, in
-// every build. `closure` must not yet have survived a collection, or must be a builder; only builds with
-// the P1 census check. Does not allocate.
+/// Applies `value`, of kind `kind`, as the next argument of the closure object `closure` and returns true, or returns
+/// false and changes nothing if it has `max_values` arguments already.
+///
+/// An Int, Float or Char aborts, in every build, at a slot not below `CLOSURE_HDR_SLOTS`, because this function
+/// records kinds only for the slots before that. `kind` must be the kind in which the evaluator expects the argument,
+/// which is not checked.
+///
+/// `closure` must be a builder or must not have survived a collection. Only a build with the write census can detect
+/// a breach.
 inline bool closureCapture(void* closure, Unboxable value, ParamKind kind) {
     Closure* cl = static_cast<Closure*>(closure);
     if (cl->n_values >= cl->max_values) {
@@ -1925,7 +1946,7 @@ inline bool closureCapture(void* closure, Unboxable value, ParamKind kind) {
 
     size_t idx = cl->n_values;
     if (kind != PK_Boxed && idx >= CLOSURE_HDR_SLOTS) {
-        // The slot would read as boxed and be traced as a pointer.
+        // The slot would read as boxed, and the collector would follow the number as a reference.
         std::fprintf(stderr, "[eco] FATAL: closureCapture of a typed value at slot %zu "
                              "(inline kinds cover %u)\n", idx, CLOSURE_HDR_SLOTS);
         std::abort();
@@ -1939,7 +1960,7 @@ inline bool closureCapture(void* closure, Unboxable value, ParamKind kind) {
     cl->n_values++;
 
 #if ECO_HEAP_VALIDATE
-    // The kind just stored must read back as `kind`.
+    // This fails for a boxed value in a slot that `setClosureParamKind` had made raw.
     {
         u64 stored = closureSlotKind(cl, static_cast<u32>(idx));
         u64 expected = (kind == PK_Boxed) ? 0ULL : static_cast<u64>(kind);
@@ -1959,14 +1980,15 @@ inline bool closureCapture(void* closure, Unboxable value, ParamKind kind) {
     return true;
 }
 
-// Appends `value` as `closureCapture` does, with kind boxed when `is_boxed` is true and Int when it is
-// false.
+/// Applies `value` as the overload above does, as a boxed value if `is_boxed` is true and otherwise as an Int.
 inline bool closureCapture(void* closure, Unboxable value, bool is_boxed) {
     return closureCapture(closure, value, is_boxed ? PK_Boxed : PK_Int);
 }
 
-// Returns the slot `v`, of slot kind `kind`, as an HPointer: `v.p` itself for kind 0 (or any kind above
-// 3), or a new boxed Int, Float or Char for kinds 1 to 3, which makes it a GC point.
+/// Returns `v`, whose slot kind is `kind`, as an `HPointer`. A boxed value is returned as it is.
+///
+/// For an Int, Float or Char it makes a boxed one, which is a GC point, and which aborts wherever `allocInt` does. So
+/// by default a program can call this only with boxed values. A `kind` above 3 is taken as boxed.
 inline HPointer boxElement(Unboxable v, u32 kind) {
     switch (kind) {
         case 1: return allocInt(v.i);
@@ -1976,10 +1998,10 @@ inline HPointer boxElement(Unboxable v, u32 kind) {
     }
 }
 
-// The slot kind a JsArray stores the value `v` in when it arrives with kind `srcKind` (0 a boxed word,
-// 1 to 3 a raw Int, Float or Char): `srcKind` itself for a raw value; for a boxed word, 1, 2 or 3 when
-// it names a boxed Int, Float or Char, and 0 otherwise. HEAP_046: a JsArray holding primitives is of
-// their primitive kind, so the first element of an array binds its kind by this. Does not allocate.
+/// Returns the slot kind in which an array or list must store `v`, which has the slot kind `srcKind`.
+///
+/// A raw value keeps its kind. For a boxed Int, Float or Char it is the kind of the raw value, 1, 2 or 3, and for any
+/// other boxed value 0. `v` must not be the null word if it is boxed.
 inline u8 arrayKindOf(Unboxable v, u8 srcKind) {
     if (srcKind != 0) return srcKind & 0x3;
     void* obj = resolveOrNull(v.p);
@@ -1992,10 +2014,11 @@ inline u8 arrayKindOf(Unboxable v, u8 srcKind) {
     }
 }
 
-// Returns `v`, which has kind `srcKind`, as a slot of kind `dstKind` (HEAP_046): unchanged when the kinds
-// agree, and a boxed Int, Float or Char unboxed into a primitive slot. A raw value never goes into a
-// boxed slot and a word that is not the matching boxed primitive never into a primitive slot; both are
-// asserted. A Char slot is zero-extended. Does not allocate.
+/// Returns `v`, which has the slot kind `srcKind`, as a value of the slot kind `dstKind`.
+///
+/// If the kinds are equal, it is `v` itself, even when `v` is a boxed Int, Float or Char. Otherwise `v` must be a
+/// boxed Int, Float or Char of the kind `dstKind`, and the result is its raw value. Assertions check that. In a build
+/// without them, the result for any other value is undefined.
 inline Unboxable convertToKind(Unboxable v, u8 srcKind, u8 dstKind) {
     srcKind &= 0x3;
     dstKind &= 0x3;
@@ -2019,27 +2042,31 @@ inline Unboxable convertToKind(Unboxable v, u8 srcKind, u8 dstKind) {
     }
 }
 
-// Appends `v`, which has kind `srcKind`, to the array object `arr` as `arrayPushKind` does, keeping
-// HEAP_046: the first element binds the array's kind (`arrayKindOf`), and every element is converted to
-// that kind (`convertToKind`). Returns false, storing nothing, when the array is full. Does not allocate.
+/// Appends `v`, which has the slot kind `srcKind`, to the array object `arr`, unboxing a boxed Int, Float or Char.
+/// Returns true, or returns false and stores nothing if the array is full.
+///
+/// The first element sets the array's slot kind, as `arrayKindOf` gives it. Later ones are converted to that kind, so
+/// they must be of the same Elm type (`convertToKind`). `arr` must be a builder or must not have survived a
+/// collection, as for `arrayPush`.
 inline bool arrayPushConverted(void* arr, Unboxable v, u8 srcKind) {
     ElmArray* a = static_cast<ElmArray*>(arr);
     u8 kind = (a->length == 0) ? arrayKindOf(v, srcKind) : static_cast<u8>(a->header.unboxed & 0x3);
     return arrayPushKind(arr, convertToKind(v, srcKind, kind), kind);
 }
 
-// Returns `v :: tail` for `v`, a boxed word that a producer polymorphic in its element received (G1,
-// HEAP_046): a boxed Int, Float or Char is stored raw with its primitive's slot kind (`arrayKindOf`),
-// anything else boxed. Costs one header load; used only where the element may be a primitive, never
-// where it is known boxed. `tail` and a boxed `v` are rooted across the allocation. A GC point.
+/// Returns the list `v :: tail`, where `v` is a boxed value of any type. A GC point.
+///
+/// A boxed Int, Float or Char is stored raw, as a list must hold it, and anything else as it is. It is for code that
+/// does not know the element's type. Where the element is known not to be one of those three, `cons` does the same
+/// without reading its header.
 inline HPointer consConverted(Unboxable v, HPointer tail ECO_G1_SITE_PARAM) {
     const u8 kind = arrayKindOf(v, 0);
     return cons(convertToKind(v, 0, kind), tail, kind ECO_G1_SITE);
 }
 
-// Under ECO_HEAP_VALIDATE, asserts that the array object `arr` keeps HEAP_046: a non-empty kind-0 array
-// holds no boxed Int, Float or Char. Every element is checked; `where` names the caller in the message.
-// A no-op otherwise. Does not allocate.
+/// Aborts, in `ECO_HEAP_VALIDATE` builds, if the array object `arr` has slot kind 0 and holds a boxed Int, Float or
+/// Char. The message names `where`, which must not be null. Every element is read. A `G1SyntheticHeapScope` does not
+/// turn this check off. Does nothing in other builds.
 inline void validateArrayKind([[maybe_unused]] const void* arr, [[maybe_unused]] const char* where) {
 #if ECO_HEAP_VALIDATE
     const ElmArray* a = static_cast<const ElmArray*>(arr);
@@ -2058,9 +2085,7 @@ inline void validateArrayKind([[maybe_unused]] const void* arr, [[maybe_unused]]
 // Task / Process / StackFrame Allocation
 // ============================================================================
 
-/**
- * The constructor index of a Task object.
- */
+/// The constructor of an Elm Task, stored in `Task::ctor`. It says which other fields of the `Task` are in use.
 enum TaskCtor : u16 {
     Task_Succeed  = 0,
     Task_Fail     = 1,
@@ -2070,28 +2095,28 @@ enum TaskCtor : u16 {
     Task_Receive  = 5,
 };
 
-// The constructor index of a stack frame, the Custom that `stackFrame` builds.
+/// The constructor index of a stack frame of an Elm process, the `Custom` that `stackFrame` makes. It is one of the
+/// reserved tags that `CTOR_RESERVED_MIN` lists.
 static constexpr u16 CTOR_StackFrame = 0xFFFE;
-// The constructor index of an effect router.
+/// The constructor index of an effect router, the `Custom` that an effect manager is given to send messages through.
+/// It is another of the reserved tags.
 static constexpr u16 CTOR_Router     = 0xFFFC;
-// The reserved constructor tags (Heap.hpp, next to `CONSTANT_TAG`) are pairwise distinct. 0xFFFF is
-// `CTOR_DICT_RBNODE` in elm-kernel.
+// 0xFFFF is `CTOR_DICT_RBNODE`, which elm-kernel defines.
 static_assert(CTOR_Router != CONSTANT_TAG && CTOR_StackFrame != CONSTANT_TAG,
               "a runtime constructor tag equals CONSTANT_TAG");
 static_assert(CTOR_Router != CTOR_StackFrame && CTOR_Router != 0xFFFF && CTOR_StackFrame != 0xFFFF,
               "two reserved constructor tags are equal");
 
-/**
- * The constructor index of a node of an effect bag.
- */
+/// The constructor of a node of an effect bag, the tree of commands or subscriptions that a program returns. A node
+/// is a `Custom`.
 enum FxBagTag : u16 {
     Fx_Leaf = 0,
     Fx_Node = 1,
     Fx_Map  = 2,
 };
 
-// Returns a Task with constructor `ctor` whose four fields `value`, `callback`, `kill` and `innerTask`
-// are all HPointers, rooted across the allocation. Its id is 0. A GC point.
+/// Returns a new Task with the constructor `ctor`, a `TaskCtor`, and these four fields, all boxed. A GC point. A
+/// field that the constructor does not use must still hold a valid word, such as `listNil()`.
 inline HPointer allocTask(u16 ctor, HPointer value, HPointer callback,
                           HPointer kill, HPointer innerTask) {
     size_t total_size = (sizeof(Task) + 7) & ~7;
@@ -2113,13 +2138,15 @@ inline HPointer allocTask(u16 ctor, HPointer value, HPointer callback,
     return Allocator::instance().wrap(t);
 }
 
-// Returns a Task as `allocTask` does, except that `value` is unboxed, of slot kind `valueKind` (low 2
-// bits used; 0 would mark it boxed although it is not rooted). A GC point.
+/// Returns a new Task as `allocTask` does, with a raw `value` whose slot kind is `valueKind`. A GC point.
+///
+/// `valueKind` must be 1, 2 or 3, which is not checked. With 0 the value would be recorded as boxed although nothing
+/// here roots it.
 inline HPointer allocTaskUnboxed(u16 ctor, Unboxable value, u8 valueKind,
                                  HPointer callback, HPointer kill,
                                  HPointer innerTask) {
     size_t total_size = (sizeof(Task) + 7) & ~7;
-    // Slot 0 holds the unboxed value, so mask bit 0 is clear.
+    // Slot 0 holds the raw value, so bit 0 of the mask is clear.
     uint64_t roots[4];
     std::memcpy(&roots[0], &value, 8);
     std::memcpy(&roots[1], &callback, 8);
@@ -2138,8 +2165,7 @@ inline HPointer allocTaskUnboxed(u16 ctor, Unboxable value, u8 valueKind,
     return Allocator::instance().wrap(t);
 }
 
-// Returns a Process with id `id` and the HPointer fields `root`, `stack` and `mailbox`, rooted across the
-// allocation. A GC point.
+/// Returns a new `Process` with the identifier `id` and these three fields. A GC point.
 inline HPointer allocProcess(u64 id, HPointer root, HPointer stack, HPointer mailbox) {
     size_t total_size = (sizeof(Process) + 7) & ~7;
     uint64_t roots[3];
@@ -2155,35 +2181,34 @@ inline HPointer allocProcess(u64 id, HPointer root, HPointer stack, HPointer mai
     return Allocator::instance().wrap(p);
 }
 
-// Returns a stack frame, a Custom with constructor `CTOR_StackFrame` and fields `expectedTag` (an Int),
-// `callback` and `rest`, the two HPointers rooted across the allocation. A GC point.
+/// Returns a stack frame of an Elm process: a `Custom` whose fields are `expectedTag` as a raw Int, `callback`, and
+/// `rest`, the frame below it. A GC point.
 inline HPointer stackFrame(u64 expectedTag, HPointer callback, HPointer rest) {
     std::vector<Unboxable> fields(3);
     fields[0].i = static_cast<i64>(expectedTag);
     fields[1].p = callback;
     fields[2].p = rest;
-    return custom(CTOR_StackFrame, fields, 0x1);  // Field 0 is kind 1 (Int); the others are boxed.
+    return custom(CTOR_StackFrame, fields, 0x1);  // Field 0 is an Int; the others are boxed.
 }
 
 // ============================================================================
 // Type Checking Helpers
 // ============================================================================
+//
+// `obj` is the address of a heap object in each of these. It must not be null, except where a comment allows it.
 
-// Returns the tag of the heap object `obj`.
+/// Returns the tag of `obj`.
 inline Tag getTag(void* obj) {
     Header* hdr = static_cast<Header*>(obj);
     return static_cast<Tag>(hdr->tag);
 }
 
-// Returns whether the heap object `obj` is a cons cell. A chunk view, the other kind of list node, is
-// not.
+/// Returns whether `obj` is a list cell. It is false for a chunk view, the other kind of list node.
 inline bool isCons(void* obj) {
     return getTag(obj) == Tag_Cons;
 }
 
-// Returns whether the heap object `obj` is a String in any of its six forms: `Tag_String`,
-// `Tag_StringSlice`, `Tag_StringRope`, `Tag_LargeStringHeader`, `Tag_StringUtf8View` or
-// `Tag_StringUtf8Leaf`.
+/// Returns whether `obj` is a String, in any of the six forms.
 inline bool isString(void* obj) {
     Tag t = getTag(obj);
     return t == Tag_String || t == Tag_StringSlice || t == Tag_StringRope ||
@@ -2191,36 +2216,31 @@ inline bool isString(void* obj) {
            t == Tag_StringUtf8View || t == Tag_StringUtf8Leaf;
 }
 
-// Returns whether `obj` is a String object of length 0. No helper allocates one, since `""` is the Empty
-// constant (HEAP_071), but the equality and ordering code treats one as equal to `""` and uses this to
-// find it. Returns false for null.
+/// Returns whether `obj` is a String of length 0, or false if `obj` is null. No such object should exist, because
+/// `""` is a constant, but a comparison of Strings can use this to treat one as equal to `""`.
 inline bool isZeroLengthString(void* obj) {
     return obj && isString(obj) && static_cast<Header*>(obj)->size == 0;
 }
 
-// Returns whether the heap object `obj` is a `Tag_String` leaf, whose UTF-16 units are inside the object.
-// A large String is not; `stringData` and `flatStringView` read either.
+/// Returns whether `obj` is a `Tag_String` leaf, which holds its UTF-16 units itself. It is false for a large String
+/// and for a UTF-8 leaf.
 inline bool isStringLeaf(void* obj) {
     return getTag(obj) == Tag_String;
 }
 
 
-/**
- * The bytes of a Bytes value, as a pointer and a length, whatever form the value has.
- *
- * A view does not own its bytes. For a large buffer, or a slice of one, `data` points into the pinned
- * body and stays valid while the value is reachable. Otherwise it points into a heap object and is stale
- * after the next allocation on this thread, which may move it. A null `data` with length 0 is the empty
- * Bytes.
- */
+/// The bytes of a Bytes value: the address of the first, and their number.
+///
+/// It does not own the bytes. For a large value, or a slice of one, `data` is in the body, and stays good while the
+/// value is reachable. Otherwise it is in a heap object and is stale after a GC point. For the empty Bytes `data` is
+/// null and `length` is 0.
 struct ByteBufferView {
     const u8* data;
     size_t length;
 };
 
-// Returns a view of the bytes of `obj`, which must be a `Tag_ByteBuffer` or a `Tag_LargeByteHeader`; a
-// slice is asserted against and is read with `byteBufferView`. The length is always the outer object's
-// `header.size`.
+/// Returns a view of the bytes of `obj`, which must be a `Tag_ByteBuffer` or a `Tag_LargeByteHeader` and not null. A
+/// slice fails an assertion; `byteBufferView` takes one. No other wrong type is noticed.
 inline ByteBufferView flatBytesView(void* obj) {
     Header* hdr = static_cast<Header*>(obj);
     assert(hdr->tag != Tag_ByteBufferSlice &&
@@ -2232,38 +2252,42 @@ inline ByteBufferView flatBytesView(void* obj) {
     return ByteBufferView{bb->bytes, bb->header.size};
 }
 
-// Returns a view of the bytes of the Bytes object `obj`, in any of its three forms, or an empty view for
-// null.
+/// Returns a view of the bytes of the Bytes object `obj`, which may have any of the three Bytes forms, or an empty
+/// view if `obj` is null. The type is not checked.
 inline ByteBufferView byteBufferView(void* obj) {
     if (!obj) return ByteBufferView{nullptr, 0};
     Header* hdr = static_cast<Header*>(obj);
     if (hdr->tag == Tag_ByteBufferSlice) {
         ElmByteBufferSlice* slc = static_cast<ElmByteBufferSlice*>(obj);
         void* base = Allocator::resolveFast(slc->base);
-        // A slice made by `makeByteBufferSlice` never has a slice as its base.
+        // The base of a slice is never itself a slice.
         return ByteBufferView{flatBytesView(base).data + slc->offset, slc->header.size};
     }
     return flatBytesView(obj);
 }
 
-// Returns the object the Bytes value `hp` names, or null when `hp` is a constant, which for a Bytes value
-// means the empty Bytes. `Allocator::resolve` must not be given a constant. `byteBufferView`,
-// `byteBufferLength` and `byteBufferData` read null as the empty Bytes.
+/// Returns the address of the object that the Bytes value `hp` refers to, or null if it is the empty Bytes, which has
+/// no object. `byteBufferView`, `byteBufferData` and `byteBufferLength` accept that null.
+///
+/// It does what `resolveOrNull` does, so null is the answer for any constant, and the address is stale after a GC
+/// point.
 inline void* resolveBytesOrNull(HPointer hp) {
     if (hp.ptr_ind != 0) return nullptr;
     return Allocator::resolveFast(hp);
 }
 
-// The length in bytes below which `makeByteBufferSlice` copies the bytes rather than make a slice.
+/// The least length in bytes for which `makeByteBufferSlice` makes a slice. A shorter range is copied.
 static constexpr size_t MAKE_BYTEBUFFER_SLICE_MIN_LEN = 32;
 
-// Returns the `length` bytes of the Bytes value `base` starting at `offset`, or the empty Bytes when
-// `length` is 0. The range must lie within `base`; nothing checks.
-//
-// Below `MAKE_BYTEBUFFER_SLICE_MIN_LEN` bytes the result is a copy. Otherwise it is a slice, an object
-// that refers to the bytes of its base. When `base` is itself a slice, the new slice refers to that
-// slice's base instead, so a slice's base is never a slice. `base` is rooted across the allocation, and
-// the bytes of a copy are read before it. A GC point.
+/// Returns the `length` bytes of the Bytes value `base` that start at `offset`, or the empty Bytes if `length` is 0.
+/// A GC point unless `length` is 0.
+///
+/// From `MAKE_BYTEBUFFER_SLICE_MIN_LEN` bytes on, the result is a slice, which shares the bytes of `base` and keeps
+/// them alive. A shorter one is a copy. A slice of a slice refers to the base of the first, so the base of a slice is
+/// never itself a slice.
+///
+/// Unless `length` is 0, `base` must refer to a Bytes object, not be the empty Bytes. Nothing checks that in a build
+/// without assertions. The range must lie within `base`, which is not checked.
 inline HPointer makeByteBufferSlice(HPointer base, u32 offset, u32 length) {
     auto& allocator = Allocator::instance();
     if (length == 0) return emptyBytes();
@@ -2276,8 +2300,7 @@ inline HPointer makeByteBufferSlice(HPointer base, u32 offset, u32 length) {
         offset += inner->offset;
     }
 
-    // The bytes are copied to the C++ stack first because allocByteBuffer copies only after it allocates,
-    // and the source is not rooted (Pattern 3).
+    // The bytes go by way of the C++ stack, because `allocByteBuffer` reads its source only after it allocates.
     if (length < MAKE_BYTEBUFFER_SLICE_MIN_LEN) {
         void* obj = Allocator::resolveFast(base);
         const u8* src = flatBytesView(obj).data;
@@ -2301,19 +2324,16 @@ inline HPointer makeByteBufferSlice(HPointer base, u32 offset, u32 length) {
     return allocator.wrap(slc);
 }
 
-/**
- * The UTF-16 units of a String held in one piece, as a pointer and a length.
- *
- * A view does not own its units. For a large String `chars` points into the pinned body; for a leaf it
- * points into the object and is stale after the next allocation on this thread, which may move it.
- */
+/// The units of a String that holds them as one run of UTF-16: the address of the first, and their number.
+///
+/// It does not own the units. For a large String `chars` is in the body, and stays good while the String is
+/// reachable. For a leaf it is in the object and is stale after a GC point.
 struct U16View {
     const u16* chars;
     u32 length;
 };
-// Returns a view of the units of `obj`, which must be a `Tag_String` leaf or a `Tag_LargeStringHeader`
-// (asserted); slices, ropes and the UTF-8 forms are read through `StringOps`. The length is always the
-// outer object's `header.size`.
+/// Returns a view of the units of `obj`, which must be a `Tag_String` leaf or a `Tag_LargeStringHeader` (asserted)
+/// and not null. The other String forms are read through `StringOps`.
 inline U16View flatStringView(void* obj) {
     Header* hdr = static_cast<Header*>(obj);
     assert((hdr->tag == Tag_String || hdr->tag == Tag_LargeStringHeader) &&
@@ -2321,64 +2341,63 @@ inline U16View flatStringView(void* obj) {
     return U16View{flatStringChars(obj), hdr->size};
 }
 
-// Returns whether the heap object `obj` is a Bytes value in any of its three forms: `Tag_ByteBuffer`,
-// `Tag_LargeByteHeader` or `Tag_ByteBufferSlice`.
+/// Returns whether `obj` is a Bytes value, in any of the three forms.
 inline bool isByteBuffer(void* obj) {
     Tag t = getTag(obj);
     return t == Tag_ByteBuffer || t == Tag_LargeByteHeader ||
            t == Tag_ByteBufferSlice;
 }
 
-// Returns whether the heap object `obj` is a Bytes slice.
+/// Returns whether `obj` is a slice of a Bytes value.
 inline bool isByteBufferSlice(void* obj) {
     return getTag(obj) == Tag_ByteBufferSlice;
 }
 
-// Returns whether the heap object `obj` is an array.
+/// Returns whether `obj` is an array.
 inline bool isArray(void* obj) {
     return getTag(obj) == Tag_Array;
 }
 
 // ============================================================================
-// Tensor Allocation (HEAP_099)
+// Tensor Allocation
 // ============================================================================
 
-// Reports a tensor of `n` elements, more than `kTensorMaxElements`, and aborts. Kernels check shapes first
-// and fail in Elm terms; this and `tensorShapeInvalid` are the backstops of `allocTensorBlank`.
+/// Prints that a tensor of `n` elements is over the limit, `kTensorMaxElements`, and aborts.
 [[noreturn]] inline void tensorTooLarge(long long n) {
     std::fprintf(stderr, "[eco] FATAL: tensor of %lld elements exceeds the limit (HEAP_099)\n", n);
     std::fflush(stderr);
     std::abort();
 }
 
-// Reports an invalid tensor dtype, rank or dimension (`what`) of value `n`, and aborts.
+/// Prints that `n` is not a valid value for the part of a tensor's shape or type that `what` names, and aborts.
+/// `what` must not be null.
 [[noreturn]] inline void tensorShapeInvalid(const char* what, long long n) {
     std::fprintf(stderr, "[eco] FATAL: tensor %s %lld is invalid (HEAP_099)\n", what, n);
     std::fflush(stderr);
     std::abort();
 }
 
-/**
- * A new tensor whose elements are not written yet (HEAP_099).
- *
- * `hp` is the tensor, an HPointer the caller must root as any other. `obj` and `data` point into the
- * object and are valid until the next allocation on this thread (a small tensor lives in the nursery and
- * moves); the caller writes every element before anything else allocates, or re-resolves `hp` afterwards.
- */
+/// A new tensor whose elements are still to be written.
+///
+/// `hp` is the tensor. It is not rooted. `obj` is its address and `data` that of its first element, and both are
+/// stale after the next GC point. The caller must write every element before one, and before the tensor is read or
+/// Elm code can reach it.
 struct BlankTensor {
     HPointer hp;
     ElmTensor* obj;
     u8* data;
 };
 
-// Allocates a tensor of element type `dtype` (a `TensorDType`) and shape `dims[0, rank)`, with `dtype`,
-// `rank`, `dims`, `flags` and `reserved` written and the elements not. A GC point: the caller roots every
-// HPointer it holds across it. `dims` must not point into the collected heap. `header.size` is already
-// final (`initHeaderForTag`). The last word of the object is zeroed, so the padding after the last element
-// is 0 and a tensor's bytes are deterministic.
-//
-// Aborts (`tensorShapeInvalid`, `tensorTooLarge`) on an unknown dtype, a rank above `kTensorMaxRank`, a negative dimension,
-// or more than `kTensorMaxElements` elements (including an overflowing product).
+/// Allocates a tensor with elements of type `dtype`, a `TensorDType`, and the `rank` dimensions at `dims`, and leaves
+/// the elements unwritten. A GC point.
+///
+/// Aborts if `dtype` is not a `TensorDType`, if `rank` is above `kTensorMaxRank`, if a dimension is negative, or if
+/// there would be more than `kTensorMaxElements` elements. A kernel that wants to report such a shape to the program
+/// must check it first. `dims` may be null if `rank` is 0. It is read after the allocation, so it must not point into
+/// the collected heap.
+///
+/// The bytes that pad the elements to a multiple of 8 are 0, so tensors with the same type, shape and element bytes
+/// have the same bytes after the header.
 inline BlankTensor allocTensorBlank(u8 dtype, u32 rank, const i64* dims) {
     if (dtype > TDT_Bool) tensorShapeInvalid("dtype", dtype);
     if (rank > kTensorMaxRank) tensorShapeInvalid("rank", rank);
@@ -2390,7 +2409,7 @@ inline BlankTensor allocTensorBlank(u8 dtype, u32 rank, const i64* dims) {
     }
     if (empty) count = 0;
     for (u32 i = 0; i < rank && !empty; i++) {
-        // An overflowing product is reported as the first count past the limit.
+        // A product that overflows has no value to report, so the first count past the limit stands for it.
         if (__builtin_mul_overflow(count, dims[i], &count)) tensorTooLarge(kTensorMaxElements + 1);
         if (count > kTensorMaxElements) tensorTooLarge(count);
     }
@@ -2399,7 +2418,7 @@ inline BlankTensor allocTensorBlank(u8 dtype, u32 rank, const i64* dims) {
 
     ElmTensor* t = static_cast<ElmTensor*>(eco_alloc_with_roots(Tag_Tensor, bytes, nullptr, 0, 0));
     assert(t->header.tag == Tag_Tensor && t->header.size == words);
-    // zeroNewObject clears only the header word: zero the last word first (dims may overwrite it).
+    // Zeroes the padding. This comes first, because the last word can hold `dtype` or a dimension.
     std::memset(reinterpret_cast<char*>(t) + bytes - 8, 0, 8);
     t->dtype = dtype;
     t->rank = static_cast<u8>(rank);
@@ -2409,12 +2428,13 @@ inline BlankTensor allocTensorBlank(u8 dtype, u32 rank, const i64* dims) {
     return BlankTensor{Allocator::instance().wrap(t), t, tensorData(t)};
 }
 
-// Returns whether the heap object `obj` is a tensor.
+/// Returns whether `obj` is a tensor.
 inline bool isTensor(void* obj) {
     return getTag(obj) == Tag_Tensor;
 }
 
-// Returns the ElmTensor `v` refers to; `v` must be a tensor (asserted). Valid until the next allocation.
+/// Returns the address of the tensor that `v` refers to. `v` must refer to a tensor (asserted), and must not be a
+/// constant. The address is stale after a GC point.
 inline const ElmTensor* tensorOf(HPointer v) {
     void* obj = Allocator::resolveFast(v);
     assert(getTag(obj) == Tag_Tensor && "tensorOf: not a tensor (HEAP_099)");

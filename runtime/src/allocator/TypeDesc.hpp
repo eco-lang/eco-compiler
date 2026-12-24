@@ -1,56 +1,44 @@
-//===- TypeDesc.hpp - Per-type descriptors and their registration ----------===//
+// A type id is an index into the program's type graph (`TypeInfo.hpp`), so it is known only when all the types of a
+// program are, and adding one type can change the ids of others. Code compiled with ids in it would then have to be
+// compiled again. A type descriptor avoids this: it describes one type and refers to other types by address, never by
+// number. Code refers to a type by its descriptor, and reads the type's id out of the descriptor when it runs. This
+// header defines the layout of descriptors, and the registration that gives them their ids at startup.
 //
-// A type descriptor is the position-independent form of one entry of the type graph (TypeInfo.hpp): one
-// self-contained global per type, named by the type's stable key (`__eco_type_<A>_<B>`, CGEN_114), that refers
-// to the types it is built from by address, never by number. No compiled artifact then holds a dense type id or
-// a table position, so adding a type to a program changes no other type's descriptor and no function's code.
+// Each type has a key, a pair of numbers that the compiler computes from the type alone. The native lowering of
+// `eco.type_desc`, the MLIR operation that describes one type, emits one writable global per type, named
+// `__eco_type_<A>_<B>` after the two halves of its key. Registration accepts several copies of one type's descriptor,
+// and takes descriptors with equal keys to describe the same type.
 //
-// The runtime still wants the dense flat graph every reader uses (TypeGraph.hpp: the printers, Dynamic,
-// Json.Auto, ports, the embedding API). `eco_register_type_descs` builds it once at startup from the program's
-// root list (HEAP_109):
+// Code that reads type information, such as the printers, works on the type graph and not on descriptors. Registration
+// therefore does two things. It numbers the types and writes each type's id into its descriptors, and it builds the
+// type graph that those ids index. A graph built this way is read like one that was compiled into the program.
 //
-//   1. it closes the roots over child pointers;
-//   2. it merges descriptors with equal keys (two copies of one type, e.g. from two JIT objects); a different
-//      `shape_hash` under one key is fatal (an ODR clash);
-//   3. it numbers the distinct keys densely in ascending (key_a, key_b) order;
-//   4. it writes each number into `runtime_id`, word 0, of EVERY copy, so code that loads word 0 of any copy
-//      gets the same id;
-//   5. it builds the flat `EcoTypeGraph`, laid out exactly as the compiler's `eco.type_table` for the same types
-//      in the same order (`Compiler.GenerateMlir.TypeTable`, and `eco::lowerTypeDescsToTable` in the backend):
-//      per type in id order its fields, constructors and argument entries are appended, and strings are
-//      deduplicated by content in first-use order (the type's own field and constructor names, then its name);
-//   6. it publishes the graph with `tg::setGraph`.
+// The lowering, `lowerTypeDescs` in `EcoToLLVMGlobals.cpp`, repeats this layout by hand, so the two must be changed
+// together. The assertions below check only the C++ side. `EcoTypeDesc::version` lets the runtime refuse a descriptor
+// of another layout. The lowering puts a descriptor's arrays and names in the same global, after the `EcoTypeDesc`, but
+// registration only follows the pointers and does not depend on that.
 //
-// From then on nothing distinguishes the graph from one registered by `eco_register_type_graph`.
+// The meaning of `n`, `a`, `b` and `items` in an `EcoTypeDesc` depends on its kind. Registration ignores the members
+// marked `-`, and the length of `items` is `n_items`:
 //
-// Layout. The emitter (the native lowering of `eco.type_desc`) writes these structs as LLVM literal structs, so
-// the offsets below are an ABI between the two; the `static_assert`s pin the C++ side and `version` lets the
-// runtime reject a descriptor of another layout. Each descriptor is ONE global: its arrays and names live in
-// the same global after the header (the emitter's business; this header only follows pointers).
-//
-// The per-kind meaning of `n`, `a`, `b` and `items`:
-//
-//   kind         n                         a                              b                   items (n_items)
-//   Primitive    EcoPrimKind               -                              -                   -
-//   List         -                         elem: const EcoTypeDesc*       -                   -
-//   Tuple        arity                     EcoFieldDesc[n] (names null)   -                   -
-//   Record       field count               EcoFieldDesc[n], heap order    -                   const uint32_t[]:
-//                                                                                             slots in name order
-//   Custom,      constructor count         EcoCtorDesc[n], by tag         -                   const EcoTypeDesc*[]:
-//   Wrapper,                                                                                  type arguments
+//   kind         n                    a                                b                       items
+//   Primitive    an EcoPrimKind       -                                -                       -
+//   List         -                    const EcoTypeDesc*: element      -                       -
+//   Tuple        arity                EcoFieldDesc[n]                  -                       -
+//   Record       number of fields     EcoFieldDesc[n], in slot order   -                       const uint32_t[]: slot
+//                                                                                              indices in name order
+//   Custom,      number of            EcoCtorDesc[n], in ascending     -                       const EcoTypeDesc*[]:
+//   Wrapper,     constructors         tag order                                                type arguments
 //   Tagged
-//   Nullable     null word: bit 0 null-    field: const EcoTypeDesc*      const char*[2]:     as Custom
-//                cons, bits 1-10 index                                    {null, value} ctor
-//                (HEAP_085)                                               names
-//   Function     argument count            const EcoTypeDesc*[n]          result desc         -
-//   Polymorphic  EcoConstraintKind         -                              -                   -
+//   Nullable     the null word        const EcoTypeDesc*: the field    const char*[2]: names   as for Custom
+//   Function     number of arguments  const EcoTypeDesc*[n]            const EcoTypeDesc*:     -
+//                                                                      result
+//   Polymorphic  an EcoConstraintKind -                                -                       -
 //
-// `name` is the type's "Module.Name" for a custom-family type (the graph's `EcoTypeMeta::name_index`), or null.
-// `flags` carries the `kTypeOpaque` / `kTypeFunctionBearing` bits of `EcoTypeMeta::flags` and `kDescHasMeta`:
-// the registered graph has a metadata array iff some descriptor has `kDescHasMeta` (the compiler always sets
-// it; a descriptor without it gets the "no metadata" entry {none, 0, 0, no items}).
-//
-//===----------------------------------------------------------------------===//
+// The null word of a Nullable type is the value of its constructor without fields. Bits 0-10 of `n` describe it, and
+// registration copies them to bits 20-30 of `null_name` in the type's `EcoTypeInfo`, which `nullableNullWord` in
+// `Heap.hpp` decodes. The two names are those of the constructor without fields and of the constructor with the field,
+// in that order.
 
 #ifndef ECO_TYPE_DESC_H
 #define ECO_TYPE_DESC_H
@@ -62,41 +50,59 @@
 
 namespace Elm {
 
-/// `EcoTypeDesc::version` of this layout.
+/// The number of the layout defined here, which `EcoTypeDesc::version` must hold.
 constexpr uint8_t kTypeDescVersion = 1;
 
-/// `EcoTypeDesc::runtime_id` before registration.
+/// The value of `EcoTypeDesc::runtime_id` in a descriptor that has not been registered.
 constexpr uint32_t kTypeDescUnregistered = 0xFFFFFFFFu;
 
-/// `EcoTypeDesc::flags` bit: the descriptor carries metadata (`builtin`, `name`, the meta part of `flags`,
-/// `items`). The low bits are the `kType*` bits of `EcoTypeMeta::flags`.
+/// The bit of `EcoTypeDesc::flags` that says the descriptor carries metadata: `name`, `builtin`, `items` and the other
+/// bits of `flags`.
+///
+/// Without it, registration ignores those members. The graph gets metadata if at least one of its descriptors has this
+/// bit, and a type whose descriptor lacks it then gets an entry with no name, no items, `EcoBuiltin::None` and no
+/// flags. The native lowering always sets the bit.
 constexpr uint8_t kDescHasMeta = 0x80;
 
-/// A record field, a tuple element or a constructor field: its name (null for a tuple element) and its type.
+/// A field of a record, a field of a constructor or an element of a tuple.
 struct EcoFieldDesc {
+    /// Ends with a NUL. Ignored for a tuple element, where the lowering writes null. Elsewhere null reads as the empty
+    /// string.
     const char* name;
-    const struct EcoTypeDesc* type;
+    const struct EcoTypeDesc* type;  ///< Must not be null.
 };
 
 /// A constructor of a Custom, Wrapper or Tagged type.
 struct EcoCtorDesc {
-    uint32_t tag;          // `EcoCtorInfo::ctor_id`
-    uint32_t field_count;  // bit 31 set for a bare constructor of a Tagged type (HEAP_086), as in `EcoCtorInfo`
-    const char* name;
-    const EcoFieldDesc* fields;  // `field_count & 0x7FFFFFFF` entries
+    uint32_t tag;  ///< Becomes `EcoCtorInfo::ctor_id`.
+    /// The number of fields in bits 0-30. Bit 31 is set for a bare constructor of a Tagged type, as in
+    /// `EcoCtorInfo::field_count`.
+    uint32_t field_count;
+    const char* name;            ///< Ends with a NUL. Null reads as the empty string.
+    const EcoFieldDesc* fields;  ///< The fields in slot order. May be null if there are none.
 };
 
-/// One type (see the file comment). One writable global per type: `runtime_id` is written at registration.
+/// A type descriptor: one Elm type, described by its content and the addresses of other types' descriptors.
+///
+/// Registration writes `runtime_id` and changes nothing else. A type can have several descriptors, which are copies
+/// with the same key. The table in the file comment gives the meaning of `n`, `a`, `b` and `items` for each kind.
 struct EcoTypeDesc {
-    mutable uint32_t runtime_id;  // kTypeDescUnregistered in the image; the dense id once registered
-    uint8_t kind;                 // EcoTypeKind
-    uint8_t builtin;              // EcoBuiltin
-    uint8_t flags;                // kTypeOpaque | kTypeFunctionBearing | kDescHasMeta
-    uint8_t version;              // kTypeDescVersion
-    uint64_t key_a;               // the stable key: two independent 52-bit lanes; equal keys mean the same type
-    uint64_t key_b;
-    uint64_t shape_hash;          // hash of the descriptor's own content, children by key; equal under one key
-    const char* name;
+    /// The type's id in the graph built by the registration that last numbered this descriptor, or
+    /// `kTypeDescUnregistered` before that. It is mutable because registration receives the descriptors as `const`.
+    /// Compiled code reads it with a plain load at offset 0.
+    mutable uint32_t runtime_id;
+    uint8_t kind;     ///< An `EcoTypeKind`.
+    uint8_t builtin;  ///< An `EcoBuiltin`.
+    uint8_t flags;    ///< `kDescHasMeta`, and the bits of `EcoTypeMeta::flags`.
+    uint8_t version;  ///< Must be `kTypeDescVersion`.
+    /// The first half of the type's key. The compiler makes each half a separate 52-bit hash of the type. Descriptors
+    /// with equal keys are taken to describe the same type.
+    uint64_t key_a;
+    uint64_t key_b;       ///< The second half of the type's key.
+    /// A hash of the descriptor's content, in which other types count by their keys. The compiler computes it.
+    /// Registration compares it between copies of one type, to detect copies that differ.
+    uint64_t shape_hash;
+    const char* name;     ///< "Module.Name" for a Custom, Wrapper, Tagged or Nullable type; null if there is no name.
     uint32_t n;
     uint32_t n_items;
     const void* a;
@@ -104,6 +110,7 @@ struct EcoTypeDesc {
     const void* items;
 };
 
+// The layout is defined for 64-bit targets only.
 #if UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFu
 static_assert(sizeof(EcoFieldDesc) == 16, "EcoFieldDesc must be 16 bytes");
 static_assert(sizeof(EcoCtorDesc) == 24, "EcoCtorDesc must be 24 bytes");
@@ -121,20 +128,45 @@ static_assert(offsetof(EcoTypeDesc, name) == 32 && offsetof(EcoTypeDesc, n) == 4
 
 namespace tg {
 
-/// Builds the flat graph of the descriptors reachable from `roots[0..n)` (null entries are skipped), writes every
-/// copy's `runtime_id`, registers the graph with `setGraph` and returns it (see the file comment). Registering
-/// the same `roots` array again, holding the same pointers, registers the graph built the first time and
-/// changes nothing else. The graph lives until the process ends. Fatal (a message on stderr, then abort) on: a
-/// descriptor of another `version`, an unknown kind, a null child pointer, two descriptors with one key and
-/// different `shape_hash`, or a Nullable constructor name index that does not fit 20 bits.
+/// Gives an id to each type reachable from the descriptors `roots[0..n)`, builds the type graph that those ids index,
+/// registers it with `setGraph`, and returns it.
+///
+/// The types are the roots, the types these refer to, and so on. Null entries of `roots` are skipped. Descriptors with
+/// equal keys count as one type. Ids run from 0 in ascending order of (`key_a`, `key_b`), so they do not depend on the
+/// order of `roots`. The id is written into every copy that was reached, not only into one per type, because each piece
+/// of code reads the copy it refers to.
+///
+/// The graph's arrays are filled type by type in id order. A string is stored once, where it is first used, and a
+/// type's field and constructor names come before its own name. `eco::lowerTypeDescsToTable` builds the same table at
+/// compile time, and the two must agree.
+///
+/// Calling this again with the same `roots` address and `n` registers and returns the earlier graph and writes no ids,
+/// provided that the array holds the same pointers and no root is back at `kTypeDescUnregistered`. Otherwise a new
+/// graph is built. Registering a descriptor through a different array can change its id, and the id then no longer
+/// fits the graph of the first array.
+///
+/// The graph and its arrays are never freed. Its strings are the descriptors' own, so the descriptors must stay loaded
+/// for as long as the graph is used. The array `roots` is read only during the call.
+///
+/// Calls are serialized by a lock, but the ids are written with plain stores. No other thread may read them during a
+/// call that writes them, and code that uses the ids must not run before the first call has returned. The function does
+/// not use the Elm heap.
+///
+/// Some faults in a descriptor end the program with a message on `stderr` and an abort: an unknown `version` or `kind`,
+/// a null pointer where a type, or a non-empty array of fields, constructors or types, is needed, two copies of one
+/// type with different `shape_hash`, more than 65,535 `items` where the descriptor has metadata, and a string index too
+/// large for the 20 bits that a Nullable type's entry has for it. Other faults are not reported. Among them, the
+/// `items` of a record with metadata must not be null unless `n_items` is 0, and the `n` of a tuple or a function must
+/// not exceed 65,535. A null field or constructor name is not an error and reads as the empty string,
+/// and so do both names of a Nullable type whose `b` is null.
 const EcoTypeGraph* registerTypeDescs(const EcoTypeDesc* const* roots, uint32_t n);
 
 }  // namespace tg
 }  // namespace Elm
 
 extern "C" {
-/// `Elm::tg::registerTypeDescs` for compiled code: `__eco_init_globals` (or the embedding's load-time setup)
-/// calls it once with the program's descriptor roots, before any Elm code runs (HEAP_109).
+/// Calls `Elm::tg::registerTypeDescs` on `roots`, whose entries must be pointers to `Elm::EcoTypeDesc` or null, for
+/// compiled code and other callers that need a C function. It then calls `Elm::tg::dumpGraphIfRequested` on the graph.
 void eco_register_type_descs(const void* const* roots, uint32_t n);
 }
 

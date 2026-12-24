@@ -1,8 +1,12 @@
 //===- NativeDriver.cpp - Eco kernel module impl --------------------------===//
 //
-// The bodies run the whole lowering (and link) on the thread stepping the Task; nothing is handed to another thread.
-// `runJit`'s body replaces the process with eco-run on that thread (plans/eco-run-jit-09-cli.md); it copies every
-// argument out of the heap first and holds no heap pointer across the call.
+// Each function that `NativeDriver.hpp` declares makes a binding, a Task that calls a C++ function, its body, each time
+// it runs. A binding carries one Elm value, so several arguments are packed into tuples. The slot kinds given to a
+// tuple have 2 bits for each field, from bit 0: 0 for a heap word and 1 for an Int.
+//
+// A body is given its value unrooted. It needs no root, because it allocates nothing on the Elm heap until it makes the
+// Task it returns, and by then it has finished with its arguments. The bodies that call a driver copy Strings, Ints and
+// Lists out of the heap before the call. Only the contents of a Bytes value are read where they are.
 //
 //===----------------------------------------------------------------------===//
 
@@ -28,9 +32,8 @@
 
 namespace Eco::Kernel::NativeDriver {
 
-// The driver entry points, declared here rather than by including the runtime's `codegen/EcoNativeAPI.h`, which
-// owns their contracts. A definition exists in any binary built on `EcoEntryStatic` or `EcoEmbedStatic`: the weak
-// stand-ins returning -1 are compiled into those, and `EcoNativeDriverStatic`'s definitions replace them when linked.
+// The drivers. `codegen/EcoNativeAPI.h` in the runtime has their contracts. It is not included here, so these
+// declarations must be kept the same as its own by hand: with C linkage, a mismatch still links.
 extern "C" {
 int eco_native_lower_and_link(const char *mlirPath, const char *outputPath,
                               const char *rootModule, int optLevel,
@@ -48,9 +51,10 @@ int eco_native_run_jit(const char *mlirPath, const char *programName,
 
 namespace {
 
-// Runs the file form of the driver on `captured`, a pair of the `( mlirPath, outputPath, rootModule )` tuple of
-// Strings and the `( optLevel, splitCodegen, parallelOpt )` tuple of unboxed Ints, and returns the Task described on
-// `lowerAndLink`.
+/// Calls `eco_native_lower_and_link` and returns the finished Task that gives the outcome `lowerAndLink` describes.
+///
+/// `captured` is the pair `( ( mlirPath, outputPath, rootModule ), ( optLevel, splitCodegen, parallelOpt ) )`. The
+/// first three are Strings, and the last three are read as raw Ints.
 HPointer lowerAndLinkBody(HPointer captured) {
     HPointer mlirPathHP;
     HPointer outputPathHP;
@@ -87,9 +91,11 @@ HPointer lowerAndLinkBody(HPointer captured) {
     return succeedUnit();
 }
 
-// Runs the in-memory form of the driver on the `( bytes, outputPath )` tuple `captured` and returns the Task
-// described on `lowerAndLinkBytes`. The driver reads the bytes in place in the heap through `data`; nothing
-// allocates on the Elm heap between taking that pointer and the driver's return.
+/// Calls `eco_native_lower_and_link_bytes`, unless the Bytes are empty, and returns the finished Task that gives the
+/// outcome `lowerAndLinkBytes` describes. `captured` is the pair `( bytes, outputPath )`.
+///
+/// The driver reads the bytes in place, in memory that a collection could move or free. So nothing may allocate on the
+/// Elm heap from the point where their address is taken until the driver returns.
 HPointer lowerAndLinkBytesBody(HPointer captured) {
     HPointer bytesHP;
     HPointer outputPathHP;
@@ -99,13 +105,12 @@ HPointer lowerAndLinkBytesBody(HPointer captured) {
         bytesHP = tup->a.p;
         outputPathHP = tup->b.p;
     }
-    // The empty Bytes is an embedded constant (HEAP_014), which resolve must not see; it reads as null, length 0.
+    // The empty Bytes is an embedded constant with no object. It gives a null `ptr`, which has length 0.
     void* ptr = Elm::alloc::resolveBytesOrNull(bytesHP);
     size_t len = Elm::alloc::byteBufferLength(ptr);
     const uint8_t* data = Elm::alloc::byteBufferData(ptr);
     std::string op = toString(Export::encode(outputPathHP));
     if (len == 0) {
-        // Empty MLIR holds no program; it is rejected here rather than handed to the driver.
         return failString("Eco.NativeDriver.lowerAndLinkBytes: the MLIR is empty");
     }
 
@@ -119,8 +124,8 @@ HPointer lowerAndLinkBytesBody(HPointer captured) {
     return succeedUnit();
 }
 
-// Runs the JVM driver on the `( mlirPath, jarPath, rootModule )` tuple of Strings `captured` and returns the Task
-// described on `lowerToJar`. The root module is not passed: the jar's main class is always eco.program.Main.
+/// Calls `eco_jvm_lower_to_jar` and returns the finished Task that gives the outcome `lowerToJar` describes. `captured`
+/// is the triple `( mlirPath, jarPath, rootModule )` of Strings, of which the last is not read.
 HPointer lowerToJarBody(HPointer captured) {
     HPointer mlirPathHP;
     HPointer jarPathHP;
@@ -145,9 +150,10 @@ HPointer lowerToJarBody(HPointer captured) {
     return succeedUnit();
 }
 
-// Runs eco_native_run_jit on `captured`, a tuple of the `( mlirPath, programName, cacheDir )` tuple of Strings, the
-// guest arguments (List String) and the optimisation level (an unboxed Int), and returns the Task described on
-// `runJit`. On success the process is replaced and this never returns; it returns only to fail the Task.
+/// Calls `eco_native_run_jit` and, if that returns, returns a failed Task with the reason, as `runJit` describes.
+///
+/// `captured` is the triple `( ( mlirPath, programName, cacheDir ), guestArgs, optLevel )`: a triple of Strings, a List
+/// of Strings, and a raw Int.
 HPointer runJitBody(HPointer captured) {
     HPointer stringsHP;
     HPointer guestHP;
@@ -166,7 +172,6 @@ HPointer runJitBody(HPointer captured) {
         HPointer a = strs->a.p;
         HPointer b = strs->b.p;
         HPointer c = strs->c.p;
-        // toString and listToStringVector do not allocate on the Elm heap (KernelHelpers.hpp).
         mp = toString(Export::encode(a));
         pn = toString(Export::encode(b));
         cd = toString(Export::encode(c));
@@ -186,7 +191,7 @@ HPointer runJitBody(HPointer captured) {
     return failString("eco-run could not be started (rc=" + std::to_string(rc) + ")");
 }
 
-// Returns a Task that succeeds with this process's id. Binding body; `captured` is Unit.
+/// Returns a finished Task that succeeds with this process's id. The captured value, Unit, is not used.
 HPointer processIdBody(HPointer /*captured*/) {
 #if defined(_WIN32)
     return succeedInt(static_cast<int64_t>(::_getpid()));
@@ -195,8 +200,8 @@ HPointer processIdBody(HPointer /*captured*/) {
 #endif
 }
 
-// Returns a Task that fails with the reason `eco run` is refused in this build (Windows built with
-// ECO_RUN_WINDOWS=OFF), or succeeds with Unit. Binding body; `captured` is Unit.
+/// Returns a finished Task that fails with the reason `runUnsupportedHere` gives, or succeeds with Unit if it gives
+/// none. The captured value, Unit, is not used.
 HPointer runSupportedBody(HPointer /*captured*/) {
     if (const char* why = eco::platform::runUnsupportedHere()) return failString(why);
     return succeedUnit();
@@ -211,6 +216,7 @@ uint64_t lowerAndLink(int64_t optLevel, int64_t splitCodegen,
     HPointer outputPathHP = Export::decode(outputPath);
     HPointer rootModuleHP = Export::decode(rootModule);
     Elm::StackRootGuard g(&mlirPathHP, &outputPathHP, &rootModuleHP);
+    // 0x7 gives the fields the kinds 3 (Char), 1 (Int) and 0 (a heap word), although all three are Ints.
     HPointer settings = Elm::alloc::tuple3(
         Elm::alloc::unboxedInt(optLevel), Elm::alloc::unboxedInt(splitCodegen),
         Elm::alloc::unboxedInt(parallelOpt), 0x7);
@@ -255,8 +261,7 @@ uint64_t runJit(int64_t optLevel, uint64_t mlirPath, uint64_t programName,
         Elm::alloc::boxed(mlirPathHP), Elm::alloc::boxed(programNameHP),
         Elm::alloc::boxed(cacheDirHP), 0);
     Elm::StackRootGuard gt(&strings);
-    // Slot kinds, 2 bits per field from bit 0 (Heap.hpp tupleFieldKind): fields a and b boxed (0), field c an
-    // unboxed Int (kind 1), so the mask is 1 << 4.
+    // 0x10 gives the first two fields kind 0, a heap word, and the third kind 1, an Int.
     HPointer payload = Elm::alloc::tuple3(
         Elm::alloc::boxed(strings), Elm::alloc::boxed(guestArgsHP),
         Elm::alloc::unboxedInt(optLevel), 0x10);

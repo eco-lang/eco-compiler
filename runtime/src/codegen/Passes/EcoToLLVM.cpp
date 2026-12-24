@@ -1,33 +1,42 @@
 //===- EcoToLLVM.cpp - Eco dialect to LLVM dialect lowering ---------------===//
 //
-// The `eco-to-llvm` pass: it turns a module of `func.func` functions with Eco, scf, arith and cf bodies into the
-// LLVM dialect. The rewrite patterns live in the other EcoToLLVM* files and are declared in EcoToLLVMInternal.h;
-// this file decides the order they run in and which parts run in parallel.
+// The `eco-to-llvm` pass turns a module of `func.func` functions and Eco ops into the LLVM dialect. The patterns that
+// rewrite the ops live in the other EcoToLLVM* files and are declared in EcoToLLVMInternal.h. This file decides what
+// runs in which order, and which parts run in parallel.
 //
 // The order follows from one fact. Most of the work is converting function bodies, which are independent of each
-// other, but a body pattern may need a module-level symbol (a runtime declaration, a string-literal global, a
-// closure wrapper or descriptor, an eval layout). Creating symbols from several threads at once is not safe, so
-// every such symbol is decided and inserted first, before any body is converted, and the shared `EcoRuntime` is
-// then frozen: made read-only, so body patterns only look symbols up (`EcoRuntime::freeze` in
-// EcoToLLVMInternal.h). The stages are:
+// other, but converting a body may need a module-level symbol: a runtime declaration, the global of a string literal,
+// a closure wrapper or its descriptor, or an eval layout, which describes the arguments of a closure call. Threads
+// must not add symbols to the module at the same time. So these symbols are made before any body is converted, and
+// `EcoRuntime`, the state the patterns share, is then frozen, which means that patterns may only look symbols up.
+// A new body pattern that needs a symbol must therefore have it made in step 4 below. The steps are:
 //
-//   1. A pre-scan records each function's original type and attributes, while the `func.func` ops still exist,
-//      and `lowerAllocGroups` lowers allocation groups.
-//   2. Stage 0 converts the function signatures and the module-level `eco.global` and `eco.type_table` ops. A
-//      function becomes an `llvm.func` shell: its signature is converted and its body is moved unchanged, still in
-//      the Eco dialects.
-//   3. Pre-materialization creates every module-level symbol a body will need, then freezes `runtime`.
-//   4. Stage 2 converts the bodies, in parallel chunks with a converter, target and pattern set per chunk.
-//   5. An epilogue sorts the eval-layout globals, sets the `eco-gc` garbage collector on each definition that
-//      exists by then and has none (so not on `__eco_init_globals`, which is created later), adds the CAF and
-//      string-literal fast paths, installs shadow-root frames, creates `__eco_init_globals`, and erases
-//      external declarations no op refers to.
+//   1. A check rejects aggregates that hold a GC pointer at a function or block boundary. It changes nothing.
+//   2. Preparation, while the functions are still `func.func`s. It records each function's original type and the
+//      attributes that later steps need, may add a call to `@main` that turns chunked lists on, takes the type of
+//      the program's flags from `@main`, and lowers type descriptors and allocation groups.
+//   3. Stage 0 converts function signatures and the module-level `eco.global` and `eco.type_table` ops. A kernel
+//      function, which is implemented in C++, becomes an external declaration. Any other function becomes a shell:
+//      an `llvm.func` whose body, if any, holds the original ops.
+//   4. Pre-materialization makes the module-level symbols that the bodies need, then freezes the `EcoRuntime`.
+//   5. Stage 2 converts the bodies, in chunks that may run in parallel.
+//   6. An epilogue, which may create symbols again. It sorts the eval layouts and sets the garbage collector `eco-gc`
+//      on each function definition that has none. It adds the code by which top-level constants keep their values,
+//      and, unless they are switched off, fast paths for reading them and string literals. It installs shadow root
+//      frames, which hold pointer parameters in memory that the collector updates. It adds `__eco_init_globals`,
+//      which gets no garbage collector, if there is anything for it to register, and `__eco_program_info` if there
+//      is a `@main`. Last, it erases the external function declarations that nothing refers to.
 //
-// The names Stage 0 and Stage 2 are the ones the code and the stats labels use; there is no Stage 1.
+// The names Stage 0 and Stage 2 are those that the code and its timing report use. There is no Stage 1.
 //
-// `ECO_ECO2LLVM_PARALLEL=0` makes Stage 0 and Stage 2 serial, and `ECO_PREMAT_PARALLEL=0` makes
-// pre-materialization build everything in place; each is also serial when the context has multithreading off.
-// `ECO_ECO2LLVM_STATS` set to any value prints the time spent in each stage to stderr.
+// Some scf, cf and arith ops are left, and the epilogue adds more scf ops. The pass from
+// `createEcoTailConversionsPass` lowers them.
+//
+// Three environment variables are read each time the pass runs. `ECO_ECO2LLVM_PARALLEL=0` makes Stage 0 and Stage 2
+// serial. `ECO_PREMAT_PARALLEL=0` makes pre-materialization build each symbol where it is requested, on one thread;
+// the scan for the ops that need symbols is not affected. `ECO_ECO2LLVM_STATS`, set to any value, prints the time
+// spent in the steps after the first to stderr. Nothing runs in parallel when the MLIR context has multithreading
+// disabled.
 //
 //===----------------------------------------------------------------------===//
 
@@ -65,15 +74,13 @@ using namespace eco;
 using namespace eco::detail;
 
 //===----------------------------------------------------------------------===//
-// Arith Type Conversion Patterns
+// Type Conversion Patterns for arith and scf
 //===----------------------------------------------------------------------===//
 
 namespace {
 
-/**
- * A pattern that rebuilds an `arith.select` with its result type converted, for selects whose types still
- * contain `!eco.value`.
- */
+/// The pattern that rebuilds an `arith.select` with its result type and operands converted. Stage 2 applies it to a
+/// select with an `!eco.value` operand or result.
 struct SelectOpTypeConversion : public OpConversionPattern<arith::SelectOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -91,10 +98,8 @@ struct SelectOpTypeConversion : public OpConversionPattern<arith::SelectOp> {
     }
 };
 
-/**
- * A pattern that rebuilds an `scf.index_switch` with converted result types, moving its case and default
- * regions into the new op. It does not match a switch whose result types are already converted.
- */
+/// The pattern that rebuilds an `scf.index_switch` with its result types converted, and moves the case and default
+/// regions into the new op. It does not match a switch whose result types need no conversion.
 struct IndexSwitchOpTypeConversion : public OpConversionPattern<scf::IndexSwitchOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -110,7 +115,7 @@ struct IndexSwitchOpTypeConversion : public OpConversionPattern<scf::IndexSwitch
 
         auto loc = op.getLoc();
 
-        // The original selector, not the adaptor's: scf.index_switch needs an `index` operand.
+        // The original selector, not the adaptor's: `scf.index_switch` needs an `index` operand.
         auto newOp = scf::IndexSwitchOp::create(rewriter,
             loc, convertedTypes, op.getArg(), op.getCases(), op.getCases().size());
 
@@ -126,10 +131,8 @@ struct IndexSwitchOpTypeConversion : public OpConversionPattern<scf::IndexSwitch
     }
 };
 
-/**
- * A pattern that rebuilds an `scf.yield` nested in an `scf.index_switch` with its converted operands. It does not
- * match a yield with no enclosing index_switch.
- */
+/// The pattern that rebuilds an `scf.yield` with its operands converted. It matches only a yield inside an
+/// `scf.index_switch`, at any depth.
 struct YieldOpTypeConversion : public OpConversionPattern<scf::YieldOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -175,8 +178,8 @@ void eco::detail::collectPreMatDemand(MLIRContext *ctx,
 
 namespace {
 
-// Returns whether `t` is a value aggregate (REP_AGG_001: tuple2, tuple3, record, custom, cons, closure_env) that
-// holds a GC pointer: an `!eco.value` field, directly or inside a nested aggregate.
+/// Returns whether `t` is a value aggregate (a tuple, record, custom value, cons or closure environment held as an SSA
+/// value, not on the heap) that contains an `!eco.value`, directly or in a nested aggregate.
 bool aggregateHoldsGCPointer(Type t) {
     auto anyHolds = [](ArrayRef<Type> fields) {
         return llvm::any_of(fields, [](Type f) {
@@ -193,15 +196,15 @@ bool aggregateHoldsGCPointer(Type t) {
     return false;
 }
 
-// Reports every place in `module` where a value aggregate holding a GC pointer crosses a function or block
-// boundary: a function argument or result, a block argument, or a result of an op with regions (scf.if,
-// scf.while, eco.case, ...). Returns failure if there is one.
-//
-// Such an aggregate lowers to an LLVM struct holding a `ptr addrspace(1)`, which RS4GC cannot relocate, so a
-// collection while it is live leaves the pointer stale. FoldExtractValuePass removes an aggregate only when it is
-// built and consumed in one function, and the front end never produces one at a boundary (census 2026-10-30), so
-// this is a hard error rather than a silent miscompile until the boundaries are scalarized
-// (plans/aggregate-boundary-scalarization.md; cpp-review-bugs.md "make.closure keeps an env aggregate ...").
+/// Reports an error at each place in `module` where a value aggregate that contains an `!eco.value` crosses a function
+/// or block boundary, and returns failure if there is one. The places are the arguments and results of a `func.func`,
+/// block arguments, and the results of an op with regions, such as `scf.if`, `scf.while` or `eco.case`.
+///
+/// Such an aggregate becomes an LLVM struct that holds a `ptr addrspace(1)`. RS4GC, the LLVM pass that lets the
+/// collector update the pointers live in compiled code, does not relocate a pointer inside a struct, so a
+/// collection that moves the object while the struct is live leaves the pointer stale. Where an aggregate is built
+/// and taken apart inside one function, `FoldExtractValuePass` normally removes it before RS4GC runs. It cannot do
+/// so across a boundary, and without this check the program could be miscompiled silently.
 LogicalResult checkAggregateBoundaries(ModuleOp module) {
     bool bad = false;
     auto report = [&](Location loc, StringRef where, Type t) {
@@ -236,41 +239,33 @@ LogicalResult checkAggregateBoundaries(ModuleOp module) {
     return failure(bad);
 }
 
-/**
- * The `eco-to-llvm` module pass, whose stages the file comment describes. It is created by
- * `eco::createEcoToLLVMPass` and registered by `eco::registerEcoPasses`.
- */
+/// The `eco-to-llvm` module pass. The file comment describes its steps, and `eco::createEcoToLLVMPass` its contract.
 struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoToLLVMPass)
 
-    // Returns the pass's command-line name, `eco-to-llvm`.
     StringRef getArgument() const override { return "eco-to-llvm"; }
 
-    // Returns the one-line description shown in pass listings.
     StringRef getDescription() const override {
         return "Lower Eco dialect to LLVM dialect";
     }
 
-    // Adds the LLVM and func dialects, which the pass creates ops in, to `registry`.
     void getDependentDialects(DialectRegistry &registry) const override {
         registry.insert<LLVM::LLVMDialect, func::FuncDialect>();
     }
 
-    // Lowers the module in the stages the file comment lists. On the first stage that fails it signals pass
-    // failure and returns, leaving the module partly converted.
+    /// Runs the steps in the order the file comment gives, and signals pass failure at the first that fails.
     void runOnOperation() override {
         ModuleOp module = getOperation();
         auto *ctx = &getContext();
 
-        // Before any conversion: an aggregate holding a GC pointer at a function or block boundary cannot be
-        // lowered safely yet.
+        // This comes first, so that a module it rejects is left unchanged.
         if (failed(checkAggregateBoundaries(module))) {
             signalPassFailure();
             return;
         }
 
-        // Stage timers for ECO_ECO2LLVM_STATS. Each ecoStageReport() prints the steady_clock time since the
-        // previous report (or since here) and restarts the clock; with the variable unset it does nothing.
+        // With `ECO_ECO2LLVM_STATS` set, each call of `ecoStageReport` prints the time since the previous call, or
+        // since this point, and restarts the clock.
         const bool ecoStatsEnabled = ::getenv("ECO_ECO2LLVM_STATS") != nullptr;
         auto ecoStageClock = std::chrono::steady_clock::now();
         auto ecoStageReport = [&](const char *stageName) {
@@ -284,27 +279,25 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
         };
 
 
-        // The converter for the serial conversions: serial Stage 0 and the serial pre-materialization. A type
-        // converter's caches change as it converts, so it is never shared between threads; each parallel shard
-        // and chunk makes its own.
+        // The converter for the part of Stage 0 that is not divided into shards and for the planning of closure
+        // artifacts. A converter's caches change as it converts, so each shard of Stage 0, and each call of
+        // `convertChunk`, makes its own.
         EcoTypeConverter typeConverter(ctx);
 
-        // The shared runtime state for every stage. `cfCtx` is never used: each Stage 2 chunk makes its own
-        // EcoCFContext.
+        // Nothing reads `cfCtx`; `convertChunk` makes the `EcoCFContext` that the patterns use.
         EcoRuntime runtime(module);
         EcoCFContext cfCtx;
         cfCtx.clear();
 
-        // Chunked-list mode is on when `eco.list_chunks` is on the module or on any function (below). In it,
-        // list head and tail projections must also handle chunk views.
+        // The attribute on the module or on any function (below) turns chunked lists on. A list may then start with
+        // a chunk view, which the lowerings of list head and tail must handle.
         runtime.listChunks = module->hasAttr("eco.list_chunks");
 
-        // Pre-scan, which must run before Stage 0 erases the func::FuncOps. The original types are kept because
-        // wrapper creation needs to tell an Int parameter from an `!eco.value` one, and both become i64 once
-        // converted; the shadow-root and CAF-memo sets drive the epilogue.
+        // The closure patterns need the original types, and treat a function without one as one that was not a
+        // `func.func` in the input. The names in the two sets point into attribute storage, which belongs to the
+        // context, so they stay valid when the `func.func`s are erased.
         llvm::DenseSet<llvm::StringRef> shadowRootFuncs;
         llvm::DenseSet<llvm::StringRef> cafMemoFuncs;
-        // Only top-level func.func ops are scanned.
         for (func::FuncOp funcOp : module.getOps<func::FuncOp>()) {
             runtime.origFuncTypes[funcOp.getSymName()] = funcOp.getFunctionType();
             if (funcOp->hasAttr("eco.shadow_roots"))
@@ -315,9 +308,8 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
                 runtime.listChunks = true;
         }
 
-        // In chunked-list mode, a call to the gc-leaf `eco_enable_list_chunks` goes at the start of @main's
-        // body, if @main exists and has one, so the runtime switches to producing chunks. It is an llvm.call,
-        // which every later stage leaves alone.
+        // With chunked lists on, `@main`, if it has a body, starts with a call of `eco_enable_list_chunks`, which
+        // lets the runtime build chunked lists. The call is an `llvm.call`, so no conversion touches it.
         if (runtime.listChunks) {
             if (auto mainFn = module.lookupSymbol<func::FuncOp>("main")) {
                 if (!mainFn.getBody().empty()) {
@@ -334,11 +326,9 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
             }
         }
 
-        // The program's host flags type (`eco.flags_type` on @main, PORT_007), read before Stage 0 erases @main
-        // and emitted with the type graph as `__eco_program_info` (createProgramInfo).
-        // With type descriptors (CGEN_114) it is a symbol naming the flags type's descriptor, which goes into
-        // `__eco_program_info` version 2; the attribute is removed then, as the descriptor op it names is about to
-        // become an LLVM global.
+        // `eco.flags_type` on `@main` says which type of flags the program takes from its host. It is read here
+        // because Stage 0 erases the `func.func`, and `createProgramInfo` writes it into `__eco_program_info`. It is
+        // a type id, or, in a module with type descriptors, the symbol of the type's descriptor.
         bool hasMain = false;
         uint32_t programFlagsType = 0xFFFFFFFFu;
         std::string programFlagsDesc;
@@ -349,8 +339,8 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
             if (auto fs = mainFn->getAttrOfType<FlatSymbolRefAttr>("eco.flags_type"))
                 programFlagsDesc = fs.getValue().str();
         }
-        // A symbol-valued `eco.flags_type` would name a descriptor that no longer is one (on @main or, in
-        // hand-written modules, elsewhere): removed from every function.
+        // The Eco dialect's verifier requires the symbol to name an `eco.type_desc`, and `lowerTypeDescs` is about to
+        // turn those into LLVM globals. The verifier accepts the attribute on any op, so every function is searched.
         for (func::FuncOp f : module.getOps<func::FuncOp>())
             if (f->getAttrOfType<FlatSymbolRefAttr>("eco.flags_type"))
                 f->removeAttr("eco.flags_type");
@@ -362,51 +352,49 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
             return;
         }
 
-        // Type descriptors become their globals, the roots array and its count (CGEN_115), before anything is
-        // converted: the bodies' eco.type_id and eco.dbg arg_types name them.
+        // Descriptors are lowered here because that adds globals to the module, which must not happen while Stage 2
+        // converts bodies in parallel. Ops in the bodies refer to those globals by name.
         if (failed(lowerTypeDescs(module))) {
             signalPassFailure();
             return;
         }
 
-        // lowerAllocGroups walks the func::FuncOps, so it must run before Stage 0 erases them. Allocations not
-        // in a group are left for the Stage 2 patterns.
+        // This walks `func.func`s, so it must run before Stage 0. It leaves other allocations to the Stage 2 patterns.
         lowerAllocGroups(module, runtime);
         ecoStageReport("1. pre-scan + lowerAllocGroups");
 
         //===--------------------------------------------------------------===//
         // Stage 0: function signatures and module-level globals.
         //===--------------------------------------------------------------===//
-        // Kernel declarations become external llvm.funcs; every other func.func becomes an llvm.func shell
-        // whose body is moved unchanged; eco.global and eco.type_table become LLVM globals. Everything else,
-        // including func.call, func.return and the global loads and stores, is kept legal here and converted in
-        // Stage 2. The IR in between is not type-consistent; nothing verifies it before the pass ends.
+        // Only `func.func`, `eco.global` and `eco.type_table` are converted here. Every other op stays legal until
+        // Stage 2, `func.call` and `func.return` included, so the IR in between is not valid: a `func.return` may
+        // stand in an `llvm.func`. No verifier runs inside the pass.
         {
             auto buildSigTarget = [&](ConversionTarget &sigTarget) {
                 sigTarget.addLegalDialect<LLVM::LLVMDialect>();
                 sigTarget.addLegalOp<ModuleOp>();
                 sigTarget.addLegalOp<UnrealizedConversionCastOp>();
-                // Body dialects stay legal, so only the shells convert.
+                // The dialects found in bodies stay legal, so that only the functions around them are converted.
                 sigTarget.addLegalDialect<EcoDialect>();
                 sigTarget.addLegalDialect<scf::SCFDialect>();
                 sigTarget.addLegalDialect<arith::ArithDialect>();
                 sigTarget.addLegalDialect<cf::ControlFlowDialect>();
-                // func.call and func.return use values made by Eco ops, so they convert with those ops in
-                // Stage 2.
+                // `func.call` and `func.return` use values that Eco ops make, so they are converted with those ops.
                 sigTarget.addLegalDialect<func::FuncDialect>();
                 sigTarget.addIllegalOp<func::FuncOp>();
-                // These patterns replace and erase top-level ops, so they are converted serially.
+                // The patterns of these two change the module's top-level ops, so a sharded run converts them serially.
                 sigTarget.addIllegalOp<eco::GlobalOp>();
                 sigTarget.addIllegalOp<eco::TypeTableOp>();
             };
             auto buildSigPatterns = [&](EcoTypeConverter &tc,
                                         RewritePatternSet &sigPatterns) {
-                // Kernel declarations; their pattern outranks the shell pattern below.
+                // Kernel functions, and functions with several results. These patterns have a higher benefit
+                // than the standard one added next, so they are tried first.
                 populateEcoFuncPatterns(tc, sigPatterns, runtime);
-                // Other functions: converts the signature and entry block arguments, moves the body as it is,
-                // and bridges the two with unrealized_conversion_casts.
+                // The standard pattern for all other functions.
                 populateFuncToLLVMFuncOpConversionPattern(tc, sigPatterns);
-                // The load and store global patterns in this set do nothing here, as their ops are legal.
+                // Only the patterns for `eco.global` and `eco.type_table` act here. This set also holds those for
+                // `eco.type_id` and for loads and stores of globals, which are legal in this stage.
                 populateEcoGlobalPatterns(tc, sigPatterns);
             };
 
@@ -427,13 +415,14 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
                     return;
                 }
             } else {
-                // The conversion driver visits every op of every body, so the shells are converted in shards.
-                //  1. Serially, in place: the kernel declarations, whose pattern uses the symbol cache, and
-                //     eco.global / eco.type_table, whose patterns insert into and look up in the module.
-                //  2. Contiguous runs of top-level ops are moved into detached modules and converted in
-                //     parallel, each with its own converter, target and patterns. Only shells are left to
-                //     convert, and their pattern replaces the op without looking at the module.
-                //  3. The shards are spliced back in their original order.
+                // The conversion driver visits every op of every body, although only the functions change, so the
+                // module is divided for it.
+                //  1. The kernel functions, whose pattern uses the symbol cache, and `eco.global` and
+                //     `eco.type_table`, whose patterns use the module, are converted in place, serially.
+                //  2. Runs of consecutive top-level ops are moved into modules of their own, the shards, which are
+                //     converted in parallel. The patterns for the functions that are left need nothing from the rest
+                //     of the module.
+                //  3. The ops are moved back in their original order, even if a shard failed.
                 SmallVector<Operation *> serialOps;
                 for (Operation &op : *module.getBody()) {
                     if (auto f = dyn_cast<func::FuncOp>(op)) {
@@ -486,35 +475,34 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
             }
         }
 
-        // The kernel-declaration pattern looks symbols up during Stage 0, which fills the symbol cache with
-        // the func::FuncOps Stage 0 then erased. Those pointers dangle, so the cache is cleared and refilled
-        // from the converted module on the next lookup.
+        // Lookups made so far may have filled the cache with `func.func`s that Stage 0 erased. The next lookup fills
+        // it again from the converted module.
         runtime.symCache.clear();
 
         ecoStageReport("2. stage0 signature + module conversion");
 
-        // Pre-materialization: every module-level symbol a Stage 2 pattern will look up is created here, so
-        // Stage 2 can run with `runtime` frozen. bodyFuncs is taken first, so the functions created here, which
-        // are already LLVM, are not converted again.
+        // Pre-materialization. `bodyFuncs` is filled first, so that Stage 2 does not visit the functions made here,
+        // which need no conversion.
         SmallVector<LLVM::LLVMFuncOp> bodyFuncs;
         for (LLVM::LLVMFuncOp func : module.getOps<LLVM::LLVMFuncOp>())
             bodyFuncs.push_back(func);
         {
             OpBuilder preBuilder(ctx);
-            // Every runtime declaration; the unused ones are erased at the end of the pass.
+            // This declares every runtime function that has a `getOrCreateX` member in `EcoRuntime`. The end of the
+            // pass erases those that are not used.
             runtime.materializeAllRuntimeDecls(preBuilder);
             ecoStageReport("2b.0 runtime decls");
-            // The ops that need symbols are found in parallel; the symbols are created serially, in the order
-            // of `demand`.
+            // The ops that need symbols are found in parallel. What to make for them is decided serially, in the
+            // order of `demand`, so that the output does not depend on thread timing.
             std::vector<PreMatDemand> demand;
             collectPreMatDemand(ctx, bodyFuncs, demand);
             ecoStageReport("2b.1 demand collection");
-            // With deferBodies, what to create, its name and its order are decided serially, and the building
-            // is done afterwards in parallel. String-literal globals are placed now and their initializers are
-            // queued in `bodies`; other top-level ops are queued in `topLog`. Those not yet built are built
-            // detached, in parallel. All of them are then pushed to the module front in log order, which puts
-            // them where building in place would have, and the ones logged with `cache` set are cached.
-            // `runtime` is frozen while the jobs run, so a job that would create a symbol fails an assertion.
+            // With `deferBodies`, the serial part decides which symbols to make, their names and their order, and
+            // leaves most of the building for later. String-literal globals are inserted at once, and the jobs that
+            // fill them go to `bodies`. Most other ops are logged in `topLog`, either already built or as a job
+            // that builds them detached. The jobs then run in parallel, with `runtime` frozen so that one that
+            // tries to create a symbol fails an assertion. Inserting the logged ops at the start of the module in
+            // log order gives them the order that building each at once would have given.
             std::vector<std::function<void()>> bodies;
             std::vector<EcoRuntime::TopLevelEntry> topLog;
             const char *defEnv = ::getenv("ECO_PREMAT_PARALLEL");
@@ -560,18 +548,19 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
             }
             ecoStageReport("2b.5 artifacts built (parallel) + inserted");
         }
-        // From here a symbol pre-materialization missed fails cacheSymbol's assertion when a pattern tries to
-        // create it.
+        // From here until the epilogue, creating a symbol that pre-materialization missed fails an assertion. In a
+        // build without assertions it could be a data race.
         runtime.freeze();
         ecoStageReport("2b. pre-materialization");
 
         //===--------------------------------------------------------------===//
         // Stage 2: per-function body conversion.
         //===--------------------------------------------------------------===//
-        // convertChunk converts the bodies of `chunk`, stopping at the first failure. Each call makes its own
-        // type converter, target, patterns and EcoCFContext, because the converter and the target cache state
-        // as they work. The EcoCFContext holds only per-function entries, so one per chunk is enough. `runtime`
-        // is shared and frozen, so the chunks only read it.
+        // `convertChunk` converts the functions of `chunk` one after another and stops at the first failure. It may
+        // run on several threads at once. The calls share `runtime`, which is frozen. The converter and the
+        // `EcoCFContext` change during a conversion, so each call makes its own. It also makes its own target, which
+        // refers to the converter, and its own patterns, which refer to both. Functions of a chunk share the
+        // `EcoCFContext`, which is safe because they are converted in turn.
         auto convertChunk =
             [&](llvm::ArrayRef<LLVM::LLVMFuncOp> chunk) -> LogicalResult {
             EcoTypeConverter tc(ctx);
@@ -640,8 +629,8 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
                         if (isa<eco::ValueType>(t)) return false;
                     return true;
                 });
-            // A yield of an eco.value or of a span cursor (an scf.while iter_arg the
-            // structural conversion has turned into its LLVM struct) must be rewritten.
+            // A yield of an `!eco.value` or a span cursor must be rewritten. A loop can carry a cursor, which the
+            // structural conversion turns into an LLVM struct.
             bodyTarget.addDynamicallyLegalOp<scf::YieldOp>([](scf::YieldOp op) {
                 for (Value operand : op.getOperands())
                     if (isa<eco::ValueType, eco::SpanCursorType>(operand.getType())) return false;
@@ -668,8 +657,6 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
             return success();
         };
 
-        // Body conversion is parallel unless ECO_ECO2LLVM_PARALLEL is exactly "0" or the context has
-        // multithreading off.
         const char *parEnv = ::getenv("ECO_ECO2LLVM_PARALLEL");
         const bool forceSerial = parEnv && parEnv[0] == '0' && parEnv[1] == '\0';
         const bool runParallel = ctx->isMultithreadingEnabled() && !forceSerial;
@@ -679,8 +666,8 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
                 return;
             }
         } else {
-            // Up to 8 chunks per thread of equal function count: function sizes vary widely, and
-            // failableParallelForEach hands the chunks out as threads come free.
+            // At most 8 chunks per thread, with equal numbers of functions to within one. Function sizes vary, so a
+            // thread whose chunks are cheap can take more of them.
             unsigned numChunks =
                 std::max(1u, 8 * ctx->getThreadPool().getMaxConcurrency());
             numChunks = std::min<unsigned>(numChunks, (unsigned)bodyFuncs.size());
@@ -706,12 +693,11 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
         }
         ecoStageReport("3. stage2 per-function body conversion");
 
-        // Unfrozen again: the epilogue creates symbols.
+        // The epilogue creates symbols, on this thread.
         runtime.frozen = false;
 
-        // The `__eco_eval_layout_*` globals are moved, sorted by name, to just before the first top-level op
-        // that is not one, so their order in the output does not depend on the order they were created in.
-        // They are referred to only by name, so the move changes nothing else.
+        // The eval layouts are moved, sorted by name, in front of the first other top-level op, so that the output
+        // does not depend on the order in which they were found to be needed. They are referred to only by name.
         {
             SmallVector<LLVM::GlobalOp> layouts;
             Operation *anchor = nullptr;
@@ -731,9 +717,11 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
             }
         }
 
-        // The epilogue over the function definitions. The string-literal slots, eco_caf_promote when a guard
-        // needs it, and the scalar CAFs' initialized flags are created first and serially, because the
-        // per-function work below runs in parallel and must not add to the module.
+        // The function definitions are processed in parallel below, and that work must not add to the module. So
+        // the symbols it needs that do not exist yet are made first: the slots of string literals and the
+        // declarations of the runtime functions that fill them, the declaration of `eco_caf_promote`, and the
+        // initialized flags of scalar CAFs. A CAF is a constant defined at top level, compiled to a function
+        // without parameters that keeps its value in a slot; a scalar one is an unboxed Int, Float or Char.
         llvm::StringSet<> strLitSlots;
         materializeStringLiteralSlots(module, strLitSlots);
 
@@ -746,7 +734,7 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
                    cafMemoFuncs.contains(func.getSymName()) &&
                    !shadowRootFuncs.contains(func.getSymName());
         };
-        // Only a CAF returning a pointer calls eco_caf_promote; a scalar CAF needs its initialized flag instead.
+        // Only the guard of a CAF that returns a pointer calls `eco_caf_promote`.
         for (LLVM::LLVMFuncOp func : epiFuncs)
             if (wantsCafGuard(func) && !isScalarCafType(func.getFunctionType().getReturnType())) {
                 declareCafPromote(module, func.getLoc());
@@ -757,8 +745,7 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
         auto epilogue = [&](LLVM::LLVMFuncOp func) {
             if (!func.getGarbageCollector())
                 func.setGarbageCollector("eco-gc");
-            // CAF memoization guard. wantsCafGuard excludes shadow-root functions: the guard's early return on
-            // a hit would skip the frame push that the frame's epilogues pop.
+            // A CAF marked `eco.shadow_roots` gets no guard, so its body runs at each call.
             if (wantsCafGuard(func)) {
                 bool promoteDeclared = true; // declared above
                 if (failed(installCafMemoGuard(func, promoteDeclared))) {
@@ -766,19 +753,19 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
                     return;
                 }
             }
-            // CAF caller-side fast path: skip the thunk call when its slot is already filled.
+            // With this on, a call of a CAF is made only if the CAF's slot is 0 or, for a scalar CAF, its flag is.
             if (!cafMemoFuncs.empty() && cafCallerFastEnabled()) {
                 rewriteCafCallSitesFast(func, cafMemoFuncs);
             }
-            // The same fast path for string literals, keyed on each literal's slot.
+            // A use of a string literal that has a slot reads the slot, and calls the runtime only if the slot is 0.
             rewriteStringLiteralCallSitesFast(func, strLitSlots);
         };
         eco::forEachChunk(ctx, epiFuncs.size(), [&](size_t lo, size_t hi) {
             for (size_t i = lo; i < hi; ++i)
                 epilogue(epiFuncs[i]);
         });
-        // Shadow-root frames may create runtime declarations, so they are installed serially after the
-        // parallel part.
+        // The runtime functions that the frames call were declared by `materializeAllRuntimeDecls`, so this adds no
+        // declaration.
         if (!shadowRootFuncs.empty()) {
             for (LLVM::LLVMFuncOp func : epiFuncs) {
                 if (!shadowRootFuncs.contains(func.getSymName()))
@@ -802,13 +789,12 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
         createGlobalRootInitFunction(module, runtime);
         if (hasMain) createProgramInfo(module, programFlagsType, programFlagsDesc);
 
-        // Erases every external llvm.func that no op refers to. Pre-materialization declared every runtime
-        // function, and this leaves only those that are used.
+        // External functions that no op refers to are erased. They include the runtime functions that
+        // pre-materialization declared and nothing uses.
         {
-            // The candidates are indexed, then chunks of the top-level ops are walked in parallel, each
-            // setting a bit for every candidate an op refers to through symgraph::forEachSymbolRef. The walk
-            // visits every op, so a use inside a nested symbol table is found too. forEachSymbolRef is used
-            // rather than per-op symbol-use queries because it builds no attribute dictionary per op.
+            // Each chunk of top-level ops marks the candidates that its ops refer to in a bit vector of its own, so
+            // the chunks can be walked in parallel. The walk enters nested symbol tables, so uses there count too.
+            // `forEachSymbolRef` is used because it builds no attribute dictionary for each op.
             llvm::DenseMap<StringAttr, unsigned> cand;
             SmallVector<LLVM::LLVMFuncOp> candFns;
             for (LLVM::LLVMFuncOp fn : module.getOps<LLVM::LLVMFuncOp>())
@@ -852,7 +838,7 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
             for (LLVM::LLVMFuncOp fn : deadDecls)
                 fn.erase();
         }
-        // This report also covers the declaration erasure above.
+        // This also covers `createProgramInfo` and the erasure above.
         ecoStageReport("5. createGlobalRootInitFunction");
     }
 };

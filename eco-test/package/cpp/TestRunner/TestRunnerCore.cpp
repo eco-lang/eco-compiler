@@ -1,7 +1,4 @@
 //===- TestRunnerCore.cpp - the IO of the eco-test worker (native) --------===//
-//
-// See TestRunnerCore.hpp. The formats are eco-test/src/ResultFrames.hpp's and eco-test/src/Slot.hpp's.
-//
 //===----------------------------------------------------------------------===//
 
 #include "TestRunner/TestRunnerCore.hpp"
@@ -44,22 +41,36 @@ namespace S = EcoTest::Slot;
 namespace {
 
 #if defined(_WIN32)
+/// Reads up to `n` bytes from `fd` into `buf`. Returns the number read, 0 at the end of input, or -1 with `errno` set.
+/// `n` must be at most `INT_MAX`.
 long long sysRead(int fd, char* buf, size_t n) { return _read(fd, buf, static_cast<unsigned>(n)); }
+/// Writes up to `n` bytes from `buf` to `fd`. Returns the number written, or -1 with `errno` set. `n` must be at most
+/// `INT_MAX`.
 long long sysWrite(int fd, const char* buf, size_t n) { return _write(fd, buf, static_cast<unsigned>(n)); }
+/// Creates the file `path`, or empties it if it exists, and opens it for writing without newline translation. Returns
+/// a descriptor that the caller must close, or -1 with `errno` set.
 int sysOpenTrunc(const std::string& path) {
     return _open(path.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
 }
+/// Closes `fd`, ignoring an error.
 void sysClose(int fd) { _close(fd); }
 #else
+/// Reads up to `n` bytes from `fd` into `buf`. Returns the number read, 0 at the end of input, or -1 with `errno` set.
 long long sysRead(int fd, char* buf, size_t n) { return ::read(fd, buf, n); }
+/// Writes up to `n` bytes from `buf` to `fd`. Returns the number written, or -1 with `errno` set.
 long long sysWrite(int fd, const char* buf, size_t n) { return ::write(fd, buf, n); }
+/// Creates the file `path`, or empties it if it exists, and opens it for writing, closed on exec. Returns a descriptor
+/// that the caller must close, or -1 with `errno` set.
 int sysOpenTrunc(const std::string& path) {
     return ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 }
+/// Closes `fd`, ignoring an error.
 void sysClose(int fd) { ::close(fd); }
 #endif
 
-// Writes all of `data` to `fd`, retrying after EINTR and short writes. Returns false on an error.
+/// Writes the `n` bytes at `data` to `fd`, in several writes if necessary, and returns whether all were written.
+///
+/// EINTR and EAGAIN are not errors here. On EAGAIN it tries again at once, without waiting.
 bool writeAll(int fd, const char* data, size_t n) {
     while (n > 0) {
         const long long w = sysWrite(fd, data, n);
@@ -73,14 +84,17 @@ bool writeAll(int fd, const char* data, size_t n) {
     return true;
 }
 
+/// Returns the string member `name` of the root object of `doc`, or an empty string if it is missing or not a string.
 std::string memberString(const Elm::JsonTape::Document& doc, const char* name) {
     const uint32_t i = doc.member(doc.root(), name);
     if (i == Elm::JsonTape::kNone || doc.at(i).type != Elm::JsonTape::Type::String) return std::string();
     return doc.at(i).text;
 }
 
+/// The worker to flush when the process exits, or null for none. Not owned: a worker that is destroyed clears it.
 WorkerIO* gExitWorker = nullptr;
 
+/// Flushes `gExitWorker`, if there is one. This is the function registered with `std::atexit`.
 void exitFlushHandler() {
     if (gExitWorker) gExitWorker->flushAtExit();
 }
@@ -103,7 +117,7 @@ WorkerIO::~WorkerIO() {
 }
 
 WorkerIO& WorkerIO::process() {
-    // Never destroyed: the atexit flush may run after static destructors would have.
+    // Allocated and never deleted, so that it can be used at any point of the process's exit.
     static WorkerIO* worker = new WorkerIO(0, 1);
     return *worker;
 }
@@ -172,6 +186,7 @@ std::string WorkerIO::start() {
         HANDLE file = CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("eco-test worker: cannot open " + slot);
+        // A slot file that is too short is extended here, not refused as in the branch for POSIX systems.
         HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0, S::kFileBytes, nullptr);
         CloseHandle(file);
         if (!mapping) throw std::runtime_error("eco-test worker: cannot map " + slot);
@@ -213,7 +228,7 @@ void WorkerIO::dieWithParent() {
 #if defined(__linux__)
     const pid_t parent = ::getppid();
     ::prctl(PR_SET_PDEATHSIG, SIGKILL);
-    // The parent may have died before prctl: then we were reparented already.
+    // If the parent ended before the `prctl` took effect, no signal will come, but this process has a new parent.
     if (::getppid() != parent) ::kill(::getpid(), SIGKILL);
 #elif defined(__APPLE__)
     const pid_t parent = ::getppid();

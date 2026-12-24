@@ -1,15 +1,29 @@
-/**
- * Tests for generic apply behavior with PAPs whose captures are stored
- * unboxed.
- *
- * Simulates `((==) 5)` where 5 is captured unboxed in a 2-arg PAP. Under
- * the post-Phase-D ABI, `closure->unboxed` is the wrapper's contract for
- * BOTH captures and new args: a 2-bit kind per slot. Captures stored at
- * kind=Int reach the evaluator as raw `int64_t`; new args are converted
- * by the runtime to match the slot's declared kind. There is no implicit
- * auto-boxing of captures — the mock evaluators below honour the same
- * asymmetric encoding the compiler-generated wrappers do.
- */
+// A closure may hold an Int as a raw 64-bit number in one slot and a heap word in the next, and its evaluator, the
+// function that does the closure's work, receives every slot as one untyped word. If the runtime and the evaluator
+// disagree about a slot, a number is followed as a pointer or a pointer is compared as a number. These tests check that
+// the runtime passes each slot in the form the closure declares.
+//
+// That form is the slot's kind, two bits which a small closure keeps in `Closure::unboxed`: 0 for boxed, meaning a heap
+// word, and 1 for a raw Int. The kinds cover captured values and later arguments alike. A captured value is passed on
+// as it is stored, so a raw Int reaches the evaluator raw, although some of the test names speak of boxing it. The
+// arguments given to `eco_apply_closure` are all heap words.
+//
+// Most tests apply a two-argument closure that stands for `(==)`. The evaluators are written by hand and return a
+// heap word. Three tests first capture an Int, as in `((==) 5)`, with slot 0 declared a raw Int and slot 1 boxed. The
+// Ints passed as arguments are boxed, which the test program permits and the runtime by default refuses.
+//
+// What the tests establish:
+//
+// - Equal and not equal, with `mock_eq_evaluator`: capturing a raw 5 and applying the result to a boxed 5 gives True,
+//   and to a boxed 7 gives False. The evaluator finds a boxed Int in slot 1. The equal case also checks the closure
+//   between the two steps: one value of two, with slot 0 raw.
+// - The real `==` kernel function: a captured raw 42 applied to a boxed 42 gives True, and to a boxed 99 gives False.
+// - Two boxed arguments at once, to a closure with nothing captured and both slots boxed: 10 and 10 give True, 10 and
+//   20 give False.
+// - Seventy boxed arguments at once: each still leads to its own Int after a minor collection inside the evaluator.
+//
+// Among what is not tested: Float and Char slots; a boxed Int passed for a slot declared raw, which the runtime
+// unboxes; an evaluator that returns a raw result; and applying fewer arguments than the closure has room for, or more.
 
 #include "GenericApplyBoxingTest.hpp"
 #include "../../runtime/src/allocator/RuntimeExports.h"
@@ -26,7 +40,11 @@
 using namespace Elm;
 using namespace Elm::TestHelpers;
 
-// Helper: convert HPointer (as uint64_t) to raw pointer.
+/// Returns the address of the object that the heap word `hptr` refers to, or null if `hptr` is 0 or an embedded
+/// constant other than False. The address is good until the object moves, which a collection may cause.
+///
+/// `hptr` must not be False. The test for a constant reads the field `constant`, which is 0 in False, so False would be
+/// resolved as if it were an object.
 static void* hptrToRaw(uint64_t hptr) {
     if (hptr == 0) return nullptr;
     HPointer hp;
@@ -35,36 +53,34 @@ static void* hptrToRaw(uint64_t hptr) {
     return Allocator::instance().resolve(hp);
 }
 
-
-// Declare the closure's full-arity slot kinds, as the compiler's papCreate
-// lowering does for typed wrappers (deriveAllParamKinds). The
-// asymmetric mock evaluators below model a typed wrapper whose slot 0 is
-// an unboxed Int, so the create must declare it — since the pap_extend
-// kind-conversion fix, extends CONVERT args to the slot's declared kind
-// instead of recording the caller's encoding, so an undeclared (legacy,
-// all-boxed) closure would box the captured 5 and the mock would misread.
+/// Sets the slot kinds of `closure` to `kindBitmap`, two bits per slot with slot 0 lowest. Fails the test if `closure`
+/// is the word 0.
+///
+/// Compiled code records the kinds of all the parameters when it creates a closure whose evaluator takes raw values.
+/// `eco_alloc_closure_fn` leaves every slot boxed, and `eco_pap_extend_l` boxes a raw Int captured into a boxed slot.
+/// Without this call it would box the captured Int, and the evaluators that expect a raw one would read a heap word as
+/// the number.
 static void declareSlotKinds(HPtr closure, uint64_t kindBitmap) {
     Closure* c = static_cast<Closure*>(hptrToRaw(closure.toBits()));
     TEST_ASSERT(c != nullptr);
     c->unboxed = kindBitmap;
 }
 
-// ============================================================================
-// Mock evaluator: matches the asymmetric (Int unboxed, Int boxed) signature a
-// compiler-generated wrapper for `((==) 5)` produces when slot 0 is captured
-// unboxed and slot 1 arrives via the boxed-args generic-apply path. The
-// runtime passes args[0] as raw i64 (per `closure->unboxed[0] = Int`) and
-// args[1] as a boxed HPointer (per `closure->unboxed[1] = Boxed`).
-// ============================================================================
-
+/// Whether `mock_eq_evaluator` has run since `reset_tracking`.
 static bool g_evaluator_called = false;
+/// Whether slot 1 held a boxed Int when `mock_eq_evaluator` last ran. Slot 0 is not covered.
 static bool g_args_were_valid_hptrs = false;
+/// The result of the last comparison `mock_eq_evaluator` made.
 static bool g_equality_result = false;
 
+/// Compares two Ints as the evaluator of a closure whose slot 0 is a raw Int and whose slot 1 is boxed, and returns the
+/// word of True or False. Records what it saw in the three flags above.
+///
+/// If `hptrToRaw` gives null for slot 1, no comparison is made and the result is the one already in
+/// `g_equality_result`.
 static void* mock_eq_evaluator(void* args[]) {
     g_evaluator_called = true;
 
-    // Slot 0: raw int64_t (unboxed capture). Slot 1: HPointer to ElmInt.
     int64_t a = reinterpret_cast<int64_t>(args[0]);
     uint64_t b = reinterpret_cast<uint64_t>(args[1]);
 
@@ -81,69 +97,52 @@ static void* mock_eq_evaluator(void* args[]) {
         Elm::Kernel::Export::encodeBoxedBool(g_equality_result));
 }
 
-// Reset global tracking state.
+/// Clears the three flags that `mock_eq_evaluator` sets.
 static void reset_tracking() {
     g_evaluator_called = false;
     g_args_were_valid_hptrs = false;
     g_equality_result = false;
 }
 
-// ============================================================================
-// Test: PAP with unboxed capture, saturated via eco_apply_closure
-//
-// Simulates: let eq = (==) in eq 5 5
-// 1. papCreate with mock_eq_evaluator, arity=2, no captures
-// 2. papExtend to capture unboxed i64 5 (bitmap=1) → PAP with 1 remaining
-// 3. eco_apply_closure with boxed i64 5 → saturated call
-// Evaluator must receive two valid boxed HPointers.
-// ============================================================================
-
+/// Checks `((==) 5) 5`, with the first 5 captured raw and the second passed boxed.
+///
+/// After the capture the closure holds one value of two, and slot 0 is raw. Applying it then runs the evaluator, which
+/// finds a boxed Int in slot 1 and equal numbers, and the result is True.
 static void test_generic_apply_boxes_captured_unboxed_int_equal() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     reset_tracking();
 
-    // Step 1: Create a closure for (==) with arity 2, no captures.
     HPtr eq_closure = eco_alloc_closure_fn(
         reinterpret_cast<void*>(&mock_eq_evaluator), 2, /*result_kind=*/0);
     TEST_ASSERT(eq_closure.toBits() != 0);
     declareSlotKinds(eq_closure, /*slot0=Int, slot1=boxed*/ 1);
 
-    // Step 2: Partially apply with unboxed i64 value 5.
-    // This simulates ((==) 5) — the 5 is stored unboxed in the PAP.
     uint64_t raw_5 = static_cast<uint64_t>(5);
-    static constexpr auto kIntArg = makeEvalParamLayout<1>(0, {PK_Int});  // arg[0] is unboxed
+    static constexpr auto kIntArg = makeEvalParamLayout<1>(0, {PK_Int});
     HPtr eq5_pap = eco_pap_extend_l(eq_closure, &raw_5, 1, asLayout(&kIntArg));
     TEST_ASSERT(eq5_pap.toBits() != 0);
 
-    // Verify the PAP has 1 captured value, 1 remaining.
     void* pap_ptr = hptrToRaw(eq5_pap.toBits());
     TEST_ASSERT(pap_ptr != nullptr);
     Closure* pap = static_cast<Closure*>(pap_ptr);
     TEST_ASSERT(pap->n_values == 1);
     TEST_ASSERT(pap->max_values == 2);
-    TEST_ASSERT((pap->unboxed & 1) == 1); // captured value is unboxed
+    TEST_ASSERT((pap->unboxed & 1) == 1);
 
-    // Step 3: Apply with one boxed arg (already an HPointer) to saturate.
-    // eco_apply_closure expects HPointer-encoded args.
     uint64_t boxed_5 = eco_alloc_int(5).toBits();
     TEST_ASSERT(boxed_5 != 0);
 
     HPtr result = eco_apply_closure(eq5_pap, &boxed_5, 1);
 
-    // Verify evaluator was called and received valid boxed HPointers.
     TEST_ASSERT(g_evaluator_called);
     TEST_ASSERT(g_args_were_valid_hptrs);
-    TEST_ASSERT(g_equality_result == true); // 5 == 5
+    TEST_ASSERT(g_equality_result == true);
 
-    // Verify result is boxed True.
     TEST_ASSERT(Elm::Kernel::Export::decodeBoxedBool(result.toBits()) == true);
 }
 
-// ============================================================================
-// Test: Same setup but with unequal values → False
-// Simulates: ((==) 5) 7
-// ============================================================================
-
+/// Checks `((==) 5) 7`, with the 5 captured raw and the 7 passed boxed: the evaluator runs, finds a boxed Int in slot 1
+/// and unequal numbers, and the result is False.
 static void test_generic_apply_boxes_captured_unboxed_int_not_equal() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     reset_tracking();
@@ -162,20 +161,15 @@ static void test_generic_apply_boxes_captured_unboxed_int_not_equal() { G1Synthe
 
     TEST_ASSERT(g_evaluator_called);
     TEST_ASSERT(g_args_were_valid_hptrs);
-    TEST_ASSERT(g_equality_result == false); // 5 != 7
+    TEST_ASSERT(g_equality_result == false);
     TEST_ASSERT(Elm::Kernel::Export::decodeBoxedBool(result.toBits()) == false);
 }
 
-// ============================================================================
-// Test: Use real Elm_Kernel_Utils_equal via a wrapper evaluator.
-//
-// `real_eq_evaluator_asymmetric` matches the asymmetric (Int unboxed, Int
-// boxed) signature used by the papExtend tests above — the wrapper boxes
-// its raw-int slot before delegating to the boxed-args runtime kernel.
-// `real_eq_evaluator_all_boxed` matches the symmetric all-boxed bitmap
-// (closure->unboxed = 0) used by the direct-call test below.
-// ============================================================================
-
+/// Compares two Ints with `Elm_Kernel_Utils_equal`, as the evaluator of a closure whose slot 0 is a raw Int and whose
+/// slot 1 is boxed, and returns the word of True or False.
+///
+/// It boxes slot 0, because the kernel function takes two heap words. That allocation may collect, and the copy of slot
+/// 1 held here is not rooted, so the result can be trusted only if no collection happens there.
 static void* real_eq_evaluator_asymmetric(void* args[]) {
     int64_t a_raw = reinterpret_cast<int64_t>(args[0]);
     uint64_t b = reinterpret_cast<uint64_t>(args[1]);
@@ -184,6 +178,8 @@ static void* real_eq_evaluator_asymmetric(void* args[]) {
     return reinterpret_cast<void*>(result.toBits());
 }
 
+/// Compares two values with `Elm_Kernel_Utils_equal`, as the evaluator of a closure whose two slots are boxed, and
+/// returns the word of True or False.
 static void* real_eq_evaluator_all_boxed(void* args[]) {
     uint64_t a = reinterpret_cast<uint64_t>(args[0]);
     uint64_t b = reinterpret_cast<uint64_t>(args[1]);
@@ -191,10 +187,11 @@ static void* real_eq_evaluator_all_boxed(void* args[]) {
     return reinterpret_cast<void*>(result.toBits());
 }
 
+/// Checks that a closure of the real `==` kernel function that has captured a raw 42 gives True for a boxed 42, and
+/// that a second one like it gives False for a boxed 99.
 static void test_generic_apply_with_real_kernel_equal() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
 
-    // Create (==) closure, capture unboxed 42, then apply boxed 42.
     HPtr eq_closure = eco_alloc_closure_fn(
         reinterpret_cast<void*>(&real_eq_evaluator_asymmetric), 2, /*result_kind=*/0);
     declareSlotKinds(eq_closure, /*slot0=Int, slot1=boxed*/ 1);
@@ -203,33 +200,26 @@ static void test_generic_apply_with_real_kernel_equal() { G1SyntheticHeapScope g
     static constexpr auto kIntArg = makeEvalParamLayout<1>(0, {PK_Int});
     HPtr eq42_pap = eco_pap_extend_l(eq_closure, &raw_42, 1, asLayout(&kIntArg));
 
-    // Apply with boxed 42 → should be True.
     uint64_t boxed_42 = eco_alloc_int(42).toBits();
     HPtr result_eq = eco_apply_closure(eq42_pap, &boxed_42, 1);
     TEST_ASSERT(Elm::Kernel::Export::decodeBoxedBool(result_eq.toBits()) == true);
 
-    // Apply with boxed 99 → should be False.
-    // Need a fresh PAP since the old one was consumed by saturated call.
+    // Applying a closure does not change it, so `eq42_pap` could be used again. This makes a second closure from
+    // `eq_closure` instead.
     HPtr eq42_pap2 = eco_pap_extend_l(eq_closure, &raw_42, 1, asLayout(&kIntArg));
     uint64_t boxed_99 = eco_alloc_int(99).toBits();
     HPtr result_neq = eco_apply_closure(eq42_pap2, &boxed_99, 1);
     TEST_ASSERT(Elm::Kernel::Export::decodeBoxedBool(result_neq.toBits()) == false);
 }
 
-// ============================================================================
-// Test: Both args unboxed (fully generic apply, no prior papExtend)
-//
-// Simulates what happens when lowerGenericApply boxes both i64 args at
-// codegen time and calls eco_apply_closure directly.
-// ============================================================================
-
+/// Checks that a closure with nothing captured and two boxed slots, applied to two boxed Ints in one call, gives True
+/// for 10 and 10 and False for 10 and 20. The same closure is applied both times.
 static void test_generic_apply_both_args_boxed_at_callsite() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
 
     HPtr eq_closure = eco_alloc_closure_fn(
         reinterpret_cast<void*>(&real_eq_evaluator_all_boxed), 2, /*result_kind=*/0);
 
-    // Both args boxed by caller (as lowerGenericApply does).
     uint64_t boxed_10 = eco_alloc_int(10).toBits();
     uint64_t boxed_10b = eco_alloc_int(10).toBits();
     uint64_t args[2] = { boxed_10, boxed_10b };
@@ -237,29 +227,22 @@ static void test_generic_apply_both_args_boxed_at_callsite() { G1SyntheticHeapSc
     HPtr result = eco_apply_closure(eq_closure, args, 2);
     TEST_ASSERT(Elm::Kernel::Export::decodeBoxedBool(result.toBits()) == true);
 
-    // Different values.
     uint64_t boxed_20 = eco_alloc_int(20).toBits();
     uint64_t args2[2] = { boxed_10, boxed_20 };
     HPtr result2 = eco_apply_closure(eq_closure, args2, 2);
     TEST_ASSERT(Elm::Kernel::Export::decodeBoxedBool(result2.toBits()) == false);
 }
 
-// ============================================================================
-// Test: generic apply of 70 args roots slots >= 64
-// (plans/wide-object-tail-kind-words-phase-2.md 2.2, B23)
-//
-// eco_apply_closure reaches eco_apply_closure_eval with a 70-slot all-boxed
-// layout (getAllBoxedLayout no longer clamps at 63, B19); the args buffer and
-// the spliced combined_args are rooted in 64-slot chunks. The evaluator forces
-// a minor GC and then checks that every arg, including slots 64..69, still
-// resolves to its Int.
-// ============================================================================
-
+/// Whether every argument was the expected Int when `eval70` last ran.
 static bool g_eval70_ok = false;
+/// The allocator's combined count of minor collections after the one `eval70` runs. Set only in builds with
+/// `ENABLE_GC_STATS`.
 [[maybe_unused]] static uint64_t g_eval70_minors = 0;
 
+/// Allocates garbage, runs a minor collection, and then checks that argument i of 70 is a boxed Int of value 1000 + i.
+/// Returns a boxed 1 if all are and a boxed 0 otherwise, and sets `g_eval70_ok` to match.
 static void* eval70(void* args[]) {
-    for (int i = 0; i < 20000; ++i) (void)alloc::allocInt(i);   // churn
+    for (int i = 0; i < 20000; ++i) (void)alloc::allocInt(i);
     Allocator::instance().minorGC();
 #if ENABLE_GC_STATS
     g_eval70_minors = Allocator::instance().getCombinedStats().minor_gc_count;
@@ -274,6 +257,15 @@ static void* eval70(void* args[]) {
     return reinterpret_cast<void*>(eco_alloc_int(ok ? 1 : 0).toBits());
 }
 
+/// Checks that all 70 arguments of one application can still be read after a minor collection inside the evaluator.
+///
+/// A root range covers at most 64 words, so the runtime must root the array it passes to the evaluator in more than one
+/// range. If it rooted only the first, slots 64 to 69 would keep the addresses the Ints had before the collection.
+///
+/// Only `ECO_HEAP_VALIDATE` builds check for a stale word when it is resolved. In others, the forward header that the
+/// collection left at the old address, if nothing has overwritten it, still leads a stale word to its Int, and the test
+/// passes. The caller's `args` is rooted here as well, so the test does not show whether the runtime roots that array.
+/// That a collection ran inside the evaluator is checked only in builds with `ENABLE_GC_STATS`.
 static void test_generic_apply_70_args_roots_slots_beyond_64() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     HPointer c = alloc::allocClosureK(eval70, 70, PK_Boxed);
@@ -290,16 +282,12 @@ static void test_generic_apply_70_args_roots_slots_beyond_64() { G1SyntheticHeap
     HPtr result = eco_apply_closure(HPtr::fromBits(cbits), args, 70);
     eco_gc_restore_stack_range_point(saved);
 #if ENABLE_GC_STATS
-    TEST_ASSERT(g_eval70_minors > minorsBefore);   // not vacuous: a GC ran inside
+    TEST_ASSERT(g_eval70_minors > minorsBefore);
 #endif
     TEST_ASSERT(g_eval70_ok);
     void* r = hptrToRaw(result.toBits());
     TEST_ASSERT(r && static_cast<ElmInt*>(r)->value == 1);
 }
-
-// ============================================================================
-// Registration
-// ============================================================================
 
 void registerGenericApplyBoxingTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase(

@@ -1,5 +1,51 @@
-// The lazy JIT's scheduler (plans/eco-run-jit-05-lazy-engine.md, Design 12, step 8). See
-// JitTests.hpp.
+// Tests of `UnitScheduler`, which decides which compile thread of the lazy JIT does what, and when.
+//
+// A mistake in it shows as a hang, as a unit compiled twice, or as work that goes on after the exit, and in a real run
+// it needs an order of events that seldom happens. So these tests run the scheduler alone. Fake callbacks stand in for
+// the compiler and the linker, and they can be made slow, or made to wait or fail, for a chosen unit, which arranges
+// the order.
+//
+// The terms are those of `EcoUnitScheduler.h`. A unit is a number here. To lower it is to call the fake `Lower`, and to
+// publish it is to call the fake `Publish`. A first call is a call of `demand` for a unit that is not published. After
+// `markMainStarted`, speculative threads may lower units ahead of their first call. Such a unit is then held, and a
+// first call that comes while it is still being lowered joins the job. Tiering lowers a unit a second time. Normally
+// the unit is published, a tier thread lowers it, and compile thread 0 links the result. The fallback, in which a
+// speculative thread lowers it, and sync mode are described at their tests. A loop entry is a smaller tier job, for one
+// loop, which is known by its site number. S is the number of speculative threads and k that of tier threads.
+//
+// Fixture:
+//
+// - `makeScheduler` makes a scheduler from one function that lowers a unit. It neither speculates nor tiers.
+// - `FakeEngine`, with `specScheduler` or `boundedScheduler`, is for speculation.
+// - `TierFake`, with `tierScheduler`, is for tiering, and `EntryFake` adds loop entries to it.
+//
+// Each scheduler starts real compile threads. A case that parks a thread, or that would end or hang the process if it
+// went wrong, may run in a forked child instead of the test process, and is then not registered on Windows. The threads
+// are real, so many cases wait with `waitFor` for a state to be reached. Many cases that check that something does not
+// happen sleep for a short time and then look once.
+//
+// What the tests establish:
+//
+// - First calls: two calls for one unit lower it once; totals of the plan, the units and the pauses, but not the sum of
+//   the pauses; `runAll` lowers each unit once and reports a failure; a first call after the exit ends the process with
+//   status 125.
+// - Threads: the number of calls of the thread hooks, the limits of `effectiveJitThreads`, and that a compile thread
+//   can use 4 MiB of stack.
+// - Parts before main: each part runs once, on a compile thread, and none runs after main has started.
+// - Speculation: a held unit is published without being lowered again; joined, failed and out-of-memory jobs; the
+//   limits on held bytes, memory, reach and quiet time; the order of seeds; the two reference graphs; the callback that
+//   prepares a speculative thread.
+// - The exit: `finishForExit` waits for a first call's unit and for a joined job, cancels other speculative jobs and
+//   the build of the reference graph, and returns when a compile thread calls it.
+// - Tiering: which units are accepted, and in which order they are lowered; which threads lower and link; forced and
+//   sync mode; the build of the split facts, the memory limit and units parked until the module is loaded; failures,
+//   a stop and the exit; that tier work leaves the totals of first calls alone.
+// - Loop entries: how each ends, on which threads it is lowered and linked, and what a stop and the exit do to it.
+//
+// Among what is not tested: the real engine's callbacks; data races as such; the destruction of a scheduler that has a
+// parked thread; `runAll` after the exit; `setAfterExitHandler`, `noteReferences` and the `refreshAdmission`
+// callbacks; `quietPercent` in a running scheduler; the refusal of memory for a tier job once the split facts are
+// built; and whether a tier thread that also serves first calls takes them before tier jobs.
 
 #include "JitTests.hpp"
 
@@ -28,8 +74,11 @@ using eco::jit::UnitScheduler;
 using eco::jit::UnitState;
 using namespace std::chrono_literals;
 
-// A scheduler whose `Lower` runs `work` (Lowered on true, Failed on false) and whose `Publish`
-// succeeds: 05's one-callback shape.
+/// Creates a scheduler that neither speculates nor tiers, for units numbered from 0 to `units` - 1, with `threads`
+/// compile threads.
+///
+/// `work(unit, requester)` lowers a unit and returns whether that succeeded. Publishing always succeeds. `work` runs on
+/// compile threads, possibly on several at once, and whatever it refers to must outlive the scheduler.
 std::unique_ptr<UnitScheduler> makeScheduler(uint32_t units, unsigned threads,
                                              const eco::jit::CompileThreadHooks &hooks,
                                              std::function<bool(uint32_t, uint32_t)> work) {
@@ -43,12 +92,17 @@ std::unique_ptr<UnitScheduler> makeScheduler(uint32_t units, unsigned threads,
         [](uint32_t, uint32_t) { return true; });
 }
 
+/// The numbers of calls of `onThreadStarted` and `onThreadEnding` since `testThreadHooks` began.
 std::atomic<int> gStarted{0}, gEnding{0};
+/// Counts a compile thread that has started. It is a `threadStarted` hook.
 void onThreadStarted() { ++gStarted; }
+/// Counts a compile thread that is ending. It is a `threadEnding` hook.
 void onThreadEnding() { ++gEnding; }
 
-// A demand of a published unit returns at once; two demands of one unit, from two threads, make
-// it once; the totals add up.
+/// Checks that calls of `demand` for one unit from two threads lower it once, and that a later call does no work.
+///
+/// Then checks totals that `setPlanTotals`, `recordUnit`, called once before main and once after, and `recordPause`,
+/// called twice after main, lead to. Of the pauses it checks the number and the longest, not the sum.
 void testDemandMakesOnce() {
     std::atomic<int> made{0};
     std::vector<std::atomic<int>> perUnit(4);
@@ -65,7 +119,7 @@ void testDemandMakesOnce() {
     other.join();
     TEST_ASSERT(perUnit[2] == 1);
     TEST_ASSERT(s.state(2) == UnitState::Published);
-    s.demand(2, 6);   // already published: no new work
+    s.demand(2, 6);   // the unit is published already
     TEST_ASSERT(made == 1);
     TEST_ASSERT(s.state(0) == UnitState::NotStarted);
     s.recordUnit(2, 30, 5ms);
@@ -83,7 +137,9 @@ void testDemandMakesOnce() {
     TEST_ASSERT(t.unitTime == std::chrono::steady_clock::duration(6ms));
 }
 
-// runAll makes every listed unit once and reports a failure.
+/// Checks that `runAll` returns true if all its units are published and false if one of them fails, and that two calls
+/// with units in common lower each unit once. After the first call it also checks that the unit lowered last had the
+/// requester `kNoRequester`.
 void testRunAllReportsFailure() {
     std::vector<std::atomic<int>> perUnit(10);
     std::atomic<uint32_t> requesterSeen{0};
@@ -103,8 +159,11 @@ void testRunAllReportsFailure() {
     TEST_ASSERT(s.state(8) == UnitState::Published);
 }
 
-// finishForExit returns only after the unit in flight is published, and afterwards no unit is
-// taken.
+/// Checks that `finishForExit` returns only once the unit being lowered for a first call is published, and that a
+/// second call returns too.
+///
+/// That the first call waited is judged by time: it must take more than 50 ms of the 150 ms that the lowering lasts. No
+/// other unit is asked for, so that unit 1 stays `NotStarted` shows only that the exit starts nothing by itself.
 void testFinishForExitWaitsForInFlight() {
     std::atomic<bool> inside{false}, finished{false};
     std::atomic<int> made{0};
@@ -124,12 +183,16 @@ void testFinishForExitWaitsForInFlight() {
     TEST_ASSERT(s.state(0) == UnitState::Published);
     TEST_ASSERT(std::chrono::steady_clock::now() - t0 > 50ms);
     mutator.join();
-    s.finishForExit();   // idempotent
+    s.finishForExit();
     TEST_ASSERT(s.state(1) == UnitState::NotStarted);
     TEST_ASSERT(made == 1);
 }
 
-// Every compile thread calls threadStarted once and threadEnding once.
+/// Checks that five compile threads make five calls of `threadStarted` and five of `threadEnding` by the time the
+/// scheduler is destroyed. The calls are counted together, not by thread.
+///
+/// It also checks that `effectiveJitThreads` keeps its own choice between 1 and `kDefaultJitThreadsCap`, takes a
+/// request of 3 as it is, and reduces one of 1000 to `kMaxJitThreads`.
 void testThreadHooks() {
     gStarted = 0;
     gEnding = 0;
@@ -151,7 +214,10 @@ void testThreadHooks() {
     TEST_ASSERT(eco::jit::effectiveJitThreads(1000) == eco::jit::kMaxJitThreads);
 }
 
-// A compile thread has the stack the scheduler asked for: a 4 MiB array on its stack is fine.
+/// Checks that a unit can be lowered with a 4 MiB array on the compile thread's stack, of which the first and the last
+/// byte are written.
+///
+/// The scheduler is asked for twice that, `kCompileThreadStackBytes`. The size it got is not checked.
 void testCompileThreadStack() {
     std::atomic<bool> ok{false};
     auto sp = makeScheduler(1, 1, {}, [&](uint32_t, uint32_t) {
@@ -170,24 +236,32 @@ using eco::jit::LowerOutcome;
 using eco::jit::LowerReason;
 using eco::jit::LowerResult;
 
-/**
- * A fake engine for the speculation rows: counts lowerings and publications per unit, by
- * reason, and can make chosen units fail their speculative lowering or block in it.
- */
+/// A stand-in for the engine in the tests of speculation. It counts what is done to each unit, and can make the
+/// speculative lowering of a chosen unit wait or fail.
+///
+/// The members that choose a unit hold its number, or -1 for none. They act on speculative lowerings only: a lowering
+/// for a first call always succeeds at once. The scheduler's callbacks refer to this object, so it must outlive the
+/// scheduler.
 struct FakeEngine {
+    /// Creates a fake for units numbered from 0 to `units` - 1, in which every lowering succeeds.
     explicit FakeEngine(uint32_t units) : lowered(units), specLowered(units), published(units) {}
+    /// By unit: the lowerings that succeeded, those of them that were speculative, and the publications.
     std::vector<std::atomic<int>> lowered, specLowered, published;
-    std::atomic<int> specFailUnit{-1};       // this unit's speculative lowering fails
-    std::atomic<int> slowUnit{-1};           // this unit's speculative lowering waits for `release`
-    std::atomic<int> throwUnit{-1};          // this unit's speculative lowering throws bad_alloc
-    std::atomic<int> absorbUnit{-1};         // this unit's speculative lowering hits a fatal error
-    std::atomic<int> specSleepMs{0};         // every other speculative lowering takes this long
-    std::atomic<bool> ignoreCancel{false};   // the slow unit waits for `release` only
+    std::atomic<int> specFailUnit{-1};       ///< Its lowering returns `Failed`.
+    std::atomic<int> slowUnit{-1};           ///< Its lowering waits for `release`, or for its cancel flag.
+    std::atomic<int> throwUnit{-1};          ///< Its lowering throws `std::bad_alloc`.
+    std::atomic<int> absorbUnit{-1};         ///< Its lowering gives up as after an LLVM fatal error.
+    std::atomic<int> specSleepMs{0};         ///< How long the lowering of each unit but `slowUnit` sleeps.
+    std::atomic<bool> ignoreCancel{false};   ///< `slowUnit` waits for `release` only.
     std::atomic<bool> slowBegun{false}, release{false};
-    std::atomic<UnitScheduler *> scheduler{nullptr};   // for absorbUnit
-    std::vector<uint32_t> specOrder;         // speculative lowerings in order (guarded by orderMutex)
+    /// The scheduler that `absorbUnit` needs, or null if there is no such unit. Not owned.
+    std::atomic<UnitScheduler *> scheduler{nullptr};
+    std::vector<uint32_t> specOrder;         ///< The speculative lowerings begun, in order. Guarded by `orderMutex`.
     std::mutex orderMutex;
 
+    /// Lowers unit `u` as the members above say, for the reason `why`. A lowered unit counts as one held byte.
+    ///
+    /// `cancel` tells `slowUnit` to stop waiting. It may be null, and then only `release` ends the wait.
     LowerOutcome lower(uint32_t u, LowerReason why, const std::atomic<bool> *cancel) {
         if (why == LowerReason::Speculative) {
             {
@@ -203,7 +277,7 @@ struct FakeEngine {
                 std::this_thread::sleep_for(std::chrono::milliseconds(specSleepMs.load()));
             }
             if ((int)u == throwUnit) throw std::bad_alloc();
-            if ((int)u == absorbUnit) scheduler.load()->absorbFatalOnThisThread();   // parks
+            if ((int)u == absorbUnit) scheduler.load()->absorbFatalOnThisThread();   // does not return
             if ((int)u == specFailUnit) return {LowerResult::Failed, 0};
             ++specLowered[u];
         }
@@ -212,6 +286,10 @@ struct FakeEngine {
     }
 };
 
+/// Creates a scheduler for `f` that speculates under policy `Plan`, on every compile thread but thread 0.
+///
+/// `heldBytes` is the limit on held bytes, where each held unit counts as one and 0 means no limit. `admit` is
+/// `SpeculationOptions::admit`; null admits every job. `f` must outlive the scheduler.
 std::unique_ptr<UnitScheduler> specScheduler(FakeEngine &f, uint32_t units, unsigned threads,
                                              uint64_t heldBytes,
                                              std::function<bool(unsigned)> admit = nullptr) {
@@ -232,13 +310,15 @@ std::unique_ptr<UnitScheduler> specScheduler(FakeEngine &f, uint32_t units, unsi
         std::move(spec));
 }
 
-// Waits up to 10 s for `cond`.
+/// Waits until `cond` returns true, and returns whether it did. It gives up after 10,000 tries about 1 ms apart, which
+/// takes 10 s or more.
 bool waitFor(const std::function<bool()> &cond) {
     for (int i = 0; i < 10000 && !cond(); ++i) std::this_thread::sleep_for(1ms);
     return cond();
 }
 
-// A held unit's first call publishes it without lowering it again.
+/// Checks that all six units are lowered ahead of any call, and that the first call of a held one publishes it without
+/// lowering it again and counts it as used.
 void testHeldUnitPublishes() {
     FakeEngine f(6);
     auto s = specScheduler(f, 6, 2, 0);
@@ -252,8 +332,10 @@ void testHeldUnitPublishes() {
     TEST_ASSERT(s->totals().specUsed == 1);
 }
 
-// A first call of a unit a speculative job is lowering waits for that job: the unit is lowered
-// once and published by Publish.
+/// Checks that a first call of a unit that a speculative job is lowering joins the job: the unit is lowered once, and
+/// published once.
+///
+/// The job is released 50 ms after a helper thread has started, and the call is expected to come sooner.
 void testJoinedDemand() {
     FakeEngine f(4);
     f.slowUnit = 0;
@@ -271,7 +353,8 @@ void testJoinedDemand() {
     TEST_ASSERT(s->speculationNote(0) == eco::jit::SpeculationNote::Joined);
 }
 
-// A unit whose speculative lowering failed is lowered once more on its first call.
+/// Checks that a unit whose speculative lowering failed goes back to `NotStarted`, and is lowered and published on its
+/// first call.
 void testFailedSpeculationLowersOnDemand() {
     FakeEngine f(4);
     f.specFailUnit = 1;
@@ -281,14 +364,15 @@ void testFailedSpeculationLowersOnDemand() {
     TEST_ASSERT(s->state(1) == UnitState::NotStarted);
     s->demand(1, 1);
     TEST_ASSERT(s->state(1) == UnitState::Published);
-    TEST_ASSERT(f.lowered[1] == 1 && f.specLowered[1] == 0);   // the failed one counted nothing
+    TEST_ASSERT(f.lowered[1] == 1 && f.specLowered[1] == 0);   // `f` does not count the lowering that failed
     TEST_ASSERT(s->speculationNote(1) == eco::jit::SpeculationNote::Failed);
 }
 
-// The held budget stops speculation at the cap; publishing makes room again.
+/// Checks that speculation pauses once the held units reach the limit on held bytes, and that publishing one of them
+/// lets it lower one more.
 void testHeldBudget() {
     FakeEngine f(10);
-    auto s = specScheduler(f, 10, 2, 3);   // each held unit counts one byte
+    auto s = specScheduler(f, 10, 2, 3);   // room for three units
     s->markMainStarted();
     TEST_ASSERT(waitFor([&] { return s->totals().specLowered == 3; }));
     std::this_thread::sleep_for(120ms);
@@ -298,7 +382,8 @@ void testHeldBudget() {
     TEST_ASSERT(waitFor([&] { return s->totals().specLowered == 4; }));
 }
 
-// While admission says no, no speculative job starts; once it says yes, jobs start.
+/// Checks that no unit is lowered ahead in the first 100 ms while `admit` returns false, and that all of them are once
+/// it returns true.
 void testAdmission() {
     FakeEngine f(5);
     std::atomic<bool> allow{false};
@@ -310,7 +395,8 @@ void testAdmission() {
     TEST_ASSERT(waitFor([&] { return s->totals().specLowered == 5; }));
 }
 
-// Seeded units come first, in the order given.
+/// Checks that seeded units are lowered ahead before any other, in the order given, and that the first unit by number
+/// comes next.
 void testSeedsFirst() {
     FakeEngine f(10);
     auto s = specScheduler(f, 10, 2, 0);
@@ -323,11 +409,14 @@ void testSeedsFirst() {
                 f.specOrder[2] == 0);
 }
 
+/// The number of calls of `onSpecThreadEnding` since `testExitCancelsSpeculation` began.
 std::atomic<int> gSpecEnding{0};
+/// Counts a compile thread that is ending. It is a `threadEnding` hook.
 void onSpecThreadEnding() { ++gSpecEnding; }
 
-// finishForExit cancels a running speculative job, returns once it stopped, and the compile
-// threads stay alive (blocked) until the scheduler is destroyed.
+/// Checks that `finishForExit` cancels a running speculative job, whose unit goes back to `NotStarted`, and that only
+/// the first call of it reports `first`. Neither compile thread has begun to end 20 ms later, and both have ended once
+/// the scheduler is destroyed.
 void testExitCancelsSpeculation() {
     FakeEngine f(4);
     f.slowUnit = 0;
@@ -361,24 +450,28 @@ void testExitCancelsSpeculation() {
     TEST_ASSERT(gSpecEnding == 2);
 }
 
-// Runs `scenario` in a forked child with a 20 s alarm and returns the result.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Runs `scenario` in a forked child, whose exit status is the scenario's result, and returns how the child ended and
+/// what it wrote to stderr. An alarm ends the child after 20 s.
 ForkedChild::ChildResult inChild(const std::function<int()> &scenario) {
     return ForkedChild::runInChild([&] {
-        alarm(20);   // a hang fails the case instead of the suite
+        alarm(20);   // so that a hang fails this case and does not stop the suite
         return scenario();
     });
 }
 #endif
 
-// Fails unless the child exited 0.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Fails the test unless the child exited with status 0. The message holds what the child wrote to stderr.
 void expectChildOk(const ForkedChild::ChildResult &r) {
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
 }
 #endif
 
+/// Checks `cond` in a scenario that `inChild` runs. If it is false, prints it with its line number on stderr and
+/// returns 1 from the enclosing function, which must return `int`. It is a macro so that it can return, and
+/// can print the text of `cond`.
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
         if (!(cond)) {                                                                         \
@@ -387,8 +480,8 @@ void expectChildOk(const ForkedChild::ChildResult &r) {
         }                                                                                      \
     } while (0)
 
-// A first call that joined a speculative job finishes when finishForExit runs: the job is not
-// cancelled, it is published, and finishForExit returns only after it (06 review S12.1).
+/// Checks that `finishForExit` does not cancel a speculative job that a first call has joined. Both calls are still
+/// waiting 30 ms later. Once the job is released both return, and the unit has been lowered once and published once.
 void testJoinedJobAtExitIsPublished() {
     FakeEngine f(4);
     f.slowUnit = 0;
@@ -406,7 +499,7 @@ void testJoinedJobAtExitIsPublished() {
         finished = true;
     });
     std::this_thread::sleep_for(30ms);
-    TEST_ASSERT(!finished.load() && !called.load());   // both wait for the joined job
+    TEST_ASSERT(!finished.load() && !called.load());
     f.release = true;
     caller.join();
     exiter.join();
@@ -415,7 +508,8 @@ void testJoinedJobAtExitIsPublished() {
     TEST_ASSERT(s->totals().specCancelled == 0);
 }
 
-// A joined speculative job that fails is lowered again for the waiting call, once (S12.2).
+/// Checks that when a joined speculative job fails, the unit is lowered again for the waiting call, once, and published
+/// once.
 void testJoinedJobThatFails() {
     FakeEngine f(4);
     f.slowUnit = 0;
@@ -434,9 +528,9 @@ void testJoinedJobThatFails() {
     TEST_ASSERT(s->speculationNote(0) == eco::jit::SpeculationNote::Failed);
 }
 
-// A joined speculative job whose thread absorbs a fatal error (and parks) is lowered again for
-// the waiting call, once (S12.2).
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that when the thread of a joined speculative job is parked after a fatal error, the unit is lowered again for
+/// the waiting call, once, and published once.
 void testJoinedJobAbsorbed() {
     expectChildOk(inChild([] {
         FakeEngine f(4);
@@ -455,13 +549,13 @@ void testJoinedJobAbsorbed() {
         CHILD_CHECK(s->state(0) == UnitState::Published);
         CHILD_CHECK(f.lowered[0] == 1 && f.published[0] == 1);
         CHILD_CHECK(s->totals().specFatal == 1);
-        std::_Exit(0);   // a parked thread stays; do not destroy the scheduler under it
+        std::_Exit(0);   // leaves without destroying the scheduler, which has a parked thread
     }));
 }
 #endif
 
-// Policy Refs: finishForExit waits for (and cancels) the reference graph's build, so no compile
-// thread works after it returns (06 review S3).
+/// Checks that under policy `Refs` `finishForExit` cancels the build of the reference graph and waits for it to return.
+/// Otherwise a compile thread could still be at work after the exit.
 void testExitWaitsForRefsBuild() {
     FakeEngine f(4);
     std::atomic<bool> buildBegun{false}, buildReturned{false}, sawCancel{false};
@@ -492,9 +586,10 @@ void testExitWaitsForRefsBuild() {
     TEST_ASSERT(sawCancel.load());
 }
 
-// finishForExit called on a compile thread inside its own item (a unit's code exiting through
-// the before-exit hook) returns instead of waiting for itself (06 review S4).
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that `finishForExit` returns when the compile thread that is publishing a unit calls it, instead of waiting
+/// for that thread's own work, and that the unit is then published. Code that runs while a unit is linked can end the
+/// process in this way.
 void testFinishForExitOnCompileThread() {
     expectChildOk(inChild([] {
         std::unique_ptr<UnitScheduler> s;
@@ -517,9 +612,9 @@ void testFinishForExitOnCompileThread() {
 }
 #endif
 
-// A std::bad_alloc thrown by a speculative job is a failed speculative lowering: the unit is
-// lowered again on its first call; nothing terminates (06 review S8, HEAP_103).
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that a `std::bad_alloc` thrown by a speculative job does not end the process. It counts as a failed job, and
+/// the unit is lowered again on its first call.
 void testSpeculativeBadAllocIsAbsorbed() {
     expectChildOk(inChild([] {
         FakeEngine f(4);
@@ -535,9 +630,9 @@ void testSpeculativeBadAllocIsAbsorbed() {
 }
 #endif
 
-// A demand of a unit not in flight after finishForExit ends the process with 125 and a line
-// (review finding F7), instead of hanging.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that a first call after `finishForExit` ends the process with status 125 and a message, for a unit on which
+/// no work has begun. If the call waited for ever instead, this test would hang, because its child has no alarm.
 void testDemandAfterExitEnds() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         auto sp = makeScheduler(3, 1, {}, [](uint32_t, uint32_t) { return true; });
@@ -552,9 +647,12 @@ void testDemandAfterExitEnds() {
 }
 #endif
 
-// A scheduler with the bounds of bounded speculation: `policy`, `threads - 1` speculative
-// threads, `reach` and `quiet`, and for Refs the reference graph `graph` and, when `deep` is
-// not empty, the graph followed beyond the first step.
+/// Creates a scheduler for `f` that speculates under `policy`, on every compile thread but thread 0, with limits on how
+/// far and for how long.
+///
+/// `reach` and `quiet` are the members of `SpeculationOptions` with those names. `graph` is the reference graph, which
+/// only policy `Refs` uses: for each unit, the units it refers to. `deep` is the graph for the steps after the first;
+/// if it is empty, every step uses `graph`. `f` must outlive the scheduler.
 std::unique_ptr<UnitScheduler> boundedScheduler(FakeEngine &f, uint32_t units, unsigned threads,
                                                 eco::jit::SpeculatePolicy policy, uint32_t reach,
                                                 std::chrono::steady_clock::duration quiet,
@@ -580,9 +678,9 @@ std::unique_ptr<UnitScheduler> boundedScheduler(FakeEngine &f, uint32_t units, u
         std::move(spec));
 }
 
-// The decision functions of bounded speculation: armed until `quiet` has passed since the
-// latest first call; a unit is within reach up to `reach` reference steps. The defaults bound
-// nothing.
+/// Checks the functions that decide whether speculation may go on, at and around their limits: `speculationArmed`,
+/// `speculationQuietWindow` and `withinSpeculationReach`. It also checks that with the defaults of `SpeculationOptions`
+/// the quiet window is still open after a year and a depth of `UINT32_MAX` - 1 is within reach.
 void testBoundDecisions() {
     using D = std::chrono::steady_clock::duration;
     const D q = std::chrono::milliseconds(300);
@@ -591,7 +689,7 @@ void testBoundDecisions() {
     TEST_ASSERT(!eco::jit::speculationArmed(q, q));
     TEST_ASSERT(!eco::jit::speculationArmed(std::chrono::hours(1), q));
     TEST_ASSERT(!eco::jit::speculationArmed(D::zero(), D::zero()));
-    // The window: `quiet`, or the percentage of the time from main to the first call if longer.
+    // The percentage of the time from main to the first call is longer than `q` only in the third case.
     TEST_ASSERT(eco::jit::speculationQuietWindow(D::zero(), q, 10) == q);
     TEST_ASSERT(eco::jit::speculationQuietWindow(std::chrono::seconds(2), q, 10) == q);
     TEST_ASSERT(eco::jit::speculationQuietWindow(std::chrono::seconds(60), q, 10) ==
@@ -608,9 +706,9 @@ void testBoundDecisions() {
     TEST_ASSERT(eco::jit::withinSpeculationReach(UINT32_MAX - 1, unbounded.reach));
 }
 
-// Policy Refs with reach 2 on a chain 0 -> 1 -> ... -> 9: after the first call of unit 0 only
-// units 1 and 2 are lowered ahead; the first call of held unit 2 re-arms the reach from it
-// (units 3 and 4), and nothing beyond is ever started.
+/// Checks a reach of 2 under policy `Refs`, on a chain in which each unit refers to the next. The first call of unit 0
+/// has units 1 and 2 lowered ahead. The first call of unit 2, which is held, is a new starting point and has units 3
+/// and 4 lowered. Each time, no further unit has been lowered 150 ms later.
 void testReachBound() {
     constexpr uint32_t n = 10;
     std::vector<std::vector<uint32_t>> chain(n);
@@ -625,7 +723,7 @@ void testReachBound() {
     TEST_ASSERT(s->totals().specLowered == 2);
     TEST_ASSERT(s->state(1) == UnitState::Held && s->state(2) == UnitState::Held);
     TEST_ASSERT(s->state(3) == UnitState::NotStarted);
-    s->demand(2, 2);   // a held unit's first call
+    s->demand(2, 2);
     TEST_ASSERT(s->state(2) == UnitState::Published && f.lowered[2] == 1);
     TEST_ASSERT(waitFor([&] { return s->totals().specLowered == 4; }));
     std::this_thread::sleep_for(150ms);
@@ -636,11 +734,14 @@ void testReachBound() {
     TEST_ASSERT((f.specOrder == std::vector<uint32_t>{1, 2, 3, 4}));
 }
 
-// Policy Refs with a deep graph, reach 3: the references of a published unit come from the
-// first graph (depth 1), those of a held unit from the deep one (depths 2 and 3). Unit 0's first
-// call offers 1 and 2; held 1 offers only 3 (its deep list), not 4; held 3 offers only 5, not 6;
-// held 5 (depth 3) offers nothing (7 would be depth 4). The first call of held unit 3 offers its
-// first-graph list afresh at depth 1: 6 (5 is held already).
+/// Checks policy `Refs` with two graphs and a reach of 3: what a published unit refers to is read from the first graph,
+/// and what a held unit refers to from the deep one.
+///
+/// - The first call of unit 0 has 1 and 2 lowered, from the first graph, and not 9, which only the deep graph gives.
+/// - Held unit 1 then leads to 3, and not to 4, which only the first graph gives. Held unit 3 leads to 5 in the same
+///   way, and not to 6.
+/// - Held unit 5 is at depth 3, so it leads to nothing: 7 would be at depth 4.
+/// - The first call of unit 3 then has 6 lowered, from the first graph. Unit 5, also there, is held already.
 void testDeepRefs() {
     constexpr uint32_t n = 10;
     std::vector<std::vector<uint32_t>> near(n), deep(n);
@@ -664,7 +765,7 @@ void testDeepRefs() {
         TEST_ASSERT(s->state(u) == UnitState::Held);
     for (uint32_t u : {4u, 6u, 7u, 8u, 9u})
         TEST_ASSERT(s->state(u) == UnitState::NotStarted);
-    s->demand(3, 3);   // a held unit's first call
+    s->demand(3, 3);
     TEST_ASSERT(s->state(3) == UnitState::Published && f.lowered[3] == 1);
     TEST_ASSERT(waitFor([&] { return s->totals().specLowered == 5; }));
     std::this_thread::sleep_for(150ms);
@@ -673,42 +774,46 @@ void testDeepRefs() {
     TEST_ASSERT(s->state(4) == UnitState::NotStarted && s->state(7) == UnitState::NotStarted);
 }
 
-// Every policy goes quiet: once `quiet` has passed since the latest first call, no new
-// speculative job starts; the job in flight then still ends (Held, not cancelled); a first
-// call re-arms speculation; finishForExit drains a quiet scheduler at once.
+/// Checks the quiet window, of 150 ms, under policy `Plan`. Once it has passed since the latest first call, no new
+/// speculative job starts, but the one in progress still ends with its unit held. Another first call starts speculation
+/// again, which stops once more before every unit is lowered. `finishForExit` then finds no work in flight.
+///
+/// The case depends on time: units 0 to 2 must be lowered, and unit 3 begun, within the first window.
 void testQuietStop() {
     constexpr uint32_t n = 60;
     FakeEngine f(n);
-    f.slowUnit = 3;   // units 0-2 are lowered, then unit 3 waits for `release`
+    f.slowUnit = 3;   // units 0 to 2 are lowered first
     f.ignoreCancel = true;
     f.specSleepMs = 5;
     auto s = boundedScheduler(f, n, 2, eco::jit::SpeculatePolicy::Plan, UINT32_MAX, 150ms);
     s->markMainStarted();
-    s->demand(59, 1);   // the first call: the quiet window counts from here
+    s->demand(59, 1);   // the window opens with the first call, not with main
     TEST_ASSERT(waitFor([&] { return f.slowBegun.load(); }));
-    std::this_thread::sleep_for(250ms);   // quiet: 150 ms without a first call
+    std::this_thread::sleep_for(250ms);   // longer than the window
     f.release = true;
     TEST_ASSERT(waitFor([&] { return s->state(3) == UnitState::Held; }));
     std::this_thread::sleep_for(150ms);
     TEST_ASSERT(s->totals().specLowered == 4);
     TEST_ASSERT(s->totals().specCancelled == 0);
     TEST_ASSERT(s->state(4) == UnitState::NotStarted);
-    s->demand(50, 1);   // a first call re-arms speculation
+    s->demand(50, 1);
     TEST_ASSERT(s->state(50) == UnitState::Published);
     TEST_ASSERT(waitFor([&] { return s->totals().specLowered > 4; }));
-    // Quiet again after another 150 ms: speculation stops well short of the 60 units.
+    // Long enough for all the other units to be lowered ahead, at 5 ms each, if the window did not close.
     std::this_thread::sleep_for(400ms);
     const uint32_t stopped = s->totals().specLowered;
     TEST_ASSERT(stopped < n - 2);
     std::this_thread::sleep_for(100ms);
     TEST_ASSERT(s->totals().specLowered == stopped);
     eco::jit::ExitWait w = s->finishForExit();
-    TEST_ASSERT(w.first && w.jobsWaited == 0);   // nothing to wait for: speculation had stopped
+    TEST_ASSERT(w.first && w.jobsWaited == 0);
 }
 
-// The speculative-role callback runs once on each speculative thread (1..S), before the
-// reference graph build and before that thread's first speculative job, and never on thread 0
-// or on a thread above S.
+/// Checks where `SpeculationOptions::enterSpeculativeRole` is called, with S = 2 and four compile threads: once on
+/// thread 1, at most once on thread 2, and never on threads 0 and 3. On each thread it comes before any speculative
+/// lowering and before the build of the reference graph.
+///
+/// It is not required on thread 2, because thread 1 may do all the work before thread 2 wakes.
 void testSpeculativeRoleFirst() {
     struct Event { int thread; char what; };   // 'r' role, 'b' build, 'l' speculative lowering
     std::mutex m;
@@ -722,7 +827,7 @@ void testSpeculativeRoleFirst() {
     for (uint32_t u = 1; u < n; ++u) graph[0].push_back(u);
     eco::jit::SpeculationOptions spec;
     spec.policy = eco::jit::SpeculatePolicy::Refs;
-    spec.speculativeThreads = 2;   // of 4 threads: thread 3 stays idle after main
+    spec.speculativeThreads = 2;   // thread 3 then does nothing after main
     spec.enterSpeculativeRole = [&] { note('r'); };
     spec.buildRefs = [&](const std::atomic<bool> &) {
         note('b');
@@ -753,7 +858,7 @@ void testSpeculativeRoleFirst() {
             ++roles[e.thread];
             entered[e.thread] = true;
         } else {
-            TEST_ASSERT(entered[e.thread]);   // build or job only after the role was entered
+            TEST_ASSERT(entered[e.thread]);
         }
     }
     TEST_ASSERT(roles[0] == 0 && roles[3] == 0);
@@ -762,37 +867,52 @@ void testSpeculativeRoleFirst() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Tier-up (plans/eco-run-tiering-06-tier-scheduler.md, HEAP_106)
+// Tiering
 
 using eco::jit::TierLowerResult;
 using eco::jit::TierOptions;
 using eco::jit::TierPolicy;
 using eco::jit::TierState;
 
-/**
- * A fake engine for the tier rows: counts tier lowerings and publications per unit, records the
- * compile thread each ran on and the order of the lowerings, and can hold, fail or throw.
- */
+/// A stand-in for the engine in the tests of tiering. It counts, by unit, the tier-1 lowerings and links that succeed.
+/// It also records the order in which lowerings begin, and the numbers of the compile threads that lower, link or enter
+/// the tier role. It can make the work on a chosen unit wait or fail.
+///
+/// The members that choose a unit hold its number, or -1 for none. The scheduler's callbacks refer to this object, so
+/// it must outlive the scheduler. "Lowering" and "publishing" mean the tier-1 work here, except in `demandLowered`.
 struct TierFake {
+    /// Creates a fake for units numbered from 0 to `units` - 1, in which all work succeeds.
     explicit TierFake(uint32_t units)
         : tierLowered(units), tierPublished(units), demandLowered(units), units(units) {}
+    /// By unit: the lowerings and publications that succeeded, and the calls of the scheduler's `Lower`, which makes
+    /// the tier-0 object for a first call or ahead of one.
     std::vector<std::atomic<int>> tierLowered, tierPublished, demandLowered;
     uint32_t units;
-    std::mutex m;
-    std::vector<uint32_t> order;              // tier lowerings in order
+    std::mutex m;                             ///< Guards the four vectors below.
+    std::vector<uint32_t> order;              ///< The units whose lowering began, in order.
+    /// The numbers of the compile threads that called `lower`, `publish` and `TierOptions::enterTierRole`, one entry
+    /// for each call.
     std::vector<int> lowerThreads, publishThreads, roleThreads;
-    std::atomic<int> prepares{0}, dropped{0};
-    std::atomic<bool> prepareBeforeLower{true};
-    std::atomic<int> lowerSleepMs{0};
-    std::atomic<int> holdUnit{-1};            // this unit's tier lowering waits for `release` or its cancel
+    std::atomic<int> prepares{0}, dropped{0};     ///< The calls of `prepare` and `dropped` of `TierOptions`.
+    std::atomic<bool> prepareBeforeLower{true};   ///< No unit was lowered before the first call of `prepare`.
+    std::atomic<int> lowerSleepMs{0};         ///< How long the lowering of each unit but `holdUnit` sleeps.
+    std::atomic<int> holdUnit{-1};            ///< Its lowering waits for `release`, or for its cancel flag.
     std::atomic<bool> holdBegun{false}, release{false};
+    /// The units whose lowering returns `Abandoned`, throws `std::bad_alloc`, and gives up as after an LLVM fatal
+    /// error, and the unit whose publication fails.
     std::atomic<int> failUnit{-1}, throwUnit{-1}, absorbUnit{-1}, publishFailUnit{-1};
-    std::atomic<int> publishHoldUnit{-1};     // this unit's publish waits for `publishRelease`
+    std::atomic<int> publishHoldUnit{-1};     ///< Its publication waits for `publishRelease`, and for nothing else.
     std::atomic<bool> publishBegun{false}, publishRelease{false};
-    std::atomic<int> running{0}, maxRunning{0};
+    std::atomic<int> running{0}, maxRunning{0};   ///< The lowerings running now, and the most there were at once.
+    /// The scheduler that `absorbUnit` needs. `tierScheduler` sets it; it is null before that. Not owned.
     std::atomic<UnitScheduler *> scheduler{nullptr};
+    /// A test sets `afterExit` once `finishForExit` has returned. `ranAfterExit` then becomes true if `lower` or
+    /// `publish` is called.
     std::atomic<bool> afterExit{false}, ranAfterExit{false};
 
+    /// Lowers unit `u` as the members above say.
+    ///
+    /// `cancel` tells `holdUnit` to stop waiting. It may be null, and then only `release` ends the wait.
     TierLowerResult lower(uint32_t u, const std::atomic<bool> *cancel) {
         if (afterExit) ranAfterExit = true;
         if (prepares == 0) prepareBeforeLower = false;
@@ -814,11 +934,12 @@ struct TierFake {
             std::this_thread::sleep_for(std::chrono::milliseconds(lowerSleepMs.load()));
         }
         if ((int)u == throwUnit) throw std::bad_alloc();
-        if ((int)u == absorbUnit) scheduler.load()->absorbFatalOnThisThread();   // parks
+        if ((int)u == absorbUnit) scheduler.load()->absorbFatalOnThisThread();   // does not return
         if ((int)u == failUnit) return TierLowerResult::Abandoned;
         ++tierLowered[u];
         return TierLowerResult::Lowered;
     }
+    /// Publishes unit `u` as the members above say. Returns false for `publishFailUnit`.
     bool publish(uint32_t u) {
         if (afterExit) ranAfterExit = true;
         {
@@ -833,6 +954,11 @@ struct TierFake {
         ++tierPublished[u];
         return true;
     }
+    /// Returns options that turn tiering on with `k` tier threads, make every unit eligible, and call this object,
+    /// which must outlive the scheduler that gets them.
+    ///
+    /// `fallback` is copied to `TierOptions::fallback`. The scheduler works that member out for itself, so the argument
+    /// has no effect.
     TierOptions options(unsigned k, bool fallback = false) {
         TierOptions t;
         t.policy = TierPolicy::On;
@@ -856,8 +982,12 @@ struct TierFake {
     }
 };
 
-// A scheduler with `threads` compile threads, S speculative ones (policy Plan when S > 0) and the
-// tier options given. Demand lowerings count in `f.demandLowered`.
+/// Creates a scheduler for the units of `f` with `threads` compile threads, `S` of them speculative, and the tier
+/// options `tier`, and stores its address in `f.scheduler`.
+///
+/// If `S` is not 0, it speculates under policy `Plan`, and `specAdmit` is `SpeculationOptions::admit`, where null
+/// admits every job. Making tier-0 objects and publishing them always succeeds. `specLowered`, if not null, counts the
+/// speculative lowerings begun. It and `f` must outlive the scheduler.
 std::unique_ptr<UnitScheduler> tierScheduler(TierFake &f, unsigned threads, unsigned S, TierOptions tier,
                                              std::function<bool(unsigned)> specAdmit = nullptr,
                                              std::atomic<int> *specLowered = nullptr) {
@@ -877,18 +1007,20 @@ std::unique_ptr<UnitScheduler> tierScheduler(TierFake &f, unsigned threads, unsi
     return s;
 }
 
-// Publishes units [0, n) by demand.
+/// Makes the first call of each unit below `n`, in order, so that all of them are published.
 void publishAll(UnitScheduler &s, uint32_t n) {
     for (uint32_t u = 0; u < n; ++u) s.demand(u, u);
 }
 
-// JitRunProfile (plans/jit-runtime-opt-02-cached-profiles.md Design 7): class A (full-bar
-// verdicts) before class B (low-bar verdicts), each FIFO; the drain waits for both; totals count
-// class B apart.
+/// Checks that units queued with `lowBar`, called class B, are lowered after all the others, called class A, and that
+/// each class is lowered in the order of the requests.
+///
+/// A unit already queued in class B is refused for class A. `waitTierIdle` returns once all eight units are published,
+/// and the totals count those of class B separately as well.
 void testTierClassesAThenB() {
     constexpr uint32_t n = 12;
     TierFake f(n);
-    f.holdUnit = 0;   // the first job holds the one tier thread while the queues fill
+    f.holdUnit = 0;   // occupies the one tier thread while the queues fill
     auto s = tierScheduler(f, 3, 0, f.options(1));
     s->markMainStarted();
     publishAll(*s, n);
@@ -898,7 +1030,7 @@ void testTierClassesAThenB() {
     for (uint32_t u : {4u, 5u}) TEST_ASSERT(s->requestTierUp(u));
     TEST_ASSERT(s->requestTierUp(6, true));
     TEST_ASSERT(s->requestTierUp(7));
-    TEST_ASSERT(!s->requestTierUp(1, false));   // queued once, in its class
+    TEST_ASSERT(!s->requestTierUp(1, false));
     f.release = true;
     TEST_ASSERT(s->waitTierIdle(60s));
     std::lock_guard<std::mutex> lock(f.m);
@@ -907,8 +1039,9 @@ void testTierClassesAThenB() {
     TEST_ASSERT(t.tierQueued == 8 && t.tierLowBarQueued == 4 && t.tierPublished == 8);
 }
 
-// JitRunProfile's early facts: after `profileJoined(true)` a tier thread builds the facts with
-// nothing queued; without it, not.
+/// Checks that `profileJoined(true)` has the split facts built although no unit is queued, and that they are not built
+/// again for the first unit. Without that call, or after `profileJoined(false)`, they have not been built 50 or 100 ms
+/// after main started.
 void testTierPrepareEarly() {
     {
         TierFake f(4);
@@ -933,7 +1066,8 @@ void testTierPrepareEarly() {
     }
 }
 
-// Without TierOptions nothing tiers.
+/// Checks that a scheduler made without `TierOptions` refuses a published unit, which is `Ineligible`, reports 0 for
+/// the tier policy, threads and queued units, and has nothing for `waitTierIdle` to wait for.
 void testTierOffByDefault() {
     auto s = makeScheduler(4, 3, {}, [](uint32_t, uint32_t) { return true; });
     s->markMainStarted();
@@ -941,12 +1075,16 @@ void testTierOffByDefault() {
     TEST_ASSERT(!s->requestTierUp(1));
     TEST_ASSERT(!s->tieringRunning());
     TEST_ASSERT(s->tierState(1) == TierState::Ineligible);
-    TEST_ASSERT(s->waitTierIdle(120s));   // at once
+    TEST_ASSERT(s->waitTierIdle(120s));
     const eco::jit::LazyTotals t = s->totals();
     TEST_ASSERT(t.tierPolicy == 0 && t.tierQueued == 0 && t.tierThreads == 0);
 }
 
-// Only a published cold unit is queued, once; no unit is tiered twice.
+/// Checks that `requestTierUp` accepts only a unit that is published and `Cold`, and only after main has started. The
+/// comment beside a refusal gives its reason. Unit 3 is refused at the end because it is `Abandoned`.
+///
+/// It also checks that a unit accepted once is lowered and published once, that `abandonTier` succeeds only the first
+/// time, and that the split facts are built once, before any unit is lowered.
 void testTierRequestOnlyPublishedCold() {
     TierFake f(6);
     TierOptions o = f.options(1);
@@ -957,18 +1095,18 @@ void testTierRequestOnlyPublishedCold() {
     TEST_ASSERT(!s->requestTierUp(1));   // before main
     s->markMainStarted();
     TEST_ASSERT(s->tierState(5) == TierState::Ineligible && s->tierState(0) == TierState::Cold);
-    TEST_ASSERT(!s->requestTierUp(0));   // NotStarted
-    TEST_ASSERT(!s->requestTierUp(5));   // Ineligible
+    TEST_ASSERT(!s->requestTierUp(0));   // not published
+    TEST_ASSERT(!s->requestTierUp(5));   // not eligible
     TEST_ASSERT(!s->requestTierUp(99));  // no such unit
     TEST_ASSERT(s->requestTierUp(1));
-    TEST_ASSERT(!s->requestTierUp(1));   // queued or beyond
+    TEST_ASSERT(!s->requestTierUp(1));   // queued, or further on
     TEST_ASSERT(waitFor([&] { return s->tierState(1) == TierState::Hot; }));
-    TEST_ASSERT(!s->requestTierUp(1));   // Hot
+    TEST_ASSERT(!s->requestTierUp(1));   // `Hot`
     f.failUnit = 2;
     s->demand(2, 2);
     TEST_ASSERT(s->requestTierUp(2));
     TEST_ASSERT(waitFor([&] { return s->tierState(2) == TierState::Abandoned; }));
-    TEST_ASSERT(!s->requestTierUp(2));   // Abandoned
+    TEST_ASSERT(!s->requestTierUp(2));   // `Abandoned`
     s->demand(3, 3);
     TEST_ASSERT(s->abandonTier(3) && !s->abandonTier(3));
     TEST_ASSERT(!s->requestTierUp(3));
@@ -976,13 +1114,16 @@ void testTierRequestOnlyPublishedCold() {
     TEST_ASSERT(f.prepares == 1 && f.prepareBeforeLower);
 }
 
-// T = 8, S = 3, k = 2: tier jobs are lowered on threads 4 and 5 only, which enter the tier role
-// once each first; every tier object is linked on thread 0.
+/// Checks which threads do the tier work with eight compile threads, S = 3 and k = 2. Units are lowered only on threads
+/// 4 and 5, which are the first two above the speculative ones, at most two at once, and are linked only on thread 0.
+///
+/// `enterTierRole` is called only on threads 4 and 5, and at most once on each. That it comes before a thread's first
+/// job is not checked.
 void testTierThreadsAreTheIdleOnes() {
     constexpr uint32_t n = 60;
     TierFake f(n);
     f.lowerSleepMs = 1;
-    // speculation is admitted nothing, so every unit is published by its demand
+    // Speculation is refused, so that every unit is lowered by its first call.
     auto s = tierScheduler(f, 8, 3, f.options(2), [](unsigned) { return false; });
     s->markMainStarted();
     publishAll(*s, n);
@@ -1000,9 +1141,12 @@ void testTierThreadsAreTheIdleOnes() {
     TEST_ASSERT(s->totals().tierThreads == 2);
 }
 
-// With no speculative thread (S = 0) the tier threads also serve first calls and never lower
-// their priority; under the fallback (T = 2, S = 1, k = 0) the speculative thread lowers tier
-// jobs one at a time. Either way only thread 0 links.
+/// Checks that only thread 0 links tier objects in two arrangements in which tier work shares a thread with other work.
+///
+/// - With four compile threads, S = 0 and k = 2, units are lowered on threads 1 and 2. `enterTierRole`, where the
+///   engine lowers a thread's priority, is not called, because these threads serve first calls too.
+/// - With two compile threads, S = 1 and k = 0, which is the fallback, the speculative thread lowers all the units, one
+///   at a time. `enterTierRole` is not called there either.
 void testTierLinkOnlyOnThreadZero() {
     {
         TierFake f(30);
@@ -1012,7 +1156,7 @@ void testTierLinkOnlyOnThreadZero() {
         for (uint32_t u = 0; u < 30; ++u) TEST_ASSERT(s->requestTierUp(u));
         TEST_ASSERT(s->waitTierIdle(60s));
         std::lock_guard<std::mutex> lock(f.m);
-        TEST_ASSERT(f.roleThreads.empty());   // these threads serve first calls: never niced
+        TEST_ASSERT(f.roleThreads.empty());
         for (int t : f.lowerThreads) TEST_ASSERT(t == 1 || t == 2);
         for (int t : f.publishThreads) TEST_ASSERT(t == 0);
         TEST_ASSERT(f.publishThreads.size() == 30);
@@ -1027,7 +1171,7 @@ void testTierLinkOnlyOnThreadZero() {
         for (uint32_t u = 0; u < 30; ++u) TEST_ASSERT(s->requestTierUp(u));
         TEST_ASSERT(s->waitTierIdle(60s));
         std::lock_guard<std::mutex> lock(f.m);
-        TEST_ASSERT(f.roleThreads.empty());   // it entered the speculative role, not the tier one
+        TEST_ASSERT(f.roleThreads.empty());
         for (int t : f.lowerThreads) TEST_ASSERT(t == 1);
         for (int t : f.publishThreads) TEST_ASSERT(t == 0);
         TEST_ASSERT(f.lowerThreads.size() == 30 && f.publishThreads.size() == 30);
@@ -1035,7 +1179,12 @@ void testTierLinkOnlyOnThreadZero() {
     }
 }
 
-// Under the fallback no tier job starts while speculation has a job to take.
+/// Checks the order of work under the fallback, where one thread both speculates and lowers tier jobs: when the tier
+/// job starts, every other unit has been lowered ahead.
+///
+/// The order is put to the test only if the tier job is requested before speculation has run out of units, which the
+/// test does not make sure of. A second scheduler shows that a tier job does run if speculation has units left but
+/// is refused memory for them.
 void testTierFallbackAfterSpeculation() {
     constexpr uint32_t n = 40;
     TierFake f(n);
@@ -1052,11 +1201,9 @@ void testTierFallbackAfterSpeculation() {
     s->markMainStarted();
     TEST_ASSERT(s->requestTierUp(0));
     TEST_ASSERT(waitFor([&] { return s->tierState(0) == TierState::Hot; }));
-    // Every other unit was lowered ahead before the tier job started.
     TEST_ASSERT(specAtTier == (int)n - 1 && specLowered == (int)n - 1);
     TEST_ASSERT(f.maxRunning == 1);
-    // Speculation held back by a budget does not hold the fallback back: a run whose held
-    // budget is full for good still tiers.
+    // Speculation that is refused memory for good must not keep tier jobs waiting as well.
     TierFake g(n);
     auto s2 = tierScheduler(g, 2, 1, g.options(0, /*fallback=*/true), [](unsigned) { return false; });
     s2->markMainStarted();
@@ -1065,8 +1212,11 @@ void testTierFallbackAfterSpeculation() {
     TEST_ASSERT(waitFor([&] { return s2->tierState(0) == TierState::Hot; }));
 }
 
-// Sync mode: the thread that serves a first call lowers and links the unit's tier-1 object
-// before the unit is Published, and markMainStarted waits for the units published before main.
+/// Checks sync mode: when `demand` returns after main has started, an eligible unit is already `Hot`, and when
+/// `markMainStarted` returns, so are the two units published before main. A unit that is not eligible stays so.
+///
+/// On which thread the work is done is not checked. Nor is the refusal of requests by sync mode as such, because the
+/// two units that are requested would be refused in any mode.
 void testTierSync() {
     TierFake f(8);
     TierOptions o = f.options(1);
@@ -1078,24 +1228,28 @@ void testTierSync() {
     s->demand(1, 1);
     TEST_ASSERT(s->tierState(0) == TierState::Cold);
     s->markMainStarted();
-    // returned only once both were terminal
     TEST_ASSERT(s->tierState(0) == TierState::Hot && s->tierState(1) == TierState::Hot);
     for (uint32_t u = 2; u < 8; ++u) {
         s->demand(u, u);
-        // the demand returned: the unit is already at its final tier
         TEST_ASSERT(s->tierState(u) == (u == 6 ? TierState::Ineligible : TierState::Hot));
         TEST_ASSERT(f.tierPublished[u] == (u == 6 ? 0 : 1));
     }
     TEST_ASSERT(!s->requestTierUp(6) && !s->requestTierUp(3));
-    f.failUnit = 7;   // already published: nothing more happens
+    f.failUnit = 7;   // without effect, because unit 7 is `Hot` already
     const eco::jit::LazyTotals t = s->totals();
     TEST_ASSERT(t.tierPublished == 7 && t.tierQueued == 7 && t.tierAbandoned == 0);
     TEST_ASSERT(f.prepares == 1 && f.prepareBeforeLower);
     TEST_ASSERT(s->waitTierIdle(1s));
 }
 
-// stopTiering abandons what is queued and what is lowered but not linked; later requests are
-// refused; waitTierIdle returns at once; first calls still work.
+/// Checks what `stopTiering` does to units at each stage.
+///
+/// - Queued units, and one that is lowered and waits for its link, are `Abandoned` when the call returns.
+/// - The unit being lowered goes on to its end and is then `Abandoned`.
+/// - The unit being linked becomes `Hot`.
+///
+/// `TierOptions::dropped` is called twice. For which units is not checked. Later requests are refused, a first call
+/// still publishes its unit, at tier 0, and a second stop leaves the totals right.
 void testTierStopAbandonsQueued() {
     TierFake f(10);
     f.holdUnit = 0;
@@ -1104,9 +1258,9 @@ void testTierStopAbandonsQueued() {
     s->markMainStarted();
     publishAll(*s, 8);
     TEST_ASSERT(s->requestTierUp(1));
-    TEST_ASSERT(waitFor([&] { return f.publishBegun.load(); }));   // thread 0 is linking unit 1
+    TEST_ASSERT(waitFor([&] { return f.publishBegun.load(); }));   // occupies thread 0
     TEST_ASSERT(s->requestTierUp(2));
-    TEST_ASSERT(waitFor([&] { return s->tierState(2) == TierState::Linking; }));   // lowered, waits for thread 0
+    TEST_ASSERT(waitFor([&] { return s->tierState(2) == TierState::Linking; }));   // waits for thread 0
     TEST_ASSERT(s->requestTierUp(0));
     TEST_ASSERT(waitFor([&] { return f.holdBegun.load(); }));
     for (uint32_t u = 3; u < 6; ++u) TEST_ASSERT(s->requestTierUp(u));
@@ -1116,22 +1270,27 @@ void testTierStopAbandonsQueued() {
     TEST_ASSERT(s->tierState(2) == TierState::Abandoned && f.dropped == 1);
     for (uint32_t u = 3; u < 6; ++u) TEST_ASSERT(s->tierState(u) == TierState::Abandoned);
     TEST_ASSERT(!s->requestTierUp(6));
-    f.release = true;          // the job in flight finishes: lowered, but nobody links it
-    f.publishRelease = true;   // thread 0's link finishes
+    f.release = true;
+    f.publishRelease = true;
     TEST_ASSERT(s->waitTierIdle(120s));
     TEST_ASSERT(s->tierState(0) == TierState::Abandoned && s->tierState(1) == TierState::Hot);
     TEST_ASSERT(f.dropped == 2);
     s->demand(9, 9);
     TEST_ASSERT(s->state(9) == UnitState::Published && s->tierState(9) == TierState::Cold);
-    s->stopTiering();   // idempotent
+    s->stopTiering();
     const eco::jit::LazyTotals t = s->totals();
     TEST_ASSERT(t.tierPublished == 1 && t.tierAbandoned == 5 && t.tierCancelled == 0);
 }
 
-// Memory admission: a refusing admit keeps units Queued (the facts build first, then the jobs);
-// both admissions count the other's running jobs.
+/// Checks memory admission. After 120 ms in which `TierOptions::admit` refuses the memory for the split facts, they
+/// have not been built and unit 0 is still `Queued`. Once it allows that much, which is enough for a job too, the units
+/// are lowered without another request.
+///
+/// It also checks that speculation's `admit` is told of at least one running background job, which can only be tier
+/// work, because speculation itself is always refused. The number of running jobs that `TierOptions::admit` is given is
+/// recorded and not checked.
 void testTierAdmission() {
-    TierFake f(8);   // units 6 and 7 stay unpublished: speculation always has a candidate
+    TierFake f(8);   // units 6 and 7 are never called, so that speculation always has a unit to ask for
     std::atomic<uint64_t> allowBytes{0};
     std::atomic<unsigned> tierSawRunning{0}, specSawRunning{0};
     std::atomic<uint64_t> maxBytesAsked{0};
@@ -1152,18 +1311,21 @@ void testTierAdmission() {
     std::this_thread::sleep_for(120ms);
     TEST_ASSERT(f.prepares == 0 && s->tierState(0) == TierState::Queued);
     TEST_ASSERT(maxBytesAsked == eco::jit::kTierFactsBytes);
-    allowBytes = eco::jit::kTierFactsBytes;   // the 50 ms retry finds it
+    allowBytes = eco::jit::kTierFactsBytes;   // nothing notifies the scheduler, which asks again by itself
     TEST_ASSERT(waitFor([&] { return f.holdBegun.load(); }));
     TEST_ASSERT(waitFor([&] { return s->tierState(1) == TierState::Hot; }));
-    // while unit 0's job runs, speculation's admission is asked with one background job running
     TEST_ASSERT(waitFor([&] { return specSawRunning >= 1; }));
     f.release = true;
     TEST_ASSERT(s->waitTierIdle(60s));
     TEST_ASSERT(f.prepares == 1 && s->tierState(0) == TierState::Hot);
 }
 
-// `prepare` runs once, after the first request and before any job; when it fails (false, or
-// bad_alloc) tiering stops for the run and first calls go on.
+/// Checks when the split facts are built and what a failure does, in three runs in which `prepare` returns true,
+/// returns false, and throws `std::bad_alloc`.
+///
+/// In each run `prepare` has not been called 30 ms after main started, with nothing queued, and is called once in all.
+/// If it succeeds, units are lowered after it. If it fails, tiering stops: the queued units are `Abandoned`, none is
+/// lowered, later requests are refused, and a first call still publishes its unit.
 void testTierPrepare() {
     for (int mode = 0; mode < 3; ++mode) {
         TierFake f(6);
@@ -1179,7 +1341,7 @@ void testTierPrepare() {
         s->markMainStarted();
         publishAll(*s, 4);
         std::this_thread::sleep_for(30ms);
-        TEST_ASSERT(prepares == 0);   // nothing queued yet
+        TEST_ASSERT(prepares == 0);
         TEST_ASSERT(s->requestTierUp(0) && s->requestTierUp(1));
         TEST_ASSERT(s->waitTierIdle(60s));
         TEST_ASSERT(prepares == 1);
@@ -1200,7 +1362,10 @@ void testTierPrepare() {
     }
 }
 
-// finishForExit cancels a `prepare` in flight and waits for it; tiering is not "stopped" by it.
+/// Checks that `finishForExit` cancels a build of the split facts and waits for it to return. Although the build then
+/// reports failure, tiering is not stopped by it: the waiting unit stays `Queued` and nothing is `Abandoned`.
+///
+/// The check that no tier work is left in flight is for the whole process.
 void testTierPrepareCancelled() {
     TierFake f(4);
     std::atomic<bool> begun{false}, returned{false};
@@ -1220,13 +1385,14 @@ void testTierPrepareCancelled() {
     const eco::jit::ExitWait w = s->finishForExit();
     TEST_ASSERT(w.first && returned);
     TEST_ASSERT(UnitScheduler::tierWorkInFlightForTest() == 0);
-    TEST_ASSERT(s->tierState(0) == TierState::Queued);   // dropped with the queue, not abandoned
+    TEST_ASSERT(s->tierState(0) == TierState::Queued);
     const eco::jit::LazyTotals t = s->totals();
     TEST_ASSERT(t.tierExitWaitNs > 0 && t.tierAbandoned == 0 && t.tierFactsNs > 0);
     TEST_ASSERT(f.order.empty());
 }
 
-// The queue is FIFO by the time a unit became hot.
+/// Checks that units are lowered in the order in which they were requested. The first unit occupies the one tier thread
+/// until all of them have been requested.
 void testTierFifo() {
     TierFake f(12);
     f.holdUnit = 7;
@@ -1243,9 +1409,12 @@ void testTierFifo() {
     TEST_ASSERT(f.order == want);
 }
 
-// Forced mode: every eligible unit is queued at its publication after main, and at
-// markMainStarted for those published before; with a selection only the selected ones, and
-// requests are refused.
+/// Checks forced mode, in which units are tiered without a request.
+///
+/// - Without a selection, a unit published before main is still `Cold` 20 ms later and becomes `Hot` after
+///   `markMainStarted`. One published after main becomes `Hot` too. One that is not eligible, and one that is not
+///   published, are left alone.
+/// - With a selection, only the two selected units become `Hot`, and a request for another is refused.
 void testTierForcedAndSelect() {
     {
         TierFake f(8);
@@ -1256,7 +1425,7 @@ void testTierForcedAndSelect() {
         s->demand(0, 0);
         s->demand(2, 2);
         std::this_thread::sleep_for(20ms);
-        TEST_ASSERT(s->tierState(0) == TierState::Cold && f.order.empty());   // nothing before main
+        TEST_ASSERT(s->tierState(0) == TierState::Cold && f.order.empty());
         s->markMainStarted();
         s->demand(4, 4);
         TEST_ASSERT(s->waitTierIdle(60s));
@@ -1282,8 +1451,16 @@ void testTierForcedAndSelect() {
     }
 }
 
-// finishForExit: queued units stay Queued, a lowering job is cancelled, a lowered object thread 0
-// has not taken is Cancelled, thread 0's link in progress finishes, and nothing runs afterwards.
+/// Checks what `finishForExit` does to units at each stage.
+///
+/// - Queued units stay `Queued`.
+/// - The unit being lowered is told to cancel, and is `Cancelled`.
+/// - The unit that is lowered and waits for its link is `Cancelled`. `TierOptions::dropped` is called once; for which
+///   unit is not checked.
+/// - The unit being linked becomes `Hot`. The exit has not returned 30 ms after the other job was cancelled, while the
+///   link is held up, and returns once it ends.
+///
+/// Afterwards a request is refused, and in the next 100 ms no unit is lowered or linked.
 void testTierExit() {
     TierFake f(10);
     f.publishHoldUnit = 1;
@@ -1292,19 +1469,18 @@ void testTierExit() {
     s->markMainStarted();
     publishAll(*s, 8);
     TEST_ASSERT(s->requestTierUp(1));
-    TEST_ASSERT(waitFor([&] { return f.publishBegun.load(); }));          // thread 0 links unit 1
+    TEST_ASSERT(waitFor([&] { return f.publishBegun.load(); }));          // occupies thread 0
     TEST_ASSERT(s->requestTierUp(2));
-    TEST_ASSERT(waitFor([&] { return s->tierState(2) == TierState::Linking; }));   // untaken link
+    TEST_ASSERT(waitFor([&] { return s->tierState(2) == TierState::Linking; }));   // waits for thread 0
     TEST_ASSERT(s->requestTierUp(3));
-    TEST_ASSERT(waitFor([&] { return f.holdBegun.load(); }));             // a job in flight
-    TEST_ASSERT(s->requestTierUp(4) && s->requestTierUp(5));               // queued
+    TEST_ASSERT(waitFor([&] { return f.holdBegun.load(); }));             // occupies the tier thread
+    TEST_ASSERT(s->requestTierUp(4) && s->requestTierUp(5));
     std::atomic<bool> exited{false};
     eco::jit::ExitWait w;
     std::thread exiter([&] {
         w = s->finishForExit();
         exited = true;
     });
-    // the held job is cancelled, but the exit waits for thread 0's link
     TEST_ASSERT(waitFor([&] { return s->tierState(3) == TierState::Cancelled; }));
     std::this_thread::sleep_for(30ms);
     TEST_ASSERT(!exited);
@@ -1327,17 +1503,24 @@ void testTierExit() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Lazy loop entries (plans/eco-run-tiering-11-lazy-loop-entries.md, HEAP_108)
+// Loop entries
 
 using eco::jit::EntryState;
 
-/** The entry callbacks of a TierFake: lowerings on tier threads, publications on thread 0. */
+/// A stand-in for the part of the engine that makes loop entries, used beside a `TierFake`. It records the compile
+/// threads on which entries are lowered and linked, and can make the work on a chosen site wait, fail or be refused.
+///
+/// The members that choose a site hold its number, or -1 for none. The scheduler's callbacks refer to this object, so
+/// it must outlive the scheduler.
 struct EntryFake {
-    std::mutex m;
-    std::vector<int> lowerThreads, linkThreads;
-    std::vector<std::pair<uint32_t, EntryState>> dropped;
+    std::mutex m;   ///< Guards the three vectors below.
+    std::vector<int> lowerThreads, linkThreads;   ///< One entry for each lowering begun, and for each link.
+    std::vector<std::pair<uint32_t, EntryState>> dropped;   ///< What `TierOptions::droppedEntry` was told, in order.
+    /// The site whose lowering waits for `release` or for its cancel flag, the one whose lowering returns `Abandoned`,
+    /// and the one whose link returns `Refused`.
     std::atomic<int> holdSite{-1}, failSite{-1}, refuseSite{-1};
     std::atomic<bool> holdBegun{false}, release{false};
+    /// Gives `t` this object's callbacks for loop entries, and `sites` sites.
     void attach(TierOptions &t, uint32_t sites) {
         t.entrySites = sites;
         t.lowerEntry = [this](uint32_t, uint32_t site, std::chrono::steady_clock::time_point,
@@ -1366,9 +1549,12 @@ struct EntryFake {
     }
 };
 
-// Entry jobs: queued once per site, only after main started and within the sites; lowered on a
-// tier thread, linked on thread 0; Armed, Refused or Failed as the callbacks say; the unit's own
-// tier state is not touched.
+/// Checks the life of loop entries. A request is refused before main, for a site that has been requested already, and
+/// for a site number that is too large.
+///
+/// Of the three sites accepted, one ends `Armed`, one `Failed` because its lowering fails, and one `Refused` because
+/// its link is refused. `droppedEntry` is told of none of them. Entries are not lowered on thread 0, and are linked
+/// only there. The units stay `Cold`, and the split facts are built once.
 void testEntryJobs() {
     TierFake f(6);
     EntryFake e;
@@ -1381,7 +1567,7 @@ void testEntryJobs() {
     s->markMainStarted();
     publishAll(*s, 6);
     TEST_ASSERT(s->requestLoopEntry(1, 3));
-    TEST_ASSERT(!s->requestLoopEntry(1, 3));   // once
+    TEST_ASSERT(!s->requestLoopEntry(1, 3));   // requested already
     TEST_ASSERT(s->requestLoopEntry(2, 4) && s->requestLoopEntry(2, 5));
     TEST_ASSERT(!s->requestLoopEntry(2, 8));   // no such site
     TEST_ASSERT(s->waitTierIdle(60s));
@@ -1397,12 +1583,15 @@ void testEntryJobs() {
     const eco::jit::LazyTotals t = s->totals();
     TEST_ASSERT(t.tierLoopQueued == 3 && t.tierLoopLowered == 2 && t.tierLoopArmed == 1 &&
                 t.tierLoopRefused == 1 && t.tierLoopFailed == 1 && t.tierLoopCancelled == 0);
-    TEST_ASSERT(f.prepares == 1);   // the split facts, once, before the first entry
+    TEST_ASSERT(f.prepares == 1);
     s->finishForExit();
 }
 
-// finishForExit cancels the entry in flight and the queued ones (each told to droppedEntry);
-// a request seen after it ends Cancelled at once.
+/// Checks that `finishForExit` cancels the loop entry being lowered and the queued one, and that a site requested after
+/// it is refused and `Cancelled`.
+///
+/// `droppedEntry` is told of the queued site and the late one. It is not told of the one being lowered, because the
+/// lowering itself returns `Cancelled`.
 void testEntryExit() {
     TierFake f(6);
     EntryFake e;
@@ -1414,7 +1603,7 @@ void testEntryExit() {
     publishAll(*s, 6);
     TEST_ASSERT(s->requestLoopEntry(1, 2));
     TEST_ASSERT(waitFor([&] { return e.holdBegun.load(); }));
-    TEST_ASSERT(s->requestLoopEntry(1, 6));   // queued behind the one tier thread
+    TEST_ASSERT(s->requestLoopEntry(1, 6));   // waits, because the one tier thread is occupied
     TEST_ASSERT(s->entryState(6) == EntryState::Queued);
     s->finishForExit();
     TEST_ASSERT(s->entryState(2) == EntryState::Cancelled && s->entryState(6) == EntryState::Cancelled);
@@ -1429,7 +1618,9 @@ void testEntryExit() {
     TEST_ASSERT(s->totals().tierLoopCancelled == 3);
 }
 
-// stopTiering abandons the queued entries and the one lowered after it; later requests too.
+/// Checks that `stopTiering` makes the queued loop entry `Abandoned`, and the one being lowered as well once it has
+/// been lowered, and that a site requested later is refused and `Abandoned`. None is linked, and `droppedEntry` is
+/// called three times.
 void testEntryStopAbandons() {
     TierFake f(6);
     EntryFake e;
@@ -1457,8 +1648,8 @@ void testEntryStopAbandons() {
 }
 
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
-// A tier job whose thread absorbs a fatal error: the unit is Abandoned, the thread parks, the
-// next idle thread takes the tier role and later units still tier.
+/// Checks a tier job that is given up after a fatal error. Its unit is `Abandoned`, its thread, number 1, is parked,
+/// and thread 2 lowers the units requested afterwards, which become `Hot`.
 void testTierAbsorbedFatal() {
     expectChildOk(inChild([] {
         TierFake f(6);
@@ -1475,15 +1666,15 @@ void testTierAbsorbedFatal() {
         {
             std::lock_guard<std::mutex> lock(f.m);
             CHILD_CHECK(f.lowerThreads.size() == 3 && f.lowerThreads[0] == 1);
-            CHILD_CHECK(f.lowerThreads[1] == 2 && f.lowerThreads[2] == 2);   // thread 1 is parked
+            CHILD_CHECK(f.lowerThreads[1] == 2 && f.lowerThreads[2] == 2);
         }
-        s->demand(5, 5);   // first calls still work
-        std::_Exit(0);     // a parked thread stays; do not destroy the scheduler under it
+        s->demand(5, 5);   // unit 5 is published already, so this returns at once
+        std::_Exit(0);     // leaves without destroying the scheduler, which has a parked thread
     }));
 }
 
-// absorbFatalOnThisThread from inside a tier link (thread 0) does not park: a fatal error there
-// ends the run instead.
+/// Checks that `absorbFatalOnThisThread` returns, instead of parking the thread, when it is called while a tier object
+/// is being linked. The link then succeeds, and a later first call is served.
 void testTierAbsorbNotWhileLinking() {
     expectChildOk(inChild([] {
         TierFake f(4);
@@ -1500,15 +1691,15 @@ void testTierAbsorbNotWhileLinking() {
         CHILD_CHECK(s->requestTierUp(0));
         CHILD_CHECK(s->waitTierIdle(60s));
         CHILD_CHECK(returned && s->tierState(0) == TierState::Hot);
-        s->demand(3, 3);   // thread 0 still serves
+        s->demand(3, 3);   // any of the three threads may serve it
         CHILD_CHECK(s->state(3) == UnitState::Published);
         return 0;
     }));
 }
 #endif
 
-// A bad_alloc thrown by a tier lowering, and a publish that refuses: the unit is Abandoned and
-// stays at tier 0; nothing terminates.
+/// Checks that a unit whose lowering throws `std::bad_alloc`, and one whose link fails, are `Abandoned`, and that the
+/// other two units requested become `Hot`. An exception that was not caught would end the test process.
 void testTierBadAlloc() {
     TierFake f(6);
     f.throwUnit = 1;
@@ -1525,11 +1716,14 @@ void testTierBadAlloc() {
     TEST_ASSERT(t.tierPolicy == 1 && t.tierNs > 0);
 }
 
-// U21 (warm-run tier stall): while the program's module is not there (it loads in the background
-// on a warm start), a tier job only looks its unit up. A hit publishes at once; a miss is parked,
-// holding no thread, so one waiting miss on the one tier thread blocks no hit behind it. The facts
-// are not built (`prepare` would wait for the module). Once the module is there the facts are
-// built once and the parked units are lowered in the order they became hot.
+/// Checks tier jobs that are taken while the program's module is still being loaded, which can happen when the program
+/// comes from the cache. Such a job can only look its unit up.
+///
+/// The units found become `Hot`. Each unit not found is parked: it stays `Queued` and holds no thread, so with only one
+/// tier thread the units behind it still get their turn. Until the module is there the split facts are not built,
+/// because that would wait for the module and occupy the thread, and nothing is lowered.
+///
+/// Once the module is there, the facts are built once and the parked units are lowered in the order of their requests.
 void testTierParkedUntilModule() {
     constexpr uint32_t n = 6;
     TierFake f(n);
@@ -1537,13 +1731,13 @@ void testTierParkedUntilModule() {
     std::atomic<int> lookups{0};
     TierOptions o = f.options(1);   // one tier thread
     o.moduleReady = [&] { return module.load(); };
-    // As the engine's prepareTier: it waits for the module.
+    // It waits for the module, so if it were called too early it would occupy the one tier thread.
     o.prepare = [&](const std::atomic<bool> &cancel) {
         ++f.prepares;
         while (!module && !cancel) std::this_thread::sleep_for(1ms);
         return module.load();
     };
-    // Odd units miss without the module; even ones hit.
+    // Units with an even number are found.
     o.lookup = [&](uint32_t u, std::chrono::steady_clock::time_point, const std::atomic<bool> *) {
         ++lookups;
         return u % 2 ? TierLowerResult::Deferred : TierLowerResult::Lowered;
@@ -1560,7 +1754,7 @@ void testTierParkedUntilModule() {
     for (uint32_t u : {1u, 3u, 5u}) TEST_ASSERT(s->tierState(u) == TierState::Queued);
     TEST_ASSERT(f.prepares == 0 && lookups == 6);
     for (uint32_t u = 0; u < n; ++u) TEST_ASSERT(f.tierLowered[u] == 0);
-    TEST_ASSERT(!s->waitTierIdle(20ms));   // parked units are queued work
+    TEST_ASSERT(!s->waitTierIdle(20ms));   // parked units count as waiting work
     module = true;
     TEST_ASSERT(s->waitTierIdle(60s));
     for (uint32_t u = 0; u < n; ++u) TEST_ASSERT(s->tierState(u) == TierState::Hot);
@@ -1572,8 +1766,10 @@ void testTierParkedUntilModule() {
     TEST_ASSERT((f.order == std::vector<uint32_t>{1, 3, 5}));
 }
 
-// U21: parked units at the exit stay Queued and never run (nothing is in flight for them, so the
-// exit does not wait for the module); after a stop they are Abandoned.
+/// Checks what becomes of parked units when the run ends or tiering stops. At the exit they stay `Queued`, and
+/// `finishForExit` finds no tier work to wait for, so it does not wait for the module. After `stopTiering` they are
+/// `Abandoned`. In both cases the module then arrives, and 50 ms later the split facts have not been built and nothing
+/// has been lowered or published.
 void testTierParkedExitAndStop() {
     for (bool stop : {false, true}) {
         TierFake f(4);
@@ -1606,7 +1802,8 @@ void testTierParkedExitAndStop() {
     }
 }
 
-// waitTierIdle: false on its limit while a job runs, true once nothing is queued or running.
+/// Checks that `waitTierIdle` returns true if nothing has been queued, false if a job is still running when its limit
+/// is reached, and true once both units are `Hot`.
 void testTierWaitIdle() {
     TierFake f(4);
     f.holdUnit = 0;
@@ -1622,8 +1819,8 @@ void testTierWaitIdle() {
     TEST_ASSERT(s->tierState(0) == TierState::Hot && s->tierState(1) == TierState::Hot);
 }
 
-// A tier publication is not a first call: it changes no pause, no count of units lowered and no
-// speculation total.
+/// Checks that tier work leaves alone the totals of pauses, of units, functions and operations lowered, and of
+/// speculation, which is off here. Each of the ten units is lowered once for its first call and once at tier 1.
 void testTierIndependentOfDemandTotals() {
     TierFake f(10);
     auto s = tierScheduler(f, 3, 0, f.options(1));
@@ -1646,29 +1843,31 @@ void testTierIndependentOfDemandTotals() {
     TEST_ASSERT(after.tierCancelled == 0 && after.tierAbandoned == 0 && after.tierExitWaitNs == 0);
 }
 
-// With no speculative thread, a tier thread takes a queued first call before a tier job.
+/// Checks that first calls do not wait for the queue of tier jobs: 20 of them have returned before the 20 tier jobs
+/// requested earlier are all published. Each tier job takes at least 5 ms.
+///
+/// There are two compile threads and no speculation, so both threads serve first calls. Thread 0, which lowers no tier
+/// job, could serve them all, so this does not show that the tier thread takes a first call before a tier job. The test
+/// also checks that units are lowered only on thread 1 and linked only on thread 0.
 void testTierDemandFirst() {
     TierFake f(40);
     f.lowerSleepMs = 5;
-    auto s = tierScheduler(f, 2, 0, f.options(1));   // thread 1 is the tier thread and serves demand too
+    auto s = tierScheduler(f, 2, 0, f.options(1));
     s->markMainStarted();
     publishAll(*s, 20);
     for (uint32_t u = 0; u < 20; ++u) TEST_ASSERT(s->requestTierUp(u));
-    // First calls of the other 20 units are served while 20 tier jobs are queued: each demand
-    // waits for at most the work in flight, never for the tier queue.
     for (uint32_t u = 20; u < 40; ++u) s->demand(u, u);
-    TEST_ASSERT(s->totals().tierPublished < 20);   // the queue had not drained
+    TEST_ASSERT(s->totals().tierPublished < 20);
     TEST_ASSERT(s->waitTierIdle(60s));
     std::lock_guard<std::mutex> lock(f.m);
-    for (int t : f.lowerThreads) TEST_ASSERT(t == 1);   // thread 0 never lowers a tier job
+    for (int t : f.lowerThreads) TEST_ASSERT(t == 1);
     for (int t : f.publishThreads) TEST_ASSERT(t == 0);
 }
 
 }  // namespace
 
-// runPartsBeforeMain (tiering 12, B1), called from inside a unit's lowering as the data unit
-// calls it: every part runs exactly once, on a compile thread, whatever the number of threads
-// (with one, the caller runs them all); nothing is asserted on which thread ran which part.
+/// Checks that `runPartsBeforeMain`, called while a unit is lowered, runs each of 50 parts once and on a compile
+/// thread, with `threads` compile threads. Which thread runs which part is not checked.
 void partsRunOnce(unsigned threads) {
     constexpr uint32_t kParts = 50;
     std::vector<std::atomic<int>> ran(kParts);
@@ -1693,10 +1892,12 @@ void partsRunOnce(unsigned threads) {
     TEST_ASSERT(offThread == 0);
 }
 
+/// Runs `partsRunOnce` with four compile threads, so that others may help the caller.
 void testPartsRunOnce() { partsRunOnce(4); }
+/// Runs `partsRunOnce` with one compile thread, which must run all the parts itself.
 void testPartsOneThread() { partsRunOnce(1); }
 
-// After markMainStarted the call is refused and runs nothing.
+/// Checks that `runPartsBeforeMain` returns false and runs no part once main has started.
 void testPartsRefusedAfterMain() {
     std::atomic<int> ran{0};
     std::atomic<bool> accepted{true};

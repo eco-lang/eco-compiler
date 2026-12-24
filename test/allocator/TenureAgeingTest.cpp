@@ -1,12 +1,51 @@
-/**
- * threaded-gc-07b (plans/threaded-gc-07b-tenure-ageing.md Step 8): tenure
- * age k > 1 in the region nursery. An object copied into the fill at minor j
- * ages in place and is tenured at minor j + k only if live then; the job's mark
- * over the ageing extents decides liveness (no nepotism) and the merge zaps
- * the dead. Oracle: the legacy nursery with promotion_age = k, on a fixed
- * minor schedule (legacy's to-space holds its ageing objects, so its eden
- * allotment differs and a trigger-driven schedule would not match).
- */
+// In the region nursery, a survivor other than a builder is copied once, into a survivor extent, and then stays there
+// until it has lived through as many further minor collections as the tenure age, k. Only then is it copied to the old
+// generation. If the liveness test at that point were wrong, a live object would be lost, or dead ones would fill the
+// old generation. If dead objects were left as they are among the ageing ones, a later walk could follow their stale
+// references. These tests check both, mostly for k > 1, where objects age in place.
+//
+// Terms:
+// - G_n is the survivor extent that minor collection n fills. A nursery object other than a builder, created between
+//   minors n - 1 and n, is copied there if minor n finds it live.
+// - The hand-over of G_n is minor n + k, which gives the extent to a tenure job. The job copies the live objects to the
+//   old generation. When k > 1 it also marks the live objects of the extents that the minors between n and n + k
+//   filled, which are still ageing.
+// - The merge normally comes at the start of the next minor, n + k + 1. A major collection or a test can cause it
+//   sooner. It rewrites the slots of ageing objects to name the tenured copies (the heal), and turns each unmarked run
+//   of the extents that the job marked into one `Tag_Free` filler (the zap).
+// - A YLOS object is a young large object. It lies outside the nursery and ages without being copied.
+// - Tenure mode 1 runs the job inside the hand-over pause. Mode 2 normally starts it on a background thread, but runs
+//   it in the pause if the old generation cannot reserve the space it needs.
+//
+// Fixture: `ageConfig` makes extents of 4 MiB, meant to be large enough that the only minors are the explicit
+// `minorGC` calls. Some tests build a few objects by hand. The others run `minortest::Workload`, a seeded random
+// mutator, with a minor after every fixed number of steps. The heaps hold boxed Ints in places where compiled programs
+// hold raw ones, so each test opens a `G1SyntheticHeapScope` to turn off the validate checks that would reject them.
+//
+// What the tests establish:
+// - `testAgeOracleLegacy`: for k from 1 to 3 and for 1 and 4 minor workers, the workload gives the same checksum in the
+//   region nursery as in the semi-space nursery with promotion age k. With GC statistics, the number of objects
+//   promoted and their bytes by tag are the same too.
+// - `testAgeLifetime`: for k from 1 to 3, an Int kept alive for j minors after its first copy (j from 0 to 4) is
+//   tenured exactly when j >= k.
+// - `testAgeNoNepotismAndZap`: a dead ageing pair does not get the Int it refers to tenured, and lies in a filler after
+//   the merge but not before. A live pair does, and is not zapped.
+// - `testAgeHealThroughMark`: the slot of a live ageing pair names a young Int until the merge, and the tenured copy
+//   after it.
+// - `testAgeYoungLarge`: a YLOS array that is live at its hand-over leaves the young generation at the same address,
+//   with its length and its last element intact and its element 7 out of the nursery. One that is dead by then is no
+//   longer young, and with GC statistics at least one is counted as freed.
+// - `testAgeModesAgree`: for k of 2 and 3, mode 2, also when each job is told to stop early, gives the checksum and the
+//   placement of tenured copies that mode 1 gives. With GC statistics five counters are compared too.
+// - `testAgeLateHelpParallel`: slowed background jobs, which up to 4 threads finish in the pause, give the same
+//   checksum as mode 1. With GC statistics five counters are compared too.
+// - `testAgeNegativeControls`: in `ECO_HEAP_VALIDATE` builds, a run whose merge skips the zap aborts.
+//
+// The first, sixth and last of these fork, and check nothing on Windows. Without `ENABLE_GC_STATS` the statistics in
+// a `Run` are all 0, so comparisons of them pass whatever the collector did.
+//
+// Among what is not tested: ageing builders, and the separately stored bodies of large Strings and Bytes held by ageing
+// objects.
 
 #include "TenureAgeingTest.hpp"
 
@@ -34,10 +73,17 @@ using namespace Elm::TestHelpers;
 
 namespace {
 
+/// The access to the nursery's private state.
 using NTA = NurserySpaceTestAccess;
 
-// 4 MiB extents: a fixed-schedule workload never fills eden between the
-// explicit minors, in either nursery.
+/// Builds a configuration with promotion or tenure age `k` and 4 MiB per semi-space or extent.
+///
+/// `regions` is 1 for the region nursery and 0 for the semi-space one. `threads` is the number of minor workers, `mode`
+/// the tenure mode, and `help_threads` the number of threads that finish an unfinished background job in the pause.
+/// The size is meant to hold whatever a test allocates between two explicit minors, so that no others run.
+///
+/// The value of `minor_lab_bytes` is not the default, which keeps the test helpers from replacing `threads` when
+/// `ECO_TEST_MINOR_THREADS` is set. Throws `std::invalid_argument` if the settings are not valid together.
 HeapConfig ageConfig(uint32_t regions, uint32_t k, uint32_t threads = 1, uint32_t mode = 1,
                      uint32_t help_threads = 1) {
     HeapConfig cfg;
@@ -63,16 +109,27 @@ HeapConfig ageConfig(uint32_t regions, uint32_t k, uint32_t threads = 1, uint32_
     return cfg;
 }
 
+// The references and the pointer that the next four functions return are good until the allocator is next initialised.
+
+/// Returns the calling thread's heap.
 ThreadLocalHeap* heapOf(Allocator& a) { return AllocatorTestAccess::getThreadHeap(a); }
+/// Returns the nursery of the calling thread's heap.
 NurserySpace& nurseryOf(Allocator& a) { return heapOf(a)->getNursery(); }
+/// Returns the old generation of the calling thread's heap.
 OldGenSpace& oldgenOf(Allocator& a) { return heapOf(a)->getOldGen(); }
+/// Returns the state of the region nursery. The heap must be in region mode.
 RegionState& regionOf(Allocator& a) { return *NTA::region(nurseryOf(a)); }
 
+/// Returns whether the object `hp` names lies in the nursery. A young large object does not. `hp` must not be an
+/// embedded constant.
 bool young(Allocator& a, HPointer hp) {
     return NTA::contains(nurseryOf(a), AllocatorTestAccess::fromPointer(hp));
 }
-// The walk of p's survivor extent: true when p lies inside a zap filler
-// (the merge writes one filler per dead gap, so p's own header may survive).
+/// Returns whether the address `p` lies inside a filler, by walking the survivors of its extent from the start.
+///
+/// Reading the header at `p` would not do. The merge turns a whole run of dead objects into one filler by writing a
+/// header at the start of the run, so the old header of an object inside the run may still be there. Fails the test if
+/// `p` is not among the survivors of an extent. The heap must be in region mode.
 bool zapped(Allocator& a, void* p) {
     RegionState& R = regionOf(a);
     const int i = R.extentOf(p);
@@ -86,17 +143,36 @@ bool zapped(Allocator& a, void* p) {
     TEST_FAIL("address outside the survivor part");
 }
 
+/// Returns the value of the boxed Int that `hp` names.
 int64_t intOf(HPointer hp) {
     return static_cast<ElmInt*>(AllocatorTestAccess::fromPointer(hp))->value;
 }
 
+/// What one run of the workload produced, for comparison with another run.
+///
+/// The checksum is always set. The layout members are set in region mode only. The others come from the GC statistics,
+/// and stay 0 without `ENABLE_GC_STATS`. A `Run` is copied through a pipe as raw bytes, so it must stay trivially
+/// copyable.
 struct Run {
+    // `prom_by_tag` is a hash of the bytes promoted for each tag.
     uint64_t checksum = 0, survived = 0, promoted = 0, minors = 0, prom_by_tag = 0;
+    // `late` counts the background jobs that were still running when they were needed. `marked` counts the objects
+    // that the jobs' ageing marks found live. `zapped` counts runs of neighbouring dead objects, not objects.
+    // `layout_hash` covers the addresses of the copies made by the serial tenure engine, and a marker word for each
+    // merged job. `layout_n` is the number of words hashed. `par_marks` counts the times that several threads finished
+    // a job's ageing mark, or the sweep that follows it, in a pause.
     uint64_t late = 0, stops = 0, marked = 0, zapped = 0, layout_hash = 0, layout_n = 0, par_marks = 0;
-    uint64_t zapped_bytes = 0;   // object class (spans are layout class: adjacent dead objects merge)
+    uint64_t zapped_bytes = 0;   // The bytes in those runs, however the dead objects are grouped.
 };
 
-// A fixed schedule: one minor every `every` workload steps.
+/// Runs the workload with `seed` in a new heap made from `cfg`, with a minor after every `every` steps, `minors` times
+/// over, and returns what it produced.
+///
+/// The checksum is taken after every 16th minor and at the end, and covers what can be reached from the workload's 64
+/// slots, to the limits of `Workload::hashValue`. In region mode, a `stop_after` that is not 0 makes each tenure job
+/// that does that many items stop once after them, and a `sleep_us` that is not 0 makes every tenure job sleep that
+/// many microseconds after each item. Both act only in `runJobExact`, which runs the serial tenure engine, and are
+/// ignored in semi-space mode. The last tenure job is merged before the results are read, so that they include it.
 Run runScript(const HeapConfig& cfg, uint64_t seed, size_t minors, size_t every,
               uint64_t stop_after = 0, uint64_t sleep_us = 0) {
     auto& a = cfg.nursery_regions == 0 ? initLegacyAllocator(cfg) : initAllocator(cfg);
@@ -145,8 +221,14 @@ Run runScript(const HeapConfig& cfg, uint64_t seed, size_t minors, size_t every,
     return r;
 }
 
-#if !defined(_WIN32)   // fork()ed children: POSIX only; those tests are no-ops on Windows
-// Every arm from the same parent state (the root set's hash order).
+#if !defined(_WIN32)   // `fork` is POSIX only.
+/// Runs `runScript` in a forked child and returns its result.
+///
+/// Runs that are to be compared each start as a copy of the same parent process. The order in which a collection visits
+/// the roots, and with it where objects are placed, can depend on the state of the process.
+///
+/// Fails the test if the child does not exit normally with a whole result. An exception in the child is not caught
+/// here, so it would unwind into the child's copy of the caller.
 Run runInChild(const HeapConfig& cfg, uint64_t seed, size_t minors, size_t every,
                uint64_t stop_after = 0, uint64_t sleep_us = 0) {
     int fds[2];
@@ -170,6 +252,8 @@ Run runInChild(const HeapConfig& cfg, uint64_t seed, size_t minors, size_t every
 }
 #endif
 
+/// Prints a comparison of `x` and `y` to stderr after a failure, under the label `what`. The checksum, the tags and
+/// the layout hash are shown as 1 if they agree and 0 if not. `marked` and `zapped` are those of `x` only.
 void dump(const char* what, const Run& x, const Run& y) {
     std::fprintf(stderr, "%s: checksum %d promoted %llu/%llu minors %llu/%llu tags %d survived %llu/%llu "
                  "layout %llu/%llu same %d marked %llu zapped %llu\n", what,
@@ -182,6 +266,11 @@ void dump(const char* what, const Run& x, const Run& y) {
 }
 
 #if !defined(_WIN32)
+/// Runs 120 minors of the workload in a forked child, in a region nursery of tenure age `k`, and returns whether the
+/// child ended with SIGABRT.
+///
+/// `arm` is called once in the child, before the workload starts, to break something. False does not mean that the run
+/// was sound: it is also the answer for a child that another signal killed, or that could not be started.
 bool childAborts(uint32_t k, const std::function<void(Allocator&)>& arm) {
     const pid_t pid = fork();
     if (pid == 0) {
@@ -203,10 +292,15 @@ bool childAborts(uint32_t k, const std::function<void(Allocator&)>& arm) {
 
 }  // namespace
 
+// The semi-space nursery serves as the reference. Its survivors share the space that new objects are allocated in, so
+// minors triggered by allocation would fall at different points in the two nurseries. The minors are therefore
+// explicit, and with GC statistics the test checks that there were no others. It also checks, for k > 1, that the
+// ageing mark and the zap found work, and that the region nursery made fewer survivor copies, since it does not copy an
+// ageing object again.
 Testing::TestCase testAgeOracleLegacy(
     "threaded-gc-07b: E1: region promotion_age k tenures what legacy promotion_age k promotes (k 1-3; 1, 4 workers)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         for (uint32_t k : {1u, 2u, 3u}) {
             for (uint32_t n : {1u, 4u}) {
@@ -220,10 +314,10 @@ Testing::TestCase testAgeOracleLegacy(
                     TEST_FAIL("region ageing does not tenure what legacy promotes");
                 }
 #if ENABLE_GC_STATS
-                TEST_ASSERT(ref.minors == 240);   // the schedule is the explicit one
+                TEST_ASSERT(ref.minors == 240);   // Only the explicit minors ran.
                 TEST_ASSERT(ref.promoted > 0);
-                if (k > 1) TEST_ASSERT(r.marked > 0 && r.zapped > 0);   // non-vacuous
-                if (k > 1) TEST_ASSERT(r.survived < ref.survived);      // no re-copies
+                if (k > 1) TEST_ASSERT(r.marked > 0 && r.zapped > 0);   // There was something to mark and to zap.
+                if (k > 1) TEST_ASSERT(r.survived < ref.survived);      // Ageing objects are not copied again.
 #endif
             }
         }
@@ -233,18 +327,18 @@ Testing::TestCase testAgeOracleLegacy(
 Testing::TestCase testAgeLifetime(
     "threaded-gc-07b: an object live through j minors after its first copy is tenured iff j >= k",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         for (uint32_t k : {1u, 2u, 3u}) {
             for (uint32_t j = 0; j <= 4; ++j) {
                 auto& a = initAllocator(ageConfig(1, k));
                 const uint64_t t0 = regionOf(a).rs.tenured;
                 HPointer x = alloc::allocInt(1000 + j);
                 a.getRootSet().addRoot(&x);
-                a.minorGC();                          // the first copy (minor 1)
+                a.minorGC();                          // Minor 1 makes the first copy.
                 for (uint32_t i = 0; i < j; ++i) a.minorGC();
                 a.getRootSet().removeRoot(&x);
                 x = alloc::listNil();
-                for (int i = 0; i < 6; ++i) a.minorGC();   // everything handed over and merged
+                for (int i = 0; i < 6; ++i) a.minorGC();   // Enough for every hand-over and merge.
                 const uint64_t tenured = regionOf(a).rs.tenured - t0;
                 if (tenured != (j >= k ? 1u : 0u)) {
                     std::fprintf(stderr, "k=%u j=%u tenured %llu\n", k, j, (unsigned long long)tenured);
@@ -254,10 +348,12 @@ Testing::TestCase testAgeLifetime(
         }
     });
 
+// `x` is an Int in G_1 and `h` a pair in G_2 that refers to it. From minor 2 on, `h` holds the only reference to the
+// Int. The arm that does not keep `h` drops it before minor 3.
 Testing::TestCase testAgeNoNepotismAndZap(
     "threaded-gc-07b: a dead ageing holder does not tenure its target; the merge zaps it; a live one does",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         for (bool keep : {false, true}) {
             auto& a = initAllocator(ageConfig(1, 3));
             RegionState& R = regionOf(a);
@@ -266,19 +362,19 @@ Testing::TestCase testAgeNoNepotismAndZap(
             HPointer h = alloc::listNil();
             a.getRootSet().addRoot(&x);
             a.getRootSet().addRoot(&h);
-            a.minorGC();                                              // minor 1: x -> G_1
+            a.minorGC();                                              // 1: the Int is copied to G_1.
             h = alloc::tuple2(alloc::boxed(x), alloc::boxed(alloc::allocInt(5)), 0);
             x = alloc::listNil();
-            a.minorGC();                                              // minor 2: h -> G_2 (x ages)
+            a.minorGC();                                              // 2: the pair is copied to G_2.
             void* h_addr = AllocatorTestAccess::fromPointer(h);
             TEST_ASSERT(young(a, h));
             if (!keep) h = alloc::listNil();
-            a.minorGC();                                              // 3: no hand-over yet (k = 3)
-            a.minorGC();                                              // 4: G_1 handed over; job 4 marks G_2, G_3
-            TEST_ASSERT(!zapped(a, h_addr));                          // not zapped before the merge
-            a.minorGC();                                              // 5: merge of job 4: heal, zap
+            a.minorGC();                                              // 3: nothing is handed over yet.
+            a.minorGC();                                              // 4: G_1 handed over; its job marks G_2, G_3.
+            TEST_ASSERT(!zapped(a, h_addr));                          // The zap waits for the merge.
+            a.minorGC();                                              // 5: the merge of that job heals and zaps.
             if (!keep) {
-                TEST_ASSERT(zapped(a, h_addr));                       // inside a zap filler
+                TEST_ASSERT(zapped(a, h_addr));
             } else {
                 TEST_ASSERT(!zapped(a, h_addr) && getHeader(h_addr)->tag == Tag_Tuple2);
                 TEST_ASSERT(intOf(static_cast<Tuple2*>(AllocatorTestAccess::fromPointer(h))->a.p) == 77);
@@ -287,9 +383,9 @@ Testing::TestCase testAgeNoNepotismAndZap(
             a.minorGC();
             const uint64_t tenured = R.rs.tenured - t0;
             if (!keep) {
-                TEST_ASSERT(tenured == 0);   // neither x (nepotism) nor h
+                TEST_ASSERT(tenured == 0);   // Neither the Int nor the pair.
             } else {
-                // x (through h's healed slot) and h (and h's Int field).
+                // The Int in G_1, then the pair and the Int in its second field.
                 TEST_ASSERT(tenured == 3);
                 TEST_ASSERT(!young(a, h));
                 Tuple2* t = static_cast<Tuple2*>(AllocatorTestAccess::fromPointer(h));
@@ -303,22 +399,22 @@ Testing::TestCase testAgeNoNepotismAndZap(
 Testing::TestCase testAgeHealThroughMark(
     "threaded-gc-07b: a live ageing holder's slot names the tenured copy after the merge (k = 3)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& a = initAllocator(ageConfig(1, 3));
         HPointer x = alloc::allocInt(4242);
         HPointer h = alloc::listNil();
         a.getRootSet().addRoot(&x);
         a.getRootSet().addRoot(&h);
-        a.minorGC();                                  // 1: x -> G_1
+        a.minorGC();                                  // 1: the Int is copied to G_1.
         h = alloc::tuple2(alloc::boxed(x), alloc::boxed(alloc::allocInt(1)), 0);
         x = alloc::listNil();
-        a.minorGC();                                  // 2: h -> G_2
-        a.minorGC();                                  // 3
-        a.minorGC();                                  // 4: G_1 handed over; the mark finds h's slot
+        a.minorGC();                                  // 2: the pair is copied to G_2.
+        a.minorGC();                                  // 3: nothing is handed over yet.
+        a.minorGC();                                  // 4: G_1 is handed over; the job's mark finds the slot.
         TEST_ASSERT(young(a, h));
         Tuple2* t = static_cast<Tuple2*>(AllocatorTestAccess::fromPointer(h));
-        TEST_ASSERT(young(a, t->a.p));                // not healed until the merge
-        a.minorGC();                                  // 5: merge heals h.a; G_2 handed over
+        TEST_ASSERT(young(a, t->a.p));                // The slot is not healed until the merge.
+        a.minorGC();                                  // 5: the merge heals the slot; G_2 is handed over.
         t = static_cast<Tuple2*>(AllocatorTestAccess::fromPointer(h));
         TEST_ASSERT(!young(a, t->a.p));
         TEST_ASSERT(intOf(t->a.p) == 4242);
@@ -334,10 +430,12 @@ Testing::TestCase testAgeHealThroughMark(
         a.getRootSet().removeRoot(&h);
     });
 
+// `y` is an array of 1,500 boxed Ints and `h` a pair that comes to hold the only reference to it. The arm that does not
+// keep `h` drops it before minor 3, and the array is handed over at minor 4.
 Testing::TestCase testAgeYoungLarge(
     "threaded-gc-07b: a YLOS object ages with its generation: promoted in place if live at k, freed if not",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         for (bool keep : {true, false}) {
             auto& a = initAllocator(ageConfig(1, 3));
             OldGenSpace& og = oldgenOf(a);
@@ -346,29 +444,29 @@ Testing::TestCase testAgeYoungLarge(
             a.getRootSet().addRoot(&y);
             a.getRootSet().addRoot(&h);
             {
-                std::vector<HPointer> e(1500);   // 12 KB of pointers: over the region cap -> YLOS
+                std::vector<HPointer> e(1500);   // 12 KB of references, too large for the nursery.
                 for (size_t i = 0; i < e.size(); ++i) e[i] = alloc::allocInt(static_cast<i64>(i));
                 y = alloc::arrayFromPointers(e);
             }
             void* y_addr = AllocatorTestAccess::fromPointer(y);
             TEST_ASSERT(og.isYoungLarge(y_addr));
-            a.minorGC();                                              // 1: y joins generation 1
+            a.minorGC();                                              // 1: the array joins the objects of G_1.
             h = alloc::tuple2(alloc::boxed(y), alloc::boxed(alloc::allocInt(3)), 0);
             y = alloc::listNil();
-            a.minorGC();                                              // 2: h -> G_2 (y: age source)
+            a.minorGC();                                              // 2: the pair is copied to G_2.
             if (!keep) h = alloc::listNil();
-            for (int i = 0; i < 5; ++i) a.minorGC();                  // hand-over at 4, merge at 5
+            for (int i = 0; i < 5; ++i) a.minorGC();                  // 3 to 7: hand-over at 4, merge at 5.
             if (keep) {
                 Tuple2* t = static_cast<Tuple2*>(AllocatorTestAccess::fromPointer(h));
                 void* yy = AllocatorTestAccess::fromPointer(t->a.p);
-                TEST_ASSERT(yy == y_addr);                            // promoted in place
+                TEST_ASSERT(yy == y_addr);                            // It was not moved.
                 TEST_ASSERT(!og.isYoungLarge(yy));
                 ElmArray* arr = static_cast<ElmArray*>(yy);
                 TEST_ASSERT(arr->length == 1500);
                 TEST_ASSERT(intOf(arr->elements[1499].p) == 1499);
-                TEST_ASSERT(!young(a, arr->elements[7].p));           // its children were tenured
+                TEST_ASSERT(!young(a, arr->elements[7].p));           // Element 7 was tenured.
             } else {
-                TEST_ASSERT(!og.isYoungLarge(y_addr));                // freed at the hand-over
+                TEST_ASSERT(!og.isYoungLarge(y_addr));
 #if ENABLE_GC_STATS
                 TEST_ASSERT(regionOf(a).rs.ylos_gen_freed >= 1);
 #endif
@@ -378,10 +476,13 @@ Testing::TestCase testAgeYoungLarge(
         }
     });
 
+// Promoted, survived, minor, marked and zapped counts are compared, and not the promoted bytes by tag. Whether a job
+// was really stopped early is not checked. A stopped job is finished by one thread, on the engine that started it,
+// which is why the placement can be compared.
 Testing::TestCase testAgeModesAgree(
     "threaded-gc-07b: at k = 2, 3 mode 2 (with forced stops) reproduces mode 1: every counter and placement",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         for (uint32_t k : {2u, 3u}) {
             const Run m1 = runInChild(ageConfig(1, k, 1, 1), 71, 200, 25);
@@ -401,10 +502,14 @@ Testing::TestCase testAgeModesAgree(
 #endif
     });
 
+// Both runs are in this process. In the second, a job sleeps 20 microseconds after each item that it does in
+// `runJobExact`, which is meant to keep jobs running until the next minor needs them. With GC statistics the test
+// requires that this happened at least once, and that several threads finished an ageing mark or its sweep at least
+// once. The placement is not compared.
 Testing::TestCase testAgeLateHelpParallel(
     "threaded-gc-07b: a slowed ageing job is finished by help on 4 workers (the mark too); objects equal",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         const Run m1 = runScript(ageConfig(1, 2, 1, 1), 81, 120, 25);
         const Run slow = runScript(ageConfig(1, 2, 1, 2, 4), 81, 120, 25, 0, 20);
         if (!(slow.checksum == m1.checksum && slow.promoted == m1.promoted &&
@@ -416,14 +521,16 @@ Testing::TestCase testAgeLateHelpParallel(
         }
 #if ENABLE_GC_STATS
         TEST_ASSERT(slow.late > 0);
-        TEST_ASSERT(slow.par_marks > 0);   // non-vacuous: the gang finished a mark
+        TEST_ASSERT(slow.par_marks > 0);
 #endif
     });
 
+// The runs with nothing broken only have to end without SIGABRT. The broken run must end with SIGABRT, whichever check
+// raises it, and is made only in `ECO_HEAP_VALIDATE` builds.
 Testing::TestCase testAgeNegativeControls(
     "threaded-gc-07b: a skipped zap (TV2Y) is caught; the unbroken control survives",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         TEST_ASSERT(!childAborts(2, [](Allocator&) {}));
         TEST_ASSERT(!childAborts(3, [](Allocator&) {}));

@@ -1,30 +1,38 @@
-//===- EcoToJvmCall.cpp - Direct calls and closures ---------------------------===//
+//===- EcoToJvmCall.cpp - calls and closures in JVM code ---------------------===//
 //
-// eco.call (R1 §8.1): always direct in compiler output; an invokestatic
-// through the symbol map, after checking the call's operand and result types
-// against the callee's declaration (the check the native path lacks).
-// func.call (hand-written fixtures) is the same direct call. An indirect
-// eco.call (no callee; the closure first) is a saturating application, lowered
-// as an eco.papExtend.
+// This file defines the members of `FunctionConverter` that lower calls of
+// functions, and the ops that create closures, apply them and read what they hold.
 //
-// Closures (design_docs/jvm-backend/closures-and-calls.md; EcoToJvmClosures.h decides
-// the classes and each site's form):
+// The decisions about closures are made elsewhere. EcoToJvmClosures.h says which
+// class a closure belongs to and which form each application takes, and the code
+// here writes out the form. What this file decides is which closures need not
+// exist at all.
 //
-//   * eco.papCreate (§7) -> nothing when no use reads the closure (a direct
-//     template callback, a traced direct call or typed PAP, a traced
-//     eco.project.closure); the class's shared INSTANCE; else `new K` with the
-//     captures at their kinds (a self slot is the object itself, no field); a
-//     wide target's class gets its captures boxed in one array.
-//   * eco.papCreateGroup (§4.6) -> every sibling allocated with its own
-//     captures, then each cross edge written into the consumer's non-final
-//     field, before any sibling is used.
-//   * eco.papExtend / indirect eco.call (§6) -> by form: a direct invokestatic
-//     of the traced creation's target (G4); a stamped site's captures read
-//     from the stamped class (`_pap_prefix`: behind instanceof K~p<k>); a typed
-//     PAP class for a traced typed partial application; else the entry choice
-//     by the site's SSA kinds (Closure.apply above four arguments, call<N>,
-//     call_<sig> of R unguarded, Fn.call_<sig> of P guarded, or boxed
-//     call<N> with Closure.resultJ/D/C).
+// A closure is needed only if some code reads the object. Among the uses that do
+// not are:
+//
+//   * If the closure neither captures itself nor is a partial application of one
+//     that does, an application of it whose `SiteForm` is `Direct`, `DirectOver`
+//     or `TypedPap`, and a traced `eco.project.closure` of it. The closure is
+//     traced to its creation, and the values needed are taken from the operands
+//     of the `eco.papCreate` and of the partial applications after it. Those
+//     values are defined before the closure is, so they are available wherever it
+//     is.
+//   * A template, such as `eco.list.map`, that calls its callback's function
+//     directly. The values that the callback holds are operands of the template
+//     itself.
+//
+// An `eco.papCreate` is elided, which means that nothing is emitted for it, if no
+// use of it is found to need the object. So is a partial application that can be
+// traced, under the same condition. An elided partial application does not read the
+// closure it extends, so a whole chain can disappear. A closure that captures
+// itself is always created, because the value in its self slot is the object, and
+// a partial application of one is not elided either.
+//
+// The closures of an `eco.papCreateGroup` are always created. They can refer to
+// each other in a cycle, and then no order of creation has every capture ready. Each
+// is created with its other captures, and then the fields that refer to closures
+// of the group are written, before any later op can use one.
 //
 //===----------------------------------------------------------------------===//
 
@@ -61,9 +69,8 @@ bool FunctionConverter::lowerCallOp(mlir::Operation *op, bool &handled) {
 bool FunctionConverter::lowerCall(mlir::Operation *op) {
     auto callee = op->getAttrOfType<mlir::FlatSymbolRefAttr>("callee");
     if (!callee) {
-        // An indirect eco.call: a saturated application of the closure in operand 0
-        // (EcoToLLVMClosures.cpp CallOpLowering: remaining_arity must equal the number of new
-        // arguments). Closure.apply handles it exactly as eco.papExtend.
+        // An indirect call has the operands of an `eco.papExtend`: the closure, then the arguments. The op's verifier
+        // already requires `remaining_arity` to equal the number of arguments.
         auto ra = op->getAttrOfType<mlir::IntegerAttr>("remaining_arity");
         if (op->getName().getStringRef() != "eco.call" || !ra || op->getNumOperands() < 1 ||
             ra.getInt() != static_cast<int64_t>(op->getNumOperands() - 1) || op->getNumResults() != 1) {
@@ -129,6 +136,7 @@ bool FunctionConverter::lowerCall(mlir::Operation *op) {
 
 namespace {
 
+/// A short name for `closures::ClosureC`, the internal name of the Java base class of closures.
 constexpr const char *ClosureC = closures::ClosureC;
 
 } // namespace
@@ -152,10 +160,10 @@ bool FunctionConverter::readsClosure(mlir::OpOperand &use) {
         const closures::SitePlan &sp = sitePlan(u);
         if (sp.form == closures::SiteForm::Direct || sp.form == closures::SiteForm::DirectOver ||
             sp.form == closures::SiteForm::TypedPap) {
-            // Reads the creation's operands and the chain's arguments, not this value.
+            // These forms take the captures and held arguments from the trace.
             return false;
         }
-        // A typed partial application that nothing reads is not built either.
+        // An elided partial application emits nothing, so it does not read the closure it extends.
         return !isElided(u);
     }
     if (n == "eco.project.closure") {
@@ -173,13 +181,15 @@ bool FunctionConverter::isElided(mlir::Operation *op) {
     if (it != elided_memo.end()) {
         return it->second;
     }
-    elided_memo[op] = false; // A cycle (impossible in SSA without block arguments) reads.
+    // Not read before it is replaced below: the calls nested in this one are only for ops that apply this closure or
+    // one made from it.
+    elided_memo[op] = false;
     bool e = false;
     llvm::StringRef n = op->getName().getStringRef();
     if (n == "eco.papCreate") {
         e = !op->hasAttr("self_capture_indices") && plan.classOfCreate(op) != nullptr;
     } else if (n == "eco.papExtend") {
-        // Only a traceable typed partial application: every reader of its result reads its operands.
+        // Without a trace, an application of the result cannot take the held arguments from operands.
         auto ra = op->getAttrOfType<mlir::IntegerAttr>("remaining_arity");
         e = ra && op->getNumOperands() > 1 && static_cast<int64_t>(op->getNumOperands() - 1) < ra.getInt() &&
             closures::traceDef(op->getResult(0)).has_value() && !traceHasSelf(op->getResult(0));
@@ -234,7 +244,7 @@ void FunctionConverter::emitEntryCallOn(const std::function<void()> &pushClosure
                                         mlir::Value result, const std::string &sig, mlir::Operation *op) {
     size_t n = args.size();
     SsaKind rk = kindOf(result, op);
-    // Pushes the arguments raw (typed) or boxed; a Bool is always boxed (letter O).
+    // Pushes the arguments, all boxed unless `raw`. A Bool is boxed even then, because its letter is `O`.
     auto pushArgs = [&](bool raw) {
         for (mlir::Value a : args) {
             SsaKind k = kindOf(a, op);
@@ -268,7 +278,8 @@ void FunctionConverter::emitEntryCallOn(const std::function<void()> &pushClosure
         return;
     }
     if (typed && plan.inProgramSet(sig)) {
-        // One instanceof of the program's base class; runtime and kernel closures take boxed_<sig>.
+        // `Fn` declares this entry, not `Closure`. A closure of a class that is not generated, such as the runtime's
+        // `Pap`, is not an `Fn` and goes through the static method.
         const std::string &fn = plan.fnClass();
         Label slow = cb.newLabel(), end = cb.newLabel();
         pushClosure();
@@ -321,7 +332,8 @@ bool FunctionConverter::lowerPapCreate(mlir::Operation *op) {
     }
     ++plan.creates_new;
     if (K->wide) {
-        // The captures boxed in one array (self slots null until written below), §7.
+        // The constructor takes the captures as one array. The closure does not exist yet, so its self slots stay null
+        // here and are written into the array afterwards.
         if (K->n > 0) {
             cb.iconst(static_cast<i32>(K->n));
             cb.anewarray(rt::Object);
@@ -384,7 +396,6 @@ bool FunctionConverter::lowerPapCreateGroup(mlir::Operation *op) {
     if (!cc || !e || cc->size() != n || e->size() % 3 != 0) {
         return fail(op, "eco.papCreateGroup without capture_counts or cross_edges");
     }
-    // Allocate every sibling with its own captures.
     size_t operand = 0;
     for (size_t s = 0; s < n; ++s) {
         const closures::ClosureClass *K = plan.classOfSibling(op, s);
@@ -404,7 +415,7 @@ bool FunctionConverter::lowerPapCreateGroup(mlir::Operation *op) {
     if (operand != op->getNumOperands()) {
         return fail(op, "eco.papCreateGroup has more operands than capture_counts accounts for");
     }
-    // Then the sibling fields, before any sibling is used (write-before-publish, §4.6).
+    // Every closure now exists, so the fields that refer to closures of the group can be written.
     for (size_t k = 0; k < e->size(); k += 3) {
         int64_t producer = (*e)[k], consumer = (*e)[k + 1], slot = (*e)[k + 2];
         const closures::ClosureClass *K =
@@ -435,7 +446,7 @@ bool FunctionConverter::lowerPapExtend(mlir::Operation *op) {
     mlir::Value r = op->getResult(0);
     SsaKind rk = kindOf(r, op);
     const closures::SitePlan &sp = sitePlan(op);
-    // Pushes the arguments converted to `f`'s parameters from `first`.
+    // Pushes the site's arguments, converted to the kinds of the parameters of `f` from number `first` on.
     auto pushArgsFor = [&](const FuncSym &f, size_t first) {
         for (size_t j = 0; j < args.size(); ++j) {
             pushAs(args[j], f.params[first + j], op);
@@ -448,7 +459,7 @@ bool FunctionConverter::lowerPapExtend(mlir::Operation *op) {
     };
     switch (sp.form) {
     case closures::SiteForm::Direct: {
-        // G4: the creation's target, its captures and the partial applications' arguments, then ours.
+        // The target's leading parameters are the trace's slots: the captures, then the held arguments.
         const FuncSym &f = *sp.callee;
         size_t pre = sp.trace->captures() + sp.trace->held;
         if (f.wide) {
@@ -468,7 +479,8 @@ bool FunctionConverter::lowerPapExtend(mlir::Operation *op) {
         return true;
     }
     case closures::SiteForm::DirectOver: {
-        // The target with its stage's arguments, then the rest on its result (a closure).
+        // The target's result is itself a closure, which takes the arguments from `split` on. It is kept in a local
+        // because the entry choice can push it more than once. No wide target has this form.
         const FuncSym &f = *sp.callee;
         size_t pre = sp.trace->captures() + sp.trace->held;
         for (size_t i = 0; i < pre; ++i) {
@@ -489,8 +501,8 @@ bool FunctionConverter::lowerPapExtend(mlir::Operation *op) {
         callAndPop(*sp.callee);
         return true;
     case closures::SiteForm::Stamped: {
-        // The stamp proves the capture layout (a proven fact, as natively): the closure is an
-        // instance of a class of that layout, whose captures the stamped evaluator reads by position.
+        // The cast has no guard, because the stamp proves the capture layout. It is to the layout's class, because the
+        // stamp does not prove which closure class the object has.
         const closures::CapsClass &C = *sp.caps;
         size_t n = C.letters.size();
         Local obj = cb.newLocal(JType::Ref, C.name);
@@ -506,8 +518,8 @@ bool FunctionConverter::lowerPapExtend(mlir::Operation *op) {
         return true;
     }
     case closures::SiteForm::StampedPap: {
-        // A partial application holding k arguments: the typed PAP class, else whatever a base entry
-        // built (a generic Pap).
+        // The guard is needed: a partial application made by an entry of `Closure` is a generic `Pap`, not an object
+        // of the typed PAP class.
         const closures::ClosureClass &K = *sp.cls;
         const closures::PapClass &P = *sp.pap;
         Label slow = cb.newLabel(), end = cb.newLabel();
@@ -576,7 +588,8 @@ bool FunctionConverter::lowerProjectClosure(mlir::Operation *op) {
             cb.op(Op::AALoad);
             unbox(rk);
         } else {
-            // By position in the capture layout's class (the template's stamp proves the layout).
+            // The layout is that of the function which a template using this closure names as its `callee`. The cast
+            // relies on it without a guard.
             const closures::CapsClass &C = *pp.caps;
             if (idx >= C.letters.size()) {
                 return fail(op, "eco.project.closure index " + std::to_string(idx) + " beyond the captures of " +
@@ -595,7 +608,8 @@ bool FunctionConverter::lowerProjectClosure(mlir::Operation *op) {
         pop(r);
         return true;
     }
-    // A partial application of a capture-free target: its typed PAP classes, else heldValue.
+    // Taken to be a partial application of a closure without captures. Each class of `pp.paps` that has the slot is
+    // tested for, and any other object is asked through `heldValue`, which returns the value boxed.
     for (const closures::PapClass *P : pp.paps) {
         Label next = cb.newLabel();
         const closures::ClosureClass &K = plan.baseOf(*P);
@@ -607,7 +621,6 @@ bool FunctionConverter::lowerProjectClosure(mlir::Operation *op) {
         cb.ifZero(Cond::Eq, next);
         push(v);
         cb.checkcast(P->name);
-        // The PAP's base class has no captures: flat slot idx is field c<idx>.
         cb.getField(P->name, "c" + std::to_string(idx), P->fieldDesc(K, idx));
         convertTop(idx < K.n && K.self[idx] ? SsaKind::Ref : K.target->params[idx], rk, op);
         pop(r);

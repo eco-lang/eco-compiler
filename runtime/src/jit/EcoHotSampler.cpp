@@ -1,8 +1,18 @@
 //===- EcoHotSampler.cpp - Finding hot units while a program runs ---------===//
 //
-// See EcoHotSampler.h. The sample timer, its signal handler and the ring live
-// in this file only (SYS_014): nothing else in the engine calls `sigaction` or
-// `timer_create` for the sample signal.
+// Most of the difficulty here is that a sample signal can arrive late. Deleting
+// a timer does not promise that none of its signals is still on its way, and
+// the handler cannot take a lock to find out whether its sampler still runs. So
+// nothing the handler touches is ever taken away: the ring, once made, is never
+// freed, and the handler is never uninstalled. Each start that passes its first
+// checks takes a new number, its generation, even if it then fails, and its
+// timer's signals carry that number. Until the next generation begins, a late
+// signal is stored like any other. From then on its old number gives it away,
+// first in the handler and again in `HotSampler::poll`, which checks each entry
+// of the ring.
+//
+// Within the JIT, only this file installs the sample signal's handler and creates
+// timers that send it.
 //
 //===----------------------------------------------------------------------===//
 
@@ -28,14 +38,15 @@
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
-// The thread a SIGEV_THREAD_ID timer signals. glibc names the field only from
-// 2.36 on (and never under some feature-test settings); musl always does.
+/// The field of a `sigevent` that names the thread a `SIGEV_THREAD_ID` timer signals. Not every C library's
+/// headers define this name for it.
 #ifndef sigev_notify_thread_id
 #define sigev_notify_thread_id _sigev_un._tid
 #endif
 #endif
 
-// Where the sampler can run: the handler reads the pc from an x86-64 context.
+/// 1 where the sampler can run, else 0. The handler reads the program counter from an x86-64 context, and the timer
+/// uses `SIGEV_THREAD_ID`, which is Linux's own.
 #if defined(__linux__) && defined(__x86_64__)
 #define ECO_HOT_SAMPLER_SUPPORTED 1
 #else
@@ -124,7 +135,7 @@ void UnitCodeIndex::add(uint64_t lo, uint64_t hi, uint32_t unit, int tier) {
         chunks_[n / kChunkRecords].store(chunk, std::memory_order_release);
     }
     chunk[n % kChunkRecords] = Record{lo, hi, unit, (int32_t)tier};
-    // The record is whole before a reader can see it.
+    // The record is whole before `find` can see it.
     count_.store(n + 1, std::memory_order_release);
 }
 
@@ -133,7 +144,7 @@ UnitCodeIndex::Hit UnitCodeIndex::find(uint64_t pc) {
     for (; taken_ < n; ++taken_) {
         const Record r =
             chunks_[taken_ / kChunkRecords].load(std::memory_order_acquire)[taken_ % kChunkRecords];
-        // The first range that starts at or above r.lo, and the one before it.
+        // The ranges in the map do not overlap one another, so only the two neighbours can overlap this one.
         auto next = byStart_.lower_bound(r.lo);
         bool overlap = next != byStart_.end() && next->first < r.hi;
         if (!overlap && next != byStart_.begin())
@@ -159,22 +170,24 @@ UnitCodeIndex::Hit UnitCodeIndex::find(uint64_t pc) {
 
 namespace {
 
-// Never freed and never reset: the handler stays installed after a sampler
-// stops, and an instance of an earlier timer may still arrive.
+/// The ring of `HotSampler::ring`, or null before the first call. Never freed.
 std::atomic<SampleRing *> gRing{nullptr};
-std::atomic<uint32_t> gGeneration{0};   // of the latest `start`
-std::atomic<long> gMutatorTid{0};       // the thread the current timer signals
-std::atomic<uint64_t> gStray{0};        // instances the handler dropped
-std::atomic<bool> gActive{false};       // a sampler is between `start` and `stop`
+std::atomic<uint32_t> gGeneration{0};   ///< The latest generation that a `HotSampler::start` began, or 0.
+std::atomic<long> gMutatorTid{0};       ///< The kernel's id of the thread sampled last, or 0 (none, or a failed start).
+std::atomic<uint64_t> gStray{0};        ///< How many signals the handler has dropped as strays.
+std::atomic<bool> gActive{false};       ///< Whether a sampler is starting or running.
 
 #if ECO_HOT_SAMPLER_SUPPORTED
-timer_t gTimer;                         // valid while gActive
+timer_t gTimer;                         ///< The running sampler's timer. Valid only while one runs.
 
+/// Handles `kTierSampleSignal` by passing it to `HotSampler::onSample`. The sampler recognises its own handler by this
+/// function's address.
 void sampleHandler(int signo, siginfo_t *info, void *context) {
     HotSampler::onSample(signo, info, context);
 }
 #endif
 
+/// Returns `what`, a colon and the system's text for the error number `err`.
 std::string errnoText(const char *what, int err) {
     return std::string(what) + ": " + std::strerror(err);
 }
@@ -203,8 +216,8 @@ void HotSampler::onSample(int, void *infoV, void *contextV) {
     SampleRing *r = gRing.load(std::memory_order_relaxed);
     if (!r || info->si_code != SI_TIMER || (uint32_t)info->si_value.sival_int != generation ||
         syscall(SYS_gettid) != gMutatorTid.load(std::memory_order_relaxed)) {
-        // Sent by kill or sigqueue, left over from an earlier timer, or
-        // delivered to a thread that is not the mutator.
+        // Sent by something other than a timer, left over from an earlier timer, or delivered to a thread that is
+        // not the sampled one.
         gStray.fetch_add(1, std::memory_order_relaxed);
         errno = savedErrno;
         return;
@@ -212,10 +225,10 @@ void HotSampler::onSample(int, void *infoV, void *contextV) {
     const ucontext_t *uc = static_cast<const ucontext_t *>(contextV);
     SampleRing::Entry e;
     e.pc = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
-    // One signal per kernel tick whatever the period: the periods that passed
-    // meanwhile are the overrun count, and the sample stands for all of them.
+    // The overrun count is the number of further periods that passed before this delivery.
     e.weight = 1u + (info->si_overrun > 0 ? (uint32_t)info->si_overrun : 0u);
     e.generation = generation;
+    // Only the sampled thread gets here, and a signal is blocked while its handler runs, so the ring has one producer.
     r->push(e);
     errno = savedErrno;
 #else
@@ -293,9 +306,8 @@ bool HotSampler::start(std::string &why) {
         why = std::move(text);
         return false;
     };
-    // The handler: ours already, or nobody's. A process may start with the
-    // signal ignored (SYS_013: the image `eco run` execs does). Somebody
-    // else's handler is left alone.
+    // An ignored signal counts as nobody's. A process can start that way, because an image started by
+    // `replaceProcess` inherits the reserved signals ignored.
     struct sigaction cur;
     if (sigaction(kTierSampleSignal, nullptr, &cur) != 0)
         return fail(errnoText("sigaction", errno));
@@ -305,10 +317,8 @@ bool HotSampler::start(std::string &why) {
     if (!ours && !nobody)
         return fail("signal " + std::to_string(kTierSampleSignal) + " has another handler");
 
-    // A new generation, then an empty ring: an instance of an earlier timer
-    // that still arrives carries the old generation and is a stray, and what
-    // an earlier run left in the ring is forgotten (an entry that slips in
-    // beside the clear carries the old generation, which `poll` drops).
+    // The new generation comes before the clear. A signal of an earlier timer that arrives from here on is a stray,
+    // and an entry that slips in beside the clear has the old generation, so `poll` drops it.
     SampleRing &r = ring();
     generation_ = gGeneration.fetch_add(1) + 1;
     gMutatorTid.store((long)syscall(SYS_gettid));
@@ -326,7 +336,7 @@ bool HotSampler::start(std::string &why) {
         if (sigaction(kTierSampleSignal, &mine, nullptr) != 0)
             return fail(errnoText("sigaction", errno));
     }
-    // The mutator must take the signal, whatever mask it inherited.
+    // This thread must take the signal, whatever mask it inherited.
     sigset_t sample;
     sigemptyset(&sample);
     sigaddset(&sample, kTierSampleSignal);
@@ -365,9 +375,8 @@ void HotSampler::stop() {
 #if ECO_HOT_SAMPLER_SUPPORTED
     if (!running_.exchange(false))
         return;
-    // No expiry is generated after this; one already queued may still run the
-    // handler, which stores it (the last poll takes it) or finds a newer
-    // generation and drops it.
+    // A signal already on its way may still run the handler, even after the last poll. A sample stored then is not
+    // counted.
     timer_delete(gTimer);
     gActive.store(false);
 #endif
@@ -379,8 +388,8 @@ void HotSampler::poll(int64_t, std::vector<HotVerdict> &over) {
     SampleRing &r = ring();
     SampleRing::Entry batch[256];
     for (;;) {
-        // Drain first, look up afterwards: the record of every pc in the
-        // batch was published before the sample was taken.
+        // The entries are taken out before any is looked up, so the lookups see every record that was added before
+        // these samples were taken.
         const size_t n = r.pop(batch, 256);
         if (n == 0)
             break;
@@ -439,8 +448,10 @@ HotSourceTotals HotSampler::totals() const {
 
 namespace {
 
+/// Returns `v` in decimal.
 std::string number(uint64_t v) { return std::to_string(v); }
 
+/// Returns `ns` nanoseconds as seconds, with six decimals.
 std::string seconds(uint64_t ns) {
     char buf[40];
     std::snprintf(buf, sizeof buf, "%.6f", (double)ns / 1e9);
@@ -464,7 +475,7 @@ void HotSampler::describe(HotLog &log) {
         {"host_s", seconds(hostNs_.load(std::memory_order_relaxed))},
         {"engine_s", seconds(engineNs_.load(std::memory_order_relaxed))},
         {"theta_ms", theta},
-        // The part of the units' sampled CPU spent in tier-1 bodies (step 06).
+        // A part of the units' time, not an addition to it as `host_s` and `engine_s` are.
         {"tier1_s", seconds(tier1Ns_.load(std::memory_order_relaxed))},
     };
     log.columns = {"samples", "cpu_s"};
@@ -501,7 +512,8 @@ void HotMonitor::pollNow(int64_t nowNs) {
         if (v.unit >= config_.units)
             continue;
         int64_t never = 0;
-        // Once per unit, whatever the source reports.
+        // A source may report a unit again. A time of 0 is stored as 1, because 0 means that the unit was not found
+        // hot.
         if (!overAt_[v.unit].compare_exchange_strong(never, nowNs ? nowNs : 1,
                                                      std::memory_order_relaxed))
             continue;
@@ -517,8 +529,8 @@ void HotMonitor::threadMain() {
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
         cv_.wait_for(lock, config_.period, [this] { return stopping_; });
-        // A round that begins after `stop` stopped the source is the last:
-        // it collects what was still on its way.
+        // `stop` stops the source before it sets `stopping_`, so the last round polls a source that has
+        // stopped.
         const bool last = stopping_;
         lock.unlock();
         const int64_t now = hotMonotonicNs();
@@ -547,9 +559,9 @@ bool HotMonitor::start(std::string &why) {
         stopping_ = false;
     }
 #if !defined(_WIN32)
-    // The new thread inherits the mask: every signal blocked except the
-    // synchronous ones, so a fault or an abort on it still reaches the crash
-    // reporter and no asynchronous signal of the program ever runs on it.
+    // The new thread inherits this mask. The signals left out are those that a fault or an abort raises, so that one
+    // on the monitor thread still reaches its handler, unless the calling thread already blocked it. The program's
+    // other signals are not handled there.
     sigset_t all, old;
     sigfillset(&all);
     for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS})
@@ -567,8 +579,7 @@ bool HotMonitor::start(std::string &why) {
 
 void HotMonitor::stop() {
     std::lock_guard<std::mutex> serial(stopMutex_);
-    // The source first: nothing new is measured while the thread makes its
-    // last round.
+    // The source stops first, so that the thread's last round misses as little as possible.
     source_.stop();
     if (!running_.load())
         return;

@@ -1,13 +1,14 @@
 //===- TerminalManager.cpp - The C++ effect manager of Terminal ----===//
 //
 // The manager keeps its state in C++, not in the Elm state value, which is always `()`. The state is the router
-// and the current taggers, held as encoded words in a single-entry `Registry`, so the collector keeps them alive
-// and up to date. A heap reset empties the registry, and the next lookup creates a new, empty entry.
+// and the current taggers, held as encoded words in the one entry of a `Registry`, so the collector keeps them alive
+// and up to date.
 //
-// The SIGWINCH listener is process-wide, since `SignalService` survives a heap reset. `onEffects` adds it when
-// there are taggers and none is registered, and removes it when the taggers are empty; a heap reset leaves it
-// registered until the next `onEffects`, and `onWinch` then does nothing. It takes no liveness hold, which is why a
-// resize subscription does not keep the program running.
+// The SIGWINCH listener is outside that entry, since `SignalService` survives a heap reset. `onEffectsEval` asks for it
+// when there are taggers and none is registered, which `SignalService` may refuse, and removes it when there are no
+// taggers. After a heap reset, the first use of the registry discards the old entry and removes the listener through
+// the discard hook. That first use may be made by `onWinch` itself, which then finds a new, empty entry and sends
+// nothing. Nothing here takes a scheduler hold, which is why a resize subscription does not keep the program running.
 //
 //===----------------------------------------------------------------------===//
 
@@ -22,7 +23,7 @@
 #include <vector>
 
 #ifndef SIGWINCH
-#define SIGWINCH 28   // Windows has no SIGWINCH; defined only so the code compiles, and never subscribed
+#define SIGWINCH 28   // For Windows, only so that the code compiles: `onEffectsEval` ends the process before using it.
 #endif
 
 namespace Eco::System {
@@ -32,13 +33,12 @@ namespace {
 using namespace TerminalManager;
 
 /// The manager's state: the router messages are sent through and the taggers of the current subscriptions, in
-/// the order the subscription list gave them, all as encoded HPointer words. `routerEnc` is 0 until the first
-/// `onEffects`.
+/// the order the subscription list gave them, all as encoded HPointer words.
 struct ManagerState {
-    uint64_t routerEnc = 0;
+    uint64_t routerEnc = 0;   ///< 0 until the first `onEffectsEval`.
     std::vector<uint64_t> taggers;
 
-    /// Calls `f` on every encoded word the state holds, for the registry's root scanner.
+    /// Calls `f` on a reference to every encoded word the state holds, as `Registry` requires of an entry.
     template <typename F>
     void forEachWord(F&& f) {
         f(routerEnc);
@@ -48,14 +48,18 @@ struct ManagerState {
 
 void discardState(ManagerState&);
 
-/// Returns the registry that holds the manager's state, creating it on the first call. It is never deleted.
+/// Returns the registry that holds the manager's state, creating it on the first call. It is never deleted, so the
+/// reference stays valid.
 Registry<ManagerState>& registry() {
     static auto* r = new Registry<ManagerState>("eco-system-terminal-manager", &discardState);
     return *r;
 }
 
 /// Returns the manager's single state entry, creating an empty one when there is none, as on the first call and
-/// after a heap reset. The reference is valid until the next heap reset; look it up again after calling into Elm.
+/// on the first after a heap reset.
+///
+/// The reference is valid until the registry is first used after the next heap reset. The words in the entry may be
+/// replaced by any call that runs Elm code, and updated by any that collects.
 ManagerState& state() {
     static int64_t id = 0;
     auto& r = registry();
@@ -68,17 +72,20 @@ ManagerState& state() {
 /// reset.
 SignalService::ListenerId g_winchListener = 0;
 
-/// The registry's discard hook: a heap reset (tests only) ends the program's subscriptions, so the SIGWINCH
-/// listener is removed with them.
+/// Removes the SIGWINCH listener, if there is one. The registry's discard hook, which runs at the first use of the
+/// registry after a heap reset, because the subscriptions the listener served went with the old heap.
 void discardState(ManagerState&) {
     if (g_winchListener != 0) SignalService::instance().removeListener(g_winchListener);
     g_winchListener = 0;
 }
 
-/// Sends the terminal's new size to the program once for each current subscription: each tagger is applied to
-/// `( columns, rows )` and the result sent through the router, and the scheduler is drained after each one. Sends
-/// nothing when `terminalSize` finds no size or there are no taggers. The SIGWINCH listener; runs on the eco
-/// thread from the signal drain.
+/// Sends the terminal's size to the program once for each subscription: applies each tagger to `( columns, rows )`,
+/// sends the result through the router, and drains the scheduler before going on to the next. Sends nothing when
+/// `terminalSize` finds no size or there are no taggers.
+///
+/// The subscriptions are those in force on entry. One that the program drops while handling an earlier message still
+/// gets its message, and one it adds gets none until the next signal. This is the SIGWINCH listener, which
+/// `SignalService` calls on the eco thread. May collect.
 void onWinch(int, void*) {
     int columns = 0, rows = 0;
     if (!terminalSize(columns, rows)) return;
@@ -98,7 +105,8 @@ void onWinch(int, void*) {
     for (size_t i = 0; i < taggers.size(); ++i) {
         arg = alloc::tuple2(alloc::unboxedInt(columns), alloc::unboxedInt(rows), 0x5);
         {
-            // The tagger's message, in its own kind (PLAT_MSG_001).
+            // The message goes on in the kind the tagger returns: an Int, Float or Char message must reach the
+            // program raw, not boxed.
             const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(arg);
             const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(taggers[i], &taggerArg, 1);
             PlatformRuntime::instance().sendToApp(router, msgSlot);
@@ -108,17 +116,20 @@ void onWinch(int, void*) {
     rs.restoreStackRangePoint(saved);
 }
 
-/// Returns a Task that succeeds with `()`, the manager's initial Elm state. The evaluator of the arity-0 `init`
-/// closure.
+/// Returns a Task that succeeds with `()`, the manager's initial Elm state. The evaluator of the manager's `init`
+/// closure, which takes no arguments.
 void* initEval(void*[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(alloc::unit())));
 }
 
-/// Replaces the stored router and taggers with `args[0]` and the taggers of the `OnResize` values in the
-/// subscription list `args[2]`, adds the SIGWINCH listener when the list becomes non-empty and removes it when it
-/// becomes empty, and returns a Task that succeeds with `()`. The commands `args[1]` and state `args[3]` are
-/// ignored. On Windows a non-empty list ends the process with `Eco::Kernel::reportFatal`. If `addListener` fails,
-/// as in embed mode, nothing is listened for, and the next call tries again.
+/// Makes the subscriptions in the list `args[2]` the current ones, and returns a Task that succeeds with `()`. The
+/// evaluator of the manager's `onEffects` closure.
+///
+/// The router `args[0]` and the taggers of the list replace the stored ones at once, not when the Task runs. The
+/// SIGWINCH listener is added if there are taggers and it is not registered, and removed if there are none. If
+/// `addListener` refuses, as in embed mode, nothing is listened for, and the next call with taggers tries again. The
+/// commands `args[1]` and the state `args[3]` are ignored. On Windows a list with a tagger ends the process with
+/// `Eco::Kernel::reportFatal`.
 void* onEffectsEval(void* args[]) {
     HPointer router = dec(args[0]);
     HPointer subs = dec(args[2]);
@@ -140,7 +151,7 @@ void* onEffectsEval(void* args[]) {
         ManagerState& st = state();
         st.routerEnc = enc(router);
         st.taggers = std::move(wanted);
-        // POD service calls only (no heap allocation) while `st` is live.
+        // The `SignalService` calls below do not allocate on the Elm heap or run Elm code.
         auto& svc = SignalService::instance();
         if (!st.taggers.empty() && g_winchListener == 0) {
             g_winchListener = svc.addListener(SIGWINCH, &onWinch, nullptr);
@@ -152,14 +163,16 @@ void* onEffectsEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(alloc::unit())));
 }
 
-/// Returns a Task that succeeds with the state `args[2]` unchanged. Nothing sends this manager a self-message.
+/// Returns a Task that succeeds with the state `args[2]` unchanged. The evaluator of the manager's `onSelfMsg`
+/// closure. Nothing in this file sends the manager a message.
 void* onSelfMsgEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(dec(args[2]))));
 }
 
 
-/// Returns an `OnResize` whose tagger is the subscription `args[1]`'s tagger followed by the function `args[0]`.
-/// Returns `args[1]` itself when it is not an `OnResize` value.
+/// Returns an `OnResize` whose tagger applies the tagger of the subscription `args[1]` and then the function
+/// `args[0]`. Returns `args[1]` itself when its constructor number is not that of `OnResize`. The evaluator of the
+/// manager's `subMap` closure.
 void* subMapEval(void* args[]) {
     HPointer f = dec(args[0]);
     HPointer sub = dec(args[1]);
@@ -171,7 +184,7 @@ void* subMapEval(void* args[]) {
         if (s->ctor != CTOR_ON_RESIZE) return args[1];
         tagger = s->values[ON_RESIZE_TAGGER_FIELD].p;
     }
-    composed = Elm::Platform::composeTaggers(f, tagger);  // f (tagger x), each in its own kind
+    composed = Elm::Platform::composeTaggers(f, tagger);  // `f (tagger x)`
     std::vector<Unboxable> fields{alloc::boxed(composed)};
     return reinterpret_cast<void*>(enc(alloc::custom(CTOR_ON_RESIZE, fields, 0)));
 }
@@ -184,8 +197,8 @@ using namespace Eco::System;
 
 namespace {
 
-/// Allocates the manager's closures and registers them with the runtime under "Terminal". The cmdMap slot is the
-/// Empty constant, since the manager has no commands.
+/// Allocates the manager's closures and registers them with `PlatformRuntime` under "Terminal". The `cmdMap` field is
+/// the Empty constant, which stands for no closure, since the manager has no commands. May collect.
 void registerTerminalManager() {
     HPointer initCl = alloc::listNil();
     HPointer effCl = alloc::listNil();
@@ -199,7 +212,7 @@ void registerTerminalManager() {
     subMapCl = alloc::allocClosure(&subMapEval, 2);
     PlatformRuntime::ManagerInfo info{enc(initCl), enc(effCl), enc(selfCl),
                                       enc(cmdMapCl), enc(subMapCl)};
-    PlatformRuntime::instance().registerManager("Terminal", info);   // no allocation after encode
+    PlatformRuntime::instance().registerManager("Terminal", info);   // Nothing has allocated since `info` was encoded.
 }
 
 } // namespace

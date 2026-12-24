@@ -1,21 +1,24 @@
-// The C++ side of elm/core's `Basics` module: the arithmetic, rounding and Bool operations whose
-// Elm meaning differs from what the same C++ expression does.
+// Elm's `Basics` arithmetic has a result for some inputs where the matching C++ expression is undefined or gives
+// another answer. This component defines the results of Int division and remainders, and of rounding a Float to an Int.
+// It also holds other functions of the module, such as trigonometry and the Bool operations. It has no Int form of `+`,
+// `-`, `*` or `^`: `runtime/src/allocator/IntArith.hpp` defines those, with wrapping on overflow.
 //
-// This kernel fixes a result for nearly every input. Integer division and `remainderBy` by 0 or
-// -1 have defined answers, a Float outside the Int range converts to a defined Int, and `round`
-// breaks ties the way JavaScript's `Math.round` does. In C++ the plain expressions are undefined
-// for some of these inputs, or give a different answer, so the functions here spell out the Elm
-// result case by case. `modBy` with a zero modulus gives 0, as the inline lowering does, where
-// elm/core crashes (CGEN_084, design_docs/elm-divergence.md).
-// Int is a 64-bit two's-complement integer here (`long long`) and Float is a `double`.
+// Here an Int is a 64-bit two's-complement integer (`long long`) and a Float is a `double`. Three differences from C++
+// matter:
 //
-// A *saturating* conversion from Float to Int, used by every rounding function, gives 0 for NaN,
-// the largest Int for a value at or above 2^63, the smallest Int for a value below -2^63, and
-// otherwise the value truncated toward zero.
+// - Integer division and remainder are undefined in C++ for a divisor of 0, and for the smallest Int with a divisor of
+//   -1. Here a divisor of 0 gives 0, and a divisor of -1 gives the exact result wrapped to 64 bits. In elm/core's
+//   JavaScript `modBy 0` crashes and `remainderBy 0` gives NaN; the 0 given here is deliberate.
+// - Converting a Float to Int is undefined in C++ when the value does not fit. The rounding functions here use a
+//   *saturating* conversion: NaN gives 0, a value at or above 2^63 the largest Int, a value below -2^63 the smallest
+//   Int, and any other value is truncated toward zero.
+// - `std::round` takes ties away from zero. Elm's `round` takes them toward positive infinity.
 //
-// Everything here is a pure function of its arguments and touches no heap. The `extern "C"` exports
-// declared in `KernelExports.h` call most of them. `pow`, `add`, `sub` and `mul` are not called by
-// those exports, which compute their results inline.
+// Native code can also compute integer division, `modBy`, `remainderBy` and the rounding functions inline, without
+// calling this component. Both must give the same results, or a program's answer would depend on which one it used.
+//
+// The functions depend only on their arguments and do not use the Elm heap. The C-linkage exports of `Basics`, declared
+// in `KernelExports.h`, call this component, but compute `pow`, `add`, `sub` and `mul` without it.
 #ifndef ECO_BASICS_HPP
 #define ECO_BASICS_HPP
 
@@ -34,8 +37,8 @@ double asin(double x);
 /// Returns the arc tangent of `x`, in radians, as `std::atan` does.
 double atan(double x);
 
-/// Returns the angle, in radians, of the point (`x`, `y`), as `std::atan2(y, x)` does. The signs of
-/// both arguments choose the quadrant.
+/// Returns the angle, in radians, of the point (`x`, `y`), as `std::atan2(y, x)` does. The signs of both arguments
+/// choose the quadrant.
 double atan2(double y, double x);
 
 /// Returns the cosine of `x`, which is in radians.
@@ -53,31 +56,30 @@ double sqrt(double x);
 /// Returns the natural logarithm of `x`, as `std::log` does.
 double log(double x);
 
-/// Returns `base` raised to the power `exp`, as `std::pow` does. The `Basics.pow` exports do not
-/// call it.
+/// Returns `base` raised to the power `exp`, as `std::pow` does.
 double pow(double base, double exp);
 
 // ============================================================================
 // Constants
 // ============================================================================
 
-/// Returns Euler's number, the base of the natural logarithm (`M_E`).
+/// Returns Euler's number, the base of the natural logarithm.
 double e();
 
-/// Returns the ratio of a circle's circumference to its diameter (`M_PI`).
+/// Returns the ratio of a circle's circumference to its diameter.
 double pi();
 
 // ============================================================================
 // Arithmetic
 // ============================================================================
 
-/// Returns the Float sum of `a` and `b`. The `Basics.add` exports do not call it.
+/// Returns the Float sum of `a` and `b`.
 double add(double a, double b);
 
-/// Returns `a` minus `b` as a Float. The `Basics.sub` exports do not call it.
+/// Returns `a` minus `b` as a Float.
 double sub(double a, double b);
 
-/// Returns the Float product of `a` and `b`. The `Basics.mul` exports do not call it.
+/// Returns the Float product of `a` and `b`.
 double mul(double a, double b);
 
 /// Returns `a` divided by `b` in IEEE arithmetic, so a zero `b` gives an infinity or NaN.
@@ -85,8 +87,8 @@ double fdiv(double a, double b);
 
 /// Returns `a` divided by `b`, truncated toward zero.
 ///
-/// A zero `b` gives 0. A `b` of -1 gives `-a` with two's-complement wrapping, so the smallest Int
-/// divided by -1 is the smallest Int.
+/// A zero `b` gives 0. A `b` of -1 gives `-a` with two's-complement wrapping, so the smallest Int divided by -1 is the
+/// smallest Int.
 long long idiv(long long a, long long b);
 
 /// Returns `x` modulo `modulus` by floored division, so a non-zero result has the sign of `modulus`.
@@ -94,34 +96,35 @@ long long idiv(long long a, long long b);
 /// A `modulus` of -1 or 0 gives 0.
 long long modBy(long long modulus, long long x);
 
-/// Returns the remainder of `x` divided by `divisor` by truncated division, so a non-zero result has
-/// the sign of `x`. A `divisor` of 0 or -1 gives 0.
+/// Returns the remainder of `x` divided by `divisor` by truncated division, so a non-zero result has the sign of `x`.
+///
+/// A `divisor` of -1 or 0 gives 0.
 long long remainderBy(long long divisor, long long x);
 
 // ============================================================================
 // Rounding
 // ============================================================================
 
-/// Returns the smallest integer not less than `x`, converted to Int saturating.
+/// Returns the smallest integer not less than `x`, as an Int. The conversion saturates.
 long long ceiling(double x);
 
-/// Returns the largest integer not greater than `x`, converted to Int saturating.
+/// Returns the largest integer not greater than `x`, as an Int. The conversion saturates.
 long long floor(double x);
 
-/// Returns the integer nearest to `x`, converted to Int saturating.
+/// Returns the integer nearest to `x`, as an Int. The conversion saturates.
 ///
-/// A tie goes toward positive infinity, as JavaScript's `Math.round` does: 2.5 gives 3 and -2.5
-/// gives -2, where `std::round` would give -3.
+/// A tie goes toward positive infinity, as in JavaScript's `Math.round`: 2.5 gives 3, and -2.5 gives -2, where
+/// `std::round` would give -3.
 long long round(double x);
 
-/// Returns `x` truncated toward zero, converted to Int saturating.
+/// Returns `x` truncated toward zero, as an Int. The conversion saturates.
 long long truncate(double x);
 
 // ============================================================================
 // Conversion
 // ============================================================================
 
-/// Returns the Float nearest to `x`; an Int beyond 2^53 in magnitude may not be exact.
+/// Returns the Float nearest to `x`. An Int beyond 2^53 in magnitude may have no exact Float.
 double toFloat(long long x);
 
 // ============================================================================

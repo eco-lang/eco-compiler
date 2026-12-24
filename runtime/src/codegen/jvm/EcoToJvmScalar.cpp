@@ -1,26 +1,49 @@
-//===- EcoToJvmScalar.cpp - Constants, arithmetic and comparisons -------------===//
+//===- EcoToJvmScalar.cpp - Arithmetic, comparisons and conversions -----------===//
 //
-// eco.int.*, eco.float.*, eco.char.*, eco.bool.* and the arith ops the
-// compiler emits. Semantics per R1 §2 / §2.1
-// (design_docs/jvm-backend/lowering.md §1); where one JVM instruction
-// does not match Elm's semantics bit for bit, the op calls an eco.runtime.Rt
-// helper that cites its native lowering (D9):
+// Many scalar ops of the eco program are one JVM instruction, or one call of a
+// method of the JDK. For others there is no such instruction or method, or the
+// nearest one gives a different result in some cases where the op must agree with
+// the native back end. Such an op becomes a short sequence of instructions, or a
+// call of a helper in `eco.runtime.Rt`.
 //
-//   * int.div / modby / remainderby: division by 0 gives 0 (CGEN_084); modBy
-//     takes the modulus first. Rt.intDiv/intModBy/intRemainderBy.
-//   * int.shl/shr/shru take the amount first; Java masks a long shift by 63,
-//     as natively (CGEN_085).
-//   * int.pow: Rt.intPow (negative exponents, ruling A43).
-//   * float.round is JavaScript Math.round, floor/ceiling/truncate saturate
-//     (CGEN_086): Rt.float*. float.tan is sin/cos; float.pow is C pow
-//     (Rt.floatTan, Rt.floatPow). float.min/max are IEEE 754-2019 minimum /
-//     maximum, which Math.min/max are.
-//   * float comparisons are ordered except ne (unordered): dcmpg for < <=,
-//     dcmpl for > >= == !=.
-//   * cmp_order ops return the Order constructor (Rt.*CmpOrder; Float's total
-//     order with NaN above everything).
-//   * char comparisons are unsigned; code points are non-negative, so the
-//     signed int compare is the same.
+// This file defines the two members of `FunctionConverter` that lower scalar ops:
+// `lowerScalarOp` for the `eco` dialect and `lowerArithOp` for `arith`. Three
+// tables cover most of the `eco` ops: `BinaryInsns`, `StaticCalls` and `Compares`.
+//
+// The cases where the choice of instruction or helper matters:
+//
+//   * Int division. `eco.int.div`, `eco.int.modby` and `eco.int.remainderby` give
+//     0 for a divisor of 0, where the JVM's instructions throw. The last two take
+//     the divisor as their first operand. `eco.int.modby` rounds the quotient
+//     down, so a result other than 0 has the sign of the divisor, where the JVM's
+//     `lrem` truncates. `arith.divsi`, `arith.remsi`, `arith.divui` and
+//     `arith.remui` do throw.
+//   * Int power. A negative exponent gives 1 for the base 1, 1 or -1 by the
+//     exponent's parity for the base -1, and 0 for any other base.
+//   * Shifts. The `eco` ops take the amount first and the value second. The amount
+//     counts modulo 64, which is also what the JVM's shifts of a long do.
+//   * Float to Int. The `eco` ops saturate at the ends of the Int range and give 0
+//     for NaN. `eco.float.round` takes ties toward positive infinity.
+//   * Int to Char. `eco.char.fromInt` gives U+FFFD for a number outside 0 to
+//     0x10FFFF.
+//   * Float functions. `eco.float.tan` is the sine divided by the cosine.
+//     `eco.float.pow` is Java's `Math.pow`, except that it gives 1, as C's `pow`
+//     does, for the base 1 with the exponent NaN or an infinity, and for the base
+//     -1 with an infinite exponent. `eco.float.min` and `eco.float.max` give NaN
+//     if either operand is NaN, and order -0 below +0.
+//   * Float comparisons. With a NaN operand the `eco` ops for `==`, `<`, `<=`,
+//     `>` and `>=` give false and the one for `!=` gives true. The JVM has two
+//     instructions that compare doubles, `dcmpl` and `dcmpg`, which push a
+//     negative, zero or positive int. They differ only for a NaN operand: `dcmpl`
+//     pushes -1 and `dcmpg` pushes 1. Each of these `eco` ops uses one that gives
+//     it the right result for NaN. For `arith.cmpf` the predicate says what a NaN
+//     operand gives, and some predicates need two tests.
+//   * Order. The `cmp_order` ops give an Elm `Order`. For Floats it comes from an
+//     order in which NaN equals itself and is above every number, and -0 equals
+//     +0.
+//   * Conditions. An `i1` is held as the int 0 or 1. As a signed number the `i1`
+//     1 means -1, so a signed comparison of two `i1` values reverses the order of
+//     the ints, and sign extension negates the int.
 //
 //===----------------------------------------------------------------------===//
 
@@ -36,12 +59,13 @@ namespace eco::jvm {
 
 namespace {
 
-// A binary op that is one JVM instruction.
+/// An op with two operands that becomes one JVM instruction, with the operands pushed in order.
 struct BinInsn {
     const char *name;
     Op insn;
 };
 
+/// The `eco` ops that are one two-operand instruction. Int arithmetic wraps, as the JVM's does.
 constexpr BinInsn BinaryInsns[] = {
     {"eco.int.add", Op::LAdd},   {"eco.int.sub", Op::LSub},   {"eco.int.mul", Op::LMul},
     {"eco.int.and", Op::LAnd},   {"eco.int.or", Op::LOr},     {"eco.int.xor", Op::LXor},
@@ -50,17 +74,23 @@ constexpr BinInsn BinaryInsns[] = {
     {"eco.bool.xor", Op::IXor},
 };
 
-// An op that is one invokestatic of a helper; operands pushed in order.
+/// An op that becomes one call of a static method, with the operands passed in order.
 struct StaticCall {
     const char *name;
-    const char *owner;
+    const char *owner; ///< Internal name of the class, such as `java/lang/Math`.
     const char *method;
-    const char *desc;
+    const char *desc; ///< The method's JVM descriptor.
 };
 
+/// The internal name of the runtime class that has the helpers this file calls.
 constexpr const char *RtC = "eco/runtime/Rt";
+/// The internal name of the JDK's `Math` class.
 constexpr const char *MathC = "java/lang/Math";
 
+/// The scalar `eco` ops that are one static call.
+///
+/// An op calls the JDK where it has a suitable method, and `Rt` otherwise. The result of the `cmp_order` ops is an
+/// object, the `Order` constructor.
 constexpr StaticCall StaticCalls[] = {
     {"eco.int.div", RtC, "intDiv", "(JJ)J"},
     {"eco.int.modby", RtC, "intModBy", "(JJ)J"},
@@ -94,20 +124,26 @@ constexpr StaticCall StaticCalls[] = {
     {"eco.char.cmp_order", RtC, "charCmpOrder", "(II)Ljava/lang/Object;"},
 };
 
-// A comparison producing an i1.
+/// The instructions that compare the two operands of a `Compare`, both already pushed, and branch if the comparison
+/// holds.
 enum class CmpForm : u8 {
-    Long,   // lcmp, then if<cond> against 0.
-    DoubleG, // dcmpg (NaN -> 1): < and <=.
-    DoubleL, // dcmpl (NaN -> -1): > >= == !=.
-    Int,    // if_icmp<cond>.
+    Long,   ///< `lcmp`, then a branch on its result compared with 0.
+    DoubleG, ///< `dcmpg`, then a branch as for `Long`. NaN gives 1, so `Lt` and `Le` are false.
+    DoubleL, ///< `dcmpl`, then a branch as for `Long`. NaN gives -1, so `Eq`, `Gt` and `Ge` are false and `Ne` is true.
+    Int,    ///< One branch that compares two ints, as signed numbers.
 };
 
+/// An op that compares two operands and gives an `i1`.
 struct Compare {
     const char *name;
     CmpForm form;
     Cond cond;
 };
 
+/// The `eco` ops that compare two Ints, Floats or Chars and give an `i1`.
+///
+/// Chars are ordered as unsigned numbers. A code point is not negative, so the signed comparison of `CmpForm::Int`
+/// gives the same order.
 constexpr Compare Compares[] = {
     {"eco.int.eq", CmpForm::Long, Cond::Eq},      {"eco.int.ne", CmpForm::Long, Cond::Ne},
     {"eco.int.lt", CmpForm::Long, Cond::Lt},      {"eco.int.le", CmpForm::Long, Cond::Le},
@@ -190,7 +226,7 @@ bool FunctionConverter::lowerScalarOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (n == "eco.char.toInt") {
-        // zext i32 -> i64; a code point is non-negative.
+        // The mask makes this a zero extension. It changes nothing for a code point, which is not negative.
         push(op->getOperand(0));
         cb.op(Op::I2L);
         cb.lconst(0xFFFFFFFFLL);
@@ -199,7 +235,8 @@ bool FunctionConverter::lowerScalarOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (n == "eco.int.shl" || n == "eco.int.shr" || n == "eco.int.shru") {
-        // Operand 0 is the amount, operand 1 the value (R1 §2.1); the JVM masks by 63.
+        // Operand 0 is the amount and operand 1 the value. The JVM uses only the low 6 bits of the amount, so `L2I`
+        // loses nothing that counts.
         push(op->getOperand(1));
         push(op->getOperand(0));
         cb.op(Op::L2I);
@@ -217,9 +254,8 @@ bool FunctionConverter::lowerScalarOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (n == "eco.int.bitmap_index") {
-        // popcount((u32)bitmap & ((1 << (index & 31)) - 1)) (Ops: EcoArithOps.td IntBitmapIndexOp;
-        // EcoToLLVMArith.cpp IntBitmapIndexOpLowering; system-kernel BitmapExports.cpp:14-17).
-        // The mask is below 2^31, so it also clears bits 32-63.
+        // Counts the set bits of the bitmap below bit `index & 31`. The mask, `(1 << (index & 31)) - 1`, is below 2^31,
+        // so it also clears bits 32 to 63 of the bitmap.
         push(op->getOperand(0));
         cb.lconst(1);
         push(op->getOperand(1));
@@ -246,8 +282,9 @@ bool FunctionConverter::lowerScalarOp(mlir::Operation *op, bool &handled) {
     return true;
 }
 
-// The arith ops: constant, cmpi, and the integer ops the compiler's span and loop code uses.
-// i1 results are kept 0/1.
+// Where `arith` leaves a case undefined or its result poison, such as a shift by the width or more, what happens is
+// what the instructions or the Java method used here do. An op with an overflow flag is refused. An op that gives an
+// `i1` stores 0 or 1.
 bool FunctionConverter::lowerArithOp(mlir::Operation *op, bool &handled) {
     llvm::StringRef n = op->getName().getStringRef();
     if (!n.starts_with("arith.")) {
@@ -262,6 +299,8 @@ bool FunctionConverter::lowerArithOp(mlir::Operation *op, bool &handled) {
         }
     }
     if (n == "arith.constant") {
+        // `lowerOp` has already emitted every constant that the two branches below accept (see `isRemat`), so only an
+        // unsupported constant gets here, and it is reported as an error.
         mlir::Value r = op->getResult(0);
         mlir::Attribute a = op->getAttr("value");
         SsaKind k = kindOf(r, op);
@@ -328,11 +367,12 @@ bool FunctionConverter::lowerArithOp(mlir::Operation *op, bool &handled) {
                 }
                 cb.ifZero(c, t);
             } else if (is_unsigned) {
-                // An i1 is 0/1, so unsigned and signed order agree only through compareUnsigned for i32.
+                // Only an i32 needs this call. An unsigned comparison of i1 values comes here too, but as they are 0
+                // or 1 a signed comparison of the ints would give the same result.
                 cb.invokeStatic("java/lang/Integer", "compareUnsigned", "(II)I");
                 cb.ifZero(c, t);
             } else if (k == SsaKind::I1) {
-                // Signed i1: 1 is -1. Compare the negations.
+                // As a signed i1, 1 means -1, so the order is the reverse of that of the ints 0 and 1.
                 cb.ifICmp(c == Cond::Lt ? Cond::Gt : c == Cond::Gt ? Cond::Lt : c == Cond::Le ? Cond::Ge
                                                                      : c == Cond::Ge ? Cond::Le : c,
                           t);
@@ -343,14 +383,16 @@ bool FunctionConverter::lowerArithOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (n == "arith.cmpf") {
-        // MLIR CmpFPredicate: 0 false, 1-7 ordered (oeq ogt oge olt ole one ord), 8-14 unordered
-        // (ueq ugt uge ult ule une uno), 15 true. dcmpl gives -1 and dcmpg +1 on a NaN.
+        // The numbers are those of `arith::CmpFPredicate`: 0 is always false, 1 to 7 are ordered (false if an operand
+        // is NaN), 8 to 14 are unordered (true if one is) and 15 is always true. On NaN `dcmpl` pushes -1 and `dcmpg`
+        // pushes 1.
         auto pred = op->getAttrOfType<mlir::IntegerAttr>("predicate");
         int64_t p = pred ? pred.getInt() : -1;
         mlir::Value a = op->getOperand(0), b = op->getOperand(1), r = op->getResult(0);
         if (kindOf(a, op) != SsaKind::F64 || p < 0 || p > 15) {
             return fail(op, "arith.cmpf with predicate " + std::to_string(p) + " on " + typeStr(a.getType()));
         }
+        // Emits a predicate that is one test: `cmp`, then its result compared with 0 as `c` says.
         auto simple = [&](Op cmp, Cond c) {
             push(a);
             push(b);
@@ -359,8 +401,9 @@ bool FunctionConverter::lowerArithOp(mlir::Operation *op, bool &handled) {
                 cb.ifZero(c, t);
             });
         };
-        // Two tests: `first` and `second` each branch to `hit` when they hold; the result is
-        // `on_hit` when either does, else !on_hit.
+        // Emits a predicate that needs two tests. `first` and `second` must each emit a branch to the given label that
+        // is taken when its test holds. The result is `on_hit`, 0 or 1, if either test holds, and otherwise the other
+        // of the two.
         auto twoTests = [&](llvm::function_ref<void(Label)> first, llvm::function_ref<void(Label)> second,
                             int on_hit) {
             Label hit = cb.newLabel(), end = cb.newLabel();
@@ -374,6 +417,7 @@ bool FunctionConverter::lowerArithOp(mlir::Operation *op, bool &handled) {
             pop(r);
             cb.bind(end);
         };
+        // Returns a test for `twoTests` that holds if `v` is NaN: only then does `v` differ from itself.
         auto isNaN = [&](mlir::Value v) {
             return [&, v](Label t) {
                 push(v);
@@ -382,12 +426,14 @@ bool FunctionConverter::lowerArithOp(mlir::Operation *op, bool &handled) {
                 cb.ifZero(Cond::Ne, t);
             };
         };
+        // The test `a < b`, false if either is NaN.
         auto lt = [&](Label t) {
             push(a);
             push(b);
             cb.op(Op::DCmpG);
             cb.ifZero(Cond::Lt, t);
         };
+        // The test `a > b`, false if either is NaN.
         auto gt = [&](Label t) {
             push(a);
             push(b);
@@ -431,11 +477,14 @@ bool FunctionConverter::lowerArithOp(mlir::Operation *op, bool &handled) {
         cb.bind(end);
         return true;
     }
+    // An op on integers that is one instruction, `i64op` for longs and `i32op` for ints.
     struct IntBin {
         const char *name;
         Op i32op;
         Op i64op;
     };
+    // The integer ops with two operands that are one instruction and are also supported for an `i1`, where a mask
+    // after the instruction keeps the low bit.
     static constexpr IntBin IntBins[] = {
         {"arith.addi", Op::IAdd, Op::LAdd}, {"arith.subi", Op::ISub, Op::LSub}, {"arith.muli", Op::IMul, Op::LMul},
         {"arith.andi", Op::IAnd, Op::LAnd}, {"arith.ori", Op::IOr, Op::LOr},    {"arith.xori", Op::IXor, Op::LXor},
@@ -458,12 +507,12 @@ bool FunctionConverter::lowerArithOp(mlir::Operation *op, bool &handled) {
         pop(op->getResult(0));
         return true;
     }
-    // Float arithmetic (hand-written fixtures): IEEE 754 binary64, as LLVM's fadd/fsub/fmul/fdiv/fneg
-    // and fmod (arith.remf) are; dneg flips the sign of a NaN as LLVM fneg does.
+    // An op on two doubles that is one instruction.
     struct FloatBin {
         const char *name;
         Op insn;
     };
+    // The float ops with two operands that are one instruction. `DRem` truncates the quotient, as C's `fmod` does.
     static constexpr FloatBin FloatBins[] = {
         {"arith.addf", Op::DAdd}, {"arith.subf", Op::DSub}, {"arith.mulf", Op::DMul},
         {"arith.divf", Op::DDiv}, {"arith.remf", Op::DRem},
@@ -491,7 +540,7 @@ bool FunctionConverter::lowerArithOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (n == "arith.maximumf" || n == "arith.minimumf") {
-        // IEEE 754-2019 maximum / minimum (NaN-propagating, -0 < +0), which Math.max/min are.
+        // Both ops give NaN if either operand is NaN and order -0 below +0, as `Math.max` and `Math.min` do.
         push(op->getOperand(0));
         push(op->getOperand(1));
         cb.invokeStatic("java/lang/Math", n == "arith.maximumf" ? "max" : "min", "(DD)D");
@@ -513,15 +562,15 @@ bool FunctionConverter::lowerArithOp(mlir::Operation *op, bool &handled) {
         } else if (n == "arith.uitofp" && from == SsaKind::I64 && to == SsaKind::F64) {
             callRt("unsignedToFloat", "(J)D");
         } else if (n == "arith.fptosi" && from == SsaKind::F64 && to == SsaKind::I64) {
-            // Out of range is poison in LLVM; the JVM saturates (and gives 0 for NaN).
+            // For a value outside the range of a long `D2L` saturates, and for NaN it gives 0.
             cb.op(Op::D2L);
         } else if (n == "arith.bitcast" && from == SsaKind::I64 && to == SsaKind::F64) {
-            // Raw bits: NaN payloads are kept (Double.longBitsToDouble does not canonicalise).
             cb.invokeStatic("java/lang/Double", "longBitsToDouble", "(J)D");
         } else if (n == "arith.bitcast" && from == SsaKind::F64 && to == SsaKind::I64) {
+            // The raw form keeps the bits of a NaN, where `doubleToLongBits` gives one pattern for all NaNs.
             cb.invokeStatic("java/lang/Double", "doubleToRawLongBits", "(D)J");
         } else if (n == "arith.bitcast" && from == to) {
-            // A no-op cast between equal JVM kinds.
+            // Both types are held the same way, so the value stays as it is.
         } else {
             return fail(op, n.str() + " from " + typeStr(op->getOperand(0).getType()) + " to " +
                                 typeStr(op->getResult(0).getType()) + " is not supported");
@@ -530,9 +579,9 @@ bool FunctionConverter::lowerArithOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (n == "arith.divsi" || n == "arith.remsi" || n == "arith.divui" || n == "arith.remui") {
-        // LLVM sdiv/srem/udiv/urem. Division by zero (and sdiv of the minimum by -1) is undefined
-        // natively, which traps on x86-64 (SIGFPE); on the JVM division by zero throws
-        // ArithmeticException (an internal error, exit 3) and MIN / -1 wraps.
+        // Division by zero is undefined in `arith`, as is `arith.divsi` of the minimum by -1. On the JVM a zero
+        // divisor throws an `ArithmeticException`, which `EcoMain` reports as an internal error if it ends the
+        // program. For the minimum and -1, `arith.divsi` gives the minimum and `arith.remsi` gives 0.
         SsaKind k = kindOf(op->getResult(0), op);
         if (k != SsaKind::I64 && k != SsaKind::I32) {
             return fail(op, n.str() + " on " + typeStr(op->getResult(0).getType()));
@@ -553,7 +602,8 @@ bool FunctionConverter::lowerArithOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (n == "arith.shli" || n == "arith.shrsi" || n == "arith.shrui") {
-        // A shift amount of at least the bit width is poison in LLVM; the JVM masks it.
+        // The result for an amount of at least the bit width is poison in `arith`. The JVM takes the amount modulo the
+        // width.
         SsaKind k = kindOf(op->getResult(0), op);
         if (k != SsaKind::I64 && k != SsaKind::I32) {
             return fail(op, n.str() + " on " + typeStr(op->getResult(0).getType()));
@@ -597,6 +647,7 @@ bool FunctionConverter::lowerArithOp(mlir::Operation *op, bool &handled) {
             bool sext = n == "arith.extsi";
             if (to == SsaKind::I64) {
                 if (from == SsaKind::I1 && sext) {
+                    // As a signed i1, 1 means -1.
                     cb.op(Op::INeg);
                 }
                 cb.op(Op::I2L);

@@ -1,9 +1,9 @@
 //===- System.cpp - eco/system kernel module System (bodies) --------------===//
 //
-// The arguments are the guest argv when a host set one with `eco_set_guest_argv` (a program run by `eco-run`).
-// Otherwise they are read from the operating system rather than from what `main` was given, so they are the full
-// C argv of the process wherever the program was started from: /proc/self/cmdline on Linux,
-// `_NSGetArgc`/`_NSGetArgv` on macOS and `__argc`/`__argv` on Windows. Elsewhere the list is empty.
+// Unless a guest argv is set, the arguments are read from the operating system or the C runtime rather than from what
+// `main` was given, so they are the process's full command line however the program was started, including inside a
+// host that never passed its arguments on. They come from /proc/self/cmdline on Linux, `_NSGetArgc` and `_NSGetArgv`
+// on macOS, and `__argc` and `__argv` on Windows.
 //
 //===----------------------------------------------------------------------===//
 
@@ -46,7 +46,8 @@ namespace {
 
 // --- Platform facts (no allocation) -----------------------------------------
 
-// Returns Node's `process.platform` spelling for the platform this file is compiled for, or "unknown".
+/// Returns Node's `process.platform` spelling for the platform this file is compiled for, or "unknown". The
+/// result is a string literal.
 const char* platformName() {
 #if defined(_WIN32)
     return "win32";
@@ -67,7 +68,8 @@ const char* platformName() {
 #endif
 }
 
-// Returns Node's `process.arch` spelling for the architecture this file is compiled for, or "unknown".
+/// Returns Node's `process.arch` spelling for the architecture this file is compiled for, or "unknown". The
+/// result is a string literal.
 const char* archName() {
 #if defined(__x86_64__) || defined(_M_X64)
     return "x64";
@@ -96,10 +98,10 @@ const char* archName() {
 #endif
 }
 
-// Returns the path of the running executable, or "" if it cannot be read. On macOS the path is resolved
-// with `realpath`, falling back to the unresolved one; on Linux it is the /proc/self/exe link; on Windows
-// it is GetModuleFileNameW's answer (eco::platform::currentExecutablePath); on other platforms it is
-// always "".
+/// Returns the path of the running executable, or "" if it cannot be read.
+///
+/// On Linux it is the target of the /proc/self/exe link. On macOS it is resolved with `realpath`, or left unresolved
+/// if that fails. On Windows it is what `eco::platform::currentExecutablePath` returns. On other platforms it is "".
 std::string applicationPath() {
 #if defined(__APPLE__)
     uint32_t size = 0;
@@ -125,12 +127,12 @@ std::string applicationPath() {
 #endif
 }
 
-// Returns the program's command-line arguments: the guest argv set with `eco_set_guest_argv` when one is set;
-// otherwise the process's, /proc/self/cmdline on Linux, `_NSGetArgc`/`_NSGetArgv` on macOS, `__argc`/`__argv`
-// on Windows, and an empty list elsewhere. On Linux an unreadable /proc/self/cmdline gives an empty list.
+/// Returns the program's command-line arguments: the guest argv if one is set, and otherwise the process's own, program
+/// name included. The list is empty where there is no way to read them, and on Linux if /proc/self/cmdline
+/// cannot be read.
 std::vector<std::string> processArgs() {
     std::vector<std::string> out;
-    if (eco::guestArgv(out)) return out;   // eco-run's guest argv (plans/eco-run-jit-02-program-start.md)
+    if (eco::guestArgv(out)) return out;   // the process's own command line is then the tool's
 #if defined(__APPLE__)
     int argc = *_NSGetArgc();
     char** argv = *_NSGetArgv();
@@ -151,7 +153,8 @@ std::vector<std::string> processArgs() {
     return out;
 }
 
-// Returns the process's environment block, a null-terminated array of "name=value" strings.
+/// Returns the process's environment block, an array of "name=value" strings ended by a null pointer. It may be null.
+/// The C library owns it, and a change to the environment may invalidate it.
 char** environment() {
 #if defined(__APPLE__)
     return *_NSGetEnviron();
@@ -164,11 +167,14 @@ char** environment() {
 
 // --- Stdio pairs --------------------------------------------------------------
 
-// Writes the ids of the stdin, stdout and stderr stream pairs to `ids`. The pairs are made, without taking
-// ownership of fds 0 to 2, and pinned when the cache is from an older heap generation (a heap reset clears
-// the stream table) or any cached id is no longer in the table; otherwise the cached ids are reused. Eco
-// thread only: the cache is an unguarded function static.
+/// Writes the ids of the stdin, stdout and stderr stream pairs to `ids`, in that order, making and pinning the pairs
+/// if there are none.
+///
+/// The ids are kept in a function static with no lock, so this is for the eco thread only. They are reused while the
+/// heap generation is the one they were made in and all three are still in the stream table; a heap reset changes the
+/// generation and empties the table.
 void stdioIds(int64_t ids[3]) {
+    // The ids last made, and the heap generation they were made in. `gen` and `ids` mean nothing until `made`.
     struct Cache {
         uint64_t gen = 0;
         bool made = false;
@@ -192,7 +198,7 @@ void stdioIds(int64_t ids[3]) {
 
 // --- Builders (eco thread) ------------------------------------------------------
 
-// Builds an Elm `List String` of `items`, in order.
+/// Builds an Elm `List String` of `items`, in order. A GC point.
 HPointer stringList(const std::vector<std::string>& items) {
     std::vector<HPointer> ptrs(items.size(), alloc::listNil());
     auto& rs = Allocator::instance().getRootSet();
@@ -206,14 +212,14 @@ HPointer stringList(const std::vector<std::string>& items) {
     return list;
 }
 
-// Builds an Elm `List ( String, String )` of `items`, in order.
+/// Builds an Elm `List ( String, String )` of `items`, in order. A GC point.
 HPointer stringPairList(const std::vector<std::pair<std::string, std::string>>& items) {
     std::vector<HPointer> ptrs(items.size(), alloc::listNil());
     auto& rs = Allocator::instance().getRootSet();
     size_t saved = rs.stackRangePoint();
     rs.pushStackRootRange(ptrs.data(), ptrs.size(), ~0ULL);
     for (size_t i = 0; i < items.size(); ++i) {
-        ptrs[i] = alloc::allocStringFromUTF8(items[i].first);   // rooted in the range
+        ptrs[i] = alloc::allocStringFromUTF8(items[i].first);   // stored in the rooted range before the next allocation
         HPointer value = alloc::allocStringFromUTF8(items[i].second);
         // `value` is fresh and goes straight into tuple2, which roots its boxed fields.
         ptrs[i] = alloc::tuple2(alloc::boxed(ptrs[i]), alloc::boxed(value), 0);
@@ -223,7 +229,8 @@ HPointer stringPairList(const std::vector<std::pair<std::string, std::string>>& 
     return list;
 }
 
-// Returns the value of the boxed Int `captured`.
+/// Returns the value of the Int box `captured`, which must be a separate heap object. Nothing calls it: the exit-code
+/// bodies receive their Int raw.
 int64_t payloadInt(HPointer captured) {
     return static_cast<ElmInt*>(Allocator::resolveFast(captured))->value;
 }
@@ -231,7 +238,7 @@ int64_t payloadInt(HPointer captured) {
 } // namespace
 
 HPointer systemEnvironmentNow() {
-    // Everything that does not allocate on the heap is gathered first.
+    // Everything that does not allocate on the Elm heap is gathered first.
     std::string plat = platformName();
     std::string arch = archName();
     std::string app = applicationPath();
@@ -251,7 +258,7 @@ HPointer systemEnvironmentNow() {
     names = alloc::tuple3(alloc::boxed(platHP), alloc::boxed(archHP),
                           alloc::boxed(appHP), 0);
     argList = stringList(args);
-    // ( List String, Int ): slot 1 unboxed (2 bits per slot, so mask 0x4).
+    // ( List String, Int ): slot 1 is a raw Int. The mask has 2 bits per slot, and Int is 1, hence 0x4.
     argsTime = alloc::tuple2(alloc::boxed(argList), alloc::unboxedInt(startMillis), 0x4);
     HPointer stdio = alloc::tuple3(alloc::unboxedInt(ids[0]), alloc::unboxedInt(ids[1]),
                                    alloc::unboxedInt(ids[2]), 0x15);
@@ -289,12 +296,11 @@ HPointer systemExitWithCodeBody(uint64_t captured) {
         eco_set_exit_code(code);
         auto& sched = Scheduler::instance();
         if (sched.embedMode()) {
-            // The host owns the process, so only the loop stops; the host's
-            // eco_app_join returns the code.
+            // The host owns the process, so only the event loop stops.
             sched.requestStop();
             return succeedUnit();
         }
-        // The JIT's speculative compile threads stop before the exit runs.
+        // Under a JIT the hook stops the compile threads, which must not run on into the exit.
         eco_run_before_exit_hook();
         std::fflush(nullptr);
         std::exit(code);

@@ -1,14 +1,14 @@
 //===- JitDebugRegistration.cpp - gdb names for JIT code (JITLink) --------===//
 //
-// plans/eco-run-jit-15-tooling-and-release.md, D5. Each linked ELF object is
-// copied to the heap when JITLink starts on it; once its sections have final
-// addresses, the copy's section headers get them (`sh_addr`); once it is
-// emitted, the copy is linked into the GDB JIT descriptor. Under the lazy
-// engine that happens per unit as it links, on the compile thread that links
-// it, before any slot points into the unit (M33f), so gdb knows a function
-// before it can run; tier-1 objects the same way on the tier thread that links
-// them, while the program runs. Nothing else in eco-run registers objects, so one mutex
-// guards the descriptor.
+// A copy goes through three steps, each in a different callback. It is made when JITLink starts on the object, its
+// section headers receive the load addresses once memory is allocated, and it is added to the debugger's list once the
+// object is emitted. All three are part of the link. The lazy engine points a function's slot at a new body only after
+// the link has returned, so gdb knows the body before a call through the slot can reach it.
+//
+// This file has two locks. The plugin's own guards its maps. `gDescriptorMu` guards the debugger's list, which
+// belongs to the process and is shared by every plugin object. The destructor takes the second while holding the
+// first, so no function may take them in the opposite order. `notifyEmitted` takes each of them while LLVM holds the
+// lock of its session, so code that holds either must not call into the session.
 //
 //===----------------------------------------------------------------------===//
 
@@ -23,32 +23,37 @@
 #include "llvm/ExecutionEngine/JITLink/JITLink.h"
 #include "llvm/ExecutionEngine/Orc/TargetProcess/JITLoaderGDB.h"   // jit_descriptor, jit_code_entry
 
-// The GDB JIT interface (LLVM's JITLoaderGDB.cpp, linked into eco-run): gdb
-// sets a breakpoint in the function and reads the descriptor by name, so the
-// release strip keeps both symbols (SYS_012).
+// LLVM defines both of these, but its header declares neither. gdb finds them by name, so the command that strips a
+// release `eco-run` has to keep the two symbols.
 extern "C" {
+/// The head of the debugger's list of objects, with the latest change to it.
 extern jit_descriptor __jit_debug_descriptor;
+/// Tells an attached debugger that `__jit_debug_descriptor` describes a change.
 void __jit_debug_register_code();
 }
 
 namespace eco::run {
 namespace {
 
-// Guards `__jit_debug_descriptor` and the call that tells the debugger.
+/// The lock held while `__jit_debug_descriptor` and its list are changed and the debugger is told. It protects them
+/// only from the functions of this file, which are the only code in `eco-run` that registers objects.
 std::mutex gDescriptorMu;
 
-/**
- * The section headers of a validated ELF64 little-endian object in memory.
- */
+/// The section headers and section name table of an ELF64 little-endian object in memory.
+///
+/// The pointers refer into the object's bytes and are valid for as long as those are. They are null until `viewElf`
+/// fills the view in.
 struct ElfView {
     Elf64_Shdr *headers = nullptr;
     size_t count = 0;
-    const char *names = nullptr;   // the section name string table
+    const char *names = nullptr;   ///< The name table, `namesSize` bytes. The last string may lack a terminator.
     size_t namesSize = 0;
 };
 
-// Returns the section headers of `bytes` when it is an ELF64 little-endian
-// object whose headers and name table lie inside it; false otherwise.
+/// Fills in `out` from the object of `size` bytes at `bytes`, and returns whether it could. It returns false, leaving
+/// `out` as it was, if the object is not ELF64 little-endian, or if its ELF header does not lead to usable section
+/// headers and a section name table inside it. The contents of the sections are not checked. `bytes` must be
+/// aligned for the ELF64 header types.
 bool viewElf(char *bytes, size_t size, ElfView &out) {
     if (size < sizeof(Elf64_Ehdr))
         return false;
@@ -60,7 +65,7 @@ bool viewElf(char *bytes, size_t size, ElfView &out) {
     if (size - eh->e_shoff < sizeof(Elf64_Shdr))
         return false;
     auto *sh = reinterpret_cast<Elf64_Shdr *>(bytes + eh->e_shoff);
-    // Extended numbering: the real count and name table index are in header 0.
+    // An object with too many sections for the 16-bit fields keeps the real count and index in section header 0.
     const uint64_t count = eh->e_shnum != 0 ? eh->e_shnum : sh[0].sh_size;
     const uint64_t namesIndex = eh->e_shstrndx != SHN_XINDEX ? eh->e_shstrndx : sh[0].sh_link;
     if (count == 0 || count > (size - eh->e_shoff) / sizeof(Elf64_Shdr) || namesIndex >= count)
@@ -75,7 +80,8 @@ bool viewElf(char *bytes, size_t size, ElfView &out) {
     return true;
 }
 
-// The name of `header` in `view`, or empty when it is out of range.
+/// Returns the name of `header`, a section header of `view`, or an empty string if the name does not start and end
+/// inside the name table. The result refers into the object's bytes and is valid for as long as they are.
 llvm::StringRef sectionName(const ElfView &view, const Elf64_Shdr &header) {
     if (header.sh_name >= view.namesSize)
         return {};
@@ -87,9 +93,10 @@ llvm::StringRef sectionName(const ElfView &view, const Elf64_Shdr &header) {
 
 } // namespace
 
-/**
- * One object's heap copy and its descriptor entry.
- */
+/// A copy of one object, together with its entry in the debugger's list.
+///
+/// While registered, a copy must be neither moved nor freed, because the list points at `entry` and `entry` at `bytes`.
+/// Destroying a copy does not unregister it.
 struct GdbJitRegistrationPlugin::Copy {
     std::unique_ptr<char[]> bytes;
     size_t size = 0;
@@ -99,8 +106,8 @@ struct GdbJitRegistrationPlugin::Copy {
 
 namespace {
 
-// Links `entry` (for `size` bytes at `bytes`) at the head of the descriptor's list and tells
-// the debugger.
+/// Adds `entry`, describing the object of `size` bytes at `bytes`, to the debugger's list and tells the debugger. Both
+/// `entry` and the bytes must stay in place until `unregisterWithDebugger` has returned.
 void registerWithDebugger(jit_code_entry &entry, const char *bytes, size_t size) {
     std::lock_guard<std::mutex> lock(gDescriptorMu);
     entry.symfile_addr = bytes;
@@ -115,7 +122,8 @@ void registerWithDebugger(jit_code_entry &entry, const char *bytes, size_t size)
     __jit_debug_register_code();
 }
 
-// Unlinks `entry` from the descriptor's list and tells the debugger.
+/// Removes `entry` from the debugger's list and tells the debugger. `entry` must be in the list. Once this returns, the
+/// entry and its object may be freed.
 void unregisterWithDebugger(jit_code_entry &entry) {
     std::lock_guard<std::mutex> lock(gDescriptorMu);
     if (entry.prev_entry)
@@ -134,7 +142,6 @@ void unregisterWithDebugger(jit_code_entry &entry) {
 GdbJitRegistrationPlugin::GdbJitRegistrationPlugin() = default;
 
 GdbJitRegistrationPlugin::~GdbJitRegistrationPlugin() {
-    // The debugger must never read a freed copy.
     std::lock_guard<std::mutex> lock(mu_);
     for (auto &[key, copies] : registered_)
         for (std::unique_ptr<Copy> &c : copies)
@@ -152,7 +159,7 @@ void GdbJitRegistrationPlugin::notifyMaterializing(llvm::orc::MaterializationRes
     std::memcpy(c->bytes.get(), inputObject.getBufferStart(), c->size);
     ElfView view;
     if (!viewElf(c->bytes.get(), c->size, view))
-        return;   // not registered, not an error
+        return;
     std::lock_guard<std::mutex> lock(mu_);
     pending_[&mr] = std::move(c);
 }
@@ -168,9 +175,11 @@ void GdbJitRegistrationPlugin::modifyPassConfig(llvm::orc::MaterializationRespon
             return;
         c = it->second.get();
     }
-    // After allocation every section has its final address. A section name
-    // that occurs twice in the object keeps sh_addr 0: with function sections
-    // every function has a section of its own, so only data can be affected.
+    // The pass may keep `c`: the copy stays in `pending_` until `notifyEmitted` or `notifyFailed` takes it out,
+    // when the passes are over.
+    //
+    // JITLink's graph has one section per name, so it cannot tell apart two ELF sections that share one. eco puts each
+    // function in a section of its own by default, and then only data is affected.
     config.PostAllocationPasses.push_back([c](llvm::jitlink::LinkGraph &g) -> llvm::Error {
         ElfView view;
         if (!viewElf(c->bytes.get(), c->size, view))

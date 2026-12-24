@@ -1,19 +1,15 @@
 //===- Terminal.cpp - eco/system kernel module Terminal -------------------===//
 //
-// Raw mode keeps one piece of process-wide state, `TtyState`, used on the eco thread and by the exit handler. The
-// original mode of fd 0 is read once, at the first request, and every restore puts back that same copy. The exit
-// handler is registered at that moment, with `std::atexit`, and restores only while raw mode is on. So is a pre-fatal
-// hook (`Elm::Platform::addPreFatalHook`), which `reportFatal` runs before it aborts, and which likewise restores only
-// while raw mode is on. Other abnormal endings (`std::abort` called directly, a signal other than SIGINT and SIGTERM)
-// leave raw mode on (decision D3 of plans/kernel-lib-bug-fixes.md).
+// Raw mode rests on one piece of process-wide state, `TtyState`: the original mode of file descriptor 0 and whether
+// raw mode counts as on. The original mode is read again each time raw mode is switched on. Three paths put it back
+// when the program ends, and each does so only while raw mode counts as on:
+//   * `restoreAtExit`, registered with `std::atexit`;
+//   * `restoreAtFatal`, a pre-fatal hook that `Elm::Platform::reportFatal` runs before it aborts;
+//   * `rawModeSignal`, a `SignalService` listener on SIGINT and SIGTERM, present only while raw mode is on.
+// The first two are registered once, the first time the original mode is saved, and stay registered.
 //
-// Raw mode clears the input flags BRKINT, ICRNL, INPCK, ISTRIP and IXON and the local flags ECHO, ICANON, IEXTEN and
-// ISIG, sets 8-bit characters, keeps output newline translation (ONLCR), and makes each read return after one byte.
-//
-// The signal listener restores the original mode and calls `SignalService::chainToPrevious`, which by default ends
-// the process. If the process survives (the previous disposition ignored the signal, or a previous handler
-// returned), raw mode is put back on. The listener does none of this when the signal has any other listener, which
-// is taken to mean the program handles the signal itself.
+// There is deliberately no handler for other fatal signals, SIGABRT included, so an abort that does not come from
+// `reportFatal`, such as the allocator's when the heap is exhausted, leaves the terminal raw.
 //
 //===----------------------------------------------------------------------===//
 
@@ -38,7 +34,7 @@
 namespace Eco::System {
 
 // ---------------------------------------------------------------------------
-// POD helpers
+// Helpers that do not touch the Elm heap
 // ---------------------------------------------------------------------------
 
 bool terminalSize(int& columns, int& rows) {
@@ -89,8 +85,8 @@ std::string terminalTitleSequence(const std::string& title) {
     for (size_t i = 0; i < n; ++i) {
         unsigned char c = static_cast<unsigned char>(title[i]);
         if (c < 0x20 || c == 0x7f) continue;
-        // A C1 control U+0080..U+009F is C2 80..C2 9F in UTF-8; ST (U+009C) and CSI (U+009B) among them would
-        // end or corrupt the sequence on terminals that read 8-bit C1. A lone C2 at the end is kept.
+        // The C1 controls include ST (U+009C) and CSI (U+009B), which would end or corrupt the sequence on a
+        // terminal that acts on C1 controls. A lone C2 at the end is kept.
         if (c == 0xC2 && i + 1 < n) {
             unsigned char d = static_cast<unsigned char>(title[i + 1]);
             if (d >= 0x80 && d <= 0x9F) {
@@ -108,25 +104,39 @@ namespace {
 
 #ifndef _WIN32
 
-/// The raw-mode state of fd 0. Used on the eco thread, and read by `restoreAtExit` on whichever thread exits.
+/// The raw-mode state of the terminal on file descriptor 0.
+///
+/// Written only on the eco thread. `restoreAtExit` reads it on the thread that exits, and `restoreAtFatal` on the
+/// thread that reports the fatal error. No lock guards it, so a read on another thread can race with a switch of mode.
 struct TtyState {
-    bool saved = false;          ///< Whether `original` holds fd 0's mode, read when raw mode last went on.
+    /// Whether `original` has ever been filled in; never cleared. `original` is the mode most recently read
+    /// in order to switch raw mode on.
+    bool saved = false;
     struct termios original {};
-    bool raw = false;            ///< Whether raw mode is on.
-    /// The internal SIGINT and SIGTERM listeners while raw mode is on; 0 when off, or when `addListener` refused.
+    /// Whether raw mode counts as on. `setRaw` sets it once `applyRaw` has succeeded, and clears it after
+    /// `restoreOriginal`, whether or not that worked. `rawModeSignal` leaves it set, although it puts the original mode
+    /// back for a time.
+    bool raw = false;
+    /// The SIGINT and SIGTERM listeners while raw mode is on. 0 when it is off, or when `addListener` refused, as it
+    /// does in embed mode.
     SignalService::ListenerId sigint = 0;
     SignalService::ListenerId sigterm = 0;
 };
 
-/// Returns the one `TtyState`, created on first use and never freed, so the exit handler can still read it while
-/// static objects are being destroyed.
+/// Returns the one `TtyState`, created on first use. It is never freed, so the reference stays valid for the life of
+/// the process, and the exit handler can use it while static objects are being destroyed.
 TtyState& tty() {
     static auto* t = new TtyState();
     return *t;
 }
 
-/// Sets fd 0 to raw mode, derived from the saved original mode, and returns whether that succeeded. Waits for
-/// pending output to drain first, and retries on EINTR. Requires `tty().saved`.
+/// Puts file descriptor 0 in raw mode and returns whether `tcsetattr` succeeded. Waits for pending output to drain
+/// first, and retries when interrupted. `tty().original` must have been filled in. Does not change `tty()`.
+///
+/// Raw mode is the original mode with these changes. The input flags BRKINT, ICRNL, INPCK, ISTRIP and IXON and the
+/// local flags ECHO, ICANON, IEXTEN and ISIG are cleared. Characters are 8 bits wide. ONLCR is set, so that a newline
+/// written by the program still starts a new line, provided the original mode has output processing (OPOST) on. A
+/// blocking read waits, with no time limit, until there is at least one byte.
 bool applyRaw() {
     struct termios t = tty().original;
     t.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
@@ -140,8 +150,9 @@ bool applyRaw() {
     return rc == 0;
 }
 
-/// Puts the saved original mode back on fd 0, after pending output drains, retrying on EINTR. Does nothing when no
-/// mode has been saved; a failure is ignored.
+/// Puts the original mode back on file descriptor 0, whether or not raw mode is on. Waits for pending output to drain
+/// first, and retries when interrupted. Does nothing when no mode has been saved, and ignores a failure. Does not
+/// change `tty()`.
 void restoreOriginal() {
     auto& s = tty();
     if (!s.saved) return;
@@ -149,21 +160,26 @@ void restoreOriginal() {
     do { rc = ::tcsetattr(0, TCSADRAIN, &s.original); } while (rc != 0 && errno == EINTR);
 }
 
-/// Restores the original mode if raw mode is on. This is the handler registered with `std::atexit`.
+/// Puts the original mode back if raw mode counts as on. This is the handler registered with `std::atexit`.
 void restoreAtExit() {
     if (tty().raw) restoreOriginal();
 }
 
-/// Restores the original mode if raw mode is on, at once (TCSANOW: output that cannot drain must not block a fatal
-/// end) and with a single attempt. This is the pre-fatal hook `reportFatal` runs; it may run on any thread, so it only
-/// reads the state and makes one system call.
+/// Puts the original mode back if raw mode counts as on. This is the hook registered with `addPreFatalHook`, and it
+/// keeps to what `PreFatalHook` allows, since it can run on any thread: it reads the state and makes one attempt.
+///
+/// It uses TCSANOW, unlike the other paths, so that output that cannot drain does not block a fatal end.
 void restoreAtFatal() {
     auto& s = tty();
     if (s.raw && s.saved) (void)::tcsetattr(0, TCSANOW, &s.original);
 }
 
-/// Handles SIGINT or SIGTERM while raw mode is on: unless `signo` has another listener, restores the original mode,
-/// gives the signal its previous effect, and turns raw mode back on if the process is still running.
+/// Handles SIGINT or SIGTERM while raw mode is on. This is a `SignalService` listener, so it runs on the eco thread.
+///
+/// It puts the original mode back and gives `signo` its previous effect with `chainToPrevious`, which by default ends
+/// the process. The process survives when the previous disposition ignored the signal or its handler returned, and
+/// raw mode is then switched on again, from the same original mode. Does nothing when `signo` has any other listener,
+/// which is taken to mean that the program handles the signal itself.
 void rawModeSignal(int signo, void*) {
     auto& svc = SignalService::instance();
     if (svc.listenerCount(signo) > 1) return;
@@ -172,15 +188,18 @@ void rawModeSignal(int signo, void*) {
     if (tty().raw) applyRaw();
 }
 
-/// Turns raw mode on fd 0 on or off, as `terminalSetStdInRawModeBody` describes, adding or removing the signal
-/// listeners with it. Turning raw mode on fails silently, leaving it off, when the mode cannot be set.
+/// Switches raw mode on or off, as `terminalSetStdInRawModeBody` describes. Adds the signal listeners once raw mode is
+/// on and removes them once it is off. The first save of the original mode also registers `restoreAtExit` and
+/// `restoreAtFatal`; if either cannot be registered, raw mode is switched on without it.
 void setRaw(bool on) {
     auto& s = tty();
     if (!::isatty(0)) return;
-    if (on == s.raw) return;   // already in force: nothing is read or saved
+    // Without this test, switching on twice could save raw mode itself as the original, and switching off twice could
+    // undo a change made to the mode in between.
+    if (on == s.raw) return;
     if (on) {
-        // The mode to restore is the one in force now, just before raw mode goes on, so a change made while
-        // raw mode was off (as `stty` makes) is what exit restores.
+        // Read every time, not only the first, so that a change made while raw mode was off (as `stty` makes)
+        // is kept when the mode is put back.
         struct termios cur;
         if (::tcgetattr(0, &cur) != 0) return;
         s.original = cur;
@@ -220,8 +239,8 @@ HPointer terminalGetConfigurationBody(HPointer) {
         "eco/system: Terminal.getConfiguration is not supported on Windows yet");
 }
 
-// isTerminal : Int -> Task Never Bool  — payload: the file descriptor, a boxed Int. The CRT's descriptors
-// 0/1/2 are the standard streams, as on POSIX; the compiler asks this on every run to choose coloured output.
+// Supported here, unlike its neighbours, because it needs only the C runtime, whose descriptors 0, 1 and 2 are the
+// standard streams, as on POSIX. The compiler itself runs it to choose coloured output, so it must not be fatal.
 HPointer terminalIsTerminalBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         int fd = static_cast<int>(
@@ -242,15 +261,14 @@ HPointer terminalSetTitleBody(HPointer) {
 
 #else // POSIX
 
-// getConfiguration : Task Never (Maybe ( Int, Int, Int ))
 HPointer terminalGetConfigurationBody(HPointer /*captured*/) {
     ECO_SYSTEM_BODY_GUARD(Never,
         if (!::isatty(1)) return succeed(alloc::nothing());
         int columns = 0, rows = 0;
         (void)terminalSize(columns, rows);
         int depth = terminalColorDepth();
-        // The tuple is passed straight to `just`, which roots its argument, so it needs no guard. Mask 0x15 marks
-        // all three slots as unboxed Ints.
+        // The tuple is passed straight to `just`, which roots its argument, so it needs no guard. Mask 0x15 gives
+        // each of the three slots kind 1, a raw Int.
         return succeed(alloc::just(
             alloc::boxed(alloc::tuple3(alloc::unboxedInt(depth), alloc::unboxedInt(columns),
                                        alloc::unboxedInt(rows), 0x15)),
@@ -258,7 +276,6 @@ HPointer terminalGetConfigurationBody(HPointer /*captured*/) {
     )
 }
 
-// isTerminal : Int -> Task Never Bool  — payload: the file descriptor, a boxed Int.
 HPointer terminalIsTerminalBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         int fd = static_cast<int>(
@@ -267,7 +284,6 @@ HPointer terminalIsTerminalBody(uint64_t captured) {
     )
 }
 
-// setStdInRawMode : Bool -> Task Never ()  — payload: the Bool.
 HPointer terminalSetStdInRawModeBody(HPointer captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         bool on = ::Elm::hpBits(captured) == ::Elm::hpBits(alloc::elmTrue());
@@ -276,7 +292,6 @@ HPointer terminalSetStdInRawModeBody(HPointer captured) {
     )
 }
 
-// setTitle : String -> Task Never ()  — payload: the String.
 HPointer terminalSetTitleBody(HPointer captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         std::string title = toStdString(captured);

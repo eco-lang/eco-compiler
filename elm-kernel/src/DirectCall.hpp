@@ -1,21 +1,26 @@
-// DirectCall: one closure, called many times by a kernel that calls it once per element.
+// A kernel such as `Array.map` calls one Elm closure once for every element. `eco_apply_closure_eval`, the general way
+// to call a closure from C++, inspects the closure again at each call. `DirectCall` does most of that once, and then
+// makes each call with less work.
 //
-// Kernels such as String.foldl and map, Array.foldl and map, List.sortBy and List.map2 call the same
-// closure for every element (plans/direct-call-more-kernels.md lists them all).
-// `eco_apply_closure_eval` works out on each call what `DirectCall` works out once: whether the
-// arguments exactly fill the closure, the kind of every slot, the result kind, which slots hold
-// pointers, and the root range for the argument array. Each call then calls the descriptor's
-// `sat[]` entry with the arguments in registers when the compiler made one (the fast edge compiled
-// code takes, closures-and-calls.md), and otherwise copies the captures and the arguments into the
-// array and calls the evaluator's generic entry.
+// A closure is a compiled function, its evaluator, together with the arguments it has captured so far. The evaluator
+// runs when the captures and the new arguments together make up all the arguments it takes. Each argument, and the
+// result, has a *slot kind*: 0 for an `HPointer` word, 1 for a raw Int, 2 for a raw Float and 3 for a raw Char. The
+// evaluator, the number of captures and the slot kinds stay the same however often the closure is called and wherever
+// the collector moves it, so they need be read only once. The captured words are read again at each call, because a
+// collection may change them.
 //
-// It also tells the kernel the kind each argument slot wants, so a kernel can pass a value in the
-// closure's own kind. A fold whose accumulator slot and result are both an unboxed Int, Float or
-// Char can then carry its accumulator unboxed from one call to the next, where the general path
-// boxes the accumulator after every call and unboxes it before the next.
+// `DirectCall` handles only a closure that the new arguments exactly complete, and that does not take too many. `ok`
+// says whether it can be used. A kernel must also have a path through `eco_apply_closure_eval`, for when it cannot.
 //
-// When the fast path does not apply (`ok()` is false) the kernel uses `eco_apply_closure_eval` as
-// before. Validating builds always take that path, which checks each argument for staleness.
+// The general function takes each argument in the kind its caller names, and can unbox one that the closure takes raw.
+// `DirectCall::call` converts nothing: it takes and returns words in the closure's own kinds, which `argKind` and
+// `resultKind` report. So when a closure takes the accumulator of a fold in the same raw kind as it returns it, a
+// kernel can carry it from one call to the next without making a heap object for it.
+//
+// A call goes one of two ways. A descriptor of an evaluator (`EvaluatorDesc`) may have a direct entry for the number of
+// new arguments, in its `sat` table. That entry takes the new arguments as ordinary parameters and loads the captures
+// itself. `DirectCall` uses that entry when there is one, there are one to three new arguments, and none of them is a
+// Float. Otherwise the captures and the new arguments are copied into an array, which the generic entry reads.
 
 #ifndef ECO_DIRECT_CALL_HPP
 #define ECO_DIRECT_CALL_HPP
@@ -32,16 +37,29 @@
 
 namespace Elm {
 
+/// A closure made ready to be called many times with the same number of arguments.
+///
+/// It does not own the closure. It keeps the address of the caller's `HPointer` to it, and reads the closure through
+/// that at every call, so a collection may move the closure between calls.
+///
+/// It is also a scope on the calling thread's two shadow stacks of roots. When `ok()` is true, the destructor puts both
+/// back as they were at construction, which pops any root pushed since. So a root that must outlive the `DirectCall` is
+/// pushed before it, and one pushed after it is popped before it ends. It must be destroyed on the thread that made it.
+/// It can be neither copied nor moved.
 class DirectCall {
 public:
-    // The most slots (captures plus arguments) a closure may have for the fast path.
+    /// The most arguments, captured and new together, that the closure's evaluator may take for `ok` to be true.
     static constexpr uint32_t kMaxSlots = 16;
 
-    // Sets up calls of the closure `*closure` with `nargs` arguments. `closure` must point at a
-    // rooted HPointer that stays rooted, and current, for the life of this object: each call reads
-    // the captures through it, so a collection between calls is harmless. Pushes a root range for
-    // the argument array, popped by the destructor, so a DirectCall must be destroyed before any
-    // root pushed after it is popped (scope it as an RAII guard).
+    /// Prepares to call the closure `*closure` with `nargs` new arguments at a time.
+    ///
+    /// `closure` must not be null, and `*closure` must refer to a closure, not to an embedded constant. The variable
+    /// must outlive this object, and must be a root whenever a collection may run while this object is in use.
+    ///
+    /// `ok` is false afterwards if `nargs` is not exactly the number of arguments the closure still lacks, or if its
+    /// evaluator takes more than `kMaxSlots` in all. It is always false in an `ECO_HEAP_VALIDATE` build, so that every
+    /// call goes through `eco_apply_closure_eval`, which has checks for stale arguments in such a build. This never
+    /// collects.
     DirectCall(const HPointer* closure, uint32_t nargs) : closure_(closure), nargs_(nargs) {
 #if ECO_HEAP_VALIDATE
         return;
@@ -59,16 +77,15 @@ public:
         for (uint32_t i = 0; i < maxv; ++i) {
             kinds_[i] = static_cast<uint8_t>(closureSlotKind(c, i));
             if (kinds_[i] == 0) mask |= uint64_t{1} << i;
-            // Until the first call fills it, a pointer slot holds the Empty constant, which a
-            // collection skips.
+            // The array is a root before the first call fills it, so a boxed slot needs a word that a collection
+            // can read. It skips an embedded constant.
             args_[i] = (i < nvals_) ? static_cast<uint64_t>(c->values[i].i) : (kinds_[i] == 0 ? empty : 0);
         }
         K_ = static_cast<uint8_t>(c->result_kind);
         eval_ = reinterpret_cast<void*>(c->evaluator->generic);
-        // The descriptor's `sat[nargs]` entry, when the compiler made one, takes the closure's
-        // address and the arguments in registers and loads the captures itself, so a call skips
-        // the argument array. Its parameters have the closure's own slot types, which is what
-        // `call` passes; only integer-register kinds are used here (no Float argument).
+        // Only an evaluator of at most `SAT_MAX_ARITY` arguments has a `sat` table. `satCall` passes one to three
+        // arguments, all as integers, and a Float parameter would be expected in a floating-point register. The entry
+        // may be null.
         if (maxv <= SAT_MAX_ARITY && nargs >= 1 && nargs <= 3 && c->evaluator->stage_arity == maxv) {
             bool intRegs = true;
             for (uint32_t i = nvals_; i < maxv; ++i) intRegs = intRegs && kinds_[i] != 2;
@@ -81,8 +98,8 @@ public:
     }
 
 #if ECO_TEST_HOOKS
-    // When set, every DirectCall made afterwards declines (`ok()` false), so a unit test can check a
-    // kernel's general path in a build that would take the fast one.
+    /// Whether every `DirectCall` made from now on has `ok()` false. A test sets it to exercise a kernel's path
+    /// through `eco_apply_closure_eval`. Access to it is not synchronised.
     static inline bool testDisabled = false;
 #endif
 
@@ -93,20 +110,25 @@ public:
         if (ok_) ecoRootRelease(mark_);
     }
 
-    // Whether the fast path applies; when false, nothing below may be called.
+    /// Returns whether the closure can be called through this object. If not, `argKind`, `resultKind` and `call` must
+    /// not be used.
     bool ok() const { return ok_; }
 
-    // The kind (0 boxed, 1 Int, 2 Float, 3 Char) the closure wants for argument `i` (0-based).
+    /// Returns the slot kind in which `call` takes new argument `i`, counting from 0. `i` must be less than the
+    /// `nargs` given at construction.
     uint32_t argKind(uint32_t i) const { return kinds_[nvals_ + i]; }
 
-    // The kind the closure returns.
+    /// Returns the slot kind of the word that `call` returns.
     uint32_t resultKind() const { return K_; }
 
-    // Calls the closure with the `nargs` argument words in `args`, each already in the kind
-    // `argKind` gives it (an encoded HPointer for kind 0, the raw value otherwise), and returns the
-    // result word in the kind `resultKind` gives it: an encoded HPointer, an int64_t, the bits of a
-    // double, or a code point. May collect: the caller must root every HPointer it holds except
-    // those it passes here, which this call roots.
+    /// Calls the closure with the new arguments in `args`, and returns its result as a word of kind `resultKind()`.
+    ///
+    /// `args` must hold as many words as the `nargs` given at construction, each of the kind `argKind` gives for it:
+    /// the bits of an `HPointer`, of an `int64_t` or of a `double`, or a code point. The result has the same form. No
+    /// kind is checked or converted.
+    ///
+    /// The closure may allocate, so this may collect. The arguments are kept alive for the closure's own use, but this
+    /// does not root `args` itself, so an `HPointer` in it may be stale afterwards. The result is not rooted.
     uint64_t call(const uint64_t* args) {
         const Closure* c = static_cast<const Closure*>(Allocator::resolveFast(*closure_));
         if (sat_) return callSat(c, args);
@@ -136,8 +158,11 @@ public:
         }
     }
 
-    // Returns the value of the boxed Int, Float or Char `word` as a raw word of kind `kind` (1 to
-    // 3), or `word` itself for kind 0.
+    /// Returns the raw value, as a word of kind `kind`, of the heap object that `word` refers to, or `word` itself if
+    /// `kind` is 0.
+    ///
+    /// For any other `kind`, `word` must be the current word of an object holding one Int, Float or Char, as `kind`
+    /// says. The object's type is not checked. Never collects.
     static uint64_t unbox(uint64_t word, uint32_t kind) {
         if (kind == 0) return word;
         const char* base = static_cast<const char*>(Kernel::Export::toPtr(word)) + sizeof(Header);
@@ -148,11 +173,11 @@ public:
         }
     }
 
-    // Returns the raw word `raw` of kind `kind` boxed, as an encoded HPointer; `raw` itself for kind
-    // 0. Boxing allocates and may collect.
-    // REP_BOX_002 (plans/primitive-boxing-zero.md §6): a kind-0 callback slot given a raw element, which only an
-    // erased type variable (MONO_029) makes. No program reaches this now (the corpus and self-build censuses count
-    // 0); with ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here aborts.
+    /// Returns the word of a new heap object holding the raw value `raw` of kind `kind`, or `raw` itself if `kind` is
+    /// 0.
+    ///
+    /// Making the object may collect, and the word returned is not rooted. It also aborts the process unless such
+    /// objects are allowed, which they are not in an ordinary program (`BoxPolicy.hpp`).
     static uint64_t box(uint64_t raw, uint32_t kind) {
         switch (kind) {
             case 0: return raw;
@@ -163,7 +188,8 @@ public:
     }
 
 private:
-    // Calls `sat_` for the closure at `c`, its arguments in registers.
+    /// Calls the direct entry `sat_` of the closure at `c` with the new arguments `a`, and returns the result as `call`
+    /// does. `sat_` must not be null.
     uint64_t callSat(const Closure* c, const uint64_t* a) {
         void* cp = const_cast<Closure*>(c);
         switch (K_) {
@@ -179,6 +205,10 @@ private:
         }
     }
 
+    /// Calls `sat_` with the closure address `cp` and the `nargs_` words at `a`, and returns what it returns.
+    ///
+    /// `R` must be the C++ type in which the entry returns its result kind: `void*`, `int64_t`, `double` or `uint32_t`
+    /// for kinds 0 to 3. `nargs_` must be 1, 2 or 3.
     template <class R>
     R satCall(void* cp, const uint64_t* a) {
         switch (nargs_) {
@@ -188,16 +218,18 @@ private:
         }
     }
 
-    const HPointer* closure_;
-    void* sat_ = nullptr;
-    uint32_t nargs_;
-    uint32_t nvals_ = 0;
-    uint32_t maxv_ = 0;
-    uint8_t K_ = 0;
+    const HPointer* closure_;     ///< The caller's rooted variable, which must outlive this object.
+    void* sat_ = nullptr;         ///< The direct entry for `nargs_` arguments, or null to use `eval_`.
+    uint32_t nargs_;              ///< The number of new arguments in each call.
+    uint32_t nvals_ = 0;          ///< The number of captured arguments.
+    uint32_t maxv_ = 0;           ///< `nvals_ + nargs_` when `ok_`. Nothing reads it.
+    uint8_t K_ = 0;               ///< The slot kind of the result.
     bool ok_ = false;
-    void* eval_ = nullptr;
-    EcoRootMark mark_{};
-    uint8_t kinds_[kMaxSlots] = {};
+    void* eval_ = nullptr;        ///< The generic entry, whose real return type depends on `K_`. Null unless `ok_`.
+    EcoRootMark mark_{};          ///< The shadow stacks before this object pushed its root range. Set only when `ok_`.
+    uint8_t kinds_[kMaxSlots] = {};  ///< The slot kind of each argument, captured ones first.
+    /// The array the generic entry reads, captured arguments first. While `ok_`, its slots of kind 0 are roots. Its
+    /// words are written only when `ok_`.
     uint64_t args_[kMaxSlots];
 };
 

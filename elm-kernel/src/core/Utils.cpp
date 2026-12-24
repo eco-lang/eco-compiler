@@ -1,3 +1,18 @@
+// How equality and ordering walk two values.
+//
+// Neither allocates on the Elm heap, so no object moves during a walk, and both work on raw addresses. `append` is the
+// only function here with a GC point.
+//
+// Both go down mostly by recursion, and along the spine of a list by a loop. A spine of cells alone is walked directly.
+// From the first `Tag_ConsChunk` view on, `alloc::ListCursor` takes over, because neither the kinds of nodes nor the
+// places where chunks begin are part of a list's value. Equality walks the trees of two Dicts with stacks, and leaves
+// Json.Values to `json::equal`, which keeps a list of its own.
+//
+// The types that `compare` works on nest only as deep as they are written, but `==` can meet a value of any depth.
+// Equality therefore counts levels, and beyond 100 it puts most pairs of objects on a list instead of entering them
+// (`EqDeferred`); `eqHelp` gives the exceptions. The values are equal only if the walk and every pair on that list say
+// so.
+
 #include "Utils.hpp"
 #include "ExportHelpers.hpp"
 #include "allocator/Allocator.hpp"
@@ -20,31 +35,27 @@ namespace Elm::Kernel::Utils {
 
 /// A type id for Order. Nothing uses it.
 constexpr u16 ORDER_TYPE_ID = 0;
-/// The constructor index of LT, the first of Order's nullary constructors.
+/// The constructor index of LT. This and the next two are the declaration order of elm/core's `Order`, which compiled
+/// code uses too.
 constexpr u16 ORDER_LT = 0;
 /// The constructor index of EQ.
 constexpr u16 ORDER_EQ = 1;
 /// The constructor index of GT.
 constexpr u16 ORDER_GT = 2;
 
-// Order's constructors take no arguments, so each value is the null-cons word `nullConsWordFor` builds
-// from its constructor index.
+// Order's constructors have no fields, so each value is the null-cons word of its constructor index.
 void initOrderSingletons() {}
 
 uint64_t getOrderLT() { return nullConsWordFor(ORDER_LT); }
 uint64_t getOrderEQ() { return nullConsWordFor(ORDER_EQ); }
 uint64_t getOrderGT() { return nullConsWordFor(ORDER_GT); }
 
-/// The constructor tag the compiler gives `Dict.RBNode_elm_builtin`, so that equality can recognise a Dict
-/// node and compare two Dicts by content rather than by the shape of their trees. It must match
-/// `Compiler.IR.Runtime.CtorTag` in the compiler; `test/scripts/check-ctor-tags.sh` checks that it does.
+/// The constructor tag of `Dict.RBNode_elm_builtin`, a node of a Dict, by which equality recognises a Dict without
+/// knowing the type. It is one of the reserved tags that `CTOR_RESERVED_MIN` lists.
 ///
-/// `RBEmpty_elm_builtin` needs no tag: it has no fields, so it is an embedded constant and never reaches
-/// `eqHelp` as a heap object.
+/// It must equal `dictRBNode` in the compiler's `Compiler.IR.Runtime.CtorTag`; check-ctor-tags.sh compares the two. The
+/// empty Dict needs no tag, because `RBEmpty_elm_builtin` has no fields and is an embedded constant.
 constexpr u16 CTOR_DICT_RBNODE = 0xFFFF;
-// 0xFFFC to 0xFFFE are reserved too: 0xFFFD is the tag the runtime reports for the Empty constant (runtime
-// `Heap.hpp`, `CONSTANT_TAG`, which lists the whole range), 0xFFFC and 0xFFFE its router and stack-frame
-// constructors.
 
 /// Returns whether `ctor` is the constructor tag of a Dict node.
 static bool isDictCtor(u16 ctor) {
@@ -55,15 +66,15 @@ static bool isDictCtor(u16 ctor) {
 // Helper Functions
 // ============================================================================
 
-/// Returns the heap tag of the object at `obj`, or `Tag_Forward` for a null `obj`, which no caller treats
-/// as a real tag.
+/// Returns the heap tag of the object at `obj`, or `Tag_Forward` if `obj` is null.
 static Tag getTag(void* obj) {
     if (!obj) return Tag_Forward;
     Header* hdr = static_cast<Header*>(obj);
     return static_cast<Tag>(hdr->tag);
 }
 
-/// Returns the address of the object the slot word `p` refers to, or null when `p` is an embedded constant.
+/// Returns the address of the object the word `p` refers to, or null if `p` is an embedded constant. The address is
+/// valid until the next GC point.
 static void* safeResolve(Allocator& allocator, HPointer p) {
     if (alloc::isConstant(p)) return nullptr;
     return Allocator::resolveFast(p);
@@ -71,15 +82,17 @@ static void* safeResolve(Allocator& allocator, HPointer p) {
 
 bool unwrapHashedViews(uint64_t& a, uint64_t& b) {
     if (!isViewBits(a | b)) return true;
-    // Set when either side is a wrapper holding a raw Int, Float or Char.
+    // Whether either side is an `ElmHashed` that holds a raw Int, Float or Char.
     bool raw = false;
-    // Returns the stored hash of the Hashed `w` and replaces `w` by its value's word.
+    // Returns the stored hash of the `Hash.Hashed` whose word is `w`, and replaces `w` by the word of its value. If the
+    // value is raw it has no word, so `w` is left alone and `raw` is set.
     auto parts = [&raw](uint64_t& w) -> u32 {
         void* o = Allocator::resolveFast(hpFromBits(w));
         if (isViewBits(w)) {
             const uint64_t view = w;
             w = stripView(w);
-            // A Custom's or Record's filled slot inline; an empty slot or a String view's value hash out of line.
+            // `hashedViewHash` would do for every view. The filled slot of a `Custom` or `Record` is read here for
+            // speed.
             if (hasHashSlot(static_cast<Header*>(o))) {
                 const u32 v = __atomic_load_n(reinterpret_cast<u32*>(hashSlotPtr(o)), __ATOMIC_RELAXED);
                 if (v != 0) return v;
@@ -87,8 +100,6 @@ bool unwrapHashedViews(uint64_t& a, uint64_t& b) {
             return hashedViewHash(view);
         }
         ElmHashed* hd = static_cast<ElmHashed*>(o);
-        // A wrapper holding a raw Int, Float or Char (HEAP_089) has no word to compare with a view's object:
-        // its value is a primitive and the view's is not, so the two are unequal. The kind is kept in `raw`.
         if (hashedValueKind(hd) != 0) {
             raw = true;
             return hd->hash;
@@ -100,20 +111,21 @@ bool unwrapHashedViews(uint64_t& a, uint64_t& b) {
     return sameHash && !raw;
 }
 
-/// Decides equality of two boxed slot words `ap` and `bp` when either is an embedded constant, or resolves
-/// both when neither is.
+/// Decides whether two boxed slots, with the words `ap` and `bp`, are equal, as far as the words alone show it.
 ///
-/// Returns 0 when either is a constant, with `*eqResult` set: true when the words are equal, or when one
-/// is the Empty constant and the other a String of length 0. `*aOut` and `*bOut` are then not written.
-/// Returns 1 when both are heap words, with their addresses in `*aOut` and `*bOut` and `*eqResult` not
-/// written.
+/// Returns 0 if they do, with the answer in `*eqResult`; `*aOut` and `*bOut` are not written. Returns 1 if two objects
+/// remain to be compared, with their addresses in `*aOut` and `*bOut`, valid until the next GC point; `*eqResult` is
+/// not written.
 ///
-/// The tags of tagged-union words (bits 43-52, HEAP_086) are compared first: words whose tags differ are
-/// two constructors and unequal (returns 0, `*eqResult` false), even over one address (`A s` and `B s`).
-/// Before them, a `Hashed` view on either side is unwrapped with `unwrapHashedViews` (HEAP_091).
+/// The words decide in these cases, tried in this order:
+///   - One or both are `Hash.Hashed` views. Equal words are equal, and `unwrapHashedViews` may find the two unequal.
+///     Otherwise the words of the two values take the place of `ap` and `bp` below.
+///   - One or both are constants. They are equal if the words are. A constant and an object are equal only if the
+///     constant is Empty, the object is a String of length 0, and both words have the same constructor index.
+///   - The words have different constructor indexes (`WORD_TAG_MASK`). They are then unequal, even if they refer to one
+///     object, as the words of `A s` and `B s` can.
 static int resolveAndCompare(Allocator& allocator, HPointer ap, HPointer bp,
                               void** aOut, void** bOut, bool* eqResult) {
-    // A `Hashed` view against a `Hashed` (HEAP_091): the hashes first, then the values' words.
     if (__builtin_expect(isViewBits(hpBits(ap) | hpBits(bp)), 0)) {
         uint64_t aw = hpBits(ap), bw = hpBits(bp);
         if (aw == bw) { *eqResult = true; return 0; }
@@ -132,8 +144,9 @@ static int resolveAndCompare(Allocator& allocator, HPointer ap, HPointer bp,
         if (!*eqResult && aConst != bConst) {
             HPointer c = aConst ? ap : bp;
             HPointer h = aConst ? bp : ap;
-            // The same tag, then the exact Empty word under it: a spare null word (HEAP_085) is not the empty
-            // String, and a bare `A ""` (a tagged Empty, HEAP_086) equals a bare `A` over a String of length 0.
+            // Empty is looked for under the constructor index, because the word of `A ""` can be Empty with the index
+            // of `A` added. A spare word (`spareWordFor`), which stands for a constructor without fields, has the same
+            // form, but the object's word would need the same index to be taken as equal to it.
             *eqResult = wordTag(hpBits(c)) == wordTag(hpBits(h)) &&
                         isExactEmptyBits(hpBits(c) & ~WORD_TAG_MASK) &&
                         alloc::isZeroLengthString(Allocator::resolveFast(h));
@@ -151,24 +164,43 @@ static int resolveAndCompare(Allocator& allocator, HPointer ap, HPointer bp,
     return 1;
 }
 
-/// The pairs `eqHelp` met beyond its depth bound and left for `equal` to compare, as elm/core's JS
-/// `_Utils_eqHelp` does with its `stack`. The raw addresses stay valid because equality allocates
-/// nothing, so no collection can run, and no object moves, while one `equal` call runs; the vector itself
-/// is ordinary C++ memory, off the GC heap.
+/// The pairs of objects that equality met beyond its depth limit and has still to compare. The values are equal only if
+/// each of these pairs is.
+///
+/// The addresses are not rooted, so a list is good only until the next GC point. `equal` keeps one for the length of a
+/// call, which has none.
 using EqDeferred = std::vector<std::pair<void*, void*>>;
 
+/// Returns whether `a` and `b` are equal, by the rules and with the requirements of `equal`, as far as this call
+/// decides it. A true result is final only if each pair the call added to `deferred` is equal too.
+///
+/// `depth` counts the boxed slots that `eqUnboxableSlot` entered on the way to `a` and `b`, from 0 for each pair that
+/// `equal` starts on. The links inside a list, Dict or SeqDict are not counted. When `depth` is above 100, two
+/// different objects with the same heap tag are added to `deferred` instead of being compared, unless they are Strings
+/// or Bytes. Two list nodes of different kinds are walked at any depth.
 static bool eqHelp(void* a, void* b, int depth, EqDeferred& deferred);
+/// Returns what `eqHelp` does, for any pair. `eqHelp` handles most pairs of `Custom` objects itself and leaves the rest
+/// to this.
 [[gnu::noinline]] static bool eqHelpGeneral(void* a, void* b, int depth, EqDeferred& deferred);
+/// Returns whether the Dicts whose root nodes are at `a` and `b` have equal entries in the same key order, whatever the
+/// shapes and colours of their trees. `depth` and `deferred` are as for `eqHelp`.
+///
+/// Both must be `Custom` objects. One that is not a Dict node is taken as a Dict without entries.
 static bool dictEq(void* a, void* b, int depth, EqDeferred& deferred);
+/// Returns whether the SeqDicts `a` and `b` have equal entries in the same insertion order. `depth` and `deferred` are
+/// as for `eqHelp`.
+///
+/// If the environment variable ECO_SEQDICT_VALIDATE was 1 at the first call, both are first checked with
+/// `validateSeqDict`, and the process aborts with a message if either fails.
 static bool seqDictEq(Custom* a, Custom* b, int depth, EqDeferred& deferred);
 
-/// Returns whether slots `a` and `b`, of kinds `aKind` and `bKind`, hold equal values, with `depth` the
-/// nesting depth `eqHelp` bounds and `deferred` the pairs it leaves for `equal`.
+/// Returns whether the slots `a` and `b`, of kinds `aKind` and `bKind`, hold equal values. `depth` is the depth of the
+/// objects the slots are in, and `depth` and `deferred` are otherwise as for `eqHelp`.
 ///
-/// Same-kind primitives compare by value, Floats with IEEE `==`. Two boxed slots are decided by
-/// `resolveAndCompare`, or by `eqHelp` one level deeper. A boxed slot and an unboxed one are equal when
-/// the boxed side is a heap Int, Float or Char of the unboxed kind with the same value; any other pair of
-/// different kinds is unequal.
+/// Two raw slots of one kind compare by value, Floats by IEEE `==`. Two boxed slots are equal if their words are, and
+/// otherwise `resolveAndCompare` decides, or `eqHelp` one level deeper. A boxed slot and a raw one are equal if the
+/// boxed one refers to an Int, Float or Char object of the raw one's type with an equal value, again by IEEE `==` for
+/// Floats. Raw slots of different kinds are unequal.
 static bool eqUnboxableSlot(Allocator& allocator,
                              Elm::Unboxable a, Elm::Unboxable b,
                              uint32_t aKind, uint32_t bKind, int depth, EqDeferred& deferred) {
@@ -178,9 +210,8 @@ static bool eqUnboxableSlot(Allocator& allocator,
             case 2: return a.f == b.f;
             case 3: return a.c == b.c;
             default: {
-                // One word is one value: `eqHelp` answers an object against itself, and `resolveAndCompare` a
-                // constant against itself, with true (a Float NaN boxed once included, as the compiled `==`'s
-                // word test does, CGEN_076).
+                // This agrees with `eqHelp`, for which an object equals itself: a boxed NaN in both slots is equal if
+                // it is one object.
                 if (hpBits(a.p) == hpBits(b.p)) return true;
                 void* ao; void* bo; bool eq;
                 if (resolveAndCompare(allocator, a.p, b.p, &ao, &bo, &eq) == 0) return eq;
@@ -189,8 +220,6 @@ static bool eqUnboxableSlot(Allocator& allocator,
         }
     }
 
-    // Mixed kinds arise when two containers of the same type were built by different paths, for example an
-    // Int array decoded from JSON (unboxed) and one built from a list of boxed Ints.
     if (aKind == 0 || bKind == 0) {
         HPointer boxedHP = (aKind == 0) ? a.p : b.p;
         Elm::Unboxable prim = (aKind == 0) ? b : a;
@@ -217,8 +246,8 @@ static int compareChar(u32 a, u32 b) {
     return a < b ? -1 : (a > b ? 1 : 0);
 }
 
-/// Returns the order of the unboxed slots `a` and `b`, which must both have kind `kind`: 1 (Int), 2 (Float)
-/// or 3 (Char). It orders them as `compareUnboxableSlot` does.
+/// Returns the order of the raw slots `a` and `b` as -1, 0 or 1. Both must have the kind `kind`, which must be 1 (Int),
+/// 2 (Float) or 3 (Char). Floats order by `compareFloat`.
 static inline int compareUnboxedSlot(Elm::Unboxable a, Elm::Unboxable b, uint32_t kind) {
     switch (kind) {
         case 1:
@@ -231,13 +260,12 @@ static inline int compareUnboxedSlot(Elm::Unboxable a, Elm::Unboxable b, uint32_
     }
 }
 
-/// Returns the order of slots `a` and `b`, which must both have kind `kind`, with `cmpFn` used to compare
-/// two boxed heap values.
+/// Returns the order of the slots `a` and `b`, both of kind `kind`, as `cmp3` gives it: only the sign means anything.
+/// `cmpFn` is called for the order of two objects, with their addresses, and must have no GC point.
 ///
-/// Ints compare numerically, Floats by `compareFloat`, Chars by code point. For two boxed slots, a
-/// constant equal to the other word is 0; the Empty constant against a String object is 0 when the String
-/// has length 0 and below it otherwise; any other constant is below a heap value. Two different constants
-/// must not reach here: that asserts, and is undefined behaviour when assertions are off.
+/// Raw slots order as `compareUnboxedSlot` orders them. Two equal constants give 0. A constant orders below an object,
+/// except that Empty equals a String of length 0. Two different constants, or two heap words with different constructor
+/// indexes, must not be passed. That is asserted, and without assertions the behaviour is undefined.
 static int compareUnboxableSlot(Allocator& allocator,
                                  Elm::Unboxable a, Elm::Unboxable b, uint32_t kind,
                                  int (*cmpFn)(void*, void*)) {
@@ -256,7 +284,7 @@ static int compareUnboxableSlot(Allocator& allocator,
                 bool aConst = alloc::isConstant(a.p);
                 bool bConst = alloc::isConstant(b.p);
 
-                // `header.size` is the length in UTF-16 units in every String form.
+                // In every String form `header.size` is the length in UTF-16 units.
                 if (isExactEmptyBits(hpBits(a.p)) && !bConst) {
                     void* bo2 = Allocator::resolveFast(b.p);
                     if (alloc::isString(bo2)) {
@@ -270,12 +298,10 @@ static int compareUnboxableSlot(Allocator& allocator,
                     }
                 }
 
-                // The only comparable constants are "" and [], each the least value of its type.
+                // The only constants of comparable types are `""` and `[]`, each the least value of its type.
                 if (aConst && !bConst) return -1;
                 if (!aConst && bConst) return 1;
 
-                // Two different constants: in well-typed Elm two comparable values of one type cannot both
-                // be constants and differ.
                 assert(false &&
                        "compareUnboxableSlot: cross-family constant comparison "
                        "is unreachable in well-typed Elm");
@@ -286,22 +312,19 @@ static int compareUnboxableSlot(Allocator& allocator,
     }
 }
 
-/// Returns whether the object at `p` is a list spine node, a `Tag_Cons` cell or a `Tag_ConsChunk` view.
-///
-/// A spine may mix both forms, and neither the forms nor where chunks begin are part of a list's value, so
-/// equality and ordering walk the elements with `alloc::ListCursor` whenever the forms differ.
+/// Returns whether the object at `p` is a node of a list's spine, a `Tag_Cons` cell or a `Tag_ConsChunk` view. It is
+/// false if `p` is null.
 static inline bool isListNode(void* p) {
     Tag t = getTag(p);
     return t == Tag_Cons || t == Tag_ConsChunk;
 }
 
-/// Returns the order of slots `aSlot` and `bSlot` (list elements or tuple fields), of kinds `aKind` and
-/// `bKind`, with `cmpFn` used to compare two boxed heap values.
+/// Returns the order of the slots `aSlot` and `bSlot`, of kinds `aKind` and `bKind`, as `cmp3` gives it: only the sign
+/// means anything. `cmpFn` is as for `compareUnboxableSlot`, which handles two slots of one kind.
 ///
-/// Same-kind slots go to `compareUnboxableSlot`. When one is boxed and refers to a heap Int, Float or
-/// Char of the other's kind, the values are compared as `compareUnboxableSlot` compares them (Floats by
-/// `compareFloat`), so the order agrees with `eqUnboxableSlot`. A boxed slot that is a constant orders
-/// above the unboxed one. Any other pair orders by kind; well-typed values do not reach that.
+/// A boxed slot that refers to an Int, Float or Char object orders against a raw slot of the same type by value. No
+/// other two kinds occur in values of one comparable type. For those, a constant orders above a raw slot, and any other
+/// pair orders by the numbers of the kinds.
 static int compareMixedSlot(Elm::Allocator& allocator,
                            Elm::Unboxable aSlot, uint32_t aKind,
                            Elm::Unboxable bSlot, uint32_t bKind,
@@ -343,12 +366,11 @@ static int compareMixedSlot(Elm::Allocator& allocator,
     return aKind < bKind ? -1 : 1;
 }
 
+/// Returns what `cmp3` does, with the same requirements.
 static int cmp(void* a, void* b);
 
-/// Returns the order of the lists whose first spine nodes are at `a` and `b`, walking their elements in
-/// whatever spine forms they have. A list that is a proper prefix of the other orders below it.
-///
-/// `cmp` comes here only when a spine contains a chunk view; a spine of cells alone is walked directly.
+/// Returns the order of the lists whose first nodes are at `a` and `b`, with any mixture of nodes, as `cmp3` gives it.
+/// Neither may be null.
 static int cmpListHybrid(void* a, void* b) {
     auto& allocator = Allocator::instance();
     alloc::ListCursor ca(allocator.wrap(a));
@@ -365,7 +387,6 @@ static int cmpListHybrid(void* a, void* b) {
     return 0;
 }
 
-/// Returns the unclamped sign `cmp3` documents; `cmp3` is this function under a public name.
 static int cmp(void* a, void* b) {
     if (!a && !b) return 0;
     if (!a) return alloc::isZeroLengthString(b) ? 0 : -1;
@@ -374,8 +395,8 @@ static int cmp(void* a, void* b) {
     Tag tagA = getTag(a);
     Tag tagB = getTag(b);
 
-    // Two pairs whose fields are unboxed Ints, Floats or Chars of the same kinds, such as the
-    // `( Char, Char )` keys of a Dict, compare without the general slot walk below.
+    // A short cut for two pairs of raw fields with the same kinds, such as the `( Char, Char )` keys of a Dict. The
+    // general case below gives the same answer.
     if (tagA == Tag_Tuple2 && tagB == Tag_Tuple2) {
         u32 kinds = getHeader(a)->unboxed & 0xFU;
         u32 k0 = Elm::tupleFieldKind(kinds, 0);
@@ -389,13 +410,12 @@ static int cmp(void* a, void* b) {
         }
     }
 
-    // Checked before the tags, which differ between String forms.
+    // Checked before the tags are compared, because the forms of a String have different tags.
     if (alloc::isString(a) && alloc::isString(b)) {
         return StringOps::compare(a, b);
     }
 
-    // A cell and a chunk view have different tags but may be equal lists. Testing for them only here keeps
-    // the test off the path where the tags agree.
+    // A cell and a chunk view have different tags but can begin equal lists.
     if (tagA != tagB) {
         if (isListNode(a) && isListNode(b)) {
             return cmpListHybrid(a, b);
@@ -421,8 +441,8 @@ static int cmp(void* a, void* b) {
         }
 
         case Tag_Char: {
-            // Code-point order. elm/core's JS compares Chars as UTF-16 strings, which differs from this only
-            // between U+E000..U+FFFF and code points above U+FFFF, where JS puts the surrogate pair first.
+            // elm/core's JavaScript compares Chars as UTF-16 strings, which gives another order for one pair of ranges:
+            // it puts code points above U+FFFF, whose first unit is a surrogate, below U+E000 to U+FFFF.
             ElmChar* ac = static_cast<ElmChar*>(a);
             ElmChar* bc = static_cast<ElmChar*>(b);
             return compareChar(ac->value, bc->value);
@@ -438,7 +458,6 @@ static int cmp(void* a, void* b) {
             Header* ahdr = getHeader(a);
             Header* bhdr = getHeader(b);
 
-            // A slot boxed on one side and unboxed on the other compares by value, as `==` does.
             int ord = compareMixedSlot(allocator, atup->a, Elm::tupleFieldKind(ahdr->unboxed, 0),
                                        btup->a, Elm::tupleFieldKind(bhdr->unboxed, 0), cmp);
             if (ord != 0) return ord;
@@ -464,8 +483,7 @@ static int cmp(void* a, void* b) {
         }
 
         case Tag_Cons: {
-            // Walks cells directly, and hands the rest of both lists to the cursor walk as soon as either
-            // spine reaches a chunk view.
+            // When either spine reaches a chunk view, the cursor walk takes over the rest of both.
             Cons* ax = static_cast<Cons*>(a);
             Cons* bx = static_cast<Cons*>(b);
 
@@ -499,7 +517,7 @@ static int cmp(void* a, void* b) {
             return cmpListHybrid(a, b);
 
         default:
-            // Elm cannot order other types, so a well-typed program does not reach this.
+            // No other type is comparable.
             return 0;
     }
 }
@@ -525,9 +543,7 @@ int cmp3(void* a, void* b) {
 // ============================================================================
 
 bool equal(void* a, void* b) {
-    // `eqHelp` recurses at most about 100 boxed levels deep and defers the pairs below that; each deferred
-    // pair is compared afresh from depth 0, which may defer more. So the C stack stays bounded and every
-    // part of both values is still examined.
+    // Each pair put aside is compared from depth 0 again, which may put more aside.
     EqDeferred deferred;
     bool isEqual = eqHelp(a, b, 0, deferred);
     while (isEqual && !deferred.empty()) {
@@ -538,20 +554,19 @@ bool equal(void* a, void* b) {
     return isEqual;
 }
 
-/// Compares two words inside Json.Values that are no Value form (user values passed through `Json.wrap`), as
-/// `==` does.
+/// Returns whether the words `a` and `b`, two parts of Json.Values that are of no form a Json.Value has, are equal.
+/// `Json.wrap` leaves such a word as it is, and `json::equal` calls this for two of them.
+///
+/// Each must be an embedded constant or a current heap word. Equal words are equal, and otherwise a constant is unequal
+/// to anything. Two objects are compared by `equal`, so a constructor index or view bit in the words is not looked at.
 static bool jsonOtherEq(uint64_t a, uint64_t b) {
     if (a == b) return true;
     if (isConstantBits(a) || isConstantBits(b)) return false;
     return equal(Allocator::resolveFast(hpFromBits(a)), Allocator::resolveFast(hpFromBits(b)));
 }
 
-/// Returns whether list elements `aSlot` and `bSlot`, of kinds `aKind` and `bKind`, are equal, with
-/// `depth` the nesting depth `eqHelp` bounds and `deferred` the pairs it leaves for `equal`.
-///
-/// Same-kind elements go to `eqUnboxableSlot`. A boxed element and an unboxed one are equal when the
-/// boxed side is a heap Int, Float or Char of the unboxed kind with the same value; any other pair of
-/// different kinds is unequal.
+/// Returns whether the list elements `aSlot` and `bSlot`, of kinds `aKind` and `bKind`, are equal. The answer, and the
+/// meaning of `depth` and `deferred`, are those of `eqUnboxableSlot`.
 static bool eqListElem(Elm::Allocator& allocator,
                        Elm::Unboxable aSlot, uint32_t aKind,
                        Elm::Unboxable bSlot, uint32_t bKind, int depth, EqDeferred& deferred) {
@@ -579,9 +594,8 @@ static bool eqListElem(Elm::Allocator& allocator,
     return false;
 }
 
-/// Returns whether the lists whose first spine nodes are at `a` and `b` have equal elements and the same
-/// length, walking them in whatever spine forms they have. Used only where a spine contains a chunk view,
-/// as for `cmpListHybrid`.
+/// Returns whether the lists whose first nodes are at `a` and `b`, with any mixture of nodes, have the same length and
+/// equal elements. Neither may be null. `depth` and `deferred` are as for `eqHelp`.
 static bool eqListHybrid(void* a, void* b, int depth, EqDeferred& deferred) {
     auto& allocator = Allocator::instance();
     alloc::ListCursor ca(allocator.wrap(a));
@@ -597,14 +611,10 @@ static bool eqListHybrid(void* a, void* b, int depth, EqDeferred& deferred) {
     return ca.done() && cb.done();
 }
 
-/// Returns `equal(a, b)` for values reached through `depth` levels of boxed slots, as far as this call
-/// decides it. Above 100, for two values with the same tag that are not Strings or Bytes, it pushes the
-/// pair onto `deferred` and returns true; `equal` compares the deferred pairs afterwards.
-///
-/// The common case comes first, in a function small enough to be cheap to call at every level: two Customs with
-/// the same ordinary constructor (not a Dict node, a SeqDict or a Json.Value, which compare by content, as
-/// `eqHelpGeneral` does), field by field. Every other pair, and every pair past the depth bound, goes to
-/// `eqHelpGeneral`.
+// This is kept small because it is called at every level. An object equals itself. Otherwise it compares two `Custom`
+// objects with the same constructor field by field, unless the constructor is that of a Dict node, a SeqDict or a
+// finished Json.Value, which compare by content. Such pairs, all others, and any pair beyond the depth limit go to
+// `eqHelpGeneral`.
 static bool eqHelp(void* a, void* b, int depth, EqDeferred& deferred) {
     if (a == b) return true;
     if (a && b && depth <= 100 && getHeader(a)->tag == Tag_Custom && getHeader(b)->tag == Tag_Custom) {
@@ -628,10 +638,10 @@ static bool eqHelp(void* a, void* b, int depth, EqDeferred& deferred) {
 }
 
 namespace {
-// Compares the elements of two tensors of the same dtype and shape (HEAP_099): F64 and F32 by `==` (NaN is
-// unequal to itself, -0 equals 0, as JS compares two Float64Arrays element by element), the integer types
-// and Bool by value. Reads scalars only: it allocates nothing and cannot collect (`Elm_Kernel_Utils_equal`
-// may be gc-leaf, CGEN_072).
+/// Returns whether the `n` elements of type `T` at `a` equal those at `b`, each pair compared by `==`. For a
+/// floating-point `T`, NaN is therefore unequal to itself and -0 equals +0.
+///
+/// `T` must be the type the elements were stored as. The addresses need not be aligned for it.
 template <typename T>
 bool tensorElementsEqualAs(const u8* a, const u8* b, i64 n) {
     for (i64 i = 0; i < n; i++) {
@@ -643,6 +653,8 @@ bool tensorElementsEqualAs(const u8* a, const u8* b, i64 n) {
     return true;
 }
 
+/// Returns whether the tensors `ta` and `tb` have equal elements: floating-point ones by `==`, and others by their
+/// bytes. The two must have the same `dtype` and dimensions. Neither may be null.
 bool tensorElementsEqual(const ElmTensor* ta, const ElmTensor* tb) {
     const i64 n = tensorCount(ta);
     const u8* a = tensorData(ta);
@@ -651,13 +663,11 @@ bool tensorElementsEqual(const ElmTensor* ta, const ElmTensor* tb) {
         case TDT_F64: return tensorElementsEqualAs<double>(a, b, n);
         case TDT_F32: return tensorElementsEqualAs<float>(a, b, n);
         default:
-            // Integers and Bool compare by value, which is their bytes.
             return n == 0 || std::memcmp(a, b, static_cast<size_t>(n) * tensorElemWidth(ta->dtype)) == 0;
     }
 }
 } // namespace
 
-/// `eqHelp` for every pair: Strings, Bytes, lists, tuples, records, Dicts, Json.Values and the rest.
 static bool eqHelpGeneral(void* a, void* b, int depth, EqDeferred& deferred) {
     if (a == b) return true;
 
@@ -666,7 +676,7 @@ static bool eqHelpGeneral(void* a, void* b, int depth, EqDeferred& deferred) {
     Tag tagA = getTag(a);
     Tag tagB = getTag(b);
 
-    // Checked before the tags, which differ between String forms, and likewise for Bytes below.
+    // Checked before the tags are compared, because the forms of a String have different tags, as do those of Bytes.
     if (alloc::isString(a) && alloc::isString(b)) {
         return StringOps::equal(a, b);
     }
@@ -679,7 +689,7 @@ static bool eqHelpGeneral(void* a, void* b, int depth, EqDeferred& deferred) {
         return std::memcmp(va.data, vb.data, va.length) == 0;
     }
 
-    // As in `cmp`, a cell and a chunk view are tested for only when the tags differ.
+    // A cell and a chunk view have different tags but can begin equal lists.
     if (tagA != tagB) {
         if (isListNode(a) && isListNode(b)) {
             return eqListHybrid(a, b, depth, deferred);
@@ -687,7 +697,7 @@ static bool eqHelpGeneral(void* a, void* b, int depth, EqDeferred& deferred) {
         return false;
     }
 
-    // Bounds the recursion: the pair is compared later, from depth 0, by `equal`.
+    // `equal` compares the pair later, from depth 0.
     if (depth > 100) {
         deferred.emplace_back(a, b);
         return true;
@@ -732,19 +742,16 @@ static bool eqHelpGeneral(void* a, void* b, int depth, EqDeferred& deferred) {
         }
 
         case Tag_Hashed: {
-            // eco/system's Hash.Hashed (HEAP_089): equal when the values are. The stored hashes are compared
-            // first: unequal hashes mean unequal values, without walking them.
+            // Different stored hashes are taken to mean different values, which saves walking them.
             ElmHashed* ah = static_cast<ElmHashed*>(a);
             ElmHashed* bh = static_cast<ElmHashed*>(b);
             if (ah->hash != bh->hash) return false;
-            // Each value in its own kind: a raw Int, Float or Char equals a boxed one of the same value.
             return eqUnboxableSlot(allocator, ah->value, bh->value, hashedValueKind(ah), hashedValueKind(bh),
                                    depth, deferred);
         }
 
         case Tag_Tensor: {
-            // HEAP_099: equal when dtype, rank and dims agree and every element is ==, so NaN != NaN and
-            // -0 == 0. Different dtypes are unequal even when the values agree. Identical objects were equal above.
+            // Tensors with different element types are unequal even if the numbers in them agree.
             const ElmTensor* ta = static_cast<const ElmTensor*>(a);
             const ElmTensor* tb = static_cast<const ElmTensor*>(b);
             if (ta->dtype != tb->dtype || ta->rank != tb->rank) return false;
@@ -769,7 +776,7 @@ static bool eqHelpGeneral(void* a, void* b, int depth, EqDeferred& deferred) {
         }
 
         case Tag_Cons: {
-            // Walks cells directly, as in `cmp`.
+            // When either spine reaches a chunk view, the cursor walk takes over the rest of both.
             Cons* ax = static_cast<Cons*>(a);
             Cons* bx = static_cast<Cons*>(b);
 
@@ -806,18 +813,19 @@ static bool eqHelpGeneral(void* a, void* b, int depth, EqDeferred& deferred) {
             Custom* ac = static_cast<Custom*>(a);
             Custom* bc = static_cast<Custom*>(b);
 
-            // Two Dicts with the same pairs may have different trees, depending on insertion order.
+            // Two Dicts with the same entries can have different trees.
             if (isDictCtor(ac->ctor) || isDictCtor(bc->ctor)) {
                 return dictEq(a, b, depth, deferred);
             }
 
-            // Two SeqDicts with the same entries in the same order may differ inside (see SeqDict.hpp).
+            // Two SeqDicts with the same entries in the same order can differ inside.
             if (ac->ctor == CTOR_SEQDICT && bc->ctor == CTOR_SEQDICT) {
                 return seqDictEq(ac, bc, depth, deferred);
             }
 
-            // Two Json.Values compare as JSON, an Int and a Float included, a JSON view as the JSON its typed
-            // value maps to (HEAP_093, runtime JsonMapping.hpp). Builder cells never escape `Json.wrap`.
+            // Finished Json.Values compare as JSON, so two with different constructors can be equal: an Int and a
+            // Float, or an array and a JSON view of a list. The tags above `kView` are those of builder cells, which
+            // are parts of unfinished ones.
             if (json::isJsonCtor(ac->ctor) && json::isJsonCtor(bc->ctor) && ac->ctor <= json::kView &&
                 bc->ctor <= json::kView) {
                 return json::equal(hpBits(allocator.wrap(a)), hpBits(allocator.wrap(b)), &jsonOtherEq);
@@ -862,9 +870,8 @@ static bool eqHelpGeneral(void* a, void* b, int depth, EqDeferred& deferred) {
             uint32_t aKind = aa->header.unboxed & 0x3;
             uint32_t bKind = ba->header.unboxed & 0x3;
 
-            // One kind covers every element. Under HEAP_046 two non-empty arrays with equal elements have
-            // the same kind (a primitive array is always of its primitive kind); comparing slot by slot with
-            // both kinds stays correct if one were not.
+            // An array has one kind for all its elements. Two arrays of one type should have the same kind, except that
+            // the kind of an empty one does not matter, but nothing here relies on that.
             for (u32 i = 0; i < aa->length; ++i) {
                 if (!eqUnboxableSlot(allocator, aa->elements[i], ba->elements[i], aKind, bKind, depth, deferred)) return false;
             }
@@ -889,11 +896,7 @@ static bool eqHelpGeneral(void* a, void* b, int depth, EqDeferred& deferred) {
     }
 }
 
-/// Returns whether the SeqDicts `a` and `b` hold equal entries in the same insertion order, with `depth` the
-/// nesting depth `eqHelp` bounds and `deferred` the pairs it leaves for `equal`.
 static bool seqDictEq(Custom* a, Custom* b, int depth, EqDeferred& deferred) {
-    // ECO_SEQDICT_VALIDATE=1 checks the structure of both operands first (core/SeqDict.hpp); the
-    // eco-system SeqDict tests set it.
     static const bool validate = [] {
         const char* v = std::getenv("ECO_SEQDICT_VALIDATE");
         return v != nullptr && std::string(v) == "1";
@@ -907,8 +910,10 @@ static bool seqDictEq(Custom* a, Custom* b, int depth, EqDeferred& deferred) {
             }
         }
     }
+    // One entry's key and value slots with their kinds. A heap word in it is not rooted.
     struct Entry { Elm::Unboxable key, value; uint32_t keyKind, valueKind; };
     std::vector<Entry> as, bs;
+    // Returns a callback that appends each entry it is given to `out`.
     auto collect = [](std::vector<Entry>& out) {
         return [&out](Elm::Unboxable k, uint32_t kk, Elm::Unboxable v, uint32_t vk) {
             out.push_back(Entry{k, v, kk, vk});
@@ -929,18 +934,13 @@ static bool seqDictEq(Custom* a, Custom* b, int depth, EqDeferred& deferred) {
     return true;
 }
 
-/// Returns whether the Dicts whose root nodes are at `a` and `b` hold equal key/value pairs in the same
-/// key order, with `depth` the nesting depth `eqHelp` bounds and `deferred` the pairs it leaves for `equal`.
-///
-/// Walks both trees in order, in step, with an explicit stack each. A node is
-/// `RBNode_elm_builtin color key value left right`, in slots 0 to 4. Colours are ignored, since two trees
-/// holding the same pairs can colour their nodes differently. A non-Dict node, such as a Custom with
-/// another constructor on one side, ends that tree's walk.
+// Walks both trees in key order and in step, each with a stack of the nodes whose entries are still to come. A node is
+// `RBNode_elm_builtin color key value left right`, in fields 0 to 4.
 static bool dictEq(void* a, void* b, int depth, EqDeferred& deferred) {
     auto& allocator = Allocator::instance();
 
-    // Returns the Custom a subtree word refers to, or null for a constant (the empty subtree, RBEmpty) or a
-    // heap object that is not a Custom.
+    // Returns the `Custom` a subtree's word refers to, or null if the word is a constant, as for the empty Dict, or
+    // refers to another type of object.
     auto resolveCustom = [&allocator](HPointer hp) -> Custom* {
         if (alloc::isConstant(hp)) return nullptr;
         void* obj = Allocator::resolveFast(hp);
@@ -949,7 +949,7 @@ static bool dictEq(void* a, void* b, int depth, EqDeferred& deferred) {
         return static_cast<Custom*>(obj);
     };
 
-    // Pushes `node` and its chain of left children, stopping at the first that is not a Dict node.
+    // Pushes `node`, its left child, that one's left child and so on, up to the first that is not a Dict node.
     auto pushLeftSpine = [&resolveCustom](std::vector<Custom*>& stack, Custom* node) {
         while (node != nullptr && node->ctor == CTOR_DICT_RBNODE) {
             stack.push_back(node);
@@ -990,8 +990,8 @@ bool notEqual(void* a, void* b) {
     return !equal(a, b);
 }
 
-/// Returns whether `a` and `b` are both heap Floats, and if so writes their values to `x` and `y`. When it
-/// returns false, `x` and `y` are not written.
+/// Returns whether `a` and `b` are both Float objects, and if so stores their values in `x` and `y`. Otherwise `x` and
+/// `y` are not written. Either address may be null.
 static bool bothFloats(void* a, void* b, double& x, double& y) {
     if (!a || !b || getTag(a) != Tag_Float || getTag(b) != Tag_Float) return false;
     x = static_cast<ElmFloat*>(a)->value;
@@ -1028,7 +1028,6 @@ bool ge(void* a, void* b) {
 // ============================================================================
 
 HPointer append(void* a, void* b) {
-    // Two constants never get here: the export returns one of them itself.
     assert((a || b) && "Utils::append: both operands are constants; the export returns one of them");
     if (!a) return Allocator::instance().wrap(b);
     if (!b) return Allocator::instance().wrap(a);
@@ -1046,7 +1045,7 @@ HPointer append(void* a, void* b) {
         return ListOps::append(listA, listB);
     }
 
-    // Elm's `++` takes only Strings and Lists, so a well-typed program does not reach this.
+    // `++` takes only Strings and lists, so well-typed operands do not get here.
     return Allocator::instance().wrap(a);
 }
 

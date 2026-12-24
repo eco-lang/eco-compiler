@@ -1,18 +1,40 @@
-// eco/test's worker kernel, native side (plans/eco-0.3.0-elm-explorations-10-eco-test-package-and-worker.md, Tests).
+// Tests of `WorkerIO`, the input and output of a native eco-test worker, and of its slot.
 //
-// `WorkerIO` (eco-test/package/cpp/TestRunner/TestRunnerCore.hpp) holds the worker's IO and no Elm value, so these
-// tests drive it directly: its stdin is a pipe the test writes the supervisor's lines into, its stdout a pipe the
-// test reads the protocol lines from, and its files live in a fresh directory. The Task bindings around it
-// (TestRunnerExports.cpp) are exercised end to end by eco-test/tests/worker/ on every backend.
+// eco-test runs a project's tests in worker processes, and the supervisor, the process that started a worker, reads
+// what the worker wrote even after the worker has died in the middle of a test. A mistake in those bytes would lose
+// results or blame a crash on the wrong test. So these tests compare protocol lines, result frames, log text and the
+// slot with expected values.
 //
-//   T1  frames: a PassRun across consecutive passes, a Record that ends it, a Pass for sub > 0, RangeDone with the
-//       filtered count, the result count and the histogram; `done` byte counts equal the files' sizes
-//   T2  Debug.log capture between begin and finish, its log range in the Record header, `resume` and `labels`
-//   T3  the slot's seqlock: a writer thread and a reader that must never see a mixed update as consistent
-//   T4  the slot's byte offsets, read back through a plain byte view (the Java and JS writers' contract)
-//   T5  end of input on stdin: `next` returns Stop after flushing
-//   T6  the atexit flush: a spawned child calls std::exit(1) inside a test; its earlier frames and the partial
-//       capture reach the files, and the slot names the test and phase
+// `WorkerIO` holds no Elm value, so no Elm program is needed. T1, T2, T4 and T5 play both sides: the test writes the
+// supervisor's lines into a pipe that is the worker's input, makes the calls that the worker program would make, and
+// reads the worker's files back. T1, T2 and T5 also read protocol lines from a second pipe. T3 uses the slot alone,
+// without a `WorkerIO`. In T6 a child process is the worker, and its input is a file. ResultFrames.hpp defines the
+// commands, lines and frames, and the terms id, sub and runner. Slot.hpp defines the slot, the small shared file that
+// names the test in progress. Each test has a new directory in the system's temporary directory, and leaves it there.
+//
+//   T1  A `run` command. Passes at sub 0 of consecutive ids are merged in a PassRun frame, a Record frame ends the
+//       PassRun, and a pass at sub 1 gets a Pass frame. The RangeDone frame counts 1 filtered id and 6 results, and its
+//       histogram adds up to 6. The result size in the `done` line is that of the file, and the log size is 0.
+//   T2  The `resume` and `labels` commands and the capture of printed text. The text printed between `begin` and
+//       `finish` is returned and is in the log file, and the Record frame gives its place there.
+//   T3  Reading the slot while another thread writes it. Readings that have an id above 0 and are not flagged as torn
+//       are consistent, and an odd sequence number that does not change gives a torn reading.
+//   T4  The slot's fields at their byte offsets: the magic before the first test, the others while a runner runs, and
+//       the id, sub and phase again while its result is reported and when the worker is idle. The bytes from 48 to the
+//       end of the file are zero. The offsets are written here as numbers, because the JVM and JavaScript workers have
+//       copies of them.
+//   T5  The end of input. After a command it gives a `Stop`, with the results in the file. Before the config line it
+//       makes `start` return an empty string.
+//   T6  A worker process that calls `std::exit(1)` while a runner is in progress. The earlier results and the text
+//       printed so far are in the files, and the slot names the runner.
+//
+// T1 to T5 run in the test process, and T6 starts a copy of the test binary. None of them exists on Windows. A read
+// from the worker's output has no time limit, so in T1, T2 and T5 a missing protocol line makes the test hang instead
+// of fail. The wait for the child of T6 has no time limit either.
+//
+// Among what is not tested: a worker killed by a signal, malformed configs and commands, the durations in the frames,
+// and the Tasks that make `WorkerIO` available to Elm code. The tests in eco-test/tests/worker run whole workers on the
+// native, JVM and JavaScript backends.
 
 #include "TestRunnerKernelTest.hpp"
 
@@ -49,10 +71,12 @@ using EcoTest::Worker::WorkerIO;
 
 namespace {
 
+/// Throws `std::runtime_error` with `what` in its message if `ok` is false. This fails the test and ends it.
 void check(bool ok, const std::string& what) {
     if (!ok) throw std::runtime_error("TestRunnerKernel: " + what);
 }
 
+/// Returns the contents of the file `p`, or an empty string if it cannot be opened.
 std::string readFile(const fs::path& p) {
     std::ifstream in(p, std::ios::binary);
     std::ostringstream s;
@@ -60,7 +84,10 @@ std::string readFile(const fs::path& p) {
     return s.str();
 }
 
-// A fresh directory with a zeroed slot that carries the supervisor's header.
+/// Creates a new directory with a slot file, `slot-0`, in the state in which a supervisor hands it to a worker: all
+/// zero except for the magic and the version. Returns the directory's path.
+///
+/// Nothing removes the directory. On Windows the magic and the version are not written.
 fs::path makeDir() {
     fs::path dir = eco_test::makeRunDir();
     std::string zeros(S::kFileBytes, '\0');
@@ -75,6 +102,10 @@ fs::path makeDir() {
     return dir;
 }
 
+/// Returns the config line, without a newline, of a worker whose result file, log file and slot are `results-0.bin`,
+/// `log-0.txt` and `slot-0` in `dir`. If `slot` is false, the config gives no slot.
+///
+/// The paths are not escaped for JSON, so `dir` must not contain a quote or a backslash.
 std::string configLine(const fs::path& dir, bool slot = true) {
     return "{\"version\":1,\"worker\":0,\"seed\":1,\"fuzz\":100,\"filter\":null,\"report\":\"consoleNoColor\","
            "\"verbosity\":0,\"recordAll\":false,\"results\":\"" + (dir / "results-0.bin").string() +
@@ -84,11 +115,15 @@ std::string configLine(const fs::path& dir, bool slot = true) {
 
 #if !defined(_WIN32)
 
-// A worker on two pipes: `toWorker` is its stdin, `fromWorker` its stdout.
+/// A `WorkerIO` in this process, with a pipe for its input and one for its output.
+///
+/// The object owns both ends of both pipes and the worker. Destroying it destroys the worker and closes the pipes. It
+/// can be neither copied nor moved.
 struct Piped {
-    int toWorker[2];
-    int fromWorker[2];
+    int toWorker[2];    ///< The worker's input: the worker reads [0], the test writes [1]. [1] is -1 once closed.
+    int fromWorker[2];  ///< The worker's output: the test reads [0], the worker writes [1].
     std::unique_ptr<WorkerIO> io;
+    /// Creates the pipes and the worker, which has not been started. Throws if a pipe cannot be created.
     Piped() {
         check(::pipe(toWorker) == 0 && ::pipe(fromWorker) == 0, "pipe");
         io = std::make_unique<WorkerIO>(toWorker[0], fromWorker[1]);
@@ -98,15 +133,24 @@ struct Piped {
         for (int fd : {toWorker[0], toWorker[1], fromWorker[0], fromWorker[1]})
             if (fd >= 0) ::close(fd);
     }
+    /// Writes `line` and a newline to the worker's input. Throws if not all of it was written.
+    ///
+    /// The worker reads it only in a later call, on this same thread, so the unread lines must fit in the pipe.
     void send(const std::string& line) {
         const std::string l = line + "\n";
         check(::write(toWorker[1], l.data(), l.size()) == static_cast<ssize_t>(l.size()), "write to the worker");
     }
+    /// Ends the worker's input. What was sent before can still be read. Must be called at most once, and `send` must
+    /// not be called after it.
     void closeInput() {
         ::close(toWorker[1]);
         toWorker[1] = -1;
     }
-    // The next protocol line, without the marker; the worker has written it before returning, so the pipe holds it.
+    /// Returns the next line of the worker's output, without the marker and the newline. Throws if the line does not
+    /// start with the marker.
+    ///
+    /// The worker writes a protocol line before the call that sends it returns, so a line that was sent is already in
+    /// the pipe. If there is none, this waits for ever.
     std::string line() {
         std::string out;
         char c;
@@ -119,9 +163,12 @@ struct Piped {
     }
 };
 
-// The frames' payloads are views into `data`: it must outlive them, so a temporary is refused (a dangling view read
-// freed memory, which glibc left intact and macOS reused).
+/// Refuses a temporary string, because the returned frames would refer to its memory after it is gone.
 std::vector<F::Frame> framesOf(std::string&& data) = delete;
+/// Returns the frames in `data`, the contents of a result file. Throws if `data` does not consist of complete frames
+/// alone.
+///
+/// The frames' payloads refer to the memory of `data`, which must outlive them and not change.
 std::vector<F::Frame> framesOf(const std::string& data) {
     std::size_t consumed = 0;
     auto frames = F::decodeFrames(data, consumed);
@@ -129,19 +176,24 @@ std::vector<F::Frame> framesOf(const std::string& data) {
     return frames;
 }
 
+/// Returns the number at index `i` of a payload that is a list of u64 numbers, as in PassRun and RangeDone frames. The
+/// payload must be long enough; this is not checked.
 uint64_t payloadU64(const F::Frame& f, std::size_t i) {
     return F::getU64(reinterpret_cast<const unsigned char*>(f.payload.data()) + 8 * i);
 }
 
-// Runs one test (id, sub) through begin/finish, optionally logging `log`.
+/// Takes the runner `sub` of `id` through `begin` and `finish`, printing `log` in between unless it is null. The caller
+/// must report the result.
 void runTest(WorkerIO& io, int64_t id, int64_t sub, const char* log = nullptr) {
     io.begin(id, sub);
     if (log) eco_output_text(log);
     io.finish();
 }
 
-// ---- T1 ----------------------------------------------------------------------------------------------------------
-
+/// T1. Runs ids 0 to 5 in one command, then stops the worker, and checks the `ready` and `done` lines and the five
+/// frames of the result file.
+///
+/// The durations in the frames are not checked.
 void test_frames_and_coalescing() {
     fs::path dir = makeDir();
     Piped p;
@@ -153,7 +205,7 @@ void test_frames_and_coalescing() {
     p.send("run 0 6");
     Command c = p.io->next();
     check(c.kind == Command::Run && c.a == 0 && c.b == 6, "run command");
-    // 0, 1 pass; 2 fails (Record); 3 passes; 4 has two runners, both pass; 5 is filtered.
+    // 0, 1 and 3 pass, 2 fails, 4 has two runners that pass, and 5 has no runner.
     for (int64_t id : {0, 1}) {
         p.io->enter(id);
         runTest(*p.io, id, 0);
@@ -205,8 +257,12 @@ void test_frames_and_coalescing() {
     check(sum == 6, "the histogram counts every result");
 }
 
-// ---- T2 ----------------------------------------------------------------------------------------------------------
-
+/// T2. Resumes id 7 at sub 1 with a runner that prints two lines, asks for the labels of id 3, and then ends the input.
+/// Checks the commands as `next` returns them, the captured text, the ends given in the `done` lines, the log file, and
+/// the three frames of the result file.
+///
+/// Of the RangeDone frame only the kind and the id are checked. The id and the payload of the Record frame, the id of
+/// the Labels frame, and the sizes in the `done` lines are not checked.
 void test_logs_resume_labels() {
     fs::path dir = makeDir();
     Piped p;
@@ -250,15 +306,21 @@ void test_logs_resume_labels() {
     check(frames[2].header.kind == F::FrameKind::Labels && frames[2].payload == "[[\"b\",\"a\"]]", "Labels");
 }
 
-// ---- T3 ----------------------------------------------------------------------------------------------------------
-
+/// T3. Writes the slot 200,000 times on one thread while this thread reads it through a second mapping of the file.
+///
+/// The values of each write are computed from its number, so a reading that mixes two writes can be recognised. The
+/// test fails if a reading that is not flagged as torn and has an id above 0 is mixed, or has a lower id than the one
+/// compared before it. How many readings were compared is not checked, and it can be none if the writer finishes first.
+/// After the writer has ended, the test checks that the last write is seen, and that an odd sequence number left in the
+/// slot, as by a writer that died during a write, gives a torn reading.
 void test_slot_seqlock() {
     fs::path dir = makeDir();
     const int fd = ::open((dir / "slot-0").c_str(), O_RDWR);
     void* w = ::mmap(nullptr, S::kFileBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    void* r = ::mmap(nullptr, S::kFileBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);   // a second mapping
+    void* r = ::mmap(nullptr, S::kFileBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     ::close(fd);
     check(w != MAP_FAILED && r != MAP_FAILED, "mmap");
+    // The number of writes. It is also the id of the last one.
     constexpr int64_t kWrites = 200000;
     std::atomic<bool> doneWriting{false};
     std::thread writer([&] {
@@ -275,9 +337,9 @@ void test_slot_seqlock() {
     std::string failure;
     while (!doneWriting.load() && failure.empty()) {
         S::Snapshot s = v.read();
-        // A torn reading is read() giving up after its spin bound, which a writer preempted mid-write outlasts
-        // on a loaded host; it is flagged, not passed off as consistent, so skip it. A reading that does not
-        // say torn must be consistent.
+        // `read` can run out of tries and flag its reading as torn, for example if the writer is suspended during a
+        // write on a loaded machine. That is not a fault. An id of 0 is what the slot holds before the first write;
+        // such a reading is not compared.
         if (s.torn || s.id <= 0) continue;
         ++reads;
         if (!(s.sub == s.id % 1000 && static_cast<int64_t>(s.phase) == s.id % 4 &&
@@ -292,7 +354,7 @@ void test_slot_seqlock() {
     S::Snapshot last = v.read();
     check(last.id == kWrites && last.testsStarted == static_cast<uint64_t>(kWrites) && (last.seq & 1) == 0,
           "the last write is visible");
-    // A writer that died mid-write leaves seq odd: the reader gives up and says so.
+    // The write only makes sure that the slot holds a complete one; the copied bytes then set the sequence number to 1.
     S::SlotView(w).write(1, 1, S::Phase::Running);
     std::memcpy(static_cast<char*>(w) + S::kOffSeq, "\x01\0\0\0\0\0\0\0", 8);
     check(v.read(1000).torn, "an odd seq that never changes reads as torn");
@@ -301,8 +363,8 @@ void test_slot_seqlock() {
     (void)reads;
 }
 
-// ---- T4 ----------------------------------------------------------------------------------------------------------
-
+/// Returns the `T` stored at `off` bytes after `base`, in the byte order of the machine. `T` must be trivially
+/// copyable. `base` must not be null, and the bytes must be readable; neither is checked. No alignment is needed.
 template <class T>
 T at(const unsigned char* base, std::size_t off) {
     T v;
@@ -310,6 +372,13 @@ T at(const unsigned char* base, std::size_t off) {
     return v;
 }
 
+/// T4. Reads the slot file as plain bytes after steps of a worker, and compares the fields with expected values.
+///
+/// The magic is checked before the first test. All the other fields are checked while a runner is running, and some of
+/// them while its result is being reported, while a second runner is running, and when the worker is idle. At the end,
+/// all bytes from 48 to the end of the file must be zero. The offsets and phase numbers are written out here, and not
+/// taken from Slot.hpp, so that a change to one that the test checks is noticed. The number of the phase `Building` is
+/// not checked.
 void test_slot_offsets() {
     fs::path dir = makeDir();
     Piped p;
@@ -321,7 +390,7 @@ void test_slot_offsets() {
           "magic: the bytes ETS1");
     p.io->enter(41);
     p.io->enter(42);
-    eco_output_text("");   // nothing captured yet
+    eco_output_text("");   // Before `begin`, so it is not captured.
     p.io->begin(42, 3);
     {
         const std::string b = readFile(dir / "slot-0");
@@ -360,8 +429,11 @@ void test_slot_offsets() {
     }
 }
 
-// ---- T5 ----------------------------------------------------------------------------------------------------------
-
+/// T5. Runs one id without a slot and then ends the input. Checks that `next` returns a `Stop` and that the result file
+/// then holds two frames, the first of them a PassRun. A second worker, whose input ends before the config line, must
+/// return an empty string from `start`.
+///
+/// The text of the `done` line and the kind of the second frame are not checked.
 void test_end_of_input() {
     fs::path dir = makeDir();
     Piped p;
@@ -374,18 +446,20 @@ void test_end_of_input() {
     p.io->pass(0, 0);
     p.closeInput();
     check(p.io->next().kind == Command::Stop, "end of input is Stop");
-    p.line();   // done 1
+    p.line();   // The `done` line. Only its marker is checked.
     const std::string results = readFile(dir / "results-0.bin");
     auto frames = framesOf(results);
     check(frames.size() == 2 && frames[0].header.kind == F::FrameKind::PassRun, "flushed before Stop");
-    // And no config at all: start sees end of input.
     Piped q;
     q.closeInput();
     check(q.io->start().empty(), "start at end of input gives an empty line");
 }
 
-// ---- T6 ----------------------------------------------------------------------------------------------------------
-
+/// T6. Runs `runTestRunnerExitChild` in a new process and checks what it left behind when it called `std::exit(1)` in
+/// the middle of the runner of id 2.
+///
+/// Checks the exit code, the `ready` line, the frames of ids 0 and 1, the log file with the text of the unfinished
+/// runner, and the slot. The exit handler does not end the command, so there is no RangeDone frame.
 void test_atexit_flush() {
     fs::path dir = makeDir();
     const std::string input = configLine(dir) + "\nrun 0 5\n";
@@ -436,7 +510,7 @@ int runTestRunnerExitChild(const std::string& dir) {
     io.enter(2);
     io.begin(2, 0);
     eco_output_text("partial: 2\n");
-    std::exit(1);   // as Debug.todo and eco_crash end the process
+    std::exit(1);   // `Debug.todo` and `eco_crash` also end the process through `std::exit` here.
 #endif
 }
 

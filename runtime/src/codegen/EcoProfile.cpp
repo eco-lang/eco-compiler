@@ -1,5 +1,3 @@
-//===- EcoProfile.cpp - Tier-0 profile numbering and probes (CGEN_112) ----===//
-
 #include "EcoProfile.h"
 
 #include "EcoBackend.h"
@@ -22,6 +20,7 @@ namespace eco {
 
 namespace {
 
+/// Returns `v` as 16 lower-case hexadecimal digits.
 std::string hex16(uint64_t v) {
     static const char digits[] = "0123456789abcdef";
     std::string s(16, '0');
@@ -30,8 +29,8 @@ std::string hex16(uint64_t v) {
     return s;
 }
 
-// The `__eco_sat_begin` calls of `f`, in block and instruction order (the
-// generic call sites, P4).
+/// Returns the `__eco_sat_begin` calls of `f`, one for each generic call site, in
+/// block and instruction order. The pointers are valid until the calls are erased.
 SmallVector<CallInst *, 4> satBeginCalls(Function &f) {
     SmallVector<CallInst *, 4> out;
     for (BasicBlock &bb : f)
@@ -69,7 +68,9 @@ void numberProfileSites(Module &m, ArrayRef<std::string> owned, uint32_t wordsMa
         ProfileFunction pf;
         pf.member = member;
         pf.blocks = n;
-        // The shape hash (Design 1): the whole CFG and the sites' constants.
+        // The hash is of a text that lists what must be equal. Of the operands, it has
+        // only the successor blocks, the case values of switches and the constants of
+        // the call sites.
         {
             std::string text;
             raw_string_ostream os(text);
@@ -94,7 +95,8 @@ void numberProfileSites(Module &m, ArrayRef<std::string> owned, uint32_t wordsMa
                 }
                 os << '\n';
             }
-            // The generic call sites: block and the marker's constants.
+            // Operands 1 to 3 of the marker are the number of new arguments, their kinds
+            // and the result kind.
             for (CallInst *ci : siteCalls) {
                 os << "s " << index[ci->getParent()];
                 for (unsigned a = 1; a <= 3 && a < ci->arg_size(); ++a) {
@@ -140,7 +142,7 @@ void numberProfileSites(Module &m, ArrayRef<std::string> owned, uint32_t wordsMa
 
 ProfileApplied applyUnitFeedback(Module &m, ArrayRef<std::string> owned, const UnitFeedback &feedback) {
     ProfileApplied out;
-    // The tier-1 numbering of the same functions: only its hashes are used.
+    // Only the `member` and `hash` of each function in this layout are used.
     ProfileLayout here;
     numberProfileSites(m, owned, UINT32_MAX, here, nullptr);
     for (const FeedbackFunction &ff : feedback.functions) {
@@ -154,13 +156,12 @@ ProfileApplied applyUnitFeedback(Module &m, ArrayRef<std::string> owned, const U
             continue;
         }
         ++out.matched;
-        // The sites' arms, as a call-site attribute (no instruction).
         if (ff.sites.empty())
             continue;
         const SmallVector<CallInst *, 4> calls = satBeginCalls(*f);
         for (const FeedbackSite &site : ff.sites) {
             if (site.ordinal >= calls.size())
-                continue;   // impossible with equal hashes
+                continue;   // The hash covers the number of sites, so the feedback is inconsistent.
             std::string list;
             uint32_t arms = 0;
             for (size_t k = 0; k < site.descs.size() && k < site.entries.size(); ++k) {
@@ -220,7 +221,8 @@ void addProfileCounters(Module &m, const LazyUnitNames &names) {
         LoadInst *c = b.CreateAlignedLoad(i64, p, Align(8), "eco.prof");
         b.CreateAlignedStore(b.CreateAdd(c, ConstantInt::get(i64, 1), "eco.prof.next"), p, Align(8));
     };
-    // The sites' value probes (Design 2): plain loads, compares and stores of integers and descriptor addresses (static data), no call.
+    // Descriptors are not heap objects, so storing their addresses in the block does not hide a
+    // heap reference from the collector.
     PointerType *as0 = PointerType::get(ctx, 0);
     for (size_t k = 0; k < points->sites.size(); ++k) {
         ProfilePoints::Site &site = points->sites[k];
@@ -237,7 +239,7 @@ void addProfileCounters(Module &m, const LazyUnitNames &names) {
             return word ? b.CreateConstInBoundsGEP1_64(i64, block, word, "eco.prof.at")
                         : static_cast<Value *>(block);
         };
-        {   // generic += 1, at the generic sequence's head
+        {   // Word 1: the slower sequence ran.
             IRBuilder<> b(slow, slow->getFirstInsertionPt());
             bump(b, w + 1);
         }
@@ -246,8 +248,8 @@ void addProfileCounters(Module &m, const LazyUnitNames &names) {
         BasicBlock *rest = maybe->splitBasicBlock(std::next(desc->getIterator()), "eco.prof.site");
         maybe->getTerminator()->eraseFromParent();
         IRBuilder<> b(maybe);
-        bump(b, w + 0);   // reached
-        // The first pair: one compare in the common case.
+        bump(b, w + 0);   // Word 0: a closure passed the checks.
+        // The first pair is tested on its own, so that a closure with its descriptor needs one compare.
         Value *d0 = b.CreateAlignedLoad(as0, at(b, w + 2), Align(8), "eco.prof.d");
         BasicBlock *hit0 = BasicBlock::Create(ctx, "eco.prof.hit", fn, rest);
         BasicBlock *miss = BasicBlock::Create(ctx, "eco.prof.miss", fn, rest);
@@ -257,8 +259,8 @@ void addProfileCounters(Module &m, const LazyUnitNames &names) {
             bump(h, w + 3);
             h.CreateBr(rest);
         }
-        // Out of line: the first pair (empty: claim), then pairs 1..3 (a
-        // match counts, an empty one is claimed), else `other`.
+        // On a miss, each pair is tried in turn. The first is known not to match, so it is only
+        // tested for being empty.
         BasicBlock *cur = miss;
         for (uint32_t e = 0; e < kProfileSiteEntries; ++e) {
             IRBuilder<> c(cur);
@@ -285,7 +287,7 @@ void addProfileCounters(Module &m, const LazyUnitNames &names) {
             cur = next;
         }
         IRBuilder<> o(cur);
-        bump(o, w + 10);   // other
+        bump(o, w + 10);   // Word 10: every pair is taken by another.
         o.CreateBr(rest);
     }
 }

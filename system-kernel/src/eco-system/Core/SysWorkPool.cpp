@@ -1,8 +1,7 @@
 //===- SysWorkPool.cpp - Worker pool for short blocking syscalls ----------===//
 //
-// Once constructed, the pool is never freed, and its workers are detached, so no destructor runs while a
-// worker may still be using the pool. Two locks are used, never together: `jobsMutex_` for the job queue
-// and `readyMutex_` for the result queue.
+// Two queues connect the eco thread and the workers: jobs, under `jobsMutex_`, and results, under
+// `readyMutex_`. No thread holds both locks at once, and neither is held while a job's work or completion runs.
 //
 //===----------------------------------------------------------------------===//
 
@@ -20,15 +19,15 @@ namespace Eco::System {
 
 namespace {
 
-/// Returns whether the pool has a finished job; the ready predicate added with `poolDrain`.
+/// Returns whether the pool has a finished job. This is the ready predicate added with `poolDrain`.
 bool poolReady() { return SysWorkPool::instance().hasReady(); }
 
 static_assert(std::is_nothrow_move_constructible_v<PoolException> && sizeof(PoolException) <= 64,
               "PoolException must be held inline, so that exceptionResult's fallback cannot throw");
 
-/// Returns the result a worker stores for a job whose `work` threw with message `what`. If copying the message
-/// fails (`std::bad_alloc`), it holds a `PoolException` with an empty message instead, which allocates nothing:
-/// the empty string does not, and the value is held inline. It never throws, so a worker's `catch` cannot.
+/// Returns the `PoolException` result for an exception with message `what`, which must not be null. If the message
+/// cannot be copied, the result carries an empty one instead, which needs no allocation: the empty string has none, and
+/// the value is held inline. It never throws, so it can be called in the `catch` clause of a worker.
 PoolResult exceptionResult(const char* what) noexcept {
     try {
         return PoolResult::of(PoolException{what});
@@ -38,13 +37,13 @@ PoolResult exceptionResult(const char* what) noexcept {
 }
 
 #if ECO_TEST_HOOKS
-// Armed by failNextSubmitForTest; the next submit clears it and throws.
+/// Whether the next `submit` throws. Set by `failNextSubmitForTest`, and cleared by the `submit` that throws.
 std::atomic<bool> gFailNextSubmit{false};
 
-// The default worker starter, what the constructor does without the hook.
+/// Starts a detached thread running `body`, as the constructor does in a build without test hooks.
 void defaultStartWorker(std::function<void()> body) { std::thread(std::move(body)).detach(); }
 
-// The worker starter the constructor uses; replaced by setWorkerStarterForTest.
+/// The function the constructor starts each worker with. Never null.
 std::atomic<SysWorkPool::StartWorkerFn> gStartWorker{&defaultStartWorker};
 #endif
 
@@ -64,14 +63,14 @@ SysWorkPool& SysWorkPool::instance() {
 }
 
 SysWorkPool::SysWorkPool() {
-    // Bound here, on the eco thread: a worker must never be the first to
-    // call Scheduler::instance(), whose constructor touches the allocator.
+    // Bound here, on the eco thread: a worker must never be the first to call `Scheduler::instance()`, which sets
+    // up the calling thread's Elm heap.
     sched_ = &Scheduler::instance();
     unsigned hc = std::thread::hardware_concurrency();
     const size_t wanted = std::max<size_t>(1, std::min<size_t>(4, hc == 0 ? 1 : hc));
-    // A worker that has started runs on `this` for ever, so once one has, the constructor must not throw: the
-    // pool keeps the workers that started. With none started, nothing refers to `this` and the error is
-    // rethrown; `instance()` then tries again on its next call.
+    // A worker that has started uses `this` for ever, so once one has, the constructor must not throw. A
+    // `std::system_error` then ends the loop, and the pool keeps the workers it has; another type of exception is not
+    // caught. With none started, nothing refers to `this`, so the error can be rethrown.
     size_t started = 0;
     for (; started < wanted; ++started) {
         try {
@@ -160,12 +159,12 @@ void SysWorkPool::workerLoop() {
             ready_.push_back(std::move(item));
             readyCount_.fetch_add(1, std::memory_order_acq_rel);
         } catch (...) {
-            // The deque's node allocation failed. Dropping the result would leave the task parked and its hold
-            // held for ever, a silent hang, so the failure is fatal instead.
+            // Dropping the result would leave the Task parked and its hold held for ever, a silent hang, so
+            // the failure is fatal instead.
             ::Eco::Kernel::reportFatal("[eco-system] out of memory in SysWorkPool worker");
         }
-        // Outside readyMutex_: the Scheduler evaluates hasReady() under its
-        // own mutex, which notify takes too.
+        // Called with `readyMutex_` released. This takes the Scheduler's lock, under which the Scheduler calls
+        // `hasReady`, so a `hasReady` that took `readyMutex_` would otherwise deadlock against this thread.
         sched_->notifyWorkAvailableFromAsync();
     }
 }
@@ -193,12 +192,12 @@ void poolDrain() {
         // Released at the end of the iteration, after the resume has run, and on every path out of it.
         HoldRelease release(item.token);
         HPointer resume = s.takePendingResume(item.token);
-        if (alloc::isNil(resume)) continue;         // killed: release only
+        if (alloc::isNil(resume)) continue;         // already taken, as by a kill handle: release only
         HPointer task = alloc::unit();
         Elm::StackRootGuard g(&resume, &task);
         if (item.result.holds<PoolException>()) {
             const std::string& what = item.result.as<PoolException>().what;
-            // Empty: the worker could not copy the message (exceptionResult).
+            // Empty when `exceptionResult` could not copy the message.
             task = detail::failureFor(item.shape, what.empty() ? "out of memory in kernel" : what.c_str());
         } else {
             try {

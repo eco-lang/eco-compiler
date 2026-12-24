@@ -1,25 +1,39 @@
-// Core service unit tests of eco-system-core-test (system-kernel/src/eco-system/Core/): the work pool,
-// the reactor's start-up, and the async-failure helpers of the kernel guards.
+// The core services of eco/system can fail in ways that an ordinary run seldom shows: a thread or a descriptor that
+// cannot be created, memory that runs out inside a `catch`, a kernel body that throws after it has done its work. These
+// tests force such failures. A regression in how they are handled could lose an error message, resume a Task twice,
+// leak a descriptor or end the process, and could otherwise go unnoticed.
 //
-// The CORE-* bugs below are fixed; each check is now a plain CHECK that guards against a regression.
+// The file is one area, "core-services", of the `eco-system-core-test` binary. A check that fails is counted and
+// printed, and does not itself end the test (`CoreCheck.hpp`). Two tests run in the binary's own process, on the heap
+// and Scheduler that `initCoreRuntime` sets up. Each of the others runs a child scenario, a function in a fresh process
+// (`ChildScenario.hpp`), because it needs a service that has not been created yet, or because the fault could end
+// the process. A scenario reports by its exit status, 0 being the good one. For the pool's out-of-memory scenario
+// this file also replaces the global `operator new` of the whole binary, with one that behaves ordinarily until a
+// thread arms it.
 //
-//   CORE-01  SysWorkPool's constructor lets `std::system_error` escape when a later worker cannot be
-//            started, after an earlier worker already runs on `this` (use-after-free), and a second
-//            `instance()` constructs the pool again. Child scenario "work-pool/partial-start", with the
-//            worker-start hook failing the second start.
-//   CORE-07  `detail::failureFor(RunErr, what)` builds `failRun(0, "EIO", -1, "", "")`, dropping the
-//            exception message. In process: stderr of the RunErr failure is empty today.
-//   CORE-08  `detail::asyncFailure` resumes the task again (and releases a counted hold again) when the
-//            body had already completed the task before it threw. Variant A in process (uncounted
-//            park: two resumes), variant B in child "core/async-failure-counted-park" (counted park: the hold census
-//            aborts on the second release, or pendingAsync drops by two).
-//   CORE-14  `IoReactor::Impl::backendInit` (epoll) returns false on an `eventfd` failure without
-//            closing the epoll fd it has opened. Child "io-reactor/init-failure-fd-leak", with
-//            RLIMIT_NOFILE leaving room for exactly one new descriptor.
-//   CORE-18  `SysWorkPool::workerLoop` builds `PoolException{e.what()}` inside its `catch`; when that
-//            allocation throws `std::bad_alloc` the exception leaves the thread function and the
-//            process terminates. Child "work-pool/oom-in-exception-handler", with a replacement
-//            `operator new` (below) armed to fail once on the worker.
+// What the tests establish:
+//
+// - `testRunErrKeepsMessage`: a `std::runtime_error` thrown in a body guarded with the `RunErr` shape gives a failed
+//   Task with kind 0, code "EIO", exit code -1, and the exception's message as its stderr.
+// - `testAsyncFailureUncounted`: when an async body completes its Task and then throws, the Task is resumed once,
+//   with the body's own success.
+// - `testAsyncFailureCounted`: the same for a body whose parked resume has a hold, a token that keeps the event loop
+//   running. The number of live holds also ends where it started.
+// - `testPoolPartialStart`: when its second worker thread cannot be started, `SysWorkPool` is still created, once,
+//   with one worker, and that worker finishes a job.
+// - `testReactorInitFdLeak`: when the process can open only one more descriptor, `IoReactor` reports on stderr that it
+//   cannot create its event loop, and that descriptor number is closed afterwards. The limit is meant to make `eventfd`
+//   fail once the epoll descriptor is open, but the test does not confirm that the start got that far.
+// - `testPoolOomInHandler`: when memory runs out while a pool worker records a job's exception, the job still gets a
+//   `PoolException` result and the process goes on.
+//
+// `testPoolPartialStart` checks nothing in a build without `ECO_TEST_HOOKS`, or where `hardware_concurrency()` is
+// below 2. `testReactorInitFdLeak` checks nothing except on Linux. Each prints "skipped" then.
+//
+// Among what is not tested here: a pool whose first worker cannot be started, or whose later one fails with anything
+// but `std::system_error`; the delivery of a pool result to its Task, since the scenarios take results from the pool
+// themselves; the message of the `PoolException` made when memory ran out; the other steps of the reactor's start;
+// and an async body that throws before it has completed its Task.
 
 #include "EcoSystemCoreTest.hpp"
 
@@ -49,19 +63,25 @@
 using namespace Eco::System;
 
 // ---------------------------------------------------------------------------
-// CORE-18: a replacement global `operator new`, armed per thread to fail.
-//
-// While `g_core18FailNews` is above 0 on the calling thread, `operator new(size_t)` decrements it and
-// throws `std::bad_alloc`; otherwise it allocates with `malloc`, which the library's `operator delete`
-// frees. The array and nothrow forms of the library call this one. Nothing in the binary arms it but
-// the CORE-18 scenario, so every other test sees an ordinary allocator. It is weak so that another
-// replacement elsewhere in this binary does not clash at link time; `g_core18HookFired` lets the
-// scenario tell whether this definition is the one in use.
+// A global `operator new` that can be made to fail
+// ---------------------------------------------------------------------------
+
 namespace {
+/// How many of the calling thread's next calls of the `operator new` below are to fail. Only the job of
+/// `scenarioCore18PoolOomInHandler` sets it.
 thread_local int g_core18FailNews = 0;
+/// The number of calls that the `operator new` below has made fail, on all threads. It stays 0 if
+/// the binary uses some other definition of the operator.
 std::atomic<int> g_core18HookFired{0};
 }  // namespace
 
+/// Allocates `n` bytes with `malloc`, or throws `std::bad_alloc` if there is no memory or the calling thread has
+/// armed a failure in `g_core18FailNews`, which it then counts down.
+///
+/// It replaces the library's operator for the whole binary. The library's own array and nothrow forms call it too,
+/// except those that take an alignment, and the library's `operator delete` is assumed to release memory with `free`.
+/// It is weak so that another replacement in the binary does not clash with it when linking; that one would then be
+/// used instead.
 __attribute__((weak)) void* operator new(std::size_t n) {
     if (g_core18FailNews > 0) {
         --g_core18FailNews;
@@ -75,19 +95,25 @@ __attribute__((weak)) void* operator new(std::size_t n) {
 
 namespace {
 
+/// The clock of the scenarios' deadlines. It is not affected by changes to the system time.
 using Clock = std::chrono::steady_clock;
 
+/// Returns whether `needle`, which must not be null, occurs in `s`.
 bool contains(const std::string& s, const char* needle) { return s.find(needle) != std::string::npos; }
 
 // ---------------------------------------------------------------------------
-// CORE-07: failureFor(RunErr) drops the message.
+// The message of a RunErr failure
+// ---------------------------------------------------------------------------
 
+/// Returns the failure Task that the `RunErr` guard makes of a `std::runtime_error` with the message "spawn table
+/// full".
 HPointer throwingRunErrBody(HPointer) {
     ECO_SYSTEM_BODY_GUARD(RunErr,
         throw std::runtime_error("spawn table full");
     )
 }
 
+/// Checks the kind, code, exit code and stderr of the failure from `throwingRunErrBody`. Its stdout is not checked.
 void testRunErrKeepsMessage() {
     std::printf("core/failure-for-run-err-keeps-the-exception-message\n");
     HPointer t = throwingRunErrBody(alloc::unit());
@@ -106,12 +132,21 @@ void testRunErrKeepsMessage() {
 }
 
 // ---------------------------------------------------------------------------
-// CORE-08: asyncFailure completes a Task twice.
+// An async body that throws after it has completed its Task
+// ---------------------------------------------------------------------------
 
+// What `core08RecordResumeEval` has seen since `runCompletesThenThrows` last reset it. A constructor of `0xFFFF`
+// means that there was no call.
+
+/// The number of times the resume closure was called.
 int g_core08Calls = 0;
+/// The constructor of the Task in the last call.
 uint16_t g_core08LastCtor = 0xFFFF;
+/// The constructor of the Task in the first call.
 uint16_t g_core08FirstCtor = 0xFFFF;
 
+/// Records a call of the resume closure: counts it and notes the constructor of the Task in `args[0]`. Returns `()`.
+/// This is the evaluator of the closure that `runCompletesThenThrows` makes.
 void* core08RecordResumeEval(void* args[]) {
     HPointer task = dec(args[0]);
     auto* t = static_cast<Elm::Task*>(Allocator::instance().resolve(task));
@@ -121,8 +156,11 @@ void* core08RecordResumeEval(void* args[]) {
     return reinterpret_cast<void*>(enc(alloc::unit()));
 }
 
-// An async body that parks `resume`, completes its Task synchronously the way `pumpStream` does
-// (`streamCompleteOk`), and then throws. With `countedPark` the park also acquires the token's hold.
+/// Runs an async body that parks `resume`, completes its Task with `()` through `streamCompleteOk`, and then throws.
+/// Returns the `()` that the `FErr` guard gives as the kill handle.
+///
+/// With `countedPark`, parking also acquires a hold, which `streamCompleteOk` releases. `counted` stays true after
+/// that, so the guard is told of a hold that is already gone.
 HPointer completesThenThrowsBody(HPointer resume, bool countedPark) {
     uint64_t token = 0;
     bool counted = false;
@@ -139,6 +177,8 @@ HPointer completesThenThrowsBody(HPointer resume, bool countedPark) {
     )
 }
 
+/// Resets the record of resume calls and runs `completesThenThrowsBody` with a new recording closure. The calls are
+/// made before this returns.
 void runCompletesThenThrows(bool countedPark) {
     g_core08Calls = 0;
     g_core08FirstCtor = g_core08LastCtor = 0xFFFF;
@@ -147,6 +187,7 @@ void runCompletesThenThrows(bool countedPark) {
     (void)completesThenThrowsBody(resume, countedPark);
 }
 
+/// Checks, for a resume parked without a hold, that it is called once, with `Task_Succeed`.
 void testAsyncFailureUncounted() {
     std::printf("core/async-failure-after-a-synchronous-completion (uncounted park)\n");
     runCompletesThenThrows(false);
@@ -158,9 +199,14 @@ void testAsyncFailureUncounted() {
                                       " (1 = Task_Fail \"late\")");
 }
 
-// Child: the counted variant. Exit 0 when the Task was completed once and the hold count is back where
-// it was; 1 when resume ran twice or the hold count moved. A census build aborts inside the second
-// releaseHold ("second release of a hold").
+/// Child scenario: runs the body whose resume is parked with a hold, and returns the exit status.
+///
+/// - 0: the resume was called once, and as many holds are live as before.
+/// - 1: the resume was called again, or the number of live holds changed.
+/// - 3: the precondition failed: the first call was not the body's own success, or there was none.
+///
+/// If the hold is released twice, a build that keeps the hold census (`Scheduler::holdCensusEnabled`) aborts instead
+/// of returning.
 int scenarioCore08Counted() {
     initCoreRuntime();
     auto& sched = Scheduler::instance();
@@ -170,10 +216,11 @@ int scenarioCore08Counted() {
     std::printf("core08-counted: calls %d first %u last %u pendingAsync %d -> %d census %d\n", g_core08Calls,
                 g_core08FirstCtor, g_core08LastCtor, before, after, sched.holdCensusEnabled() ? 1 : 0);
     std::fflush(stdout);
-    if (g_core08Calls < 1 || g_core08FirstCtor != Elm::alloc::Task_Succeed) return 3;   // precondition
+    if (g_core08Calls < 1 || g_core08FirstCtor != Elm::alloc::Task_Succeed) return 3;
     return (g_core08Calls == 1 && after == before) ? 0 : 1;
 }
 
+/// Runs `scenarioCore08Counted` in a child process and checks that it exits with 0.
 void testAsyncFailureCounted() {
     std::printf("core/async-failure-after-a-synchronous-completion (counted park, child)\n");
     auto r = ChildScenario::runChildScenario("core/async-failure-counted-park", {}, 30000);
@@ -184,25 +231,37 @@ void testAsyncFailureCounted() {
 #if !defined(_WIN32)
 
 // ---------------------------------------------------------------------------
-// CORE-01: SysWorkPool partial thread start.
+// A work pool that cannot start all its workers
+// ---------------------------------------------------------------------------
 
 #if ECO_TEST_HOOKS
+/// The number of worker starts that `core01Starter` has been asked for, the failed one included.
 std::atomic<int> g_core01Starts{0};
 
-// Starts the first worker normally and fails the second start, as std::thread does when the system
-// cannot create a thread; any later start succeeds.
+/// Starts a detached thread running `body`, except on the second call, which throws `std::system_error` as
+/// `std::thread` does when no thread can be created. Later calls succeed, so a pool that is constructed again shows
+/// in the count.
 void core01Starter(std::function<void()> body) {
     const int n = g_core01Starts.fetch_add(1) + 1;
     if (n == 2) throw std::system_error(EAGAIN, std::generic_category(), "test: cannot start thread");
     std::thread(std::move(body)).detach();
 }
 
+/// Returns the result of the scenario's job, an `int64_t`. Runs on the pool's worker.
 PoolResult core01Work() { return PoolResult::of(int64_t{42}); }
+/// Returns a Task that succeeds with `()`. `submit` requires a completion, but the scenario pops the result itself,
+/// so this is not called.
 HPointer core01Complete(PoolResult&) { return succeedUnit(); }
 
-// Exit 0: no exception escaped, one worker counted, the constructor ran once, and a job completes.
-// Exit 1: the defect (first instance() threw, or a second instance() constructed the pool again).
-// Exit 3: the precondition failed (the hook was not called a second time).
+/// Child scenario: creates the work pool with `core01Starter`, gives it a job, and returns the exit status.
+///
+/// - 0: neither call of `instance` threw, the second started no more workers, the pool counts one worker, and the job
+///   gave its `int64_t` within 10 seconds.
+/// - 1: one of those did not hold.
+/// - 3: the precondition failed: creating the pool did not try to start a second worker.
+///
+/// A constructor that threw after the first worker had started would leave that worker using a destroyed pool, and
+/// the next call of `instance` would construct another.
 int scenarioCore01PartialStart() {
     initCoreRuntime();
     SysWorkPool::setWorkerStarterForTest(&core01Starter);
@@ -253,6 +312,8 @@ int scenarioCore01PartialStart() {
 }
 #endif
 
+/// Runs `scenarioCore01PartialStart` in a child process and checks that it exits with 0. Prints "skipped" and checks
+/// nothing without test hooks, or with fewer than two hardware threads, where the pool wants only one worker.
 void testPoolPartialStart() {
     std::printf("work-pool/survives-a-worker-that-cannot-be-started (child)\n");
 #if ECO_TEST_HOOKS
@@ -269,11 +330,15 @@ void testPoolPartialStart() {
 }
 
 // ---------------------------------------------------------------------------
-// CORE-14: backendInit partial failure leaks the epoll fd.
+// A reactor that cannot create its event loop
+// ---------------------------------------------------------------------------
 
 #if defined(__linux__)
+/// Returns whether descriptor `fd` is open: whether asking for its flags gives anything but `EBADF`.
 bool fdOpen(int fd) { return ::fcntl(fd, F_GETFD) != -1 || errno != EBADF; }
 
+/// Returns what descriptor `fd` refers to, as its link in `/proc/self/fd` names it, cut off at 255 bytes. Returns
+/// "(closed)" if the link cannot be read.
 std::string fdTarget(int fd) {
     char path[64], buf[256];
     std::snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
@@ -283,7 +348,15 @@ std::string fdTarget(int fd) {
     return buf;
 }
 
-// Exit 0: the epoll fd was closed. Exit 1: it is still open (leak). Exit 3: precondition failed.
+/// Child scenario: creates the reactor while the process can open only one more descriptor, and returns the exit
+/// status.
+///
+/// - 0: the one free descriptor number, `f0`, is closed again afterwards.
+/// - 1: it is open, and is an epoll descriptor.
+/// - 3: the precondition failed: the descriptor limit could not be read or set, or `f0` is open as something else.
+///
+/// It cannot tell an epoll descriptor that was closed from one that was never opened, so 0 alone does not show that
+/// the start got as far as the `eventfd`.
 int scenarioCore14ReactorInitFdLeak() {
     int f0 = 0;
     while (fdOpen(f0)) ++f0;
@@ -292,20 +365,23 @@ int scenarioCore14ReactorInitFdLeak() {
     struct rlimit old {};
     if (::getrlimit(RLIMIT_NOFILE, &old) != 0) return 3;
     struct rlimit lim = old;
-    lim.rlim_cur = static_cast<rlim_t>(f1);   // only f0 can be opened
+    lim.rlim_cur = static_cast<rlim_t>(f1);   // `f1` is the next free number, so only `f0` can be opened
     if (::setrlimit(RLIMIT_NOFILE, &lim) != 0) return 3;
-    (void)IoReactor::instance();   // epoll_create1 takes f0, eventfd fails with EMFILE
+    (void)IoReactor::instance();   // meant: `epoll_create1` takes `f0`, then `eventfd` fails with EMFILE
     ::setrlimit(RLIMIT_NOFILE, &old);
     const std::string target = fdTarget(f0);
     const bool open = fdOpen(f0);
     std::printf("core14: f0 %d f1 %d; after IoReactor::instance() f0 is %s (%s)\n", f0, f1,
                 open ? "open" : "closed", target.c_str());
     std::fflush(stdout);
-    if (open && target.find("eventpoll") == std::string::npos) return 3;   // something else took f0
+    if (open && target.find("eventpoll") == std::string::npos) return 3;
     return open ? 1 : 0;
 }
 #endif
 
+/// Runs `scenarioCore14ReactorInitFdLeak` in a child process, and checks that the reactor reported on stderr that it
+/// could not create its event loop, and that the child exits with 0. Prints "skipped" and checks nothing except on
+/// Linux.
 void testReactorInitFdLeak() {
     std::printf("io-reactor/backend-init-failure-closes-what-it-opened (child)\n");
 #if defined(__linux__)
@@ -320,13 +396,23 @@ void testReactorInitFdLeak() {
 }
 
 // ---------------------------------------------------------------------------
-// CORE-18: PoolResult::of throwing inside the worker's catch.
+// A pool worker that runs out of memory while it records an exception
+// ---------------------------------------------------------------------------
 
+/// Returns a Task that succeeds with `()`. `submit` requires a completion, but the scenario pops the result itself,
+/// so this is not called.
 HPointer core18Complete(PoolResult&) { return succeedUnit(); }
 
-// Exit 0: the job's result is a PoolException. Exit 1: some other result. Exit 3: no result arrived.
-// Exit 4: the operator new hook never fired (another replacement is in use). Before the fix the worker
-// terminated the process (SIGABRT).
+/// Child scenario: runs a pool job that throws, with the worker's next call of `operator new` made to fail, and
+/// returns the exit status.
+///
+/// - 0: the job's result is a `PoolException`. What message it carries is not checked.
+/// - 1: the result is something else.
+/// - 3: no result arrived within 10 seconds.
+/// - 4: no call was made to fail, for example because the binary uses another `operator new`.
+///
+/// If the `std::bad_alloc` left the worker's thread function, `std::terminate` would end the child, normally with
+/// SIGABRT, and there would be no exit status.
 int scenarioCore18PoolOomInHandler() {
     initCoreRuntime();
     auto& pool = SysWorkPool::instance();
@@ -334,8 +420,8 @@ int scenarioCore18PoolOomInHandler() {
     const uint64_t token = sched.parkResume(alloc::unit(), HoldKind::Task, "test.core18");
     pool.submit(token,
                 []() -> PoolResult {
-                    std::runtime_error e(std::string(100, 'x'));   // longer than any SSO buffer
-                    g_core18FailNews = 1;                           // the catch's string allocation fails
+                    std::runtime_error e(std::string(100, 'x'));   // too long to be held inside a `std::string`
+                    g_core18FailNews = 1;                           // the worker's copy of the message fails
                     throw e;
                 },
                 &core18Complete);
@@ -356,6 +442,7 @@ int scenarioCore18PoolOomInHandler() {
     return item.result.holds<PoolException>() ? 0 : 1;
 }
 
+/// Runs `scenarioCore18PoolOomInHandler` in a child process and checks that it exits with 0.
 void testPoolOomInHandler() {
     std::printf("work-pool/worker-survives-bad-alloc-while-recording-an-exception (child)\n");
     auto r = ChildScenario::runChildScenario("work-pool/oom-in-exception-handler", {}, 30000);
@@ -367,6 +454,8 @@ void testPoolOomInHandler() {
 
 }  // namespace
 
+// The first two tests run in this process and use the heap and Scheduler that `main` has set up with
+// `initCoreRuntime`.
 void runCoreServicesTests() {
     testRunErrKeepsMessage();
     testAsyncFailureUncounted();
@@ -378,6 +467,7 @@ void runCoreServicesTests() {
 #endif
 }
 
+// The conditions match those of the tests, so a scenario is registered in every build whose test runs it.
 void registerCoreServicesScenarios() {
     ChildScenario::add("core/async-failure-counted-park", scenarioCore08Counted);
 #if !defined(_WIN32)

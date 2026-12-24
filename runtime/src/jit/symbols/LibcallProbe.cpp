@@ -1,11 +1,21 @@
-// Compiles a probe module that uses every LLVM intrinsic the eco lowering creates, for each
-// target triple, CPU and optimisation level a JIT host may compile with, and checks that every
-// function the resulting objects call is in the JIT libcall list (runtime/src/codegen/
-// JitLibcSymbols.cpp). Run at build time, before EcoJitSymbols is built
-// (plans/eco-run-jit-03-symbol-table.md, M18 (b)). Exit 0 = covered, 1 = a libcall is missing.
+// Code compiled by Eco's JIT finds library functions by name in a hand-written list, `kLibcSymbols`. LLVM can call
+// functions that no module names, such as `memcpy` for a copy, and a gap in the list might show only when a program
+// that needs the missing name is run. This program looks for such gaps during the build.
 //
-// test/scripts/check-jit-libcall-probe.sh checks that the probe IR covers every intrinsic op the
-// lowering creates: each one has a `; probe-op:` line below and a call in the IR.
+// It rests on LLVM intrinsics, operations built into LLVM such as `llvm.sin` and `llvm.memcpy`. LLVM turns most
+// intrinsics into machine instructions or into a library call, a libcall, and the choice can depend on the platform,
+// the processor and the optimisation level. The program therefore compiles one sample module, which uses intrinsics
+// that Eco's lowering, the translation of Eco's own operations to LLVM's, creates, in several configurations.
+// Whatever name an object file leaves undefined must be in the list.
+//
+// The sample stands for real programs only in part. Eco's own LLVM passes are not run on it, and it does not call the
+// library functions that the lowering calls by name, such as `atan2`. It also lacks some intrinsics that the lowering
+// creates only indirectly, such as `llvm.smin`, which MLIR's own conversions make from another operation.
+//
+// The build runs the program whenever the program or the list has been rebuilt, before it links `EcoJitSymbols`, the
+// library that holds the list. A separate check, `test/scripts/check-jit-libcall-probe.sh`, reads this file and
+// verifies that the sample covers each intrinsic operation of MLIR's LLVM dialect that the C++ files under
+// `runtime/src/codegen` name.
 #include "JitSymbolTable.h"
 
 #include "llvm/AsmParser/Parser.h"
@@ -30,6 +40,15 @@
 
 namespace {
 
+/// The sample module, as LLVM assembly text.
+///
+/// `check-jit-libcall-probe.sh` reads the `probe-op` lines at its top. Each gives the name of an MLIR operation class
+/// and the intrinsic it stands for, which a function below must call, or `-` if it produces no machine code. When the
+/// C++ files under `runtime/src/codegen` name another such operation class, it needs a line here, and a call unless
+/// the line has `-`.
+///
+/// Some functions are variants, in case LLVM makes a different call for them: `pow` with a constant argument, a sine
+/// and a cosine of the same number, copies and fills of a large constant size, and a loop that copies memory.
 const char *kProbeIR = R"ir(
 ; probe-op: SinOp llvm.sin
 ; probe-op: CosOp llvm.cos
@@ -131,11 +150,18 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 )ir";
 
+/// One way to compile the sample.
 struct Config {
     std::string triple, cpu;
-    unsigned level;   // 0-3: the IR pipeline and the code generator level
+    unsigned level;   ///< The optimisation level, 0 to 3, of both the IR passes and the code generator.
 };
 
+/// Returns the configurations to try: each combination of a target triple, a processor and a level from 0 to 3. A
+/// target triple is a text that names a processor family, an operating system and its conventions.
+///
+/// The triples and the named processors are fixed for the platform this program is built for. The processor of the
+/// machine it runs on is added to them as one more sample, so a configuration can appear twice. The JIT itself
+/// compiles for one fixed processor, `kEcoTargetCPU`.
 std::vector<Config> configs() {
     std::vector<std::string> triples, cpus;
 #if defined(__APPLE__)
@@ -148,7 +174,7 @@ std::vector<Config> configs() {
     triples = {"x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"};
     cpus = {"x86-64", "x86-64-v2", "x86-64-v3"};
 #endif
-    cpus.push_back(llvm::sys::getHostCPUName().str());   // what EcoJIT's detectHost picks
+    cpus.push_back(llvm::sys::getHostCPUName().str());
     std::vector<Config> out;
     for (const auto &t : triples)
         for (const auto &c : cpus)
@@ -156,7 +182,10 @@ std::vector<Config> configs() {
     return out;
 }
 
-// The undefined symbols of the probe compiled for `c`, or an error message.
+/// Compiles the sample for `c` and returns the names that the object file refers to but does not define.
+///
+/// The names are as written in C, without the underscore that Mach-O puts before them. Fails if the sample does not
+/// parse, if LLVM has no code generator for the triple, or if the object cannot be emitted or read.
 llvm::Expected<std::set<std::string>> undefinedSymbols(const Config &c) {
     llvm::LLVMContext ctx;
     llvm::SMDiagnostic diag;
@@ -181,7 +210,8 @@ llvm::Expected<std::set<std::string>> undefinedSymbols(const Config &c) {
     m->setTargetTriple(triple);
     m->setDataLayout(tm->createDataLayout());
 
-    // The IR pipeline the eco backend runs (EcoBackend.cpp, buildPerModuleDefaultPipeline).
+    // LLVM's standard pipelines with their default settings. `EcoBackend` can run the same ones, but with vectorisation
+    // turned off and one pass skipped.
     {
         llvm::LoopAnalysisManager lam;
         llvm::FunctionAnalysisManager fam;
@@ -229,6 +259,11 @@ llvm::Expected<std::set<std::string>> undefinedSymbols(const Config &c) {
 
 } // namespace
 
+/// Compiles the sample in every configuration and compares the undefined names with `kLibcSymbols`.
+///
+/// Returns 0 if all of them are listed, and prints them. Returns 1 if any is missing, after writing each missing name
+/// to standard error with the first configuration that needs it. A configuration that cannot be compiled also gives 1,
+/// and ends the run at once, without a report of names found missing before it.
 int main() {
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
@@ -236,7 +271,7 @@ int main() {
     for (std::size_t i = 0; i < eco::jit::kLibcSymbolCount; ++i)
         listed.insert(eco::jit::kLibcSymbols[i].name);
 
-    std::map<std::string, std::vector<std::string>> missing;   // libcall -> configurations
+    std::map<std::string, std::vector<std::string>> missing;   // By name, the configurations that need it.
     std::set<std::string> seen;
     std::size_t n = 0;
     for (const Config &c : configs()) {

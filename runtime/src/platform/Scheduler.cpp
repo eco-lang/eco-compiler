@@ -15,26 +15,27 @@ using namespace Elm::alloc;
 
 namespace Elm::Platform {
 
-// Returns the 64-bit word of `h`, the form in which this file keeps HPointers in containers and roots.
+/// Returns the 64-bit word of `h`, the form in which this file keeps HPointers in containers and roots.
 static inline uint64_t encodeHP(HPointer h) {
     union { HPointer hp; uint64_t val; } u;
     u.hp = h;
     return u.val;
 }
 
-// Returns the HPointer whose word is `val`; the inverse of `encodeHP`.
+/// Returns the HPointer whose word is `val`; the inverse of `encodeHP`.
 static inline HPointer decodeHP(uint64_t val) {
     union { HPointer hp; uint64_t val; } u;
     u.val = val;
     return u.hp;
 }
 
-// Returns whether `h` is an embedded constant rather than a heap object.
+/// Returns whether `h` is an embedded constant rather than a heap object.
 static inline bool isConstant(HPointer h) {
     return h.ptr_ind != 0;
 }
 
-// Returns the address of the heap object `h` points to, or null if `h` is an embedded constant.
+/// Returns the address of the heap object `h` points to, or null if `h` is an embedded constant. The address is
+/// valid until the next allocation.
 static inline void* resolveHP(HPointer h) {
     if (isConstant(h)) return nullptr;
     return Allocator::resolveFast(h);
@@ -70,7 +71,7 @@ void Scheduler::registerRootScanner() {
             for (auto& [id, enc] : finishedProc_) {
                 evacuate(enc);
             }
-            // Only the resume table can change on another thread.
+            // The resume table is accessed under its mutex, as everywhere else.
             std::lock_guard<std::mutex> lock(resumeMutex_);
             for (auto& [token, enc] : pendingResumes_) {
                 evacuate(enc);
@@ -205,9 +206,6 @@ HPointer Scheduler::taskSucceed(HPointer value) {
 HPointer Scheduler::taskSucceedKind(Unboxable value, u8 kind) {
     HPointer nil = listNil();
     if ((kind & 0x3) == 0) {
-        // Caller asked for an unboxed payload but kind=0 means boxed; fall
-        // through to the HPointer path so the value's `.p` is treated as a
-        // pointer by the GC scanners.
         return allocTask(Task_Succeed, value.p, nil, nil, nil);
     }
     return allocTaskUnboxed(Task_Succeed, value, kind, nil, nil, nil);
@@ -251,11 +249,9 @@ HPointer Scheduler::taskReceive(HPointer callback) {
 // ============================================================================
 
 HPointer Scheduler::callClosure1(HPointer closurePtr, HPointer arg) {
-    // Encode argument as uint64_t to survive GC
     uint64_t argEnc = encodeHP(arg);
     HPtr closureHPtr = HPtr::fromBits(encodeHP(closurePtr));
 
-    // Use eco_apply_closure which handles PAP/saturated correctly
     HPtr result = eco_apply_closure(closureHPtr, &argEnc, 1);
     return decodeHP(result.toBits());
 }
@@ -299,8 +295,12 @@ HPointer Scheduler::callClosure4(HPointer closurePtr, HPointer arg1, HPointer ar
 // Process value constructors (immutable replacement)
 // ============================================================================
 
-// A Process is replaced, never written, so no old-generation Process is ever
-// made to point at a young object; there is no write barrier to catch that.
+// A Process is replaced, never written, so no old-generation Process is ever made to point at a young object, which
+// the collector, having no write barrier, would not notice.
+//
+// allocProcess keeps its three HPointer arguments current while it allocates, and none of the locals passed to it is
+// read afterwards. The guards in procWithRoot and procWithStack therefore protect nothing more, and procWithMailbox
+// does without one.
 
 HPointer Scheduler::procWithRoot(HPointer srcHP, HPointer newRoot) {
     void* srcPtr = resolveHP(srcHP);
@@ -309,7 +309,6 @@ HPointer Scheduler::procWithRoot(HPointer srcHP, HPointer newRoot) {
     u64 id = src->id;
     HPointer oldStack = src->stack;
     HPointer oldMailbox = src->mailbox;
-    // Root the by-value locals across allocProcess (see procWithStack).
     Elm::StackRootGuard guard(&newRoot, &oldStack, &oldMailbox);
     HPointer newHP = allocProcess(id, newRoot, oldStack, oldMailbox);
     Scheduler::instance().updateLatestProcess(newHP);
@@ -323,10 +322,6 @@ HPointer Scheduler::procWithStack(HPointer srcHP, HPointer newStack) {
     u64 id = src->id;
     HPointer oldRoot = src->root;
     HPointer oldMailbox = src->mailbox;
-    // Root the by-value locals across allocProcess: the Process object
-    // pointed to by srcHP is reachable via the scheduler scanner, but
-    // these are independent HPointer locals to its fields and to the
-    // caller-supplied newStack. allocProcess is a GC point.
     Elm::StackRootGuard guard(&oldRoot, &newStack, &oldMailbox);
     HPointer newHP = allocProcess(id, oldRoot, newStack, oldMailbox);
     Scheduler::instance().updateLatestProcess(newHP);
@@ -357,7 +352,7 @@ HPointer Scheduler::mailboxPushBack(HPointer procHP, HPointer msg) {
     // guard in the caller roots only the caller's own copy. cons roots its
     // own arguments.
     Elm::StackRootGuard guard(&procHP);
-    // A primitive message is stored raw with its kind (G1, HEAP_046); mailboxPopFront boxes it again.
+    // Stores a boxed primitive raw with its kind, as every list must; mailboxPopFront boxes it again.
     HPointer newCell = alloc::consConverted(boxed(msg), oldMailbox);
     return procWithMailbox(procHP, newCell);
 }
@@ -372,8 +367,8 @@ Scheduler::MailboxPopResult Scheduler::mailboxPopFront(HPointer procHP) {
     // The mailbox is newest first: reverse it, take the head, and reverse the
     // rest back. Every local below crosses a cons(), which may collect.
     //
-    // Mailboxes are built only by this file's cons() calls, so they are plain
-    // Cons cells and the raw walks below need no chunked-list handling.
+    // This file builds mailboxes only with cons(), so they are plain Cons
+    // cells and the raw walks below need no chunked-list handling.
     HPointer reversed = listNil();
     HPointer current = mailbox;
     HPointer next = listNil();
@@ -397,10 +392,8 @@ Scheduler::MailboxPopResult Scheduler::mailboxPopFront(HPointer procHP) {
     void* revPtr = resolveHP(reversed);
     if (!revPtr) return {false, procHP, listNil()};
     Cons* revCell = static_cast<Cons*>(revPtr);
-    // A raw primitive message is boxed again at the end, once nothing else allocates. It was boxed when sent:
-    // `rawSend` takes an HPointer, and the mailbox cell stores a boxed Int, Float or Char raw (HEAP_046). A
-    // program's self-messages are the managers' own custom values, so this re-box follows only a box made
-    // upstream (REP_BOX_002, plans/primitive-boxing-zero.md §6); test code sends boxed Ints here.
+    // A raw primitive is boxed again at the end, once nothing else allocates. It was boxed when sent, since
+    // rawSend takes an HPointer, so a program that may not make such boxes has none to send.
     const Unboxable outVal = revCell->head;
     const u8 outKind = static_cast<u8>(revCell->header.unboxed & 0x3);
     HPointer outMsg = outKind == 0 ? outVal.p : listNil();
@@ -451,9 +444,9 @@ HPointer Scheduler::pushStack(HPointer procHP, u64 expectedTag, HPointer callbac
 }
 
 Scheduler::PopStackResult Scheduler::popStackMatching(HPointer procHP, u64 tag) {
-    // Non-matching frames are dropped, as in elm/core's JavaScript scheduler:
-    // a Succeed skips OnError frames and a Fail skips AndThen frames. The
-    // walk allocates nothing until a result is built.
+    // Non-matching frames are dropped: a Succeed skips OnError frames and a
+    // Fail skips AndThen frames. The walk allocates nothing until a result is
+    // built.
     void* procPtr = resolveHP(procHP);
     if (!procPtr) return {false, procHP, listNil()};
     HPointer curStack = static_cast<Process*>(procPtr)->stack;
@@ -461,17 +454,12 @@ Scheduler::PopStackResult Scheduler::popStackMatching(HPointer procHP, u64 tag) 
     while (!alloc::isNil(curStack)) {
         void* ptr = resolveHP(curStack);
         if (!ptr) {
-            // A stack that ends in something other than Nil: treat it as
-            // exhausted.
+            // Any other constant ends the stack as Nil does.
             HPointer nil = listNil();
             HPointer newProc = procWithStack(procHP, nil);
             return {false, newProc, listNil()};
         }
-        // Stack is a linked list of StackFrame Custom objects.
-        // StackFrame: Custom with ctor=CTOR_StackFrame
-        //   values[0] = expectedTag (unboxed i64)
-        //   values[1] = callback    (boxed HPointer)
-        //   values[2] = rest        (boxed HPointer = next frame in stack)
+        // The fields are those stackFrame() writes: the tag as a raw Int, the callback, and the next frame.
         Custom* frame = static_cast<Custom*>(ptr);
         u64 frameTag = frame->values[0].i;
         HPointer frameCallback = frame->values[1].p;
@@ -486,7 +474,6 @@ Scheduler::PopStackResult Scheduler::popStackMatching(HPointer procHP, u64 tag) 
             HPointer newProc = procWithStack(procHP, rest);
             return {true, newProc, frameCallback};
         }
-        // Non-matching frame: continue with the rest.
     }
     HPointer nil2 = listNil();
     HPointer newProc = procWithStack(procHP, nil2);
@@ -507,10 +494,10 @@ HPointer Scheduler::rawSpawn(HPointer rootTask) {
     return proc;
 }
 
-// The evaluator of a resume closure. `args[0]` is the captured Process, as it
-// was when it parked; `args[1]` is the Task to continue with. Enqueues a copy
-// of that Process with the Task as its root, and returns unit. A captured
-// value that is not a heap object resumes nothing.
+/// Resumes a process, as the evaluator of a resume closure. `args[0]` is the
+/// captured Process, as it was when the closure was made; `args[1]` is the Task
+/// to continue with. Enqueues a copy of that Process with the Task as its root, and
+/// returns unit. A captured value that is not a heap object resumes nothing.
 static void* resumeEvaluator(void* args[]) {
     uint64_t procEnc = reinterpret_cast<uint64_t>(args[0]);
     uint64_t taskEnc = reinterpret_cast<uint64_t>(args[1]);
@@ -527,11 +514,9 @@ static void* resumeEvaluator(void* args[]) {
     return reinterpret_cast<void*>(encodeHP(unit()));
 }
 
-// Spawns a process running `capturedTask` and returns a Task succeeding with
-// it. As the body of spawnTask's binding it runs each time the binding is
-// stepped, as elm/core's `spawn = binding (\cb -> cb (succeed (rawSpawn task)))`
-// does, so a Task value shared between several fulfilments spawns once per
-// fulfilment.
+/// Spawns a process running `capturedTask` and returns a Task succeeding with
+/// it. As the body of spawnTask's binding it runs each time the binding is
+/// stepped, so a Task value that is run several times spawns once per run.
 static HPointer spawnBindingBody(HPointer capturedTask) {
     auto& sched = Scheduler::instance();
     HPointer proc = sched.rawSpawn(capturedTask);
@@ -549,13 +534,13 @@ void Scheduler::rawSend(HPointer procHP, HPointer msg) {
     enqueue(newProcHP);
 }
 
-// Makes the kill attempt killTask describes on `targetProcHP`, and returns a
-// Task succeeding with unit. As the body of killTask's binding it runs each
-// time the binding is stepped.
-//
-// The lookup by id matters: the HPointer spawn returned is usually stale by
-// the time it is killed, and its root is the Task the process started with,
-// not the parked Binding that carries the kill handle.
+/// Kills the process of `targetProcHP` as killTask describes, and returns a
+/// Task succeeding with unit. As the body of killTask's binding it runs each
+/// time the binding is stepped.
+///
+/// The lookup by id matters: the HPointer spawn returned is usually stale by
+/// the time it is killed, and its root is the Task the process started with,
+/// not the parked Binding that carries the kill handle.
 static HPointer killBindingBody(HPointer targetProcHP) {
     auto& sched = Scheduler::instance();
     void* ptr = resolveHP(targetProcHP);
@@ -579,9 +564,8 @@ static HPointer killBindingBody(HPointer targetProcHP) {
             }
         }
     }
-    // As elm/core's `_Scheduler_kill` sets the process's root to null: the process takes no further step,
-    // whether it was parked or queued to run. A process killing itself is not stopped, as in JS, where the
-    // kill binding's own callback gives it a root again.
+    // A process killing itself is not stopped, as in elm/core's JavaScript scheduler, where the kill binding's
+    // own callback gives the process a root again.
     if (haveId && !sched.isStepping(id)) sched.processKilled(id);
     return sched.taskSucceed(unit());
 }
@@ -618,11 +602,11 @@ static constexpr bool kHoldCensus = true;
 static constexpr bool kHoldCensus = false;
 #endif
 
-// The position of the HoldKind in a free-standing token. Such a token is
-// bit 63 set, the kind in bits 56-62, so that a release can tell a Host hold
-// without the census, and a serial in bits 0-55.
+/// The bit position of the HoldKind in a free-standing token. Such a token is
+/// bit 63 set, the kind in bits 56-62, so that a release can tell a Host hold
+/// without the census, and a serial in bits 0-55.
 static constexpr int kHoldKindShift = 56;
-// Returns the kind carried by free-standing token `t`.
+/// Returns the kind carried by free-standing token `t`.
 static inline HoldKind freeHoldKind(HoldToken t) {
     return static_cast<HoldKind>((t >> kHoldKindShift) & 0x7f);
 }
@@ -638,42 +622,43 @@ const char* holdKindName(HoldKind k) noexcept {
     return "?";
 }
 
-// Returns whether environment variable `name` is set to anything but empty
-// or "0". Reads the environment on every call.
+/// Returns whether environment variable `name` is set to anything but empty
+/// or "0". Reads the environment on every call.
 static bool envFlag(const char* name) {
     const char* v = std::getenv(name);
     return v && *v && std::strcmp(v, "0") != 0;
 }
 
-// Returns whether ECO_LIVENESS_REPORT is on, read once on the first call.
+/// Returns whether ECO_LIVENESS_REPORT is on, read once on the first call.
 static bool livenessReportEnabled() {
     static const bool on = envFlag("ECO_LIVENESS_REPORT");
     return on;
 }
 
-// The most recently released holds with their acquiring sites, so that a
-// second release can name the site. Census builds only; guarded by
-// holdsMutex_. A second release older than the last N releases is reported
-// as a release of an unknown hold.
 namespace {
+/// The most recently released holds with their acquiring sites, so that a
+/// second release can name the site. Once N later releases have overwritten an
+/// entry, a second release of its hold is reported as that of an unknown hold.
 struct ReleasedRing {
-    // The number of releases remembered.
+    /// The number of releases remembered.
     static constexpr size_t N = 1024;
     std::pair<HoldToken, const char*> e[N] = {};
     size_t next = 0;
-    // Records the release of `t`, overwriting the oldest entry.
+    /// Records the release of `t`, overwriting the oldest entry.
     void push(HoldToken t, const char* site) { e[next] = {t, site}; next = (next + 1) % N; }
-    // Returns the site recorded for `t`, or null if it is not remembered.
+    /// Returns the site recorded for `t`, which may be null, or null if `t` is not remembered. The pointer is the one
+    /// given when the hold was acquired.
     const char* find(HoldToken t) const {
         for (size_t i = 0; i < N; ++i) if (e[i].first == t && t != kNoHold) return e[i].second;
         return nullptr;
     }
 };
+/// The releases remembered by this process. Filled in census builds only, and guarded by the scheduler's `holdsMutex_`.
 ReleasedRing g_releasedHolds;
 } // namespace
 
-// Writes a liveness error naming `what`, the token and, if known, the
-// acquiring site to stderr, and aborts.
+/// Writes a liveness error naming `what`, the token and, if known, the
+/// acquiring site to stderr, and aborts. `site` may be null, for not known.
 [[noreturn]] static void holdFatal(const char* what, HoldToken t, const char* site) {
     std::fprintf(stderr, "eco: liveness: %s (token 0x%llx%s%s)\n", what,
                  static_cast<unsigned long long>(t), site ? ", acquired at " : "",
@@ -871,10 +856,10 @@ void Scheduler::processReadyAsync() {
 
 namespace {
 
-// The call layouts for applying a continuation to an unboxed Task value,
-// indexed by slot kind (1 Int, 2 Float, 3 Char; entry 0 is not used, since
-// boxed values go through callClosure1). Each describes one argument of that
-// kind and a boxed result.
+/// The call layouts for applying a continuation to an unboxed Task value,
+/// indexed by slot kind (1 Int, 2 Float, 3 Char; entry 0 is not used, since
+/// boxed values go through callClosure1). Each describes one argument of that
+/// kind and a boxed result.
 static constexpr EvalParamLayoutN<1> one_arg_layouts[4] = {
     makeEvalParamLayout<1>(0, {0}),  // PK_Boxed (unused — boxed-value dispatch keeps callClosure1)
     makeEvalParamLayout<1>(0, {1}),  // PK_Int
@@ -882,12 +867,13 @@ static constexpr EvalParamLayoutN<1> one_arg_layouts[4] = {
     makeEvalParamLayout<1>(0, {3}),  // PK_Char
 };
 
-// A scope guard that roots one encoded HPointer on the shadow range stack,
-// so the collector updates the word in place, and restores the stack when the
-// scope ends. It must be destroyed in LIFO order with other shadow-stack
-// guards.
+/// A scope guard that roots one encoded HPointer on the shadow range stack,
+/// so the collector updates the word in place, and restores the stack when the
+/// scope ends. It must be destroyed in LIFO order with other shadow-stack
+/// guards, on the thread that made it.
 struct EncodedStackRootGuard {
-    size_t saved_;
+    size_t saved_;  ///< The height of the range stack to go back to.
+    /// Roots the word at `slot`, which must not be null and must outlive the guard.
     EncodedStackRootGuard(uint64_t* slot) {
         saved_ = eco_gc_stack_range_point();
         eco_gc_push_stack_range(slot, 1, /*hpointer_mask=*/1);
@@ -930,12 +916,11 @@ void Scheduler::stepProcess(uint64_t procEncoded) {
 
     if (!resolveProc()) return;
 
-    // Step the process's latest version, not necessarily the one this run-queue entry holds. Elm's JS scheduler
-    // has one mutable process; here every change makes a new version, and each `rawSend` or resume queues its
-    // own, so an entry may be stale. The latest version holds everything an older one did (its mailbox
-    // included), so stepping it consumes every message once, and a second entry for the same process finds
-    // nothing left. An id with no latest version has finished or been killed: the entry is dropped. A stale entry
-    // whose latest version is parked on a Binding is dropped too: that process runs again only when resumed.
+    // Each rawSend or resume queues a version of its own, so this entry may be stale. The latest version is
+    // stepped instead: a version made by rawSend also holds the messages of the one it was made from, so stepping
+    // both could deliver those messages twice. An id with no latest version has finished or been killed, and its
+    // entry is dropped. A stale entry whose latest version has a Binding as its root is dropped too, or a parked
+    // Binding could run a second time. An entry that is itself the latest version is not checked for that.
     {
         Process* p = resolveProc();
         const u64 id = p->id;
@@ -958,7 +943,7 @@ void Scheduler::stepProcess(uint64_t procEncoded) {
 
         Task* task = resolveRoot(proc);
         if (!task) {
-            // No root Task: nothing can ever run this process again.
+            // No root Task, so there is nothing to run.
             processFinished(currentProcHP());
             break;
         }
@@ -981,10 +966,9 @@ void Scheduler::stepProcess(uint64_t procEncoded) {
                     HPointer taskValue = task->value.p;
                     newTask = callClosure1(popRes.callback, taskValue);
                 } else {
-                    // An unboxed value is passed as raw bits with its kind,
-                    // so a continuation that takes the primitive unboxed gets
-                    // it without boxing; eco_apply_closure_eval boxes it for
-                    // one that does not.
+                    // Passed as raw bits with its kind, so that a
+                    // continuation whose parameter has that kind gets it
+                    // without a box being made.
                     Unboxable v = task->value;
                     int64_t typed_arg;
                     switch (valKind) {
@@ -1068,7 +1052,8 @@ void Scheduler::stepProcess(uint64_t procEncoded) {
 
             // A callback that resumed synchronously has already queued the resumed version and made it the
             // latest; registering a parked copy now would hide it (a kill would find the parked Binding, and
-            // the stale-entry rule above would skip the resumed version).
+            // the stale-entry rule above would skip the resumed version). The count alone does not say which
+            // process resumed, so the latest version is compared too.
             if (resumeSerial_ != resumesBefore &&
                 encodeHP(latestProcessById(proc->id)) != procEncoded)
                 break;
@@ -1126,7 +1111,7 @@ void Scheduler::stepProcess(uint64_t procEncoded) {
             }
         }
         else {
-            // Unknown task ctor: nothing can ever run this process again.
+            // An unknown constructor cannot be run.
             processFinished(currentProcHP());
             break;
         }

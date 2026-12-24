@@ -1,11 +1,31 @@
-/**
- * Tests for snapshot space, `snapshot::retain` and `snapshot::materialize` (runtime SnapshotSpace.hpp,
- * plans/native-port-values.md step 1, HEAP_095).
- *
- * Each value is built in the heap in the form compiled code gives it, copied into a snapshot, read there
- * through the typed printer (which reads snapshot objects with the same code as heap ones), copied back into
- * the heap, and compared with the original.
- */
+// A snapshot is an Elm value kept outside the collected heap, laid out as the heap lays values out, and
+// `snapshot::retain` and `snapshot::materialize` (SnapshotSpace.hpp) copy a value into one and back. Both handle each
+// form of object by its layout, so a form copied wrongly gives a wrong value, or a pointer into the wrong space, and an
+// ordinary build may not notice at the time. These tests are here to notice that.
+//
+// Most of the values are built in the heap with the runtime's own helpers. `Types` describes some of their types to the
+// typed printer, in a type graph built by hand. `roundTrip` copies a value both ways and compares the result with the
+// original by Elm's `==`. For the few values that have an expected text it also prints the snapshot, in place, and
+// the copy.
+//
+// What the tests establish:
+//
+//   - `test_round_trip_forms`: these values come back equal: a record, a `Just`, a `Nothing`, custom values with and
+//     without a field, a tuple, a list of 20,000 Ints, Strings (ASCII, non-ASCII, a slice, a rope and a large one),
+//     small and large Bytes, a Dynamic and a JSON array. A constructor index in the root word survives both copies, and
+//     a raw root gives a snapshot with no objects.
+//   - `test_sharing`: a chain of 40 tuples, each holding the one before it twice, takes 41 objects in a snapshot, and
+//     the two fields of the outermost tuple of the copy are one object.
+//   - `test_materialize_under_collections`: a record and a list come back equal although minor collections run while
+//     `materialize` is at work.
+//   - `test_lifetimes`: 200 small snapshots add at most two chunks, the pieces in which snapshot space takes memory,
+//     and the count of chunks stays within its bounds after they and a large snapshot are dropped.
+//   - `test_refuses_functions`: `retain` declines a Dynamic that holds a closure, and its message says "function".
+//
+// Among what is not tested: lists of chunk views, which `alloc::listFromInts` makes only when `eco_g_list_chunks` is
+// set, as nothing here does; large bodies of `SnapshotSpace::kOwnChunkMin` bytes or more, and external bodies; the
+// refusal of a Task or a process; sharing below the top of the copy; running out of snapshot space; and two threads
+// using one snapshot at the same time.
 
 #include "SnapshotTest.hpp"
 #include "../../runtime/src/allocator/Allocator.hpp"
@@ -32,9 +52,13 @@ using fixture::ScopedGraph;
 
 namespace {
 
+/// Returns the word `p` as the type that kernel functions take.
 HPtr hp(HPointer p) { return HPtr::fromHPointer(p); }
+/// Returns whether `a` and `b` are equal by Elm's `==`. Both must be current.
 bool equal(HPointer a, HPointer b) { return boolValueBits(Elm_Kernel_Utils_equal(hp(a), hp(b)).toBits()) != 0; }
 
+/// Returns what the typed printer prints for the word `bits`, of a heap or a snapshot value, at the type `type` of the
+/// registered graph. Each UTF-16 unit is cut down to a `char`, so only ASCII text comes out right. May collect.
 std::string toStringTyped(uint64_t bits, uint32_t type) {
     HPointer s = eco_value_to_string_typed(HPtr::fromBits(bits), static_cast<int64_t>(type)).toHPointer();
     std::string out;
@@ -46,11 +70,17 @@ std::string toStringTyped(uint64_t bits, uint32_t type) {
     return out;
 }
 
+/// Returns a new String of the UTF-8 text `s`, which must not be null. The result is not rooted. May collect.
 HPointer str(const char* s) { return alloc::allocStringFromUTF8(s); }
 
+/// The type graph of these tests, with the ids of its types.
+///
+/// `fg` owns the graph, so a `Types` must outlive the `ScopedGraph` that registers it.
 struct Types {
     FixtureGraph fg;
     uint32_t tInt, tFloat, tString, tListInt, tRecord, tMaybeInt, tShape, tTupleIS, tValue, tPair;
+    /// Adds the types. The graph is not laid out until the test calls `fg.finish()`, and a `ScopedGraph` then
+    /// registers it. `tPair` is an id reserved for a type that is never described, and no test uses it.
     Types() {
         tInt = fg.prim(EcoPrimKind::Int);
         tFloat = fg.prim(EcoPrimKind::Float);
@@ -66,7 +96,11 @@ struct Types {
     }
 };
 
-// Retains `v`, reads the snapshot through the typed printer, materializes it and compares. Returns the copy.
+/// Copies `v` into a snapshot and back, drops the snapshot, and checks that the copy equals `v` by Elm's `==`. Returns
+/// the copy, which is not rooted.
+///
+/// If `expect` is not null, also checks that the typed printer gives that text at the type `type`, both for the
+/// snapshot and, once the snapshot is dropped, for the copy. `v` must be current. May collect.
 HPointer roundTrip(HPointer v, uint32_t type, const char* expect = nullptr) {
     alloc::RootedSlots keep;
     keep.push(v);
@@ -86,6 +120,8 @@ HPointer roundTrip(HPointer v, uint32_t type, const char* expect = nullptr) {
     return keep[1];
 }
 
+/// Checks `roundTrip` on one value after another, and then two roots by hand: a word with a constructor index, whose
+/// index alone is checked, and a raw Int.
 void test_round_trip_forms() {
     initAllocator();
     Types t;
@@ -101,12 +137,13 @@ void test_round_trip_forms() {
     roundTrip(hpFromBits(nullConsWordFor(1)), t.tShape, "Square");
     roundTrip(alloc::tuple2(alloc::unboxedInt(7), Unboxable{.p = str("seven")}, 1), t.tTupleIS, "(7,\"seven\")");
 
-    // A long list, in the chunked form listFromInts makes.
+    // A long list, of cells unless something has set `eco_g_list_chunks`.
     std::vector<i64> ints;
     for (i64 i = 0; i < 20000; ++i) ints.push_back(i * 3);
     roundTrip(alloc::listFromInts(ints), t.tListInt);
 
-    // Strings: ASCII, non-ASCII, a slice, a rope and a large one (split header and body).
+    // Strings. The slice is long enough not to be copied into a String of its own, and the large one has a header
+    // object and a separate body.
     roundTrip(str("hello"), t.tString, "\"hello\"");
     roundTrip(alloc::allocString(std::u16string(u"é漢\U0001F642z")), t.tString);
     {
@@ -118,14 +155,13 @@ void test_round_trip_forms() {
         roundTrip(s[2], t.tString);
     }
     {
-        const size_t n = Allocator::instance().getLargeObjectThreshold();   // units, so twice that in bytes
+        const size_t n = Allocator::instance().getLargeObjectThreshold();   // In units: twice the threshold in bytes.
         std::u16string big(n, u'x');
         for (size_t i = 0; i < n; i += 97) big[i] = u'é';
         HPointer large = alloc::allocString(big);
         TEST_ASSERT(getHeader(Allocator::instance().resolve(large))->tag == Tag_LargeStringHeader);
         roundTrip(large, t.tString);
     }
-    // Bytes, small and large.
     {
         std::vector<u8> b(100);
         for (size_t i = 0; i < b.size(); ++i) b[i] = static_cast<u8>(i * 7);
@@ -136,7 +172,6 @@ void test_round_trip_forms() {
         TEST_ASSERT(getHeader(Allocator::instance().resolve(large))->tag == Tag_LargeByteHeader);
         roundTrip(large, tg::kNoType);
     }
-    // A Dynamic, and a Json.Value array of an Int and a String.
     roundTrip(dyn::makeDynamic(t.tString, str("dyn")), tg::kNoType);
     {
         alloc::RootedSlots s;
@@ -145,7 +180,7 @@ void test_round_trip_forms() {
         HPointer arr = json::buildArrayForm(s, 0, 2);
         roundTrip(arr, t.tValue);
     }
-    // A tagged word keeps its tag bits through both copies.
+    // Bits 43-52 of the word below hold a constructor index, 1, and the bits above them are 0.
     {
         HPointer s = str("tagged");
         const uint64_t word = hpBits(s) | (1ULL << 43);
@@ -155,13 +190,16 @@ void test_round_trip_forms() {
         TEST_ASSERT((m.bits >> 43) == 1);
         snapshot::unref(snap);
     }
-    // An unboxed root has no objects.
     snapshot::Snapshot* u = snapshot::retain(tg::Slot{static_cast<uint64_t>(-9), 1, t.tInt}, nullptr);
     TEST_ASSERT(u && u->objects.empty() && snapshot::materialize(*u).bits == static_cast<uint64_t>(-9));
     snapshot::unref(u);
 }
 
-// A DAG: pair_k = (pair_{k-1}, pair_{k-1}). Its object count is linear in both copies, and the copy is a DAG.
+/// Checks that shared objects are copied once. The value is a String inside 40 tuples, each holding the one before it
+/// in both fields, so without sharing it would have more than 2^40 objects.
+///
+/// The snapshot must have 41 objects. Of the copy in the heap, only the outermost tuple is looked at: its two fields
+/// must be the same word.
 void test_sharing() {
     initAllocator();
     alloc::RootedSlots s;
@@ -178,7 +216,11 @@ void test_sharing() {
     TEST_ASSERT(hpBits(t->a.p) == hpBits(t->b.p));
 }
 
-// Collections between materialize's allocations move the copies made so far; the result is still right.
+/// Checks that `materialize` gives equal values when collections, which may move the copies it has made so far, run
+/// between its allocations.
+///
+/// A hook asks for a minor collection before each object is copied. At least four must have run by the time both values
+/// are copied. A major collection follows, and only then are the copies compared.
 void test_materialize_under_collections() {
     Allocator& a = initAllocator();
     Types t;
@@ -209,7 +251,12 @@ void test_materialize_under_collections() {
     snapshot::unref(s2);
 }
 
-// Snapshots dropped in any order and on other threads give their memory back; small ones share chunks.
+/// Checks the number of live chunks while 200 small snapshots exist, while a large one does, and after all are dropped.
+/// Half of the small ones are dropped on another thread, which ends before the rest are dropped here.
+///
+/// The space keeps a reference of its own on the chunk that small snapshots share, so the count does not show whether
+/// each small snapshot was freed. The last bound allows for that chunk even if it was counted at the start, and then a
+/// chunk that the large snapshot failed to give back would go unnoticed too.
 void test_lifetimes() {
     initAllocator();
     SnapshotSpace& space = SnapshotSpace::instance();
@@ -219,14 +266,13 @@ void test_lifetimes() {
         HPointer v = str("small value");
         small.push_back(snapshot::retain(tg::Slot{hpBits(v), 0, tg::kNoType}, nullptr));
     }
-    TEST_ASSERT(space.liveChunks() <= chunks0 + 2);   // 200 small snapshots in one or two shared chunks
-    // Free out of order: odd ones first, on another thread, then the rest.
+    TEST_ASSERT(space.liveChunks() <= chunks0 + 2);
     std::thread th([&] {
         for (size_t i = 1; i < small.size(); i += 2) snapshot::unref(small[i]);
     });
     th.join();
     for (size_t i = 0; i < small.size(); i += 2) snapshot::unref(small[i]);
-    // A big one takes its own run and gives it back.
+    // Too large for a shared chunk, so it takes one of its own.
     std::vector<i64> ints(50000, 7);
     HPointer list = alloc::listFromInts(ints);
     snapshot::Snapshot* big = snapshot::retain(tg::Slot{hpBits(list), 0, tg::kNoType}, nullptr);
@@ -235,11 +281,12 @@ void test_lifetimes() {
     snapshot::unref(big);
     TEST_ASSERT(space.liveChunks() >= chunks0 + 1);
     snapshot::unref(big);
-    // The shared small chunk the space still holds may remain.
+    // One more than at the start, for the shared chunk that the space may still hold.
     TEST_ASSERT(space.liveChunks() <= chunks0 + 1);
 }
 
-// A Dynamic whose payload is a closure cannot leave the program.
+/// Checks that `retain` returns null for a Dynamic whose payload is a closure in the heap, with a message that contains
+/// "function".
 void test_refuses_functions() {
     initAllocator();
     Types t;

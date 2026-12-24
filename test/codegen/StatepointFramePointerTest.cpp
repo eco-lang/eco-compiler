@@ -1,5 +1,3 @@
-// See StatepointFramePointerTest.hpp.
-
 #include "StatepointFramePointerTest.hpp"
 
 #include "../allocator/TestHelpers.hpp"
@@ -16,7 +14,10 @@
 
 namespace {
 
-// A function `@f` that calls `@g` through a statepoint; `attrs` goes between `@f()` and `gc`.
+/// Returns the text of an LLVM IR module in which a function `@f` calls `@g` through a statepoint.
+///
+/// `attrs` is inserted as it stands directly before the `gc` clause of `@f`, so any space needed between them must be
+/// part of `attrs`.
 std::string statepointModule(const std::string& attrs) {
     return "declare void @g()\n"
            "declare token @llvm.experimental.gc.statepoint.p0(i64 immarg, i32 immarg, ptr, i32 immarg, "
@@ -30,8 +31,8 @@ std::string statepointModule(const std::string& attrs) {
            "}\n";
 }
 
-// Parses `ir` and returns the check's error text, or "" when the check passes. Fails the test if `ir` does not
-// parse.
+/// Parses `ir`, runs `eco::checkStatepointFramePointers` on the module, and returns the text of its error, or an empty
+/// string if the check passes. Fails the test, by throwing, if `ir` does not parse.
 std::string checkText(const std::string& ir) {
     llvm::LLVMContext ctx;
     llvm::SMDiagnostic diag;
@@ -47,20 +48,21 @@ std::string checkText(const std::string& ir) {
     return "";
 }
 
-// S1: a statepoint in a function without the attribute is refused, by name.
+/// Checks that a statepoint in a function with no `frame-pointer` attribute gives a `[gc-fp]` error that names the
+/// function. The rest of the message is not checked.
 void test_statepoint_without_frame_pointer() {
     const std::string text = checkText(statepointModule(""));
     if (text.find("[gc-fp] function 'f'") == std::string::npos)
         TEST_FAIL("expected a [gc-fp] error naming 'f', got '" + text + "'");
 }
 
-// S2: the same function with "frame-pointer"="all" passes.
+/// Checks that the same function passes once it has `"frame-pointer"="all"`.
 void test_statepoint_with_frame_pointer() {
     const std::string text = checkText(statepointModule("\"frame-pointer\"=\"all\" "));
     if (!text.empty()) TEST_FAIL("unexpected error: " + text);
 }
 
-// S3: a function without a statepoint needs no frame pointer.
+/// Checks that a defined function whose only call is an ordinary one passes without the attribute.
 void test_no_statepoint() {
     const std::string text = checkText("declare void @g()\n"
                                        "define void @h() {\n"
@@ -71,7 +73,7 @@ void test_no_statepoint() {
     if (!text.empty()) TEST_FAIL("unexpected error: " + text);
 }
 
-// S4: declarations are never checked.
+/// Checks that a module of two declarations, neither with the attribute, passes.
 void test_declarations_only() {
     const std::string text = checkText("declare void @g()\ndeclare i64 @k(i64)\n");
     if (!text.empty()) TEST_FAIL("unexpected error: " + text);

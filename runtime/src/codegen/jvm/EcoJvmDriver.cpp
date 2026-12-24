@@ -1,7 +1,21 @@
 //===- EcoJvmDriver.cpp - eco MLIR file -> runnable jar ---------------------===//
 //
-// See EcoJvmDriver.h. This is the body eco-jvmc.cpp's main had before the
-// in-process driver needed it too (plans/jvm-phase2-08-driver.md item 3).
+// The `jvm` form of a program is large, so when class files are wanted the
+// classes need not all exist at once. The conversion runs on the calling thread
+// and hands over each class as it finishes it. The hand-off takes the class out
+// of the module and gives it to a task of a thread pool, or deals with it at once
+// if the MLIR context has multithreading off. Either way the per-class passes are
+// run, and the class is verified, encoded and erased. An input in the `jvm`
+// dialect is already whole in memory, and its classes are handed over one after
+// another.
+//
+// Each task writes its result to a slot of its own. The slots are in the order of
+// the hand-offs, so the errors of classes are reported in that order and not in
+// the order in which tasks happen to end. If the conversion fails, they are not
+// reported. Collected MLIR diagnostics are not so ordered.
+//
+// To print MLIR the module must be whole, so nothing is handed over. The passes
+// run on the module, or not at all if the `eco` form is wanted.
 //
 //===----------------------------------------------------------------------===//
 
@@ -51,10 +65,13 @@ namespace eco::jvm {
 
 namespace {
 
+/// The entry name of a jar's manifest. The runtime's is not copied, because the output jar has its own.
 constexpr const char *ManifestName = "META-INF/MANIFEST.MF";
 
-// Copies the entries of the stored jar `runtime_jar` into `jar` (E10). Directory entries and the
-// runtime's manifest are dropped; any other name the program already has is an error.
+/// Adds the entries of the uncompressed jar `runtime_jar` to `jar`, except directories and the manifest.
+///
+/// Fails if the jar cannot be read or if `JarWriter::addEntry` refuses an entry, as it does one whose name `jar`
+/// already has. The entries added before the failure stay in `jar`.
 Status bundleRuntime(JarWriter &jar, const std::string &runtime_jar) {
     Result<std::vector<JarEntry>> entries = readStoredJar(runtime_jar);
     if (!entries) {
@@ -72,11 +89,11 @@ Status bundleRuntime(JarWriter &jar, const std::string &runtime_jar) {
     return Status();
 }
 
-// The resource name of the kernel twin table inside a runtime jar.
+/// The entry name of the kernel twin table inside a runtime jar.
 constexpr const char *TwinsResource = "META-INF/eco/kernel-twins.tsv";
 
-// Loads the kernel twin table of `job` (closures-and-calls.md §14.4): from --kernel-twins (a TSV, or a jar with
-// the resource), else from the bundled runtime jar when it holds the resource; nullptr when none.
+/// Loads the kernel twin table from the place that `JarJob::kernel_twins` describes. Returns a null pointer if the job
+/// is to use no twins, and an error if the file cannot be read or the table is malformed.
 Result<std::shared_ptr<const ir::KernelTwinTable>> loadTwins(const JarJob &job) {
     std::string src = job.kernel_twins;
     if (src == "none") {
@@ -102,7 +119,7 @@ Result<std::shared_ptr<const ir::KernelTwinTable>> loadTwins(const JarJob &job) 
             }
         }
         if (!found) {
-            // A runtime without twins (built before them): no twins, as for the bundled runtime.
+            // Not an error: without twins, calls keep using the kernel methods that take boxed values.
             return std::shared_ptr<const ir::KernelTwinTable>();
         }
     } else {
@@ -120,7 +137,10 @@ Result<std::shared_ptr<const ir::KernelTwinTable>> loadTwins(const JarJob &job) 
     return std::shared_ptr<const ir::KernelTwinTable>(table);
 }
 
-// Writes `module` as MLIR text to `path` ("" or "-": stdout).
+/// Writes `module` as MLIR text to the file `path`, or to standard output if `path` is empty or `-`.
+///
+/// Returns an error if the file cannot be opened. An error while writing is not returned. After one, the LLVM stream
+/// of a file ends the process when it is closed, and for standard output success is returned all the same.
 Status printModule(mlir::ModuleOp module, const std::string &path) {
     if (path.empty() || path == "-") {
         module->print(llvm::outs());
@@ -169,9 +189,7 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
     llvm::SourceMgr source_mgr;
     source_mgr.AddNewSourceBuffer(std::move(file), llvm::SMLoc());
 
-    // Parse and verifier diagnostics go to stderr through the default handler, unless the caller
-    // collects them (the in-process driver hands them to the Elm Task).
-    // (The per-class workers below may report concurrently.)
+    // Class tasks can emit diagnostics from several threads, so a mutex guards the list.
     std::vector<std::string> diagnostics;
     std::mutex diagnostics_mutex;
     std::optional<mlir::ScopedDiagnosticHandler> capture;
@@ -195,11 +213,7 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
     std::string mc = job.main_class;
     std::replace(mc.begin(), mc.end(), '.', '/');
 
-    // The pipeline (README.md, "Pipeline"): convert-eco-to-jvm (eco input only), then per class
-    // jvm-peephole, jvm-stackify, verification and the emitter. For a jar, each class goes on as soon
-    // as the conversion finishes it: it is taken out of the module and handed to a worker of a
-    // thread pool, which runs the per-class passes, verifies, emits and erases it, so the
-    // whole jvm module never exists at once (only the eco module and the classes in flight).
+    // A module without classes, an empty one included, is taken to be in the eco dialect.
     bool eco_input = module->getOps<ir::ClassOp>().empty();
     if (!eco_input) {
         for (mlir::Operation &op : module->getBody()->getOperations()) {
@@ -222,7 +236,7 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
     if (!twins) {
         return fail(twins.error().message);
     }
-    // The per-class passes, on one jvm.class (SSA form in, stack form out).
+    // Adds the passes that turn a class into the form wanted. They run on one class or on a whole module.
     auto classPasses = [&](mlir::OpPassManager &pm) {
         pm.addPass(ir::createJvmPeepholePass(*twins));
         if (job.emit != "jvm-mlir") {
@@ -230,13 +244,10 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         }
     };
 
-    // Eco-level rewrites before the conversion: H9 uncons fusion and tuple scrutinee forwarding
-    // (EcoToJvmUncons.cpp).
     if (eco_input) {
-        // First: type descriptors to the dense table with compile-time ranks (CGEN_114; the jar has no per-unit
-        // caching, so ranks cost no locality), then stable type keys to type-table indices (CGEN_099), before
-        // every reader of type ids (eq$<id>, the type-table payload, eco.dbg; JVM_EQ_002, JVM_DBG_001) and before
-        // the rewrites below. A module holds one form or the other.
+        // Type ids become indices into the type table first, because the conversion reads them as such: in the names
+        // of the equality methods, in the type table it writes out and in `eco.dbg`. A step changes nothing in a
+        // module that does not use its form of type name, a descriptor or a key.
         if (mlir::failed(eco::lowerTypeDescsToTable(*module))) {
             report.errors.insert(report.errors.end(), diagnostics.begin(), diagnostics.end());
             return fail("type descriptor lowering failed for " + job.input);
@@ -249,7 +260,6 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         forwardTupleProjections(*module);
     }
     if (emit_eco) {
-        // The eco module as the conversion will see it (after the rewrites above).
         std::string text;
         llvm::raw_string_ostream os(text);
         module->print(os);
@@ -270,7 +280,6 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
     convertOptions.arm_budget = job.arm_budget;
     ConversionResult cr;
     if (emit_mlir) {
-        // The whole module, printed: no streaming.
         mlir::PassManager pm(&context);
         ConvertOptions opts = convertOptions;
         if (eco_input) {
@@ -296,16 +305,16 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         return true;
     }
 
-    // One class: its slot in the jar order, its result, and where its time went.
+    // What became of one class: the class file if `error` is empty, otherwise the reason there is none.
     struct ClassResult {
         std::optional<ir::EmittedClass> emitted;
         std::string error;
     };
-    std::mutex times_mutex;
+    std::mutex times_mutex; // Guards the three sums below while tasks run.
     double t_peep_stack = 0, t_verify = 0, t_emit = 0;
-    // The class tasks run on a pool of their own, not the context's: a task waiting on a nested
-    // parallel loop (the verifier's) may run other tasks of its pool meanwhile, which would nest
-    // whole classes inside each other. Without multithreading each class is processed at hand-off.
+    // The class tasks have a pool of their own, not the context's. A task that waits for a parallel loop may run other
+    // pending tasks of the loop's pool meanwhile, and if those were class tasks, whole classes would be nested inside
+    // each other. If the context has multithreading off, each class is processed during its hand-off.
     bool threaded = context.isMultithreadingEnabled();
     std::optional<llvm::StdThreadPool> class_pool;
     std::optional<llvm::ThreadPoolTaskGroup> tasks;
@@ -313,7 +322,8 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         class_pool.emplace(llvm::hardware_concurrency());
         tasks.emplace(*class_pool);
     }
-    std::deque<ClassResult> slots;     // Stable addresses for the workers.
+    std::deque<ClassResult> slots;     // A deque, because tasks hold references to earlier slots while it grows.
+    // Turns the detached class `op` into a class file in `res`, or sets the error there, and erases `op`.
     auto processClass = [&](mlir::Operation *op, ClassResult &res) {
         ir::ClassOp cls = mlir::cast<ir::ClassOp>(op);
         auto t0 = Clock::now();
@@ -323,9 +333,9 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         bool ok = mlir::succeeded(pm.run(cls));
         double d_pass = secs(t0);
         auto t1 = Clock::now();
-        // The class op, then each member on this thread: mlir::verify of the whole class would hand its
-        // isolated methods to the context's thread pool, which for the many small closure classes costs
-        // far more in scheduling than the verification itself.
+        // Verifies the class op and then its members one at a time. One call for the whole class would let MLIR spread
+        // the methods over the context's thread pool, which is not worth the scheduling for the many small closure
+        // classes. The class is in no module here, so its references to members of any class are not checked.
         auto verifyClass = [&]() {
             if (mlir::failed(mlir::verify(cls, /*verifyRecursively=*/false))) {
                 return false;
@@ -360,6 +370,7 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         t_verify += d_verify;
         t_emit += d_emit;
     };
+    // Takes the class `op` out of its module and has it processed, in a task if there is a pool.
     auto handOff = [&](mlir::Operation *op) {
         op->remove();
         ClassResult &res = slots.emplace_back();
@@ -386,6 +397,7 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
             return fail("the eco -> jvm conversion failed");
         }
     } else {
+        // Listed first, because a hand-off removes the class from the block.
         std::vector<mlir::Operation *> classes;
         for (mlir::Operation &op : module->getBody()->getOperations()) {
             classes.push_back(&op);

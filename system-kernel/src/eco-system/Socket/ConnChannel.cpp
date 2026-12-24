@@ -12,10 +12,10 @@ namespace Eco::System {
 
 namespace {
 
-// Returns the process-wide reactor that runs every `Conn` request.
+/// Returns the process-wide reactor, to which the faces submit their commands.
 IoReactor& reactor() { return IoReactor::instance(); }
 
-// Answers request `token` on channel `channelId` at once with an `op` result whose `err` is `ENOTSUP`.
+/// Answers request `token` of channel `channelId`, of kind `op`, with ENOTSUP, without involving the `Conn`.
 void postUnsupported(uint64_t channelId, uint64_t token, ChannelResult::Op op) {
     ChannelResult r;
     r.channelId = channelId;

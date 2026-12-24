@@ -1,22 +1,24 @@
 //===- CheckEcoClosureCaptures.cpp - Verify closure capture integrity -----===//
 //
-// A closure whose captures do not match the leading parameters of the function it names hands that function
-// values of the wrong type, so this pass checks invariant CGEN_CLOSURE_003 on the MLIR and fails on a violation.
+// A closure that `eco.papCreate` or `eco.papCreateGroup` makes from a `func.func` passes its captured values as that
+// function's first arguments when it is applied. If their types do not match the function's leading parameters, the
+// function can work on wrong values when the program runs. This pass finds the mismatch in the MLIR, where the
+// closure and the function can still be compared. `Passes.h` says what it checks and when it runs.
 //
-// A closure is built by `eco.papCreate`, or, for a group of mutually referring closures, by
-// `eco.papCreateGroup`. The function such an op names takes the captured values as its leading parameters, so
-// the pass makes three checks:
+// The pass looks at two of the ops that make closures. `eco.papCreate` makes one, and its captured values are its
+// operands. The function it names is the closure's evaluator. A `func.func` takes the captures as separate typed
+// parameters, followed by the remaining arguments; for a closure with captures the compiler names it with the suffix
+// `$cap`. An `llvm.func` may take one array of arguments instead, and the pass checks only a `func.func`.
+// `eco.papCreateGroup` makes several closures, called siblings, that may capture one another. The siblings do not
+// exist before the op runs, so a capture of one is listed in the op's `cross_edges` attribute and not among its
+// operands. This pass compares operands, so it does not see those captures. The ops `eco.make.closure` and
+// `eco.allocate_closure` are not checked, because the function they name must take one array of arguments, so its
+// parameters do not correspond to the captures.
 //
-// 1. For each `eco.papCreate`, `num_captured` is no larger than the named function's parameter count, and each
-//    captured operand's type equals the type of the parameter at the same position.
-// 2. For each `eco.papCreateGroup`, the same check is made per sibling against its `fast_evaluators` entry,
-//    using only that sibling's `capture_counts[i]` operands. A capture of another sibling of the group (a
-//    cross edge) is not an operand of the op, so it is not checked here.
-// 3. For each `func.func` whose name contains `_lambda_`, no operand of an op in its body is a value defined,
-//    or a block argument owned, outside that function.
-//
-// A closure op naming a symbol that is not a `func.func` in the module is accepted without a check. The whole check is
-// compiled only when `ECO_LOWERING_VALIDATION` is defined; otherwise the pass does nothing.
+// The check for values used from outside a function looks for the likely sign of a capture that the compiler forgot:
+// the body of a lambda refers directly to a value of the function around it. Lambdas are recognised by `_lambda_` in
+// their name. MLIR's verifier also rejects such a use, because `func.func` is isolated from above; the error here
+// names the lambda and suggests the cause, but it is seen only if the verifier has not already refused the module.
 //
 //===----------------------------------------------------------------------===//
 
@@ -35,9 +37,7 @@ using namespace eco;
 
 namespace {
 
-/**
- * The closure-capture check, as a module pass named `eco-check-closure-captures`.
- */
+/// The module pass that `createCheckEcoClosureCapturesPass` returns.
 struct CheckEcoClosureCapturesPass
     : public PassWrapper<CheckEcoClosureCapturesPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckEcoClosureCapturesPass)
@@ -51,14 +51,16 @@ struct CheckEcoClosureCapturesPass
                "no cross-function SSA references (CGEN_CLOSURE_003)";
     }
 
-    // Returns whether captures of types `capturedTypes`, with a count of `numCaptured`, fit the leading
-    // parameters of the function `funcSym` names in `module`.
-    //
-    // They fit when `numCaptured` is at most the parameter count and `capturedTypes[i]` equals parameter `i`'s
-    // type for every `i`. On a mismatch it emits one error on `op`, naming `context` as the kind of op, and
-    // returns false. It returns true without checking when `module` has no `func.func` of that name. The two
-    // counts are not compared with each other: `capturedTypes` must be no longer than the parameter list,
-    // which holds when its size equals `numCaptured`.
+    /// Returns whether captures of types `capturedTypes`, `numCaptured` in number, fit the leading parameters of the
+    /// function that `funcSym` names in `module`.
+    ///
+    /// They fit when the function has at least `numCaptured` parameters and each captured type equals the type of the
+    /// parameter at the same position. If they do not, the first misfit found is emitted as an error on `op`, which
+    /// must not be null; `context` says in the message what kind of closure it is. If `module` has no `func.func` of
+    /// that name, nothing is checked and the result is true.
+    ///
+    /// `capturedTypes` must have no more than `numCaptured` elements. The two are not compared, and with a longer list
+    /// the function could read past the end of the parameters.
     static bool checkCalleeShape(
             Operation *op,
             ModuleOp module,
@@ -68,7 +70,7 @@ struct CheckEcoClosureCapturesPass
             ArrayRef<Type> capturedTypes) {
         auto funcOp = module.lookupSymbol<func::FuncOp>(funcSym.getValue());
         if (!funcOp)
-            return true; // External/undeclared — UndefinedFunction pass handles this
+            return true;
 
         auto funcType = funcOp.getFunctionType();
         auto paramTypes = funcType.getInputs();
@@ -97,8 +99,8 @@ struct CheckEcoClosureCapturesPass
         return true;
     }
 
-    // Checks every closure op and every lambda function in the module, reporting each violation as an error
-    // and failing the pass if there was any. Does nothing unless `ECO_LOWERING_VALIDATION` is defined.
+    /// Goes on after a violation and fails the pass at the end, so that one run reports each closure that fails, once,
+    /// and each use of an outside value in a lambda.
     void runOnOperation() override {
 #ifndef ECO_LOWERING_VALIDATION
         return;
@@ -107,8 +109,6 @@ struct CheckEcoClosureCapturesPass
         bool hasErrors = false;
 
         module.walk([&](PapCreateOp createOp) {
-            // `function` names the evaluator (`$cap` for a capturing
-            // closure), which takes the captures as individual typed params.
             auto funcSym = createOp.getFunctionAttr();
 
             auto captured = createOp.getCaptured();
@@ -121,8 +121,8 @@ struct CheckEcoClosureCapturesPass
                 hasErrors = true;
         });
 
-        // A group's operands are each sibling's non-sibling captures in turn, `capture_counts[i]` of them,
-        // and they occupy the leading parameters of that sibling's function.
+        // The operands are the siblings' captures one sibling after another, `capture_counts[i]` for sibling `i`.
+        // `cursor` is where the current sibling's operands start.
         module.walk([&](PapCreateGroupOp groupOp) {
             auto functions = groupOp.getFunctions();
             auto fastEvals = groupOp.getFastEvaluators();
@@ -136,8 +136,8 @@ struct CheckEcoClosureCapturesPass
                 capturedTypes.reserve(cc);
                 for (int64_t j = 0; j < cc; ++j)
                     capturedTypes.push_back(operands[cursor + j].getType());
-                // Cross-edge captures follow at higher parameter indices and are not checked here; the op
-                // verifier checks their count.
+                // The parameters for captures of other siblings come after these `cc`. The op's verifier checks that
+                // the two kinds add up to `num_captured`.
                 if (!checkCalleeShape(groupOp, module,
                                       "eco.papCreateGroup sibling",
                                       funcSym, cc, capturedTypes))

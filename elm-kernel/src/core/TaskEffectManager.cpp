@@ -1,18 +1,21 @@
 //===- TaskEffectManager.cpp - Task effect manager implementation ----------===//
 //
-// elm/core's `Task.perform` and `Task.attempt` produce commands, and commands are carried out by an effect
-// manager. This file is the C++ effect manager for the `Task` home.
+// `Task.perform` and `Task.attempt` only describe work, as commands. This file is the effect manager that carries those
+// commands out: the set of functions, registered with `PlatformRuntime` under the name "Task", that is given a
+// program's Task commands and does what they ask.
 //
-// A Task command is `Perform task`: a Custom with constructor 0 whose field 0 is a Task whose result is a
-// message for the application. Carrying out the command means running `task |> andThen (sendToApp router)`
-// as a new scheduler process. The manager has no subscriptions and no state of its own; its state is the
-// Empty constant `[]`.
+// A Task command is elm/core's `Perform task`: a Custom with constructor 0, whose field 0 is a Task that, by its Elm
+// type, cannot fail and succeeds with a message for the program. To carry one out is to run
+// `task |> andThen (sendToApp router)` in a scheduler process of its own. The *router* is the value `PlatformRuntime`
+// gives a manager for reaching the program. This manager has no subscriptions and keeps nothing between calls, so its
+// state is the constant `[]`.
 //
-// Each manager function is an *evaluator*: the body of a closure, `void* (*)(void* args[])`, whose
-// `args` are the closure's captured values followed by its call arguments, each an encoded HPointer
-// word, except a message or a mapped value, which arrives in its own kind: the continuations below are made
-// with that parameter kind, so an Int, Float or Char is never boxed for them (PLAT_MSG_001). `eco_register_task_effect_manager` wraps them in closures and hands them to
-// `PlatformRuntime::registerManager`, which owns the meaning of each slot of `ManagerInfo`.
+// The manager's functions are Elm closures whose code is C++. The function a closure runs, its *evaluator*, takes one
+// array holding the closure's captured values followed by the arguments of the call. Here each entry is an encoded
+// `HPointer`, except a message or the value a mapped command's Task succeeds with. Those have the slot kind of the
+// parameter they are passed to, so that an Int, Float or Char arrives raw and does not have to be boxed. The caller
+// roots the entries that are `HPointer`s for the length of the call, so any entry may be read after a collection. A
+// copy of an `HPointer` entry must be rooted if it is used after one.
 //
 //===----------------------------------------------------------------------===//
 
@@ -36,7 +39,7 @@ namespace {
 // Effect Manager Closures
 // ============================================================================
 
-// Evaluates `init : Task Never State` with no arguments: returns a Task that succeeds with `[]`.
+/// Evaluates the manager's `init`, a closure of no arguments: returns a Task that succeeds with `[]`. May collect.
 static void* taskInitEvaluator(void* args[]) {
     (void)args;
     HPointer nilState = listNil();
@@ -44,9 +47,9 @@ static void* taskInitEvaluator(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
-// Evaluates `\value -> sendToApp router value`, with the router captured in `args[0]` and the value, a message,
-// in `args[1]` in the program's message kind (the closure's slot 1 has that kind). Passes the message to
-// `PlatformRuntime::sendToApp`, then returns a Task that succeeds with Unit.
+/// Evaluates `\msg -> sendToApp router msg`, with the router captured in `args[0]` and the message in `args[1]`, in the
+/// kind `PlatformRuntime::msgKind` gives. Sends the message with `PlatformRuntime::sendToApp` before it returns, and
+/// returns a Task that succeeds with `()`. May collect.
 static void* taskSendToAppEvaluator(void* args[]) {
     uint64_t routerEnc = reinterpret_cast<uint64_t>(args[0]);
 
@@ -60,15 +63,14 @@ static void* taskSendToAppEvaluator(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
-// Evaluates `onEffects : Router msg -> List (MyCmd msg) -> List (MySub msg) -> State -> Task Never State`
-// with the four call arguments in `args[0..3]`. For each command `Perform task` in the list, last first, spawns a
-// process running `task |> andThen (sendToApp router)`; the processes are enqueued, not run here. Last first
-// because Elm 0.19.1 hands a manager a batch's commands in reverse (its `_Platform_gatherEffects` conses them),
-// so `Cmd.batch [ perform a, perform b ]` runs b first there (PORT_005, test/elm/src/CmdBatchOrderTest.elm). A command
-// for which `resolve` returns null is skipped. Ignores the subscriptions and returns a Task that
-// succeeds with the state from `args[3]`.
-//
-// The state word is read from `args` after the allocations below, which may collect; it is not rooted.
+/// Evaluates `onEffects router cmds subs state`, with the four arguments in `args[0]` to `args[3]`: spawns a process
+/// for each command `Perform task` in the list, running `task |> andThen (sendToApp router)`, and returns a Task that
+/// succeeds with the state unchanged. May collect.
+///
+/// The processes are only queued here; the scheduler runs them later. They are queued last command first, because Elm
+/// 0.19.1 hands a manager the commands of a batch in reverse: `Cmd.batch [ perform a, perform b ]` starts `b` first.
+/// `PlatformRuntime` hands them over in their written order, so the reversal is made here. The subscriptions are
+/// ignored.
 static void* taskOnEffectsEvaluator(void* args[]) {
     uint64_t routerEnc = reinterpret_cast<uint64_t>(args[0]);
     uint64_t cmdsEnc = reinterpret_cast<uint64_t>(args[1]);
@@ -76,20 +78,18 @@ static void* taskOnEffectsEvaluator(void* args[]) {
     HPointer router = Export::decode(routerEnc);
     HPointer cmds = Export::decode(cmdsEnc);
 
-    // Rooted before allocClosure, which may collect: otherwise closureCapture would store a stale router
-    // and the walk below would start from a stale list.
+    // Rooted before allocClosure, which may collect: otherwise closureCapture would store a stale router and the walk
+    // below would start from a stale list.
     Elm::StackRootGuard argGuard(&router, &cmds);
 
-    // Two slots: the captured router, then the value the Task succeeds with, a message in the program's message
-    // kind, so a raw Int, Float or Char message is passed raw (PLAT_MSG_001).
+    // Slot 0 is the captured router. Slot 1 is the message, whose kind must be the one taskSendToAppEvaluator reads.
     HPointer sendToAppCl = allocClosure(taskSendToAppEvaluator, 2);
     void* clPtr = Allocator::resolveFast(sendToAppCl);
     closureCapture(clPtr, boxed(router), true);
     setClosureParamKind(clPtr, 1, PlatformRuntime::instance().msgKind());
 
-    // The commands are gathered first, into rooted slots, so that they can be spawned last first. The walk
-    // does not allocate. `taskAndThen` and `rawSpawn` allocate and may collect; `sendToAppCl` and the slots
-    // are rooted, so each command is read afresh from its slot.
+    // The commands are copied into rooted slots so that they can be taken last first. The walk does not allocate on the
+    // Elm heap. taskAndThen and rawSpawn may collect, so each command is read afresh from its slot.
     {
         Elm::StackRootGuard guard(&sendToAppCl);
         Elm::alloc::RootedSlots commands;
@@ -119,18 +119,19 @@ static void* taskOnEffectsEvaluator(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
-// Evaluates `onSelfMsg : Router msg -> selfMsg -> State -> Task Never State` with the call arguments in
-// `args[0..2]`: ignores the message and returns a Task that succeeds with the state from `args[2]`.
+/// Evaluates `onSelfMsg router msg state`, with the arguments in `args[0]` to `args[2]`: ignores the message and
+/// returns a Task that succeeds with the state unchanged. May collect. Nothing in this file sends the manager a
+/// message.
 static void* taskOnSelfMsgEvaluator(void* args[]) {
     uint64_t stateEnc = reinterpret_cast<uint64_t>(args[2]);
     HPointer task = Scheduler::instance().taskSucceed(Export::decode(stateEnc));
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
-// Evaluates `\v -> Task.succeed (f v)`, the continuation `taskCmdMapEvaluator` chains onto a command's
-// Task, with `f` captured in `args[0]` and `v` in `args[1]`, in `f`'s parameter kind (the closure's slot 1 has
-// that kind). Calls `f` with `v` in its own kind and returns a Task that succeeds with the result, raw when it is
-// an Int, Float or Char, so neither the inner message nor the mapped one is boxed.
+/// Evaluates `\v -> Task.succeed (f v)`, with `f` captured in `args[0]` and `v` in `args[1]`, in the kind of `f`'s
+/// parameter. The Task it returns holds the result in the kind `f` gave it. May collect.
+///
+/// This is what `taskCmdMapEvaluator` chains onto a command's Task.
 static void* taskMapContinuationEvaluator(void* args[]) {
     HPointer mapper = Export::decode(reinterpret_cast<uint64_t>(args[0]));
     const KSlot value = argSlot(args[1], nextParamKind(mapper));
@@ -141,9 +142,8 @@ static void* taskMapContinuationEvaluator(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
-// Evaluates `cmdMap : (a -> b) -> MyCmd a -> MyCmd b` with the function in `args[0]` and the command in
-// `args[1]`: given `Perform task`, returns a new `Perform (Task.map f task)`. A command for which
-// `resolve` returns null is returned unchanged.
+/// Evaluates `cmdMap f cmd`, with the function in `args[0]` and the command `Perform task` in `args[1]`: returns the
+/// new command `Perform (Task.map f task)`. `f` is not called until the Task runs. May collect.
 static void* taskCmdMapEvaluator(void* args[]) {
     uint64_t cmdEnc = reinterpret_cast<uint64_t>(args[1]);
 
@@ -157,7 +157,7 @@ static void* taskCmdMapEvaluator(void* args[]) {
 
     Custom* cmd = static_cast<Custom*>(cmdPtr);
     innerTask = cmd->values[0].p;
-    // `cmd`/`cmdPtr` are stale-on-GC from here; do not re-use them.
+    // `cmd` and `cmdPtr` are stale once anything below collects.
 
     const uint8_t valueKind = nextParamKind(mapper);
     HPointer continuation = allocClosure(taskMapContinuationEvaluator, 2);
@@ -173,7 +173,7 @@ static void* taskCmdMapEvaluator(void* args[]) {
 
     std::vector<Unboxable> values(1);
     values[0].p = mappedTask;
-    HPointer newCmd = custom(0, values, 0);  // tag 0 = Perform
+    HPointer newCmd = custom(0, values, 0);  // Constructor 0 is `Perform`.
     return reinterpret_cast<void*>(Export::encode(newCmd));
 }
 
@@ -185,8 +185,8 @@ static void* taskCmdMapEvaluator(void* args[]) {
 
 extern "C" {
 
-// The four closures have no captures; their arities are the evaluators' argument counts. Each stays rooted
-// across the later allocClosure calls, any of which may collect.
+// None of the closures has a captured value, so each one's arity is the number of arguments its evaluator takes. The
+// first three must be rooted because a later allocClosure call may collect.
 void eco_register_task_effect_manager() {
     HPointer initCl = allocClosure(taskInitEvaluator, 0);
     Elm::StackRootGuard initRoot(&initCl);

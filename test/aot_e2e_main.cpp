@@ -1,63 +1,92 @@
-// aot_e2e_main.cpp — AOT E2E test runner, and the eco-run gate.
+// The runner that runs the Elm end-to-end tests outside the JIT test host: as native executables, or under
+// `eco-run`.
 //
-// For each Elm test source of the AOT corpus the runner obtains the program's MLIR, then runs it
-// with one of two engines (--engine=):
+// The JIT end-to-end suite (the `test` binary) runs the same Elm programs inside a test host. That shows neither
+// that a program works when it is compiled ahead of time and linked into an executable of its own, nor that it
+// works under `eco-run`, the program that runs a program's MLIR through the JIT. This runner covers both.
 //
-//   aot      (default) lower the MLIR to a native ELF with eco-boot-native, run it, and verify its
-//            output against the test's `-- CHECK:` / `-- CHECK-NOT:` patterns and `-- EXIT:`.
-//            run-aot-e2e uses it.
-//   eco-run  run `eco-run <opt> --program-name=<P> --ready-file=<R> [forwarded] <mlir>` instead of
-//            lowering and linking (plans/eco-run-jit-10-parity-gate.md); the same oracle. The ready
-//            file tells eco-run's own failures (exit 125, before or after the guest's main) from a
-//            program that exits 125 (Design 3). run-jit-run-e2e uses it. eco-run is judged by
-//            the test's own checks only, never against the native executable (the user's
-//            ruling of 2026-12-22 removed the parity engine).
+// A test is an Elm source file, `test/<pkg>/src/<stem>.elm`, whose comments hold directives: lines such as
+// `-- CHECK: <pattern>` that say what the program must print and how it must be run. `CheckPatterns.hpp`
+// describes those that this runner acts on, apart from `-- SKIP-AOT:`, for which see `skip_aot_reason`. For each test
+// the runner gets the program's MLIR, runs the program with one of two engines, and judges the run by the directives.
+// A run is never compared with a run of the other engine.
 //
-// The MLIR comes from (--mlir-from=):
-//   compile  (default) Stage 3's eco-boot-2-runner.js (the kernel-IO, fixed-point-verified JS
-//            compiler) compiles the test into the engine's tree.
-//   jit      the file the JIT E2E suite (build/test/test) wrote with Stage 1,
-//            ${BUILD_DIR}/test/<pkg>/eco-stuff/mlir/<stem>.mlir; eco-run only. No
-//            Stage 3 is needed. run-jit-run-e2e-quick uses it.
+// The engine (`--engine=`) is one of:
 //
-// A test that declares ports `echoOut` and `echoIn` talks to the harness through
-// them, which a standalone executable cannot: it is lowered to a shared library
-// (`<name>.so`) instead and run by aot-port-host (aot_port_host.cpp), which gives it
-// the JIT harness's port echo through the embedding API. eco-run has no port host:
-// the eco-run engine skips such a test.
+//   aot      The default. `eco-boot-native` lowers the MLIR to an executable, which is then run. A test that talks
+//            to the harness through ports, or takes the flags of a stress program, needs a host, which an
+//            executable does not have. It is lowered to a shared library instead, and `aot-port-host` runs it.
+//   eco-run  `eco-run <-O2 or -O0> --program-name=<P> --ready-file=<R> [forwarded flags] <mlir>` runs the MLIR.
+//            There is no port host here, so a test that needs one is skipped.
 //
-// A test with a `-- SKIP-AOT: <reason>` line is listed as skipped and not run
-// (see skip_aot_reason), as is a `-- LINUX-ONLY: <reason>` test on another host
-// (eco_test::hostSkipReason).
+// The MLIR (`--mlir-from=`) comes from one of:
 //
-// Output trees, separate from the JIT E2E suite's ${BUILD_DIR}/test/<pkg>/:
-//   aot                ${BUILD_DIR}/test/aot-e2e/<pkg>/{eco-stuff,aot-bin,run-out}
-//   eco-run            ${BUILD_DIR}/test/eco-run-e2e/<pkg>/{eco-stuff,aot-bin,run-out}
-//   --mlir-from=jit    ${BUILD_DIR}/test/eco-run-quick/<pkg>/{aot-bin,run-out}
-// Each tree gets results-<engine>[-dev][-<tag>].tsv, and results-last.tsv when no --filter was
-// given: one line per test, `<pkg>/<stem> TAB <verdict> TAB <native> TAB <eco-run> TAB <reason>`.
+//   compile  The default. The Stage 3 compiler, which is the Elm compiler compiled to JavaScript with eco's own
+//            kernel IO, compiles the test through `eco-boot-2-runner.js`.
+//   jit      The file that the JIT end-to-end suite wrote for the same test, in
+//            `${BUILD_DIR}/test/<pkg>/eco-stuff/mlir/`. Only the eco-run engine takes it. Stage 3 is not needed.
+//
+// How a run is judged:
+//
+//   - A run that a signal ended fails.
+//   - An exit status other than the one in `-- EXIT: <n>` fails. Without that directive the status is not looked
+//     at. (In the eco-system suite of the JIT harness, a missing `-- EXIT:` means 0.)
+//   - Every `-- CHECK:` pattern must be found in the combined stdout and stderr, in any order, and no
+//     `-- CHECK-NOT:` pattern may be. A test with no pattern passes.
+//   - `-- XFAIL-NATIVE:` turns a failure of these checks into a pass, and a pass into a failure. It does not apply
+//     to a failed compile or lowering.
+//   - `eco-run` can itself fail, with status 125, which a program may also return. The ready file, which `eco-run`
+//     writes just before the program's `main` and rewrites if it fails later, tells the two apart.
+//   - `--require-hot` adds a check of the unit log that `eco-run` writes, for signs of tier-1 code, which is the
+//     optimised code that `eco-run` puts in place while a program runs. See `run_eco_run` and `require_hot_check`.
+//
+// Some tests are listed as skipped and not run: see `TestCase::skip_reason` and `jit_suite_mlir`.
+//
+// Files are written below a tree for each use, apart from the JIT suite's `${BUILD_DIR}/test/<pkg>/`:
+//
+//   aot                          ${BUILD_DIR}/test/aot-e2e/<pkg>/{eco-stuff,aot-bin,run-out}
+//   eco-run                      ${BUILD_DIR}/test/eco-run-e2e/<pkg>/{eco-stuff,aot-bin,run-out}
+//   eco-run, --mlir-from=jit     ${BUILD_DIR}/test/eco-run-quick/<pkg>/{aot-bin,run-out}
+//
+// Configuring the build puts each package's `elm.json` and a link to its `src` into the first two trees. A compile
+// needs both.
+//
+// The results go to `results-<engine>[-dev][-<tag>].tsv` in the tree, and are copied to `results-last.tsv` when no
+// `--filter` was given, even if `--list-file` chose the tests. Each line is
+// `<pkg>/<stem> TAB <verdict> TAB <native status> TAB <eco-run status> TAB <reason>`.
+//
+// The exit status is 0 if no test failed, even if every matching test was skipped, and 1 if a test failed or none
+// matched. With `--list` no test is run, and the status is 0 even if none matched. It is 2 for a bad option value other
+// than a number of jobs, a tool missing when tests are to be run, an unreadable list file, or a tree that another
+// eco-run run holds. An argument that is not recognised prints the help and, on its own, exits with 0 without running
+// anything.
 //
 // Environment:
-//   AOT_E2E_JOBS                   concurrent tests (default: cores, capped at 16; eco-run: at
-//                                  most 8)
-//   ECO_E2E_DEV_MODE               dev mode: compile without --optimize, lower and run at -O0
-//   ECO_AOT_EXTRA_FLAGS            extra eco-boot-native flags (blank-split)
-//   ECO_AOT_PACKAGES               replaces the package list (blank-split)
-//   ECO_RUN                        the eco-run binary (replaces --eco-run=)
-//   ECO_RUN_EXTRA_FLAGS            flags appended to every eco-run command (blank-split, no quoting)
-//   ECO_RUN_E2E_TAG                names the results file (as --tag=)
-//   ECO_RUN_E2E_REQUIRE_HOT=1      as --require-hot: each eco-run child writes a unit log and a
-//                                  program that ran no tier-1 code fails (the tier legs)
-//   ECO_RUN_E2E_TIMEOUT_SECONDS    timeout of each eco-run run (default 600)
-//   ECO_TEST_TIMES=1               each result line shows the step times
-// ECO_RUN_REPORT_LOWERING is removed in the eco-run engine: the gate checks output;
-// ECO_RUN_CRASH_REPORT is set to 0 there (sub-plan 15). Every other variable, ECO_JIT_*,
-// ECO_RUN_*, heap and GC settings, reaches each child unchanged.
+//   AOT_E2E_JOBS                   The number of tests run at once, at most 16. It replaces `--jobs`. The default
+//                                  is the number of cores, and at most 8 for the eco-run engine.
+//   ECO_E2E_DEV_MODE               Dev mode: compile without `--optimize`, and lower and run at -O0.
+//   ECO_AOT_EXTRA_FLAGS            More flags for `eco-boot-native`, separated by blanks.
+//   ECO_AOT_PACKAGES               The packages to test, separated by blanks, in place of the built-in list.
+//   ECO_RUN                        The `eco-run` binary. It replaces `--eco-run=`.
+//   ECO_RUN_EXTRA_FLAGS            Flags added to every `eco-run` command after those of `--eco-run-flag=`,
+//                                  separated by blanks. There is no quoting.
+//   ECO_RUN_E2E_TAG                As `--tag=`, which wins if both are given. Read for the eco-run engine only.
+//   ECO_RUN_E2E_REQUIRE_HOT=1      As `--require-hot`.
+//   ECO_RUN_E2E_TIMEOUT_SECONDS    The time limit of one `eco-run` run, 600 by default. The compiler, the lowering
+//                                  and native programs have no limit.
+//   ECO_TEST_TIMES=1               Each PASS and FAIL line shows how long the test's steps took.
 //
-// Prerequisites (CMake handles via DEPENDS):
-//   - test/aot-e2e/<pkg>/ and test/eco-run-e2e/<pkg>/ shadow trees (configure-time scaffold)
-//   - build/compiler/build-kernel/bin/eco-boot-2.js + runner (Stage 3; --mlir-from=compile)
-//   - build/runtime/src/codegen/eco-boot-native (aot), eco-run (eco-run)
+// For the eco-run engine, `ECO_RUN_REPORT_LOWERING` is removed from the environment and `ECO_RUN_CRASH_REPORT` is
+// set to 0, because both change what `eco-run` prints. Child processes inherit the rest of the environment, with the
+// test server's variables (`TestServerConfig.hpp`) added.
+//
+// `--self-test` runs the runner's own cases and needs no toolchain. See `self_test`.
+//
+// Among what is not tested: stress programs, unless `ECO_AOT_PACKAGES` names `stress-elm`, and with the eco-run engine
+// those that need a port host even then; tests that the compiler must reject; and the MLIR itself, since
+// `-- CHECK-MLIR:` lines are not read here.
+//
+// The runner needs a POSIX system, and is not built on Windows.
 
 #include "CheckPatterns.hpp"
 #include "ChildStdin.hpp"
@@ -99,69 +128,81 @@ namespace fs = std::filesystem;
 
 extern char** environ;
 
+/// The root of the source tree. The build defines it, and this value is only a fallback.
 #ifndef REPO_ROOT
 #define REPO_ROOT "/work"
 #endif
 
+/// The root of the build tree. The build defines it, and this value is only a fallback.
 #ifndef BUILD_DIR
 #define BUILD_DIR "/work/build"
 #endif
 
 namespace {
 
-// ----------------------------------------------------------------------------
-// Tiny terminal colour helper.
-// ----------------------------------------------------------------------------
-
+/// The terminal escape sequences for coloured output, or empty strings when colour is off.
+///
+/// The returned strings are literals, which stay valid for the whole run.
 struct Color {
     bool enabled;
+    /// Returns the sequence that starts red text.
     const char* red()    const { return enabled ? "\033[31m" : ""; }
+    /// Returns the sequence that starts green text.
     const char* green()  const { return enabled ? "\033[32m" : ""; }
+    /// Returns the sequence that starts yellow text.
     const char* yellow() const { return enabled ? "\033[33m" : ""; }
+    /// Returns the sequence that starts cyan text.
     const char* cyan()   const { return enabled ? "\033[36m" : ""; }
+    /// Returns the sequence that starts grey text.
     const char* dim()    const { return enabled ? "\033[90m" : ""; }
+    /// Returns the sequence that starts bold text.
     const char* bold()   const { return enabled ? "\033[1m"  : ""; }
+    /// Returns the sequence that ends all colours and styles.
     const char* reset()  const { return enabled ? "\033[0m"  : ""; }
 };
 
+/// The colours of all messages. They are on if stdout is a terminal, also for what goes to stderr.
 Color g_color{ static_cast<bool>(isatty(fileno(stdout))) };
 
-// ----------------------------------------------------------------------------
-// Toolchain paths.
-// ----------------------------------------------------------------------------
-
+/// The script that runs the Stage 3 compiler under node.
 const char* ECO_BOOT_2_RUNNER = BUILD_DIR "/compiler/build-kernel/bin/eco-boot-2-runner.js";
+/// The program that lowers MLIR to an executable or a shared library.
 const char* ECO_BOOT_NATIVE   = BUILD_DIR "/runtime/src/codegen/eco-boot-native";
+/// The source of the package `eco/kernel`, given to the compiler as a local package.
 const char* ECO_KERNEL_DIR    = REPO_ROOT "/eco-kernel";
+/// The source of the package `eco/system`.
 const char* ECO_SYSTEM_DIR    = REPO_ROOT "/system-kernel";
+/// The source of the package `eco/experimental`.
 const char* ECO_EXPERIMENTAL_DIR = REPO_ROOT "/experimental-kernel";
+/// The source of the package `eco/test`.
 const char* ECO_TEST_PACKAGE_DIR = REPO_ROOT "/eco-test/package";
+/// The program that runs a test's shared library and answers its ports. The build defines the path.
 const char* ECO_AOT_PORT_HOST = AOT_PORT_HOST;
 
-// ----------------------------------------------------------------------------
-// Engines, MLIR sources and the command line (plans/eco-run-jit-10-parity-gate.md, Design 1-2a).
-// ----------------------------------------------------------------------------
-
+/// What runs the tests: native code compiled ahead of time, or `eco-run`.
 enum class Engine { Aot, EcoRun };
+/// Where the tests' MLIR comes from: the Stage 3 compiler, or the files that the JIT end-to-end suite wrote.
 enum class MlirFrom { Compile, Jit };
 
+/// The runner's options, from the command line and the environment.
 struct Args {
-    std::string filter;
-    int jobs = 0;  // 0 = not set; resolved in parse_args
-    bool help = false;
+    std::string filter;            ///< Text that a display name must contain. Empty selects every test.
+    int jobs = 0;                  ///< Tests run at once. `parse_args` returns a number from 1 to 16.
+    bool help = false;             ///< `--help` was given, or an argument that is not recognised.
     bool list = false;
-    bool bad = false;              // a usage error: exit 2
+    bool bad = false;              ///< An option has a bad value: exit with 2.
     Engine engine = Engine::Aot;
     MlirFrom mlirFrom = MlirFrom::Compile;
-    std::string ecoRunFlag;        // --eco-run=<path>
-    std::string ecoRun;            // the eco-run in use: ECO_RUN, else --eco-run (absolute)
-    bool ecoRunFromEnv = false;    // ECO_RUN chose it
-    std::vector<std::string> ecoRunFlags;   // --eco-run-flag values, then ECO_RUN_EXTRA_FLAGS words
-    std::string listFile;
-    bool requireHot = false;       // --require-hot / ECO_RUN_E2E_REQUIRE_HOT=1
-    std::string tag;
+    std::string ecoRunFlag;        ///< The value of `--eco-run=`.
+    std::string ecoRun;            ///< The absolute path of the `eco-run` in use. Empty for the aot engine.
+    bool ecoRunFromEnv = false;    ///< Whether `ECO_RUN` gave that path.
+    std::vector<std::string> ecoRunFlags;   ///< From `--eco-run-flag=`, then from `ECO_RUN_EXTRA_FLAGS`.
+    std::string listFile;          ///< A file that names the tests to run. Empty if not given.
+    bool requireHot = false;       ///< Also apply `require_hot_check`, as `run_eco_run` describes.
+    std::string tag;               ///< Added to the name of the results file, unless empty.
 };
 
+/// Returns the name of `e`, as `--engine=` takes it. The string is a literal.
 const char* engine_name(Engine e) {
     switch (e) {
         case Engine::Aot: return "aot";
@@ -170,19 +211,20 @@ const char* engine_name(Engine e) {
     return "?";
 }
 
-// The tree the engine writes into (Design 1): test/aot-e2e/ for aot (unchanged),
-// test/eco-run-quick/ with JIT-suite MLIR, else test/eco-run-e2e/.
+/// Returns the directory that this run writes below, with a `/` at its end.
 std::string tree_root(const Args& a) {
     if (a.engine == Engine::Aot) return BUILD_DIR "/test/aot-e2e/";
     if (a.mlirFrom == MlirFrom::Jit) return BUILD_DIR "/test/eco-run-quick/";
     return BUILD_DIR "/test/eco-run-e2e/";
 }
 
+/// Returns whether `path` is a regular file, or a link to one, that this process may execute.
 bool is_executable_file(const std::string& path) {
     struct stat st {};
     return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(path.c_str(), X_OK) == 0;
 }
 
+/// Returns whether the tools that the run needs directly exist, after printing each missing one on stderr.
 bool preflight(const Args& a) {
     bool ok = true;
     auto check = [&](const char* path) {
@@ -209,45 +251,46 @@ bool preflight(const Args& a) {
     return ok;
 }
 
-// ----------------------------------------------------------------------------
-// In-process HTTP server for the elm-http, eco-kernel/HttpGetArchive and
-// eco-system Http.Stream tests.
-//
-// Mirrors the JIT runner: start the singleton TestHttpServer in this process
-// and publish its URLs in the environment (TestServerConfig.hpp). Every AOT
-// executable is spawned with this environment, and each package's checked-in
-// `TestServerConfig` module reads the URLs at run time, so nothing is
-// regenerated or recompiled per run.
-//
-// Without this step, every HTTP test in Gate B would surface as
-// `err: "NetworkError"` from libcurl failing to connect.
-// ----------------------------------------------------------------------------
+/// Starts the test HTTP server in this process and publishes its URLs in the environment, as
+/// `TestServerConfig::prepare` describes.
+///
+/// It must be called before the programs are started, because they get the URLs by inheriting the environment. The
+/// tests that make HTTP requests read them there at run time.
 void prepare_http_server() {
     TestServerConfig::prepare();
 }
 
-// ----------------------------------------------------------------------------
-// Per-test descriptor.
-// ----------------------------------------------------------------------------
-
+/// One test: its source, where its files go, and those of its directives that are read when it is found.
 struct TestCase {
-    std::string package_name;  // e.g. "elm"
-    std::string stem;          // e.g. "AddTest"
-    std::string elm_file;      // absolute path to source .elm
-    std::string aot_shadow;    // absolute path to the engine's shadow dir (cwd for compile and run)
-    std::string display_name;  // "<pkg>/<stem>"
-    std::string skip_reason;   // non-empty: "SKIP-AOT: <why>" / "LINUX-ONLY: <why>", not run
-    std::optional<std::string> xfail_reason;  // `-- XFAIL-NATIVE: <why>` (CheckPatterns.hpp)
-    bool port_host = false;    // needs aot-port-host (needs_port_host)
-    std::optional<std::string> level_dependent;   // `-- LEVEL-DEPENDENT: <why>`
-    std::string directive_error;      // a malformed LEVEL-DEPENDENT line: a FAIL that never XFAILs
+    std::string package_name;  ///< The directory below `test/`, such as "elm".
+    std::string stem;          ///< The source file's name without `.elm`.
+    std::string elm_file;      ///< The absolute path of the source file.
+    /// The package's directory in the engine's tree. It is the working directory of the compile, the lowering and
+    /// the run, so tests of one package share it.
+    std::string aot_shadow;
+    std::string display_name;  ///< `<package_name>/<stem>`.
+    /// Why the test is listed and not run, or empty. It starts with the kind of reason:
+    ///
+    /// - `SKIP-AOT:` The source has that directive.
+    /// - `LINUX-ONLY:` or `JS-ONLY:` The source has that directive, and `eco_test::hostSkipReason` applies it here.
+    /// - `COMPILE-ERROR:` The compiler must reject the program, which this runner does not check.
+    /// - `PORT-HOST:` The test needs a port host, and the engine is eco-run.
+    /// - `LEVEL-DEPENDENT:` The source has that directive, the engine is eco-run, and its flags do not compile
+    ///   everything at the native level. See `eco_run_at_native_level`.
+    std::string skip_reason;
+    std::optional<std::string> xfail_reason;  ///< From `-- XFAIL-NATIVE:`. Absent: must pass.
+    bool port_host = false;    ///< Whether the test needs `aot-port-host`.
+    std::optional<std::string> level_dependent;   ///< From `-- LEVEL-DEPENDENT:`, if present.
+    /// What is wrong with the `-- LEVEL-DEPENDENT:` lines, or empty. The test then fails, unless it is
+    /// skipped, whatever `xfail_reason` says.
+    std::string directive_error;
 };
 
-// Packages contributing E2E test sources. Matches the JIT runner's
-// ELM_TEST_PACKAGES minus `stress-elm` (those are large, long-running, and
-// covered by the separate `stress-test` binary) and `elm-compile-errors` (compile-only
-// tests, run by the JIT harness). ECO_AOT_PACKAGES, a space-separated list,
-// replaces it (e.g. ECO_AOT_PACKAGES=stress-elm runs the stress programs AOT).
+/// Returns the packages whose tests are run: those in `ECO_AOT_PACKAGES` if it is set, else the built-in list.
+///
+/// Among the packages that the built-in list leaves out are `stress-elm`, whose programs run long and have a harness of
+/// their own (`stress-test`), and `elm-compile-errors`, whose tests are programs that the compiler must reject. The
+/// variable is read at the first call. The reference is valid until the process exits.
 const std::vector<std::string>& aot_test_packages() {
     static const std::vector<std::string> pkgs = [] {
         if (const char* env = std::getenv("ECO_AOT_PACKAGES")) {
@@ -268,10 +311,12 @@ const std::vector<std::string>& aot_test_packages() {
     return pkgs;
 }
 
-// A runnable test file declares a top-level `main`. Library/helper modules
-// imported by tests have no `main` and must be skipped — otherwise the Elm
-// compiler reports "NO MAIN" as a spurious test failure. Mirrors
-// ElmE2ETestBase::hasTopLevelMain.
+/// Returns whether a line of `elm_file` starts with `main` followed by a blank, a tab, `:` or `=`. Returns false if
+/// the file cannot be read.
+///
+/// The modules that tests import have no `main`, and compiling one as a program would be reported as an error. The
+/// JIT harness's `hasTopLevelMain` also accepts a file with a `-- COMPILE-ERROR:` line and no `main`. Such a file is
+/// not a test here, not even a skipped one.
 bool has_top_level_main(const fs::path& elm_file) {
     std::ifstream f(elm_file);
     if (!f) return false;
@@ -286,13 +331,11 @@ bool has_top_level_main(const fs::path& elm_file) {
     return false;
 }
 
-// A `-- SKIP-AOT: <reason>` line in a test's source excludes it from this
-// suite only (the JIT E2E suite still runs it). Used for tests that need a
-// host the standalone AOT executable does not have: `-- FLAGS:` JSON and the
-// echo port bounce are installed in-process by the JIT harness
-// (ElmE2ETestBase.hpp), and eco_entry.cpp offers neither. Returns the reason,
-// or "" when the directive is absent. The marker must start a line so prose
-// mentioning it is not picked up.
+/// Returns the reason in the first `-- SKIP-AOT: <reason>` line of `elm_file`, "no reason given" if the line has
+/// none, or "" if there is no such line or the file cannot be read. The directive must start its line.
+///
+/// It is for a test that needs something this runner does not have, such as `-- FLAGS:` JSON for the program. Both
+/// engines skip the test, and the JIT suite still runs it.
 std::string skip_aot_reason(const fs::path& elm_file) {
     std::ifstream f(elm_file);
     if (!f) return std::string();
@@ -310,9 +353,11 @@ std::string skip_aot_reason(const fs::path& elm_file) {
 }
 
 
-// Whether the test declares both ports of the harness's echo, `echoOut` and
-// `echoIn`, or the emit harness's `emitOut` and `emitIn`, so that it needs a port
-// host (aot-port-host) to run.
+/// Returns whether the source `src` declares ports that a harness must answer.
+///
+/// Those are either pair of an outgoing and an incoming port of an echo (`echoOut` and `echoIn`, `directOut` and
+/// `directIn`), the pair `emitOut` and `emitIn`, or any one of `sealNamed`, `sealNamedStale` and `lendOut`. A
+/// declaration counts only if `port` starts its line and one blank follows each word.
 bool uses_port_echo(const std::string& src) {
     auto declares = [&](const std::string& port) {
         const std::string decl = "port " + port + " ";
@@ -325,19 +370,19 @@ bool uses_port_echo(const std::string& src) {
            declares("lendOut");
 }
 
-// Whether the test is a stress program (`Program StressFlags ...`, test/stress-elm),
-// which needs its flags and so a port host to pass them.
+/// Returns whether the source `src` contains the text `Program StressFlags `, as a stress program's type does. Such a
+/// program is given its flags by `aot-port-host`.
 bool uses_stress_flags(const std::string& src) {
     return src.find("Program StressFlags ") != std::string::npos;
 }
 
-// Whether the test is lowered to a shared library and run by aot-port-host.
+/// Returns whether the test with the source `src` needs `aot-port-host`, so that it is lowered to a shared library.
 bool needs_port_host(const std::string& src) {
     return uses_port_echo(src) || uses_stress_flags(src);
 }
 
-// The flags a stress program gets: stress-test's defaults (test/stress-elm/main.cpp),
-// with startMs now, as ElmE2EParallelTestSuite refreshes it per run.
+/// Returns the flags for a stress program as JSON: the defaults of `stress-test`, with the current time, in
+/// milliseconds since the Unix epoch, as `startMs`.
 std::string stress_flags_json() {
     const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -345,11 +390,15 @@ std::string stress_flags_json() {
            ",\"timeoutMs\":0,\"verbose\":false}";
 }
 
-// Whether an eco-run started with `flags` after the runner's own `-O2` compiles every unit at
-// the native level: the last of `-O<n>` and `--optimize` decides the level (as eco-run reads
-// them), `-O2` never tiers, and `--optimize` is `-O2` for every unit only with tiering off
-// (`--tier=off`, or `tierEnv` = ECO_RUN_TIER's value "off" when no `--tier` flag is given). A
-// `-- LEVEL-DEPENDENT:` test runs only then.
+/// Returns whether `eco-run`, given `-O2` and then `flags`, compiles every unit at -O2 from the start, which is the
+/// level native code has. A `-- LEVEL-DEPENDENT:` test is run only then.
+///
+/// `tierEnv` is the value of `ECO_RUN_TIER`, or empty. As in `eco-run`, the last of `-O<n>` and `--optimize` decides
+/// the level. -O2 never tiers. `--optimize` starts at -O0 and moves up, unless tiering is off. Only `--tier=off`, or
+/// "off" in `tierEnv` when there is no `--tier=` flag, counts as off here. `eco-run` also turns tiering off for other
+/// reasons, such as `--eager`, and the result is then false although all code is at -O2.
+///
+/// In dev mode the runner passes `-O0` and not `-O2` before `flags`, which this does not take into account.
 bool eco_run_at_native_level(const std::vector<std::string>& flags, const std::string& tierEnv) {
     int level = 2;
     bool optimize = false;
@@ -367,6 +416,10 @@ bool eco_run_at_native_level(const std::vector<std::string>& flags, const std::s
     return optimize ? tier == "off" : level == 2;
 }
 
+/// Returns the tests of all packages, sorted by display name, with the skipped ones included.
+///
+/// A test is a file directly in `test/<pkg>/src` that has a top-level `main` and whose name ends in `Test.elm`, or in
+/// `stress-elm` any `.elm` file with a `main`. A package without that directory is passed over silently.
 std::vector<TestCase> discover_all(const Args& args) {
     std::vector<TestCase> cases;
     const std::string root = tree_root(args);
@@ -379,8 +432,6 @@ std::vector<TestCase> discover_all(const Args& args) {
             const fs::path& p = ent.path();
             if (p.extension() != ".elm") continue;
             const std::string stem = p.stem().string();
-            // Accept only *Test.elm sources (matches the JIT E2E convention), except in
-            // stress-elm, whose programs the stress harness takes by `main` alone.
             if (pkg != "stress-elm" && (stem.size() < 4 || stem.rfind("Test") != stem.size() - 4))
                 continue;
             if (!has_top_level_main(p)) continue;
@@ -398,7 +449,6 @@ std::vector<TestCase> discover_all(const Args& args) {
                 std::ifstream in(p);
                 std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
                 if (auto why = eco_test::hostSkipReason(src)) tc.skip_reason = *why;
-                // A compile-error test is a check of the front end, which the JIT suite runs.
                 if (eco_test::compileErrorDirective(src)) tc.skip_reason = "COMPILE-ERROR: JIT suite only";
                 tc.xfail_reason = eco_test::xfailNativeReason(src);
                 tc.port_host = needs_port_host(src);
@@ -426,33 +476,27 @@ std::vector<TestCase> discover_all(const Args& args) {
     return cases;
 }
 
-// ----------------------------------------------------------------------------
-// Subprocess spawn with combined stdout/stderr capture.
-//
-// Returns exit code, terminating signal (if any), and the whole captured output:
-// CHECK patterns are matched against all of it (a test may write far more than a
-// pipe buffer before its last line), and only failure reports are cut, by
-// `truncated_tail`. The child's stdin is /dev/null,
-// or a pipe holding `stdin_text` when given (`-- STDIN:`, plans/eco-system-
-// library.md Phase 1 step 8c), so no child reads the runner's stdin.
-// `timeout_seconds` > 0 kills a child that runs longer (`timed_out`).
-// ----------------------------------------------------------------------------
-
+/// How a child process ended, and what it wrote.
 struct ProcResult {
-    int exit_code = -1;
-    int term_signal = 0;
+    int exit_code = -1;        ///< 128 plus the signal if a signal ended the child, and 127 if it did not start.
+    int term_signal = 0;       ///< The signal that ended the child, or 0. Also 0 after a timeout.
     bool timed_out = false;
-    long max_rss_kib = -1;     // the child's peak RSS (wait4), -1 when not known
-    int port = 0;              // the ECO_TEST_PORT the run had, 0 for none
-    std::string output;        // stdout + stderr merged
+    long max_rss_kib = -1;     ///< `eco_test::CapturedRun::maxRssKiB`, or -1 when not known.
+    int port = 0;              ///< The `ECO_TEST_PORT` given to the program, or 0 for none.
+    std::string output;        ///< All of stdout and stderr, in one stream.
 };
 
+/// Runs the program `argv[0]` to its end and returns its status and output.
+///
+/// `extra_env` holds `NAME=value` entries to add to this process's environment. An empty `cwd` keeps the working
+/// directory. The child reads `stdin_text`, or the null device if that is absent, so no child reads the runner's
+/// stdin. If `timeout_seconds` is positive, a child that runs longer is killed, and `timed_out` is set. Several
+/// threads call this at once. The output is kept whole, because CHECK patterns are matched against all of it.
 ProcResult spawn_capture(const std::vector<std::string>& argv,
                           const std::vector<std::string>& extra_env,
                           const std::string& cwd,
                           const std::optional<std::string>& stdin_text = std::nullopt,
                           int timeout_seconds = 0) {
-    // plans/spawn-not-fork.md: spawned (posix_spawn / CreateProcessW), never forked.
     eco_test::CapturedRun run =
         eco_test::runCaptured(argv, extra_env, cwd, stdin_text, timeout_seconds);
     ProcResult r;
@@ -464,29 +508,29 @@ ProcResult spawn_capture(const std::vector<std::string>& argv,
     return r;
 }
 
-// ----------------------------------------------------------------------------
-// Per-test driver.
-// ----------------------------------------------------------------------------
-
+/// The outcome of one test, with what the result line, the results file and the summary show.
 struct TestResult {
     std::string display_name;
     bool passed = false;
-    bool skipped = false;      // not run, counted with the skipped tests (`JIT-SUITE:`)
-    bool startup_failure = false;   // eco-run failed before the guest started
-    std::string failure_reason;
-    std::string failure_detail;
-    std::string xfail_note;    // non-empty: an expected failure reported as a pass
-    std::string native_status = "-", eco_run_status = "-";   // exit:N, signal:N, timeout, -
-    long eco_run_rss_kib = -1;
-    // Wall seconds of each step that ran (-1: did not run), shown with ECO_TEST_TIMES=1.
+    bool skipped = false;           ///< Not run, because the JIT suite's MLIR is missing. See `jit_suite_mlir`.
+    bool startup_failure = false;   ///< `eco-run` ended, not by the time limit, and left no ready file.
+    std::string failure_reason;     ///< One line. For a skipped test, why it was skipped.
+    std::string failure_detail;     ///< More about the failure, such as the end of the output.
+    std::string xfail_note;         ///< Not empty: the pass is an expected failure, and this describes it.
+    /// `status_of` the run, or "-" for a run step that did not run or that ended in a bad directive.
+    std::string native_status = "-", eco_run_status = "-";
+    long eco_run_rss_kib = -1;      ///< `ProcResult::max_rss_kib` of the `eco-run` run.
+    /// The seconds that each step took, or -1 for a step that did not run or, for the two run steps, that ended in a
+    /// bad directive.
     double compile_s = -1, lower_s = -1, run_s = -1, eco_run_s = -1;
 };
 
-// Seconds since `start`, for TestResult's step times.
+/// Returns the seconds that have passed since `start`.
 double seconds_since(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
+/// Returns the contents of the file at `path`, or nullopt if it cannot be opened.
 std::optional<std::string> slurp(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return std::nullopt;
@@ -495,30 +539,30 @@ std::optional<std::string> slurp(const std::string& path) {
     return ss.str();
 }
 
+/// Returns `s`, or if it has more than `cap` bytes, its last `cap` bytes after a line that says so.
 std::string truncated_tail(const std::string& s, std::size_t cap = 4096) {
     if (s.size() <= cap) return s;
     return "... (truncated) ...\n" + s.substr(s.size() - cap);
 }
 
-// Returns whether `ECO_E2E_DEV_MODE` asks for dev mode (set, not empty and not `0`): the
-// programs are compiled without `--optimize` and lowered at `-O0`, as `eco make` builds them in
-// dev mode (plans/dev-and-optimized-modes.md, phase 3). The MLIR caches under build/test do not
-// record the mode: wipe them when switching.
+/// Returns whether `ECO_E2E_DEV_MODE` asks for dev mode, which is when it is set, not empty and not `0`.
+///
+/// The programs are then compiled without `--optimize`, and lowered and run at -O0, as `eco make` builds them in its
+/// dev mode. The MLIR that the JIT suite left behind does not record its mode, so with `--mlir-from=jit` that suite
+/// should have run in the same mode.
 bool e2eDevMode() {
     const char* e = std::getenv("ECO_E2E_DEV_MODE");
     return e && *e && !(e[0] == '0' && e[1] == '\0');
 }
 
+/// Compiles the test with the Stage 3 compiler, writing the MLIR to `mlir_out`, and returns the compiler's status and
+/// output.
 ProcResult compile_to_mlir(const TestCase& tc, const std::string& mlir_out) {
-    // Per-test builddir name (under <pkg>/eco-stuff/<version>/<name>/, which
-    // holds that test's d.dat/i.dat AND its per-module .eci/.ecot) so
-    // concurrent compiles don't share caches.
+    // A build directory for each test, so that compiles running at once do not share the files they write.
     const std::string builddir = "aot_e2e_" + tc.stem;
 
-    // Local package per test package: the eco-system and eco-elm-explorations tests import
-    // eco/system (and not eco/kernel), and eco/experimental (Dynamic, Json.Auto); every other
-    // package gets eco/kernel as before, and eco-divergence also gets eco/system (its elm.json
-    // lists it, for Html.Dom's HTML serialisation).
+    // The eco packages that the compiler is to read from this repository. Each test package gets eco/kernel, but these
+    // two get eco/system and eco/experimental in its place.
     static const std::set<std::string> kEcoSystemPackages = {"eco-system", "eco-elm-explorations"};
     const bool ecoSystem = kEcoSystemPackages.count(tc.package_name) != 0;
     const std::string local_package =
@@ -526,7 +570,7 @@ ProcResult compile_to_mlir(const TestCase& tc, const std::string& mlir_out) {
             ? std::string("--local-package=eco/system=") + ECO_SYSTEM_DIR
             : std::string("--local-package=eco/kernel=") + ECO_KERNEL_DIR;
 
-    // Big stack (NodeBigStack.hpp) so the widest pins (arity 2047) compile completely.
+    // The script gives node a big stack, which the widest generated programs need.
     std::vector<std::string> argv = {
         "sh", "-c", kNodeBigStackScript, "sh",
         ECO_BOOT_2_RUNNER,
@@ -539,12 +583,9 @@ ProcResult compile_to_mlir(const TestCase& tc, const std::string& mlir_out) {
         argv.push_back(std::string("--local-package=eco/experimental=") + ECO_EXPERIMENTAL_DIR);
     if (tc.package_name == "eco-divergence")
         argv.push_back(std::string("--local-package=eco/system=") + ECO_SYSTEM_DIR);
-    // eco-elm-explorations also depends on eco/test (the eco-test worker, EcoTestWorkerTest).
     if (tc.package_name == "eco-elm-explorations")
         argv.push_back(std::string("--local-package=eco/test=") + ECO_TEST_PACKAGE_DIR);
-    // Optimized mode, with Debug allowed (the test programs print through Debug.log), unless
-    // ECO_E2E_DEV_MODE asks for dev mode, which allows Debug without a flag
-    // (plans/dev-and-optimized-modes.md).
+    // Optimized mode refuses `Debug`, which the tests print with, unless `--debug` is given. Dev mode allows it.
     if (!e2eDevMode()) {
         argv.push_back("--optimize");
         argv.push_back("--debug");
@@ -557,6 +598,8 @@ ProcResult compile_to_mlir(const TestCase& tc, const std::string& mlir_out) {
     return spawn_capture(argv, env, tc.aot_shadow);
 }
 
+/// Lowers the MLIR file `mlir_in` to `elf_out` with `eco-boot-native`, run in `cwd`, and returns its status and
+/// output. On Linux, a name that ends in `.so` makes `elf_out` a shared library.
 ProcResult lower_to_elf(const std::string& mlir_in, const std::string& elf_out,
                         const std::string& cwd) {
     std::vector<std::string> argv = {
@@ -566,9 +609,6 @@ ProcResult lower_to_elf(const std::string& mlir_in, const std::string& elf_out,
     };
     if (e2eDevMode())
         argv.push_back("-O=0");
-    // Test hook: inject extra eco-boot-native flags (e.g.
-    // ECO_AOT_EXTRA_FLAGS="--parallel-opt=dev") to validate the AOT backend
-    // under different codegen configurations without touching the harness.
     if (const char* extra = std::getenv("ECO_AOT_EXTRA_FLAGS")) {
         std::istringstream iss(extra);
         std::string tok;
@@ -578,15 +618,16 @@ ProcResult lower_to_elf(const std::string& mlir_in, const std::string& elf_out,
     return spawn_capture(argv, {}, cwd);
 }
 
-// `<self> --exec-wrapped <fsize|-> <delay-ms|-> [UNSET...] -- <prog> [args...]`:
-// the AOT side of `-- UNSETENV:`, `-- RLIMIT-FSIZE:` and `-- STDIN-DELAY-MS:`
-// (CheckPatterns.hpp). It removes the UNSET variables, sets RLIMIT_FSIZE with
-// SIGXFSZ ignored (both survive exec), and for a delay makes stdin a pipe fed by
-// a detached `sh` that waits, then copies our stdin (the `-- STDIN:` text file
-// runCaptured made, or the null device) into it; then it execs <prog>, so the
-// runner sees the program's own exit status or signal. The feeder is started
-// through an intermediate `sh` that exits at once, so the program never has it
-// as a child.
+/// Runs a program after changing what a test's directives ask for in its environment. This is the runner started by
+/// itself, as `<self> --exec-wrapped <fsize|-> <delay-ms|-> [UNSET...] -- <prog> [args...]`.
+///
+/// It serves `-- UNSETENV:`, `-- RLIMIT-FSIZE:` and `-- STDIN-DELAY-MS:`. The variables named by UNSET are removed.
+/// `fsize` becomes the limit on the size of a file the program writes, with `SIGXFSZ` ignored, so that a write past
+/// it fails and does not kill the program. With a delay, stdin becomes a pipe that stays empty for that many
+/// milliseconds and then delivers this process's own stdin. A `-` leaves the limit or the stdin alone.
+///
+/// The process then becomes `<prog>`, which must be a path, so whoever waits for it sees the program's own status. If
+/// that is not possible it prints the reason on stderr and returns 127.
 int exec_wrapped(int argc, char** argv) {
     auto fail = [&](const std::string& what) {
         std::cerr << "aot-e2e --exec-wrapped: " << what << "\n";
@@ -605,6 +646,8 @@ int exec_wrapped(int argc, char** argv) {
         if (::setrlimit(RLIMIT_FSIZE, &rl) != 0) return fail(std::string("setrlimit: ") + std::strerror(errno));
     }
     if (delay != "-") {
+        // A process in the background feeds the pipe. The shell that starts it exits at once and is waited for here,
+        // so that the program does not find itself with a child it never started.
         int p[2];
         if (::pipe(p) != 0) return fail(std::string("pipe: ") + std::strerror(errno));
         char secs[32];
@@ -630,21 +673,21 @@ int exec_wrapped(int argc, char** argv) {
     return fail(std::string("exec ") + prog[0] + ": " + std::strerror(errno));
 }
 
-// One program run: the command and its timeout (0: none).
+/// The command of one program run.
 struct RunSpec {
-    std::vector<std::string> cmd;   // program and its arguments
-    int timeoutSeconds = 0;
-    std::vector<std::string> extraEnv;   // NAME=value entries of this child only
+    std::vector<std::string> cmd;        ///< The program and its arguments.
+    int timeoutSeconds = 0;              ///< 0 for no limit.
+    std::vector<std::string> extraEnv;   ///< `NAME=value` entries for this child only.
 };
 
-// Runs `spec.cmd` with the test's child-environment directives (CheckPatterns.hpp):
-// `-- ENV:` in its environment (after the ECO_TEST_PORT entry), the rest through
-// exec_wrapped, which ends in execv, so the result is the program's own status.
-// Throws std::runtime_error on a malformed directive.
+/// Runs `spec.cmd` in `cwd` under the directives of the source `src`, and returns the program's own status and output.
+///
+/// The environment gets `spec.extraEnv`, the flags of a stress program in `ECO_AOT_FLAGS_JSON`, a TCP port that was
+/// free a moment ago in `ECO_TEST_PORT` if one was found, and the `-- ENV:` entries. The other directives about the
+/// child go through `exec_wrapped`. Throws `std::runtime_error` if one of the directives it reads is malformed, before
+/// anything is run. It does not read `-- EXIT:` or the CHECK lines.
 ProcResult run_program(const RunSpec& spec, const std::string& cwd, const std::string& src,
                        const std::optional<std::string>& stdin_text) {
-    // A free port per run, as ECO_TEST_PORT (TestPort.hpp,
-    // plans/eco-system-library.md Phase 7 step 7.4).
     std::vector<std::string> env = spec.extraEnv;
     if (uses_stress_flags(src)) env.push_back("ECO_AOT_FLAGS_JSON=" + stress_flags_json());
     std::vector<std::pair<std::string, std::string>> known;
@@ -658,8 +701,8 @@ ProcResult run_program(const RunSpec& spec, const std::string& cwd, const std::s
     const auto unset = eco_test::extractUnsetenvDirectives(src);
     const auto fsize = eco_test::extractRlimitFsizeDirective(src);
     const auto delay = eco_test::extractStdinDelayMsDirective(src);
-    // `-- BOXES:` and `-- XFAIL-BOXES:` are the JIT harness's box census checks: parsed here so that a malformed
-    // line fails the test, then ignored (an AOT binary allocates its boxes inline, out of the census's sight).
+    // This runner does not count boxed numbers. These two are parsed only so that a malformed `-- BOXES:` line fails
+    // the test here too.
     (void)eco_test::extractBoxesDirective(src);
     (void)eco_test::xfailBoxesReason(src);
     std::vector<std::string> argv = spec.cmd;
@@ -675,8 +718,7 @@ ProcResult run_program(const RunSpec& spec, const std::string& cwd, const std::s
     return p;
 }
 
-// Runs the lowered test: the ELF itself, or for a port-echo or stress test
-// aot-port-host with the test's shared library.
+/// Runs the lowered test at `elf_path`, under `aot-port-host` if it needs one, as `run_program` does.
 ProcResult run_elf(const std::string& elf_path, const std::string& cwd,
                    const std::string& src,
                    const std::optional<std::string>& stdin_text,
@@ -688,14 +730,15 @@ ProcResult run_elf(const std::string& elf_path, const std::string& cwd,
     return run_program(spec, cwd, src, stdin_text);
 }
 
-// A run's status for the results file.
+/// Returns how a run ended, as the results file shows it: `timeout`, `signal:<n>` or `exit:<n>`.
 std::string status_of(const ProcResult& p) {
     if (p.timed_out) return "timeout";
     if (p.term_signal != 0) return "signal:" + std::to_string(p.term_signal);
     return "exit:" + std::to_string(p.exit_code);
 }
 
-// A whole number of seconds from the environment variable `name`, or `fallback`.
+/// Returns the number of seconds in the environment variable `name`, or `fallback` if it is unset or is not a
+/// positive number. Text after the number is ignored.
 int env_seconds(const char* name, int fallback) {
     const char* e = std::getenv(name);
     if (!e || !*e) return fallback;
@@ -703,25 +746,22 @@ int env_seconds(const char* name, int fallback) {
     return v > 0 ? v : fallback;
 }
 
-// The CHECK oracle's verdict on one run.
+/// What the test's directives say about one run.
 struct CheckVerdict {
-    bool ran = false;          // the program ran (false: never XFAIL)
+    bool ran = false;          ///< The run was judged. If false, `apply_xfail` does nothing.
     bool passed = false;
-    std::string who;           // "ELF" or "eco-run"
-    std::string reason, detail, xfail_note;
+    std::string who;           ///< What ran, for messages: "ELF" or "eco-run".
+    std::string reason, detail, xfail_note;   ///< As in `TestResult`.
 };
 
-// The oracle on a run that happened: a signal is a failure, then `-- EXIT:` when present, then the
-// CHECK patterns, unordered. `who` names the run in the messages ("ELF" keeps the aot engine's
-// messages as they were).
-//
-// Exit code is NOT used as a pass/fail oracle unless the test has an
-// `-- EXIT: <n>` directive (plans/eco-system-library.md Phase 1 step 8c).
-// Many Elm test programs return UI values (e.g. `Html.text "hello"`) from
-// main and have no meaningful exit-status semantics — they "succeed" by
-// producing the expected stdout. Only signal termination (SIGSEGV,
-// SIGABRT, etc.) is an unconditional fail; everything else defers to the
-// CHECK-pattern oracle below.
+/// Judges a run that ended by itself or by a signal, by the directives of the source `src`. `who` names the run in the
+/// messages.
+///
+/// A signal is a failure. Then the exit status must be the one in `-- EXIT:`, if the test has that directive. Without
+/// it the status is ignored, because many test programs return a view from `main` and give the status no meaning. A
+/// test with no CHECK pattern then passes. That includes a program that could not be started, which has status 127.
+/// Otherwise all patterns must hold, in any order, as in the JIT harness. Throws `std::runtime_error` if it reads a
+/// malformed `-- EXIT:` or an unsupported CHECK variant. The CHECK lines are not read after a signal or a wrong status.
 CheckVerdict judge_run(const std::string& src, const ProcResult& p, const char* who) {
     CheckVerdict v;
     v.ran = true;
@@ -740,13 +780,9 @@ CheckVerdict judge_run(const std::string& src, const ProcResult& p, const char* 
     }
     auto patterns = eco_test::extractCheckPatterns(src, "-- CHECK:", "-- CHECK-NOT:");
     if (patterns.empty()) {
-        // No directives — treat the run as informational pass (matches the
-        // mlir-equivalence policy of "compile succeeds = pass" when there's
-        // no further oracle).
         v.passed = true;
         return v;
     }
-    // Order-insensitive like the JIT E2E host (ElmE2ETestBase.hpp).
     std::string err = eco_test::verifyPatterns(p.output, patterns, eco_test::CheckOrder::Unordered);
     if (!err.empty()) {
         v.reason = err;
@@ -760,9 +796,10 @@ CheckVerdict judge_run(const std::string& src, const ProcResult& p, const char* 
     return v;
 }
 
-// Applies `-- XFAIL-NATIVE:` to a verdict on a run that happened: a failure passes with a note, a
-// pass fails (XPASS), so a stale mark cannot linger. Never applied to a
-// directive error or an eco-run failure of its own.
+/// Applies the test's `-- XFAIL-NATIVE:` directive, if it has one, to the verdict on a run that was judged.
+///
+/// A failure becomes a pass with a note. A pass becomes a failure, so that the directive is removed once the test
+/// works. Where `v.ran` is false, as after a timeout or a failure of `eco-run` itself, nothing changes.
 void apply_xfail(const TestCase& tc, CheckVerdict& v) {
     if (!tc.xfail_reason || !v.ran) return;
     if (!v.passed) {
@@ -778,26 +815,33 @@ void apply_xfail(const TestCase& tc, CheckVerdict& v) {
     }
 }
 
-// The eco-run run of a test and its classification by the ready file (Design 3).
+/// One run of a test under `eco-run`, and the verdict on it.
 struct EcoRunOutcome {
     ProcResult p;
-    CheckVerdict verdict;      // ran = false for eco-run's own failures
-    bool startup_failure = false;
+    /// `ran` is false after a timeout, a failure of `eco-run` itself, or a failure of `--require-hot`.
+    CheckVerdict verdict;
+    bool startup_failure = false;   ///< As in `TestResult`.
 };
 
-// --require-hot (plans/eco-run-tiering-10-switch-on.md, Design 5): what the unit
-// log of one eco-run child says about tiering. `events` is the text of <prefix>.events.csv.
-// In sync mode (the child ran with ECO_RUN_TIER_TEST_SYNC=1) the program must have run tier-1
-// code with no first call at tier 0: the `tier-check` row's `entries >= 1` and
-// `first_calls_tier0 == 0`. Otherwise (a drain leg) it must have published a tier-1 unit:
-// `published >= 1`. A `tier` row with outcome `hot` is not evidence: a unit can be published
-// while no tier-1 code ever ran. A program whose log's first line says `tier_eligible=0` has
-// nothing to tier and is exempt.
+/// What the unit log of one `eco-run` child says about tiering.
 struct HotCheck {
+    /// `Exempt` means that the program had no unit that could be tiered.
     enum class Kind { Pass, Exempt, Fail } kind = Kind::Fail;
-    std::string reason;   // for Fail and Exempt
+    std::string reason;   ///< Empty for `Pass`.
 };
 
+/// Checks `events`, the text of the `.events.csv` file of a program's unit log, for signs of tier-1 code.
+///
+/// A program whose first log line says `tier_eligible=0` is exempt. Any other must have a `tier-check` row, which
+/// `eco-run` writes at exit when tiering is on. The row is read in one of two ways:
+///
+/// - If `sync` is true, the run was in sync mode (`ECO_RUN_TIER_TEST_SYNC=1`), where a unit should be at tier 1 by its
+///   first call. At least one first call must have got tier-1 code (`entries`), and none tier-0 code
+///   (`first_calls_tier0`).
+/// - Otherwise at least one unit must have been put in place at tier 1 (`published`). This does not show that its
+///   code was called.
+///
+/// The log's rows with the outcome `hot` do not count, since they too say only that a unit was put in place.
 HotCheck require_hot_check(const std::string& events, bool sync) {
     HotCheck c;
     const std::string first = events.substr(0, events.find('\n'));
@@ -818,7 +862,7 @@ HotCheck require_hot_check(const std::string& events, bool sync) {
     auto field = [&row](const char* name) -> long long {
         const std::string k = std::string(name) + "=";
         size_t p = row.find(k);
-        // `entries=` must not match inside another name: it follows a comma or a blank.
+        // The name must not be the end of a longer one, so it must follow a comma or a blank.
         while (p != std::string::npos && p > 0 && row[p - 1] != ',' && row[p - 1] != ' ')
             p = row.find(k, p + 1);
         if (p == std::string::npos) return -1;
@@ -841,13 +885,16 @@ HotCheck require_hot_check(const std::string& events, bool sync) {
     return c;
 }
 
-// The programs --require-hot exempted (no eligible unit) or could not check (ended by a signal,
-// so no exit row was written), for the summary.
+/// Guards `g_hot_notes` while the worker threads run.
 std::mutex g_hot_notes_mutex;
+/// One line for each program that `--require-hot` exempted, or could not check because a signal ended it. The summary
+/// prints them.
 std::vector<std::string> g_hot_notes;
 
-// The eco-run command line (Design 2): `-O<n> --program-name=<P> --ready-file=<R>`, then the
-// forwarded flags (the last occurrence of an option wins in eco-run), then the MLIR.
+/// Returns the `eco-run` command for the MLIR file `mlir`, with `program_path` as the program's name and `ready` as the
+/// ready file.
+///
+/// The forwarded flags come after the runner's own level, because in `eco-run` the last level given wins.
 std::vector<std::string> eco_run_command(const Args& args, const std::string& program_path,
                                          const std::string& ready, const std::string& mlir) {
     std::vector<std::string> cmd = { args.ecoRun, e2eDevMode() ? "-O0" : "-O2",
@@ -857,18 +904,27 @@ std::vector<std::string> eco_run_command(const Args& args, const std::string& pr
     return cmd;
 }
 
+/// Runs the MLIR file `mlir` under `eco-run` and judges the run. The program's output, the ready file and the unit log
+/// go to `run_dir`.
+///
+/// The ready file decides whose failure it is. If it holds "ready", the program is judged by its directives. If it
+/// holds "failed", `eco-run` failed after the program had started. If it is missing, `eco-run` is taken to have ended
+/// before that, which is a start-up failure. A timeout is a failure whatever the file holds.
+///
+/// With `--require-hot`, a program that was started and that no signal ended must also pass `require_hot_check`. If
+/// it does not, that failure replaces the verdict of the directives, and `-- XFAIL-NATIVE:` does not apply to it.
+/// Throws `std::runtime_error` on a malformed directive or an unsupported CHECK variant that it reads.
 EcoRunOutcome run_eco_run(const Args& args, const TestCase& tc, const std::string& src,
                           const std::optional<std::string>& stdin_text, const fs::path& mlir,
                           const fs::path& bin_dir, const fs::path& run_dir) {
     EcoRunOutcome o;
-    const std::string program_path = (bin_dir / tc.stem).string();   // what the ELF is or would be
+    const std::string program_path = (bin_dir / tc.stem).string();   // Only a name. This runner makes no file there.
     const std::string ready = (run_dir / (tc.stem + ".eco-run.ready")).string();
     std::error_code ignore;
     fs::remove(ready, ignore);
     RunSpec spec;
     spec.cmd = eco_run_command(args, program_path, ready, mlir.string());
     spec.timeoutSeconds = env_seconds("ECO_RUN_E2E_TIMEOUT_SECONDS", 600);
-    // --require-hot: this child's own unit log (silent on success, never in the compared output).
     const std::string ulog = (run_dir / (tc.stem + ".ulog")).string();
     if (args.requireHot) {
         for (const char* ext : {".events.csv", ".plan.csv", ".functions.csv", ".code.csv", ".objects.csv", ".hot.csv"})
@@ -891,8 +947,7 @@ EcoRunOutcome run_eco_run(const Args& args, const TestCase& tc, const std::strin
     if (ready_text && *ready_text == "ready\n") {
         o.verdict = judge_run(src, o.p, "eco-run");
         if (args.requireHot) {
-            // A run a signal ended wrote no exit rows: nothing to read; the test's own
-            // checks judge it as always.
+            // The row that is checked is written at exit, which a signal skips.
             if (o.p.term_signal != 0) {
                 std::lock_guard<std::mutex> lock(g_hot_notes_mutex);
                 g_hot_notes.push_back("tier leg: not checked (ended by signal " +
@@ -937,8 +992,11 @@ EcoRunOutcome run_eco_run(const Args& args, const TestCase& tc, const std::strin
     return o;
 }
 
-// The MLIR of the JIT E2E suite for --mlir-from=jit: "" with `r` filled in (a FAIL, or a SKIP
-// under --filter) when it is missing or older than the source.
+/// Returns the path of the MLIR that the JIT end-to-end suite wrote for the test, or "" with the reason in `r`.
+///
+/// If the file is missing, `r` becomes a skip under `--filter`, since the suite may have been filtered too, and
+/// otherwise a failure. A file older than the test's source is a failure either way. Only that one source file is
+/// compared: a change to a module it imports, or to the compiler, is not noticed.
 std::string jit_suite_mlir(const Args& args, const TestCase& tc, TestResult& r) {
     const fs::path mlir =
         fs::path(BUILD_DIR) / "test" / tc.package_name / "eco-stuff" / "mlir" / (tc.stem + ".mlir");
@@ -957,13 +1015,21 @@ std::string jit_suite_mlir(const Args& args, const TestCase& tc, TestResult& r) 
     return mlir.string();
 }
 
-// Copies a verdict's failure into the result, after `prefix`.
+/// Copies the reason of the failure `v` into `r`, with `prefix` before it, and adds its detail to what `r` has.
 void take_failure(TestResult& r, const CheckVerdict& v, const char* prefix) {
     r.failure_reason = std::string(prefix) + v.reason;
     if (r.failure_detail.empty()) r.failure_detail = v.detail;
     else if (!v.detail.empty()) r.failure_detail += "\n" + v.detail;
 }
 
+/// Runs one test through all its steps and returns the result.
+///
+/// The MLIR and the executable or library that its own steps are to make are deleted first, so that none is left from
+/// an earlier run. A failed compile or lowering ends the test, and `-- XFAIL-NATIVE:` does not apply to it. Worker
+/// threads call this at once, for different tests.
+///
+/// It throws `std::filesystem::filesystem_error` if an output directory cannot be made and, with the aot engine,
+/// `std::runtime_error` if `judge_run` reads an unsupported CHECK variant. Nothing catches either, so the runner ends.
 TestResult run_one_unmarked(const TestCase& tc, const Args& args) {
     TestResult r;
     r.display_name = tc.display_name;
@@ -973,7 +1039,6 @@ TestResult run_one_unmarked(const TestCase& tc, const Args& args) {
         return r;
     }
 
-    // Per-test output paths inside the engine's shadow.
     const bool from_jit = args.mlirFrom == MlirFrom::Jit;
     fs::path mlir_dir = fs::path(tc.aot_shadow) / "eco-stuff" / "mlir";
     fs::path bin_dir  = fs::path(tc.aot_shadow) / "aot-bin";
@@ -982,7 +1047,6 @@ TestResult run_one_unmarked(const TestCase& tc, const Args& args) {
     fs::create_directories(bin_dir);
     fs::create_directories(run_dir);
 
-    // Read first: a port-echo or stress test is lowered to a shared library (needs_port_host).
     auto src = slurp(tc.elm_file);
     if (!src) {
         r.failure_reason = "Failed to read source file " + tc.elm_file;
@@ -991,8 +1055,7 @@ TestResult run_one_unmarked(const TestCase& tc, const Args& args) {
     const std::string elf_out  = (bin_dir / (tc.port_host ? tc.stem + ".so" : tc.stem)).string();
     const std::string out_log  = (run_dir / (tc.stem + ".out")).string();
 
-    // Directives read before the runs: `-- STDIN:` feeds the program's stdin
-    // (default /dev/null), `-- EXIT:` is checked by judge_run when present.
+    // Parsed here so that a malformed `-- EXIT:` fails the test before the slow steps.
     try {
         (void)eco_test::extractExitDirective(*src);
     } catch (const std::exception& e) {
@@ -1001,12 +1064,10 @@ TestResult run_one_unmarked(const TestCase& tc, const Args& args) {
     }
     const std::optional<std::string> stdin_text = eco_test::extractStdinDirective(*src);
 
-    // Wipe any prior outputs.
     std::error_code ignore;
     fs::remove(elf_out, ignore);
     fs::remove(out_log, ignore);
 
-    // 1. The MLIR: Elm -> MLIR via eco-boot-2-runner.js, or the JIT suite's file.
     std::string mlir;
     if (from_jit) {
         mlir = jit_suite_mlir(args, tc, r);
@@ -1024,7 +1085,6 @@ TestResult run_one_unmarked(const TestCase& tc, const Args& args) {
         }
     }
 
-    // The eco-run engine: eco-run on the MLIR, judged like the ELF.
     if (args.engine == Engine::EcoRun) {
         const auto t0 = std::chrono::steady_clock::now();
         EcoRunOutcome o;
@@ -1048,7 +1108,6 @@ TestResult run_one_unmarked(const TestCase& tc, const Args& args) {
         return r;
     }
 
-    // 2. MLIR -> ELF via eco-boot-native.
     {
         const auto t0 = std::chrono::steady_clock::now();
         ProcResult p = lower_to_elf(mlir, elf_out, tc.aot_shadow);
@@ -1060,7 +1119,6 @@ TestResult run_one_unmarked(const TestCase& tc, const Args& args) {
         }
     }
 
-    // 3. Run the ELF and capture stdout/stderr.
     ProcResult native;
     {
         const auto t0 = std::chrono::steady_clock::now();
@@ -1085,19 +1143,16 @@ TestResult run_one_unmarked(const TestCase& tc, const Args& args) {
     return r;
 }
 
+/// Runs one test, as `run_one_unmarked` does.
 TestResult run_one(const TestCase& tc, const Args& args) {
     return run_one_unmarked(tc, args);
 }
 
-// ----------------------------------------------------------------------------
-// Driver: arg parsing, parallel execution, summary print.
-// ----------------------------------------------------------------------------
-
-// Default parallelism: system cores when known, else 4. Mirrors
-// ElmE2ETestBase::getMaxParallelCompilations so both E2E suites scale
-// identically out of the box. The eco-run engine takes at most 8, as
-// the JIT suite's children (SpawnedChildren.hpp): each eco-run has its own compile
-// threads and keeps its program's LLVM-dialect module for the whole run.
+/// Returns how many tests to run at once when nothing sets it: the number of cores, or 4 if that is unknown, and at
+/// most 8 for the eco-run engine.
+///
+/// Each `eco-run` has compile threads of its own and keeps its program's module in memory for the whole run.
+/// `parse_args` limits the result to 16.
 int default_jobs(Engine engine) {
     unsigned int cores = std::thread::hardware_concurrency();
     int jobs = cores > 0 ? static_cast<int>(cores) : 4;
@@ -1105,15 +1160,21 @@ int default_jobs(Engine engine) {
     return jobs;
 }
 
-// Whether a word may be forwarded to eco-run (Design 2a item 1): an option, and not one the runner
-// sets itself (the program name, the ready file, the MLIR) or `--delete-input` (the gate keeps its
-// MLIR).
+/// Returns whether `w` may be forwarded to `eco-run`: it must start with `-`, and not be `--`, the ready file or the
+/// program name, which the runner sets itself, or `--delete-input`, which would delete MLIR that the runner keeps.
 bool forwarded_flag_allowed(const std::string& w) {
     if (w.empty() || w[0] != '-' || w == "--") return false;
     if (w.rfind("--ready-file=", 0) == 0 || w.rfind("--program-name=", 0) == 0) return false;
     return w != "--delete-input";
 }
 
+/// Returns the options from the command line and the environment, after printing on stderr what is wrong with them.
+///
+/// A value that is found to be bad here sets `bad`. A number of jobs that is not positive is not reported, the program
+/// that `--eco-run=` names is left to `preflight`, and the file that `--list-file=` names is opened by `main`. An
+/// argument that is not recognised, or `--filter` or `--jobs` as the last argument with no value, sets `help`. The
+/// variables for `eco-run` are read only for that engine, except `ECO_RUN_E2E_REQUIRE_HOT`, whose value `1` is an error
+/// with the aot engine.
 Args parse_args(int argc, char** argv) {
     Args a;
     std::string engine = "aot", mlir_from = "compile";
@@ -1215,6 +1276,7 @@ Args parse_args(int argc, char** argv) {
     return a;
 }
 
+/// Prints the usage text on stdout, with `prog` as the runner's name.
 void print_help(const char* prog) {
     std::cout
         << "Usage: " << prog << " [--filter <pat>] [--jobs <N>] [--list] [--engine=aot|eco-run]\n"
@@ -1250,13 +1312,23 @@ void print_help(const char* prog) {
         << "  --help          Show this message.\n";
 }
 
-// ----------------------------------------------------------------------------
-// --self-test: the runner's own canned cases (the LEVEL-DEPENDENT rule, --require-hot). Needs no
-// toolchain.
-// ----------------------------------------------------------------------------
-
+/// Runs the cases that test the runner itself, prints one line for each, and returns the exit status: 0 if all pass,
+/// else 1. They need no toolchain and start no process.
+///
+/// Without them a fault in these rules would skip tests, or pass them, unnoticed. The cases check:
+///
+/// 1. `eco_test::levelDependentReason`: it returns the reason of a `-- LEVEL-DEPENDENT:` line and nothing for a source
+///    without one, and throws for a line with no reason and for two lines.
+/// 2. `eco_run_at_native_level`, on fourteen combinations of level and tier flags and the value of `ECO_RUN_TIER`.
+/// 3. `require_hot_check`, on nine made-up unit logs. In sync mode one passes, and these fail: no entry, a first call
+///    at tier 0, `hot` rows without a `tier-check` row, and an empty log. Without sync mode, a published unit passes
+///    and none fails. A log with `tier_eligible=0` is exempt, and one with `tier_eligible=10` is not.
+///
+/// Among what is not tested: the directives other than `-- LEVEL-DEPENDENT:`, `judge_run`, `apply_xfail`, the ready
+/// file rules of `run_eco_run`, and the parsing of the command line.
 int self_test() {
     int failures = 0;
+    // Passes if `got` contains `want_substr`, or is empty where that is empty.
     auto expect = [&](const char* name, const std::string& got, const std::string& want_substr) {
         const bool ok = want_substr.empty() ? got.empty() : got.find(want_substr) != std::string::npos;
         if (ok) {
@@ -1268,7 +1340,6 @@ int self_test() {
                       << ", got '" << got << "'\n";
         }
     };
-    // 1. The LEVEL-DEPENDENT directive: the reason, a missing reason, two lines.
     {
         auto throws = [](const std::string& src) {
             try {
@@ -1283,8 +1354,6 @@ int self_test() {
                         throws("-- LEVEL-DEPENDENT:\n") && throws("-- LEVEL-DEPENDENT: a\n-- LEVEL-DEPENDENT: b\n");
         expect("1-level-directive", ok ? std::string() : std::string("parser"), "");
     }
-    // 2. Which eco-run flag sets leave every unit at the native level (a LEVEL-DEPENDENT test
-    // runs only then).
     {
         auto native = [](std::initializer_list<const char*> f, const char* env = "") {
             return eco_run_at_native_level(std::vector<std::string>(f.begin(), f.end()), env);
@@ -1297,7 +1366,6 @@ int self_test() {
                         !native({"-O3"}) && !native({"-O2", "--optimize"});
         expect("2-level", ok ? std::string() : std::string("level"), "");
     }
-    // 3. --require-hot on hand-made unit logs (plans/eco-run-tiering-10-switch-on.md).
     {
         const std::string head = "# eco-run unit log tier=on tier_hot_ms=0 tier_level=2 tier_threads=2 tier_eligible=3\n"
                                  "unit,trigger,spec\n";
@@ -1330,7 +1398,7 @@ int self_test() {
     return failures == 0 ? 0 : 1;
 }
 
-// One line of a results file; tabs and newlines in the reason become blanks.
+/// Returns the line of the results file for `r`, without a newline. Tabs and line ends in `reason` become blanks.
 std::string results_line(const TestResult& r, const char* verdict, const std::string& reason) {
     std::string why = reason;
     for (char& c : why)
@@ -1340,6 +1408,9 @@ std::string results_line(const TestResult& r, const char* verdict, const std::st
 
 }  // namespace
 
+/// Runs the tests that the options select and returns the exit status that the file comment describes.
+///
+/// The first argument `--exec-wrapped` or `--self-test` selects one of the runner's other two uses.
 int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "--exec-wrapped") return exec_wrapped(argc, argv);
     if (argc >= 2 && std::string(argv[1]) == "--self-test") return self_test();
@@ -1348,7 +1419,7 @@ int main(int argc, char** argv) {
     if (args.bad) return 2;
 
     std::vector<TestCase> cases = discover_all(args);
-    std::vector<TestResult> missing_listed;   // --list-file names that discovery does not find
+    std::vector<TestResult> missing_listed;   // Names in the list file that are no test.
     if (!args.listFile.empty()) {
         std::ifstream lf(args.listFile);
         if (!lf) {
@@ -1408,7 +1479,8 @@ int main(int argc, char** argv) {
 
     const bool eco_run_engine = args.engine != Engine::Aot;
     const std::string root = tree_root(args);
-    // Never two runs of one runner tree at once (Design 11): the lock lives as long as the process.
+    // Two runs in one tree would overwrite each other's files. The descriptor is left open, so the lock is held until
+    // the process ends. The aot engine takes no lock.
     if (eco_run_engine) {
         fs::create_directories(root);
         const std::string lock_path = root + ".runner.lock";
@@ -1422,14 +1494,11 @@ int main(int argc, char** argv) {
             std::cout << "[eco-run-e2e] ECO_RUN_REPORT_LOWERING ignored (the gate compares output)\n";
             ::unsetenv("ECO_RUN_REPORT_LOWERING");
         }
-        // eco-run's crash report is a declared difference from the native executable
-        // (plans/eco-run-jit-15-tooling-and-release.md, Step 9; SYS_011): off, so a crash
-        // compares equal.
+        // A crash report is output of eco-run and not of the program, and would be matched against the patterns.
         ::setenv("ECO_RUN_CRASH_REPORT", "0", 1);
     }
 
-    // Set skipped tests aside before the warm-up split so a skipped
-    // test is never picked as a package's warm-up compile.
+    // Before the split below, so that no skipped test is chosen as the first compile of its package.
     std::vector<TestCase> skipped;
     {
         std::vector<TestCase> runnable;
@@ -1438,17 +1507,10 @@ int main(int argc, char** argv) {
         cases = std::move(runnable);
     }
 
-    // Start the in-process test HTTP server (singleton) and publish its URLs
-    // in the environment the spawned executables inherit. Mirrors what
-    // main.cpp does for the JIT suite.
     prepare_http_server();
 
-    // Pre-clean every compiler-version dir (`<pkg>/eco-stuff/<version>/`, which
-    // holds the per-test builddirs `<version>/aot_e2e_<stem>/`) in each touched
-    // shadow, keeping only the harness's own `mlir/` output dir. A stale
-    // builddir from a prior run used to survive here (the old check named
-    // `1.0.0` and `eco-stuff/aot_e2e_*`, neither of which exists). Nothing is
-    // compiled, and the JIT suite's tree is never touched, with --mlir-from=jit.
+    // Deletes what earlier compiles left in the trees of the packages to be tested: every directory in eco-stuff but
+    // that of the MLIR files. With --mlir-from=jit nothing is compiled, and nothing is deleted here.
     if (args.mlirFrom == MlirFrom::Compile) {
         std::unordered_set<std::string> seen;
         for (const auto& c : cases) {
@@ -1467,11 +1529,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Two-phase execution mirroring mlir-equivalence: a serial warm-up of one
-    // test per package primes the shared `~/.eco` package caches, then the
-    // rest run in parallel. Without this, concurrent compiles
-    // in the same package can race to populate the cache and surface
-    // "CORRUPT CACHE" diagnostics. With --mlir-from=jit nothing is compiled.
+    // The first test of each package is run alone, one after the other, and the rest at once. The first compile fills
+    // the package cache that all compiles share. Compiles that fill it at the same time can fail with "CORRUPT CACHE".
+    // With --mlir-from=jit nothing is compiled, and all tests run at once.
     std::vector<TestCase> warmup;
     std::vector<TestCase> rest;
     {
@@ -1489,10 +1549,8 @@ int main(int argc, char** argv) {
     results.reserve(cases.size() + missing_listed.size());
     std::mutex results_mu;
 
-    // ECO_TEST_TIMES=1 (as for the JIT suites, SpawnedChildren.hpp): each result line also shows
-    // the wall seconds of the compile, lower and run steps, e.g. `[1.92 + 0.80 + 0.01 s]`, and
-    // in the eco-run engine the eco-run run's.
     const bool show_times = eco_test::showChildTimes();
+    // The seconds of compile, lowering and run, such as ` [1.92 + 0.80 + 0.01 s]`, then those of eco-run if it is used.
     auto step_times = [&](const TestResult& r) {
         std::ostringstream t;
         t << std::fixed << std::setprecision(2) << " [" << std::max(r.compile_s, 0.0) << " + "
@@ -1501,6 +1559,7 @@ int main(int argc, char** argv) {
         t << " s]";
         return t.str();
     };
+    // Prints the result and keeps it for the summary. The worker threads call it too.
     auto emit = [&](const TestResult& r) {
         std::lock_guard<std::mutex> lk(results_mu);
         if (r.passed) {
@@ -1530,7 +1589,6 @@ int main(int argc, char** argv) {
     };
 
     if (eco_run_engine) {
-        // The engine, the MLIR source, the binary and the full eco-run option list (Design 2a item 5).
         std::ostringstream cmd;
         for (const auto& w : eco_run_command(args, "<tree>/<pkg>/aot-bin/<stem>",
                                              "<tree>/<pkg>/run-out/<stem>.eco-run.ready",
@@ -1553,9 +1611,8 @@ int main(int argc, char** argv) {
 
     for (const auto& tc : warmup) emit(run_one(tc, args));
 
-    // Largest sources first: the slowest tests are the huge generated ones (WideRecord1100Test,
-    // WideClosureArity2047Test: 15-65 s of compile and lowering against a median of about 1 s), and
-    // started last, in name order, they ran alone at the end with the other workers idle.
+    // Largest sources first, as a guess at which tests take longest. A slow test that started last would run on alone
+    // while the other workers had nothing to do.
     {
         std::vector<std::pair<std::uintmax_t, std::size_t>> bySize;
         for (std::size_t i = 0; i < rest.size(); ++i) {
@@ -1601,7 +1658,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // The results file (Design step 4 item 8), and results-last.tsv for a run without --filter.
     {
         std::string name = engine_name(args.engine);
         if (e2eDevMode()) name += "-dev";

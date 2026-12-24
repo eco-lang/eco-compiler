@@ -1,46 +1,52 @@
 //===- EcoFoldProject.cpp - Fold eco.project.*/get_tag of eco.construct.* -===//
 //
-// A field read of an object built in the same function can often be answered without reading the object: when
-// the operand of `eco.project.*` (or of `eco.list.head`/`eco.list.tail`) is defined directly by an
-// `eco.construct.*`, the result is the operand that was stored, and when the operand of `eco.get_tag` is defined
-// directly by an `eco.construct.custom`, the result is that construct's constant tag. The ops' own `fold()` hooks in
-// EcoOps.cpp decide each such fold and its conditions (equal SSA types; the list folds only with
-// `ECO_MLIR_FOLD_LIST` set to a non-empty value other than `0`). This pass applies them.
+// An object that is built and taken apart in the same function need not exist. Reading a field of it can yield the
+// operand that was stored, reading its tag can yield a constant, and once nothing reads the object its construction can
+// be erased. This pass does that for each function, in three steps.
 //
-// It exists because nothing else at its point in the pipeline would: MLIR's CSE does not call `fold()`, and no
-// canonicalizer runs there. It is one walk over each function, in program order.
+// Folding. The ops' own `fold()` hooks, in EcoOps.cpp, decide which projections and `eco.get_tag` ops have a known
+// answer and under what conditions; reads of a list's head and tail are not folded by default. MLIR's usual way to
+// apply such hooks is a canonicalizer pass, and the pipeline has none at this point, so this pass calls them itself,
+// in one walk over the function.
 //
-// A value result replaces every use of the folded op. An attribute result, the tag, is materialized as an
-// `arith.constant` just before the folded op. Folded ops are erased only after the walk. Every change is confined to
-// the function being folded, so functions are folded in parallel chunks with `eco::forEachChunk`.
+// Threading joins. A fold needs the construct to be the direct definition of the operand. It is not when the object is
+// built in the branches of an `scf.if` or `scf.index_switch`, called a join here, and read after it. When the join's
+// result is only read by `eco.get_tag` and `eco.project.custom`, and the definition of the value each branch yields
+// shows its tag and, for each field read, either the field or that there is none, the join is threaded: it yields the
+// tag and those fields in place of the object. For example,
 //
-// After folding it erases every op of the function that is trivially dead (MLIR's `isOpTriviallyDead`: no uses and
-// no side effects, an allocation of its own result counting as none). Nothing else erases dead ops before the
-// lowering: a construct whose projections were all folded (`case (a, b) of`), or a capture-free `eco.papCreate` left
-// behind when a template that used it as its callback expanded (EcoSpanTemplate runs just before), would otherwise
-// be lowered to an allocation or an `eco_intern_closure0` call (plans/native-perf-gaps-from-jvm-study.md P3.3).
-// This is not CSE: no two ops are merged, so object identity (CSE's problem, EcoPipeline.cpp) is not touched.
+//   %m = scf.if %c { yield construct.custom(%x) {tag = 0} } else { yield constant Empty }
+//   %t = get_tag %m    ...    %v = project.custom %m[0]
 //
-// It also threads joins (P5.2): when a result of an `scf.if` or `scf.index_switch` is used only by `eco.get_tag` and
-// `eco.project.custom`, and every branch yields a value whose tag is known where it is defined (an
-// `eco.construct.custom`, or an `eco.constant`), each such use becomes an extra result of the join, computed in every
-// branch from that branch's own value: the tag as a constant, a field as the construct's operand. A branch whose
-// value has no such field (a `Nothing`) yields a placeholder of the field's type (zero, or the Empty constant for a
-// boxed value, never `undef`, which the GC would trace); a projection is only reached under the tag that has the
-// field. The joined value is then unused, and the construct in its branch dies with it, so a `Maybe` built in a
-// branch and matched right after the join is never allocated. No op moves between regions, so no GC point is
-// moved into a span-builder stretch (HEAP_034 N6). `ECO_MLIR_THREAD_JOINS` set to exactly `0` turns it off.
+// becomes
 //
-// The dead ops include an unused `eco.call` of a CAF (an `eco.caf_memo` thunk) whose body cannot log, crash or loop:
-// one without regions whose every op but the return `wouldOpBeTriviallyDead` accepts (no call, no crash, nothing
-// but allocation). Such a call left behind by a fused Bytes decoder (P5.3) would otherwise stay a GC point between
-// the decoder's reads. Dropping it only defers the CAF's first evaluation: every read of its slot (`__eco_caf$`) is
-// the guarded call site that EcoToLLVMGlobals builds, which computes the value when the slot is empty.
-// `ECO_MLIR_DROP_CAF_CALLS` set to exactly `0` keeps them.
+//   %t, %v = scf.if %c { yield 0, %x } else { yield CONSTANT_TAG, 0 }
 //
-// Environment: `ECO_MLIR_FOLD` set to exactly `0` makes the pass do nothing, and set to `census` makes it print its
-// totals to stderr. `ECO_MLIR_DCE` set to exactly `0` keeps the dead ops. `ECO_MLIR_FOLD_BLOCK_LOCAL` set to a non-empty value other than `0` limits folding to ops whose
-// operand is defined in the same block.
+// `CONSTANT_TAG` stands for the tag that `eco.get_tag` gives for the Empty constant. The 0 yielded for `%v` is a
+// placeholder, because the second branch's value has no field. The pass relies on the program projecting a field only
+// after testing for a tag that has it, so a placeholder is never used. The placeholder of a boxed field is the Empty
+// constant and not an undefined value, because the garbage collector may read it.
+//
+// Threading moves no allocation or call past another op. The branches go whole into the new join, which stands where
+// the old one stood, and gain only constants. So it brings no op that may collect in between the allocation of a String
+// and the writes that fill it, where a collection is not allowed.
+//
+// Erasing dead ops. Constructs whose reads are all gone, and closures that an earlier rewrite left without uses,
+// would otherwise be lowered to allocations or runtime calls. An unused call of a CAF (a top-level constant, compiled
+// to a function without parameters that is marked `eco.caf_memo` and caches its value in a slot) is erased too if the
+// CAF is pure in the sense of `cafBodyPure`. MLIR would keep it, because a call without the attribute `eco.cse_safe`
+// counts as having side effects, and it would stay a point where a collection may run. For a body that returns a
+// value, erasing the call at most delays the first evaluation: a later call that finds the slot empty computes the
+// value.
+//
+// The pass never merges two constructs. Making them one object could change the answer of `==`, as
+// EcoPipeline.cpp explains where it turns CSE off.
+//
+// Each function is changed on its own, so chunks of functions are processed in parallel with `eco::forEachChunk`.
+//
+// Environment variables control the steps, and the function that reads each one describes it: `ECO_MLIR_FOLD`,
+// `ECO_MLIR_FOLD_BLOCK_LOCAL`, `ECO_MLIR_THREAD_JOINS`, `ECO_MLIR_DCE` and `ECO_MLIR_DROP_CAF_CALLS` here, and
+// `ECO_MLIR_FOLD_LIST`, which turns the list folds on, in EcoOps.cpp.
 //
 //===----------------------------------------------------------------------===//
 
@@ -68,8 +74,8 @@ using namespace ::eco;
 
 namespace {
 
-// Returns whether the pass folds anything: false only when `ECO_MLIR_FOLD` is exactly `0`. The variable is read
-// once per process.
+/// Returns whether the pass does anything at all: false only when `ECO_MLIR_FOLD` is exactly `0`. The variable is read
+/// once per process.
 bool foldEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_MLIR_FOLD");
@@ -80,29 +86,35 @@ bool foldEnabled() {
     return on;
 }
 
-// Returns whether `ECO_MLIR_FOLD` is `census`, which asks for the fold totals on stderr. Read on every call.
+/// Returns whether `ECO_MLIR_FOLD` is `census`, which asks for the pass's totals on stderr. The variable is read on
+/// every call.
 bool foldCensus() {
     const char *e = ::getenv("ECO_MLIR_FOLD");
     return e && llvm::StringRef(e) == "census";
 }
 
-// Returns whether folding is limited to ops whose operand is defined in their own block: true when
-// `ECO_MLIR_FOLD_BLOCK_LOCAL` is set to a non-empty value other than `0`. Read on every call.
+/// Returns whether folding is limited to ops whose operand is defined in their own block: true when
+/// `ECO_MLIR_FOLD_BLOCK_LOCAL` is set to a non-empty value other than `0`. The variable is read on every call.
+///
+/// The limit does not apply to threading joins or to erasing dead ops.
 bool blockLocalOnly() {
     const char *e = ::getenv("ECO_MLIR_FOLD_BLOCK_LOCAL");
     return e && *e && !(e[0] == '0' && e[1] == '\0');
 }
 
-/**
- * The number of folds made, and of candidate ops skipped by the block-local limit, over the functions of one
- * chunk.
- */
+/// What the pass did to the functions of one chunk, for the census.
+///
+/// `folded` counts ops replaced by an existing value, and `tagFolded` those replaced by a new constant.
+/// `skippedNonLocal` counts the ops that the block-local limit kept from being tried, whether or not they would have
+/// folded. `deadErased` includes the calls in `cafCallsErased`, and counts an op erased together with its regions as
+/// one. `joinThreaded` counts the results added to joins.
 struct FoldCounts {
     unsigned cafCallsErased = 0;
     unsigned folded = 0, tagFolded = 0, skippedNonLocal = 0, deadErased = 0, joinThreaded = 0;
 };
 
-// Returns whether dead ops are erased after folding: false only when `ECO_MLIR_DCE` is exactly `0`. Read once.
+/// Returns whether dead ops, unused CAF calls included, are erased: false only when `ECO_MLIR_DCE` is exactly `0`. The
+/// variable is read once per process.
 bool dceEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_MLIR_DCE");
@@ -113,10 +125,8 @@ bool dceEnabled() {
     return on;
 }
 
-// Erases the trivially dead ops of `func` until none is left, and adds their number to `c`. Each round collects
-// the dead ops in post-order (an op inside a region before the op that holds it) and erases them in that order; an
-// op whose only users were erased becomes dead for the next round.
-// Returns whether joins are threaded: false only when `ECO_MLIR_THREAD_JOINS` is exactly `0`. Read once.
+/// Returns whether joins are threaded: false only when `ECO_MLIR_THREAD_JOINS` is exactly `0`. The variable is read
+/// once per process.
 bool threadJoinsEnabled() {
     static const bool on = [] {
         const char *e = std::getenv("ECO_MLIR_THREAD_JOINS");
@@ -125,9 +135,11 @@ bool threadJoinsEnabled() {
     return on;
 }
 
-// Returns the tag `eco.get_tag` reads from `v` when its definition shows it: a construct's constructor index, a
-// null-cons constant's declaration index, or an embedded constant's (False 0, True 1, Empty CONSTANT_TAG), as the
-// inline get_tag lowering (`expandGetTagMarkers`, EcoBackend.cpp) reads them.
+/// Returns the tag that `eco.get_tag` gives for `v`, or `std::nullopt` when the op that defines `v` does not show it.
+///
+/// The defining op must be an `eco.construct.custom`, an `eco.constant.null_cons` (a constructor without fields, held
+/// as a constant that carries its index) or an `eco.constant`. The numbers for the last must agree with the code that
+/// `expandGetTagMarkers` in EcoBackend.cpp generates to read a tag at run time.
 std::optional<int64_t> knownTag(Value v) {
     if (auto c = v.getDefiningOp<CustomConstructOp>())
         return static_cast<int64_t>(c.getTag());
@@ -143,7 +155,8 @@ std::optional<int64_t> knownTag(Value v) {
     return std::nullopt;
 }
 
-// Returns field `idx` of `v` when `v` is a construct with such a field of type `t`, else null.
+/// Returns the operand stored in field `idx` of `v`, or a null value unless `v` is defined directly by an
+/// `eco.construct.custom` that has such a field, of type `t`.
 Value knownField(Value v, int64_t idx, Type t) {
     auto c = v.getDefiningOp<CustomConstructOp>();
     if (!c)
@@ -154,8 +167,8 @@ Value knownField(Value v, int64_t idx, Type t) {
     return fields[idx];
 }
 
-// Returns whether `v` is known to have no field `idx`: an embedded constant, or a construct with fewer fields. A
-// projection of such a field is never reached in that branch.
+/// Returns whether the op that defines `v` shows that `v` has no field `idx`: it is an `eco.constant`, an
+/// `eco.constant.null_cons`, or an `eco.construct.custom` with at most `idx` fields.
 bool knownNoField(Value v, int64_t idx) {
     if (v.getDefiningOp<eco::ConstantOp>() || v.getDefiningOp<ConstantNullConsOp>())
         return true;
@@ -164,8 +177,8 @@ bool knownNoField(Value v, int64_t idx) {
     return false;
 }
 
-// Returns a value of type `t` for a branch that never reads it, built at `b`: zero of an integer or float type, the
-// Empty constant of a boxed one; null for any other type.
+/// Creates, at `b`, a constant of type `t` to stand for a field that the program does not read: zero for an integer or
+/// float type, and the Empty constant for `!eco.value`. Returns a null value, and creates nothing, for any other type.
 Value placeholder(OpBuilder &b, Location loc, Type t) {
     if (auto it = dyn_cast<IntegerType>(t))
         return arith::ConstantOp::create(b, loc, b.getIntegerAttr(it, 0));
@@ -176,15 +189,21 @@ Value placeholder(OpBuilder &b, Location loc, Type t) {
     return {};
 }
 
-// One use of a joined value that becomes an extra join result: the tag (field -1) or field `field` of type `type`,
-// and the ops it replaces.
+/// One thing that is read from a join's result, the tag or a field, which becomes a result of the threaded join.
+///
+/// Reads of the same field with different result types are separate `JoinUse`s.
 struct JoinUse {
-    int64_t field;
+    int64_t field; ///< The field's index, or -1 for the tag.
     Type type;
-    SmallVector<Operation *, 2> ops;
+    SmallVector<Operation *, 2> ops; ///< The reads, never null. `threadJoins` erases them when it threads the join.
 };
 
-// Threads the joins of `func` (see the file comment) and adds the number of join results threaded to `c`.
+/// Threads the joins of `func`, as the file comment describes, and adds the number of results it added to joins to
+/// `c.joinThreaded`.
+///
+/// Each result of a join is considered separately, and one that does not qualify is kept as it is. A result that
+/// another join yields does not qualify, because a yield is neither a tag read nor a projection. The objects that the
+/// branches built stay in place, no longer used by the yield, for `eraseDeadOps`.
 void threadJoins(func::FuncOp func, FoldCounts &c) {
     SmallVector<Operation *> joins;
     func.walk([&](Operation *op) {
@@ -201,7 +220,7 @@ void threadJoins(func::FuncOp func, FoldCounts &c) {
         if (yields.size() != join->getNumRegions())
             continue;
 
-        // For each result: the uses it threads, or none.
+        // The index of each result to thread, with what is read from it.
         SmallVector<std::pair<unsigned, SmallVector<JoinUse, 2>>, 2> plan;
         for (unsigned ri = 0; ri < join->getNumResults(); ++ri) {
             Value r = join->getResult(ri);
@@ -228,9 +247,8 @@ void threadJoins(func::FuncOp func, FoldCounts &c) {
             }
             if (!ok || uses.empty())
                 continue;
-            // Every branch must give every use: its tag known, each field the construct's operand of the same
-            // type, or a placeholder where the value has no such field. A field of another type (another
-            // constructor's field at that index) is not threaded.
+            // Every branch must be able to supply every use. A field that is there but has another type, for example
+            // because it belongs to another constructor, cannot be supplied, and gets no placeholder either.
             for (scf::YieldOp y : yields) {
                 Value v = y.getOperand(ri);
                 if (!knownTag(v))
@@ -246,8 +264,8 @@ void threadJoins(func::FuncOp func, FoldCounts &c) {
         if (plan.empty())
             continue;
 
-        // The join again, without the threaded results (every use of each is threaded, so the values built for
-        // them die) and with one more result per threaded use.
+        // The new join has the results that are kept, followed by one for each `JoinUse` in the order of `plan`. The
+        // yields and the replacement of the reads below rely on that order.
         llvm::SmallDenseSet<unsigned, 4> threaded;
         for (auto &pr : plan)
             threaded.insert(pr.first);
@@ -315,10 +333,12 @@ void threadJoins(func::FuncOp func, FoldCounts &c) {
     }
 }
 
-// The CAFs whose unused calls are dead (see the file comment), by symbol name.
+/// The symbol names of the CAFs whose unused calls may be erased: those that `cafBodyPure` accepts, or none when
+/// erasing them is switched off.
 using PureCafs = llvm::DenseSet<StringAttr>;
 
-// Returns whether unused calls of pure CAFs are erased: false only when `ECO_MLIR_DROP_CAF_CALLS` is exactly `0`.
+/// Returns whether unused calls of pure CAFs are erased: false only when `ECO_MLIR_DROP_CAF_CALLS` is exactly `0`. The
+/// variable is read once per process. With `ECO_MLIR_DCE=0` they are kept in any case.
 bool dropCafCallsEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_MLIR_DROP_CAF_CALLS");
@@ -327,8 +347,12 @@ bool dropCafCallsEnabled() {
     return on;
 }
 
-// Returns whether the body of the CAF `f` cannot log, crash or loop: no op has a region, and every op but the
-// return would be trivially dead without uses.
+/// Returns whether no op in the body of `f` has a region and every op that is not a terminator could be erased if it
+/// were unused, by MLIR's `wouldOpBeTriviallyDead`.
+///
+/// This is meant to accept only bodies that cannot log, crash or loop. A body with an ordinary call is refused; a call
+/// marked `eco.cse_safe` is allowed, since it has no effects. Terminators are not examined, so a body that ends in
+/// `eco.crash`, or that loops through branches between blocks, is accepted.
 bool cafBodyPure(func::FuncOp f) {
     bool pure = true;
     f.walk([&](Operation *op) {
@@ -344,7 +368,7 @@ bool cafBodyPure(func::FuncOp f) {
     return pure;
 }
 
-// Returns whether `op` is an unused call of one of `pureCafs`.
+/// Returns whether `op` is a direct `eco.call`, without operands or uses, of a function in `pureCafs`.
 bool isDeadCafCall(Operation *op, const PureCafs &pureCafs) {
     auto call = dyn_cast<eco::CallOp>(op);
     if (!call || !op->use_empty() || op->getNumOperands() != 0)
@@ -353,6 +377,10 @@ bool isDeadCafCall(Operation *op, const PureCafs &pureCafs) {
     return callee && pureCafs.contains(callee.getAttr());
 }
 
+/// Erases the ops of `func` that are trivially dead (unused, and without side effects that prevent erasing), and the
+/// unused calls of `pureCafs`, until none is left. Adds the numbers erased to `c`.
+///
+/// It works in rounds, because erasing an op can leave the ops that defined its operands without uses.
 void eraseDeadOps(func::FuncOp func, FoldCounts &c, const PureCafs &pureCafs) {
     for (;;) {
         SmallVector<Operation *> dead;
@@ -366,7 +394,7 @@ void eraseDeadOps(func::FuncOp func, FoldCounts &c, const PureCafs &pureCafs) {
         });
         if (dead.empty())
             return;
-        // An op nested in a dead region-holding op is erased with it: erase only the outermost dead ops.
+        // Erasing an op also erases the ops in its regions, so only the outermost dead ops are erased here.
         llvm::SmallPtrSet<Operation *, 16> deadSet(dead.begin(), dead.end());
         for (Operation *op : dead) {
             bool nested = false;
@@ -383,18 +411,17 @@ void eraseDeadOps(func::FuncOp func, FoldCounts &c, const PureCafs &pureCafs) {
     }
 }
 
-// Folds the projections, list heads and tails, and `eco.get_tag` ops in `func` whose `fold()` succeeds with one
-// result, except those skipped by the block-local limit, and adds the folds and skips to `c`.
-//
-// Every change stays inside `func`: uses are replaced, folded ops are erased, and the only op created is an
-// `arith.constant` in the folded op's block. An attribute result that is not a `TypedAttr` is not applied.
+/// Runs the pass's steps on `func`: folds its projections and `eco.get_tag` ops, then threads its joins and erases its
+/// dead ops, unless those steps are turned off. Adds what was done to `c`.
+///
+/// It changes nothing outside `func`, so different functions may be processed on different threads if each thread has a
+/// `c` of its own and none changes `pureCafs`.
 void foldFunction(func::FuncOp func, FoldCounts &c, const PureCafs &pureCafs) {
     SmallVector<Operation *> dead;
 
-    // walk() visits ops in program order within a block, so in a chain
-    // `%b = project(%a); %c = project(%b)` the uses of %b have already been
-    // replaced when %c is visited, and the chain collapses in one walk.
-    // Erasure is deferred so that the walk is not invalidated.
+    // The walk visits the ops of a block in order, so in a chain `%b = project(%a); %c = project(%b)` the uses of `%b`
+    // have been replaced when `%c` is visited, and one walk folds the whole chain. The folded ops are erased after the
+    // walk, so that it is not invalidated.
     func.walk([&](Operation *op) {
         if (!isa<CustomProjectOp, RecordProjectOp, Tuple2ProjectOp,
                  Tuple3ProjectOp, ListHeadOp, ListTailOp, GetTagOp>(op))
@@ -415,8 +442,7 @@ void foldFunction(func::FuncOp func, FoldCounts &c, const PureCafs &pureCafs) {
             ++c.folded;
             return;
         }
-        // A fold hook may not create ops, so an attribute result is
-        // materialized here, as an arith.constant just before the op.
+        // The hook of `eco.get_tag` returns the tag as an attribute, and leaves it to its caller to make a constant.
         if (auto attr = dyn_cast_if_present<Attribute>(results[0])) {
             auto typed = dyn_cast<TypedAttr>(attr);
             if (!typed)
@@ -437,12 +463,10 @@ void foldFunction(func::FuncOp func, FoldCounts &c, const PureCafs &pureCafs) {
         eraseDeadOps(func, c, pureCafs);
 }
 
-/**
- * The `eco-fold-project` pass: a module pass that folds every function with a body, in parallel chunks.
- *
- * It is a module pass rather than one nested on functions so that the pass manager runs it once per module instead
- * of once per function.
- */
+/// The `eco-fold-project` pass, which runs `foldFunction` on every function of the module that has a body.
+///
+/// It is a module pass, not one nested on functions, because it needs the bodies of the module's CAFs before it changes
+/// any function, and because it divides the functions into parallel chunks itself.
 struct EcoFoldProjectPass
     : public PassWrapper<EcoFoldProjectPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoFoldProjectPass)
@@ -463,7 +487,7 @@ struct EcoFoldProjectPass
 
         std::atomic<uint64_t> folded{0}, tagFolded{0}, skippedNonLocal{0}, deadErased{0}, joinThreaded{0};
         std::atomic<uint64_t> cafCallsErased{0};
-        // Read-only from here on, so the chunks share it.
+        // Filled before the chunks start and only read by them, so they can share it.
         PureCafs pureCafs;
         if (dceEnabled() && dropCafCallsEnabled())
             for (func::FuncOp f : getOperation().getOps<func::FuncOp>())

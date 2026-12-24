@@ -1,11 +1,3 @@
-//===- JvmDialect.cpp - the `jvm` dialect: registration, types, helpers -----===//
-//
-// Registers the dialect's types and ops, verifies the types and the
-// `jvm.main_class` module attribute, and implements the type/descriptor helpers
-// of JvmDialect.h. The op verifiers are in JvmOps.cpp.
-//
-//===----------------------------------------------------------------------===//
-
 #include "JvmDialect.h"
 
 #include "mlir/IR/Builders.h"
@@ -25,7 +17,7 @@ using namespace mlir;
 
 namespace eco::jvm::ir {
 
-// Registers every type and op generated from JvmDialect.td and JvmOps.td.
+/// Registers every type and op generated from JvmDialect.td and JvmOps.td.
 void JvmDialect::initialize() {
     addTypes<
 #define GET_TYPEDEF_LIST
@@ -41,7 +33,8 @@ void JvmDialect::initialize() {
 
 namespace {
 
-// An internal class name: non-empty, no '.', ';' or '[' and not starting or ending with '/'.
+/// Returns whether `n` has the shape of an internal class name such as `java/lang/Object`: one or more non-empty
+/// segments separated by `/`, without `.`, `;` or `[`. Nothing else about the characters is checked.
 bool validInternalName(llvm::StringRef n) {
     return !n.empty() && n.find_first_of(".;[") == llvm::StringRef::npos && !n.starts_with("/") &&
            !n.ends_with("/") && !n.contains("//");
@@ -49,6 +42,7 @@ bool validInternalName(llvm::StringRef n) {
 
 } // namespace
 
+/// Refuses a class name that is not shaped like an internal name.
 LogicalResult RefType::verify(llvm::function_ref<InFlightDiagnostic()> emitError, llvm::StringRef class_name) {
     if (!validInternalName(class_name)) {
         return emitError() << "!jvm.ref needs an internal class name (like \"java/lang/Object\"), not \""
@@ -57,6 +51,7 @@ LogicalResult RefType::verify(llvm::function_ref<InFlightDiagnostic()> emitError
     return success();
 }
 
+/// Refuses a class name that is not shaped like an internal name.
 LogicalResult UninitType::verify(llvm::function_ref<InFlightDiagnostic()> emitError, llvm::StringRef class_name) {
     if (!validInternalName(class_name)) {
         return emitError() << "!jvm.uninit needs an internal class name, not \"" << class_name << "\"";
@@ -64,6 +59,7 @@ LogicalResult UninitType::verify(llvm::function_ref<InFlightDiagnostic()> emitEr
     return success();
 }
 
+/// Refuses an element type that an array cannot have, as `isArrayElementType` tells.
 LogicalResult ArrayType::verify(llvm::function_ref<InFlightDiagnostic()> emitError, Type element) {
     if (!isArrayElementType(element)) {
         return emitError() << "!jvm.array element must be i1, i8, ui16, i16, i32, i64, f32, f64 or a "
@@ -73,12 +69,19 @@ LogicalResult ArrayType::verify(llvm::function_ref<InFlightDiagnostic()> emitErr
     return success();
 }
 
-// ========== The jvm.main_class module attribute ==========
+// ========== Dialect attributes ==========
 
+/// Checks an attribute whose name starts with `jvm.` and that is not one of the op's own. There are three, and any
+/// other name is an error:
+///
+///   * `jvm.main_class`, a string on the module, names the program's main class. That must be a `jvm.class` of the
+///     module with a `public static` method `main([Ljava/lang/String;)V`.
+///   * `jvm.remat` and `jvm.sink`, unit attributes on a `jvm` op with at most one result, are hints to the pass that
+///     puts methods in stack form. The first says that the value may be computed again at each use, the second that the
+///     op may be moved to its only use. Only their form is checked here, not whether they are justified.
 LogicalResult JvmDialect::verifyOperationAttribute(Operation *op, NamedAttribute attr) {
     llvm::StringRef attr_name = attr.getName().getValue();
     if (attr_name == "jvm.remat" || attr_name == "jvm.sink") {
-        // Hints of the eco -> jvm conversion for jvm-stackify (README.md, "Hints").
         if (!isa<UnitAttr>(attr.getValue()) || op->getNumResults() > 1 || !isa<JvmDialect>(op->getDialect())) {
             return op->emitError() << "'" << attr_name << "' is a unit attribute of a jvm op with at most one result";
         }
@@ -376,8 +379,9 @@ Operation *lookupModuleClass(Operation *scope, llvm::StringRef name) {
 
 namespace {
 
-// Is class `from` (an internal name) a subtype of class `to`, following the declared supers and
-// interfaces of module classes? Classes outside the module are trusted (see isAssignable).
+/// Returns whether class `from` is assignable to class or interface `to`, both internal names, by the rules for classes
+/// that `isAssignable` gives. `depth` is the number of steps taken so far, 0 for a first call. Its limit ends the
+/// search when declared superclasses or interfaces form a cycle.
 bool classAssignable(llvm::StringRef from, llvm::StringRef to, Operation *scope, int depth) {
     if (from == to || to == "java/lang/Object") {
         return true;
@@ -391,7 +395,7 @@ bool classAssignable(llvm::StringRef from, llvm::StringRef to, Operation *scope,
     }
     for (Attribute a : cls.getInterfaces()) {
         llvm::StringRef i = cast<StringAttr>(a).getValue();
-        // An interface outside the module counts only when it is the target itself.
+        // Not trusted when outside the module, or one such interface would make the class assignable to everything.
         if (i == to || (lookupModuleClass(scope, i) && classAssignable(i, to, scope, depth + 1))) {
             return true;
         }
@@ -418,7 +422,6 @@ bool isAssignable(Type from, Type to, Operation *scope) {
         }
         return classAssignable(cast<RefType>(from).getClassName(), t, scope, 0);
     }
-    // `to` is an array.
     auto fa = dyn_cast<ArrayType>(from);
     if (!fa) {
         return false;

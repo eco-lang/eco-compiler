@@ -1,7 +1,8 @@
 //===- JvmEmitter.cpp - stack-form `jvm` classes to class files -------------===//
 //
-// See JvmEmitter.h. Each op maps to exactly one CodeBuilder call (the table in
-// README.md, "Emitter contract"); jvm.fallthrough maps to none.
+// `MethodEmitter` writes a method body, and its `emit` holds the table that says
+// which `CodeBuilder` call each op becomes. `emitClass` writes the class around the
+// methods.
 //
 //===----------------------------------------------------------------------===//
 
@@ -19,8 +20,12 @@ namespace eco::jvm::ir {
 
 namespace {
 
+/// Returns `s` as the string type that the class-file library takes. The view refers to the characters of `s` and is
+/// valid as long as they are.
 std::string_view sv(llvm::StringRef s) { return std::string_view(s.data(), s.size()); }
 
+/// Returns the condition of the class-file library that means the same as the dialect's `c`. A number that is no
+/// condition gives `Eq`.
 jvm::Cond toCond(Cond c) {
     switch (c) {
     case Cond::eq:
@@ -39,7 +44,8 @@ jvm::Cond toCond(Cond c) {
     return jvm::Cond::Eq;
 }
 
-// The CodeBuilder element of a primitive array type.
+/// Returns the element type for a newarray instruction that makes an array of `e`, which must be a primitive array
+/// element type of the dialect. Any type not listed here, not only `i64`, gives `Long`.
 ArrayElem arrayElem(Type e) {
     if (e.isSignlessInteger(1)) {
         return ArrayElem::Boolean;
@@ -65,9 +71,11 @@ ArrayElem arrayElem(Type e) {
     return ArrayElem::Long;
 }
 
+/// Returns whether a value of type `t` takes two slots of the operand stack, as a long or a double does.
 bool isCategory2(Type t) { return t.isSignlessInteger(64) || t.isF64(); }
 
-// "file:line:col" of an op, for error messages.
+/// Returns the location of `op` for an error message: `file:line:col` of the first file position found in the op's
+/// location, or, if there is none, the location as MLIR prints it.
 std::string where(Operation *op) {
     if (auto flc = op->getLoc()->findInstanceOf<FileLineColLoc>()) {
         return flc.getFilename().str() + ":" + std::to_string(flc.getLine()) + ":" + std::to_string(flc.getColumn());
@@ -78,15 +86,22 @@ std::string where(Operation *op) {
     return s;
 }
 
-/**
- * Emits one stack-form method body through a CodeBuilder.
- */
+/// The translation of one method body into bytecode, used for a single call of `run`.
+///
+/// It refers to the method op and to the `ClassWriter` it was made with, and both must outlive it.
 class MethodEmitter {
 public:
+    /// Prepares to emit `m`, whose constants go into the pool of `cw`. `m` must be verified, in stack form and have a
+    /// body.
     MethodEmitter(ClassWriter &cw, MethodOp m)
         : method(m), cb(cw, static_cast<u16>(m.getAccess()), sv(m.getSymName()), sv(m.getDescriptor())) {}
 
-    // Emits the body; returns the method or CodeBuilder's error (with the failing op's location).
+    /// Emits the body and returns the finished method, ready to be added to the `ClassWriter`. May be called once.
+    ///
+    /// An error that the builder has recorded by the end of an op is returned with that op's location after it. It need
+    /// not be the op's fault: too many parameters or locals, for example, are noticed at the first op. An error that
+    /// `CodeBuilder::finish` finds, such as too much code, has no location. An op that `emit` does not know is
+    /// an error too, with the op's location.
     Result<MethodInfo> run() {
         declareLocals();
         Region &body = method.getBody();
@@ -106,7 +121,7 @@ public:
                                  where(&op) + "]"};
                 }
                 if (cb.hasError()) {
-                    auto r = cb.finish(); // Returns the sticky error.
+                    auto r = cb.finish(); // Returns the error already recorded.
                     return Error{r.error().message + " [at " + where(&op) + "]"};
                 }
             }
@@ -115,8 +130,9 @@ public:
     }
 
 private:
-    // One Local handle per entry of the `locals` table: the receiver and parameters are the
-    // builder's own, the rest are declared in table order (which fixes their slots).
+    /// Fills `locals` with one handle for each entry of the method's `locals` table. The table starts with the
+    /// receiver, if there is one, and the parameters, which the builder has already. The rest are declared here in
+    /// table order, which decides their slots.
     void declareLocals() {
         ArrayAttr table = *method.getLocals();
         size_t fixed = 0;
@@ -135,13 +151,18 @@ private:
         }
     }
 
+    /// Returns the handle for entry `index` of the `locals` table, or, if there is none, an invalid handle, which the
+    /// builder reports as an error when it is used.
     Local local(uint32_t index) { return index < locals.size() ? locals[index] : Local{}; }
 
+    /// Splits a reference to a field or method into the internal name of its class and its own name. The views refer to
+    /// strings held by the MLIR context and are valid as long as it is.
     static std::pair<std::string_view, std::string_view> member(SymbolRefAttr r) {
         return {sv(r.getRootReference().getValue()), sv(r.getLeafReference().getValue())};
     }
 
-    // The one CodeBuilder call of `op`.
+    /// Makes the one builder call that `op` stands for, or none for `jvm.fallthrough`. If `op` is not an instruction
+    /// this function knows, sets `unsupported` instead.
     void emit(Operation &op) {
         if (auto s = dyn_cast<SimpleInsn>(op)) {
             cb.op(s.cbOp());
@@ -216,7 +237,7 @@ private:
             .Case([&](NewArrayOp a) { cb.newArray(arrayElem(cast<ArrayType>(a.getType()).getElementType())); })
             // Control flow.
             .Case([&](GotoOp g) { cb.goTo(labels[g.getDest()]); })
-            .Case([&](FallthroughOp) {}) // Encodes to nothing: the next block follows.
+            .Case([&](FallthroughOp) {}) // The target is the next block, so no code is needed.
             .Case([&](IfOp c) { cb.ifZero(toCond(c.getCond()), labels[c.getTaken()]); })
             .Case([&](IfICmpOp c) { cb.ifICmp(toCond(c.getCond()), labels[c.getTaken()]); })
             .Case([&](IfACmpOp c) { cb.ifACmp(toCond(c.getCond()), labels[c.getTaken()]); })
@@ -243,11 +264,11 @@ private:
             .Default([&](Operation *o) { unsupported = o->getName().getStringRef().str(); });
     }
 
-    MethodOp method;                        // The method being emitted.
-    CodeBuilder cb;                         // Its builder.
-    std::vector<Local> locals;              // Handles by `locals` table index.
-    llvm::DenseMap<Block *, Label> labels;  // A label per non-entry block.
-    std::string unsupported;                // Name of an op without an encoding, if any.
+    MethodOp method;
+    CodeBuilder cb;
+    std::vector<Local> locals;              ///< By index in the `locals` table.
+    llvm::DenseMap<Block *, Label> labels;  ///< For every block but the entry block, which no op may branch to.
+    std::string unsupported;                ///< The name of an op that `emit` did not know. Empty if there was none.
 };
 
 } // namespace
@@ -302,8 +323,9 @@ Result<EmittedClass> emitClass(ClassOp cls) {
 
 Result<u32> methodCodeLength(MethodOp m, llvm::StringRef class_name) {
     ClassWriter cw(sv(class_name));
+    // The entries only use up the indices that a short ldc can name. No ldc refers to a Utf8 entry itself.
     for (int i = 0; i < 256; ++i) {
-        cw.pool().utf8("\x01pad" + std::to_string(i)); // Utf8 entries: no ldc can name them.
+        cw.pool().utf8("\x01pad" + std::to_string(i));
     }
     MethodEmitter me(cw, m);
     Result<MethodInfo> info = me.run();

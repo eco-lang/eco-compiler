@@ -703,3 +703,10 @@ meaning. (In the same change `retarget` in Heap.hpp keeps bit 53, the `Hashed` v
 tag bits 43-52: as for HEAP_086, a bit outside every model's abstraction of a slot.) **Verdict: no model change
 needed.** Covered by `test/allocator/HashSlotViewTest.cpp` (serial, parallel and region minors, tenuring, majors,
 CAF promotion), which fails with bit 53 dropped from `retarget` and passes with it kept.
+
+## 2026-12-24: comments rewritten — census Allocator.hpp `0fbe5d0215e1`
+
+Change: only comments in `runtime/src/allocator/Allocator.hpp` changed; with comments removed, the file is
+identical to the version pinned before, checked by script. The census had counted two lines of an old block
+comment that mention a mutex; that comment has been rewritten. No atomic step, lock, shared location or
+memory order is added, removed or reordered. **Verdict: no model change needed.**

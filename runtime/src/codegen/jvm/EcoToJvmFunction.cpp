@@ -1,9 +1,13 @@
 //===- EcoToJvmFunction.cpp - converting one eco function: values, control flow ===//
 //
-// Control flow follows R1 §5 (design_docs/jvm-backend/lowering.md §1):
-// bodies are single blocks; eco.case, scf.while and scf.if nest regions; the
-// only terminators are eco.return (function level), eco.yield, scf.condition
-// and scf.yield. Every branch happens with an empty operand stack (D6).
+// Each construct with regions is emitted as its regions one after the other, with
+// labels between them. The values that cross a label need no block arguments here:
+// they are stored into variables, and the `MethodBuilder` makes the arguments.
+//
+// The results of an `scf.while` share the variables of its after region's
+// arguments, and the results of an `scf.for` those of its iteration arguments,
+// which saves a copy. The arguments cannot be used after the loop, nor the results
+// inside it.
 //
 //===----------------------------------------------------------------------===//
 
@@ -76,7 +80,6 @@ void FunctionConverter::box(SsaKind k) {
         callRt("boxFloat", "(D)Ljava/lang/Object;");
         break;
     case SsaKind::I32:
-        // An i32 reaching the heap is a Char (JvmTypes.h).
         callRt("boxChar", "(I)Ljava/lang/Object;");
         break;
     case SsaKind::I1:
@@ -164,9 +167,7 @@ std::string profileHintFor(llvm::StringRef n) {
     if (n == "eco.is_word" || n == "eco.constant.spare") {
         return "repr.nullableMaybe=false";
     }
-    // The bytes encoder side (eco.span.alloc/cursor/length/write/write_scalar/copy/finish,
-    // eco.string.utf8_width/utf8_encode, eco.bytes.encoder_width/encoder_write) is lowered since phase
-    // 6 (K1, EcoToJvmSpan.cpp); the decoder side is not (K1: bytesFusion.decode stays off).
+    // Only the ops that decode bytes. Those that encode them are lowered, in EcoToJvmSpan.cpp.
     if (n == "eco.span.require" || n == "eco.span.read" || n == "eco.span.read_scalar" || n == "eco.span.advance" ||
         n == "eco.span.extract" || n == "eco.string.utf8_decode") {
         return "bytesFusion.decode=false";
@@ -242,7 +243,6 @@ bool FunctionConverter::lowerBlock(mlir::Block &block, mlir::Operation *&term) {
 
 bool FunctionConverter::lowerOp(mlir::Operation *op) {
     if (isRemat(op)) {
-        // A constant is defined once, here; jvm-stackify re-emits it at each use.
         cb.mark("jvm.remat");
         emitConstant(op);
         cb.mark(nullptr);
@@ -266,7 +266,7 @@ bool FunctionConverter::lowerOp(mlir::Operation *op) {
         return lowerJoinpoint(op);
     }
     if (n == "eco.load_global" || n == "eco.store_global") {
-        // A non-CAF eco.global: a static field of the globals class (JvmSymbols.h).
+        // `syms.globals` has only the plain globals. The slot of a CAF is not one, and so is an error here.
         auto g = op->getAttrOfType<mlir::FlatSymbolRefAttr>("global");
         auto it = g ? syms.globals.find(g.getValue().str()) : syms.globals.end();
         if (it == syms.globals.end()) {
@@ -327,13 +327,10 @@ std::string FunctionConverter::run() {
     if (!f.getBody().hasOneBlock()) {
         return "@" + fn.name + " has more than one block; the JVM backend needs structured control flow";
     }
-    // Parameters.
     if (entry.getNumArguments() != fn.params.size()) {
         return "@" + fn.name + ": entry block arguments do not match the signature";
     }
     if (fn.wide) {
-        // (Object[] args): argument i is args[i], unboxed, read once at entry; jvm-stackify reads it
-        // again at each use (jvm.remat) instead of giving it a local.
         for (auto [i, arg] : llvm::enumerate(entry.getArguments())) {
             cb.mark("jvm.remat");
             cb.load(cb.param(0));
@@ -348,7 +345,6 @@ std::string FunctionConverter::run() {
             bindLocal(arg, cb.param(i));
         }
     }
-    // elm/core's List.range builds its result in the runtime (chunk views above 32 elements, S5).
     if (lowerListRangeBody()) {
         if (!error.empty()) {
             return error;
@@ -362,9 +358,9 @@ std::string FunctionConverter::run() {
         }
         return "";
     }
-    // A projection used once in its block may be evaluated at that use (jvm.sink).
-    // (Not when that use is a closure creation or partial application that is not emitted: the
-    // value is then read where the closure would have been applied.)
+    // If the one use of a projection is an `eco.papCreate` or `eco.papExtend` that `isElided` leaves out, the value
+    // may be read instead where the closure is applied or where a value it holds is read, which can be in another
+    // block or more than once. So such a projection is not marked.
     f->walk([&](mlir::Operation *op) {
         if (isProjection(op) && op->getNumResults() == 1 && op->getResult(0).hasOneUse() &&
             op->getResult(0).user_begin()->getBlock() == op->getBlock()) {
@@ -379,16 +375,14 @@ std::string FunctionConverter::run() {
     if (!error.empty()) {
         return error;
     }
-    // Span cursor classes (JVM_SPAN_001) and the list tag tests (JVM_CGEN_011), before the body.
     if (!analyseCursors()) {
         return error;
     }
+    // These two remove ops from `sinkable`.
     analyseTagTests();
-    // The scf.while list walks that carry (node, idx) cursors (plan 04 S3, EcoToJvmListCursor.cpp).
     analyseListCursors();
-    // CAF memo (CGEN_068): return the cached value when set; the body's eco.return stores it.
-    // As natively, nothing guards re-entry: a thunk that refers to itself recomputes. A scalar
-    // CAF's value field is set when its boolean flag is, since every primitive value is valid.
+    // A CAF returns the value it has, if any. Nothing guards against a CAF that needs its own value while it is being
+    // computed: it is then entered again. A scalar CAF needs the flag because any long, double or int can be its value.
     if (fn.caf && fn.caf_scalar) {
         Label compute = cb.newLabel();
         cb.getStatic(fn.owner, fn.caf_flag, "Z");
@@ -449,7 +443,6 @@ bool FunctionConverter::lowerReturn(mlir::Operation *op) {
         return true;
     }
     if (fn.caf && fn.caf_scalar) {
-        // The value is pushed twice rather than duplicated, since a long or double takes two slots.
         push(op->getOperand(0));
         cb.putStatic(fn.owner, fn.caf_field, descOf(fn.results[0]));
         cb.iconst(1);
@@ -472,9 +465,8 @@ bool FunctionConverter::storeYield(mlir::Operation *term, mlir::ValueRange vals,
         return fail(term, "yields " + std::to_string(vals.size()) + " values for " + std::to_string(dests.size()) +
                               " results");
     }
-    // No yield operand is ever one of its destinations (each destination is a fresh SSA value
-    // defined by the region's parent op or a block argument of another region), so the stores
-    // can be sequential.
+    // The callers pass destinations that are results of the op around the values, or arguments of a region that the
+    // values are not in. Neither is visible where the values are, so no value is one of the destinations.
     for (auto [v, d] : llvm::zip(vals, dests)) {
         SsaKind kv = kindOf(v, term), kd = kindOf(d, term);
         if (kv != kd) {
@@ -483,7 +475,6 @@ bool FunctionConverter::storeYield(mlir::Operation *term, mlir::ValueRange vals,
         push(v);
         pop(d);
     }
-    // A carried list position's index travels beside it (EcoToJvmListCursor.cpp).
     storeCursorIndices(vals, dests);
     return true;
 }
@@ -524,8 +515,6 @@ bool FunctionConverter::lowerLeavingTerminator(mlir::Operation *term, bool &hand
     mlir::Operation *parent = term->getParentOp();
     llvm::StringRef pn = parent ? parent->getName().getStringRef() : "";
     if (pn == "eco.joinpoint") {
-        // EcoToLLVMControlFlow.cpp lowerJoinpointRegion: an eco.return directly in a joinpoint's body or
-        // continuation branches to the code after the joinpoint; its operands are dropped.
         auto id = parent->getAttrOfType<mlir::IntegerAttr>("id");
         auto it = id ? joinpoints.find(id.getInt()) : joinpoints.end();
         if (it == joinpoints.end()) {
@@ -553,12 +542,8 @@ bool FunctionConverter::lowerJump(mlir::Operation *op) {
     return true;
 }
 
-// eco.joinpoint (EcoToLLVMControlFlow.cpp JoinpointOpLowering, the general lowering): the
-// continuation runs first; a jump to the joinpoint's id passes its operands to the body's arguments
-// and branches to the body, which may jump to it again (a loop) or to an enclosing joinpoint; an
-// eco.return directly in either region continues after the joinpoint. EcoControlFlowToSCF's
-// rewrite of a loop-shaped joinpoint (scf_candidate + scf_case_loop, set by JoinpointNormalization)
-// into an scf.while is not reproduced: it is never compiler output and no fixture relies on it.
+// The native compiler turns some joinpoints that carry the label `scf_case_loop` into an `scf.while`. Here all
+// joinpoints are lowered the same way, whatever labels they have.
 bool FunctionConverter::lowerJoinpoint(mlir::Operation *op) {
     auto id = op->getAttrOfType<mlir::IntegerAttr>("id");
     if (!id || op->getNumRegions() != 2 || !op->getRegion(0).hasOneBlock()) {
@@ -629,34 +614,16 @@ bool FunctionConverter::lowerYieldRegion(mlir::Region &region, llvm::StringRef t
     return storeYield(term, term->getOperands(), dests);
 }
 
-// eco.case (E3: the native lowering is the reference). One region per tag; the dispatch key is
-// the constructor tag (Rt.getTag: Custom tag, True 1, False 0, NullCons tag, Empty 0xFFFD), an i1
-// as 0/1, or for case_kind int / chr the scrutinee's number; a str case compares the scrutinee with
-// string_patterns in order by string equality and takes the last region when none matches.
-//
-// Natively an int, chr or constructor case is dispatched by one of two rules, depending on which
-// pass lowers it:
-//
-//   * EcoControlFlowToSCF.cpp CaseToScfIfPattern (two regions, every region ending in eco.yield, no
-//     eco.joinpoint ancestor, no str case nested inside, no aggregate result): region 1 when the key
-//     equals tags[1], else region 0. An i1 key is the condition itself when tags[1] is 1, and its
-//     negation for any other tags[1].
-//   * every other case (CaseToScfIndexSwitchPattern, CaseToScfIfChainPattern, and
-//     EcoToLLVMControlFlow.cpp CaseOpLowering for what the SCF pass leaves): region i for the first
-//     i < n-1 whose tag equals the key, else the last region.
-//
-// The two agree whenever the key equals one of the two tags of a two-way case; they differ for a
-// key matching neither (case_char_high_codepoints_jit.mlir pins it), so both are reproduced.
 bool FunctionConverter::pushCaseKey(mlir::Operation *op, llvm::StringRef kind, SsaKind sk, bool &is_long) {
     mlir::Value scrut = op->getOperand(0);
     is_long = false;
     if (sk == SsaKind::I1) {
-        // An i1 scrutinee: the Bool as 0/1 (CaseOpLowering zero-extends it to the i32 tag).
         push(scrut);
         return true;
     }
     if (kind == "int") {
-        // lowerIntegerOrCharCase: an i64 as it is, an i32 zero-extended, a boxed Int unboxed.
+        // The verifier of `eco.case` accepts only an `i64` here, and only an `i32` for a Char. The other forms are
+        // converted as the native compiler does.
         is_long = true;
         push(scrut);
         if (sk == SsaKind::Ref) {
@@ -671,7 +638,6 @@ bool FunctionConverter::pushCaseKey(mlir::Operation *op, llvm::StringRef kind, S
         return true;
     }
     if (kind == "chr") {
-        // lowerIntegerOrCharCase: an i32 as it is, an i64 truncated, a boxed Char unboxed.
         push(scrut);
         if (sk == SsaKind::Ref) {
             unbox(SsaKind::I32);
@@ -692,8 +658,8 @@ bool FunctionConverter::pushCaseKey(mlir::Operation *op, llvm::StringRef kind, S
 
 namespace {
 
-// Whether natively EcoControlFlowToSCF's CaseToScfIfPattern lowers this case (see lowerCase): the
-// rule is shared with that pass (Passes/EcoCaseDispatch.h), so the two cannot drift.
+/// Returns whether the native compiler makes an `scf.if` of `op`, by the test it uses itself, `eco::caseLowersToScfIf`.
+/// False if `op` is not an `eco.case`. `kind` is not used.
 bool loweredAsScfIf(mlir::Operation *op, llvm::StringRef kind) {
     (void)kind;
     auto c = llvm::dyn_cast<::eco::CaseOp>(op);
@@ -702,6 +668,15 @@ bool loweredAsScfIf(mlir::Operation *op, llvm::StringRef kind) {
 
 } // namespace
 
+// How the region is chosen, for a case with more than one:
+//
+//   * A string case compares the scrutinee with each pattern in turn and takes the region of the first that is equal,
+//     or the last region. There is one pattern fewer than there are regions.
+//   * A two-way case that natively becomes an `scf.if` takes region 1 if the key equals `tags[1]`, else region 0. An
+//     `i1` key is not compared: region 1 is taken on true if `tags[1]` is 1, and on false for any other `tags[1]`.
+//   * Any other case takes the first region whose tag equals the key, or the last region, whose tag is not compared.
+//
+// For a two-way case, the last two rules differ only if the key equals neither tag, or both.
 bool FunctionConverter::lowerCase(mlir::Operation *op) {
     auto tags_attr = op->getAttrOfType<mlir::DenseI64ArrayAttr>("tags");
     auto kind_attr = op->getAttrOfType<mlir::StringAttr>("case_kind");
@@ -735,7 +710,6 @@ bool FunctionConverter::lowerCase(mlir::Operation *op) {
                 return fail(op, "string_patterns entry is not a string");
             }
             push(scrut);
-            // The pattern by its decoded text, as the literal op (one field per text).
             std::optional<std::string> text = stringLiteralText(s.getValue());
             if (!text) {
                 return fail(op, "string pattern with an unpaired surrogate");
@@ -749,7 +723,7 @@ bool FunctionConverter::lowerCase(mlir::Operation *op) {
         bool is_long = false;
         bool scf_if = loweredAsScfIf(op, kind);
         if (!is_long && !(kind == "int" && sk != SsaKind::I1)) {
-            // Int keys are compared as i32 (get_tag, a chr code point, an i1).
+            // These keys are ints, so the tags must be too.
             for (size_t i = 0; i < n; ++i) {
                 if (tags[i] < INT32_MIN || tags[i] > INT32_MAX) {
                     return fail(op, "case tag " + std::to_string(tags[i]) + " does not fit 32 bits");
@@ -757,7 +731,7 @@ bool FunctionConverter::lowerCase(mlir::Operation *op) {
             }
         }
         if (kind == "int" && sk != SsaKind::I1 && n > 2) {
-            // A long key compared with each tag in turn (the key is pushed again for every tag).
+            // The JVM has no switch on a long.
             for (size_t i = 0; i + 1 < n; ++i) {
                 if (!pushCaseKey(op, kind, sk, is_long)) {
                     return false;
@@ -772,10 +746,9 @@ bool FunctionConverter::lowerCase(mlir::Operation *op) {
                 return false;
             }
             if (n == 2 && scf_if && sk == SsaKind::I1) {
-                // Region 1 when the i1 is 1 (tags[1] == 1) or 0 (any other tags[1]); region 0 follows.
+                // Where no branch is taken, region 0 follows, here and in the next two arms.
                 cb.ifZero(tags[1] == 1 ? Cond::Ne : Cond::Eq, region_labels[1]);
             } else if (n == 2 && scf_if) {
-                // Region 1 when the key equals tags[1]; region 0 follows.
                 if (is_long) {
                     cb.lconst(tags[1]);
                     cb.op(Op::LCmp);
@@ -785,7 +758,6 @@ bool FunctionConverter::lowerCase(mlir::Operation *op) {
                     cb.ifICmp(Cond::Eq, region_labels[1]);
                 }
             } else if (n == 2) {
-                // Region 0 when the key equals tags[0], else region 1.
                 if (is_long) {
                     cb.lconst(tags[0]);
                     cb.op(Op::LCmp);
@@ -797,7 +769,7 @@ bool FunctionConverter::lowerCase(mlir::Operation *op) {
                     cb.ifICmp(Cond::Ne, region_labels[1]);
                 }
             } else {
-                // The first region with a tag wins; a later duplicate is unreachable.
+                // `intSwitch` refuses a repeated key. The first region with a tag wins.
                 std::vector<std::pair<i32, Label>> cases;
                 std::set<i32> seen;
                 for (size_t i = 0; i + 1 < n; ++i) {
@@ -824,10 +796,6 @@ bool FunctionConverter::lowerCase(mlir::Operation *op) {
     return true;
 }
 
-// scf.while (MLIR SCF semantics): the before region takes the loop-carried values, computes a
-// condition and forwards scf.condition's other operands; if the condition holds they become the
-// after region's arguments, whose scf.yield gives the next loop-carried values; otherwise they
-// are the op's results.
 bool FunctionConverter::lowerWhile(mlir::Operation *op) {
     if (op->getNumRegions() != 2 || !op->getRegion(0).hasOneBlock() || !op->getRegion(1).hasOneBlock()) {
         return fail(op, "scf.while without single-block before and after regions");
@@ -840,12 +808,10 @@ bool FunctionConverter::lowerWhile(mlir::Operation *op) {
     if (after.getNumArguments() != op->getNumResults()) {
         return fail(op, "scf.while results do not match the after region's arguments");
     }
-    // Initial values.
     if (!storeYield(op, op->getOperands(), before.getArguments())) {
         return false;
     }
-    // The op's results and the after region's arguments both receive scf.condition's operands and
-    // are never written elsewhere, so they share locals.
+    // Both stand for the values that `scf.condition` passes on after the condition, so they can share a variable.
     for (auto [r, a] : llvm::zip(op->getResults(), after.getArguments())) {
         if (r.getType() != a.getType()) {
             return fail(op, "scf.while result type " + typeStr(r.getType()) + " differs from after argument " +
@@ -880,16 +846,10 @@ bool FunctionConverter::lowerWhile(mlir::Operation *op) {
     }
     cb.goTo(head);
     cb.bind(exit);
-    // Used results at carried list positions become list values (a view when inside a chunk's run).
     materialiseCursorResults(op);
     return true;
 }
 
-// scf.for (MLIR SCF semantics): the induction variable starts at the lower bound and the body runs
-// while it is below the upper bound (signed, or unsigned with `unsignedCmp`), stepping by `step`; the
-// body's scf.yield gives the next iteration arguments, and the op's results are the last ones (the
-// initial values when the body never runs). The bounds and step are read once, before the loop, as
-// MLIR defines them to be loop-invariant; the step is positive (MLIR verifies a constant one).
 bool FunctionConverter::lowerFor(mlir::Operation *op) {
     if (op->getNumRegions() != 1 || !op->getRegion(0).hasOneBlock() || op->getNumOperands() < 3) {
         return fail(op, "scf.for without a single-block body");
@@ -912,7 +872,7 @@ bool FunctionConverter::lowerFor(mlir::Operation *op) {
         }
         bindLocal(r, local(a));
     }
-    // Upper bound and step in locals of their own, so they are read once.
+    // The bound and the step are read once, before the loop.
     Local ub = cb.newLocal(jtypeOf(k)), step = cb.newLocal(jtypeOf(k));
     if (!storeParallel(op, op->getOperands().drop_front(3), iter_args)) {
         return false;
@@ -959,8 +919,6 @@ bool FunctionConverter::lowerFor(mlir::Operation *op) {
     return true;
 }
 
-// scf.if: then region when the i1 condition is 1, else region otherwise (an absent else region
-// yields nothing).
 bool FunctionConverter::lowerIf(mlir::Operation *op) {
     if (op->getNumRegions() != 2) {
         return fail(op, "scf.if without two regions");

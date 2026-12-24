@@ -26,10 +26,10 @@ using namespace mlir;
 namespace eco {
 
 namespace {
-// The instant timeline seconds are measured from: when this file's static
-// variables are initialised.
+/// The instant timeline seconds are measured from: when this file's static
+/// variables are initialised.
 const LoweringStats::Clock::time_point kProcessEpoch = LoweringStats::Clock::now();
-// Returns whether `ECO_LOWERING_TIMELINE` was set when first asked.
+/// Returns whether `ECO_LOWERING_TIMELINE` was set when first asked.
 bool timelineEnabled() {
     static const bool on = ::getenv("ECO_LOWERING_TIMELINE") != nullptr;
     return on;
@@ -44,7 +44,6 @@ void LoweringStats::timelineMark(llvm::StringRef name, bool begin) {
                                      (unsigned long)llvm::get_threadid(), begin ? "+" : "-",
                                      name.trim())
                            .str();
-    // One write(2) per line, so lines from concurrent threads normally don't interleave.
 #if defined(_WIN32)
     ::_write(2, line.data(), static_cast<unsigned>(line.size()));
 #else
@@ -53,16 +52,16 @@ void LoweringStats::timelineMark(llvm::StringRef name, bool begin) {
 }
 
 namespace {
-// The identifier the next `LoweringStats` takes. It starts at 1 because 0 is
-// what a thread's cache holds before it has cached anything.
+/// The identifier the next `LoweringStats` takes. It starts at 1 because 0 is
+/// what a thread's cache holds before it has cached anything.
 std::atomic<uint64_t> gNextStatsGen{1};
 } // namespace
 
 LoweringStats::LoweringStats() : gen_(gNextStatsGen++) {}
 
 LoweringStats::Shard &LoweringStats::localShard() {
-    // One cached shard per thread, keyed on the owning object's generation
-    // (an address could be reused by a later LoweringStats; a gen cannot).
+    // `cached` dangles once the object it came from is destroyed, so it is read
+    // only after `cachedGen` has matched.
     thread_local uint64_t cachedGen = 0;
     thread_local Shard *cached = nullptr;
     if (cachedGen == gen_)
@@ -96,9 +95,9 @@ void LoweringStats::recordPass(llvm::StringRef name, Duration duration) {
 
 namespace {
 
-// Returns `d` with two decimals in microseconds (written "µs") below 1 ms, in
-// milliseconds below 1 s, and otherwise in seconds, padded on the left to
-// `width` display columns.
+/// Returns `d` as text with two decimals and a unit, padded on the left to
+/// `width` display columns. The unit is microseconds (written "µs") below 1 ms,
+/// milliseconds below 1 s, and seconds from there on.
 std::string formatDuration(LoweringStats::Duration d, int width) {
     using namespace std::chrono;
     double us = duration<double, std::micro>(d).count();
@@ -124,28 +123,28 @@ std::string formatDuration(LoweringStats::Duration d, int width) {
     return body;
 }
 
-// A summary or total row (plans/eco-run-jit-15-tooling-and-release.md, D8): eco-run's 21
-// `eco-run: ` rows contain or overlap the other phases (time to main, time to exit, lazy
-// pauses) or are counts, so counting one in the percentage base or the closing total would
-// shrink every percentage. If the series names such rows without the prefix, list them here.
+/// Returns whether `name` is that of a summary row, which its prefix alone
+/// decides.
+///
+/// The prefix is a convention for callers. A phase that overlaps others but is
+/// named without it is summed like any other phase. If summary rows are ever
+/// named in another way, this test must be extended to match them.
 bool isSummaryPhase(llvm::StringRef name) { return name.starts_with("eco-run: "); }
 
-/**
- * One line of a printed table.
- */
+/// One name with its totals, copied out of a table so that it can be sorted.
 struct Row {
-    // Points into the `StringMap` passed to `printSection`; valid only during
-    // that call.
+    /// Points into the table the row was copied from, which must outlive the row.
     llvm::StringRef name;
     LoweringStats::Duration total;
     uint64_t count;
 };
 
-// Writes `table` to `os` under `title`, sorted by descending time, with a
-// percentage of `denom` per row (of the table's own sum when `denom` is zero)
-// and a closing total. Summary rows (`isSummaryPhase`) show `-` for their
-// percentage and are left out of the table's sum and total. Names longer than
-// 44 bytes are cut short. Writes nothing for an empty table.
+/// Writes `table` to `os` under `title`, sorted by descending time, with a
+/// closing total. Writes nothing for an empty table.
+///
+/// Percentages are of `denom`, or of the table's own sum when `denom` is zero.
+/// Summary rows show `-` for their percentage and are left out of the sum and
+/// the total. A name longer than 44 bytes is cut to 41 and `...`.
 void printSection(llvm::raw_ostream &os, llvm::StringRef title,
                   const llvm::StringMap<LoweringStats::Entry> &table,
                   LoweringStats::Duration denom) {
@@ -174,6 +173,7 @@ void printSection(llvm::raw_ostream &os, llvm::StringRef title,
         return out;
     };
 
+    // The width of the time column, in display columns.
     constexpr int kTimeWidth = 12;
 
     os << "\n" << title << "\n";
@@ -192,7 +192,7 @@ void printSection(llvm::raw_ostream &os, llvm::StringRef title,
             nm = nm.substr(0, 41) + "...";
         os << "  " << padString(nm, 44) << formatDuration(r.total, kTimeWidth);
         if (isSummaryPhase(r.name))
-            os << padString("      -", 8);   // 8 columns, as the percentage
+            os << padString("      -", 8);   // As wide as a percentage.
         else
             os << llvm::format("%7.1f%%", pct);
         os << llvm::format("%8llu",
@@ -204,8 +204,10 @@ void printSection(llvm::raw_ostream &os, llvm::StringRef title,
        << formatDuration(sum, kTimeWidth) << "\n";
 }
 
-// Writes `phases` and `passes` to the file `path` as the CSV `print`
-// describes, replacing it. Reports a file that cannot be opened on `os`.
+/// Writes `phases` and `passes` as CSV to `path`, which is the value of
+/// `ECO_LOWERING_STATS_CSV`, as `LoweringStats::print` describes. A file that
+/// cannot be opened is reported on `os`. Rows with equal times are in name
+/// order. `path` must not be null.
 void writeCsv(llvm::raw_ostream &os, const char *path,
               const llvm::StringMap<LoweringStats::Entry> &phases,
               const llvm::StringMap<LoweringStats::Entry> &passes) {
@@ -215,7 +217,7 @@ void writeCsv(llvm::raw_ostream &os, const char *path,
         os << "ECO_LOWERING_STATS_CSV: cannot write " << path << ": " << ec.message() << "\n";
         return;
     }
-    // A field is quoted, with its quotes doubled, when it holds a comma, a quote or a newline.
+    // Returns `s` as a CSV field, quoted if it needs to be.
     auto field = [](llvm::StringRef s) {
         if (s.find_first_of(",\"\n") == llvm::StringRef::npos)
             return s.str();
@@ -254,7 +256,7 @@ void LoweringStats::print(llvm::raw_ostream &os, llvm::StringRef title) const {
     std::lock_guard<std::mutex> lock(mu_);
 
     // The lock keeps new shards from being registered, but does not stop a
-    // thread writing into an existing one; hence the rule in the header.
+    // thread from writing into its own, which is why nothing may be recording.
     llvm::StringMap<Entry> phases_, passes_;
     for (const auto &sh : shards_) {
         for (const auto &kv : sh->phases) {
@@ -286,18 +288,14 @@ void LoweringStats::print(llvm::raw_ostream &os, llvm::StringRef title) const {
 
 namespace {
 
-/**
- * The instrumentation `LoweringStats::makePassInstrumentation` returns.
- */
+/// A pass instrumentation that records the time of each pass run into a
+/// `LoweringStats`, which it keeps a reference to and which must outlive it.
 class StatsPassInstrumentation : public PassInstrumentation {
 public:
-    // Creates an instrumentation recording into `stats`, which it keeps a
-    // reference to.
+    /// Creates an instrumentation that records into `stats`.
     explicit StatsPassInstrumentation(LoweringStats &stats) : stats_(stats) {}
 
     void runBeforePass(Pass *pass, Operation *op) override {
-        // Each concurrent run uses its own pass instance, so a per-thread map
-        // keyed by Pass* never sees two overlapping runs of one instance.
         startTimes()[pass] = LoweringStats::Clock::now();
         if (isa<ModuleOp>(op))
             LoweringStats::timelineMark(pass->getName(), /*begin=*/true);
@@ -314,17 +312,20 @@ public:
     }
 
 private:
-    // Start times of the passes currently running on one thread.
+    /// The passes now running on one thread, each with the time it started.
     using StartMap = std::unordered_map<Pass *, LoweringStats::Clock::time_point>;
 
-    // Returns the calling thread's start-time map, shared by every instance
-    // of this class on that thread.
+    /// Returns the calling thread's start times, which all instances of this
+    /// class share. The reference is valid until that thread ends.
     static StartMap &startTimes() {
         thread_local StartMap m;
         return m;
     }
 
-    // Records the time since `pass` started on this thread, if it did.
+    /// Records the time since `pass` started on this thread and forgets the
+    /// start. Does nothing if no start is known. So a run that ends on another
+    /// thread than it began on is not recorded, and of two overlapping runs of
+    /// one `Pass` object on one thread only one is.
     void finalize(Pass *pass) {
         auto &m = startTimes();
         auto it = m.find(pass);
@@ -335,7 +336,7 @@ private:
         stats_.recordPass(pass->getName(), duration);
     }
 
-    LoweringStats &stats_; // Must outlive this instrumentation.
+    LoweringStats &stats_; ///< Where runs are recorded. Must outlive this object.
 };
 
 } // namespace

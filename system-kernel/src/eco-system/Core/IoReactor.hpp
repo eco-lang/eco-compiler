@@ -1,45 +1,47 @@
 //===- IoReactor.hpp - The shared non-blocking IO event loop --------------===//
 //
-// eco/system does all of its socket IO on one thread, so that it needs no thread per socket. This component is that
-// thread's event loop, the reactor.
+// A program may have many sockets open at once, and a thread for each would be wasteful. This component lets one
+// thread serve them all: it waits until some socket is ready, and then calls the code that reads or writes it.
 //
-// The reactor is one object, `IoReactor::instance()`, created on first use and never destroyed, with one detached
-// thread, the reactor thread, that runs `runOnce` forever. Work reaches the reactor thread in two ways:
+// The reactor is one object, `IoReactor::instance()`, created on first use and never destroyed. Its thread, the reactor
+// thread, runs the event loop. Work reaches that thread in two ways:
 //
-//   * A handler, an `IoHandler`, owns one file descriptor (or none, for a handler that only uses a timer). It is
-//     registered with `add`, which returns its key, and the reactor calls it when its fd is ready or its timer is due.
-//   * A command is a function passed to `submit` from any thread. It runs on the reactor thread, and is how any other
-//     thread asks for anything to be done to a handler.
+//   * A handler, an `IoHandler`, owns one file descriptor, or none if it uses only a timer. `add` registers it and
+//     returns its key, and the reactor calls it when its fd is ready or its timer is due.
+//   * A command is a function passed to `submit`, from any thread. It runs on the reactor thread, and is how
+//     another thread asks for something to be done to a handler.
 //
-// `add`, and everything that takes a key (`setInterest`, `setTimer`, `remove`), may be called only on the reactor
-// thread, that is from inside a handler call or a command. Nothing here touches the Elm heap.
+// `add`, and the functions that take a key, may be called only on the reactor thread, that is from inside a handler
+// call or a command. The reactor does not touch the Elm heap, and handlers and commands must not either, because they
+// do not run on the thread that owns it.
 //
-// A key is a 64-bit number, the handler's slot index in the low 32 bits and the slot's generation in the high 32.
-// `remove` bumps the generation, so an event or a call carrying an old key is ignored: the fd number may have been
-// reused, or the handler removed by an earlier event of the same batch. Key 0 is never a handler's key.
+// A key is a 64-bit number: the index of the handler's slot in the low 32 bits, and the slot's generation in the high
+// 32. `remove` moves the slot to its next generation, so an event or a call that carries an old key is ignored, even if
+// the slot, or the fd number, is in use again by then. Only after a slot has gone through all its generations can a key
+// repeat. Key 0 is never a handler's key.
 //
-// Interest is which directions, read and write, a handler wants to hear about. It is level-triggered and starts
-// empty, and a handler with no interest is not in the kernel's event set at all, because epoll reports errors and
-// hangups on any fd in its set, wanted or not, and an idle fd whose peer reset it would wake the loop forever. For the
-// same reason a peer's half close is not requested separately; it shows up as readable, with `read` returning 0. Each
-// event is masked by the interest the handler holds when the event is dispatched, so a handler never hears about a
-// direction it has dropped.
+// Interest is the set of directions, read and write, that a handler wants to hear about. It starts empty. It is
+// level-triggered: a direction goes on being reported while it stays ready, not only when it becomes ready. An fd
+// without interest is kept out of the kernel's event set, because epoll reports errors and hang-ups for every fd in its
+// set, and an idle fd whose peer had reset the connection would wake the loop again and again. The cost is that nothing
+// is noticed on an idle fd, a hang-up included, until the handler takes an interest again. Each event is masked by the
+// interest that the handler holds when the event is dispatched, so readiness in a direction it has dropped is not
+// reported.
 //
-// One iteration of the loop checks for a quiesce, waits for the earliest timer or an event or a wake, fires the due
-// timers in deadline order, dispatches the events, and runs the queued commands in submission order. `submit` wakes
-// the loop after queueing, and the loop consumes the wake before it takes the command queue, so no command waits for a
-// later wake. No lock is held while a handler or a command runs, so a handler may submit commands and a command may
-// submit more.
+// One iteration of the loop checks for a quiesce, waits for the earliest timer, an event or a wake, calls the handlers
+// whose timers are due in deadline order, dispatches the events, and runs the queued commands in the order they were
+// queued. Timers therefore come before input that arrived at the same moment. The reactor holds no lock while a handler
+// or a command runs, so either may submit commands.
 //
-// An exception escaping a handler or a command is printed to stderr and dropped, and the loop carries on.
+// An exception that escapes a handler call or a command is printed to stderr and dropped, and the loop carries on.
 //
-// To quiesce is to stop the reactor for good: once the reactor thread sees a `quiesce` request it starts no further
-// handler or command and blocks forever. Process exit can run while the reactor thread is inside a handler, and
-// quiescing first keeps that thread from entering any handler after the request; one already running is not stopped.
+// To quiesce is to stop the reactor for good. Process exit can destroy global state while the reactor thread is still
+// running handlers that use it, and quiescing first guards against that: the reactor thread checks for the request
+// before each handler call and each command, and once it finds one it blocks for ever. A handler call or command that
+// is already running is not interrupted, so `quiesce` can wait for it, up to a time limit.
 //
-// Backends: epoll with an eventfd for the wake on Linux, kqueue with an `EVFILT_USER` event on macOS and the BSDs. On
-// Windows the reactor is a stub that never starts: `submit` drops its command and `closeAll` and `quiesce` return at
-// once.
+// The loop uses epoll on Linux, with an eventfd for the wake, and kqueue on macOS and the BSDs, with an `EVFILT_USER`
+// event. On Windows the reactor is a stub that never starts.
 //
 //===----------------------------------------------------------------------===//
 
@@ -54,30 +56,41 @@ namespace Eco::System {
 
 class IoReactor;
 
-/// An object that owns the IO of one file descriptor, or a timer with no fd, and is driven by the reactor.
+/// The code that does the IO of one file descriptor, or that uses only a timer, and is called by the reactor.
 ///
-/// An implementation is held by `std::shared_ptr`. Once `IoReactor::add` registers it, the reactor holds a reference
-/// until `IoReactor::remove`, and holds another for the length of each call it makes, so a handler may remove itself
-/// or another handler from inside any of its callbacks. Every callback runs on the reactor thread. The handler owns its
-/// fd: it must call `IoReactor::remove` before it closes the fd, and the reactor never closes it. A callback that
-/// throws has its exception printed to stderr and dropped.
+/// A handler is held by `std::shared_ptr`. The reactor keeps a reference from `IoReactor::add` until
+/// `IoReactor::remove`, and another during each call it makes, so a handler may remove itself or another handler from
+/// inside a callback. The reactor makes its calls on the reactor thread, never two at once, except that a callback
+/// which calls `IoReactor::closeAll` has the `onCloseAll` calls, its own handler's included, made inside it. An
+/// implementation should not block, because every other handler waits meanwhile, and must not touch the Elm heap. An
+/// exception that a callback throws is printed to stderr and dropped.
+///
+/// The handler owns its fd. It must call `IoReactor::remove` before it closes the fd, and the reactor never closes
+/// it.
 class IoHandler : public std::enable_shared_from_this<IoHandler> {
 public:
     virtual ~IoHandler() = default;
-    /// Reports that the fd is ready. `readable` and `writable` are reported only for directions the handler has
-    /// interest in when the call is made, and no call is made while it has none. `errorOrHangup` reports an error or
-    /// hangup, and with kqueue also end of file (with epoll a peer's half close arrives as readable only); the handler
-    /// learns which from its own system calls. With kqueue, read and write readiness arrive as separate events, so
-    /// one loop iteration may call this twice for the same fd.
+    /// Reports that the fd is ready.
+    ///
+    /// `readable` and `writable` are set only for directions the handler has interest in when the call is made, and no
+    /// call is made while it has none. An override must either use up the readiness or drop its interest in that
+    /// direction, because otherwise the reactor goes on calling it. Reading does not use up end of file or a hang-up.
+    /// To stop the calls for those, the handler must drop its interest, in reading at end of file and in both
+    /// directions after a hang-up, or remove itself.
+    ///
+    /// `errorOrHangup` reports an error or a hang-up, possibly with neither direction set, and the handler learns which
+    /// from its own system calls. Unread data may remain when it is set. With kqueue it also reports end of file. With
+    /// epoll, end of file may be reported only as readiness to read. With kqueue, read and write readiness are separate
+    /// events, so one iteration may call this twice.
     virtual void onReady(bool readable, bool writable, bool errorOrHangup) = 0;
-    /// Reports that the deadline set with `IoReactor::setTimer` has passed. The timer is cleared before the call, so
-    /// the override may set a new one. The default does nothing.
+    /// Reports that the deadline set with `IoReactor::setTimer` has passed. The timer is cleared before the call, so an
+    /// override may set a new one. The default does nothing.
     virtual void onTimer() {}
-    /// Asks the handler to shut down now, from `IoReactor::closeAll`. An override is expected to remove itself and
-    /// close its fd; the reactor does not check that it does.
+    /// Asks the handler to shut down now, on behalf of `IoReactor::closeAll`. An override must remove itself and close
+    /// its fd. The reactor does not check that it does.
     virtual void onCloseAll() = 0;
-    /// Returns the handler's key, or 0 when it is not registered (before `IoReactor::add` and after
-    /// `IoReactor::remove`). It is written on the reactor thread, unsynchronised, so it must be read there.
+    /// Returns the handler's key, or 0 when it is not registered: before `IoReactor::add` and after
+    /// `IoReactor::remove`. Those write it on the reactor thread without a lock, so it must be read on that thread.
     uint64_t key() const { return key_; }
 
 private:
@@ -85,93 +98,113 @@ private:
     uint64_t key_ = 0;
 };
 
-/// The FErr code and message, after the operation's name, of a socket kernel run when the reactor did not start
-/// (`IoReactor::ok` is false).
+/// The error code, in the form of an errno's name, for an operation that cannot be done because the reactor did not
+/// start (`IoReactor::ok` is false).
 inline constexpr const char* kReactorUnavailableCode = "ENOSYS";
+/// The message that goes with `kReactorUnavailableCode`. It does not name the operation.
 inline constexpr const char* kReactorUnavailableMessage = "socket IO unavailable: the event loop could not be created";
 
-/// The process's one event loop for eco/system IO, and the thread that runs it.
+/// The process's one event loop for `IoHandler`s, and the thread that runs it.
 ///
-/// The reactor is created by the first call to `instance` and is never destroyed, so its own state is never destroyed
-/// under its thread at process exit. If the backend cannot be created or the thread cannot be started, a message is
-/// printed to stderr and the reactor stays unstarted: `ok` returns false, `submit` drops every command, and `closeAll`
-/// and `quiesce` return at once. Socket kernels check `ok` before they start any IO, and fail with
-/// `kReactorUnavailableCode` instead of parking a Task that nothing would complete.
+/// The first call to `instance` creates the reactor, which is never destroyed, so process exit does not free its state
+/// while its thread still runs. If the event loop or the thread cannot be created, a message is printed to stderr and
+/// the reactor stays unstarted for the life of the process: `ok` returns false, `submit` drops every command, and
+/// `closeAll` and `quiesce` return at once. On Windows it is always unstarted, and no message is printed.
+///
+/// Nothing completes on an unstarted reactor. Code that would wait for a result must therefore check `ok`, or what
+/// `submit` returns, and fail instead of waiting. `kReactorUnavailableCode` and `kReactorUnavailableMessage` are the
+/// error to report.
 class IoReactor {
 public:
-    /// Returns the reactor, creating it and starting its thread on the first call.
+    /// Returns the reactor, creating it and starting its thread on the first call. The reference is valid for the rest
+    /// of the process's life. May be called from any thread.
     static IoReactor& instance();
 
-    /// Queues `fn` to run on the reactor thread, after every command submitted before it. May be called from any
-    /// thread. `fn` is dropped without running when it is empty or the reactor is unstarted, and is never run once the
-    /// reactor has quiesced. It runs later, on the reactor thread, with no lock held, so it must not capture anything
-    /// that may be destroyed before it runs, nor touch the Elm heap.
+    /// Queues `fn` to run on the reactor thread, after the commands queued before it, and returns whether it was
+    /// queued. May be called from any thread.
     ///
-    /// Returns whether `fn` was queued: false when it was dropped. A caller that parked a Task's hold for `fn` to
-    /// complete must release it on false.
+    /// It returns false, and drops `fn` without running it, when the reactor is unstarted or `fn` is empty. Whatever
+    /// `fn` was to complete, such as a parked Task and its hold, is then left to the caller. True is not a promise that
+    /// `fn` runs: once the reactor has quiesced, a queued command never does.
+    ///
+    /// `fn` runs with no reactor lock held. It must not touch the Elm heap, and anything it refers to without owning
+    /// must last until it has run.
     bool submit(std::function<void()> fn);
 
-    /// Returns whether the reactor started: its backend was created and its thread is running. It never changes after
-    /// `instance` returns. On false nothing submitted ever runs. May be called from any thread.
+    /// Returns whether the reactor started, that is, whether its event loop was created and its thread was started. The
+    /// answer does not change once `instance` has returned, not even when the reactor quiesces. May be called from any
+    /// thread.
     bool ok() const;
 
     // --- Reactor thread only ------------------------------------------------
 
-    /// Registers `h` as the handler for `fd`, with no interest and no timer, and returns its key, which `h->key()`
-    /// also returns until `remove`. `fd` may be -1 for a handler that uses only a timer. Returns 0, and registers
-    /// nothing, when `h` is null or already registered.
+    /// Registers `h` as the handler for `fd`, with no interest and no timer, and returns its key, which `h->key()` also
+    /// returns until `remove`. `fd` is -1 for a handler that uses only a timer. Returns 0, and registers nothing, when
+    /// `h` is null or already registered.
     uint64_t add(std::shared_ptr<IoHandler> h, int fd);
-    /// Sets the handler's interest to `read` and `write`, and returns 0 or the errno of the failed kernel call.
+    /// Sets the handler's interest to `read` and `write`, and returns 0, or an errno if the change failed.
     ///
-    /// Clearing both takes the fd out of the kernel's event set. A key that is not registered, a handler with no fd,
-    /// or an interest equal to the current one does nothing and returns 0. On epoll a failure leaves the interest
-    /// unchanged. On kqueue each direction is changed by its own call, so when the write change fails the read change
-    /// has already been made.
+    /// Clearing both takes the fd out of the kernel's event set. With epoll a failure to do that is not reported, and
+    /// the interest counts as cleared. The call does nothing and returns 0 if `key` is not registered, the handler has
+    /// no fd, or the interest is already the one asked for. When an errno is returned with epoll, the handler still
+    /// counts as having its earlier interest. With kqueue each direction is changed by its own system call, read first,
+    /// so when the write change fails the read change has already been made.
     int setInterest(uint64_t key, bool read, bool write);
-    /// Sets the handler's one timer to fire at `deadlineMonoMs` on the `nowMs` clock, replacing any earlier deadline;
-    /// 0 cancels the timer. A deadline already passed fires at the next loop iteration. A key that is not registered
-    /// is ignored.
+    /// Sets the handler's one timer to `deadlineMonoMs`, a time on the `nowMs` clock, replacing any earlier deadline. 0
+    /// cancels the timer. A deadline that has already passed fires at the next iteration of the loop. A key that is not
+    /// registered is ignored.
     void setTimer(uint64_t key, int64_t deadlineMonoMs);
-    /// Unregisters the handler with key `key`: takes its fd out of the kernel's event set, cancels its timer, and
-    /// makes `key` stale, so that events already collected for it are dropped and its `key()` returns 0. The fd is
-    /// not closed; the handler closes it after this call. The reactor's reference to the handler is dropped, which
-    /// may destroy it. A key that is not registered is ignored.
+    /// Unregisters the handler with key `key`. Its fd is taken out of the kernel's event set, its timer is cancelled,
+    /// events already collected for it are dropped, and its `key()` returns 0. A failure to take the fd out is ignored.
+    ///
+    /// The fd is not closed, and the handler must close it only after this call. The reactor drops its reference to the
+    /// handler, which may destroy the handler. A key that is not registered is ignored.
     void remove(uint64_t key);
-    /// Returns the time on a steady clock, in milliseconds. May be called from any thread.
+    /// Returns the time on a steady clock, in milliseconds. Only the difference between two results has a meaning. May
+    /// be called from any thread.
     int64_t nowMs() const;
 
     // --- Any thread -------------------------------------------------------
 
-    /// Calls `onCloseAll` on every handler registered when the calls begin, except one that an earlier `onCloseAll`
-    /// removed, and returns when that is done. A handler registered meanwhile is not called.
+    /// Calls `onCloseAll` on every handler that is registered when the calls begin, except one that is removed before
+    /// its turn, and returns when that is done. A handler registered meanwhile is not called. May be called from any
+    /// thread.
     ///
-    /// Called on the reactor thread, it runs the calls itself. Called on another thread, it submits them as a command
-    /// and blocks until they finish, or until the reactor is asked to quiesce, in which case it returns without
-    /// waiting further. It returns at once if the reactor is unstarted or a quiesce has been requested.
+    /// On the reactor thread it makes the calls itself, and does not return if it finds a quiesce requested before one
+    /// of them. On another thread it submits them as a command, so handlers that commands queued earlier register are
+    /// included, and blocks until the calls are done. If a quiesce is requested meanwhile, it stops waiting and
+    /// returns, whether or not they are. It returns at once if the reactor is unstarted or a quiesce has already been
+    /// requested.
     void closeAll();
 
-    /// Stops the reactor for good, and returns whether it is known to have stopped.
+    /// Stops the reactor for good, and returns whether it is known that no further handler call or command will start.
+    /// May be called from any thread.
     ///
-    /// The reactor thread sees the request before it next starts a handler or a command, or at once if it is waiting
-    /// for events, and from then on runs nothing and blocks forever. Called on another thread, this wakes the reactor
-    /// and waits at most `timeoutMs` (a negative value is taken as 0) for it to acknowledge, returning whether it did;
-    /// a handler that runs longer than that makes it return false. Called on the reactor thread, it returns true at
-    /// once, and nothing is started after the current call returns. It returns true if the reactor is unstarted.
-    /// Queued commands and registered handlers are abandoned, not run or closed.
+    /// On another thread than the reactor's, this wakes the reactor and waits for it to acknowledge the request, for at
+    /// most `timeoutMs`; a negative value counts as 0. It returns false if no acknowledgement came in time, as when a
+    /// handler call runs for longer than that. The request still stands, and the reactor stops when that call returns.
+    ///
+    /// On the reactor thread it returns true at once, and nothing further starts once the current call returns. It also
+    /// returns true at once if the reactor is unstarted.
+    ///
+    /// Commands still queued are never run, and registered handlers are neither called nor removed.
     bool quiesce(int64_t timeoutMs);
 
-    // --- Internal / tests ---------------------------------------------------
+    // --- For the loop itself and for tests ---------------------------------------------------
 
-    /// Runs one iteration of the loop, as the file comment describes. It waits for at most `timeoutMs`, and no longer
-    /// than until the earliest timer; a negative `timeoutMs` waits for the earliest timer, or for ever if there is
-    /// none. Reactor thread only; the reactor thread calls it in a loop for its whole life.
+    /// Runs one iteration of the loop. The reactor thread calls this for its whole life, and it may be called only
+    /// there.
+    ///
+    /// It waits for an event, a wake or the earliest timer, but no longer than `timeoutMs` unless that is negative. The
+    /// wait may also end early, with nothing to do. It does not return if it finds a quiesce requested, which it checks
+    /// for at the start and before each handler call and each command.
     void runOnce(int64_t timeoutMs);
     /// Returns how many times `runOnce` has been entered. May be called from any thread.
     uint64_t loopIterations() const;
     /// Returns whether the calling thread is the reactor thread.
     static bool onReactorThread();
-    /// Dispatches a synthetic event for `key` as though the backend had reported it, with the same stale-key check
-    /// and interest masking. Reactor thread only.
+    /// Dispatches a made-up event for `key` as though the kernel had reported it, with the same check for an old key
+    /// and the same masking by interest. Reactor thread only.
     void injectEventForTest(uint64_t key, bool readable, bool writable, bool errorOrHangup);
 
     IoReactor(const IoReactor&) = delete;
@@ -181,13 +214,13 @@ public:
     struct Impl;
 
 private:
-    // Creates the backend and starts the thread, or prints to stderr and leaves the reactor unstarted.
-    // In builds with test hooks (platform/TestHooks.hpp), `ECO_IOR_FAIL_INIT_FOR_TEST=1` in the environment makes
-    // it fail that way on purpose (SOCK-15).
+    /// Creates the event loop and starts the reactor thread, or leaves the reactor unstarted as the class comment
+    /// describes. In builds with `ECO_TEST_HOOKS`, the environment variable `ECO_IOR_FAIL_INIT_FOR_TEST` can make it
+    /// fail on purpose.
     IoReactor();
-    ~IoReactor() = default;   // never runs (leaky singleton)
+    ~IoReactor() = default;   // never runs, because `instance` never deletes the reactor
 
-    Impl* impl_;   // never null; allocated by the constructor and never freed
+    Impl* impl_;   ///< Never null. Allocated by the constructor and never freed.
 };
 
 } // namespace Eco::System

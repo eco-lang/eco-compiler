@@ -38,9 +38,9 @@ HPointer uncons(void* str) {
     return StringOps::uncons(str);
 }
 
-// Returns the Char in the list element `v` whose slot kind is `kind`, as `alloc::ListCursor` gives
-// them: `v` holds it unboxed when `kind` is nonzero, and otherwise refers to a boxed `ElmChar`. Does
-// not allocate.
+/// Returns the Char in the list element `v`, whose slot kind is `kind`: the raw Char in `v` if `kind` is not 0, and
+/// otherwise the value of the `ElmChar` that `v` refers to. In that case `v` must refer to one, which is not checked.
+/// Not a GC point.
 static u32 elemChar(Allocator& allocator, Elm::Unboxable v, u8 kind) {
     if (kind != 0) return v.c;
     void* charObj = Allocator::resolveFast(v.p);
@@ -48,15 +48,13 @@ static u32 elemChar(Allocator& allocator, Elm::Unboxable v, u8 kind) {
 }
 
 HPointer fromList(HPointer chars) {
-    // Two passes over the list: the first counts the result's units without allocating, and the
-    // second writes the Chars straight into the one String allocated between them.
+    // The list is walked twice. The first walk counts the units of the result, and the second writes the Chars
+    // straight into storage that is allocated between the two.
     auto& allocator = Allocator::instance();
 
-    // `count` is in UTF-16 units: an astral code point encodes as a
-    // surrogate pair (StringOps::encodeCodePoint). The ASCII gate stays valid
-    // because any code point >= 0x80 sets a bit >= 0x80 in `acc`.
+    // `count` is in UTF-16 units. `acc` is the bitwise OR of the Chars, so it is below 0x80 exactly when they all are.
     size_t count = 0;
-    u32 acc = 0;  // or-accumulate: acc < 0x80 <=> every char is ASCII
+    u32 acc = 0;
     for (alloc::ListCursor c(chars); !c.done(); c.next()) {
         u32 cp = elemChar(allocator, c.current(), c.currentKind());
         acc |= cp;
@@ -64,7 +62,6 @@ HPointer fromList(HPointer chars) {
     }
     if (count == 0) return alloc::emptyString();
 
-    // All ASCII: the result is a UTF-8 form, allocated and written as on the UTF-16 path below.
     if (acc < 0x80 && allocator.getConfig().utf8_strings_enabled) {
         StringOps::AsciiOut out;
         {
@@ -79,8 +76,7 @@ HPointer fromList(HPointer chars) {
         return StringOps::finishAsciiOut(out);
     }
 
-    // Root the list across the allocation; the result chars[] are filled
-    // before any further alloc, so we don't need to re-root mid-loop.
+    // Only the allocation can collect. The loop that fills the String has no GC point, so `out` need not be rooted.
     alloc::BlankString out;
     {
         Elm::StackRootGuard guard(&chars);
@@ -134,8 +130,7 @@ HPointer lines(void* str) {
     if (!str) {
         return alloc::cons(alloc::boxed(alloc::emptyString()), alloc::listNil(), true);
     }
-    // A UTF-8 form: scan its bytes, which are UTF-16 units under the ASCII rule, and cut each line
-    // with slice rather than widening the String.
+    // The bytes of a UTF-8 form are ASCII, so each is one UTF-16 unit, and a byte index is also an index for `slice`.
     if (StringOps::isUtf8(str) &&
         Allocator::instance().getConfig().utf8_strings_enabled) {
         auto& allocator = Allocator::instance();
@@ -160,8 +155,8 @@ HPointer lines(void* str) {
         HPointer srcHp = allocator.wrap(str);
         auto& rs = allocator.getRootSet();
         size_t saved = rs.stackRangePoint();
-        // One range roots the whole buffer: an all-ones mask marks every slot whatever the length,
-        // and a slot not yet filled holds the Nil constant, which the collector leaves alone.
+        // The mask makes every slot a root, those past the 64th too. A slot that is not filled yet holds the Empty
+        // constant, which a collection skips.
         rs.pushStackRootRange(parts.data(), parts.size(), ~0ULL);
         rs.pushStackRootRange(&srcHp, 1, ~0ULL);
         for (size_t i = 0; i < ranges.size(); ++i) {
@@ -179,11 +174,10 @@ HPointer lines(void* str) {
         return alloc::cons(alloc::boxed(alloc::emptyString()), alloc::listNil(), true);
     }
 
-    // The copy's buffer is C++ memory, outside the collected heap, so the allocations below do not
-    // move it.
+    // The copy is in C++ memory, so this address stays good across the allocations below.
     const u16* strData = reinterpret_cast<const u16*>(snapshot.data());
 
-    // Phase 1: find line boundaries (no allocation)
+    // Phase 1 finds the lines. Phase 2 makes a String of each.
     struct LineRange { size_t start; size_t len; };
     std::vector<LineRange> ranges;
     size_t start = 0;
@@ -212,12 +206,11 @@ HPointer lines(void* str) {
     }
     ranges.push_back({start, len - start});
 
-    // Phase 2: create strings with rooting
     std::vector<HPointer> parts(ranges.size(), alloc::listNil());
     auto& rs = Allocator::instance().getRootSet();
     size_t saved = rs.stackRangePoint();
-    // One range roots the whole buffer: an all-ones mask marks every slot whatever the length,
-    // and a slot not yet filled holds the Nil constant, which the collector leaves alone.
+    // The mask makes every slot a root, those past the 64th too. A slot that is not filled yet holds the Empty
+    // constant, which a collection skips.
     rs.pushStackRootRange(parts.data(), parts.size(), ~0ULL);
 
     for (size_t i = 0; i < ranges.size(); ++i) {
@@ -229,7 +222,7 @@ HPointer lines(void* str) {
 }
 
 HPointer words(void* str) {
-    // elm/core's JS kernel computes `str.trim().split(/\s+/g)`; this does the same.
+    // The result is that of `str.trim().split(/\s+/g)` in JavaScript, which is how elm/core defines `String.words`.
     HPointer trimmed = StringOps::trim(str);
 
     if (StringOps::isEmpty(trimmed)) {
@@ -239,7 +232,7 @@ HPointer words(void* str) {
 
     auto& allocator = Allocator::instance();
 
-    // A UTF-8 form: scan its bytes and cut each word with slice rather than widening the String.
+    // As in `lines`, a byte index into a UTF-8 form is also an index for `slice`.
     if (StringOps::isUtf8(Allocator::resolveFast(trimmed)) &&
         allocator.getConfig().utf8_strings_enabled) {
         HPointer trimmedHp = trimmed;
@@ -251,7 +244,6 @@ HPointer words(void* str) {
         size_t start = 0;
         bool in_word = false;
         for (size_t i = 0; i <= len; ++i) {
-            // UTF-8 forms hold ASCII only, so a byte is a whole unit here.
             bool ws = (i == len) || StringOps::isJsWhitespace(d[i]);
             if (ws) {
                 if (in_word) { ranges.push_back({start, i - start}); in_word = false; }
@@ -260,13 +252,13 @@ HPointer words(void* str) {
                 in_word = true;
             }
         }
-        // `trimmed` is non-empty and trimmed with the same `isJsWhitespace` set, so it starts a word.
+        // `trimmed` is not empty, and `trim` uses `isJsWhitespace` too, so its first unit starts a word.
         assert(!ranges.empty() && "String::words: a non-empty trimmed String has a word");
         std::vector<HPointer> parts(ranges.size(), alloc::listNil());
         auto& rs = allocator.getRootSet();
         size_t saved = rs.stackRangePoint();
-        // One range roots the whole buffer: an all-ones mask marks every slot whatever the length,
-        // and a slot not yet filled holds the Nil constant, which the collector leaves alone.
+        // The mask makes every slot a root, those past the 64th too. A slot that is not filled yet holds the Empty
+        // constant, which a collection skips.
         rs.pushStackRootRange(parts.data(), parts.size(), ~0ULL);
         rs.pushStackRootRange(&trimmedHp, 1, ~0ULL);
         for (size_t i = 0; i < ranges.size(); ++i) {
@@ -284,7 +276,7 @@ HPointer words(void* str) {
 
     const u16* strData = reinterpret_cast<const u16*>(snapshot.data());
 
-    // Phase 1: find word boundaries (no allocation)
+    // Phase 1 finds the words. Phase 2 makes a String of each.
     struct WordRange { size_t start; size_t len; };
     std::vector<WordRange> ranges;
     size_t start = 0;
@@ -306,15 +298,14 @@ HPointer words(void* str) {
         }
     }
 
-    // As in the UTF-8 branch: a non-empty trimmed String has at least one word.
+    // There is a word, for the reason given in the UTF-8 branch.
     assert(!ranges.empty() && "String::words: a non-empty trimmed String has a word");
 
-    // Phase 2: create strings with rooting
     std::vector<HPointer> parts(ranges.size(), alloc::listNil());
     auto& rs = Allocator::instance().getRootSet();
     size_t saved = rs.stackRangePoint();
-    // One range roots the whole buffer: an all-ones mask marks every slot whatever the length,
-    // and a slot not yet filled holds the Nil constant, which the collector leaves alone.
+    // The mask makes every slot a root, those past the 64th too. A slot that is not filled yet holds the Empty
+    // constant, which a collection skips.
     rs.pushStackRootRange(parts.data(), parts.size(), ~0ULL);
 
     for (size_t i = 0; i < ranges.size(); ++i) {

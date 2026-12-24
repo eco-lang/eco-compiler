@@ -1,26 +1,68 @@
-/**
- * Regression guards for entries of plans/threaded-gc-concurrency-register.md
- * that need code-level tests (see ConcurrencyRegisterTest.hpp for the
- * expected-fail convention and ECO_TEST_XFAIL=strict).
- *
- *   CR-011  forward/BUSY word layout (MinorWork.hpp) vs Heap.hpp's bitfields.
- *   CR-017  region mode: the t0 young walk greys an old cell a STW major freed,
- *           through a dead survivor (k = 1: the hand-over extent; k = 2: an
- *           ageing extent). Expected-fail.
- *   CR-018  after the sweep, mixed-block allocations are not counted in
- *           live_bytes, so the empty-regular-block flip takes a live block.
- *           Serial. FIXED 2026-09-30 (HEAP_073; plans/threaded-gc-register-
- *           fixes.md §3.2), with a hook-driven negative control.
- *
- * Guard kinds: runXfailGuard (an open entry), runFixedGuard (a fixed entry or
- * a control), runWontFixGuard (accepted behaviour: passes in both modes, XPASS
- * if it changes) and runDeathGuard (the correct outcome is a SIGABRT).
- *   CR-025  helper-job waits on GCMarkGang members are attributed to the pause.
- *   CR-029  a size-classed request that reaches the bag rung
- *           (allocateFromBagPage) gets an exact-size, black, counted object in
- *           a mixed block. Serial; the bitmap ladder (rung 7) and the legacy
- *           one (step 6). Aborted on the pre-fix assert.
- */
+// Regression tests for faults in the garbage collector, most of them in its concurrent and parallel code. Most would
+// corrupt or lose live objects, and only after a narrow order of events that other tests are unlikely to produce, so
+// without these tests a fault could return unnoticed. The names carry ids such as "CR-014", one per fault, and
+// `--filter CR-014` runs the tests of one.
+//
+// Most tests here build the order of events by hand. A scenario function lays out a heap with a small `HeapConfig`,
+// checks each step of the layout through `OldGenSpaceTestAccess` and its kin, performs the dangerous step, and looks
+// for the damage. It runs in a `fork`ed child, because the damage may corrupt the heap or abort, and answers with an
+// exit code: `kCorrect`, `kDefect`, or `kNotReached` when a step of the layout did not come out as planned, which
+// fails the test. Four guard runners turn the child's fate into a test result:
+//
+// - `runFixedGuard` passes only on `kCorrect`.
+// - `runWontFixGuard` passes when the child shows a behaviour that is accepted though wrong: `kDefect` or SIGABRT.
+// - `runDeathGuard` passes only on SIGABRT.
+// - `runXfailGuard` expects a fault that is still there. No test here uses it.
+//
+// Most steps that involve several promotion workers are driven from one thread, by calling `allocatePromotion` for
+// one worker and then another, so the interleaving is exact. A "control" is a companion run in which the danger is
+// absent, or the protection is switched off by a test hook. The tests use boxed Ints as small objects to refer to,
+// which compiled programs never make, so each opens a `G1SyntheticHeapScope`, which switches off the validate checks
+// against them.
+//
+// Terms. An *old* object is in the old generation, a *young* one is not. The old generation is made of blocks: a
+// *uniform* block holds cells of one size class, a *mixed* one can hold objects of many sizes, and a *large* one holds
+// a single object. The *bag* is the pages waiting to be made into blocks. The *flip* turns an empty ordinary block into
+// a large one. LOT is the large-object threshold. A *YLOS* is a young large object that holds references; a *large
+// body* is the separately stored contents of a big String. Both live in *LOS* blocks (large-object space) when smaller
+// than a page. In the region nursery, survivors stand in *extents*, and k, the tenure age, is how many minors after a
+// survivor's first copy its extent is *handed over* to a tenure job, which copies its objects to the old generation.
+// The next minor merges the job's result and *retires* the extent. *t0* is the minor at which a mark cycle starts and
+// takes its snapshot. The *floor* is `initial_old_gen_size`, below which a shrink does not take the old generation.
+//
+// What the tests establish:
+//
+// - CR-011: the forward and BUSY words built by MinorWork.hpp decode through, and equal, Heap.hpp's bitfields.
+// - CR-017 (k = 1, k = 2): the t0 walk of the nursery does not mark the cell of an old object that a stop-the-world
+//   major freed, reached through a dead survivor. R2: nor does a mark bit land on a free cell of a page reused after
+//   t0. The tripwire: in validate builds, re-rooting a survivor that a major found dead aborts the next minor.
+// - CR-025: a mark-gang member counts as inside the pause; a plain thread does not.
+// - CR-029: a size-classed request cut from a mixed block gets an object of exactly its size, black and counted.
+// - CR-014, CR-001: a sweep that ends inside a parallel promotion does not release a block that a worker still uses
+//   or holds a cell of, and the block's `live_bytes` is not 0 once the worker has taken that cell. Whether the count
+//   is exact is not checked.
+// - CR-016: the flip does not take a block that a worker holds through a claimed chunk or a stashed cell.
+// - CR-028 (validate builds): the check that a swept block parses does not read a cell a worker is still filling.
+// - CR-007: a page request that may not wait falls back to first fit when nothing else is left, and gets a usable
+//   page.
+// - CR-012: a second live heap aborts unless opted in to, and heaps one after another are allowed. (a) to (c) record
+//   how two opted-in heaps disturb each other. (d): a new heap's region leaves the already populated pages resident.
+// - CR-033: a page cut to 8 bytes short of its end still parses, and sweeping it leaves the next page alone.
+// - CR-036: a block issued again with the same id, start and class has another generation; in validate builds the
+//   check of the t0 blocks reports it.
+// - CR-038, CR-039 (k = 2): t0 neither meets a dead YLOS's reference into a retired extent nor marks a freed YLOS
+//   through one.
+//
+// Among what is not tested:
+//
+// - The scenarios of CR-018, CR-035, CR-037 and CR-017 R1 need a large object or body in the cell or block of another
+//   kind of object. LOS blocks rule that out, so these scenarios stop at `routeRetired` and pass once they see the
+//   object in an LOS block (for CR-037 and R1, the freed body's cell in a raw one). What follows that point is
+//   reached only if large objects are placed otherwise.
+// - On Windows the guard runners do nothing and pass. CR-012 (c) and (d) are skipped off Linux, and the validate-only
+//   tests without `ECO_HEAP_VALIDATE`.
+// - Real contention between promotion workers: only CR-007 runs an allocation on a gang thread, and there one worker
+//   allocates.
 
 #include "ConcurrencyRegisterTest.hpp"
 
@@ -66,38 +108,48 @@ using namespace Elm::TestHelpers;
 
 namespace {
 
+// The test access to `OldGenSpace`.
 using OA = OldGenSpaceTestAccess;
 namespace mw = minorwork;
 
 // ---------------------------------------------------------------------------
-// Expected-fail harness. The scenario runs in a forked child (it may corrupt
-// the heap, and a validate build may abort) and reports with its exit code.
+// The guard harness.
 // ---------------------------------------------------------------------------
-constexpr int kCorrect = 0;       // the heap behaved correctly
-constexpr int kDefect = 10;       // the scenario's own check saw the defect
-constexpr int kNotReached = 11;   // a precondition of the scenario did not hold
+/// The exit code of a child whose heap behaved correctly.
+constexpr int kCorrect = 0;
+/// The exit code of a child whose own check saw the fault.
+constexpr int kDefect = 10;
+/// The exit code of a child in which a precondition of the scenario did not hold, or that threw.
+constexpr int kNotReached = 11;
 
+/// Returns whether `ECO_TEST_XFAIL` is set to `strict`. Only `runXfailGuard` asks.
 bool xfailStrict() {
     const char* e = std::getenv("ECO_TEST_XFAIL");
     return e != nullptr && std::strcmp(e, "strict") == 0;
 }
 
+/// Prints that the scenario `id` was not reached because of `why`, and returns `kNotReached`.
 int notReached(const char* id, const char* why) {
     std::fprintf(stderr, "  %s child: scenario NOT reached: %s\n", id, why);
     return kNotReached;
 }
 
-// A route that plans/large-object-space.md made unreachable BY CONSTRUCTION
-// (recorded as a "route retired" verdict in plans/threaded-gc-concurrency-
-// register.md): the scenario checks the new structure that rules it out and
-// passes. Distinct from notReached, which is a precondition that merely failed.
+/// Prints that the route of scenario `id` is closed because of `why`, and returns `kCorrect`.
+///
+/// For a scenario that finds the heap laid out so that the fault cannot arise. The test then passes without running
+/// the rest of the scenario. `notReached`, which fails the test, is for a precondition that merely did not hold.
 int routeRetired(const char* id, const char* why) {
     std::fprintf(stderr, "  %s child: route RETIRED: %s\n", id, why);
     return kCorrect;
 }
 
 #if !defined(_WIN32)
-// Runs `scenario` in a forked child; returns the child's wait status.
+/// Runs `scenario` in a forked child and returns the child's wait status.
+///
+/// The child exits with the scenario's result, or with `kNotReached` if it throws. `id` labels the messages.
+///
+/// Throws if `waitpid` does not return the value that `fork` did. A failed `fork` is not detected when the process has
+/// no other child: both values are then -1, and the status returned is 0, which reads as `kCorrect`.
 int runScenarioInChild(const char* id, const std::function<int()>& scenario) {
     std::cout.flush();
     std::fflush(stdout);
@@ -122,10 +174,14 @@ int runScenarioInChild(const char* id, const std::function<int()>& scenario) {
 }
 #endif
 
+/// Runs `scenario` in a child and expects a fault that has not been repaired: passes on `kDefect` or SIGABRT, and
+/// fails on any other end. With `ECO_TEST_XFAIL=strict` it passes on `kCorrect` and fails on the fault instead.
+///
+/// No test in this file uses it. Does nothing on Windows.
 void runXfailGuard(const char* id, const std::function<int()>& scenario) {
 #if defined(_WIN32)
     (void)id;
-    (void)scenario;   // fork-based; POSIX only
+    (void)scenario;   // needs fork
 #else
     const int st = runScenarioInChild(id, scenario);
     bool defect = false;
@@ -158,13 +214,14 @@ void runXfailGuard(const char* id, const std::function<int()>& scenario) {
 #endif
 }
 
-// A guard for a FIXED entry: the scenario runs in a forked child (the pre-fix
-// code may abort there) and the test passes only when the heap behaved
-// correctly.
+/// Runs `scenario` in a child and passes only when it exits with `kCorrect`; an abort or any other end fails the
+/// test.
+///
+/// Does nothing on Windows.
 void runFixedGuard(const char* id, const std::function<int()>& scenario) {
 #if defined(_WIN32)
     (void)id;
-    (void)scenario;   // fork-based; POSIX only
+    (void)scenario;   // needs fork
 #else
     const int st = runScenarioInChild(id, scenario);
     if (WIFEXITED(st) && WEXITSTATUS(st) == kCorrect) return;
@@ -183,15 +240,15 @@ void runFixedGuard(const char* id, const std::function<int()>& scenario) {
 #endif
 }
 
-// A guard for a WON'T-FIX entry (plans/threaded-gc-register-fixes.md Step 0.1):
-// the scenario documents ACCEPTED behaviour (e.g. CR-012 under its benchmark/test
-// opt-in). Reproducing it (kDefect, or SIGABRT) prints WONTFIX and passes in both
-// modes, so ECO_TEST_XFAIL=strict can go green; kCorrect fails as XPASS (the
-// accepted behaviour changed: re-open the entry); kNotReached fails.
+/// Runs `scenario` in a child and passes when it shows a behaviour that is accepted although it is wrong: `kDefect`
+/// or SIGABRT. `kCorrect` fails, because the behaviour has then changed, and so does any other end.
+///
+/// A scenario whose fault is not an abort should call `abortMeansNotReached`, or an unrelated abort passes.
+/// `ECO_TEST_XFAIL` makes no difference. Does nothing on Windows.
 [[maybe_unused]] void runWontFixGuard(const char* id, const std::function<int()>& scenario) {
 #if defined(_WIN32)
     (void)id;
-    (void)scenario;   // fork-based; POSIX only
+    (void)scenario;   // needs fork
 #else
     const int st = runScenarioInChild(id, scenario);
     std::string how;
@@ -213,14 +270,14 @@ void runFixedGuard(const char* id, const std::function<int()>& scenario) {
 #endif
 }
 
-// A guard whose CORRECT outcome is an abort (plans/threaded-gc-register-fixes.md
-// Step 0.2; e.g. CR-012's "a second mutator is forbidden"): a SIGABRT in the
-// child passes; any exit (kCorrect, kDefect, kNotReached) or another signal
-// fails. Scenarios run under it must NOT call abortMeansNotReached().
+/// Runs `scenario` in a child and passes only when the child dies by SIGABRT; any exit or other signal fails.
+///
+/// The cause of the abort is not checked, so an unrelated one passes too. The scenario must not call
+/// `abortMeansNotReached`, which turns the abort into an exit. Does nothing on Windows.
 [[maybe_unused]] void runDeathGuard(const char* id, const std::function<int()>& scenario) {
 #if defined(_WIN32)
     (void)id;
-    (void)scenario;   // fork-based; POSIX only
+    (void)scenario;   // needs fork
 #else
     const int st = runScenarioInChild(id, scenario);
     if (WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) return;
@@ -233,9 +290,10 @@ void runFixedGuard(const char* id, const std::function<int()>& scenario) {
 #endif
 }
 
-// CR-012(c) sees its defect through MADV_DONTNEED dropping the pages at once, and CR-012(d)
-// needs MADV_POPULATE_WRITE (Linux 5.14+). Other kernels keep discarded pages resident and
-// have no populate, so off Linux these guards report a skip instead of running.
+/// Returns whether this is a Linux build, and prints that test `id` is skipped if it is not.
+///
+/// For CR-012 (c) and (d), which look at page residency: (c) relies on `MADV_DONTNEED` dropping pages at once, and
+/// (d) on `MADV_POPULATE_WRITE`.
 bool linuxOnlyGuard(const char* id) {
 #if defined(__linux__)
     (void)id;
@@ -246,6 +304,11 @@ bool linuxOnlyGuard(const char* id) {
 #endif
 }
 
+/// Allocates a Bytes object of `total` bytes, header included, through the mutator's `Allocator::allocate`, and fills
+/// its contents with `fill`. `total` must be a multiple of 8. Throws if the allocation fails.
+///
+/// The object is not rooted, and the pointer is good only until the next collection, unless the object is large
+/// enough not to move.
 void* allocByteBuf(Allocator& a, size_t total, uint8_t fill) {
     void* obj = a.allocate(total, Tag_ByteBuffer);
     if (obj == nullptr) throw std::runtime_error("allocByteBuf: allocation failed");
@@ -258,11 +321,10 @@ void* allocByteBuf(Allocator& a, size_t total, uint8_t fill) {
 }  // namespace
 
 // ============================================================================
-// CR-011: the parallel minor's forward and BUSY words (MinorWork.hpp builds
-// them from its own bit constants) decode through Heap.hpp's Forward and
-// Header bitfields, and bitfield-composed words equal them. Edge addresses
-// (8 and HPOINTER_ADDRESS_LIMIT - 8), every address bit set and clear, every
-// colour; a published forward word is never BUSY.
+// CR-011: the parallel minor builds its forward and BUSY words from bit constants of its own, and everything else
+// reads them through Heap.hpp's `Forward` and `Header` bitfields. A disagreement would send a reference to the wrong
+// address. The test compares the two for addresses at both ends of the heap's range and with each address bit alone
+// set or clear, in all four colours. It runs in the test process.
 // ============================================================================
 
 Testing::TestCase testForwardWordMatchesBitfields(
@@ -271,8 +333,8 @@ Testing::TestCase testForwardWordMatchesBitfields(
         static_assert(sizeof(Forward) == sizeof(uint64_t), "Forward is one word");
         static_assert(sizeof(Header) == sizeof(uint64_t), "Header is one word");
         TEST_ASSERT(mw::kTagForward == static_cast<uint64_t>(Tag_Forward));
-        // The forward field spans exactly the heap's address space, so no heap
-        // address (< HPOINTER_ADDRESS_LIMIT) can mask to BUSY.
+        // The forward field covers every address below the heap's limit, so no object's address masks to 0, which
+        // would read as BUSY.
         TEST_ASSERT(((mw::kFwdMask + 1) << 3) == HPOINTER_ADDRESS_LIMIT);
 
         const uintptr_t top = HPOINTER_ADDRESS_LIMIT - 8;
@@ -280,8 +342,8 @@ Testing::TestCase testForwardWordMatchesBitfields(
                                         HPOINTER_ADDRESS_LIMIT / 2 - 8,
                                         HPOINTER_ADDRESS_LIMIT / 2, top};
         for (unsigned b = 3; b < POINTER_BITS + 3; ++b) {
-            addrs.push_back(uintptr_t{1} << b);             // one address bit set
-            addrs.push_back(top & ~(uintptr_t{1} << b));    // one address bit clear
+            addrs.push_back(uintptr_t{1} << b);
+            addrs.push_back(top & ~(uintptr_t{1} << b));
         }
         const uint64_t colours[] = {static_cast<uint64_t>(Color::White),
                                     static_cast<uint64_t>(Color::Grey),
@@ -298,8 +360,7 @@ Testing::TestCase testForwardWordMatchesBitfields(
                 };
                 const void* dst = reinterpret_cast<const void*>(a);
                 const uint64_t w = mw::fwdWord(dst, c);
-                // Decode through Heap.hpp's Forward (what every non-minorwork
-                // reader of a forwarded header uses).
+                // Decode through `Forward`, as readers outside MinorWork.hpp do.
                 Forward f;
                 std::memcpy(&f, &w, sizeof w);
                 expect(f.header.tag == Tag_Forward, "Forward.tag != Tag_Forward");
@@ -307,7 +368,7 @@ Testing::TestCase testForwardWordMatchesBitfields(
                 expect(decodeForwardPtr(f.header.forward_ptr, nullptr) == reinterpret_cast<const char*>(a),
                        "decodeForwardPtr(Forward.forward_ptr) != address");
                 expect(f.header.unused == 0, "Forward.unused != 0");
-                // Decode through Header (tag and colour, as the walkers read them).
+                // Decode the tag and colour through `Header`, as heap walks do.
                 Header h;
                 std::memcpy(&h, &w, sizeof w);
                 expect(h.tag == Tag_Forward, "Header.tag != Tag_Forward");
@@ -321,15 +382,14 @@ Testing::TestCase testForwardWordMatchesBitfields(
                 uint64_t gw = 0;
                 std::memcpy(&gw, &g, sizeof gw);
                 expect(gw == w, "bitfield-composed Forward word != mw::fwdWord");
-                // minorwork's own decoders agree.
                 expect(mw::isForwardWord(w), "!mw::isForwardWord");
                 expect(mw::colorOf(w) == c, "mw::colorOf != colour");
                 expect(mw::fwdAddr(w) == reinterpret_cast<const char*>(a), "mw::fwdAddr != address");
-                // A published forward word is never BUSY (a waiter would spin forever).
+                // A thread that finds BUSY waits for the address, so a published word must differ from it.
                 expect(w != mw::kBusy, "fwdWord == kBusy");
             }
         }
-        // BUSY: Tag_Forward, colour 0, forward_ptr 0 (address 0 is never an object).
+        // BUSY is a forward word with address 0, where no object is.
         Forward b;
         std::memcpy(&b, &mw::kBusy, sizeof b);
         TEST_ASSERT(b.header.tag == Tag_Forward);
@@ -340,24 +400,25 @@ Testing::TestCase testForwardWordMatchesBitfields(
     });
 
 // ============================================================================
-// CR-018 (serial): a mixed block that was all-dead at a major and kept by the
-// min_heap floor still reads fully_swept && live_bytes == 0 after small
-// objects are allocated into its free runs (initObjectHeaderWithSize adds
-// live_bytes only while marking or gc_phase_ != Idle), so an allocation of
-// exactly alloc_buffer_size bytes flips it to a large block over them
-// (allocateFromEmptyRegularBlocks).
+// CR-018: a mixed block found all dead by a major, and kept because of the floor, has `live_bytes` 0. If objects
+// allocated into its free cells after the sweep were not counted, it would still read as empty, and the flip would
+// lay a page-sized object over them.
+//
+// The scenario stops at `routeRetired` when the first object is in an LOS block, which is where a Bytes of 16 KiB
+// goes under this configuration. The rest describes the fault for a heap that places it in a mixed block.
 // ============================================================================
 
 namespace {
 
+/// Builds a configuration with 64 KiB pages: no helper threads and no incremental or concurrent marking.
 HeapConfig cr018Config() {
     HeapConfig cfg;
     cfg.alloc_buffer_size = 64 * 1024;
     cfg.nursery_block_count = 4;
-    cfg.nursery_max_block_count = 4;   // region slot fits (plans/region-nursery-everywhere.md)
-    cfg.initial_old_gen_size = 256 * 1024;   // 4 pages: the min_heap floor keeps the block
+    cfg.nursery_max_block_count = 4;   // the region nursery fits its reserved slot
+    cfg.initial_old_gen_size = 256 * 1024;   // 4 pages: the floor that keeps the dead block
     cfg.max_heap_size = 64ULL * 1024 * 1024;
-    cfg.large_object_threshold = 8 * 1024;   // 16/32/64 KiB are mixed-only classes
+    cfg.large_object_threshold = 8 * 1024;   // 16, 32 and 64 KiB are classes of mixed blocks only
     cfg.decommit_on_oldgen_release = false;
     cfg.gc_thread_mode = 0;
     cfg.incremental_mark = false;
@@ -366,17 +427,21 @@ HeapConfig cr018Config() {
     return cfg;
 }
 
-// idleUncounted: the negative control -- OldGenSpace::test_idle_uncounted_
-// restores the pre-fix Idle gate (HEAP_073), and the flip must then take P.
+/// Refills an all-dead mixed block P after its sweep, allocates a page-sized object, and checks that the refilled
+/// objects are counted and are neither overwritten nor overlapped.
+///
+/// `idleUncounted` selects the control: a hook leaves allocations after the sweep uncounted, and the result is
+/// `kCorrect` only if the flip then does take P. Both arms return early through `routeRetired` when the first object
+/// is in an LOS block.
 int cr018Scenario(bool idleUncounted) {
     const char* id = idleUncounted ? "CR-018 control (Idle uncounted hook)" : "CR-018";
     const HeapConfig cfg = cr018Config();
     auto& a = initAllocator(cfg);
     OldGenSpace& og = AllocatorTestAccess::getThreadHeap(a)->getOldGen();
     const size_t page = cfg.alloc_buffer_size;
-    const size_t mid = 16 * 1024;   // > large_object_threshold: allocateFromBagPage
+    const size_t mid = 16 * 1024;
 
-    // (1) A mixed block P from a fresh bag page, holding one object that dies.
+    // (1) A mixed block P, holding one object that dies.
     void* first = allocByteBuf(a, mid, 0x11);
     const BlockId P = OA::blockOf(og, first);
     if (P.valid() && og.isLosBlock(P))
@@ -384,7 +449,7 @@ int cr018Scenario(bool idleUncounted) {
                                 "empty-block flip never takes (plans/large-object-space.md D2)");
     if (!P.valid() || OA::inUniformBlock(og, first)) return notReached(id, "the first object is not in a mixed block");
 
-    // (2) A STW major finds P all-dead; the min_heap floor keeps it. Finish the sweep.
+    // (2) A stop-the-world major finds P all dead, and the floor keeps it. Finish the sweep.
     a.majorGC();
     OA::driveSweepToCompletion(og);
     if (!OA::blockLive(og, P)) return notReached(id, "P was released (the min_heap floor did not keep it)");
@@ -393,7 +458,7 @@ int cr018Scenario(bool idleUncounted) {
         return notReached(id, "P is not fully_swept with live_bytes == 0 after the sweep");
     }
 
-    // (3) Small objects into P's free runs, allocated after the sweep (Idle).
+    // (3) Allocate into P's free cells, with no sweep or mark in progress.
     OA::setIdleUncounted(og, idleUncounted);
     std::vector<HPointer> small(3);
     for (size_t i = 0; i < small.size(); ++i) {
@@ -405,7 +470,6 @@ int cr018Scenario(bool idleUncounted) {
     const size_t lbP = static_cast<size_t>(OA::metaOf(og, P).live_bytes);
     std::fprintf(stderr, "  %s child: P holds %zu live bytes; its live_bytes reads %zu\n", id,
                  small.size() * mid, lbP);
-    // CR-018 fixed (HEAP_073): every Idle allocation is counted.
     const bool counted = lbP == small.size() * mid;
     if (!idleUncounted && !counted) {
         std::fprintf(stderr, "  %s child: live_bytes != %zu: the Idle allocations were not counted\n", id,
@@ -415,12 +479,12 @@ int cr018Scenario(bool idleUncounted) {
     }
     if (idleUncounted && lbP != 0) return notReached(id, "the hook did not leave P's live_bytes at 0");
 
-    // (4) Exactly alloc_buffer_size bytes: allocateLargeBlock -> allocateFromEmptyRegularBlocks.
+    // (4) A page-sized object, which `allocateLargeBlock` may place by the flip.
     void* big = allocByteBuf(a, page, 0xEE);
     HPointer bigp = AllocatorTestAccess::toPointer(big);
     a.getRootSet().addRoot(&bigp);
 
-    // (5) Every small object must be intact and disjoint from the big one.
+    // (5) Every small object must be intact and apart from the big one.
     int rc = kCorrect;
     const char* blo = static_cast<const char*>(big);
     for (size_t i = 0; i < small.size(); ++i) {
@@ -441,7 +505,7 @@ int cr018Scenario(bool idleUncounted) {
     }
     for (auto& s : small) a.getRootSet().removeRoot(&s);
     a.getRootSet().removeRoot(&bigp);
-    if (idleUncounted) {   // the negative control: the pre-fix gate must reproduce the flip
+    if (idleUncounted) {   // the control: the flip must have done the damage
         if (rc == kDefect) {
             std::fprintf(stderr, "  %s child: with the pre-fix Idle gate the flip took P (the guard sees it)\n", id);
             return kCorrect;
@@ -463,15 +527,16 @@ Testing::TestCase testCR018Control(
     []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-018 control (Idle uncounted hook)", [] { return cr018Scenario(true); }); });
 
 // ============================================================================
-// CR-017 (region mode, the default nursery): x -> c with c old; x dies; an
-// explicit STW major frees c (it traces the nursery from roots only); the next
-// minor starts a mark cycle, and its t0 young walk reads the dead x in the
-// extent it lives in (k = 1: the hand-over extent; k = 2: an ageing extent) and
-// greys c's freed cell. Validate builds may also abort (IM4/IM6).
+// CR-017, in the region nursery: a young x refers to an old c. x dies, and an explicit stop-the-world major frees c,
+// but x's image stays in its extent. The next minor starts a mark cycle, whose t0 walks the nursery extents. If it
+// read x's reference it would mark the freed cell of c, which could then be allocated again while marked. The major
+// prevents this by turning the survivors it found dead into `Tag_Free` fillers.
 // ============================================================================
 
 namespace {
 
+/// Builds the configuration of the region-nursery scenarios, with tenure age `k`: serial minors, no helper threads,
+/// and mark cycles that run the mark in the pause that starts them, not in later steps.
 HeapConfig cr017Config(uint32_t k) {
     HeapConfig cfg;
     cfg.alloc_buffer_size = 32 * 1024;
@@ -499,6 +564,10 @@ HeapConfig cr017Config(uint32_t k) {
     return cfg;
 }
 
+/// Kills x and c as described above and checks that the t0 of the next minor leaves c's freed cell unmarked.
+///
+/// With `k` = 1, x's extent is the one that minor hands over; with 2 it is still ageing. The cycle is then run on, so
+/// that the checks of a validate build see it through to its end; an abort there fails the test.
 int cr017Scenario(uint32_t k) {
     const char* id = k == 1 ? "CR-017 (k=1)" : "CR-017 (k=2)";
     auto& a = initAllocator(cr017Config(k));
@@ -517,7 +586,7 @@ int cr017Scenario(uint32_t k) {
     if (young(c)) return notReached(id, "c was never tenured");
     void* c_addr = AllocatorTestAccess::fromPointer(c);
 
-    // (2) x -> c, x young: the next minor copies x into a survivor extent.
+    // (2) x refers to c and is young: the next minor copies x into a survivor extent.
     HPointer x = alloc::tuple2(alloc::boxed(c), alloc::boxed(alloc::allocInt(1)), 0);
     a.getRootSet().addRoot(&x);
     a.getRootSet().removeRoot(&c);
@@ -526,7 +595,7 @@ int cr017Scenario(uint32_t k) {
     if (!young(x)) return notReached(id, "x is not in a survivor extent");
     void* x_addr = AllocatorTestAccess::fromPointer(x);
 
-    // (3) x dies; an explicit STW major frees c.
+    // (3) x dies; an explicit stop-the-world major frees c.
     a.getRootSet().removeRoot(&x);
     x = alloc::listNil();
     a.majorGC();
@@ -534,14 +603,14 @@ int cr017Scenario(uint32_t k) {
     if (og.cycleActive()) return notReached(id, "a mark cycle is active after the major");
     if (OA::isMarked(og, c_addr)) return notReached(id, "c's cell is still allocated after the major");
 
-    // (4) Force the trigger at the next minor: its t0 walks x's extent.
+    // (4) Force a mark cycle to start at the next minor.
     h->test_force_major_trigger_ = true;
     a.minorGC();
     if (!og.cycleActive()) return notReached(id, "the forced trigger did not start a mark cycle");
     const bool greyed = OA::isMarked(og, c_addr);
     std::fprintf(stderr, "  %s child: the t0 walk %s the freed cell of c (%p) through the dead x (%p)\n",
                  id, greyed ? "GREYED" : "left unmarked", c_addr, x_addr);
-    // Run the cycle to its handoff (a validate build checks IM4/IM6 on the way).
+    // Run the cycle to its end, for the checks a validate build makes on the way.
     for (int g = 0; g < 32 && og.cycleActive(); ++g) {
         for (int i = 0; i < 2000; ++i) (void)alloc::allocInt(i);
         a.minorGC();
@@ -559,16 +628,13 @@ Testing::TestCase testCR017RegionT0WalkSkipsFreedCellK2(
     "CR-017: region k=2, the t0 walk does not grey a cell a STW major freed (ageing extent)",
     []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-017 (k=2)", [] { return cr017Scenario(2); }); });
 
-// HEAP_074's validate tripwire (evacuateR, Hand / Age): a reference to a
-// survivor the STW major found dead -- only an unrooted reference held across
-// majorGC (a resurrection) can make one -- aborts at the next minor. x is
-// copied into the Fresh extent, unrooted (its HPointer kept by value), zapped
-// by an explicit major, then rooted again; the next minor hands x's extent over
-// (k = 1) or ages it (k = 2) and meets the zapped x. Control: x stays rooted.
+// The fillers rest on nothing referring to a survivor that a major found dead. Only code that keeps an unrooted
+// reference across `majorGC` and then roots it can break that, and validate builds abort at the next minor when it
+// happens.
 namespace {
 
-// CR-017 route witness (HEAP_074): `p` lies inside a Tag_Free filler of extent
-// X's survivor part (the zap coalesces a dead run into one filler).
+/// Returns whether `p` lies inside a `Tag_Free` filler in the survivor part of extent `X`. One filler can cover
+/// several dead objects, so `p` need not be its start.
 bool insideFiller(const region::Extent& X, const void* p) {
     for (char* q = X.base; q < X.surv_top;) {
         const size_t sz = getObjectSize(q);
@@ -580,6 +646,11 @@ bool insideFiller(const region::Extent& X, const void* p) {
     return false;
 }
 
+/// Copies x into a survivor extent, unroots it but keeps its `HPointer` by value, runs a major that finds it dead,
+/// and roots the kept value again. The next minor must abort, so `kCorrect` means that it did not.
+///
+/// With `control`, x stays rooted throughout, the kept value becomes a second root, and `kCorrect` is the right
+/// result. Tenure age `k` decides whether that minor hands x's extent over (1) or ages it (2).
 int cr017TripwireScenario(uint32_t k, bool control) {
     const char* id = control ? "HEAP_074 tripwire control" : "HEAP_074 tripwire";
     auto& a = initAllocator(cr017Config(k));
@@ -589,7 +660,7 @@ int cr017TripwireScenario(uint32_t k, bool control) {
     if (!ns.regionMode() || R == nullptr) return notReached(id, "no region nursery");
     HPointer x = alloc::tuple2(alloc::boxed(alloc::allocInt(0x74)), alloc::boxed(alloc::allocInt(0x75)), 0);
     a.getRootSet().addRoot(&x);
-    a.minorGC();   // x -> the Fresh extent
+    a.minorGC();   // x goes to the extent this minor fills
     const int j = R->extentOf(a.resolve(x));
     if (j < 0 || R->x[j].state != region::XState::Young) return notReached(id, "x is not in a Young extent");
     HPointer raw = x;   // by value: unrooted once x's root is gone
@@ -602,8 +673,8 @@ int cr017TripwireScenario(uint32_t k, bool control) {
     std::fprintf(stderr, "  %s child: after the major x %p is %s\n", id, AllocatorTestAccess::fromPointer(raw),
                  zapped ? "ZAPPED" : "intact");
     if (zapped == control) return notReached(id, control ? "the rooted x was zapped" : "the dead x was not zapped");
-    a.getRootSet().addRoot(&raw);   // the resurrection (control: a second root on the live x)
-    a.minorGC();                    // validate: evacuateR's HEAP_074 tripwire aborts here
+    a.getRootSet().addRoot(&raw);   // the forbidden step (control: a second root on the live x)
+    a.minorGC();   // a validate build aborts here unless x is live
     a.getRootSet().removeRoot(&raw);
     if (control) a.getRootSet().removeRoot(&x);
     return kCorrect;
@@ -625,12 +696,10 @@ Testing::TestCase testHeap074Tripwire(
     });
 
 // ============================================================================
-// CR-025: a GCMarkGang member has no ThreadLocalHeap, but every gang run is
-// inside a GC pause (HEAP_058), so a helper-job wait it makes (the parallel
-// minor's or the pause tenure engine's, under promo_mu_: CR-007's routes) is
-// a pause stall. Allocator::callerInPause() is the in_pause value those waits
-// pass to GCHelperPool::wait / noteStall (stall_outside_pause) and to the
-// PageWork stall hook (the MMU stall list).
+// CR-025: a member of the mark gang (`GCMarkGang`) has no heap of its own, but gang runs belong to a pause, so a wait
+// it makes for a helper job must be charged to the pause. `Allocator::callerInPause` decides that. The test checks
+// its answer on a gang member, on worker 0 (the calling thread, whose heap is not in a pause here) and on a plain
+// thread, in the test process. It prints a skip and checks nothing when the gang has a single member.
 // ============================================================================
 
 Testing::TestCase testCR025GangMemberStallInPause(
@@ -643,6 +712,7 @@ Testing::TestCase testCR025GangMemberStallInPause(
             std::cout << "  (skipped: the mark gang has a single member)\n";
             return;
         }
+        // What each worker saw: 1 for true, 0 for false, -1 if it did not run.
         struct Ctx {
             Allocator* a;
             int member = -1, member_flag = -1, caller = -1, caller_flag = -1;
@@ -660,54 +730,50 @@ Testing::TestCase testCR025GangMemberStallInPause(
             },
             &ctx, 2);
         TEST_ASSERT(ctx.member_flag == 1);
-        TEST_ASSERT(ctx.member == 1);        // the fix: in the pause although tl_heap_ is null
-        TEST_ASSERT(ctx.caller_flag == 0);   // worker 0 is the caller: its heap decides
-        TEST_ASSERT(ctx.caller == 0);        // (this test's heap is not in a pause)
+        TEST_ASSERT(ctx.member == 1);   // though it has no heap
+        TEST_ASSERT(ctx.caller_flag == 0);   // worker 0 is the calling thread, so its heap decides
+        TEST_ASSERT(ctx.caller == 0);   // this test's heap is not in a pause
         int other = -1;
         std::thread t([&] { other = AllocatorTestAccess::callerInPause(a) ? 1 : 0; });
         t.join();
-        TEST_ASSERT(other == 0);             // neither a heap nor a gang member
+        TEST_ASSERT(other == 0);   // neither a heap nor a gang member
     });
 
 // ============================================================================
-// CR-029 (serial): a size-classed request that reaches the bag rung
-// (allocateFromBagPage) gets a correct object. The rung's assert used to forbid
-// such a request; it now states the real precondition (8-byte aligned, below
-// alloc_buffer_size), and on the pre-fix code this scenario aborts in the child.
+// CR-029: a request that fits a size class can still be served by `allocateFromBagPage`, the step that cuts from
+// mixed blocks, when the steps before it fail. The object must then have the request's own size, not its class's.
 //
-// Route (bitmap: allocateFromSizeClassBitmap rung 7; legacy:
-// allocateFromSizeClass step 6): the old-gen reservation is exhausted and the
-// bag is empty, so the virgin-block / populateFromBlock rung fails, while a
-// lazy sweep is pending and a dead 16 KiB object D is the third sweep slice
-// ahead, at the end of mixed block M. With sweep budgets of 8 bytes a slice
-// sweeps one object: allocate()'s up-front slice and the sweep-on-demand rung
-// each sweep a live object, and the bag rung's step 2 sweeps D and carves the
-// request (6000 bytes, in the 8 KiB class) out of D's cell. The carve is
-// mid-sweep, so the object must be black and counted in M's live_bytes with
-// its own size (not the class's 8 KiB); M must parse by object size, and the
-// next major must attribute exactly the object's size.
+// To get there, the old generation's address range is used up and the bag emptied, so no new block can be made, while
+// a lazy sweep is under way in mixed block M. M's last object D, 16 KiB, is dead and is the third object ahead of the
+// sweep. The sweep budgets are so small that a slice covers one object: the slice at the start of `allocate` and the
+// one of the sweep-on-demand step each cover a live object, and the slice of `allocateFromBagPage` frees D, from
+// which the request (6000 bytes, of the 8 KiB class) is cut. The sweep is still going, so the object must be black,
+// and counted in M's `live_bytes`.
 // ============================================================================
 
 namespace {
 
+/// Builds a configuration with 64 KiB pages, without helper threads or incremental marking, in which a sweep slice
+/// covers one object. `bitmap` selects bitmap allocation in the old generation; without it the legacy free lists are
+/// used.
 HeapConfig cr029Config(bool bitmap) {
     HeapConfig cfg;
     cfg.alloc_buffer_size = 64 * 1024;
     cfg.nursery_block_count = 4;
-    cfg.nursery_max_block_count = 4;   // region slot fits (plans/region-nursery-everywhere.md)
+    cfg.nursery_max_block_count = 4;   // the region nursery fits its reserved slot
     cfg.initial_old_gen_size = 256 * 1024;
     cfg.max_heap_size = 64ULL * 1024 * 1024;
-    cfg.large_object_threshold = 8 * 1024;   // size classes up to 8 KiB; 16/32/64 KiB are mixed-only
+    // size classes up to 8 KiB; 16, 32 and 64 KiB for mixed blocks
+    cfg.large_object_threshold = 8 * 1024;
     cfg.decommit_on_oldgen_release = false;
     cfg.old_gen_bitmap_alloc = bitmap;
-    // Bitmap allocation off is the legacy old gen, which only the legacy nursery
-    // runs (HEAP_069): that arm asks for it explicitly.
+    // The free-list old generation works only with the legacy nursery.
     if (!bitmap) cfg.nursery_regions = 0;
     cfg.gc_thread_mode = 0;
     cfg.gc_mark_threads = 1;
     cfg.incremental_mark = false;
     cfg.conc_mark = 0;
-    // A sweep slice stops once it has covered 8 bytes: one object per slice.
+    // A slice stops once it has covered 8 bytes, so it covers one object.
     cfg.sweep_work_budget = 8;
     cfg.initial_sweep_budget = 8;
     cfg.max_sweep_bytes_per_alloc = 8;
@@ -716,8 +782,11 @@ HeapConfig cr029Config(bool bitmap) {
     return cfg;
 }
 
-// A ByteBuffer of `total` bytes allocated straight in the old gen (the
-// mutator's OldGenSpace::allocate), filled with `fill`.
+/// Allocates a Bytes object of `total` bytes, header included, straight in the old generation with
+/// `OldGenSpace::allocate`, and fills its contents with `fill`. `total` must be a multiple of 8. Throws if the
+/// allocation fails.
+///
+/// The object is not rooted. Unlike `allocByteBuf`, this never puts an object below a page in an LOS block.
 void* oldByteBuf(OldGenSpace& og, size_t total, uint8_t fill) {
     void* obj = og.allocate(total);
     if (obj == nullptr) throw std::runtime_error("oldByteBuf: allocation failed");
@@ -728,6 +797,8 @@ void* oldByteBuf(OldGenSpace& og, size_t total, uint8_t fill) {
     return obj;
 }
 
+/// Returns whether `obj` still reads as a Bytes object of `total` bytes, header included, with every content byte
+/// equal to `fill`.
 bool byteBufIntact(const void* obj, size_t total, uint8_t fill) {
     const ByteBuffer* b = static_cast<const ByteBuffer*>(obj);
     if (b->header.tag != Tag_ByteBuffer || b->header.size != total - sizeof(ByteBuffer)) return false;
@@ -737,8 +808,8 @@ bool byteBufIntact(const void* obj, size_t total, uint8_t fill) {
     return true;
 }
 
-// Walks a mixed block by object size, as the sweep does: every step positive,
-// `obj` an object boundary, and the walk ends exactly at end_of_objects.
+/// Returns whether mixed block `id` can be walked by object size: every step is positive, `obj` is met as the start
+/// of an object, and the walk ends exactly at `end_of_objects`.
 bool mixedBlockParses(OldGenSpace& og, BlockId id, const void* obj) {
     const BlockInfo& b = OA::getBlockTable(og).info(id);
     bool hit = false;
@@ -752,19 +823,23 @@ bool mixedBlockParses(OldGenSpace& og, BlockId id, const void* obj) {
     return hit && q == b.end_of_objects;
 }
 
+/// Drives a 6000-byte request to `allocateFromBagPage` with bitmap (`bitmap`) or free-list allocation, and checks the
+/// object's place, colour, mark bit and accounting, that M parses around it, and that the next major counts exactly
+/// the sizes of M's objects and leaves every live object intact.
+///
+/// With `ENABLE_GC_STATS` and `bitmap` it also checks that no earlier step served the request.
 int cr029Scenario(bool bitmap) {
     const char* id = bitmap ? "CR-029 (bitmap rung 7)" : "CR-029 (legacy step 6)";
     auto& a = initAllocator(cr029Config(bitmap));
     OldGenSpace& og = AllocatorTestAccess::getThreadHeap(a)->getOldGen();
-    constexpr size_t kObj = 16 * 1024;   // a mixed-only class's cell: four fill a page
-    constexpr size_t kReq = 6000;        // size-classed, well below its 8 KiB cell
+    constexpr size_t kObj = 16 * 1024;   // four fill a page
+    constexpr size_t kReq = 6000;   // of the 8 KiB class, and well below it
     const size_t cls = OA::sizeClass(kReq);
     if (cls >= OA::numSizeClasses(og) || OA::classToSize(cls) <= kReq) {
         return notReached(id, "the request is not a size-classed one below its cell size");
     }
 
-    // (1) Eight 16 KiB objects (the (LOT, page) band: the bag path) fill two
-    //     mixed blocks. M is the first of them in sweep order.
+    // (1) Eight 16 KiB objects fill two mixed blocks. M is the first of them in sweep order.
     struct Obj { void* p; uint8_t fill; };
     std::vector<Obj> objs;
     std::vector<BlockId> blocks;
@@ -794,8 +869,8 @@ int cr029Scenario(bool bitmap) {
     }
     char* const D = m[3];
 
-    // (2) D dies; everything else stays rooted (the other block keeps the
-    //     sweep pending after M, so the carve is mid-sweep). A STW major.
+    // (2) D dies; everything else stays rooted, and the other block keeps the sweep going after M. A stop-the-world
+    // major.
     std::vector<HPointer> roots;
     std::vector<Obj> live;
     roots.reserve(objs.size());
@@ -810,8 +885,7 @@ int cr029Scenario(bool bitmap) {
         return notReached(id, "the major left no pending sweep of M");
     }
 
-    // (3) Stop the sweep at M's second object: the next three slices sweep
-    //     m[1], m[2] and D.
+    // (3) Stop the sweep at M's second object: the next three slices cover `m[1]`, `m[2]` and D.
     for (int g = 0; OA::getSweepCursor(og) != m[1]; ++g) {
         if (g > 100000 || OA::metaOf(og, M).fully_swept || !OA::hasPendingSweepWork(og)) {
             return notReached(id, "the sweep could not be stopped at M's second object");
@@ -819,8 +893,7 @@ int cr029Scenario(bool bitmap) {
         OA::lazySweep(og, NUM_SIZE_CLASSES, 8);
     }
 
-    // (4) Growth impossible: take every page the reservation has left, and
-    //     empty the bag (the pages stay committed and unused).
+    // (4) Make growth impossible: take every page the address range has left, and empty the bag.
     AllocatorTestAccess::ensureOldGenCapacityFor(a, og, SIZE_MAX);
     OA::drainUnassignedBlocksForTest(og);
     AllocatorTestAccess::ensureOldGenCapacityFor(a, og, SIZE_MAX);
@@ -832,7 +905,7 @@ int cr029Scenario(bool bitmap) {
         return notReached(id, "a uniform block of the class has free cells");
     }
 
-    // (5) The request. Pre-fix code: allocateFromBagPage's assert aborts here.
+    // (5) The request.
 #if ENABLE_GC_STATS
     const BitmapAllocStats bm0 = OA::bitmapStats(og);
 #endif
@@ -866,19 +939,18 @@ int cr029Scenario(bool bitmap) {
     }
 #endif
 
-    // (6) Usable: a ByteBuffer of exactly kReq bytes, and M parses around it.
+    // (6) Make it a Bytes object of exactly `kReq` bytes, and parse M around it.
     ByteBuffer* rb = static_cast<ByteBuffer*>(r);
     rb->header.tag = Tag_ByteBuffer;
     rb->header.size = static_cast<u32>(kReq - sizeof(ByteBuffer));
     std::memset(rb->bytes, 0xC9, kReq - sizeof(ByteBuffer));
     check(getObjectSize(r) == kReq, "the object does not report the requested size");
     check(mixedBlockParses(og, M, r), "M does not parse by object size around the object");
-    roots.push_back(AllocatorTestAccess::toPointer(r));   // reserved: no reallocation
+    roots.push_back(AllocatorTestAccess::toPointer(r));   // within the reserved capacity, so the roots do not move
     a.getRootSet().addRoot(&roots.back());
     live.push_back({r, 0xC9});
 
-    // (7) Finish the sweep, then a major: the mark attributes the object's own
-    //     size to M, and every object survives intact.
+    // (7) Finish the sweep, then run a major and check what it counts and keeps.
     OA::driveSweepToCompletion(og);
     a.majorGC();
     OA::driveSweepToCompletion(og);
@@ -904,18 +976,24 @@ Testing::TestCase testCR029BagRungSizeClassedLegacy(
     []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-029 (legacy step 6)", [] { return cr029Scenario(false); }); });
 
 // ============================================================================
-// plans/threaded-gc-register-repros-impl.md, Phases A and B: expected-fail
-// guards for the TLA+ findings (CR-014, CR-001, CR-016, CR-028, CR-037,
-// CR-017 R1/R2, CR-007, CR-023, CR-012). Phase A drives the promotion workers
-// from ONE thread (og.promoCtx(), allocatePromotion(ctx.w[i], ...)), so every
-// interleaving is exact; Phase B latches real threads.
+// Faults between promotion workers. In a parallel minor, several workers copy survivors into the old generation at
+// once. The scenarios of CR-014, CR-001, CR-016 and CR-028 drive the workers' contexts, `ctx.w[i]`, from one thread.
+//
+// A worker allocates small cells from a *chunk*, a run of cells it claims in the class's shared (*Current*) block,
+// and takes other cells from the free lists in a batch, keeping the spare ones in its *stash*. Bytes a worker has
+// allocated in its chunk are added to the block's `live_bytes` later, and stashed cells are not counted at all, so a
+// block can read as empty while a worker still holds part of it. In the comments W1 is the worker that holds part of
+// a block, and W2 the one whose allocation finishes the sweep.
 // ============================================================================
 
 namespace {
 
-constexpr size_t kEq = 12816;   // 16 + 8*1600 == 8 + 2*6404 (ElmArray n=1600, ElmString L=6404)
+/// A size in bytes that is both a 1600-element array (16 + 8 * 1600) and the body of a 6404-unit String (8 + 2 *
+/// 6404).
+constexpr size_t kEq = 12816;
 
-// A promotion cell handed out outside a minor must parse: a ByteBuffer.
+/// Makes the `sz` bytes at `p` a Bytes object with zeroed contents, so that a cell allocated outside a collection
+/// parses.
 void formatAsBytes(void* p, size_t sz) {
     std::memset(p, 0, sz);
     Header* h = getHeader(p);
@@ -923,6 +1001,8 @@ void formatAsBytes(void* p, size_t sz) {
     h->size = static_cast<u32>(sz - sizeof(ByteBuffer));
 }
 
+/// Allocates `sz` bytes for promotion worker `w` and makes them a Bytes object filled with `fill`. A promotion must
+/// have begun. Throws if the allocation fails.
 void* promo(OldGenSpace& og, OldGenSpace::PromoWorker& w, size_t sz, uint8_t fill = 0) {
     void* p = og.allocatePromotion(w, sz, false);
     if (p == nullptr) throw std::runtime_error("promo: nullptr");
@@ -931,12 +1011,14 @@ void* promo(OldGenSpace& og, OldGenSpace::PromoWorker& w, size_t sz, uint8_t fil
     return p;
 }
 
-// CR-014 / CR-001 / CR-028: one-thread sweep-and-promotion geometry.
+/// Builds the configuration of the CR-014, CR-001 and CR-028 scenarios: 64 KiB pages, no helper threads or
+/// incremental marking, LOT `lot`, `sweep` bytes for every sweep budget, and `demote` as `demote_live_fraction`, the
+/// live fraction at or below which a major demotes a uniform block to a mixed one (0 turns that off).
 HeapConfig tailConfig(size_t lot, size_t sweep, double demote) {
     HeapConfig cfg;
     cfg.alloc_buffer_size = 64 * 1024;
     cfg.nursery_block_count = 4;
-    cfg.nursery_max_block_count = 4;   // region slot fits (plans/region-nursery-everywhere.md)
+    cfg.nursery_max_block_count = 4;   // the region nursery fits its reserved slot
     cfg.initial_old_gen_size = 256 * 1024;   // the floor keeps all-dead blocks at the major
     cfg.max_heap_size = 64ULL << 20;
     cfg.large_object_threshold = lot;
@@ -947,7 +1029,7 @@ HeapConfig tailConfig(size_t lot, size_t sweep, double demote) {
     cfg.gc_mark_threads = 1;
     cfg.incremental_mark = false;
     cfg.conc_mark = 0;
-    cfg.small_class_heap_budget_bytes = 0;   // no bag-first rung
+    cfg.small_class_heap_budget_bytes = 0;   // small classes do not take a bag page first
     cfg.demote_live_fraction = demote;
     cfg.minor_sweep_divisor = 0;
     cfg.sweep_work_budget = cfg.initial_sweep_budget = sweep;
@@ -956,12 +1038,15 @@ HeapConfig tailConfig(size_t lot, size_t sweep, double demote) {
     return cfg;
 }
 
-bool noMixedOnlyCells(const OldGenSpace& og) {   // W2's split rung must fail
+/// Returns whether the free lists of the classes that only mixed blocks use are all empty, so that a request cannot
+/// be served by splitting a larger cell.
+bool noMixedOnlyCells(const OldGenSpace& og) {
     for (size_t c = OA::numSizeClasses(og); c < NUM_SIZE_CLASSES; ++c)
         if (OA::getFreeList(og, c) != nullptr) return false;
     return true;
 }
 
+/// Sweeps in minimal slices until the sweep stands at `at`, and returns whether it got there.
 bool sweepTo(OldGenSpace& og, const char* at) {
     for (int g = 0; OA::getSweepCursor(og) != at; ++g) {
         if (g > 1000 || !OA::hasPendingSweepWork(og)) return false;
@@ -970,24 +1055,27 @@ bool sweepTo(OldGenSpace& og, const char* at) {
     return true;
 }
 
-// Grows the bag (opens the light-shrink gate); call AFTER the major.
+/// Grows the old generation to 512 KiB and returns whether that added at least four pages to the bag. The surplus
+/// lets the light shrink at the end of a sweep release blocks. Call it after the major, whose own shrink would take
+/// the pages.
 bool grewBag(Allocator& a, OldGenSpace& og) {
     const size_t n0 = OA::getUnassignedBlocks(og).size();
     AllocatorTestAccess::ensureOldGenCapacityFor(a, og, 512 * 1024);
     return OA::getUnassignedBlocks(og).size() >= n0 + 4;
 }
 
-// For a guard whose defect is a VALUE (not an abort): an abort in the child
-// is an unrelated failure, so it reports "not reached" instead of letting
-// runXfailGuard count the SIGABRT as the defect.
+/// Makes an abort in this process exit with `kNotReached` instead, for scenarios whose fault shows as a wrong value
+/// and not as an abort. Call it only in a guard's child.
 #if defined(_WIN32)
-void abortMeansNotReached() {}   // the scenarios run only in a fork()ed child: never on Windows
+void abortMeansNotReached() {}   // the scenarios do not run on Windows
 #else
+/// Handles SIGABRT for `abortMeansNotReached`, using only calls that are safe in a signal handler.
 void valueGuardOnAbort(int) {
     static const char msg[] = "  child: unexpected abort (not this guard's defect): scenario NOT reached\n";
     (void)!write(2, msg, sizeof msg - 1);
     _exit(kNotReached);
 }
+/// Installs `valueGuardOnAbort` as the SIGABRT handler. The contract stands above the `#if`.
 void abortMeansNotReached() {
     struct sigaction sa{};
     sa.sa_handler = valueGuardOnAbort;
@@ -996,6 +1084,7 @@ void abortMeansNotReached() {
 }
 #endif
 
+/// Prints the sweep position and every block of `og` to stderr, for a layout that did not come out as planned.
 void dumpBlocks(const char* id, OldGenSpace& og) {
     std::fprintf(stderr, "  %s child: phase %d cursor %p idx %zu/%zu bag %zu\n", id,
                  static_cast<int>(OA::gcPhase(og)), static_cast<const void*>(OA::getSweepCursor(og)),
@@ -1011,10 +1100,11 @@ void dumpBlocks(const char* id, OldGenSpace& og) {
     }
 }
 
-// CR-014 (register-fixes 4.1): both completion paths defer since the fix, so
-// sweepCompleteDeferred() no longer tells them apart. The tail path (lazySweep's
-// path 3) inside a promotion is proven by its stats counter rising by exactly
-// one across the call (stats builds; without stats the witness is vacuous).
+/// Returns whether exactly one sweep has ended, since the count was `before`, on the tail path inside a promotion.
+///
+/// A sweep ends in one of two places in `lazySweep`: inside its loop, on finding no block left, or after it, when the
+/// last slice used up its budget as it finished the last block. The second is the *tail* path. The count exists only
+/// with `ENABLE_GC_STATS`; without it the result is always true.
 bool tailWitness(const OldGenSpace& og, uint64_t before) {
 #if ENABLE_GC_STATS
     return OA::sweepTailInPromotion(og) == before + 1;
@@ -1028,18 +1118,23 @@ bool tailWitness(const OldGenSpace& og, uint64_t before) {
 }  // namespace
 
 // ----------------------------------------------------------------------------
-// Step 5: CR-014 A. The tail completion (lazySweep's path 3) runs
-// onSweepComplete inside a parallel minor; the light shrink's pass 1 releases
-// a worker's Current block with live_bytes 0 -> detachFromAllocation FATAL.
+// CR-014 A: W1 has a Current block V whose `live_bytes` still reads 0, and W2's allocation finishes the sweep. If the
+// shrink at the end of a sweep then ran, it could release V under W1. With two workers it must wait for the end of
+// the promotion; with one, the worker's cursors and counts are handed back before it runs.
 // ----------------------------------------------------------------------------
 
 namespace {
 
+/// Finishes the sweep on its tail path while worker 0 holds V, and checks that V survives, also after the promotion
+/// ends, and that the allocation states are consistent.
+///
+/// `n` is the number of workers. With 1, W1 and W2 are the same worker. That the tail path was taken is checked only
+/// with `ENABLE_GC_STATS`.
 int cr014A(unsigned n) {
     const char* id = n == 1 ? "CR-014 A (N=1)" : "CR-014 A (N=2)";
     auto& a = initAllocator(tailConfig(8 * 1024, 8, 0.0));
     OldGenSpace& og = AllocatorTestAccess::getThreadHeap(a)->getOldGen();
-    void* v = og.allocate(32);   // V: a class-32 virgin block, unrooted
+    void* v = og.allocate(32);   // V: a block of 32-byte cells, unrooted
     formatAsBytes(v, 32);
     const BlockId V = OA::blockOf(og, v);
     std::vector<char*> m;
@@ -1067,7 +1162,7 @@ int cr014A(unsigned n) {
         return notReached(id, "W2 would be served before sweep-on-demand");
     auto& ctx = og.promoCtx();
     og.beginParallelPromotion(ctx, n);
-    void* p1 = promo(og, ctx.w[0], 32);   // W1: publishes V, takes a cell
+    void* p1 = promo(og, ctx.w[0], 32);   // W1 makes V Current and takes a cell
     if (OA::blockOf(og, p1) != V || OA::allocState(og, V) != 2 || OA::metaOf(og, V).live_bytes != 0 ||
         OA::blockCount(og) != 2) {
         dumpBlocks(id, og);
@@ -1076,7 +1171,7 @@ int cr014A(unsigned n) {
     std::fprintf(stderr, "  %s child: V (block %u) is w[0]'s Current block; w[%u] promotes 64 B "
                  "(the sweep's last slice: the tail completion)\n", id, V.v, n - 1);
     const uint64_t tail0 = OA::sweepTailInPromotion(og);
-    promo(og, ctx.w[n - 1], 64);   // pre-fix: tail path -> light shrink pass 1 -> detach(V) -> FATAL
+    promo(og, ctx.w[n - 1], 64);   // W2 finishes the sweep
     if (OA::gcPhase(og) != GCPhase::Idle) { dumpBlocks(id, og); return notReached(id, "W2 did not complete the sweep"); }
     if (!tailWitness(og, tail0)) return notReached(id, "the completion was not the tail path inside the promotion");
     int rc = OA::blockLive(og, V) && OA::blockOf(og, p1) == V ? kCorrect : kDefect;
@@ -1097,28 +1192,34 @@ Testing::TestCase testCR014TailShrinkN1(
     []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-014 A (N=1)", [] { return cr014A(1); }); });
 
 // ----------------------------------------------------------------------------
-// Steps 6-7: CR-014 B and CR-001. Layout [D][D'][M]: D and D' are demoted,
-// all-dead uniform blocks of 24 B and 40 B cells (each 65,520-byte gap packs
-// into 32K + 16K + 8K + ... cells, one 8 KiB cell each), M a bag page with one
-// live 40 KiB object and a 24 KiB tail gap. W1's batch pop finalizes the
-// D'-cell and stashes the D-cell; W2's slice completes the sweep.
+// CR-014 B, CR-014 C and CR-001 share a layout of blocks, [D][D'][M]. D and D' held 24-byte and 40-byte cells, are
+// all dead and have been demoted, so their space was swept into larger cells, one of 8 KiB each. M is a mixed block
+// with a live 40 KiB object and a dead 24 KiB tail. W1 asks for 8 KiB: it gets the cell in D' and stashes the one in
+// D. W2's allocation then finishes the sweep, over M's tail, while D reads as empty.
 // ----------------------------------------------------------------------------
 
 namespace {
 
+/// The layout: the ids of its blocks, the start of D, and the 8 KiB cells of D and D'. The pointers stay valid while
+/// their blocks are not released. `buildDPair` registers `roots[0]`, the 40 KiB object, as a root, so the `DPair`
+/// must outlive any further collection.
 struct DPair {
+    // `Lg` is set only with `leadLarge`.
     BlockId D, Dp, M, Lg;
     char *Dstart, *Dcell, *Dpcell;
     std::vector<HPointer> roots;
 };
 
-// leadLarge (CR-014 C): an exact-size large block Lg is materialised FIRST (the
-// lowest position, dies at the major), and the bag is emptied before the
-// major, so the floor (256 K == Lg + D + D' + M) still keeps D and D'.
+/// Builds the layout in `L`, sweeps D, D' and M's object, and leaves the sweep at M's tail and the bag grown, so that
+/// the shrink at the end of the sweep could release blocks. Returns `kCorrect`, or `kNotReached` when a step did not
+/// come out as planned.
+///
+/// `leadLarge`, for CR-014 C, puts a dead 64 KiB large block Lg first and empties the bag before the major, so that
+/// the heap is exactly the floor (256 KiB) and the major keeps every block.
 int buildDPair(Allocator& a, OldGenSpace& og, const char* id, DPair& L, bool leadLarge = false) {
     const size_t base = leadLarge ? 1 : 0;
     if (leadLarge) {
-        char* lg = static_cast<char*>(oldByteBuf(og, 64 * 1024, 0x16));   // allocateLargeBlock
+        char* lg = static_cast<char*>(oldByteBuf(og, 64 * 1024, 0x16));   // goes to `allocateLargeBlock`
         L.Lg = OA::blockOf(og, lg);
         if (!L.Lg.valid() || !OA::getBlockTable(og).info(L.Lg).is_large || OA::blockCount(og) != 1 ||
             OA::getBlockTable(og).info(L.Lg).totalBytes() != 64 * 1024) {
@@ -1126,11 +1227,11 @@ int buildDPair(Allocator& a, OldGenSpace& og, const char* id, DPair& L, bool lea
             return notReached(id, "the leading 64 KiB object is not alone in an is_large block");
         }
     }
-    void* d = og.allocate(24);    // D : class-24 virgin block, dies
+    void* d = og.allocate(24);   // D: dies
     formatAsBytes(d, 24);
-    void* dp = og.allocate(40);   // D': class-40 virgin block, dies
+    void* dp = og.allocate(40);   // D': dies
     formatAsBytes(dp, 40);
-    char* mo = static_cast<char*>(oldByteBuf(og, 40 * 1024, 0x4D));   // M: bag page [40K obj][24K gap]
+    char* mo = static_cast<char*>(oldByteBuf(og, 40 * 1024, 0x4D));   // M: [40K object][24K gap]
     L.D = OA::blockOf(og, d);
     L.Dp = OA::blockOf(og, dp);
     L.M = OA::blockOf(og, mo);
@@ -1168,7 +1269,7 @@ int buildDPair(Allocator& a, OldGenSpace& og, const char* id, DPair& L, bool lea
     }
     if (OA::getFreeList(og, OA::sizeClass(64)) != nullptr || !noMixedOnlyCells(og))
         return notReached(id, "W2 would not reach sweep-on-demand");
-    if (leadLarge) {   // region = [4 initial pages][Lg]: grow it by four pages
+    if (leadLarge) {   // the region is [4 initial pages][Lg]: grow it by four pages
         const size_t n0 = OA::getUnassignedBlocks(og).size();
         AllocatorTestAccess::ensureOldGenCapacityFor(a, og, 9 * 64 * 1024);
         if (OA::getUnassignedBlocks(og).size() < n0 + 4) return notReached(id, "the bag did not grow");
@@ -1178,6 +1279,9 @@ int buildDPair(Allocator& a, OldGenSpace& og, const char* id, DPair& L, bool lea
     return kCorrect;
 }
 
+/// Finishes the sweep on its tail path while W1 has D's cell stashed, and checks that D is not released during the
+/// promotion, that the end-of-sweep work was put off, and that the allocation states are consistent once the
+/// promotion ends.
 int cr014B() {
     const char* id = "CR-014 B";
     auto& a = initAllocator(tailConfig(32 * 1024, 8, 0.5));
@@ -1188,12 +1292,12 @@ int cr014B() {
     auto& ctx = og.promoCtx();
     og.beginParallelPromotion(ctx, 2);
     auto &w1 = ctx.w[1], &w2 = ctx.w[0];
-    void* p1 = promo(og, w1, 8192, 0xD1);   // batch pop: finalizes the D'-cell (Sweeping), stashes the D-cell
+    void* p1 = promo(og, w1, 8192, 0xD1);   // takes the D'-cell, stashes the D-cell
     if (p1 != L.Dpcell || w1.stash_n[c8] != 1 || reinterpret_cast<char*>(w1.stash[c8][0]) != L.Dcell ||
         OA::metaOf(og, L.D).live_bytes != 0 || OA::gcPhase(og) != GCPhase::Sweeping)
         return notReached(id, "W1's batch pop did not stash D's cell");
     const uint64_t tail0 = OA::sweepTailInPromotion(og);
-    void* p2 = promo(og, w2, 64);   // one 8-byte slice: M's 24K gap -> the tail path
+    void* p2 = promo(og, w2, 64);   // one slice covers M's gap: the tail path
     if (OA::gcPhase(og) != GCPhase::Idle) { dumpBlocks(id, og); return notReached(id, "W2 did not complete the sweep"); }
     if (!tailWitness(og, tail0)) return notReached(id, "the completion was not the tail path inside the promotion");
     const bool dOk = OA::blockLive(og, L.D) && OA::getBlockTable(og).info(L.D).start == L.Dstart;
@@ -1201,17 +1305,19 @@ int cr014B() {
         std::fprintf(stderr, "  %s child: D released inside the minor; W1's stash still holds %p; "
                      "D's id now names %s (p2 %p)\n", id, static_cast<void*>(L.Dcell),
                      OA::blockLive(og, L.D) ? "another block" : "nothing", p2);
-        return kDefect;   // do NOT pop the stash: it would write released memory
+        return kDefect;   // do not pop the stash: it would write released memory
     }
-    // CR-014 fixed: the tail completion deferred; the merge runs the shrink after the join.
     if (!OA::sweepCompleteDeferred(og)) return kDefect;
     og.endParallelPromotion(ctx);
     return OA::allocStateConsistent(og) ? kCorrect : kDefect;
 }
 
-// tail (register-fixes 4.2): B = 8, so W2's slice completes the sweep on
-// lazySweep's TAIL path (proven by the tail counter); since CR-014's fix it
-// defers like the in-loop one, and the same oracles apply.
+/// Has W1 take its stashed cell of D after the sweep has ended, when nothing marks new objects any more, and checks
+/// that D is not taken for empty.
+///
+/// With `releaseArm` it ends the promotion, which runs the shrink, and checks that D was not released and the
+/// promoted object is intact; otherwise it checks that D's `live_bytes` is not 0. `tail` makes the sweep end on its
+/// tail path instead of inside the loop; which path was taken is checked only with `ENABLE_GC_STATS`.
 int cr001(bool releaseArm, bool tail = false) {
     const char* id = releaseArm ? (tail ? "CR-001 (b, tail)" : "CR-001 (b)")
                                 : (tail ? "CR-001 (a, tail)" : "CR-001 (a)");
@@ -1227,14 +1333,14 @@ int cr001(bool releaseArm, bool tail = false) {
     if (p1 != L.Dpcell || w1.stash_n[c8] != 1 || OA::metaOf(og, L.D).live_bytes != 0)
         return notReached(id, "W1 did not stash D's cell");
     const uint64_t tail0 = OA::sweepTailInPromotion(og);
-    promo(og, w2, 64);   // the in-loop (or, tail, the tail) completion -> deferred
+    promo(og, w2, 64);   // finishes the sweep; the end-of-sweep work is put off
     if (OA::gcPhase(og) != GCPhase::Idle || !OA::sweepCompleteDeferred(og))
         return notReached(id, "the completion was not deferred (budgets?)");
     if (tail ? !tailWitness(og, tail0) : OA::sweepTailInPromotion(og) != tail0)
         return notReached(id, tail ? "the completion was not the tail path" : "the completion was not in-loop");
     if (!OA::blockLive(og, L.D) || OA::getBlockTable(og).info(L.D).start != L.Dstart)
         return notReached(id, "D was released before W1's finalize");
-    void* p3 = promo(og, w1, 8192, 0xC1);   // stash pop: the finalize reads Idle
+    void* p3 = promo(og, w1, 8192, 0xC1);   // from the stash, with the sweep over
     if (p3 != L.Dcell) return notReached(id, "W1 did not take its stashed D cell");
     if (!releaseArm) {
         const uint64_t lb = OA::metaOf(og, L.D).live_bytes;
@@ -1242,7 +1348,7 @@ int cr001(bool releaseArm, bool tail = false) {
                      static_cast<unsigned long long>(lb));
         return lb == 0 ? kDefect : kCorrect;
     }
-    og.endParallelPromotion(ctx);   // the deferred onSweepComplete: light pass 1
+    og.endParallelPromotion(ctx);   // runs the shrink that was put off
     if (!OA::blockLive(og, L.D) || OA::getBlockTable(og).info(L.D).start != L.Dstart) {
         std::fprintf(stderr, "  %s child: D released with the promoted object %p in it\n", id, p3);
         return kDefect;
@@ -1250,20 +1356,20 @@ int cr001(bool releaseArm, bool tail = false) {
     return byteBufIntact(p3, 8192, 0xC1) ? kCorrect : kDefect;
 }
 
-// CR-014 C (M4 MC_quick_sweep_tail_reuse, NoDoubleAlloc): B's release, then
-// the virgin rung re-issues D's id AND start, and W1's stashed cell of the old
-// D is handed out a second time. Why a leading large block Lg: with only the
-// floor keeping D alive at the major, the light shrink's pass 3 always leaves
-// bag pages (the heap may not drop below the floor), so the first virgin after
-// the release takes a bag page and D's id (B's partial ABA). Lg is released in
-// the same shrink (pass 2) AFTER D (descending position), so Lg's id is on top
-// of the LIFO id stack and D's extent is first on old_gen_free_blocks_: the
-// completing worker's own virgin takes Lg's id at a bag page; once the bag is
-// empty (the test drains it: allocations would consume ids), the next virgin
-// acquires D's extent first-fit AND gets D's id.
+/// Checks that a cell W1 has stashed is not handed out a second time.
+///
+/// As in CR-014 B, the sweep ends while W1 holds the stashed cell of D. If D were released there, its address range
+/// could become a new block, whose allocation would return the same cell. The scenario checks that D is still in
+/// place, has W1 take the cell, ends the promotion, and checks that D is live, both objects are intact and the
+/// allocation states are consistent.
+///
+/// The part after that runs only if D was released inside the promotion, and shows the double allocation. The new
+/// block must get D's id as well as D's start, which Lg arranges: the shrink releases D and then Lg, so Lg's id is
+/// the next to be reused and D's range the first. W2's own new block takes Lg's id at a bag page, and once the bag is
+/// emptied the next one takes D's range and D's id.
 int cr014C() {
     const char* id = "CR-014 C";
-    abortMeansNotReached();   // a value oracle up to the stash pop
+    abortMeansNotReached();   // up to the stash pop the fault is a value, not an abort
     auto& a = initAllocator(tailConfig(32 * 1024, 8, 0.5));
     OldGenSpace& og = AllocatorTestAccess::getThreadHeap(a)->getOldGen();
     DPair L;
@@ -1281,17 +1387,15 @@ int cr014C() {
     auto& ctx = og.promoCtx();
     og.beginParallelPromotion(ctx, 2);
     auto &w1 = ctx.w[1], &w2 = ctx.w[0];
-    void* p1 = promo(og, w1, 8192, 0xD1);   // batch pop: finalizes the D'-cell, stashes the D-cell
+    void* p1 = promo(og, w1, 8192, 0xD1);   // takes the D'-cell, stashes the D-cell
     if (p1 != L.Dpcell || w1.stash_n[c8] != 1 || reinterpret_cast<char*>(w1.stash[c8][0]) != L.Dcell ||
         OA::metaOf(og, L.D).live_bytes != 0 || OA::gcPhase(og) != GCPhase::Sweeping)
         return notReached(id, "W1's batch pop did not stash D's cell");
     const uint64_t tail0 = OA::sweepTailInPromotion(og);
-    void* p2 = promo(og, w2, 64, 0xB2);   // one 8-byte slice: M's 24K gap -> the tail path
+    void* p2 = promo(og, w2, 64, 0xB2);   // one slice covers M's gap: the tail path
     if (OA::gcPhase(og) != GCPhase::Idle) { dumpBlocks(id, og); return notReached(id, "W2 did not complete the sweep"); }
     if (!tailWitness(og, tail0)) return notReached(id, "the completion was not the tail path inside the promotion");
-    // CR-014 fixed (register-fixes 4.1): the tail completion deferred, so D is
-    // not released inside the minor and nothing can re-issue it. W1's stashed
-    // cell is safe to pop now; the merge then runs the deferred shrink.
+    // D was not released, so W1's cell is safe to take. From here on an abort is a check that has found the fault.
     if (OA::blockLive(og, L.D) && bt.info(L.D).start == L.Dstart) {
         std::signal(SIGABRT, SIG_DFL);
         if (!OA::sweepCompleteDeferred(og)) return kDefect;
@@ -1306,7 +1410,7 @@ int cr014C() {
                      OA::allocStateConsistent(og) ? "consistent" : "INCONSISTENT");
         return (intact && dLive && OA::allocStateConsistent(og)) ? kCorrect : kDefect;
     }
-    // Pre-fix: the release (CR-014 B's state) and the order the re-issue depends on.
+    // D was released. Check the order that the reuse of its id depends on.
     const auto& fb = AllocatorTestAccess::freeBlocks(a);
     const char* firstFit = nullptr;
     for (const auto& e : fb) {
@@ -1319,10 +1423,10 @@ int cr014C() {
                  static_cast<void*>(bt.info(OA::blockOf(og, p2)).start), static_cast<const void*>(firstFit));
     if (!lgTookId || firstFit != L.Dstart || OA::blockLive(og, L.D))
         return notReached(id, "W2's virgin did not take Lg's id, D's id is live, or D's extent is not first-fit");
-    // The bag the light shrink kept goes away, so the next virgin must acquire.
+    // Empty the bag the shrink left, so that the next new block must acquire a page.
     OA::drainUnassignedBlocksForTest(og);
-    // W2 promotes 8 KiB objects: the first pops M's 8K gap cell; the next finds
-    // no cell and no pending sweep, and the virgin rung re-issues D.
+    // W2 promotes 8 KiB objects: the first takes the cell in M's gap, and the next finds no cell and nothing to
+    // sweep, so it gets a new block, at D's old place.
     std::vector<void*> w2objs;
     BlockId N = NO_BLOCK_ID;
     void* dup = nullptr;
@@ -1345,9 +1449,8 @@ int cr014C() {
     if (!byteBufIntact(dup, 8192, w2fill)) return notReached(id, "W2's object at the stashed address is not intact");
     if (w1.stash_n[c8] != 1 || w1.cur[c8].block.valid())
         return notReached(id, "W1 no longer holds its stashed cell, or has a cursor");
-    // The re-issue is done (the memory is committed and owned by block N): now
-    // W1's next 8 KiB promotion pops its stash. From here on an abort is a
-    // check catching the double allocation (the child's message says which).
+    // W1's next 8 KiB promotion takes its stashed cell, which W2 now owns. From here on an abort is a check that has
+    // found the double allocation.
     std::signal(SIGABRT, SIG_DFL);
     std::fprintf(stderr, "  %s child: W2 holds a promoted object at %p in re-issued block %u; W1 pops its stash\n",
                  id, dup, N.v);
@@ -1387,21 +1490,22 @@ Testing::TestCase testCR001ReleaseTail(
     []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-001 (b, tail)", [] { return cr001(true, true); }); });
 
 // ----------------------------------------------------------------------------
-// Steps 8-9: CR-016. allocateFromEmptyRegularBlocks skips only Current blocks
-// inside a parallel minor; a block a worker still holds through a CHUNK (the
-// shared block moved on: kAllocNone) or through its STASH (a mixed block,
-// never Current) reads fully_swept && live_bytes == 0 and flips to large.
+// CR-016: a block of which a worker holds a claimed chunk (the shared block having moved on) or a stashed cell is not
+// Current, is fully swept, and reads `live_bytes` 0. A page-sized promotion by another worker must not flip it. With
+// more than one worker `allocateFromEmptyRegularBlocks` refuses to flip any block, so what the tests see is that
+// refusal.
 // ----------------------------------------------------------------------------
 
 namespace {
 
-// CR-016 fixed (HEAP_054): the exact-page promotion must land at the start of a
-// block that did not exist before it (a fresh large block; free_large_blocks_ is
-// empty in both scenarios), never on a flipped existing block.
+/// The start of every block before a page-sized promotion, and the count of refused flips. The addresses are only
+/// compared.
 struct BlockStarts {
     std::vector<char*> starts;
+    // Stays 0 without `ENABLE_GC_STATS`.
     uint64_t skipped = 0;
 };
+/// Records the starts of the blocks of `og` and its count of refused flips.
 BlockStarts snapshotStarts(OldGenSpace& og) {
     BlockStarts b;
     for (size_t pos = 0; pos < OA::blockCount(og); ++pos)
@@ -1411,6 +1515,8 @@ BlockStarts snapshotStarts(OldGenSpace& og) {
 #endif
     return b;
 }
+/// Returns whether `big` is the start of a large block that was not there at `before`, and prints what it found. With
+/// `ENABLE_GC_STATS` the flip must also have been refused exactly once since then.
 bool inNewLargeBlock(const char* id, OldGenSpace& og, const BlockStarts& before, char* big) {
     const BlockId b = OA::blockOf(og, big);
     const bool isNew = b.valid() && OA::getBlockTable(og).info(b).is_large &&
@@ -1426,6 +1532,8 @@ bool inNewLargeBlock(const char* id, OldGenSpace& og, const BlockStarts& before,
     return isNew && skippedOnce;
 }
 
+/// Builds a configuration with 32 KiB pages and no helper threads or incremental marking. `demote` is
+/// `demote_live_fraction`.
 HeapConfig cr016Config(double demote) {
     HeapConfig cfg;
     cfg.alloc_buffer_size = 32 * 1024;
@@ -1447,6 +1555,9 @@ HeapConfig cr016Config(double demote) {
     return cfg;
 }
 
+/// Has w0 claim a chunk that is all of block V, w1 move the shared block on, and w1 promote a page-sized object.
+/// Checks that the object is in a new large block, that w0's next cell lies outside it and it is intact, and that the
+/// allocation states are consistent at the end.
 int cr016Chunk() {
     const char* id = "CR-016 (chunk)";
     auto& a = initAllocator(cr016Config(0.0));
@@ -1455,7 +1566,8 @@ int cr016Chunk() {
     auto& ctx = og.promoCtx();
     og.beginParallelPromotion(ctx, 2);
     auto &w0 = ctx.w[0], &w1 = ctx.w[1];
-    void* p0 = promo(og, w0, 512);   // virgin V published; w0 claims unit 0 = all 64 cells
+    // w0 claims unit 0, which is all 64 cells of the new block V
+    void* p0 = promo(og, w0, 512);
     const BlockId V = OA::blockOf(og, p0);
     char* Vs = OA::getBlockTable(og).info(V).start;
     if (p0 != Vs || OA::cellsIn(og, V) != 64 || OA::metaOf(og, V).live_bytes != 0 ||
@@ -1463,7 +1575,7 @@ int cr016Chunk() {
         dumpBlocks(id, og);
         return notReached(id, "V is not a fully claimed 64-cell block with live_bytes 0 at position 0");
     }
-    void* p1 = promo(og, w1, 512);   // advanceSharedW retires V (kAllocNone); a new virgin block
+    void* p1 = promo(og, w1, 512);   // retires V and starts a new block
     if (OA::allocState(og, V) != 0 || OA::blockOf(og, p1) == V || !OA::getFreeLargeBlocks(og).empty()) {
         dumpBlocks(id, og);
         return notReached(id, "V was not retired while w0's chunk is open");
@@ -1471,7 +1583,7 @@ int cr016Chunk() {
     const auto& c0 = w0.cur[OA::sizeClass(512)];
     if (c0.block != V || c0.next_cell >= c0.num_cells || c0.pending_live == 0)
         return notReached(id, "w0's cursor does not hold an open chunk of V with pending bytes");
-    // Exactly alloc_buffer_size: allocateLargeBlock -> allocateFromEmptyRegularBlocks.
+    // Exactly a page: goes to `allocateLargeBlock`, which tries the flip.
     const BlockStarts before = snapshotStarts(og);
     char* big = static_cast<char*>(promo(og, w1, 32 * 1024, 0xEE));
     if (big == Vs) {
@@ -1480,21 +1592,24 @@ int cr016Chunk() {
         return kDefect;
     }
     if (!inNewLargeBlock(id, og, before, big)) return kDefect;
-    char* p2 = static_cast<char*>(og.allocatePromotion(w0, 512, false));   // the stale cursor
+    char* p2 = static_cast<char*>(og.allocatePromotion(w0, 512, false));   // from the chunk of V
     if ((p2 >= big && p2 < big + 32 * 1024) || !byteBufIntact(big, 32 * 1024, 0xEE)) return kDefect;
     formatAsBytes(p2, 512);
     og.endParallelPromotion(ctx);
     return OA::allocStateConsistent(og) ? kCorrect : kDefect;
 }
 
+/// Has w1 stash the 8 KiB cell of an empty mixed block D, and w0 promote a page-sized object. Checks that the object
+/// is in a new large block and that w1's next 8 KiB object does not lie in it.
 int cr016Stash() {
     const char* id = "CR-016 (stash)";
     auto& a = initAllocator(cr016Config(0.5));
     OldGenSpace& og = AllocatorTestAccess::getThreadHeap(a)->getOldGen();
-    void* d = og.allocate(24);   // D: class-24 block, dies
+    void* d = og.allocate(24);   // D: a block of 24-byte cells, all dead
     formatAsBytes(d, 24);
-    char* lv = static_cast<char*>(oldByteBuf(og, 20 * 1024, 0x21));   // D': bag page, tail 8K@20K + 4K@28K
-    void* dead8 = oldByteBuf(og, 8192, 0x22);                          // pops D'+20K, dies
+    // D': bag page, tail cells 8K@20K and 4K@28K
+    char* lv = static_cast<char*>(oldByteBuf(og, 20 * 1024, 0x21));
+    void* dead8 = oldByteBuf(og, 8192, 0x22);   // takes D'+20K, dies
     const BlockId D = OA::blockOf(og, d), Dp = OA::blockOf(og, lv);
     if (OA::blockCount(og) != 2 || OA::blockIdAt(og, 0) != D || OA::blockIdAt(og, 1) != Dp ||
         dead8 != lv + 20 * 1024) {
@@ -1507,7 +1622,7 @@ int cr016Stash() {
     a.majorGC();
     OA::driveSweepToCompletion(og);
     char* Ds = OA::getBlockTable(og).info(D).start;
-    char* Dcell = Ds + 16 * 1024;   // 32760 -> 16K@0, 8K@16K, ...
+    char* Dcell = Ds + 16 * 1024;   // 32760 bytes of cells become 16K@0, 8K@16K, ...
     char* Dpcell = lv + 20 * 1024;
     const size_t c8 = OA::sizeClass(8192);
     FreeCell* h = OA::getFreeList(og, c8);
@@ -1524,7 +1639,7 @@ int cr016Stash() {
     auto& ctx = og.promoCtx();
     og.beginParallelPromotion(ctx, 2);
     auto &w0 = ctx.w[0], &w1 = ctx.w[1];
-    void* p1 = promo(og, w1, 8192);   // finalizes the D'-cell, stashes the D-cell
+    void* p1 = promo(og, w1, 8192);   // takes the D'-cell, stashes the D-cell
     if (p1 != Dpcell || w1.stash_n[c8] != 1 || reinterpret_cast<char*>(w1.stash[c8][0]) != Dcell ||
         OA::metaOf(og, D).live_bytes != 0 || OA::allocState(og, D) != 0)
         return notReached(id, "D's cell is not (only) in w1's stash");
@@ -1554,23 +1669,27 @@ Testing::TestCase testCR016FlipStash(
     []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-016 (stash)", cr016Stash); });
 
 // ----------------------------------------------------------------------------
-// Step 10: CR-028 (validate builds). W1 pops M's first gap cell while M is
-// still being swept and has written the body but not yet the header (the
-// parallel minor's copy order: copyClaimed writes the body first); W2's slice
-// sweeps M to its boundary, and V11's parse-by-header walk reads the torn cell.
+// CR-028 (validate builds): when a sweep finishes a block, a validate build walks the block by object headers to
+// check that it parses. A worker copies an object's body before its header, so a cell it took from that block may not
+// have its header yet. With several workers the walk must wait until the promotion ends.
 // ----------------------------------------------------------------------------
 
 namespace {
 
+/// Has W1 take a cell of M and fill in only the body, with bytes that would misread as a huge object, while W2
+/// finishes the sweep of M. Then writes the headers and ends the promotion, which runs the walk.
+///
+/// The scenario has no check of its own beyond its preconditions: a walk that reads the unfinished cell aborts the
+/// child, which fails the test.
 int cr028Scenario() {
     const char* id = "CR-028";
     auto& a = initAllocator(tailConfig(8 * 1024, 8, 0.0));
     OldGenSpace& og = AllocatorTestAccess::getThreadHeap(a)->getOldGen();
     char* av = static_cast<char*>(oldByteBuf(og, 12 * 1024, 0xA1));   // M: [a dead][32K@12K][16K@44K][4K@60K]
-    char* b = static_cast<char*>(oldByteBuf(og, 32 * 1024, 0xB2));    // split step 1: exact 32K cell
-    char* c = static_cast<char*>(oldByteBuf(og, 16 * 1024, 0xC3));    // exact 16K cell
-    char* d = static_cast<char*>(oldByteBuf(og, 4096, 0xD4));          // rung-2 pop of the 4K cell
-    void* t = oldByteBuf(og, 24, 0x7E);                                // T: uniform block after M
+    char* b = static_cast<char*>(oldByteBuf(og, 32 * 1024, 0xB2));   // split off: the 32K cell
+    char* c = static_cast<char*>(oldByteBuf(og, 16 * 1024, 0xC3));   // the 16K cell
+    char* d = static_cast<char*>(oldByteBuf(og, 4096, 0xD4));   // the 4K cell
+    void* t = oldByteBuf(og, 24, 0x7E);   // T: a uniform block after M
     const BlockId M = OA::blockOf(og, av);
     if (b != av + 12 * 1024 || c != av + 44 * 1024 || d != av + 60 * 1024 || OA::blockIdAt(og, 0) != M ||
         OA::blockCount(og) != 2 || OA::blockIdAt(og, 1) != OA::blockOf(og, t) ||
@@ -1584,7 +1703,7 @@ int cr028Scenario() {
     for (void* p : {static_cast<void*>(b), static_cast<void*>(c), static_cast<void*>(d), t})
         roots.push_back(AllocatorTestAccess::toPointer(p));
     for (auto& r : roots) a.getRootSet().addRoot(&r);
-    a.majorGC();                              // initial slice: gap a (-> 8K@0 + 4K@8K), then b
+    a.majorGC();   // its slice covers a (now 8K@0 + 4K@8K) and b
     OA::lazySweep(og, NUM_SIZE_CLASSES, 8);   // c
     if (OA::getSweepCursor(og) != d ||
         reinterpret_cast<char*>(OA::getFreeList(og, OA::sizeClass(8192))) != av ||
@@ -1599,9 +1718,8 @@ int cr028Scenario() {
     og.beginParallelPromotion(ctx, 2);
     char* p1 = static_cast<char*>(og.allocatePromotion(ctx.w[1], 8192, false));
     if (p1 != av) return notReached(id, "W1 did not pop M's first gap cell");
-    // copyClaimed's order (NurseryParallel.cpp): the body first; the header is
-    // still the finalize's zeroed word (tag 0, 16 bytes): a parse steps into
-    // the body, where a copied object's bytes can read as any header.
+    // The order in which a minor copies an object: the body first. The header is still the allocator's, with tag 0
+    // and so 16 bytes long, and a walk would step from it into the body, where the bytes can read as any header.
     std::memset(p1 + sizeof(Header), 0xAB, 8192 - sizeof(Header));
     Header fake{};
     fake.tag = Tag_String;
@@ -1609,14 +1727,14 @@ int cr028Scenario() {
     std::memcpy(p1 + 16, &fake, sizeof fake);
     std::fprintf(stderr, "  %s child: W1 holds M's gap cell %p mid-copy (header tag %u); W2 sweeps d to M's end\n",
                  id, static_cast<void*>(p1), static_cast<unsigned>(getHeader(p1)->tag));
-    void* p2 = og.allocatePromotion(ctx.w[0], 64, false);   // sweeps d -> M's boundary (pre-fix: V11 abort here)
+    void* p2 = og.allocatePromotion(ctx.w[0], 64, false);   // sweeps d, to M's end
     if (OA::metaOf(og, M).fully_swept == false) {
         dumpBlocks(id, og);
         return notReached(id, "W2 did not sweep M to its end");
     }
     formatAsBytes(p1, 8192);
     if (p2 != nullptr) formatAsBytes(p2, 64);
-    og.endParallelPromotion(ctx);   // CR-028 fixed: the deferred V11 walks M here, after the copies
+    og.endParallelPromotion(ctx);   // the walk of M that was put off runs here
     std::fprintf(stderr, "  %s child: M completed inside the minor; V11 ran after the join and parsed M\n", id);
     for (auto& r : roots) a.getRootSet().removeRoot(&r);
     return kCorrect;
@@ -1636,32 +1754,37 @@ Testing::TestCase testCR028V11ParsesPoppedCell(
     });
 
 // ----------------------------------------------------------------------------
-// Step 11: CR-037. A large string's header was copied into survivor extent F
-// (X, its body, joined F.lb_bodies); X dies at a STW major, which frees X's
-// cell and drops its index entry but leaves F.lb_bodies alone. A new YLOS B of
-// the same size takes X's cell. At the next minor F is the hand-over extent
-// (k = 1) or an ageing extent (k = 2), and its prep re-marks every lb_bodies
-// entry "seen" (markLargeBodySeen): B is coloured as reached before any
-// scan, so it is neither aged nor scanned (its slot keeps pointing into eden).
+// CR-037: the header of a large String is copied into a survivor extent F, whose list `lb_bodies` then names the body
+// X. The String dies, a stop-the-world major frees X, and `lb_bodies` still names it. If a new YLOS B took X's cell,
+// the next minor, which marks the bodies on that list as reached, could take B for one already reached: B would not
+// be aged, and its references would keep pointing into eden.
+//
+// Bodies and YLOSs do not share LOS blocks, so the scenario stops at `routeRetired` once it finds X's cell in a raw
+// block, one that holds bodies without object headers.
 // ----------------------------------------------------------------------------
 
 namespace {
 
+/// Returns the 64 bits of `p`.
 uint64_t bits(HPointer p) {
     uint64_t r;
     std::memcpy(&r, &p, 8);
     return r;
 }
 
+/// Returns whether the `lb_bodies` list of extent `X` names `body`.
 bool lbHas(const region::Extent& X, void* body) {
     for (const HPointer& b : X.lb_bodies)
         if (AllocatorTestAccess::fromPointer(b) == body) return true;
     return false;
 }
 
-// Minor 1 copies a large string's header into the fill F (X joins
-// F.lb_bodies); the string dies; an explicit major frees X (and, since CR-017's
-// fix, zaps the dead header copy: HEAP_074). `hdr_out`: the header copy in F.
+/// Makes a large String whose header a minor copies into a survivor extent, lets it die, and frees its body with an
+/// explicit major. Returns the address of the freed body, which must not be dereferenced as one.
+///
+/// On success `*ext` is the index of the header's extent and `*hdr_out`, unless null, the address of the dead header
+/// copy, which the major has overwritten with a filler. If a step does not come out as planned it returns null and
+/// points `*why` at a string literal that says which.
 void* deadBodyAfterMajor(Allocator& a, int* ext, const char** why, void** hdr_out = nullptr) {
     ThreadLocalHeap* h = AllocatorTestAccess::getThreadHeap(a);
     OldGenSpace& og = h->getOldGen();
@@ -1673,7 +1796,7 @@ void* deadBodyAfterMajor(Allocator& a, int* ext, const char** why, void** hdr_ou
         return nullptr;
     }
     void* X = AllocatorTestAccess::fromPointer(static_cast<LargeStringHeader*>(a.resolve(s))->body);
-    a.minorGC();   // minor 1: header -> fill F; X joins F.lb_bodies
+    a.minorGC();   // minor 1: the header goes to extent F, and X joins its `lb_bodies`
     const int j = R->extentOf(a.resolve(s));
     if (j < 0 || !lbHas(R->x[j], X) || R->x[j].state != region::XState::Young || R->x[j].age != 1) {
         *why = "X is not in a Young age-1 extent's lb_bodies";
@@ -1682,7 +1805,7 @@ void* deadBodyAfterMajor(Allocator& a, int* ext, const char** why, void** hdr_ou
     if (hdr_out != nullptr) *hdr_out = a.resolve(s);
     a.getRootSet().removeRoot(&s);
     s = alloc::listNil();
-    a.majorGC();   // frees X; retireDeadLargeBodies erases its index entry
+    a.majorGC();   // frees X and drops its index entry
     OA::driveSweepToCompletion(og);
     if (og.largeBodyIndexed(X) || !lbHas(R->x[j], X) || og.cycleActive()) {
         *why = "X still indexed, dropped from lb_bodies, or a cycle is active";
@@ -1692,6 +1815,11 @@ void* deadBodyAfterMajor(Allocator& a, int* ext, const char** why, void** hdr_ou
     return X;
 }
 
+/// Puts a YLOS B at a freed body's address and checks that the next minor ages B and updates the reference in its
+/// first element. Returns early through `routeRetired` when the body's cell is in a raw LOS block.
+///
+/// Tenure age `k` decides whether that minor hands F over (1) or ages it (2). `control` switches off, by a hook, the
+/// marking of the bodies on `lb_bodies`.
 int cr037Scenario(uint32_t k, bool control) {
     const char* id = control ? "CR-037 control" : (k == 1 ? "CR-037 (k=1)" : "CR-037 (k=2)");
     auto& a = initAllocator(cr017Config(k));
@@ -1720,8 +1848,8 @@ int cr037Scenario(uint32_t k, bool control) {
     if (!NurserySpaceTestAccess::contains(ns, AllocatorTestAccess::fromPointer(arr->elements[0].p)))
         return notReached(id, "B's slot does not point into the nursery");
     const uint64_t e_bits = bits(arr->elements[0].p);
-    if (control) ns.test_no_body_remark_ = true;   // skips the lb_bodies re-mark (hand-over and ageing)
-    a.minorGC();   // minor 2: the prep colours X
+    if (control) ns.test_no_body_remark_ = true;   // the hook
+    a.minorGC();   // minor 2
     ns.test_no_body_remark_ = false;
     const bool unaged = getHeader(X)->age == 0;   // a reached YLOS is aged
     const bool unhealed = bits(arr->elements[0].p) == e_bits;
@@ -1746,16 +1874,17 @@ Testing::TestCase testCR037Control(
     []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-037 control", [] { return cr037Scenario(1, true); }); });
 
 // ----------------------------------------------------------------------------
-// Step 12: CR-017 R1. X (a large body) is freed by a STW major while its
-// header's dead copy stays in F. The next minor triggers a concurrent cycle
-// (conc_mark = 2: the mark runs in a HELD background episode) and its t0 young
-// walk greys X through the dead header. A YLOS B then takes X's cell: the
-// validate build's IM4 aborts (allocation into a marked cell); otherwise the
-// released marker scans B, whose slot points into the nursery, and aborts.
+// CR-017 R1: as in CR-017, but the freed cell is that of a large body X, referred to by a dead String header in a
+// survivor extent. If t0 marked X, a YLOS B allocated in its cell would be a marked object that a background marker
+// goes on to scan, though it is young.
+//
+// Bodies and YLOSs do not share LOS blocks, so this scenario too stops at `routeRetired`.
 // ----------------------------------------------------------------------------
 
 namespace {
 
+/// Builds `cr017Config(k)` with one background marker thread, so that a cycle marks beside the running test, and an
+/// old generation of `initial_old` bytes to begin with.
 HeapConfig cr017ConcConfig(uint32_t k, size_t initial_old = 256 * 1024) {
     HeapConfig cfg = cr017Config(k);
     cfg.conc_mark = 2;
@@ -1767,12 +1896,16 @@ HeapConfig cr017ConcConfig(uint32_t k, size_t initial_old = 256 * 1024) {
     return cfg;
 }
 
-void holdNext(Allocator& a, OldGenSpace& og) {   // = ConcurrentMarkTest.cpp holdNextCycle
+/// Runs minors until no mark cycle is active (256 at most), then sets the hook that holds the next background marker
+/// before it marks. Clear `test_bg_hold_` to release it.
+void holdNext(Allocator& a, OldGenSpace& og) {
     for (int g = 0; g < 256 && og.cycleActive(); ++g) a.minorGC();
     og.test_bg_hold_.store(true);
 }
 
-bool waitBg(OldGenSpace& og, int ms = 20000) {   // = ConcurrentMarkTest.cpp waitBackground
+/// Waits until no background episode is still marking, and returns whether that happened. It polls about once a
+/// millisecond, `ms` times at most.
+bool waitBg(OldGenSpace& og, int ms = 20000) {
     for (int i = 0; i < ms; ++i) {
         if (OA::bgEpisode(og) != OldGenSpace::BgEpisode::Running || OA::bgFinishedApprox(og)) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1780,9 +1913,12 @@ bool waitBg(OldGenSpace& og, int ms = 20000) {   // = ConcurrentMarkTest.cpp wai
     return false;
 }
 
-// k = 2 (M5 MC_deep_boundary_k2_cr017, T0GreyAllocated): the same minor
-// count; at the trigger minor the header's extent is an AGEING extent (07b),
-// which the t0 young walk reads before that extent's first ageing mark.
+/// Frees a large body X, starts a mark cycle with its background marker held, checks that t0 left X unmarked, puts a
+/// YLOS B in X's cell, and lets the marker run and the cycle end. Returns early through `routeRetired` when X's cell
+/// is in a raw LOS block.
+///
+/// After t0 there is no check but that nothing aborts. At t0 the header's extent is the one being handed over (`k` =
+/// 1) or an ageing one (2). `control` makes t0 skip its walk of the nursery.
 int cr017R1Scenario(bool control, uint32_t k = 1) {
     const char* id = k == 1 ? (control ? "CR-017 R1 control" : "CR-017 R1")
                             : (control ? "CR-017 R1 control (k=2)" : "CR-017 R1 (k=2)");
@@ -1799,7 +1935,6 @@ int cr017R1Scenario(bool control, uint32_t k = 1) {
     if (og.isRawBody(X))
         return routeRetired(id, "bodies (raw LOS pool) and YLOS objects (object pool) never share a block, so a "
                                 "YLOS never reuses a freed body's cell (plans/large-object-space.md D2/D4)");
-    // Route witness: the major zapped the dead header copy (HEAP_074).
     if (!insideFiller(R->x[j], hdr)) return notReached(id, "the major did not zap the dead header copy");
     std::fprintf(stderr, "  %s child: the major zapped the dead header copy %p (extent %d)\n", id, hdr, j);
     const BlockId bx = OA::blockOf(og, X);
@@ -1809,12 +1944,11 @@ int cr017R1Scenario(bool control, uint32_t k = 1) {
     if (og.cycleActive()) return notReached(id, "a cycle is still active before the trigger");
     h->test_snapshot_skip_young_walk_ = control;
     h->test_force_major_trigger_ = true;
-    a.minorGC();   // minor 2: F -> hand-over; t0 walks the dead header and greys X
+    a.minorGC();   // minor 2 starts the cycle; its t0 walks the header's extent
     h->test_snapshot_skip_young_walk_ = false;
     if (!og.cycleActive() || OA::bgEpisode(og) != OldGenSpace::BgEpisode::Running || !og.test_bg_hold_.load())
         return notReached(id, "no held background episode");
-    {   // Where the dead header sits at t0: k = 1 the hand-over (Tenuring)
-        // extent, k = 2 an ageing (Young, age 2) extent.
+    {   // where the dead header sits at t0
         const region::Extent& Xj = R->x[j];
         const bool where = k == 1 ? Xj.state == region::XState::Tenuring
                                   : (Xj.state == region::XState::Young && Xj.age == 2);
@@ -1832,7 +1966,7 @@ int cr017R1Scenario(bool control, uint32_t k = 1) {
     std::fprintf(stderr, "  %s child: t0 %s the freed body cell X %p (mark stack %s)\n", id,
                  greyed ? "GREYED" : "left unmarked", X, OA::markStackEmpty(og) ? "empty" : "non-empty");
     if (control && greyed) return notReached(id, "the control's t0 greyed X");
-    if (!control && greyed) {   // CR-017: t0 greyed a cell the major freed
+    if (!control && greyed) {   // t0 marked a cell that the major freed
         og.test_bg_hold_.store(false);
         waitBg(og);
         return kDefect;
@@ -1840,7 +1974,8 @@ int cr017R1Scenario(bool control, uint32_t k = 1) {
     const uint64_t seq = R->minor_seq;
     HPointer e = alloc::allocInt(0xE17);
     a.getRootSet().addRoot(&e);
-    HPointer B = alloc::arrayFromPointers(std::vector<HPointer>(1600, e));   // validate: IM4 aborts HERE
+    // a validate build aborts here if X is marked
+    HPointer B = alloc::arrayFromPointers(std::vector<HPointer>(1600, e));
     a.getRootSet().addRoot(&B);
     a.getRootSet().removeRoot(&e);
     if (R->minor_seq != seq || a.resolve(B) != X) {
@@ -1849,13 +1984,12 @@ int cr017R1Scenario(bool control, uint32_t k = 1) {
         return notReached(id, "B not at X, or a minor ran");
     }
     std::fprintf(stderr, "  %s child: YLOS B allocated at X; releasing the background marker\n", id);
-    // k = 2: X is still in F.lb_bodies and F is handed over at the next minor;
-    // since CR-037's fix its prep no longer colours B (a kind-1 entry).
+    // With k = 2 the next minor hands F over, with X still in its `lb_bodies`. That must not mark B as reached.
     og.test_bg_hold_.store(false);
     if (!waitBg(og)) return notReached(id, "the background episode never finished");
     for (int g = 0; g < 64 && og.cycleActive(); ++g) a.minorGC();
     a.getRootSet().removeRoot(&B);
-    return kCorrect;   // before CR-017's fix: t0 greyed X (kDefect), or the marker scanned B and aborted
+    return kCorrect;
 }
 
 }  // namespace
@@ -1877,20 +2011,21 @@ Testing::TestCase testCR017R1ControlK2(
     []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-017 R1 control (k=2)", [] { return cr017R1Scenario(true, 2); }); });
 
 // ----------------------------------------------------------------------------
-// Step 13: CR-017 R2. c (old, dead) -> d, where d sits inside bag page P; x
-// (young, dead) -> c. A STW major frees c's cell (its image stays intact) and
-// releases P. The next minor starts a held concurrent cycle whose t0 walk
-// greys c through the dead x. P is rematerialised after t0 (a post-t0 block):
-// d is now inside a free cell. Released, the marker scans c's stale image and
-// sets d's mark bit: a mark bit on a free cell of a post-t0 block.
+// CR-017 R2: as in CR-017, with one more reference: c refers to d, which lies in a bag page P that the same major
+// releases. If t0 marked c's freed cell and P were then reused, the marker would follow c's old image and set a mark
+// bit for d, now part of a free cell of a block made after t0.
 // ----------------------------------------------------------------------------
 
 namespace {
 
+/// Frees c and releases P with one major, starts a cycle with its background marker held, checks that t0 left c
+/// unmarked, reuses P, lets the marker finish, and checks that no mark bit stands at d.
+///
+/// `control` makes t0 skip its walk of the nursery. Neither arm brings the fault about: both expect c to be unmarked.
+/// With the environment variable `CR017_DEBUG` set, the released extents are printed along the way.
 int cr017R2Scenario(bool control) {
     const char* id = control ? "CR-017 R2 control" : "CR-017 R2";
-    // demote_live_fraction = 0: c's block stays uniform (bitmap-swept), so the
-    // sweep never writes a free-cell header over c's stale image.
+    // With no demotion c's block stays uniform, so the sweep writes no free-cell header over c's image.
     HeapConfig cfg = cr017ConcConfig(1, 32 * 1024);
     cfg.demote_live_fraction = 0.0;
     cfg.validate();
@@ -1899,14 +2034,13 @@ int cr017R2Scenario(bool control) {
     NurserySpace& ns = h->getNursery();
     OldGenSpace& og = h->getOldGen();
     auto young = [&](HPointer p) { return NurserySpaceTestAccess::contains(ns, AllocatorTestAccess::fromPointer(p)); };
-    // (0) A live 24 KiB object z pins the first bag page: the heap-base page
-    //     is never reused for a page request (acquireOldGenBlock), so P must
-    //     not be it.
+    // (0) A live object z holds the first page: a page request is never given the page at the heap's base, so P must
+    // be another.
     HPointer z = AllocatorTestAccess::toPointer(oldByteBuf(og, 24 * 1024, 0x2A));
     a.getRootSet().addRoot(&z);
-    // Dead filler pages: released with P at the major (see the reorder).
+    // Pages of dead objects, to be released together with P: the reorder below needs them.
     for (int i = 0; i < 3; ++i) (void)oldByteBuf(og, 24 * 1024, static_cast<uint8_t>(0x60 + i));
-    // (1) f and d in one bag page P, d not at P's start.
+    // (1) f and d in one bag page P, with d not at its start.
     char* f = static_cast<char*>(oldByteBuf(og, kEq, 0xF1));
     char* d = static_cast<char*>(oldByteBuf(og, kEq, 0xD1));
     const BlockId Pb = OA::blockOf(og, d);
@@ -1917,7 +2051,7 @@ int cr017R2Scenario(bool control) {
     }
     char* const P = OA::getBlockTable(og).info(Pb).start;
     for (int i = 0; i < 3; ++i) (void)oldByteBuf(og, 24 * 1024, static_cast<uint8_t>(0x70 + i));
-    // (2) c -> d, tenured, with keepers in c's block.
+    // (2) c refers to d and is tenured, with live objects in c's block to keep it.
     std::vector<HPointer> keep;
     keep.reserve(80);
     for (int i = 0; i < 32; ++i) keep.push_back(alloc::tuple2(alloc::boxed(alloc::allocInt(i)), alloc::boxed(alloc::allocInt(i)), 0));
@@ -1940,14 +2074,14 @@ int cr017R2Scenario(bool control) {
     bool shares = false;
     for (auto& k : keep) shares |= OA::blockOf(og, AllocatorTestAccess::fromPointer(k)) == cb;
     if (!shares) return notReached(id, "no keeper shares c's block");
-    // (3) x -> c, x young.
+    // (3) x refers to c and is young.
     HPointer x = alloc::tuple2(alloc::boxed(c), alloc::boxed(alloc::allocInt(4)), 0);
     a.getRootSet().addRoot(&x);
     a.getRootSet().removeRoot(&c);
     c = alloc::listNil();
     a.minorGC();
     if (!young(x)) return notReached(id, "x is not in a survivor extent");
-    // (4) x dies; a STW major frees c and releases P.
+    // (4) x dies; a stop-the-world major frees c and releases P.
     a.getRootSet().removeRoot(&x);
     x = alloc::listNil();
     a.majorGC();
@@ -1968,10 +2102,9 @@ int cr017R2Scenario(bool control) {
         std::fprintf(stderr, " | bag %zu\n", OA::getUnassignedBlocks(og).size());
     };
     dumpFree("after the major");
-    // Reorder the released extents so that P sits second on the list:
-    // acquireOldGenBlock takes the first fit and swap-removes it, so the
-    // trigger minor's tenure grants (up to four pages) take the others first
-    // and P stays released until after t0.
+    // Reorder the released extents so that P is second on the list. `acquireOldGenBlock` takes the first that fits
+    // and moves the last into its place, so the pages that the next minor's tenure job is granted come from the
+    // others, and P stays released until after t0.
     {
         const size_t page = 32 * 1024;
         std::vector<char*> ext;
@@ -1987,7 +2120,7 @@ int cr017R2Scenario(bool control) {
         for (char* e : order) AllocatorTestAccess::releaseOldGenBlock(a, e, page);
         dumpFree("after the reorder");
     }
-    // (5) The held cycle; t0 greys c through the dead x.
+    // (5) Start the cycle, with its marker held.
     holdNext(a, og);
     dumpFree("after holdNext");
     if (og.cycleActive()) return notReached(id, "a cycle is still active before the trigger");
@@ -2006,12 +2139,12 @@ int cr017R2Scenario(bool control) {
                  greyed ? "GREYED" : "left unmarked", static_cast<void*>(cA), static_cast<void*>(d),
                  static_cast<void*>(P));
     if (control && greyed) { release(); return notReached(id, "the control's t0 greyed c"); }
-    if (!control && greyed) { release(); return kDefect; }   // CR-017: t0 greyed c's freed cell
+    if (!control && greyed) { release(); return kDefect; }   // t0 marked c's freed cell
     if (!cIntact()) { release(); return notReached(id, "c's image changed"); }
     std::vector<char*> t0starts;
     for (size_t pos = 0; pos < OA::blockCount(og); ++pos)
         t0starts.push_back(OA::getBlockTable(og).info(OA::blockIdAt(og, pos)).start);
-    // (6) Rematerialise P after t0.
+    // (6) Reuse P after t0.
     bool found = false;
     std::vector<HPointer> fill;
     fill.reserve(64);
@@ -2032,7 +2165,7 @@ int cr017R2Scenario(bool control) {
     // (7) Release the marker.
     og.test_bg_hold_.store(false);
     if (!waitBg(og)) return notReached(id, "the background episode never finished");
-    // (8) The oracle.
+    // (8) Look for a mark bit at d.
     const bool bad = OA::isMarked(og, d) && getHeader(d)->tag == Tag_Free;
     std::fprintf(stderr, "  %s child: after the marker: d %s, tag %u%s\n", id, OA::isMarked(og, d) ? "MARKED" : "unmarked",
                  static_cast<unsigned>(getHeader(d)->tag), bad ? " -- a mark bit on a FREE cell of a post-t0 block" : "");
@@ -2053,26 +2186,31 @@ Testing::TestCase testCR017R2Control(
     []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-017 R2 control", [] { return cr017R2Scenario(true); }); });
 
 // ----------------------------------------------------------------------------
-// Step 14: CR-007. A promotion worker holding promo_mu_ reaches
-// acquireOldGenBlock's reuse of an extent whose Discard job is posted to the
-// helper pool behind a long job, and waits for it (PageWork::awaitSlot) while
-// still holding promo_mu_ (and thread_mutex_): every other worker's promotion
-// that needs the lock stalls for the whole helper backlog.
+// CR-007: a promotion worker that needs a page asks for it while holding the promotion lock. If the page it is given
+// has a discard job posted to the helper pool, it must wait for the job, and every other worker that needs the lock
+// waits too. A request made while several workers are running therefore avoids such pages, unless nothing else is
+// left.
 // ----------------------------------------------------------------------------
 
 namespace {
 
-struct FnJob : gc::HelperJob {   // copy of GCHelperTest.cpp's (file-local there)
+/// A helper-pool job that calls a function on the helper thread. It must stay alive until the pool has run it and the
+/// caller has waited for it.
+struct FnJob : gc::HelperJob {
     std::function<void()> fn;
+    /// Runs the job `j`, which must be an `FnJob`.
     static void call(gc::HelperJob* j) { static_cast<FnJob*>(j)->fn(); }
+    /// Makes the job that will call `f`. It is not posted.
     explicit FnJob(std::function<void()> f) : fn(std::move(f)) {
         run = &FnJob::call;
         client = gc::HelperClient::Test;
     }
 };
 
+/// Builds a configuration with two promotion workers and one concurrent helper thread, in which a released page has
+/// its discard posted at the next pause end.
 HeapConfig cr007Config() {
-    HeapConfig cfg;   // promoConfig() (PromoBufferTest.cpp) plus the page-work knobs
+    HeapConfig cfg;
     cfg.alloc_buffer_size = 32 * 1024;
     cfg.nursery_block_count = 8;
     cfg.nursery_max_block_count = 8;
@@ -2091,17 +2229,16 @@ HeapConfig cr007Config() {
     cfg.decommit_delay_syncs = 0;
     cfg.decommit_delay_majors = 0;
     cfg.decommit_pending_max_bytes = 0;
-    cfg.commit_ahead_bytes = 0;   // keeps Populate jobs out of the FIFO
+    cfg.commit_ahead_bytes = 0;   // no populate jobs in the pool
     cfg.validate();
     return cfg;
 }
 
-// The CR-007 cap fallback. b is free with its Discard posted behind a helper job; the
-// old-gen reservation is spent first, so the no-wait policy has no bump room: member 1 of a
-// two-worker promotion must fall back to b (first fit, which may wait) and get a correct object
-// in it, with nowait_fallback_waits == 1. (The timed CR-007 guard, member 1's promotion under a
-// latched Discard taking < H/2, was retired on 2026-12-18 as host-load dependent; M7 covers the
-// stall, and GCHelperTest checks the no-wait decisions.)
+/// Leaves a page b, whose discard job has been posted, as the only page to be had, and has worker 1 of two promote an
+/// object on a gang thread. Checks that the object lies in b and that exactly one request was counted as having
+/// fallen back to first fit.
+///
+/// How long the request waits is not checked, nor whether it had to: the job may be done by then.
 int cr007CapFallbackScenario() {
     const char* id = "CR-007 cap fallback";
     abortMeansNotReached();
@@ -2109,11 +2246,11 @@ int cr007CapFallbackScenario() {
     {
         HeapConfig q = cr007Config();
         q.gc_thread_mode = 0;
-        initAllocator(q);   // quiesce the inherited page work
+        initAllocator(q);   // finish page work an earlier test left
     }
     if (pool.configured()) {
         pool.drain();
-        pool.shutdownForTesting();   // zero the process-wide stats
+        pool.shutdownForTesting();   // also zeroes its statistics
     }
     HeapConfig cfg = cr007Config();
     cfg.max_heap_size = 64ULL * 1024 * 1024;
@@ -2131,19 +2268,19 @@ int cr007CapFallbackScenario() {
         if (OA::getFreeList(og, c) != nullptr) return notReached(id, "a free cell exists");
     gc::GCMarkGang& gang = og.ensureGang();
     if (gang.members() < 2) return notReached(id, "the gang has fewer than 2 members");
-    OA::drainUnassignedBlocksForTest(og);                          // (1) an empty bag
-    char* b = AllocatorTestAccess::acquireOldGenBlock(a, page);    // (2) a fresh bump page
+    OA::drainUnassignedBlocksForTest(og);   // (1) an empty bag
+    char* b = AllocatorTestAccess::acquireOldGenBlock(a, page);   // (2) a new page
     if (b == nullptr) return notReached(id, "no page for b");
-    size_t spent = 0;                                              //     spend the reservation
+    size_t spent = 0;   // use up the address range
     while (AllocatorTestAccess::acquireOldGenBlock(a, page) != nullptr) ++spent;
     if (a.getOldGenCommitHighWaterBytes() + page <= a.getOldGenMaxBytes())
         return notReached(id, "the old-gen reservation is not spent");
-    AllocatorTestAccess::releaseOldGenBlock(a, b, page);           //     -> Pending
+    AllocatorTestAccess::releaseOldGenBlock(a, b, page);   // b's discard is pending
     const auto& fl = AllocatorTestAccess::freeBlocks(a);
     if (fl.size() != 1 || fl[0].first != b) return notReached(id, "the free-extent list is not {b}");
     FnJob blocker([] {});
-    pool.post(blocker);                                            // (3) the FIFO head
-    a.onGCPauseEnd(*h, false);                                     // (4) posts b's Discard behind it
+    pool.post(blocker);   // (3) a job ahead of the discard
+    a.onGCPauseEnd(*h, false);   // (4) posts b's discard
     int st = 0;
     pw->forEachTracked([&](char* p, size_t, int s) { if (p == b) st = s; });
     if (st != gc::PageWork::kPostedDiscard) {
@@ -2152,7 +2289,8 @@ int cr007CapFallbackScenario() {
     }
     const gc::PageWorkCounters c0 = pw->counters();
     auto& ctx = og.promoCtx();
-    og.beginParallelPromotion(ctx, 2);                             // (5)
+    og.beginParallelPromotion(ctx, 2);   // (5)
+    // What the gang run is given, and worker 1's object in `p1`, which stays null if the promotion fails.
     struct Run {
         OldGenSpace* og;
         OldGenSpace::PromoCtx* ctx;
@@ -2162,7 +2300,7 @@ int cr007CapFallbackScenario() {
     gang.run(
         [](void* v, unsigned m) {
             Run& r = *static_cast<Run*>(v);
-            if (m != 1) return;   // member 1 needs a page under promo_mu_
+            if (m != 1) return;   // worker 1 alone needs a page
             r.p1 = r.og->allocatePromotion(r.ctx->w[1], r.sz, false);
         },
         &r, 2);
@@ -2176,7 +2314,7 @@ int cr007CapFallbackScenario() {
                  id, r.p1 == nullptr ? "MISSING, not in" : in_b ? "IN" : "not in",
                  static_cast<unsigned long long>(fallbacks), spent);
     if (r.p1 == nullptr) return notReached(id, "member 1's promotion failed");
-    return (fallbacks == 1 && in_b) ? kCorrect : kDefect;   // the fallback takes b and works
+    return (fallbacks == 1 && in_b) ? kCorrect : kDefect;
 }
 
 }  // namespace
@@ -2185,26 +2323,24 @@ Testing::TestCase testCR007CapFallback(
     "CR-007 cap fallback: with no bump room the no-wait acquire falls back to first fit and works",
     []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-007 cap fallback", cr007CapFallbackScenario); });
 
-// ----------------------------------------------------------------------------
-// Step 15: CR-023 (a foreign stopAndJoin waiting out a relaunched episode). Its guard was retired
-// on 2026-12-18: it decided the defect by whether F had returned 200 ms after it resumed, a
-// host-load race. M6 (gangs_foreign_stop) covers the protocol.
-// ----------------------------------------------------------------------------
 
 // ----------------------------------------------------------------------------
-// Step 16: CR-012 (a)-(d). Two mutators (heaps A and B) share process-wide
-// allocator state that each heap's decisions and page work treat as its own:
-// (a) the finish trigger reads the process-wide committed bytes; (b) the
-// released-extent list; (c) the decommit clock (sync_epoch_) that every
-// heap's pauses advance; (d) B's initial region is committed MAP_FIXED over
-// the populate window A's helper made resident.
+// CR-012: two live heaps, A and B, share state in the `Allocator` that each treats as its own: (a) the committed
+// bytes that decide whether a mark cycle must finish early; (b) the list of released extents; (c) the clock of pause
+// ends by which released pages come due to be discarded; (d) the window of pages that a helper populates ahead of the
+// old generation's end, over which a new heap's first region is laid.
 // ----------------------------------------------------------------------------
 
 namespace {
 
-// Heap B: a thread with its own ThreadLocalHeap that runs tasks on request.
+/// A second heap: a thread with a `ThreadLocalHeap` of its own, on which `run` executes one function at a time.
+///
+/// The constructor starts the thread and waits until its heap exists; the allocator must allow several mutators, or
+/// the thread aborts the process. The destructor has the thread destroy its heap and joins it. The object keeps a
+/// reference to the allocator, which must outlive it. `run` is for one calling thread.
 class HeapB {
 public:
+    /// Starts the thread and waits until its heap exists. `a` must outlive this object.
     explicit HeapB(Allocator& a) : a_(a), t_([this] { loop(); }) {
         run([this] { og_ = &AllocatorTestAccess::getThreadHeap(a_)->getOldGen(); });
     }
@@ -2216,16 +2352,19 @@ public:
         cv_.notify_all();
         t_.join();
     }
-    void run(std::function<void()> f) {   // runs f on B's thread and waits for it
+    /// Runs `f` on this heap's thread and returns when it has finished. `f` must not throw.
+    void run(std::function<void()> f) {
         std::unique_lock<std::mutex> lk(m_);
         task_ = std::move(f);
         done_ = false;
         cv_.notify_all();
         cv_.wait(lk, [this] { return done_; });
     }
+    /// Returns this heap's old generation, valid until this object is destroyed.
     OldGenSpace& og() { return *og_; }
 
 private:
+    /// Creates the heap, runs functions as they arrive until told to quit, and destroys the heap.
     void loop() {
         a_.initThread();
         std::unique_lock<std::mutex> lk(m_);
@@ -2246,20 +2385,25 @@ private:
         lk.unlock();
         a_.cleanupThread();
     }
+    // Not owned.
     Allocator& a_;
+    // Guards `task_`, `done_` and `quit_`.
     std::mutex m_;
     std::condition_variable cv_;
     std::function<void()> task_;
     bool done_ = true, quit_ = false;
+    // The heap's old generation, owned by the heap. Set by the constructor.
     OldGenSpace* og_ = nullptr;
     std::thread t_;
 };
 
+/// Builds the configuration of the CR-012 scenarios, with 64 KiB pages and nursery room for two heaps. `mode` is
+/// `gc_thread_mode`: 0 for no helper threads, 2 for a concurrent helper thread. The caller must validate it.
 HeapConfig cr012Config(uint32_t mode) {
-    HeapConfig cfg;   // cr018Config's geometry
+    HeapConfig cfg;
     cfg.alloc_buffer_size = 64 * 1024;
     cfg.nursery_block_count = 4;
-    cfg.nursery_max_block_count = 8;   // two heaps' nursery slices must fit the region
+    cfg.nursery_max_block_count = 8;   // both heaps' nurseries must fit the region
     cfg.initial_old_gen_size = 256 * 1024;
     cfg.max_heap_size = 64ULL * 1024 * 1024;
     cfg.large_object_threshold = 8 * 1024;
@@ -2276,17 +2420,19 @@ HeapConfig cr012Config(uint32_t mode) {
     return cfg;
 }
 
-// Resident 4 KiB pages of [p, p + n), counted in 4 KiB units whatever the system page size
-// (16 KiB on arm64 macOS).
+/// Returns how many 4 KiB units of [`p`, `p` + `n`) are resident in memory, or `SIZE_MAX` if the system cannot tell.
+/// `p` must be aligned to the system page. The unit is 4 KiB whatever the page size.
+///
+/// On Windows it always returns `SIZE_MAX`.
 size_t residentPages(char* p, size_t n) {
 #if defined(_WIN32)
     (void)p;
     (void)n;
-    return SIZE_MAX;   // only the fork-based scenarios call this, and they are POSIX only
+    return SIZE_MAX;   // only scenarios that need fork call this
 #else
     const size_t pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
 #if defined(__APPLE__)
-    std::vector<char> v((n + pg - 1) / pg);   // macOS declares mincore's vector char*
+    std::vector<char> v((n + pg - 1) / pg);   // macOS declares mincore's vector as char*
 #else
     std::vector<unsigned char> v((n + pg - 1) / pg);
 #endif
@@ -2297,8 +2443,11 @@ size_t residentPages(char* p, size_t n) {
 #endif
 }
 
-// Page work from an earlier test (another mode) is quiesced first, and the
-// helper pool returned to unconfigured so the new mode can configure it.
+/// Starts the allocator with `cfg` and allows several live heaps, and returns it. An abort counts as not reached from
+/// here on.
+///
+/// Page work left by an earlier test is finished first and the helper pool shut down, so that `cfg` can set the pool
+/// up anew.
 Allocator& cr012Init(const HeapConfig& cfg) {
     abortMeansNotReached();
     HeapConfig q = cfg;
@@ -2313,10 +2462,12 @@ Allocator& cr012Init(const HeapConfig& cfg) {
     HeapConfig c = cfg;
     c.validate();
     Allocator& a = initAllocator(c);
-    a.allowMultipleMutators(true);   // CR-012 (HEAP_007): the two-heap guards opt in (unsupported)
+    a.allowMultipleMutators(true);   // the scenarios need two live heaps
     return a;
 }
 
+/// Records that A's page acquisitions alone make B's test for finishing a cycle early come true. Returns `kDefect` if
+/// they do.
 int cr012a() {
     const char* id = "CR-012(a)";
     auto& a = cr012Init(cr012Config(0));
@@ -2329,7 +2480,7 @@ int cr012a() {
     size_t n = 0;
     std::vector<char*> got;
     while (n < 2000 && a.getOldGenCommittedBytes() + page <= a.getOldGenMaxBytes()) {
-        got.push_back(AllocatorTestAccess::acquireOldGenBlock(a, page));   // heap A's thread
+        got.push_back(AllocatorTestAccess::acquireOldGenBlock(a, page));   // on heap A's thread
         ++n;
         B.run([&] { due = OA::cyclePressureFinishDue(B.og()); });
         if (due) break;
@@ -2341,6 +2492,7 @@ int cr012a() {
     return due ? kDefect : kCorrect;
 }
 
+/// Records that A makes a block from the extent that B released. Returns `kDefect` if it does.
 int cr012b() {
     const char* id = "CR-012(b)";
     auto& a = cr012Init(cr012Config(0));
@@ -2366,6 +2518,8 @@ int cr012b() {
     return start == X ? kDefect : kCorrect;
 }
 
+/// Records that B's pauses alone get a page that A released discarded. Returns `kDefect` if, after five pauses of B,
+/// one extent has been posted, A's page is no longer tracked, and none of it is resident.
 int cr012c() {
     const char* id = "CR-012(c)";
     HeapConfig cfg = cr012Config(2);
@@ -2377,7 +2531,7 @@ int cr012c() {
     HeapB B(a);
     const size_t page = 64 * 1024;
     a.drainHelperWork();
-    char* E = AllocatorTestAccess::acquireOldGenBlock(a, page);   // heap A's thread
+    char* E = AllocatorTestAccess::acquireOldGenBlock(a, page);   // on heap A's thread
     std::memset(E, 1, page);
     AllocatorTestAccess::releaseOldGenBlock(a, E, page);
     auto stateOf = [&] {
@@ -2399,6 +2553,10 @@ int cr012c() {
     return (posted && res == 0) ? kDefect : kCorrect;
 }
 
+/// Checks that pages A's helper has populated ahead of the old generation's end are still resident after B, whose
+/// first region starts there, has been created.
+///
+/// If the kernel has no `MADV_POPULATE_WRITE` this returns `kNotReached`, which fails the test.
 int cr012d() {
     const char* id = "CR-012(d)";
     HeapConfig cfg = cr012Config(2);
@@ -2416,7 +2574,7 @@ int cr012d() {
         return notReached(id, "no populate window past the bump");
     const size_t before = residentPages(bump, win);
     if (before != win / 4096) return notReached(id, "the window past the bump is not resident");
-    HeapB B(a);   // initThread -> B's old gen region at the bump (commitAt MAP_FIXED)
+    HeapB B(a);   // B's first region is laid at the bump
     char* regionB = B.og().regionBase();
     if (regionB != bump) {
         std::fprintf(stderr, "  %s child: B's region %p, bump %p\n", id, static_cast<void*>(regionB), static_cast<void*>(bump));
@@ -2430,12 +2588,9 @@ int cr012d() {
 
 }  // namespace
 
-// CR-012 option F (plans/threaded-gc-register-fixes.md 6.2, HEAP_007): a second
-// live mutator is FORBIDDEN (initThread aborts) except under the benchmark/test
-// opt-in Allocator::allowMultipleMutators(true). (a)-(c) document the accepted,
-// unsupported behaviour under that opt-in (won't-fix guards: they XPASS if it
-// ever changes). (d) is FIXED in both shapes: acquireOldGenRegion goes through
-// PageWork::onFreshBump, so a new heap's region never re-maps the window.
+// A second live heap aborts unless `Allocator::allowMultipleMutators(true)` is in force, as for benchmarks and tests.
+// (a) to (c) record behaviour that is accepted, though wrong, under that opt-in: these tests pass while it lasts and
+// fail if it changes. (d) must not happen, with two live heaps or with one after another.
 Testing::TestCase testCR012aFinishTrigger(
     "CR-012(a) [won't-fix CR-012: opt-in only]: a heap's finish trigger reads another heap's committed bytes",
     []() { G1SyntheticHeapScope g1Synthetic; runWontFixGuard("CR-012(a)", cr012a); });
@@ -2454,12 +2609,14 @@ Testing::TestCase testCR012dPopulateWindow(
 
 namespace {
 
-// The forbid check and its controls. kSecond: 0 = a second live heap without
-// the opt-in (must abort), 1 = with the opt-in (must work), 2 = sequential
-// mutators (main heap cleaned up first, then two threads one after the other).
+/// Starts a heap on another thread and allocates in it. `kind` says under which conditions: 0, while the main heap is
+/// live and without the opt-in, which must abort; 1, the same with the opt-in; 2, after the main heap is gone, on two
+/// threads one after the other.
+///
+/// Returns `kDefect` if kind 0 comes through or the allocation fails.
 int cr012Forbid(int kind) {
     const char* id = kind == 0 ? "CR-012 forbid" : kind == 1 ? "CR-012 opt-in" : "CR-012 sequential";
-    // NO abortMeansNotReached(): the forbid case's abort is its pass.
+    // `abortMeansNotReached` is not called: in kind 0 the abort is the pass.
     HeapConfig cfg = cr012Config(0);
     cfg.validate();
     auto& a = initAllocator(cfg);
@@ -2472,7 +2629,7 @@ int cr012Forbid(int kind) {
         ThreadLocalHeap* other = nullptr;
         bool allocated = false;
         std::thread t([&] {
-            a.initThread();   // kind 0: aborts here (HEAP_007)
+            a.initThread();   // kind 0 aborts here
             other = AllocatorTestAccess::getThreadHeap(a);
             allocated = other != nullptr && a.allocate(32, Tag_Int) != nullptr;
             a.cleanupThread();
@@ -2486,16 +2643,16 @@ int cr012Forbid(int kind) {
     return kind == 0 ? kDefect /* allowed: the death guard fails on any exit */ : kCorrect;
 }
 
-// (d) with SEQUENTIAL mutators (no opt-in): after A's pause end opened (and
-// populated) the commit-ahead window over the bump, A cleans up and a new
-// thread's initThread takes its old-gen region at that bump: the window's
-// pages must stay resident (no MAP_FIXED re-map).
+/// Checks the same as `cr012d` for heaps one after another, without the opt-in: A populates pages past the bump (the
+/// end of the old generation's committed range) and is destroyed, and the next thread's first region is laid there.
+///
+/// Without `MADV_POPULATE_WRITE` it returns `kNotReached`, which fails the test.
 int cr012dSequential() {
     const char* id = "CR-012 (d) sequential";
     HeapConfig cfg = cr012Config(2);
     cfg.commit_ahead_bytes = 2ULL << 20;
     auto& a = cr012Init(cfg);
-    a.allowMultipleMutators(false);   // sequential mutators need no opt-in
+    a.allowMultipleMutators(false);   // one heap at a time needs no opt-in
     gc::PageWork* pw = a.pageWork();
     if (pw == nullptr) return notReached(id, "no page work in mode 2");
     a.minorGC();
@@ -2515,7 +2672,7 @@ int cr012dSequential() {
     char* regionB = nullptr;
     size_t after = 0;
     std::thread t([&] {
-        a.initThread();   // B's old gen region at the bump
+        a.initThread();   // the new heap's first region is laid at the bump
         regionB = AllocatorTestAccess::getThreadHeap(a)->getOldGen().regionBase();
         after = residentPages(bump, win);
         a.cleanupThread();
@@ -2552,28 +2709,23 @@ Testing::TestCase testCR012dSequential(
     });
 
 // ============================================================================
-// Serial address-reuse and parse entries found by the TLA+ models (M8, M5,
-// M4): CR-033, CR-035, CR-036, CR-038. Each guard derives its scenario from
-// the model's counterexample; see the register entry for the trace.
+// Faults that need no second thread.
 // ============================================================================
 
 // ----------------------------------------------------------------------------
-// CR-033 (M8 MC_quick_cr033, BlockParseable). allocateFromBagPage's fresh-page
-// carve pushes the remainder only when it is >= MIN_FREE_CELL_SIZE (16 B): a
-// request of alloc_buffer_size - 8 leaves an 8-byte tail with no header, so
-// the page no longer parses by object size. In legacy old-gen allocation the
-// header sweep reads the tail's zero word as a 16-byte Tag_Int, and the free
-// cell it pushes there overlaps the next page's first word (S1); the bitmap
-// gap sweep never reads the tail (benign).
+// CR-033: a request 8 bytes short of a page leaves an 8-byte tail, too small to hold a free-list cell (16 bytes).
+// Without a header of its own the tail reads as a 16-byte object, so the page does not parse. A sweep that walks
+// headers, as with the legacy free lists, would then make a free cell there that overlaps the next page's first
+// object. A sweep by mark bits, as with bitmap allocation, does not read the tail.
 // ----------------------------------------------------------------------------
 
 namespace {
 
+/// Builds `cr018Config` with bitmap allocation in the old generation, or without it the legacy free lists.
 HeapConfig cr033Config(bool bitmap) {
     HeapConfig cfg = cr018Config();
     cfg.old_gen_bitmap_alloc = bitmap;
-    // Bitmap allocation off is the legacy old gen, which only the legacy nursery
-    // runs (HEAP_069): that arm asks for it explicitly.
+    // The free-list old generation works only with the legacy nursery.
     if (!bitmap) cfg.nursery_regions = 0;
     cfg.gc_mark_threads = 1;
     cfg.commit_ahead_bytes = 0;
@@ -2581,7 +2733,8 @@ HeapConfig cr033Config(bool bitmap) {
     return cfg;
 }
 
-// A fresh bag page carved at alloc_buffer_size - tail parses by object size.
+/// Checks that a new page from which all but `tail` bytes were cut for one object parses by object size. A `tail` of
+/// 8 is the case of interest; the control uses 64.
 int cr033Parse(size_t tail) {
     const char* id = tail == 8 ? "CR-033" : "CR-033 control";
     abortMeansNotReached();
@@ -2609,7 +2762,10 @@ int cr033Parse(size_t tail) {
     return parses ? kCorrect : kDefect;
 }
 
-// Legacy: the header sweep of the headerless tail never touches the next page.
+/// Puts an object X that leaves an 8-byte tail just below a page that starts with a live object A, runs a major and
+/// its sweep, and checks that A and X are intact.
+///
+/// `bitmap` selects the control, whose sweep goes by mark bits.
 int cr033S1(bool bitmap) {
     const char* id = bitmap ? "CR-033 S1 control (bitmap)" : "CR-033 S1 (legacy)";
     abortMeansNotReached();
@@ -2618,8 +2774,7 @@ int cr033S1(bool bitmap) {
     OldGenSpace& og = AllocatorTestAccess::getThreadHeap(a)->getOldGen();
     const size_t page = cfg.alloc_buffer_size;
     constexpr size_t kA = 16 * 1024;
-    // A (live) at the start of one bag page; X (live, page - 8) at the start
-    // of the page just below it, so X's headerless tail abuts A's header.
+    // A at the start of one bag page; X at the start of the page just below, so that its tail abuts A's header.
     char* A = static_cast<char*>(oldByteBuf(og, kA, 0xA1));
     char* X = static_cast<char*>(oldByteBuf(og, page - 8, 0x58));
     const BlockId ba = OA::blockOf(og, A), bx = OA::blockOf(og, X);
@@ -2632,8 +2787,8 @@ int cr033S1(bool bitmap) {
         dumpBlocks(id, og);
         return notReached(id, "X's page does not end where A's page starts");
     }
-    // The tail word: the fresh page's zero before the CR-033 fix, an 8-byte
-    // unlinked Tag_Free header after it (HEAP_024). Anything else is another route.
+    // The tail holds either an unlinked 8-byte `Tag_Free` header or, without one, the new page's zeros. Anything else
+    // means another route.
     uint64_t tailWord = 0;
     std::memcpy(&tailWord, X + page - 8, 8);
     const Header* th = getHeader(X + page - 8);
@@ -2682,34 +2837,36 @@ Testing::TestCase testCR033S1Control(
     []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-033 S1 control (bitmap)", [] { return cr033S1(true); }); });
 
 // ----------------------------------------------------------------------------
-// CR-035 (M8 MC_quick_cr035 IndexFaithful, MC_quick_cr035_lost NoLostObject).
-// A dead YLOS Y sits at the start X of a mixed page P whose live_bytes reads 0
-// (CR-018's precondition: Y was carved into P after P's sweep, uncounted). A
-// page-sized YLOS Z flips P to large (allocateFromEmptyRegularBlocks, which
-// does not purge large_body_index_) and re-registers key X for Z while Y's
-// meta still names X. The next minor frees Y's stale meta, which erases key X
-// (Z's); the minor after cannot find Z through the index and frees its block
-// while Z is live. Serial; the legacy nursery.
+// CR-035: a dead YLOS Y stands at the start X of a mixed page P that reads as empty. A page-sized YLOS Z then takes P
+// by the flip and is entered in the large-object index under X, where Y is still entered. If the flip left Y's entry
+// behind, freeing Y at the next minor would remove Z's, and the minor after that would free Z while it is live.
+//
+// A YLOS smaller than a page lives in an LOS block, which the flip does not take, so the scenario stops at
+// `routeRetired` once it sees Y in one.
 // ----------------------------------------------------------------------------
 
 namespace {
 
-// idleUncounted: OldGenSpace::test_idle_uncounted_ restores CR-018's pre-fix
-// precondition (HEAP_073) so the guard isolates CR-035; without it the plain
-// run checks that CR-018's fix removed the precondition (P counts Y).
+/// Has a page-sized YLOS Z take, by the flip, a page with a dead YLOS Y at its start. Returns early through
+/// `routeRetired` when Y is in an LOS block.
+///
+/// The rest checks that no more than one entry of a nursery-owned YLOS names the address after the flip or, with
+/// `lostArm`, that Z is intact and its block not free after two minors. `idleUncounted` uses the hook of CR-018 to make
+/// the page read as empty; without it the check is that the page's `live_bytes` is not 0 once Y is there.
 int cr035Scenario(bool lostArm, bool idleUncounted = true) {
     const char* id = !idleUncounted ? "CR-035 (CR-018 precondition gone)"
                                     : lostArm ? "CR-035 (lost object)" : "CR-035 (stale index)";
     abortMeansNotReached();
     HeapConfig cfg = cr018Config();
-    cfg.large_ptr_nursery_divisor = 0;   // every pointer-bearing object >= LOT is a YLOS
+    // every object of LOT or more that holds references is a YLOS
+    cfg.large_ptr_nursery_divisor = 0;
     cfg.gc_mark_threads = 1;
     cfg.commit_ahead_bytes = 0;
     cfg.validate();
     auto& a = initAllocator(cfg);
     OldGenSpace& og = AllocatorTestAccess::getThreadHeap(a)->getOldGen();
     const size_t page = cfg.alloc_buffer_size;
-    // (1) P: a bag page whose only object dies; a STW major (the floor keeps P).
+    // (1) P: a bag page whose only object dies at a stop-the-world major; the floor keeps P.
     char* p0 = static_cast<char*>(oldByteBuf(og, 16 * 1024, 0x35));
     const BlockId P = OA::blockOf(og, p0);
 
@@ -2720,7 +2877,7 @@ int cr035Scenario(bool lostArm, bool idleUncounted = true) {
     if (!OA::blockLive(og, P) || OA::gcPhase(og) != GCPhase::Idle || !OA::metaOf(og, P).fully_swept ||
         OA::metaOf(og, P).live_bytes != 0)
         return notReached(id, "P is not kept, fully swept and all-dead after the major");
-    // (2) Y: a YLOS carved at P's start after the sweep; it dies at once.
+    // (2) Y: a YLOS allocated after the sweep, and dead at once.
     OA::setIdleUncounted(og, idleUncounted);
     const HPointer nil = alloc::listNil();
     HPointer Yp = alloc::arrayFromPointers(std::vector<HPointer>(1600, nil));
@@ -2729,7 +2886,7 @@ int cr035Scenario(bool lostArm, bool idleUncounted = true) {
         return routeRetired(id, "a YLOS lives in an LOS block, never carved into a mixed page, and the "
                                 "empty-block flip never takes an LOS block (plans/large-object-space.md D2)");
     if (Y != X || !og.isYoungLarge(Y)) return notReached(id, "Y is not a YLOS at P's start");
-    if (!idleUncounted) {   // the plain run: CR-018's fix counts Y's Idle carve
+    if (!idleUncounted) {
         const uint64_t lb = OA::metaOf(og, P).live_bytes;
         std::fprintf(stderr, "  %s child: after Y's Idle carve P's live_bytes reads %llu\n", id,
                      static_cast<unsigned long long>(lb));
@@ -2737,7 +2894,7 @@ int cr035Scenario(bool lostArm, bool idleUncounted = true) {
     }
     if (!OA::metaOf(og, P).fully_swept || OA::metaOf(og, P).live_bytes != 0 || OA::getBlockTable(og).info(P).is_large)
         return notReached(id, "P's live_bytes counts Y (CR-018's precondition is gone)");
-    // (3) Z: a page-sized YLOS; the empty-block flip places it at X.
+    // (3) Z: a page-sized YLOS, which the flip places at X.
     const size_t nz = (page - sizeof(ElmArray)) / sizeof(HPointer);
     HPointer Zp = alloc::arrayFromPointers(std::vector<HPointer>(nz, nil));
     a.getRootSet().addRoot(&Zp);
@@ -2756,7 +2913,7 @@ int cr035Scenario(bool lostArm, bool idleUncounted = true) {
         a.getRootSet().removeRoot(&Zp);
         return claim > 1 ? kDefect : kCorrect;
     }
-    // (4) The lost object: two minors (Z rooted throughout).
+    // (4) Two minors, with Z rooted throughout.
     const Header z0 = *getHeader(Z);
     auto zIntact = [&] {
         const Header* hz = getHeader(Z);
@@ -2765,11 +2922,11 @@ int cr035Scenario(bool lostArm, bool idleUncounted = true) {
         for (size_t i = 0; i < nz; ++i) if (bits(arr->elements[i].p) != bits(nil)) return false;
         return true;
     };
-    a.minorGC();   // minor 1: Y's stale meta is freed -> erase(X), Z's key
+    a.minorGC();   // minor 1 frees Y's entry
     if (AllocatorTestAccess::fromPointer(Zp) != Z || !zIntact()) return notReached(id, "Z moved or changed at minor 1");
     const bool indexed1 = og.largeBodyIndexed(X);
     std::fprintf(stderr, "  %s child: after minor 1 key X is %s\n", id, indexed1 ? "indexed" : "GONE (Y's free erased Z's key)");
-    a.minorGC();   // minor 2: Z is not found through the index
+    a.minorGC();   // minor 2 frees Z if its entry is gone
     bool onFreeLarge = false;
     for (BlockId fb : OA::getFreeLargeBlocks(og)) onFreeLarge |= fb == P;
     const bool ok = AllocatorTestAccess::fromPointer(Zp) == Z && zIntact() && !onFreeLarge;
@@ -2795,37 +2952,35 @@ Testing::TestCase testCR035PreconditionGone(
     []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-035 (CR-018 precondition gone)", [] { return cr035Scenario(false, false); }); });
 
 // ----------------------------------------------------------------------------
-// CR-036 (M8 MC_quick_reissue_witness, witness NoSameIdSameStartReissue). A
-// block released at a major comes back, serially, with the same id (LIFO
-// BlockTable ids), the same start (first-fit old_gen_free_blocks_) and the
-// same class: exactly the key IM5's t0-block check (checkT0BlocksUnchanged:
-// id, start, size_class, is_large) compares, so a release-and-re-issue inside
-// a cycle would pass it. A validator coverage gap, not a live defect. FIXED
-// (register-fixes §3.5): BlockTable keeps a per-id generation and IM5's key
-// includes it; the witness checks the key, and two validate-only guards check
-// IM5 itself (and, as a negative control, IM5 with the generation ignored).
+// CR-036: validate builds check that the blocks present at t0 are still the same at the end of the cycle. A block
+// that was released and issued again can have the same id (the last one freed is reused first), the same start and
+// the same class, so the check also compares a generation number that each reuse of an id changes. IM5, in the names
+// below, is that check.
 // ----------------------------------------------------------------------------
 
 namespace {
 
-// mode 0: the witness (IM5's key incl. the generation). mode 1: validate
-// builds, IM5's check itself (t0BlocksChangedWhy) must see the re-issue.
-// mode 2: its negative control, the generation compare disabled by a hook.
+/// Releases a block D at a major, makes the next block E, which must get D's id, start and class, and compares the
+/// two.
+///
+/// `mode` 0 checks that their generations differ. The others need a validate build, and give `kNotReached` without
+/// one: 1 checks that the t0-block check, set up before the release, reports a change; 2 is the control, in which a
+/// hook has it ignore the generation and it must report none. No mark cycle runs in any mode.
 int cr036Scenario(int mode) {
     const char* id = mode == 0 ? "CR-036 witness" : mode == 1 ? "CR-036 IM5" : "CR-036 IM5 control (no generation)";
     abortMeansNotReached();
     HeapConfig cfg = cr018Config();
-    cfg.initial_old_gen_size = 64 * 1024;   // the floor is one page: the major may release D
+    cfg.initial_old_gen_size = 64 * 1024;   // a floor of one page, so the major may release D
     cfg.gc_mark_threads = 1;
     cfg.commit_ahead_bytes = 0;
     cfg.validate();
     auto& a = initAllocator(cfg);
     OldGenSpace& og = AllocatorTestAccess::getThreadHeap(a)->getOldGen();
     char* const heapBase = AllocatorTestAccess::getHeapBase(a);
-    // K (live) takes the initial page (heap_base, never reused for a page).
+    // K (live) takes the first page, at the heap's base, which is never reused for a page.
     HPointer k = AllocatorTestAccess::toPointer(oldByteBuf(og, 16 * 1024, 0x4B));
     a.getRootSet().addRoot(&k);
-    // D: a class-24 virgin block on a fresh page; its only cell dies.
+    // D: a uniform block of 24-byte cells on a new page; its only object dies.
     void* d = og.allocate(24);
     formatAsBytes(d, 24);
     const BlockId D = OA::blockOf(og, d);
@@ -2834,7 +2989,7 @@ int cr036Scenario(int mode) {
         return notReached(id, "D is not a uniform block off heap_base with the bag empty");
     const uint32_t genD = OA::blockGeneration(og, D);
 #if ECO_HEAP_VALIDATE
-    if (mode != 0) {   // IM5's t0 capture with D live (as a cycle's t0 would take it)
+    if (mode != 0) {   // record the blocks while D is live
         OA::setIm5IgnoreGeneration(og, mode == 2);
         OA::captureT0Blocks(og);
         if (OA::t0BlocksChangedWhy(og) != nullptr) return notReached(id, "IM5 reports a change right after the capture");
@@ -2842,20 +2997,19 @@ int cr036Scenario(int mode) {
 #else
     if (mode != 0) return notReached(id, "needs ECO_HEAP_VALIDATE");
 #endif
-    a.majorGC();   // reclaimAllDeadBlocksFromMeta releases D (above the floor)
+    a.majorGC();   // releases D, which is above the floor
     OA::driveSweepToCompletion(og);
     const bool released = !OA::blockLive(og, D) || OA::getBlockTable(og).info(D).start != di.start;
     const auto& fb = AllocatorTestAccess::freeBlocks(a);
     if (!released || fb.empty() || fb.front().first != di.start || !OA::getUnassignedBlocks(og).empty())
         return notReached(id, "D was not released to the front of the free-extent list with the bag empty");
-    // E: the next class-24 allocation materialises a virgin block.
+    // E: the next allocation of that class makes a new block.
     void* e = og.allocate(24);
     formatAsBytes(e, 24);
     const BlockId E = OA::blockOf(og, e);
     const BlockInfo& ei = OA::getBlockTable(og).info(E);
     const bool reissue = E == D && ei.start == di.start && ei.size_class == di.size_class && ei.is_large == di.is_large;
     const uint32_t genE = OA::blockGeneration(og, E);
-    // CR-036 fixed (HEAP_048): IM5's key includes the generation.
     const bool sameKey = reissue && genE == genD;
     std::fprintf(stderr, "  %s child: D (id %u gen %u, start %p, class %zu) released at the major; the next virgin block "
                  "is id %u gen %u, start %p, class %zu%s\n", id, D.v, genD, static_cast<void*>(di.start), di.size_class,
@@ -2871,7 +3025,7 @@ int cr036Scenario(int mode) {
     OA::clearT0Blocks(og);
     OA::setIm5IgnoreGeneration(og, false);
     if (mode == 1) return why != nullptr ? kCorrect : kDefect;
-    return why == nullptr ? kCorrect : kDefect;   // the control: without the generation IM5 is blind
+    return why == nullptr ? kCorrect : kDefect;   // the control: blind without the generation
 #else
     return kNotReached;
 #endif
@@ -2904,23 +3058,20 @@ Testing::TestCase testCR036Im5Control(
     });
 
 // ----------------------------------------------------------------------------
-// CR-038 (M5 MC_k2_ylos_walk, YoungWalkValid; k = 2, no major). A PREMISE-
-// DRIFT WITNESS, benign today: o is copied into X1 at minor 1; a YLOS Y -> o
-// is first reached at minor 2 (it joins X2's generation; X1 is ageing); Y
-// dies; at minor 3 X1 is handed over (o tenured) and X2 ages, but the dead Y
-// is never scanned, so its slot into X1 is never healed; minor 4 retires X1,
-// and that minor's t0 (snapshotYoungLarge) walks every young YLOS, the dead Y
-// included, whose slot names a cell of the retired X1. The snapshot drops a
-// young target by range, so nothing is greyed; but 07b's zap premise ("no
-// dead object's slot is read after its extent is retired") does not hold for
-// YLOS. The control keeps Y alive: the ageing mark heals its slot.
-// FIXED (2026-09-30, HEAP_070 amended, mergeJob step 5c): the merge of the job
-// whose ageing mark did not reach Y (minor 4's start) clears Y's slots, so the
-// t0 snapshot still walks Y but its slot is the Empty constant.
+// CR-038, at tenure age 2: o is copied into extent X1 at minor 1. A YLOS Y that refers to o is first reached at minor
+// 2, so it belongs to the generation of the next extent, X2, and then dies. Minor 3 hands X1 over, and minor 4
+// retires it. Nothing scans the dead Y, so its reference into X1 is not updated, yet the t0 at minor 4 still walks Y,
+// as it does every young YLOS. That marks nothing, because the snapshot skips references into the nursery, but Y would
+// hold a reference into an extent that no longer holds o. The merge at the start of minor 4 therefore clears the
+// references of a dead Y.
 // ----------------------------------------------------------------------------
 
 namespace {
 
+/// Builds the case above, forces a mark cycle to start at minor 4, and checks that its t0 walked Y, and that Y's
+/// first element is then the Empty constant.
+///
+/// With `control`, Y stays rooted, and the check is only that the element does not point into X1.
 int cr038Scenario(bool control) {
     const char* id = control ? "CR-038 control (live Y)" : "CR-038";
     abortMeansNotReached();
@@ -2934,7 +3085,7 @@ int cr038Scenario(bool control) {
         const char* c = static_cast<const char*>(p);
         return c >= R->x[j].base && c < R->x[j].base + R->set.capacity;
     };
-    // minor 1: o -> X1.
+    // Minor 1: o goes to X1.
     HPointer o = alloc::allocInt(0x38);
     a.getRootSet().addRoot(&o);
     a.minorGC();
@@ -2942,7 +3093,7 @@ int cr038Scenario(bool control) {
     if (j1 < 0 || R->x[j1].state != region::XState::Young || R->x[j1].age != 1)
         return notReached(id, "o is not in a Young age-1 extent X1");
     void* const oX1 = a.resolve(o);
-    // Y -> o, a YLOS, reached first at minor 2.
+    // Y refers to o, and minor 2 reaches it first.
     HPointer Yp = alloc::arrayFromPointers(std::vector<HPointer>(1600, o));
     a.getRootSet().addRoot(&Yp);
     void* const Y = AllocatorTestAccess::fromPointer(Yp);
@@ -2960,21 +3111,20 @@ int cr038Scenario(bool control) {
     }
     if (j2 < 0 || j2 == j1 || R->x[j1].state != region::XState::Young || R->x[j1].age != 2 || !og.isYoungLarge(Y))
         return notReached(id, "Y did not join X2's generation with X1 ageing");
-    if (!control) a.getRootSet().removeRoot(&Yp);   // Y dies in epoch 2
-    a.minorGC();   // minor 3: X1 handed over (o tenured), X2 ages; the dead Y is never scanned
+    if (!control) a.getRootSet().removeRoot(&Yp);   // Y dies
+    a.minorGC();   // minor 3: hands X1 over; X2 ages
     if (R->x[j1].state != region::XState::Tenuring || R->x[j2].state != region::XState::Young || R->x[j2].age != 2)
         return notReached(id, "X1 is not Tenuring with X2 ageing after minor 3");
     if (!og.isYoungLarge(Y)) return notReached(id, "Y is no longer a young YLOS after minor 3");
-    // o's copy is made by the hand-over's tenure job; the extent (and o's
-    // forwarded cell in it) stays until X1 retires at minor 4.
+    // The hand-over's tenure job copies o, but X1 stays until minor 4 retires it, so Y's reference is unchanged.
     if (!control && bits(arr->elements[0].p) != slot0) return notReached(id, "the dead Y's slot changed at minor 3");
-    // minor 4: X1 retires; a forced trigger's t0 walks every young YLOS.
+    // Minor 4: X1 retires, and the t0 of a forced cycle walks every young YLOS.
     if (og.cycleActive() || OA::isMarked(og, Y)) return notReached(id, "a cycle is active, or Y is marked, before minor 4");
     h->test_force_major_trigger_ = true;
     a.minorGC();
     if (R->minor_seq != seq0 + 3) return notReached(id, "an extra minor ran");
     if (!og.cycleActive()) return notReached(id, "the forced trigger did not start a mark cycle");
-    const bool walked = OA::isMarked(og, Y);   // snapshotYoungLarge marks every young YLOS it walks
+    const bool walked = OA::isMarked(og, Y);   // `snapshotYoungLarge` marks each YLOS it walks
     const region::Extent& X1 = R->x[j1];
     const bool retired = X1.state == region::XState::Free ||
                          (X1.state == region::XState::Young && X1.gen_minor > seq0);
@@ -2993,7 +3143,6 @@ int cr038Scenario(bool control) {
     if (control) a.getRootSet().removeRoot(&Yp);
     a.getRootSet().removeRoot(&o);
     if (intoX1) return kDefect;
-    // Fixed: the dead Y's slot is Empty; the live Y's (control) was healed to o's copy.
     if (!control && !cleared) return kDefect;
     return kCorrect;
 }
@@ -3009,24 +3158,19 @@ Testing::TestCase testCR038Control(
     []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-038 control (live Y)", [] { return cr038Scenario(true); }); });
 
 // ----------------------------------------------------------------------------
-// CR-039 (M5 MC_k2_ylos_walk2, T0GreyAllocated; k = 2, no major): the WIDER
-// CR-038 variant (plans/threaded-gc-register-fixes.md Step 0.4), S1-class.
-// A YLOS Z joins X1's generation at minor 1; a YLOS Y -> Z joins X2's at
-// minor 2; both die in epoch 2. At minor 3 X1 is handed over and Z is not
-// reached; minor 4 retires X1's generation and frees Z's cell, while the dead
-// Y (X2's generation, handed over at minor 4) is still indexed. That minor's
-// forced t0 (snapshotYoungLarge) walks Y and markChildren(Y) greys Z: Z is no
-// longer young, so greyObject's young-range filter does not drop it, and t0
-// marks a FREED old-gen cell (CR-017 R1's hazard). Validate builds may abort
-// on the way (IM4/IM6): that is the defect too. The control keeps Z rooted
-// (only Y dies) and skips the merge's clearing (test_skip_zap_) at minor 4:
-// the same walk greys an ALLOCATED Z through Y's kept slot.
-// FIXED (2026-09-30, with CR-038: HEAP_070 amended, mergeJob step 5c): minor 4's
-// merge clears the dead Y's slots before its t0, so Z is never greyed.
+// CR-039, at tenure age 2: like CR-038, but the dead YLOS Y refers to another YLOS, Z, of the generation before. Both
+// die after minor 2. Minor 4 retires X1's generation and frees Z, while the dead Y is still in the index. Z is then
+// no longer young, so a t0 that followed Y's reference would mark a freed cell.
 // ----------------------------------------------------------------------------
 
 namespace {
 
+/// Builds the case above, forces a mark cycle to start at minor 4, and checks that its t0 walked Y and did not mark
+/// Z's freed cell. The cycle is then run to its end, for the checks of a validate build; an abort there fails the
+/// test.
+///
+/// With `control`, Z stays rooted and a hook keeps the merge from clearing Y's references. The checks are then that Y
+/// still refers to Z and that Z was not freed; whether t0 marked Z is only printed.
 int cr038ZScenario(bool control) {
     const char* id = control ? "CR-039 control (Z live)" : "CR-039";
     auto& a = initAllocator(cr017Config(2));
@@ -3043,7 +3187,7 @@ int cr038ZScenario(bool control) {
         }
         return -1;
     };
-    // Z: a YLOS with no heap children, reached first at minor 1 (X1's generation).
+    // Z: a YLOS that refers to no object. Minor 1 reaches it first, so it belongs to X1's generation.
     HPointer Zp = alloc::arrayFromPointers(std::vector<HPointer>(1600, alloc::listNil()));
     a.getRootSet().addRoot(&Zp);
     void* const Z = AllocatorTestAccess::fromPointer(Zp);
@@ -3052,7 +3196,7 @@ int cr038ZScenario(bool control) {
     a.minorGC();   // minor 1
     const int j1 = genOf(Z);
     if (j1 < 0 || R->x[j1].age != 1) return notReached(id, "Z did not join a Young age-1 extent's generation (X1)");
-    // Y -> Z, a YLOS reached first at minor 2 (X2's generation); Z is held only by Y.
+    // Y refers to Z, and minor 2 reaches it first (X2's generation). Without `control` only Y holds Z.
     HPointer Yp = alloc::arrayFromPointers(std::vector<HPointer>(1600, Zp));
     a.getRootSet().addRoot(&Yp);
     void* const Y = AllocatorTestAccess::fromPointer(Yp);
@@ -3063,23 +3207,22 @@ int cr038ZScenario(bool control) {
     if (j2 < 0 || j2 == j1 || R->x[j2].age != 1 || R->x[j1].state != region::XState::Young || R->x[j1].age != 2 ||
         genOf(Z) != j1)
         return notReached(id, "Y did not join X2's generation with Z's X1 ageing");
-    a.getRootSet().removeRoot(&Yp);   // Y (and, unless control, Z) die in epoch 2
-    a.minorGC();   // minor 3: X1 handed over; Z not reached (unless control)
+    a.getRootSet().removeRoot(&Yp);   // Y dies and, without `control`, Z
+    a.minorGC();   // minor 3: hands X1 over
     if (R->x[j1].state != region::XState::Tenuring || R->x[j2].state != region::XState::Young || R->x[j2].age != 2)
         return notReached(id, "X1 is not Tenuring with X2 ageing after minor 3");
     if (!og.isYoungLarge(Y)) return notReached(id, "Y is no longer a young YLOS after minor 3");
-    // minor 4: X1's generation retires (Z's cell is freed); a forced trigger's t0 walks Y.
+    // Minor 4: X1's generation retires, and the t0 of a forced cycle walks Y.
     if (og.cycleActive() || OA::isMarked(og, Z) || OA::isMarked(og, Y))
         return notReached(id, "a cycle is active, or Y or Z is marked, before minor 4");
     h->test_force_major_trigger_ = true;
-    ns.test_skip_zap_ = control;   // control: keep Y's slot (no step 5c at minor 4's merge)
+    ns.test_skip_zap_ = control;   // the control keeps Y's references
     a.minorGC();
     ns.test_skip_zap_ = false;
     if (R->minor_seq != seq0 + 4) return notReached(id, "an extra minor ran");
     if (!og.cycleActive()) return notReached(id, "the forced trigger did not start a mark cycle");
-    const bool walked = OA::isMarked(og, Y);   // snapshotYoungLarge marks every young YLOS it walks
-    // A freed LOS cell has no Tag_Free header: its granules are free
-    // (plans/large-object-space.md D2).
+    const bool walked = OA::isMarked(og, Y);   // `snapshotYoungLarge` marks each YLOS it walks
+    // A freed LOS cell has no `Tag_Free` header; the LOS records which cells are allocated.
     const BlockId zb = OA::blockOf(og, Z);
     const bool zCellFree = (zb.valid() && og.isLosBlock(zb))
         ? !og.largeObjectSpace().isAllocated(zb.v, Z)
@@ -3099,7 +3242,7 @@ int cr038ZScenario(bool control) {
     if (!control && !slotZ && !slotEmpty) return notReached(id, "Y's slot names neither Z nor Empty at minor 4's t0");
     if (control && zFreed) return notReached(id, "control: the rooted Z was freed");
     if (!control && !zFreed) return notReached(id, "Z's cell was not freed by minor 4");
-    // Run the cycle to its handoff (a validate build checks IM4/IM6 on the way).
+    // Run the cycle to its end, for the checks a validate build makes on the way.
     for (int g = 0; g < 64 && og.cycleActive(); ++g) a.minorGC();
     if (control) a.getRootSet().removeRoot(&Zp);
     return (zFreed && zGreyed) ? kDefect : kCorrect;

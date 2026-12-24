@@ -1,34 +1,43 @@
 //===- HttpExports.cpp - C-linkage exports for the elm/http kernel ---------===//
 //
-// The stock `elm/http` 2.0.0 package calls a small kernel (`Http.toTask`,
-// `Http.expect`, `Http.mapExpect` and the body builders), and this file is
-// that kernel for native programs, built on `Elm::Platform::HttpService`. The
-// package's `Http.elm` is used unmodified, so every export keeps the stock
-// arity and builds the value shapes the stock kernel builds.
+// elm/http reaches the network through a small kernel: one function that turns
+// a request into a Task, and a few that build the body and the expect the
+// request carries. An *expect* says how to turn the response into the
+// request's value. This file is that kernel for native programs. The package's
+// `Http.elm` is compiled unmodified, so each export has the arity `Http.elm`
+// calls it with. The transfers are made by `Elm::Platform::HttpService`.
 //
 // Two facts shape the file. First, only the eco thread (the thread that runs
-// the Elm scheduler) may touch the heap, while the transfers run on
+// Elm code and the scheduler) may touch the Elm heap, while a transfer runs on
 // `HttpService`'s worker thread. The two sides trade only plain data: a
-// `HttpService::Request` going out, and a `HttpService::Result` or
-// `HttpService::Progress` coming back, each tagged with a `uint64_t` token.
-// Everything that reads or builds an Elm value runs on the eco thread.
+// `HttpService::Request` going out, and a `HttpService::Result` and
+// `HttpService::Progress` ticks coming back, each carrying the request's
+// *token*. Everything in this file that reads or builds an Elm value runs on
+// the eco thread.
 //
-// Second, a request is a Task, and the Task only starts when the scheduler
-// runs its binding (`httpBindingEval`). The binding reads the Elm `Request`
-// record into a `HttpService::Request`, parks a continuation bundle with
-// `Scheduler::parkResume` (which returns the token and takes a hold under it,
-// as `Liveness.hpp` defines a hold), submits the request, and returns a kill
-// handle. The async-source drain (`httpDrain`) later pops each result, builds
-// the Elm `Response`, runs the expect's closures and resumes the task. The
-// hold is released exactly once, by whichever path ends the request.
+// Second, a request is a Task, and it starts only when the scheduler runs the
+// Task's binding (`httpBindingEval`). The binding copies the Elm request into
+// a `HttpService::Request`, and parks a *bundle* with `Scheduler::parkResume`.
+// The bundle holds the heap values needed to finish the request. Parking it
+// gives the token, and takes a hold, which keeps the program running
+// (`Liveness.hpp` defines holds). The binding then submits the request and
+// returns a kill handle. Later the event loop calls `httpDrain`, which pops
+// each result, builds the Elm `Response`, applies the expect's functions and
+// resumes the Task. The hold is released once, by whichever path ends the
+// request, unless a heap reset has voided it.
 //
 // Most of the remaining state serves `Http.track` and `Http.cancel`, which
-// name a request by a tracker String rather than by its token. Stock elm/http
-// keeps a process id per tracker from the moment its manager spawns the
-// request; here the token exists only once the binding runs, so a cancel that
-// arrives earlier is caught by a spawn ticket instead. A tracker reused by a
-// newer request is re-pointed at it, and the older request runs on and can
-// no longer be cancelled, as in stock elm/http.
+// name a request by a *tracker*, a String the app chooses. A token exists only
+// once the binding has run, and a cancel can arrive before that. A tracked
+// request the effect manager spawns therefore first takes a *spawn ticket*, a
+// number under which it can be cancelled until it has a token. A tracker names
+// only the latest request issued with it. An older one runs on, still reports
+// progress, and can no longer be cancelled by tracker, as in elm/http's own
+// manager.
+//
+// A function here that builds an Elm value may start a collection, so it is a
+// GC point as `HeapHelpers.hpp` defines one, and the value it returns is not
+// rooted.
 //
 //===----------------------------------------------------------------------===//
 
@@ -62,32 +71,36 @@ using namespace Elm::Platform;
 
 namespace {
 
-// Kernel-private value shapes. Elm code never pattern-matches these; only this
-// file builds and reads them.
+// Kernel-private value shapes. `Http.elm` treats these values as opaque; only
+// this file builds them and reads their fields.
 
-/// The constructor of an empty `Body`, a Custom with no fields.
+/// The constructor of an empty `Body`, which has no fields and so is an
+/// embedded constant.
 static constexpr u16 BODY_EMPTY = 0;
-/// The constructor of a `pair` value, a Custom with fields [first, second].
-/// It is a `Body` as [content type, content] and a multipart `Part` as
-/// [name, value].
+/// The constructor of what `Http.pair` makes, a Custom with fields
+/// [first, second]. It is a `Body` as [content type, content] and a multipart
+/// `Part` as [name, value].
 static constexpr u16 BODY_PAIR  = 1;
 /// The constructor of a multipart form, a Custom with fields [list of parts].
 static constexpr u16 BODY_FORM  = 2;
-/// The constructor of a blob, a Custom holding `bytesToBlob`'s two arguments
-/// in order.
+/// The constructor of what `bytesToBlob` makes, the value of a `bytesPart`: a
+/// Custom with fields [bytes, MIME type].
 static constexpr u16 BODY_BLOB  = 3;
-/// The constructor of an `Expect`, a Custom with fields [type String, toBody,
-/// toValue].
+/// The constructor of an `Expect` or a `Resolver`, a Custom with fields
+/// [type, toBody, toValue]. The type is a String, `"arraybuffer"` for a
+/// response body wanted as Bytes. `toBody` is applied to the body received,
+/// and `toValue` to the `Response`.
 static constexpr u16 EXPECT_CTOR = 0;
-/// The constructor of a request's continuation bundle, parked while the
-/// request is in flight: a Custom with fields [resume, resultToTask, toBody,
-/// toValue, type].
+/// The constructor of a request's bundle, parked while the request is in
+/// flight: a Custom with fields [resume, resultToTask, toBody, toValue, type].
+/// `resume` is the closure that continues the Task, and the last three are the
+/// expect's fields.
 static constexpr u16 BUNDLE_CTOR = 0;
 
 // Constructor tags of elm/http's
 //   type Response body = BadUrl_ String | Timeout_ | NetworkError_
 //                      | BadStatus_ Metadata body | GoodStatus_ Metadata body
-// which are its declaration indexes and must stay in step with `Http.elm`.
+// which are its declaration indexes. Nothing checks them against `Http.elm`.
 
 /// The tag of `BadUrl_`.
 static constexpr u16 RESP_BAD_URL      = 0;
@@ -102,13 +115,13 @@ static constexpr u16 RESP_GOOD_STATUS  = 4;
 
 /// The constructor tag of elm/core's `RBNode_elm_builtin color key value left
 /// right`, a reserved tag rather than a declaration index. It must agree with
-/// the value of the same name in `core/Utils.cpp` and with the compiler's
-/// `Compiler.Data.CtorTag`.
+/// the constant of the same name in `core/Utils.cpp` and with `dictRBNode` in
+/// the compiler's `Compiler.IR.Runtime.CtorTag`.
 static constexpr u16 CTOR_DICT_RBNODE  = 0xFFFF;
 /// The constructor tag of `RBEmpty_elm_builtin`, its declaration index.
 static constexpr u16 CTOR_DICT_RBEMPTY = 1;
 
-// The slots of the Request record `Http.toTask` receives (REQ_*).
+// The slots of the Request record (`REQ_BODY` and the others).
 using namespace Elm::Kernel::HttpRequestLayout;
 
 // Constructor tags of elm/http's
@@ -116,62 +129,66 @@ using namespace Elm::Kernel::HttpRequestLayout;
 //                 | Receiving { received : Int, size : Maybe Int }
 // which are its declaration indexes.
 
-/// The tag of `Sending`, an upload tick.
+/// The tag of `Sending`, a tick for the request body.
 static constexpr u16 PROGRESS_SENDING   = 0;
-/// The tag of `Receiving`, a download tick.
+/// The tag of `Receiving`, a tick for the response body.
 static constexpr u16 PROGRESS_RECEIVING = 1;
 
-// Tracking state. Every table below is guarded by `g_trackedMutex` and used on
-// the eco thread. The root scanner registered by `httpSyncHeapGeneration`
-// takes the same non-recursive mutex, and it runs inside whichever allocation
-// starts a collection, so the mutex must never be held across a call that can
-// allocate on the heap. Non-allocating reads of heap values under it are fine.
+// Tracking state. The tables and the ticket counter below are guarded by
+// `g_trackedMutex` and used on the eco thread. The root scanner registered by
+// `httpSyncHeapGeneration` takes the same non-recursive mutex, and a collection
+// runs it on the thread that started the collection. The mutex must therefore
+// never be held across a call that can allocate on the Elm heap. Reading heap
+// values under it is fine.
 
-/// A tracked request in flight: where its progress ticks go, and whether
-/// `Http.cancel` has withdrawn it.
+/// A tracked request that has a token: where its progress ticks go, and
+/// whether `Http.cancel` has withdrawn it.
 struct TrackedReq {
-    uint64_t routerEnc = 0;   ///< The Http manager's router, an encoded HPointer kept current by the scanner.
-    uint64_t trackerEnc = 0;  ///< The tracker String, an encoded HPointer kept current by the scanner.
+    uint64_t routerEnc = 0;   ///< The Http manager's router, an encoded HPointer the root scanner updates.
+    uint64_t trackerEnc = 0;  ///< The tracker String, an encoded HPointer the root scanner updates.
     bool     cancelled = false;
 };
-/// The mutex guarding every tracking table in this file.
+/// The mutex guarding the tracking tables and `g_nextTicket`.
 std::mutex g_trackedMutex;
-/// The tracked requests whose binding has run, by token, until their result
-/// is drained, they are killed, or a cancel claims them while queued.
+/// The tracked requests whose binding has run, by token. An entry is removed
+/// when the result is drained, when the request is killed, when a cancel claims
+/// it while it is queued, or when the heap is reset.
 std::unordered_map<uint64_t, TrackedReq> g_httpTracked;
-/// The token of the request a tracker currently names, the one `Http.cancel`
-/// with that tracker withdraws.
+/// By tracker, the token of the request that `Http.cancel` withdraws when the
+/// tracker is not in `g_unboundTicket`.
 std::unordered_map<std::string, uint64_t> g_trackerToken;
 
-/// The abort control of every submitted request, tracked or not, by token.
-/// An entry is added by the binding and removed when the result is drained or
-/// when `httpAbort` claims the request while it is still queued.
+/// The abort control of every submitted request, tracked or not, by token. An
+/// entry is removed when the result is drained, when `httpAbort` claims the
+/// request while it is still queued, or when the heap is reset.
 std::unordered_map<uint64_t, std::shared_ptr<HttpService::RequestControl>> g_httpControl;
 
-// Spawn tickets. A tracked request that the Http manager spawns takes a
-// ticket (`Eco_Http_toTaskForSpawn`) before its binding runs. A cancel that
-// finds the tracker's ticket here marks it cancelled, and the binding, when it
-// runs, then returns without submitting the request or taking a hold.
+// Spawn tickets. A tracked request that the Http manager spawns takes a ticket
+// (`Eco_Http_toTaskForSpawn`) before its binding runs. A cancel that finds the
+// tracker's ticket in `g_unboundTicket` marks it cancelled, and the binding,
+// when it runs, then returns without submitting the request or taking a hold.
 
-/// The next spawn ticket to hand out. Zero is never a ticket.
+/// The next spawn ticket to hand out. Zero is never a ticket: it stands for a request that has none.
 uint64_t g_nextTicket = 1;
-/// The latest unbound ticket of each tracker, removed when its binding runs
-/// or a cancel takes it.
+/// The latest ticket of each tracker, until its binding runs, a cancel takes
+/// it, or the heap is reset.
 std::unordered_map<std::string, uint64_t> g_unboundTicket;
-/// Tickets cancelled before their binding ran.
+/// The tickets cancelled before their binding ran. The binding removes its own,
+/// and a heap reset removes them all.
 std::unordered_set<uint64_t> g_cancelledTickets;
-/// Tickets whose tracker a later spawn took over before they ran. Their
-/// requests still report progress, but never become the tracker's cancel
-/// target.
+/// The tickets whose tracker a later spawn took over before their binding ran.
+/// The binding removes its own, and a heap reset removes them all. Such a
+/// request still reports progress, but its tracker is never pointed at it.
 std::unordered_set<uint64_t> g_supersededTickets;
 
 /// Asks for request `token` to be aborted, and returns whether it was claimed
 /// while still queued.
 ///
-/// True means no result will be posted for it, its control entry is gone, and
-/// the caller must release its hold. False means it is running and told to
-/// stop, has finished, or has no control entry; any result still to come is
-/// drained by `httpDrain`, which releases the hold. Eco thread.
+/// True means the worker will post no result for it and its control entry is
+/// gone, so the caller must release its hold. False means that it is running
+/// and has been told to stop, that it has finished, or that it has no control
+/// entry. A result still to come is then handled by `httpDrain`, which releases
+/// the hold. Call it on the eco thread. Does not allocate on the Elm heap.
 bool httpAbort(uint64_t token) {
     std::shared_ptr<HttpService::RequestControl> control;
     {
@@ -192,10 +209,9 @@ void httpForgetControl(uint64_t token) {
     g_httpControl.erase(token);
 }
 
-/// Returns the Elm String encoded as `strEnc` as UTF-8, or an empty string for
-/// the empty String and for a word that resolves to no object. The word must
-/// be a String or one of those two; nothing checks its tag. Does not allocate
-/// on the heap.
+/// Returns the text of the Elm String encoded as `strEnc` in UTF-8, or an empty
+/// string for a word with no object, such as that of `""`. The word must be
+/// that of a String; nothing checks it. Does not allocate on the Elm heap.
 std::string elmStringToUTF8(uint64_t strEnc) {
     HPointer hp = Export::decode(strEnc);
     if (Elm::alloc::isEmptyString(hp)) return "";
@@ -204,14 +220,14 @@ std::string elmStringToUTF8(uint64_t strEnc) {
     return Elm::StringOps::toStdString(ptr);
 }
 
-/// Returns the bytes of the request body or multipart value `content`: the UTF-8 of a String (`stringBody`,
-/// `jsonBody`, `stringPart`) or the raw bytes of a Bytes value (`bytesBody`, the bytes of a `bytesPart`). The empty
-/// constant is both the empty String and the empty Bytes, and gives `""`. A `File` (`fileBody`, `filePart`) only
-/// comes from a browser, so none reaches the native kernel; it gives `""` too. Reads only and allocates nothing.
+/// Returns the bytes of `content`, the content of a request body or the value of a multipart part: the UTF-8 of a
+/// String, or the bytes of a Bytes value. A constant gives an empty string, since `""` and the empty Bytes are both
+/// constants, and so does an object of any other type. That includes a `File`, but the native elm/file kernel makes
+/// none. Does not allocate on the Elm heap.
 static std::string bodyBytes(HPointer content) {
     void* obj = resolveOrNull(content);
     if (!obj) return "";
-    if (Elm::alloc::isByteBuffer(obj)) {  // any of the three Bytes forms
+    if (Elm::alloc::isByteBuffer(obj)) {
         return std::string(reinterpret_cast<const char*>(Elm::alloc::byteBufferData(obj)),
                            Elm::alloc::byteBufferLength(obj));
     }
@@ -220,7 +236,8 @@ static std::string bodyBytes(HPointer content) {
 }
 
 /// Returns the standard reason phrase for eleven common HTTP status codes, and
-/// an empty string for any other `code`.
+/// an empty string for any other `code`. The text is a string literal, so the
+/// pointer stays valid.
 const char* reasonPhrase(long code) {
     switch (code) {
         case 200: return "OK";
@@ -238,7 +255,8 @@ const char* reasonPhrase(long code) {
     }
 }
 
-/// Allocates an empty elm/core Dict.
+/// Returns the empty elm/core Dict. It is an embedded constant, so nothing is
+/// allocated on the Elm heap.
 HPointer rbEmpty() {
     std::vector<Unboxable> v;
     return custom(CTOR_DICT_RBEMPTY, v, 0);
@@ -246,14 +264,14 @@ HPointer rbEmpty() {
 
 namespace {
 
-/// The tag of elm/core's `Red`, the first constructor of `NColor`, a null-cons constant.
+/// The tag of elm/core's `Red`, the first constructor of `NColor`. A node's colour is an embedded constant.
 constexpr u16 DICT_RED = 0;
 /// The tag of elm/core's `Black`.
 constexpr u16 DICT_BLACK = 1;
 
-/// Builds the subtree holding `entries[lo, hi)`, rooted at the middle entry, at depth `depth` (the root is 1) of a
-/// tree whose deepest level is `height`. Nodes on the deepest level are Red unless that level is the root's, and
-/// every other node is Black.
+/// Builds the subtree for the entries of `entries` from index `lo` up to but not including `hi`, rooted at the middle
+/// one. Its root is at depth `depth` of the whole tree, whose own root is at depth 1 and whose deepest level is
+/// `height`. A node on the deepest level is Red, unless that level is the whole tree's root. Any other node is Black.
 HPointer buildHeadersTree(const std::vector<std::pair<std::string, std::string>>& entries,
                           size_t lo, size_t hi, int depth, int height) {
     if (lo >= hi) return rbEmpty();
@@ -282,10 +300,10 @@ HPointer buildHeadersTree(const std::vector<std::pair<std::string, std::string>>
 /// Builds an elm/core `Dict String String` from the header pairs `hdrs`. When a name occurs more than once, the last
 /// value wins.
 ///
-/// The result is a valid red-black tree, since `Dict.insert` and `Dict.remove` pattern-match on node colours. It is
-/// built balanced from the sorted keys: every level but the deepest is full, the deepest level's nodes are Red and
-/// every other node is Black, so each path has the same number of Black nodes and no Red node has a Red child. The
-/// root is Black.
+/// The result has to be a valid red-black tree, because elm/core's `Dict.insert` and `Dict.remove` depend on the
+/// colours. It is built balanced from the entries, sorted by the bytes of their names: every level but the deepest is
+/// full, so with the colours `buildHeadersTree` gives, each path has the same number of Black nodes and no Red node
+/// has a Red child. The root is Black.
 HPointer buildHeadersDict(const std::vector<std::pair<std::string, std::string>>& hdrs) {
     std::map<std::string, std::string> sorted;
     for (auto& kv : hdrs) sorted[kv.first] = kv.second;
@@ -296,8 +314,8 @@ HPointer buildHeadersDict(const std::vector<std::pair<std::string, std::string>>
 }
 
 /// Builds the `Metadata` record `{ headers, statusCode, statusText, url }` of
-/// result `r`. The status text is the reason phrase for `r.status` when
-/// `r.statusText` is empty.
+/// result `r`. The status text is `r.statusText`, or `reasonPhrase(r.status)`
+/// when that is empty, as `HttpService` leaves it.
 HPointer buildMetadata(const HttpService::Result& r) {
     auto& rs = Allocator::instance().getRootSet();
     size_t saved = rs.stackRangePoint();
@@ -309,9 +327,9 @@ HPointer buildMetadata(const HttpService::Result& r) {
     rs.pushStackRootRange(&statusText, 1, 1);
     HPointer url = allocStringFromUTF8(r.finalUrl);
 
-    // The compiler (`Types.computeRecordLayout`) puts unboxed fields first, then
-    // boxed ones, each group in name order, so the unboxed Int `statusCode`
-    // takes slot 0.
+    // The compiler puts a record's unboxed fields first and the boxed ones
+    // after them, each group in name order, so the Int `statusCode` takes
+    // slot 0.
     std::vector<Unboxable> fields(4);
     fields[0].i = static_cast<i64>(r.status);
     fields[1].p = headers;
@@ -322,8 +340,9 @@ HPointer buildMetadata(const HttpService::Result& r) {
     return md;
 }
 
-/// Builds the `Response body` for result `r`, with `body` as the body of a
-/// `GoodStatus_` (status 200 to 299) or `BadStatus_` response. `BadUrl_`
+/// Builds the `Response body` for result `r`. A response that arrived is a
+/// `GoodStatus_` if its status is 200 to 299 and otherwise a `BadStatus_`, with
+/// `body` as its body. For a failed transfer `body` is not used, and `BadUrl_`
 /// carries `r.finalUrl`.
 HPointer buildResponse(const HttpService::Result& r, HPointer body) {
     using EK = HttpService::ErrorKind;
@@ -351,10 +370,10 @@ HPointer buildResponse(const HttpService::Result& r, HPointer body) {
     return custom(good ? RESP_GOOD_STATUS : RESP_BAD_STATUS, v, 0);
 }
 
-/// Records request `token` as tracked by `tracker`, with progress going to
+/// Records request `token` as tracked by `tracker`, with its progress going to
 /// `router`. When `claimTracker` is true the tracker is pointed at this
-/// request, and an older request it named is not cancelled but can no longer
-/// be cancelled by tracker. Does not allocate.
+/// request, and an older request it named can no longer be cancelled by
+/// tracker. Does not allocate on the Elm heap.
 void httpRegisterTracked(uint64_t token, HPointer router, HPointer tracker,
                          bool claimTracker) {
     std::string trackerStr = elmStringToUTF8(Export::encode(tracker));
@@ -367,7 +386,7 @@ void httpRegisterTracked(uint64_t token, HPointer router, HPointer tracker,
 
 /// Ends the tracking of request `token`, and returns whether `Http.cancel` had
 /// withdrawn it. Returns false for an untracked token. The tracker stops
-/// naming the request if it still does. Does not allocate.
+/// naming the request if it still does. Does not allocate on the Elm heap.
 bool httpClearTracked(uint64_t token) {
     std::lock_guard<std::mutex> lk(g_trackedMutex);
     auto it = g_httpTracked.find(token);
@@ -382,22 +401,24 @@ bool httpClearTracked(uint64_t token) {
     return cancelled;
 }
 
-/// The heap generation the tracking tables and the root scanner belong to; 0
-/// before the first sync. Eco thread only.
+/// The heap generation (`Allocator::heapGeneration`) that the tracking tables
+/// and the root scanner belong to, or 0 before the first sync. Used on the eco
+/// thread only, so no lock guards it.
 uint64_t g_httpHeapGeneration = 0;
 
-/// Makes the tracking state belong to the current heap generation. On the
-/// first call in a generation it registers, with the current root set, a root
-/// scanner named "http-effects" that keeps the router and tracker words of
-/// `g_httpTracked` alive and updates them when objects move; the scanner takes
-/// `g_trackedMutex` and does not allocate. If state from an earlier generation
-/// is left (a heap reset, which only tests make), it is dropped first: every
-/// table is cleared, so no progress tick or cancel reaches a router or tracker
-/// of the dead heap, and every request still in flight is told to abort. The
-/// scheduler voided their holds and parked resumes at the reset, so a result
-/// that still arrives is dropped by `httpDrain`. Later calls in the same
-/// generation do nothing. Every entry point that adds to a table calls it
-/// first. Eco thread.
+/// Makes the tracking state belong to the current heap generation, which a
+/// heap reset changes. Call it on the eco thread, before anything is added to
+/// a tracking table.
+///
+/// The first call in a generation registers a root scanner named
+/// "http-effects" with the current heap. It keeps the routers and trackers in
+/// `g_httpTracked` alive and updates them when they move. It takes
+/// `g_trackedMutex` and does not allocate on the Elm heap. State left from an
+/// earlier generation is dropped first, since its words refer to a heap that is
+/// gone: the tables are cleared, and the requests still in `g_httpControl` are
+/// told to abort. The scheduler voids their holds and parked bundles itself,
+/// so `httpDrain` drops a result that still arrives. Later calls in the same
+/// generation do nothing.
 void httpSyncHeapGeneration() {
     const uint64_t gen = Allocator::instance().heapGeneration();
     if (g_httpHeapGeneration == gen) return;
@@ -428,12 +449,12 @@ void httpSyncHeapGeneration() {
 }
 
 /// Builds the `Progress` value of one tick: `Sending { sent = now, size =
-/// total }` when `isUpload`, otherwise `Receiving { received = now, size }`,
-/// where `size` is `Just total` when `total` is above zero and `Nothing`
-/// otherwise.
+/// total }` when `isUpload` is true, otherwise `Receiving { received = now,
+/// size }`, where `size` is `Just total`, or `Nothing` when `total` is zero,
+/// which is how `HttpService` reports an unknown length.
 HPointer buildProgress(bool isUpload, uint64_t now, uint64_t total) {
     if (isUpload) {
-        // Both fields are unboxed Ints, in name order: [sent, size], mask 0b0101.
+        // Both fields are unboxed Ints, in name order [sent, size]: kind 01 in each.
         std::vector<Unboxable> rf(2);
         rf[0] = unboxedInt(static_cast<i64>(now));
         rf[1] = unboxedInt(static_cast<i64>(total));
@@ -447,7 +468,7 @@ HPointer buildProgress(bool isUpload, uint64_t now, uint64_t total) {
         ? justKind(unboxedInt(static_cast<i64>(total)), /*kind=Int*/1)
         : nothing();
     Elm::StackRootGuard sg(&size);
-    // The unboxed Int `received` comes before the boxed `size`, mask 0b0001.
+    // The unboxed Int `received` comes before the boxed `size`: kind 01 in slot 0.
     std::vector<Unboxable> rf(2);
     rf[0] = unboxedInt(static_cast<i64>(now));
     rf[1] = boxed(size);
@@ -458,12 +479,13 @@ HPointer buildProgress(bool isUpload, uint64_t now, uint64_t total) {
     return custom(PROGRESS_RECEIVING, cf, 0);
 }
 
-/// Delivers every queued progress tick of a tracked request that has not been
-/// cancelled, as the self-message `(tracker, progress)` to the Http manager.
-/// Ticks of untracked, finished or cancelled requests are dropped.
+/// Pops every queued progress tick, and delivers those of tracked requests that
+/// have not been cancelled, each as the self-message `(tracker, progress)` to
+/// the Http manager. The other ticks are dropped: `HttpService` posts them for
+/// untracked requests too, and a tick can outlast its request.
 ///
-/// Each tick is followed by `Scheduler::drain()`, so it is handled before the
-/// next is popped.
+/// `Scheduler::drain` is run after each tick delivered, so a tick has been
+/// handled before the next is looked up. Runs Elm code. A GC point.
 void httpDrainProgress() {
     HttpService::Progress ev;
     while (HttpService::instance().tryPopProgress(ev)) {
@@ -496,24 +518,26 @@ void httpDrainProgress() {
         selfMsg = tuple2(boxed(tracker), boxed(progress), 0);
         PlatformRuntime::instance().sendToSelf(router, selfMsg);
 
-        // `sendToSelf` only enqueues the manager's process. Processes are
-        // immutable, so enqueuing several ticks before stepping would leave
-        // snapshots with overlapping mailboxes and re-deliver earlier ticks;
-        // stepping after each tick delivers each once.
+        // `sendToSelf` only queues the manager's process. Stepping it here lets a
+        // cancel made in answer to this tick stop the ticks behind it.
         Scheduler::instance().drain();
     }
 }
 
-/// Finishes every completed request: the async source's drain, run on the eco
+/// Finishes every completed request. This is the drain of the async source that
+/// `httpEnsureRegistered` registers, so the event loop calls it on the eco
 /// thread.
 ///
 /// Progress is delivered first, so the ticks already queued reach the manager
-/// before a result is handled. Then for each result it ends the tracking, and
-/// drops a result that was cancelled or whose resume was already taken (a
-/// killed task). Otherwise it makes the body (Bytes when the expect type is
-/// `"arraybuffer"`, a String otherwise), applies `toBody`, builds the
-/// `Response`, applies `toValue` and `resultToTask`, and resumes the task with
-/// the result. Each result's hold is released, whether delivered or dropped.
+/// before a result is handled. Then, for each result, the request's tracking
+/// ends. The result is dropped if the request was cancelled, or if its bundle
+/// is gone, as it is after a kill or a heap reset. Otherwise the body received
+/// is made into a Bytes when the expect's type is `"arraybuffer"` and a String
+/// if not, `toBody` is applied to it, `toValue` to the `Response`, and
+/// `resultToTask` to the value, and the Task is resumed with the Task that
+/// gives. `toBody` is applied even when the transfer failed, to an empty body.
+/// The request's hold is released in every case, which does nothing if a heap
+/// reset has voided it. Runs Elm code. A GC point.
 void httpDrain() {
     httpSyncHeapGeneration();
     httpDrainProgress();
@@ -532,7 +556,7 @@ void httpDrain() {
         }
         Elm::StackRootGuard bundleRoot(&bundle);
 
-        // The bundle is re-resolved after every allocation, since it may move.
+        // The bundle is resolved again after each GC point, since it may have moved.
         bool wantBytes;
         {
             void* bp = Allocator::resolveFast(bundle);
@@ -559,8 +583,8 @@ void httpDrain() {
         HPointer response = buildResponse(r, body);
         Elm::StackRootGuard respRoot(&response);
 
-        // The expect's value is the app's message, in its own kind: `resultToTask` takes it in that kind
-        // (PLAT_MSG_001), so an Int, Float or Char message is not boxed.
+        // The value may be an Int, Float or Char, which stays raw: `value` carries its kind,
+        // and `resultToTask` takes it in that kind.
         KSlot value;
         {
             void* bp = Allocator::resolveFast(bundle);
@@ -587,11 +611,12 @@ void httpDrain() {
     }
 }
 
-/// Makes the tracking state belong to the current heap generation
-/// (`httpSyncHeapGeneration`, which registers the tracking root scanner), and
-/// registers, once per process, the async source whose drain is `httpDrain`,
-/// ready while results or progress are queued. The scheduler keeps its async
-/// sources across a heap reset.
+/// Makes the tracking state belong to the current heap generation, as
+/// `httpSyncHeapGeneration` does, and on the first call in the process
+/// registers `httpDrain` with the scheduler as the drain of an async source,
+/// ready while a result or a progress tick is queued. The scheduler keeps its
+/// async sources across a heap reset, so once is enough. Does not allocate on
+/// the Elm heap.
 void httpEnsureRegistered() {
     httpSyncHeapGeneration();
     static std::once_flag flag;
@@ -605,29 +630,37 @@ void httpEnsureRegistered() {
     });
 }
 
-/// What the binding reads from one Request record: the plain-data request for
-/// the worker, and the heap values it needs to finish the request.
+/// What a request's binding reads from the Request record: the plain-data
+/// request for the worker, and the heap values needed to finish it.
 ///
-/// The HPointers are copies, unrooted, and valid only until the next heap
-/// allocation.
+/// The HPointers are unrooted copies, valid only until the next GC point.
 struct ExtractedRequest {
     HttpService::Request pod;
-    HPointer type;     ///< The expect's type String: `"arraybuffer"` asks for a Bytes body.
+    HPointer type;     ///< The expect's type String; `EXPECT_CTOR` says what it means.
     HPointer toBody;
     HPointer toValue;
-    HPointer trackerHP = {};  ///< The tracker String; meaningful only when `tracked`.
+    HPointer trackerHP = {};  ///< The tracker String, set only when `tracked` is true.
     bool tracked = false;     ///< Whether `tracker` is `Just`.
-    bool ok = false;          ///< False when the record or its expect has no object; then only some fields are set.
+    bool ok = false;          ///< False when the expect has no object; `type`, `toBody` and `toValue` are then unset.
 };
 
-/// Reads the Request record `requestHP` into an `ExtractedRequest`, without
-/// allocating on the heap.
+/// Reads the Request record `requestHP`, whose fields have the slots
+/// `HttpRequestLayout.hpp` gives. Does not allocate on the Elm heap.
 ///
-/// The method, URL and headers are copied as UTF-8. A `pair` body gives the
-/// content type and the content read as a String, except that a multipart
-/// form is serialised as `multipart/form-data` with each part's value read as
-/// a String. Any other body is sent empty. A `Just` timeout is truncated to
-/// whole milliseconds.
+/// The method, URL and headers are copied as UTF-8. A body made by
+/// `Http.pair` gives the content type and the content, a String as UTF-8 or
+/// the bytes of a Bytes. Any other body is sent empty.
+///
+/// A multipart form is written out as `multipart/form-data`, with each part's
+/// value read in the same way. A `bytesPart` is given the file name `blob` and
+/// its MIME type, or `application/octet-stream` if that is empty. Part names
+/// and MIME types are written as they are, with nothing escaped. The boundary
+/// between parts is a fixed text, and nothing checks that no part contains it.
+///
+/// A `Just` timeout is truncated to whole milliseconds. One below a
+/// millisecond, or negative, sets no limit, as `Nothing` does, because
+/// `HttpService` takes zero or less as none. `allowCookiesFromOtherDomains` is
+/// not read.
 ExtractedRequest extractRequest(HPointer requestHP) {
     ExtractedRequest out;
     void* ptr = Allocator::resolveFast(requestHP);
@@ -636,7 +669,7 @@ ExtractedRequest extractRequest(HPointer requestHP) {
     out.pod.method = elmStringToUTF8(Export::encode(req->values[REQ_METHOD].p));
     out.pod.url    = elmStringToUTF8(Export::encode(req->values[REQ_URL].p));
 
-    // Each header is a Custom with fields [name, value].
+    // A header is a Custom with fields [name, value].
     for (Elm::alloc::ListCursor l(req->values[REQ_HEADERS].p); !l.done();
          l.next()) {
         void* hPtr = resolveOrNull(l.current().p);
@@ -653,8 +686,6 @@ ExtractedRequest extractRequest(HPointer requestHP) {
         Custom* body = static_cast<Custom*>(bodyPtr);
         if (body->ctor == BODY_PAIR) {
             out.pod.contentType = elmStringToUTF8(Export::encode(body->values[0].p));
-            // The content is a String (`stringBody`, `jsonBody`) or Bytes (`bytesBody`), or, from `multipartBody`, a
-            // form, which is serialised as multipart/form-data.
             HPointer content = body->values[1].p;
             void* cp = resolveOrNull(content);
             bool isForm = cp && static_cast<Header*>(cp)->tag == Tag_Custom &&
@@ -674,8 +705,6 @@ ExtractedRequest extractRequest(HPointer requestHP) {
                         mp += "--" + boundary + "\r\n";
                         if (vp && static_cast<Header*>(vp)->tag == Tag_Custom &&
                             static_cast<Custom*>(vp)->ctor == BODY_BLOB) {
-                            // bytesPart: a Blob of [bytes, mime], sent as a
-                            // browser sends a Blob appended to a FormData.
                             Custom* blob = static_cast<Custom*>(vp);
                             std::string mime = elmStringToUTF8(Export::encode(blob->values[1].p));
                             mp += "Content-Disposition: form-data; name=\"" + key +
@@ -699,8 +728,8 @@ ExtractedRequest extractRequest(HPointer requestHP) {
         }
     }
 
-    // `Nothing` is a constant, so only a `Just` resolves; its field 0 is the
-    // unboxed Float.
+    // `Nothing` is a constant, so only a `Just` has an object. Its one field
+    // is a raw Float.
     void* toPtr = resolveOrNull(req->values[REQ_TIMEOUT].p);
     if (toPtr) {
         Custom* mt = static_cast<Custom*>(toPtr);
@@ -723,13 +752,14 @@ ExtractedRequest extractRequest(HPointer requestHP) {
     return out;
 }
 
-/// Kills one request: the evaluator of its kill handle, which `Process.kill`
-/// applies to `()`. `args[0]` is the request's token as a raw Int, `args[1]`
-/// is `()`.
+/// Kills one request. This is the evaluator of its kill handle, which the
+/// scheduler applies to `()` when the request's process is killed. `args[0]` is
+/// the request's token as a raw Int, and `args[1]` is the `()`. Returns `()`.
 ///
-/// The task never resumes and its tracking ends. Its hold is released here if
-/// the request was claimed while queued, and otherwise by `httpDrain` when the
-/// result arrives and finds no resume. Returns Unit.
+/// The Task never resumes and its tracking ends. The hold is released here if
+/// the request was claimed while still queued, and otherwise by `httpDrain`
+/// when the result arrives and finds no bundle. Does not allocate on the Elm
+/// heap.
 void* httpKillEval(void* args[]) {
     uint64_t token = reinterpret_cast<uint64_t>(args[0]);
     auto& s = Scheduler::instance();
@@ -740,24 +770,23 @@ void* httpKillEval(void* args[]) {
 }
 
 /// Allocates the kill handle of request `token`, a closure that runs
-/// `httpKillEval` when applied to `()`.
+/// `httpKillEval` when it is applied to `()`.
 HPointer makeHttpKillHandle(uint64_t token) {
     HPointer cl = allocClosureK(httpKillEval, /*max_values=*/2, Elm::PK_Boxed);
-    void* p = Allocator::resolveFast(cl);   // nothing allocates before the capture
+    void* p = Allocator::resolveFast(cl);   // valid: nothing allocates on the heap before the capture
     closureCapture(p, unboxedInt(static_cast<i64>(token)), Elm::PK_Int);
     return cl;
 }
 
-/// Starts one request: the evaluator of its Task binding, run by the scheduler
-/// on the eco thread. `args[0]` to `args[3]` are the captured request,
-/// `resultToTask`, router and spawn ticket (a raw Int, 0 for none), and
-/// `args[4]` is the resume closure the scheduler supplies.
+/// Starts one request. This is the evaluator of the binding `httpMakeTask`
+/// makes, run by the scheduler on the eco thread. `args[0]` to `args[3]` are
+/// the captured request, `resultToTask`, router and spawn ticket (a raw Int, 0
+/// for none), and `args[4]` is the resume closure the scheduler supplies.
 ///
-/// It parks the continuation bundle with a hold, records tracking for a
-/// tracked request, submits the request and returns the kill handle. It
-/// returns Unit without submitting, parking or holding when the ticket was
-/// cancelled, or when the record or its expect has no object; in both cases
-/// the task never resumes.
+/// It parks the bundle with a hold, records the tracking of a tracked request,
+/// submits the request and returns its kill handle. If the ticket was
+/// cancelled, or the request's expect has no object, it parks and submits
+/// nothing and returns `()`, and the Task never resumes.
 void* httpBindingEval(void* args[]) {
     httpSyncHeapGeneration();
     HPointer request      = Export::decode(reinterpret_cast<uint64_t>(args[0]));
@@ -822,16 +851,17 @@ void* httpBindingEval(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(makeHttpKillHandle(token)));
 }
 
-/// Returns the Task that, when run, sends request `reqHP` and resumes with
-/// `resultToTask` applied to the expect's value. `routerHP` receives the
-/// progress of a tracked request, and `ticket` is its spawn ticket or 0.
-/// Registers the async source on first use, and the tracking root scanner on
-/// the first use in each heap generation.
+/// Returns a Task that submits request `reqHP` to `HttpService` when it is run,
+/// except in the cases `httpBindingEval` gives, such as a cancelled `ticket`.
+/// If the Task resumes, it does so with the Task `rttHP`, the caller's
+/// `resultToTask`, gives for the expect's value. `routerHP` receives the
+/// progress of a tracked request. `ticket` is the request's spawn ticket, or 0
+/// for none.
 HPointer httpMakeTask(HPointer routerHP, HPointer rttHP, HPointer reqHP, uint64_t ticket) {
     Elm::StackRootGuard g({&reqHP, &rttHP, &routerHP});
     httpEnsureRegistered();
 
-    // Four captures, plus the resume argument the scheduler supplies.
+    // Four captures, plus the resume closure the scheduler supplies.
     HPointer bindingCallback = allocClosureK(httpBindingEval, 5, Elm::PK_Boxed);
     void* clPtr = Allocator::resolveFast(bindingCallback);
     closureCapture(clPtr, boxed(reqHP), true);
@@ -843,19 +873,20 @@ HPointer httpMakeTask(HPointer routerHP, HPointer rttHP, HPointer reqHP, uint64_
 
 } // anonymous namespace
 
-// The compiler binds an Elm `Elm.Kernel.Http.<fn>` reference to the C symbol
-// `Elm_Kernel_Http_<fn>` (`canonicalToMLIRName`), so these exports keep that
-// exact spelling. Each `Elm.Kernel.Http` export is in the generated JIT symbol table (`cmake/EcoGenJitSymbols.cmake`).
+// The `Elm.Kernel.Http` functions, whose contracts are with their declarations
+// in `KernelExports.h`, and the two entry points `HttpEffectManager.cpp` uses.
+// Compiled code finds an export by its symbol name, so the names are fixed. The
+// JIT's symbol table is generated from the built archives, so an export needs
+// no entry there by hand.
 extern "C" {
 
-// `emptyBody : Body`.
+// The result is an embedded constant, so nothing is allocated on the Elm heap.
 HPtr Elm_Kernel_Http_emptyBody() {
     std::vector<Unboxable> v;
     return HPtr::fromBits(Export::encode(custom(BODY_EMPTY, v, 0)));
 }
 
-// `pair : a -> b -> c`, the constructor elm/http uses for every body and
-// multipart part.
+// One shape, `BODY_PAIR`, serves as both a `Body` and a multipart `Part`.
 HPtr Elm_Kernel_Http_pair(HPtr a, HPtr b) {
     HPointer aHP = Export::decode(a.toBits());
     HPointer bHP = Export::decode(b.toBits());
@@ -866,8 +897,8 @@ HPtr Elm_Kernel_Http_pair(HPtr a, HPtr b) {
     return HPtr::fromBits(Export::encode(custom(BODY_PAIR, v, 0)));
 }
 
-// `toTask : router -> (a -> Task x b) -> Request -> Task x b`, with no spawn
-// ticket.
+// Takes no spawn ticket. A ticket exists for `Http.cancel`, and in elm/http
+// only the effect manager's requests have a tracker for it to name.
 HPtr Elm_Kernel_Http_toTask(HPtr router, HPtr resultToTask, HPtr request) {
     HPointer task = httpMakeTask(Export::decode(router.toBits()),
                                  Export::decode(resultToTask.toBits()),
@@ -876,13 +907,14 @@ HPtr Elm_Kernel_Http_toTask(HPtr router, HPtr resultToTask, HPtr request) {
 }
 
 /// Returns what `Http.toTask` returns, for a request the Http manager is about
-/// to spawn. `trackerEnc` is the request's tracker String, or 0 for an
-/// untracked request.
+/// to spawn. The arguments are encoded HPointers: the router, `resultToTask`,
+/// the Request record, and in `trackerEnc` the request's tracker String, or 0
+/// for an untracked request. Call it on the eco thread. A GC point; the
+/// arguments need no rooting by the caller for the call itself.
 ///
 /// A tracked request takes a spawn ticket, so that a cancel issued before its
 /// binding runs still reaches it. A ticket already waiting under the same
-/// tracker is superseded: its request is no longer the tracker's cancel
-/// target.
+/// tracker is superseded: the tracker no longer names its request.
 uint64_t Eco_Http_toTaskForSpawn(uint64_t routerEnc, uint64_t resultToTaskEnc,
                                  uint64_t requestEnc, uint64_t trackerEnc) {
     httpSyncHeapGeneration();   // before the ticket goes in: a new generation clears the tables
@@ -902,15 +934,16 @@ uint64_t Eco_Http_toTaskForSpawn(uint64_t routerEnc, uint64_t resultToTaskEnc,
     return Export::encode(task);
 }
 
-/// Withdraws the request that tracker String `trackerEnc` names, the latest
-/// one issued with it, if it is still in flight. Older requests with the same
-/// tracker are not affected. Does not allocate on the heap.
+/// Withdraws the request that the tracker String encoded as `trackerEnc` names,
+/// the latest one issued with it, if it has not finished. Older requests with
+/// the same tracker are not affected. Call it on the eco thread. Does not
+/// allocate on the Elm heap.
 ///
 /// A request whose binding has not run has its ticket cancelled, and the
-/// tracker then names nothing. A queued request is claimed and its hold
-/// released here. A running one is told to stop, and `httpDrain` drops its
-/// result and releases the hold. A withdrawn request never resumes, and its
-/// later progress ticks are dropped.
+/// tracker then names nothing. One still queued for the worker is claimed, and
+/// its hold is released here. A running one is told to stop, and `httpDrain`
+/// drops its result and releases the hold. A withdrawn request's Task never
+/// resumes, and its later progress ticks are dropped.
 void Eco_Http_cancelTracker(uint64_t trackerEnc) {
     httpSyncHeapGeneration();
     std::string trackerStr = elmStringToUTF8(trackerEnc);
@@ -923,8 +956,8 @@ void Eco_Http_cancelTracker(uint64_t trackerEnc) {
                      trackerStr.c_str(), (unsigned long)ui->second);
             g_cancelledTickets.insert(ui->second);
             g_unboundTicket.erase(ui);
-            // Any request still under this tracker was superseded by this
-            // spawn and is no longer its cancel target.
+            // A request still in `g_trackerToken` under this tracker is older
+            // than the one just cancelled, so the tracker must not name it.
             g_trackerToken.erase(trackerStr);
             return;
         }
@@ -942,7 +975,7 @@ void Eco_Http_cancelTracker(uint64_t trackerEnc) {
         token = ti->second;
     }
     if (httpAbort(token)) {
-        // No result will arrive, so the request ends here.
+        // The worker will post no result, so the request ends here.
         auto& s = Scheduler::instance();
         (void)s.takePendingResume(token);
         (void)httpClearTracked(token);
@@ -950,7 +983,6 @@ void Eco_Http_cancelTracker(uint64_t trackerEnc) {
     }
 }
 
-// `expect : String -> (a -> body) -> (Response body -> b) -> Expect b`.
 HPtr Elm_Kernel_Http_expect(HPtr type, HPtr toBody, HPtr toValue) {
     HPointer typeHP    = Export::decode(type.toBits());
     HPointer toBodyHP  = Export::decode(toBody.toBits());
@@ -963,10 +995,10 @@ HPtr Elm_Kernel_Http_expect(HPtr type, HPtr toBody, HPtr toValue) {
     return HPtr::fromBits(Export::encode(custom(EXPECT_CTOR, v, 0)));
 }
 
-// `mapExpect : (a -> b) -> Expect a -> Expect b`. The new expect keeps the type
-// and `toBody`, and its `toValue` applies `closure` after the old one, each in
-// its own kind (`composeTaggers`, plans/primitive-boxing-zero.md §3.4). An
-// `expectVal` that resolves to no object is returned unchanged.
+// The type and `toBody` are kept, and the new `toValue` applies `closure` after
+// the old one. `composeTaggers` passes the value between them in its own kind,
+// so an Int, Float or Char is not boxed. An `expectVal` with no object is
+// returned unchanged.
 HPtr Elm_Kernel_Http_mapExpect(HPtr closure, HPtr expectVal) {
     void* expectPtr = Export::toPtr(expectVal.toBits());
     if (!expectPtr) return expectVal;
@@ -986,8 +1018,7 @@ HPtr Elm_Kernel_Http_mapExpect(HPtr closure, HPtr expectVal) {
     return HPtr::fromBits(Export::encode(custom(EXPECT_CTOR, v, 0)));
 }
 
-// `bytesToBlob`, which elm/http calls as `bytesToBlob mime bytes`. The blob holds
-// the bytes then the MIME type.
+// The fields are in the reverse order of the arguments, as `BODY_BLOB` says.
 HPtr Elm_Kernel_Http_bytesToBlob(HPtr mimeType, HPtr bytes) {
     HPointer bytesHP = Export::decode(bytes.toBits());
     HPointer mimeHP  = Export::decode(mimeType.toBits());
@@ -998,14 +1029,13 @@ HPtr Elm_Kernel_Http_bytesToBlob(HPtr mimeType, HPtr bytes) {
     return HPtr::fromBits(Export::encode(custom(BODY_BLOB, v, 0)));
 }
 
-// `toDataView`, the `toBody` of a Bytes expect. The body is already Bytes, so
-// it is returned unchanged.
+// `httpDrain` has already made the body a Bytes, since elm/http uses this only
+// with the type `"arraybuffer"`.
 HPtr Elm_Kernel_Http_toDataView(HPtr bytes) {
     return bytes;
 }
 
-// `toFormData : List Part -> body`, the multipart form `extractRequest`
-// serialises.
+// Writing the form out is left to `extractRequest`.
 HPtr Elm_Kernel_Http_toFormData(HPtr parts) {
     HPointer partsHP = Export::decode(parts.toBits());
     Elm::StackRootGuard g(&partsHP);
@@ -1014,9 +1044,10 @@ HPtr Elm_Kernel_Http_toFormData(HPtr parts) {
     return HPtr::fromBits(Export::encode(custom(BODY_FORM, v, 0)));
 }
 
-// libcurl's process-wide setup, run before `main`, and its teardown at exit.
+/// Does libcurl's process-wide setup, when the program is loaded and before `main` runs.
 __attribute__((constructor))
 static void initCurl() { curl_global_init(CURL_GLOBAL_DEFAULT); }
+/// Undoes `initCurl` when the program exits normally.
 __attribute__((destructor))
 static void cleanupCurl() { curl_global_cleanup(); }
 

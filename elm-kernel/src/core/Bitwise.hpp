@@ -1,12 +1,13 @@
 #ifndef ECO_BITWISE_HPP
 #define ECO_BITWISE_HPP
 
-// The bit operations of elm/core's `Bitwise` module, on Eco's 64-bit Int.
+// Elm programs work on the bits of an Int through elm/core's `Bitwise` module, and this component is that module's
+// operations on 64-bit integers.
 //
-// elm/core's JavaScript works on 32-bit integers and takes shift counts modulo 32. Here an Int is 64 bits wide, so
-// the operations act on all 64 bits and every shift takes its count modulo 64 (`offset & 63`, so a negative count
-// wraps too): `shiftLeftBy 64 1` is 1 and `shiftLeftBy 65 1` is 2. Codegen that lowers these operations inline masks
-// the count the same way, so both paths agree.
+// elm/core's JavaScript works on 32-bit integers and takes shift counts modulo 32. Here the operations act on all 64
+// bits, and every shift takes its count modulo 64 (`offset & 63`, so a negative count wraps too): `shiftLeftBy 64 1`
+// is 1 and `shiftLeftBy 65 1` is 2. Results can therefore differ from elm/core's JavaScript. Native code that does a
+// shift inline takes the count modulo 64 too, so it agrees with a call to these functions.
 //
 // The shift functions take the count first and the value second, the order of Elm's curried arguments.
 // The functions are pure and keep no state.
@@ -35,8 +36,8 @@ int64_t shiftRightBy(int64_t offset, int64_t a);
 
 /// Returns the bits of `a` shifted right by `offset & 63` bits, filling with zeros.
 ///
-/// The result is unsigned here but is the same 64 bits an Elm Int holds. Read as a signed Int it is negative only
-/// when the masked count is 0 and `a` is negative: `shiftRightZfBy 64 -1` is -1.
+/// Native Elm code holds these 64 bits as an Int, which is signed. Read that way, the result is negative only when
+/// the masked count is 0 and `a` is negative: `shiftRightZfBy 64 -1` is then -1.
 uint64_t shiftRightZfBy(int64_t offset, int64_t a);
 
 } // namespace Elm::Kernel::Bitwise

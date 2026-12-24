@@ -1,10 +1,10 @@
 //===- EcoUnconsFusion.cpp - String.uncons without its Maybe and tuple ----===//
 //
-// A pass that removes the `Maybe` and the tuple `String.uncons` builds at sites that only read them back
-// (plans/string-search-split-uncons.md F3b).
+// Elm's `String.uncons` returns `Just ( firstChar, rest )`, or `Nothing` for the empty String. Code that only takes
+// the result apart has the `Just` and the tuple allocated for nothing. This pass rewrites such calls, where it
+// recognises the form, so that neither is built.
 //
-// Elm's `case String.uncons s of Just ( c, rest ) -> A; Nothing -> B` reaches this pass as a kernel call
-// whose result is tested by tag and, in the `Just` branch, projected:
+// Elm's `case String.uncons s of Just ( c, rest ) -> A; Nothing -> B` can reach the pass in this form:
 //
 //     %m    = eco.call @Elm_Kernel_String_uncons(%s)
 //     %tag  = eco.get_tag %m
@@ -14,24 +14,19 @@
 //     %c    = eco.project.tuple2 %t[0] : i32
 //     %rest = eco.project.tuple2 %t[1] : !eco.value
 //
-// The kernel allocates the rest, the tuple and the `Just`. The pass replaces the call by the first code
-// point `%c`, or -1 for the empty String, so the tag test becomes `%c >= 0` (or `%c < 0`); each
-// `project.custom` gets the rest in its place, built alone; and the projections of the tuple read `%c` and
-// that rest. A flat String (eco.string.shape 1 or 2) is read inline (plans/native-vs-js-gaps.md N5): `%c`
-// through a span cursor, and the rest, when units are left, an `eco.string.rest_view` slice or UTF-8 view.
-// The Empty constant and a rope call `eco_string_uncons_char(%s)`, which does not allocate, and
-// `eco_string_uncons_rest(%s)`, as does a flat String whose rest is empty.
+// The rewrite rests on one number, which stands for both the tag and the character: the first code point, or -1 for the
+// empty String. A code point is never negative, so the test for `Just` becomes `>= 0` and the test for `Nothing`
+// becomes `< 0`. The rest is a value of its own, built where the tuple was projected, and only if it is used there.
 //
-// A site is rewritten only when every use of the call's result is either an `eco.get_tag` all of whose
-// uses are `arith.cmpi eq` or `ne` against an i32 constant 0, or an `eco.project.custom` of field 0
-// all of whose uses are `eco.project.tuple2` of field 0 with an i32 result or of field 1 with a
-// `!eco.value` result. Any other use (the `Maybe` passed on, stored, or matched by an `eco.case` on
-// its constructor) leaves the site alone, and the kernel builds the `Maybe` as before. The tag test is
-// matched against 0 only, so the encoding of `Nothing` does not matter.
+// How the two parts are computed depends on how the String is stored, which `eco.string.shape` tells at run time. A
+// String is the Empty constant, a rope (a tree of pieces), or flat: its units, UTF-16 or one byte each, lie in one run.
 //
-// It runs in Stage 1, after EcoCompareCaseRewrite, and before UndefinedFunction, since it declares the
-// two runtime functions itself (`is_kernel`, the first one `eco.gc_leaf`). `ECO_UNCONS_FUSION` set to
-// exactly `0` disables it; any other non-empty value prints one census line to stderr.
+//   - The code point of a flat String is read inline. The Empty constant and a rope call `eco_string_uncons_char`.
+//   - The rest of a flat String that has units left is built inline by `eco.string.rest_view`, as an object that shares
+//     the String's units. In every other case, a flat String with nothing left included, the rest comes from
+//     `eco_string_uncons_rest`.
+//
+// `matchSite` decides which calls qualify. For the others the kernel function still builds the `Maybe`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -56,11 +51,15 @@ using namespace ::eco;
 
 namespace {
 
+/// The kernel function whose calls the pass looks for.
 constexpr const char *kUncons = "Elm_Kernel_String_uncons";
+/// The runtime function that returns a String's first code point, or -1 for the empty String. It never collects.
 constexpr const char *kChar = "eco_string_uncons_char";
+/// The runtime function that returns what follows a non-empty String's first code point. It may collect.
 constexpr const char *kRest = "eco_string_uncons_rest";
 
-// Returns whether the pass runs: true unless `ECO_UNCONS_FUSION` is exactly `0`. Read once per process.
+/// Returns whether the pass is switched on: true unless the environment variable `ECO_UNCONS_FUSION` is exactly `0`.
+/// The variable is read at the first call, and later calls return the same answer.
 bool fusionEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_UNCONS_FUSION");
@@ -69,13 +68,14 @@ bool fusionEnabled() {
     return on;
 }
 
-// Returns whether `ECO_UNCONS_FUSION` is set to a non-empty value, which asks for the census line.
+/// Returns whether `ECO_UNCONS_FUSION` is set to a non-empty value. When the pass is switched on, that asks for a line
+/// of counts on stderr.
 bool fusionNamed() {
     const char *e = ::getenv("ECO_UNCONS_FUSION");
     return e && *e;
 }
 
-// Returns whether `v` is an i32 `arith.constant` 0.
+/// Returns whether `v` is the result of an `arith.constant` that is the i32 0.
 bool isZeroI32(Value v) {
     auto c = v.getDefiningOp<arith::ConstantOp>();
     if (!c)
@@ -84,18 +84,29 @@ bool isZeroI32(Value v) {
     return ia && ia.getType().isInteger(32) && ia.getValue().isZero();
 }
 
-/**
- * The ops of one site, as `matchSite` found them. The pointers are valid until the rewrite erases them.
- */
+/// One `String.uncons` call that can be rewritten, with the operations that read its result.
+///
+/// The members refer to operations of the module and do not own them. `rewrite` erases every one of them, after which
+/// the `Site` must not be used.
 struct Site {
     eco::CallOp call;
     SmallVector<GetTagOp> tags;
-    SmallVector<arith::CmpIOp> tests;  // the uses of the tags
-    SmallVector<CustomProjectOp> payloads;
+    SmallVector<arith::CmpIOp> tests;  ///< The comparisons of `tags` with 0.
+    SmallVector<CustomProjectOp> payloads;  ///< The projections of the tuple out of the `Just`.
 };
 
-// Returns whether the uncons call `call` is a site the pass can rewrite (see the file comment), and if
-// so fills `out`.
+/// Returns whether `call`, a call of `kUncons`, can be rewritten, and if so fills `out`, which must be empty. If
+/// not, `out` may be partly filled.
+///
+/// It can when the call has one operand and one result, and each use of the result is one of these:
+///
+///   - an `eco.get_tag` whose every use is an `arith.cmpi` `eq` or `ne` with a constant i32 0;
+///   - an `eco.project.custom` of field 0 whose every use is an `eco.project.tuple2` of field 0 as an i32, or of field
+///     1 as an `!eco.value`.
+///
+/// None of these uses is required, so a call whose result is unused qualifies too. A `Maybe` that is stored, passed on
+/// or matched by an `eco.case` does not. Only comparisons with 0, the tag of `Just`, are accepted, so the pass does not
+/// depend on which other tag `Nothing` has.
 bool matchSite(eco::CallOp call, Site &out) {
     if (call.getOperands().size() != 1 || call.getResults().size() != 1)
         return false;
@@ -135,8 +146,12 @@ bool matchSite(eco::CallOp call, Site &out) {
     return true;
 }
 
-// Adds a private `is_kernel` declaration of `name` with type `ft` at the end of `m`, unless a
-// `func.func` of that name is already in the module body; with `gcLeaf`, marked `eco.gc_leaf`.
+/// Adds a private declaration of the runtime function `name`, of type `ft` and marked `is_kernel` (a function defined
+/// outside the module, in the runtime or a kernel), at the end of `m`, unless `m` already has a `func.func` of that
+/// name at its top level. An existing one is left as it is, whatever its type.
+///
+/// `params` and `results` name the logical type of each parameter and result, such as "value" or "i32". `gcLeaf` marks
+/// the function `eco.gc_leaf`, which says that it never collects, and must be false for one that may.
 void ensureDecl(ModuleOp m, StringRef name, FunctionType ft, ArrayRef<StringRef> params,
                 ArrayRef<StringRef> results, bool gcLeaf) {
     for (Operation &op : llvm::reverse(*m.getBody()))
@@ -154,8 +169,10 @@ void ensureDecl(ModuleOp m, StringRef name, FunctionType ft, ArrayRef<StringRef>
         f->setAttr("eco.gc_leaf", b.getUnitAttr());
 }
 
-// Rewrites the matched site `s` as the file comment describes. The call, its tag ops and tests, and its
-// projections are erased.
+/// Rewrites the site `s`, which `matchSite` must have accepted, as the file comment describes. Declares `kChar` and
+/// `kRest` in `module` if they are missing, and erases the call, its tag reads and tests, and its projections.
+///
+/// The rest is built once for each `eco.project.custom` that has a use of it, not once for the call.
 void rewrite(Site &s, ModuleOp module) {
     MLIRContext *ctx = module.getContext();
     OpBuilder b(ctx);
@@ -167,9 +184,8 @@ void rewrite(Site &s, ModuleOp module) {
     Value str = s.call.getOperand(0);
     Location loc = s.call.getLoc();
     b.setInsertionPoint(s.call);
-    // A flat String (eco.string.shape 1, UTF-8, or 2, UTF-16) is read inline: its first code point through a
-    // span cursor (plans/native-vs-js-gaps.md N5); the Empty constant (0) and a rope (3) keep the call. A flat
-    // String is never empty (HEAP_010), so it has a first code point to read.
+    // The unsigned comparison is true for shapes 1 (UTF-8) and 2 (flat UTF-16), and false for 0 (the Empty constant)
+    // and 3 (a rope). A flat String has a first unit to read, because the empty String is always the Empty constant.
     auto i64Ty = b.getI64Type();
     auto ci32 = [&](OpBuilder &ob, int64_t v) { return arith::ConstantOp::create(ob, loc, ob.getI32IntegerAttr(v)); };
     auto ci64 = [&](OpBuilder &ob, int64_t v) { return arith::ConstantOp::create(ob, loc, ob.getI64IntegerAttr(v)); };
@@ -183,6 +199,8 @@ void rewrite(Site &s, ModuleOp module) {
                 [&](OpBuilder &wb, Location wl) {
                     auto ct = SpanCursorType::get(ctx, SpanFamily::String, SpanElem::U16);
                     auto cur = SpanCursorOp::create(wb, wl, ct, str);
+                    // The units and length of a finished String never change, so the op has no memory effect. The same
+                    // holds below.
                     cur.setPublished(true);
                     auto rc = SpanReadCharOp::create(wb, wl, wb.getI32Type(), ct, str, cur);
                     scf::YieldOp::create(wb, wl, ValueRange{rc.getCodePoint()});
@@ -204,7 +222,7 @@ void rewrite(Site &s, ModuleOp module) {
         });
     Value c = charIf.getResult(0);
 
-    // `tag == 0` (a Just) is `c >= 0`, and `tag != 0` is `c < 0`.
+    // The tag is 0 for a `Just`, which is `c >= 0`.
     for (arith::CmpIOp cmp : s.tests) {
         b.setInsertionPoint(cmp);
         Value zero = arith::ConstantOp::create(b, cmp.getLoc(), b.getI32IntegerAttr(0));
@@ -226,8 +244,8 @@ void rewrite(Site &s, ModuleOp module) {
                 t.replaceAllUsesWith(c);
             } else {
                 if (!rest) {
-                    // A flat String's rest is a slice or view built inline when units are left; the Empty
-                    // result and a rope's rest come from the call (N5). `c` above 0xFFFF took two units.
+                    // `used` is the number of units the first code point takes: two for a UTF-16 surrogate pair, which
+                    // is the only way to store one above 0xFFFF, and otherwise one.
                     Location pl = proj.getLoc();
                     auto len = SpanLengthOp::create(b, pl, i64Ty, SpanFamily::String, str);
                     len.setPublished(true);
@@ -259,33 +277,29 @@ void rewrite(Site &s, ModuleOp module) {
     s.call.erase();
 }
 
-/**
- * The module pass that applies `rewrite` to every matching `String.uncons` call.
- */
+/// The module pass that rewrites every `String.uncons` call `matchSite` accepts, unless `fusionEnabled` says that it is
+/// switched off. After rewriting, it writes the numbers of calls rewritten and skipped to stderr if `fusionNamed` asks
+/// for them.
 struct EcoUnconsFusionPass : public PassWrapper<EcoUnconsFusionPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoUnconsFusionPass)
 
-    // Returns the pass's command-line name.
     StringRef getArgument() const override { return "eco-uncons-fusion"; }
 
-    // The rewrite creates scf.if and arith ops beside the eco ones.
+    /// The rewrite creates `arith` and `scf` ops, whose dialects may not be loaded yet.
     void getDependentDialects(DialectRegistry &registry) const override {
         registry.insert<arith::ArithDialect, scf::SCFDialect>();
     }
 
-    // Returns the pass's one-line help text.
     StringRef getDescription() const override {
         return "Read String.uncons's code point and rest without building its Maybe and tuple";
     }
 
-    // Rewrites every eligible site in the module, unless `ECO_UNCONS_FUSION` is `0`, and prints the
-    // census when it is set.
     void runOnOperation() override {
         if (!fusionEnabled())
             return;
         ModuleOp module = getOperation();
 
-        // Calls are collected before any rewrite, which erases ops the walk must not see.
+        // Calls are collected first, because the rewrite erases ops, which the walk must not meet.
         SmallVector<eco::CallOp> calls;
         module.walk([&](eco::CallOp call) {
             auto callee = call.getCallee();

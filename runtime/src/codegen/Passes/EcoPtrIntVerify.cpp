@@ -1,8 +1,8 @@
 //===- EcoPtrIntVerify.cpp - Eco's statepoint-rewriting pipeline ---------===//
 //
-// Most of the verifier's checks accept any instance of the instruction kind
-// they test: any store, any load, any call to an `eco_` function. Each check's
-// comment says what it accepts in fact.
+// The verifier is written as if it told heap slots from other memory, but its
+// tests for that accept every store and every load. The comment on each check
+// says what it accepts in fact.
 //
 //===----------------------------------------------------------------------===//
 
@@ -31,23 +31,23 @@ using namespace llvm;
 
 namespace {
 
-// Returns whether `T` is `ptr addrspace(1)`, the GC-tracked pointer type.
+/// Returns whether `T` is `ptr addrspace(1)`, the GC-tracked pointer type.
 static bool isAS1Ptr(Type *T) {
     if (auto *PT = dyn_cast<PointerType>(T))
         return PT->getAddressSpace() == 1;
     return false;
 }
 
-// Returns whether `F` is non-null and carries the `gc-leaf-function`
-// attribute.
+/// Returns whether `F` has the `gc-leaf-function` attribute. `F` may be null,
+/// which gives false.
 static bool isGCLeafCallee(Function *F) {
     return F && F->hasFnAttribute("gc-leaf-function");
 }
 
-// Returns whether `V` is an integer constant equal to an embedded constant
-// word: False, True, Empty, a null-cons word (constant code 3) or a spare word
-// (constant code 2 with a non-zero index, HEAP_085). The latter two have their
-// index in bits 43-52 and no other bit above bit 2.
+/// Returns whether `V` is an integer constant equal to an embedded constant
+/// word: False, True, Empty, a null-cons word (constant code 3) or a spare word
+/// (constant code 2 with a non-zero index). The latter two have their index in
+/// bits 43-52 and no other bit set above bit 2.
 static bool isEmbeddedConstant(Value *V) {
     auto *CI = dyn_cast<ConstantInt>(V);
     if (!CI) return false;
@@ -64,8 +64,13 @@ static bool isEmbeddedConstant(Value *V) {
            (low == static_cast<uint64_t>(ve::encodeConstant(ve::Empty)) && (bits & indexMask) != 0);
 }
 
-// Returns the allocas in `F` whose address, through casts and GEPs, is the
-// first argument of a direct call to `eco_gc_push_stack_range`.
+/// Returns the allocas in `F` whose address, possibly through GEPs, bitcasts and
+/// address-space casts, is the first argument of a call instruction that
+/// directly calls `eco_gc_push_stack_range`. That function registers a stack
+/// array as GC roots.
+///
+/// The verifier passes the set to its checks, but it changes no verdict. The
+/// pointers are valid until the allocas are erased.
 static DenseSet<AllocaInst *> findGCArgsAllocas(Function &F) {
     DenseSet<AllocaInst *> result;
     for (auto &BB : F) {
@@ -95,8 +100,9 @@ static DenseSet<AllocaInst *> findGCArgsAllocas(Function &F) {
     return result;
 }
 
-// Returns the pointer `V` is derived from through any chain of GEPs, bitcasts
-// and address-space casts.
+/// Returns the value that `V` is derived from through a chain of GEP, bitcast and
+/// address-space cast instructions, or `V` itself if it is none of these. The
+/// result is an existing value of the IR, not a new one.
 static Value *stripToBase(Value *V) {
     while (true) {
         if (auto *GEP = dyn_cast<GetElementPtrInst>(V)) {
@@ -112,7 +118,8 @@ static Value *stripToBase(Value *V) {
     return V;
 }
 
-// Returns true for every store.
+/// Returns true for every store: neither the address nor `gcArgsAllocas` makes a
+/// difference.
 static bool isRecognisedStoreTarget(StoreInst *SI,
                                      const DenseSet<AllocaInst *> &gcArgsAllocas) {
     Value *ptr = SI->getPointerOperand();
@@ -122,12 +129,13 @@ static bool isRecognisedStoreTarget(StoreInst *SI,
         return gcArgsAllocas.count(AI) > 0 || true; // Accept any alloca store
     if (isa<GlobalVariable>(base))
         return true;
-    // After RS4GC the struct type names are lost, so a heap slot cannot be
-    // told from any other pointer.
+    // Any other address is accepted too, because nothing here can tell a heap
+    // slot from other memory.
     return true;
 }
 
-// Returns true for every load, as `isRecognisedStoreTarget` does for stores.
+/// Returns true for every load: neither the address nor `gcArgsAllocas` makes a
+/// difference.
 static bool isRecognisedLoadSource(LoadInst *LI,
                                     const DenseSet<AllocaInst *> &gcArgsAllocas) {
     Value *ptr = LI->getPointerOperand();
@@ -140,9 +148,9 @@ static bool isRecognisedLoadSource(LoadInst *LI,
     return true;
 }
 
-// Returns whether `PTI` has at least one use and every use is an `lshr`,
-// `and`, `icmp`, `select`, `trunc` or `zext` in its own block. Nothing calls
-// it.
+/// Returns whether `PTI` has at least one use and every use is an `lshr`,
+/// `and`, `icmp`, `select`, `trunc` or `zext` in its own block. Nothing calls
+/// this function.
 static bool isTagBitTestChain(PtrToIntInst *PTI) {
     BasicBlock *BB = PTI->getParent();
     for (User *U : PTI->users()) {
@@ -157,10 +165,9 @@ static bool isTagBitTestChain(PtrToIntInst *PTI) {
     return !PTI->user_empty();
 }
 
-// Stops the process with `report_fatal_error` unless every use of `PTI` is a
-// store of it, a call to a gc-leaf, `eco_`-prefixed or intrinsic callee
-// (gc.statepoint included), an `lshr`, `and`, `icmp`, `select`, `trunc`,
-// `zext`, `or` or `xor` in its block, an `inttoptr`, or a phi.
+/// Stops the process with `report_fatal_error`, naming `F`, unless every use of
+/// `PTI` is one that `EcoPtrIntVerifyPass` lists as accepted. `F` must be the
+/// function that contains `PTI`.
 static void verifyPtrToInt(PtrToIntInst *PTI,
                             const DenseSet<AllocaInst *> &gcArgsAllocas,
                             Function &F) {
@@ -188,7 +195,8 @@ static void verifyPtrToInt(PtrToIntInst *PTI,
             // callee it wraps.
             if (callee && callee->getName().starts_with("llvm.experimental.gc.statepoint"))
                 continue;
-            // Any other intrinsic. Invokes are not calls and are rejected.
+            // Any other intrinsic. An invoke is not a `CallInst`, so it is
+            // rejected whatever it calls.
             if (callee && callee->isIntrinsic())
                 continue;
         }
@@ -209,7 +217,6 @@ static void verifyPtrToInt(PtrToIntInst *PTI,
         if (isa<PHINode>(UI))
             continue;
 
-        // A `ret` of the integer is rejected.
         std::string diagMsg;
         raw_string_ostream diagOS(diagMsg);
         diagOS << "EcoPtrIntVerify: ptrtoint ptr addrspace(1) result escapes allowed "
@@ -224,10 +231,12 @@ static void verifyPtrToInt(PtrToIntInst *PTI,
     }
 }
 
-// Stops the process with `report_fatal_error` unless the operand of `ITP` is
-// the False, True or Empty constant word, a load, a `ptrtoint`, a call or
-// invoke, an `extractvalue`, or a phi or select whose incoming values are each
-// one of the first three.
+/// Stops the process with `report_fatal_error`, naming `F`, unless the operand of
+/// `ITP` is one that `EcoPtrIntVerifyPass` lists as accepted. `F` must be the
+/// function that contains `ITP`.
+///
+/// The operand of a phi or `select` is looked at one level deep: a phi of a phi
+/// is rejected.
 static void verifyIntToPtr(IntToPtrInst *ITP,
                             const DenseSet<AllocaInst *> &gcArgsAllocas,
                             Function &F) {
@@ -316,19 +325,21 @@ PreservedAnalyses eco::EcoPtrIntVerifyPass::run(
 
 namespace {
 
-/**
- * A function pass that replaces each `extractvalue` whose field it can trace
- * to a value with that value, and deletes the `insertvalue` chains left dead.
- *
- * It exists so that no aggregate holding a `ptr addrspace(1)` reaches RS4GC.
- * SROA breaks up aggregates kept in allocas; this breaks up those built in
- * registers. InstCombine and InstSimplify would also do this, but they fold
- * operations whose result is undefined, such as `fptosi` of an infinity or a
- * NaN, and the pipeline does not want those folded. This pass creates no
- * instructions.
- */
+/// A function pass that replaces each `extractvalue` whose field it can trace
+/// to a value with that value, and deletes the `insertvalue` chains left dead.
+///
+/// It is there to keep aggregates that hold a `ptr addrspace(1)` away from
+/// RS4GC. SROA splits the aggregates kept in allocas; this pass takes apart
+/// those built in registers. It folds any aggregate, whatever its fields are.
+/// An aggregate that is also used whole, for example stored, stays, and so does
+/// one that it cannot trace.
+///
+/// InstCombine and InstSimplify would fold these chains too, but they also fold
+/// operations with an undefined result, such as `fptosi` of an infinity or a
+/// NaN, to poison, and the pipeline does not want that. This pass creates no
+/// instructions.
 struct FoldExtractValuePass : public OptionalPassInfoMixin<FoldExtractValuePass> {
-    // Returns whether the index list `a` is a prefix of `b`, or equal to it.
+    /// Returns whether the index list `a` is a prefix of `b`, or equal to it.
     static bool isPrefix(ArrayRef<unsigned> a, ArrayRef<unsigned> b) {
         if (a.size() > b.size()) return false;
         for (size_t i = 0; i < a.size(); ++i)
@@ -336,22 +347,27 @@ struct FoldExtractValuePass : public OptionalPassInfoMixin<FoldExtractValuePass>
         return true;
     }
 
-    // Returns the value at `wantIndices` in `agg`, found by walking back
-    // through its `insertvalue` chain, or null when it cannot be found.
-    // `resTy` is the type of that value.
-    //
-    // An `insertvalue` at exactly `wantIndices` gives its inserted value. One
-    // at a prefix of them writes the whole sub-aggregate that holds the field,
-    // so the walk continues inside the inserted value with the remaining
-    // indices. One inside the wanted sub-aggregate (`wantIndices` a prefix of
-    // its indices) means no single value holds it, which gives null. Any other
-    // is passed over as writing another field. At the base of the chain, an
-    // undef or poison aggregate gives an undef of `resTy`, and a
-    // `ConstantAggregateZero`, `ConstantStruct`, `ConstantArray` or
-    // `ConstantVector` is indexed into; any other constant gives null. The
-    // constant case matters because IRBuilder folds an `insertvalue` of a
-    // constant into undef into a constant aggregate, which can sit beneath the
-    // inserts that remain.
+    /// Returns the value at `wantIndices` in `agg`, found by walking back
+    /// through its `insertvalue` chain, or null if no single value is found.
+    /// `resTy` must be the type of the field. The result is an operand already in
+    /// the IR or a constant, never a new instruction.
+    ///
+    /// Each `insertvalue` on the way is one of four cases:
+    /// - Its indices equal `wantIndices`: its inserted value is the result.
+    /// - Its indices are a proper prefix of `wantIndices`: it writes the whole
+    ///   sub-aggregate that holds the field, so the walk goes on inside the
+    ///   inserted value with the remaining indices.
+    /// - `wantIndices` is a proper prefix of its indices: it writes part of the
+    ///   wanted sub-aggregate, so the result is null.
+    /// - Otherwise it writes another field and is passed over.
+    ///
+    /// At the base of the chain, an undef or poison aggregate gives an undef of
+    /// `resTy`. A `ConstantAggregateZero`, `ConstantStruct`, `ConstantArray` or
+    /// `ConstantVector` is indexed into, and any other base gives null, as does
+    /// an undef or poison found inside such a constant with indices still to
+    /// follow. A constant can be the base because IRBuilder folds an
+    /// `insertvalue` of a constant into undef to a constant aggregate, on which
+    /// later inserts are built.
     static Value *traceMatchingInsert(Value *agg, ArrayRef<unsigned> wantIndices,
                                       Type *resTy) {
         while (auto *IV = dyn_cast<InsertValueInst>(agg)) {
@@ -397,8 +413,8 @@ struct FoldExtractValuePass : public OptionalPassInfoMixin<FoldExtractValuePass>
         return nullptr;
     }
 
-    // Folds every traceable `extractvalue` in `F`, then deletes every
-    // trivially dead `insertvalue` chain in it.
+    /// Replaces each `extractvalue` in `F` that `traceMatchingInsert` can trace,
+    /// then deletes the `insertvalue` chains that nothing uses.
     PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
         bool changed = false;
         // Weak handles: deleting a dead chain below can delete an extract
@@ -418,13 +434,11 @@ struct FoldExtractValuePass : public OptionalPassInfoMixin<FoldExtractValuePass>
             if (!folded) continue;
             EV->replaceAllUsesWith(folded);
             EV->eraseFromParent();
-            // The dead chain is deleted too, so that no aggregate-typed
-            // instruction is left for RS4GC.
             RecursivelyDeleteTriviallyDeadInstructions(originalAgg);
             changed = true;
         }
 
-        // Dead chains with no extract left are deleted as well.
+        // Chains that were dead without any extract being folded.
         SmallVector<WeakTrackingVH, 16> deadChainHeads;
         for (auto &BB : F)
             for (auto &I : BB)
@@ -442,20 +456,18 @@ struct FoldExtractValuePass : public OptionalPassInfoMixin<FoldExtractValuePass>
     }
 };
 
-/**
- * A diagnostic module pass that, when `ECO_FCA_SCAN` is set, lists every
- * instruction whose result or an operand is an aggregate holding a
- * `ptr addrspace(1)`, then stops the process if it found any.
- *
- * These are the instructions the pipeline assumes RS4GC cannot handle. The
- * pass runs after the folding and before RS4GC, so what it lists survived the
- * folding, and it names the function and block.
- * With nothing found it prints `FCA-SCAN: clean`. When `ECO_FCA_SCAN` is
- * unset it does nothing.
- */
+/// A diagnostic module pass that lists on stderr each instruction whose result
+/// or operand is an aggregate holding a `ptr addrspace(1)`, with its function
+/// and block, and then stops the process if there were any.
+///
+/// Such a pointer would not be relocated by RS4GC. The pipeline runs this pass
+/// between the folding and RS4GC, so what it lists survived the folding. With
+/// nothing found it prints `FCA-SCAN: clean`. It does nothing unless the
+/// environment variable `ECO_FCA_SCAN` is set; any value turns it on, `0` and
+/// the empty string included.
 struct FcaScanPass : public OptionalPassInfoMixin<FcaScanPass> {
-    // Returns whether `T` is, or contains as a struct field or array element,
-    // `ptr addrspace(1)`. Vectors are not looked into.
+    /// Returns whether `T` is `ptr addrspace(1)`, or a struct or array that
+    /// contains one at any depth. Vectors are not looked into.
     static bool aggWithGCPtr(Type *T) {
         if (auto *PT = dyn_cast<PointerType>(T))
             return PT->getAddressSpace() == 1;
@@ -469,12 +481,13 @@ struct FcaScanPass : public OptionalPassInfoMixin<FcaScanPass> {
             return aggWithGCPtr(AT->getElementType());
         return false;
     }
-    // Returns whether `T` is a struct or array type.
+    /// Returns whether `T` is a struct or array type.
     static bool isAggregate(Type *T) {
         return isa<StructType>(T) || isa<ArrayType>(T);
     }
 
-    // Scans the defined functions of `M`, as the type comment describes.
+    /// Scans the functions defined in `M`, if `ECO_FCA_SCAN` is set, and stops the
+    /// process if it finds such an instruction.
     PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
         if (!::getenv("ECO_FCA_SCAN"))
             return PreservedAnalyses::all();
@@ -511,26 +524,27 @@ struct FcaScanPass : public OptionalPassInfoMixin<FcaScanPass> {
     }
 };
 
-/**
- * A module pass that replaces every call to a slot-cast barrier, or to the
- * raw-pointer barrier `__eco_hptr_to_raw` (an `addrspacecast` to `ptr`), with the plain
- * cast it stands for, then deletes the barrier's declaration (REP_LLVM_002).
- *
- * The barriers, named in `EcoSlotCastBarriers.h`, keep boxed-slot crossings
- * from being folded before RS4GC, so this must run after RS4GC. It runs before
- * `EcoPtrIntVerifyPass`, which therefore sees the plain casts. Each cast is
- * built where its call was, so it dominates every use the call had. A module
- * without the barrier declarations is left unchanged.
- *
- * A use of a barrier that is not a direct call, or one that survives the
- * replacement, stops the process with `report_fatal_error` in every build: a
- * barrier left in the module would be an undefined symbol at link time. For the
- * same reason it is a required pass, one the pass manager never skips.
- */
+/// A module pass that replaces each call to a barrier named in
+/// `EcoSlotCastBarriers.h` with the plain cast it stands for, then deletes the
+/// barrier's declaration.
+///
+/// It must run after RS4GC, because the barriers are what keeps those casts from
+/// being folded before it. It runs before `EcoPtrIntVerifyPass`, which therefore
+/// sees the plain casts. A module that declares no barrier is left unchanged.
+///
+/// A use of a barrier that is not a direct call instruction, or one that is left
+/// after the replacement, stops the process with `report_fatal_error` in every
+/// build, because a barrier left in the module would be an undefined symbol at
+/// link time. For the same reason this is a required pass, which LLVM's
+/// pass-skipping features should not skip.
 struct StripEcoCastBarriersPass : public RequiredPassInfoMixin<StripEcoCastBarriersPass> {
-    // Replaces the calls to the barrier named `name` in `M` with `inttoptr`
-    // to `ptr addrspace(1)` when `toPtr` is set, or `ptrtoint` to `i64`
-    // otherwise, deletes it, and returns whether it was declared.
+    /// Replaces each call to the barrier `name` in `M` with a plain cast of its
+    /// argument, deletes the barrier, and returns whether `M` declared it.
+    ///
+    /// The cast is an `addrspacecast` to `ptr` if `toRaw` is set, whatever `toPtr`
+    /// is. Otherwise it is an `inttoptr` to `ptr addrspace(1)` if `toPtr` is set,
+    /// and a `ptrtoint` to `i64` if not. A use that is not a direct call
+    /// instruction, or one that is left afterwards, stops the process.
     static bool stripOne(Module &M, StringRef name, bool toPtr, bool toRaw = false) {
         Function *barrier = M.getFunction(name);
         if (!barrier)
@@ -560,7 +574,7 @@ struct StripEcoCastBarriersPass : public RequiredPassInfoMixin<StripEcoCastBarri
         return true;
     }
 
-    // Strips the slot barriers and the raw-pointer barrier from `M`.
+    /// Strips the two slot barriers and the raw-pointer barrier from `M`.
     PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
         bool a = stripOne(M, eco::kSlotToHPtrSym, /*toPtr=*/true);
         bool b = stripOne(M, eco::kHPtrToSlotSym, /*toPtr=*/false);
@@ -572,10 +586,8 @@ struct StripEcoCastBarriersPass : public RequiredPassInfoMixin<StripEcoCastBarri
 } // namespace
 
 void eco::addEcoGCPipeline(ModulePassManager &MPM) {
-    // The pipeline assumes RS4GC cannot handle an aggregate holding a
-    // `ptr addrspace(1)`. Value-aggregate ops lower to insertvalue and
-    // extractvalue chains, so those must be scalarised first; see
-    // FoldExtractValuePass for why InstCombine and InstSimplify are not used.
+    // The lowering of Eco's SSA aggregates builds `insertvalue` and
+    // `extractvalue` chains, and RS4GC does not relocate a pointer inside one.
     {
         FunctionPassManager FPM;
         FPM.addPass(PromotePass());                         // mem2reg
@@ -587,18 +599,20 @@ void eco::addEcoGCPipeline(ModulePassManager &MPM) {
     MPM.addPass(FcaScanPass());
 
     MPM.addPass(RewriteStatepointsForGC());
-    // Bare casts restored here are safe even where a later inliner splices a
-    // body into a caller with statepoints. Calls to functions stamped
-    // gc-leaf (CGEN_072) stay plain calls that an inliner may inline, but a
-    // stamped body has no statepoint, so the inlined casts lie between the
-    // caller's statepoints, whose relocations are already explicit SSA values
-    // that no fold can bridge.
+    // The plain casts are safe even if a later inliner copies a body into a
+    // caller that has statepoints. A call that is still a plain call after
+    // RS4GC and can be inlined is to a function marked `gc-leaf-function`,
+    // whose body must have no statepoint. Its casts therefore land with no
+    // statepoint of the caller among them. Across the caller's statepoints its
+    // pointers are already separate SSA values, so a fold of the casts cannot
+    // join them.
     MPM.addPass(StripEcoCastBarriersPass());
-    // RS4GC can leave a rematerialized derived pointer unused after its statepoint (a tagged word, HEAP_086,
-    // `getelementptr base, idx << 43`, live into the statepoint but not after it), and with it the
-    // `gc.relocate` of its base. At -O0 instruction selection skips such a dead relocate, so the statepoint's
-    // lowering finishes with a relocate still pending and asserts (StatepointLoweringState::clear). Dead-code
-    // elimination removes both; statepoints have side effects and stay.
+    // RS4GC can compute a derived pointer again after a statepoint although nothing uses it there, and then the
+    // `gc.relocate` of its base is unused too. One such pointer is a heap word with a constructor index in bits
+    // 43-52, `getelementptr base, idx << 43`, that is live into the statepoint but not after it. At -O0
+    // instruction selection skips an unused relocate, and an LLVM with assertions then stops because the
+    // statepoint still has a relocate pending (`StatepointLoweringState::clear`). Dead-code elimination removes
+    // both; statepoints have side effects and stay.
     MPM.addPass(createModuleToFunctionPassAdaptor(DCEPass()));
 #ifdef ECO_LOWERING_VALIDATION
     MPM.addPass(createModuleToFunctionPassAdaptor(EcoPtrIntVerifyPass()));

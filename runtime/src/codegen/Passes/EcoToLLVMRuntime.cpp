@@ -1,15 +1,28 @@
 //===- EcoToLLVMRuntime.cpp - Runtime declarations and type converter -----===//
 //
-// Defines the `EcoTypeConverter` constructor, `EcoRuntime::getOrCreateFunc`,
-// one `getOrCreateX` member per runtime function, `materializeAllRuntimeDecls`,
-// `emitAllocWithSafepoint`, `stringGlobalName` and `utf8ToUtf16`. Their contracts are on the
-// declarations in EcoToLLVMInternal.h.
+// This file defines what EcoToLLVMInternal.h only declares of `EcoTypeConverter`
+// and `EcoRuntime`, and three of its free functions. The contracts are on the
+// declarations in that header.
 //
-// Most of the file is the `getOrCreateX` members. Each one fixes a runtime
-// symbol's LLVM signature and whether its declaration is marked gc-leaf. RS4GC
-// turns a call to a declaration that is not gc-leaf into a statepoint, so the
-// marking must be false for any function that can collect. Nothing in this
-// file adds any attribute other than gc-leaf (REP_LLVM_002).
+// Most of the file is the `getOrCreateX` members. Each writes out by hand what
+// generated code assumes of one function: its symbol, its LLVM signature and
+// whether it is marked gc-leaf. The functions of the runtime and the kernels are
+// C++ that this file does not include, so neither the C++ compiler nor the linker
+// reports a signature or a gc-leaf mark that does not fit the function.
+//
+// A wrong gc-leaf mark is the dangerous mistake. LLVM's statepoint rewriting
+// (RS4GC) does not update live heap pointers across a call to a gc-leaf function,
+// so if that function collects, the caller goes on with stale addresses. The mark
+// is the only attribute given here; `attachGcLeafPassthrough` says why some
+// others would be unsafe.
+//
+// The markers declared here, whose names begin with `__eco_`, have no function
+// behind them. The comment in each member, or above a group of them, names the
+// code that replaces the calls. That code finds a marker by its symbol, so the
+// two spellings must stay equal. Only the slot-cast barriers take theirs from
+// shared constants. Their calls are also the only ones that are replaced after
+// RS4GC. The others are replaced before it, so each is marked gc-leaf even where
+// the code that replaces it can collect.
 //
 //===----------------------------------------------------------------------===//
 
@@ -26,11 +39,13 @@ using namespace eco::detail;
 // EcoTypeConverter Implementation
 //===----------------------------------------------------------------------===//
 
+// Returns the options `EcoTypeConverter` passes to MLIR's converter: the defaults
+// for `ctx`, with the bare-pointer calling convention on.
 static LowerToLLVMOptions ecoLLVMOptions(MLIRContext *ctx) {
     LowerToLLVMOptions opts(ctx);
-    // Eco lowers no memrefs, so the bare-pointer convention changes nothing it
-    // emits. Setting it makes MLIR's call lowering skip a symbol-table lookup,
-    // per call, for the `llvm.bareptr` attribute on the callee.
+    // The convention is about memref arguments, and this lowering has none, so it
+    // changes nothing in the output. It is set because MLIR's func-to-LLVM patterns
+    // then need no symbol lookup of the callee for each call.
     opts.useBarePtrCallConv = true;
     return opts;
 }
@@ -41,7 +56,8 @@ EcoTypeConverter::EcoTypeConverter(MLIRContext *ctx)
         return LLVM::LLVMPointerType::get(ctx, /*addressSpace=*/1);
     });
 
-    // An aggregate whose element types do not all convert does not convert.
+    // Appends the converted `elements` to `out`. Returns false, with `out` partly
+    // filled, if one of them does not convert.
     auto convertElements = [this](ArrayRef<Type> elements,
                                   SmallVectorImpl<Type> &out) -> bool {
         out.reserve(elements.size());
@@ -87,10 +103,11 @@ EcoTypeConverter::EcoTypeConverter(MLIRContext *ctx)
         return LLVM::LLVMStructType::getLiteral(ctx, body);
     });
 
-    // A `!eco.span.cursor<…>` can be an `scf.while` iter_arg. SpanToLLVM lowers the
-    // span ops but does not rewrite those loop types, so the structural SCF
-    // conversion needs this entry. It must match SpanTypeConverter's lowering:
-    // `{ptr, ptr}` for a bytes or string cursor, `{i64, i64}` for array and chunk (SPAN_004).
+    // A cursor can be carried by an `scf.while`. SpanToLLVM lowers the span ops but
+    // leaves the types of such a loop, so the SCF type conversion needs this entry.
+    // It must give the same types as `SpanTypeConverter` in SpanToLLVM.cpp. An array
+    // or chunk cursor is two integers, not pointers, so a collection does not
+    // invalidate it.
     addConversion([ctx](eco::SpanCursorType type) -> Type {
         if (type.getFamily() == eco::SpanFamily::Array || type.getFamily() == eco::SpanFamily::Chunk) {
             auto i64 = IntegerType::get(ctx, 64);
@@ -126,8 +143,6 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateFunc(
     LLVM::LLVMFunctionType funcType,
     bool gcLeaf) const {
 
-    // A hit only reads the cache, which is safe while frozen.
-    // A miss while frozen would create a symbol from a parallel worker.
     if (auto func = lookupSymbol<LLVM::LLVMFuncOp>(name))
         return func;
     assert(!frozen &&
@@ -146,20 +161,29 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateFunc(
     return newFunc;
 }
 
-// Shorthands for the LLVM types in runtime signatures. Each reads the `ctx` in
-// scope where it is expanded.
-#define I64_TY IntegerType::get(ctx, 64)
-#define I32_TY IntegerType::get(ctx, 32)
-#define CHAR_TY IntegerType::get(ctx, eco::kEcoCharBits)  // Char = i32 code point
-#define I8_TY IntegerType::get(ctx, 8)
-#define I1_TY IntegerType::get(ctx, 1)
-#define F64_TY Float64Type::get(ctx)
-#define PTR_TY LLVM::LLVMPointerType::get(ctx)
-#define HPTR_TY LLVM::LLVMPointerType::get(ctx, /*addressSpace=*/1)
-#define VOID_TY LLVM::LLVMVoidType::get(ctx)
+// Shorthands for the LLVM types in runtime signatures. They are macros because each
+// reads whatever `ctx` is in scope where it is expanded, usually `EcoRuntime::ctx`.
+//
+// A heap word may be an embedded constant. A result of type `HPTR_TY` is not always a
+// heap word: a fast allocator returns null when it fails, and see
+// `getOrCreateListHeadHybrid`.
+#define I64_TY IntegerType::get(ctx, 64)              // An Int, a size or a slot's raw word, among others.
+#define I32_TY IntegerType::get(ctx, 32)              // Any i32 but a Char, such as a count, an index or a tag.
+#define CHAR_TY IntegerType::get(ctx, eco::kEcoCharBits)  // A Char: an i32 code point.
+#define I8_TY IntegerType::get(ctx, 8)                // A byte. Unused: the members that need an i8 make their own.
+#define I1_TY IntegerType::get(ctx, 1)                // An SSA Bool.
+#define F64_TY Float64Type::get(ctx)                  // A Float.
+#define PTR_TY LLVM::LLVMPointerType::get(ctx)        // A plain pointer, which RS4GC does not track.
+#define HPTR_TY LLVM::LLVMPointerType::get(ctx, /*addressSpace=*/1)  // A heap word, which RS4GC tracks.
+#define VOID_TY LLVM::LLVMVoidType::get(ctx)          // No result.
 
 //===----------------------------------------------------------------------===//
 // Allocation Functions
+//
+// In the signatures below `hptr` is `HPTR_TY` and `ptr` is `PTR_TY`. An argument
+// whose name contains `unboxed`, and the `bitmap` of `eco_set_unboxed`, holds
+// 2-bit slot kinds, not one bit per field; `head_unboxed` is the kind of a list
+// cell's head.
 //===----------------------------------------------------------------------===//
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateAllocInt(OpBuilder &builder) const {
@@ -233,13 +257,13 @@ EcoRuntime::getOrCreateAllocStringLiteralUtf8(OpBuilder &builder) const {
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateAllocClosure(OpBuilder &builder) const {
-    // eco_alloc_closure(func_ptr: ptr, arity: i32) -> hptr
+    // eco_alloc_closure(func_ptr: ptr, num_captures: i32) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {PTR_TY, I32_TY});
     return getOrCreateFunc(builder, "eco_alloc_closure", funcTy);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateAllocClosureK(OpBuilder &builder) const {
-    // eco_alloc_closure_k(func_ptr: ptr, arity: i32, result_kind: i8) -> hptr
+    // eco_alloc_closure_k(func_ptr: ptr, num_captures: i32, result_kind: i8) -> hptr
     auto i8Ty = IntegerType::get(builder.getContext(), 8);
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {PTR_TY, I32_TY, i8Ty});
     return getOrCreateFunc(builder, "eco_alloc_closure_k", funcTy);
@@ -385,13 +409,11 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateAllocClosureGroupL(OpBuilder &builder) c
 //===----------------------------------------------------------------------===//
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateAllocRegionFast(OpBuilder &builder) const {
-    // eco_gc_alloc_region_fast(total: i64) -> ptr (nullptr on failure)
     auto funcTy = LLVM::LLVMFunctionType::get(PTR_TY, {I64_TY});
     return getOrCreateFunc(builder, "eco_gc_alloc_region_fast", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateAllocRegionSlow(OpBuilder &builder) const {
-    // eco_gc_alloc_region_slow(total: i64) -> ptr
     auto funcTy = LLVM::LLVMFunctionType::get(PTR_TY, {I64_TY});
     return getOrCreateFunc(builder, "eco_gc_alloc_region_slow", funcTy);
 }
@@ -401,37 +423,37 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateAllocRegionSlow(OpBuilder &builder) cons
 //===----------------------------------------------------------------------===//
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateInitConsAt(OpBuilder &builder) const {
-    // eco_init_cons_at(ptr, head: i64, tail: hptr, head_unboxed: i32) -> hptr
+    // eco_init_cons_at(ptr: ptr, head: i64, tail: hptr, head_unboxed: i32) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {PTR_TY, I64_TY, HPTR_TY, I32_TY});
     return getOrCreateFunc(builder, "eco_init_cons_at", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateInitTuple2At(OpBuilder &builder) const {
-    // eco_init_tuple2_at(ptr, a: i64, b: i64, unboxed: i32) -> hptr
+    // eco_init_tuple2_at(ptr: ptr, a: i64, b: i64, unboxed_mask: i32) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {PTR_TY, I64_TY, I64_TY, I32_TY});
     return getOrCreateFunc(builder, "eco_init_tuple2_at", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateInitTuple3At(OpBuilder &builder) const {
-    // eco_init_tuple3_at(ptr, a: i64, b: i64, c: i64, unboxed: i32) -> hptr
+    // eco_init_tuple3_at(ptr: ptr, a: i64, b: i64, c: i64, unboxed_mask: i32) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {PTR_TY, I64_TY, I64_TY, I64_TY, I32_TY});
     return getOrCreateFunc(builder, "eco_init_tuple3_at", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateInitRecordAt(OpBuilder &builder) const {
-    // eco_init_record_at(ptr, field_count: i32, unboxed_bitmap: i64) -> hptr
+    // eco_init_record_at(ptr: ptr, field_count: i32, unboxed_bitmap: i64) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {PTR_TY, I32_TY, I64_TY});
     return getOrCreateFunc(builder, "eco_init_record_at", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateInitCustomAt(OpBuilder &builder) const {
-    // eco_init_custom_at(ptr, ctor_id: i32, field_count: i32) -> hptr
+    // eco_init_custom_at(ptr: ptr, ctor_id: i32, field_count: i32) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {PTR_TY, I32_TY, I32_TY});
     return getOrCreateFunc(builder, "eco_init_custom_at", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateInitStringAt(OpBuilder &builder) const {
-    // eco_init_string_at(ptr, length: i32) -> hptr
+    // eco_init_string_at(ptr: ptr, length: i32) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {PTR_TY, I32_TY});
     return getOrCreateFunc(builder, "eco_init_string_at", funcTy, /*gcLeaf=*/true);
 }
@@ -441,43 +463,43 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateInitStringAt(OpBuilder &builder) const {
 //===----------------------------------------------------------------------===//
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStoreField(OpBuilder &builder) const {
-    // eco_store_field(obj_hptr: hptr, index: i32, value: hptr) -> void
+    // eco_store_field(obj: hptr, index: i32, value: hptr) -> void
     auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {HPTR_TY, I32_TY, HPTR_TY});
     return getOrCreateFunc(builder, "eco_store_field", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStoreFieldI64(OpBuilder &builder) const {
-    // eco_store_field_i64(obj_hptr: hptr, index: i32, value: i64) -> void
+    // eco_store_field_i64(obj: hptr, index: i32, value: i64) -> void
     auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {HPTR_TY, I32_TY, I64_TY});
     return getOrCreateFunc(builder, "eco_store_field_i64", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStoreFieldF64(OpBuilder &builder) const {
-    // eco_store_field_f64(obj_hptr: hptr, index: i32, value: f64) -> void
+    // eco_store_field_f64(obj: hptr, index: i32, value: f64) -> void
     auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {HPTR_TY, I32_TY, F64_TY});
     return getOrCreateFunc(builder, "eco_store_field_f64", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStoreRecordField(OpBuilder &builder) const {
-    // eco_store_record_field(record_hptr: hptr, index: i32, value: hptr) -> void
+    // eco_store_record_field(record: hptr, index: i32, value: hptr) -> void
     auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {HPTR_TY, I32_TY, HPTR_TY});
     return getOrCreateFunc(builder, "eco_store_record_field", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStoreRecordFieldI64(OpBuilder &builder) const {
-    // eco_store_record_field_i64(record_hptr: hptr, index: i32, value: i64) -> void
+    // eco_store_record_field_i64(record: hptr, index: i32, value: i64) -> void
     auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {HPTR_TY, I32_TY, I64_TY});
     return getOrCreateFunc(builder, "eco_store_record_field_i64", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStoreRecordFieldF64(OpBuilder &builder) const {
-    // eco_store_record_field_f64(record_hptr: hptr, index: i32, value: f64) -> void
+    // eco_store_record_field_f64(record: hptr, index: i32, value: f64) -> void
     auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {HPTR_TY, I32_TY, F64_TY});
     return getOrCreateFunc(builder, "eco_store_record_field_f64", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateSetUnboxed(OpBuilder &builder) const {
-    // eco_set_unboxed(obj_hptr: hptr, bitmap: i64) -> void
+    // eco_set_unboxed(obj: hptr, bitmap: i64) -> void
     auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {HPTR_TY, I64_TY});
     return getOrCreateFunc(builder, "eco_set_unboxed", funcTy, /*gcLeaf=*/true);
 }
@@ -541,13 +563,13 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateStoreConsTail(OpBuilder &builder) const 
 //===----------------------------------------------------------------------===//
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreatePapExtendL(OpBuilder &builder) const {
-    // eco_pap_extend_l(closure: hptr, args: ptr, num_args: i32, layout: ptr) -> hptr
+    // eco_pap_extend_l(closure: hptr, args: ptr, num_newargs: i32, layout: ptr) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY, PTR_TY, I32_TY, PTR_TY});
     return getOrCreateFunc(builder, "eco_pap_extend_l", funcTy);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateClosureCallSaturated(OpBuilder &builder) const {
-    // eco_closure_call_saturated(closure_hptr: hptr, new_args: ptr, num_newargs: i32, layout: ptr) -> hptr
+    // eco_closure_call_saturated(closure: hptr, new_args: ptr, num_newargs: i32, layout: ptr) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY, PTR_TY, I32_TY, PTR_TY});
     return getOrCreateFunc(builder, "eco_closure_call_saturated", funcTy);
 }
@@ -564,19 +586,19 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateClosureCallSaturatedEval(OpBuilder &buil
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateApplyClosure(OpBuilder &builder) const {
-    // eco_apply_closure(closure_hptr: hptr, args: ptr, num_args: i32) -> hptr
+    // eco_apply_closure(closure: hptr, args: ptr, num_args: i32) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY, PTR_TY, I32_TY});
     return getOrCreateFunc(builder, "eco_apply_closure", funcTy);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateApplyClosureTyped(OpBuilder &builder) const {
-    // eco_apply_closure_typed(closure_hptr: hptr, typed_args: ptr, num_args: i32, args_layout: ptr) -> hptr
+    // eco_apply_closure_typed(closure: hptr, typed_args: ptr, num_args: i32, args_layout: ptr) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY, PTR_TY, I32_TY, PTR_TY});
     return getOrCreateFunc(builder, "eco_apply_closure_typed", funcTy);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateApplyClosureEval(OpBuilder &builder) const {
-    // eco_apply_closure_eval(closure_hptr: hptr, typed_args: ptr, num_args: i32,
+    // eco_apply_closure_eval(closure: hptr, typed_args: ptr, num_args: i32,
     //                        args_layout: ptr, result_slot: ptr, desired_kind: i8) -> void
     auto *ctx = builder.getContext();
     auto i8Ty = IntegerType::get(ctx, 8);
@@ -592,68 +614,61 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateApplyClosureEval(OpBuilder &builder) con
 //===----------------------------------------------------------------------===//
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateResolveHPtr(OpBuilder &builder) const {
-    // eco_resolve_hptr(hptr: hptr) -> ptr
     auto funcTy = LLVM::LLVMFunctionType::get(PTR_TY, {HPTR_TY});
     return getOrCreateFunc(builder, "eco_resolve_hptr", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateResolveFwdMarker(OpBuilder &builder) const {
     auto *ctx = builder.getContext();
-    // __eco_resolve_fwd(ptr as1) -> ptr as1. Declaration only: EcoBackend's
-    // expandInlineDerefs replaces every call before RS4GC.
+    // Replaced by `expandInlineDerefs` in EcoBackend.cpp.
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY});
     return getOrCreateFunc(builder, "__eco_resolve_fwd", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateFollowForward(OpBuilder &builder) const {
     auto *ctx = builder.getContext();
-    // eco_follow_forward(ptr as1) -> ptr as1
+    // The C++ function returns `void *`. The result is declared `hptr` so that RS4GC
+    // tracks it.
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY});
     return getOrCreateFunc(builder, "eco_follow_forward", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateGetTag(OpBuilder &builder) const {
-    // eco_get_tag(value: hptr) -> i32
     auto funcTy = LLVM::LLVMFunctionType::get(I32_TY, {HPTR_TY});
     return getOrCreateFunc(builder, "eco_get_tag", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateAllocInlineMarker(OpBuilder &builder) const {
-    // __eco_alloc_inline(size: i64) -> ptr as1. Declaration only: EcoBackend's
-    // expandInlineAllocs replaces every call with a bump-pointer allocation,
-    // and fails on a size it cannot expand.
+    // Replaced by `expandInlineAllocs` in EcoBackend.cpp, which stops the process
+    // unless the size is a constant multiple of 8 from 8 to 4096.
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {I64_TY});
     return getOrCreateFunc(builder, "__eco_alloc_inline", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateGetTagInlineMarker(OpBuilder &builder) const {
-    // __eco_get_tag_inline(hptr) -> i32 constructor tag. Declaration only:
-    // EcoBackend's expandGetTagMarkers replaces every call with inline code.
+    // Replaced by `expandGetTagMarkers` in EcoBackend.cpp.
     auto funcTy = LLVM::LLVMFunctionType::get(I32_TY, {HPTR_TY});
     return getOrCreateFunc(builder, "__eco_get_tag_inline", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateConsHeadI64(OpBuilder &builder) const {
-    // eco_cons_head_i64(cons: hptr) -> i64
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY});
     return getOrCreateFunc(builder, "eco_cons_head_i64", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateConsHeadF64(OpBuilder &builder) const {
-    // eco_cons_head_f64(cons: hptr) -> f64
     auto f64Ty = Float64Type::get(ctx);
     auto funcTy = LLVM::LLVMFunctionType::get(f64Ty, {HPTR_TY});
     return getOrCreateFunc(builder, "eco_cons_head_f64", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateConsHeadChar(OpBuilder &builder) const {
-    // eco_cons_head_char(cons: hptr) -> i32
     auto funcTy = LLVM::LLVMFunctionType::get(CHAR_TY, {HPTR_TY});
     return getOrCreateFunc(builder, "eco_cons_head_char", funcTy, /*gcLeaf=*/true);
 }
 
-// The chunked-list projection markers are declarations only: EcoBackend's
-// expandListProjMarkers replaces each call with inline code.
+// The two chunked-list projection markers are replaced by `expandListProjMarkers`
+// in EcoBackend.cpp.
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateListHeadInlineMarker(OpBuilder &builder) const {
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY});
     return getOrCreateFunc(builder, "__eco_list_head_inline", funcTy, /*gcLeaf=*/true);
@@ -665,18 +680,18 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateListTailInlineMarker(OpBuilder &builder)
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateListHeadHybrid(OpBuilder &builder) const {
-    // eco_list_head_hybrid(list: hptr) -> hptr (raw slot bits)
+    // The result is the head's slot word as it is, so for a list of Ints, Floats or
+    // Chars the `hptr` holds a raw primitive, not a pointer.
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY});
     return getOrCreateFunc(builder, "eco_list_head_hybrid", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateListTailHybrid(OpBuilder &builder) const {
-    // eco_list_tail_hybrid(list: hptr) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY});
     return getOrCreateFunc(builder, "eco_list_tail_hybrid", funcTy, /*gcLeaf=*/false);
 }
 
-// Tuple2 unboxed-primitive field accessors.
+// These read a Tuple2 field that is stored unboxed.
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateTuple2Get0I64(OpBuilder &builder) const {
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY});
     return getOrCreateFunc(builder, "eco_tuple2_get0_i64", funcTy, /*gcLeaf=*/true);
@@ -707,7 +722,7 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateTuple2Get1Char(OpBuilder &builder) const
     return getOrCreateFunc(builder, "eco_tuple2_get1_char", funcTy, /*gcLeaf=*/true);
 }
 
-// Tuple3 unboxed-primitive field accessors.
+// These read a Tuple3 field that is stored unboxed.
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateTuple3Get0I64(OpBuilder &builder) const {
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY});
     return getOrCreateFunc(builder, "eco_tuple3_get0_i64", funcTy, /*gcLeaf=*/true);
@@ -753,7 +768,7 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateTuple3Get2Char(OpBuilder &builder) const
     return getOrCreateFunc(builder, "eco_tuple3_get2_char", funcTy, /*gcLeaf=*/true);
 }
 
-// Record unboxed-primitive field accessors.
+// These read a Record field that is stored unboxed.
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateRecordGetI64(OpBuilder &builder) const {
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY, I32_TY});
     return getOrCreateFunc(builder, "eco_record_get_i64", funcTy, /*gcLeaf=*/true);
@@ -769,7 +784,7 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateRecordGetChar(OpBuilder &builder) const 
     return getOrCreateFunc(builder, "eco_record_get_char", funcTy, /*gcLeaf=*/true);
 }
 
-// Custom unboxed-primitive field accessors.
+// These read a Custom field that is stored unboxed.
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateCustomGetI64(OpBuilder &builder) const {
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY, I32_TY});
     return getOrCreateFunc(builder, "eco_custom_get_i64", funcTy, /*gcLeaf=*/true);
@@ -785,8 +800,7 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateCustomGetChar(OpBuilder &builder) const 
     return getOrCreateFunc(builder, "eco_custom_get_char", funcTy, /*gcLeaf=*/true);
 }
 
-// Array unboxed-primitive element accessors. Index is i64 to mirror the
-// i64 index operand of eco.span.load.
+// These read an Array element that is stored unboxed.
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateArrayGetI64(OpBuilder &builder) const {
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY, I64_TY});
     return getOrCreateFunc(builder, "eco_array_get_i64", funcTy, /*gcLeaf=*/true);
@@ -803,13 +817,11 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateArrayGetChar(OpBuilder &builder) const {
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateCrash(OpBuilder &builder) const {
-    // eco_crash(message_val: hptr) -> void
     auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {HPTR_TY});
     return getOrCreateFunc(builder, "eco_crash", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateGcAddRoot(OpBuilder &builder) const {
-    // eco_gc_add_root(ptr: ptr) -> void
     auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {PTR_TY});
     return getOrCreateFunc(builder, "eco_gc_add_root", funcTy, /*gcLeaf=*/true);
 }
@@ -829,13 +841,18 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateGcRestoreStackRangePoint(OpBuilder &buil
     return getOrCreateFunc(builder, "eco_gc_restore_stack_range_point", funcTy, /*gcLeaf=*/true);
 }
 
-// The saturated-call markers are expanded by EcoBackend's expandSatMarkers, in
-// LLVM IR, into a fast path and the generic slow path. They are markers rather
-// than branches emitted here because the call can sit in a single-block `scf`
-// region, where this conversion cannot create blocks. Both are variadic so that
-// one declaration covers every call shape:
-//   __eco_sat_begin(cloResolved: ptr as1, N, KC, RC, satByteOff: i64, ...newargs)
+// The saturated-call markers are replaced, or just removed, by `expandSatMarkers` in
+// EcoBackend.cpp. They are markers rather than branches emitted here because the call
+// can sit in a single-block `scf` region, where this conversion cannot create blocks.
+// Both are variadic so that one declaration covers every call shape:
+//   __eco_sat_begin(closure: hptr, N, KC, RC, satByteOff: i64, ...newargs) -> ptr
 //   __eco_sat_end(tok: ptr, slowResult: <R>)
+// `closure` has been through `__eco_resolve_fwd`. N is the number of new arguments,
+// KC their packed slot kinds, RC the result's kind, and `satByteOff` the offset in
+// the closure's evaluator descriptor of its entry for N arguments. `tok` is the
+// result of the matching begin marker. `slowResult` is the closure call's result as
+// the code between the markers produces it: either the value the call returned or one
+// loaded from the stack slot the call wrote it to. <R> is its type.
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateSatBeginMarker(OpBuilder &builder) const {
     auto funcTy = LLVM::LLVMFunctionType::get(
         PTR_TY, {HPTR_TY, I64_TY, I64_TY, I64_TY, I64_TY}, /*isVarArg=*/true);
@@ -849,13 +866,12 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateSatEndMarker(OpBuilder &builder) const {
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateRegisterTypeGraph(OpBuilder &builder) const {
-    // eco_register_type_graph(graph: ptr) -> void
     auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {PTR_TY});
     return getOrCreateFunc(builder, "eco_register_type_graph", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateRegisterTypeDescs(OpBuilder &builder) const {
-    // eco_register_type_descs(roots: ptr, n: i32) -> void (TypeDesc.hpp, HEAP_109)
+    // eco_register_type_descs(roots: ptr, n: i32) -> void
     auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {PTR_TY, I32_TY});
     return getOrCreateFunc(builder, "eco_register_type_descs", funcTy, /*gcLeaf=*/true);
 }
@@ -884,22 +900,19 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateGencallStats(OpBuilder &builder) const {
     return getOrCreateFunc(builder, "eco_gencall_stats", funcTy, /*gcLeaf=*/true);
 }
 
-// The slot-cast barriers are declarations only: StripEcoCastBarriers turns
-// every call back into a bare inttoptr or ptrtoint after RS4GC.
+// The slot-cast barriers outlive the other markers: `StripEcoCastBarriersPass` in
+// EcoPtrIntVerify.cpp turns their calls into plain casts after RS4GC.
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateSlotToHPtr(OpBuilder &builder) const {
-    // __eco_slot_to_hptr(slot_word: i64) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {I64_TY});
     return getOrCreateFunc(builder, kSlotToHPtrSym, funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateHPtrToSlot(OpBuilder &builder) const {
-    // __eco_hptr_to_slot(v: hptr) -> i64 slot word
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY});
     return getOrCreateFunc(builder, kHPtrToSlotSym, funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateIntPow(OpBuilder &builder) const {
-    // eco_int_pow(base: i64, exp: i64) -> i64
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {I64_TY, I64_TY});
     return getOrCreateFunc(builder, "eco_int_pow", funcTy, /*gcLeaf=*/true);
 }
@@ -940,22 +953,18 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateHashWalk(OpBuilder &builder) const {
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateUtilsEqual(OpBuilder &builder) const {
-    // Elm_Kernel_Utils_equal(a: hptr, b: hptr) -> hptr (boxed Bool).
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY, HPTR_TY});
     return getOrCreateFunc(builder, "Elm_Kernel_Utils_equal", funcTy,
                            /*gcLeaf=*/kernelGcLeafEnabled());
 }
 
-// __eco_value_eq(a: hptr, b: hptr) -> i1 is a declaration only: EcoBackend's
-// expandValueEqFastPath, which spells the same name, replaces every call. The
-// two names must stay equal.
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateValueEqMarker(OpBuilder &builder) const {
+    // Replaced by `expandValueEqFastPath` in EcoBackend.cpp.
     auto funcTy = LLVM::LLVMFunctionType::get(I1_TY, {HPTR_TY, HPTR_TY});
     return getOrCreateFunc(builder, "__eco_value_eq", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateGetOrderLT(OpBuilder &builder) const {
-    // Eco_Runtime_getOrderLT() -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {});
     return getOrCreateFunc(builder, "Eco_Runtime_getOrderLT", funcTy, /*gcLeaf=*/true);
 }
@@ -971,63 +980,53 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateGetOrderGT(OpBuilder &builder) const {
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateOrderFromSign(OpBuilder &builder) const {
-    // eco_order_from_sign(sign: i64) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {I64_TY});
     return getOrCreateFunc(builder, "eco_order_from_sign", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringCmp3(OpBuilder &builder) const {
-    // eco_string_cmp3(a: hptr, b: hptr) -> i64
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY, HPTR_TY});
     return getOrCreateFunc(builder, "eco_string_cmp3", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringEq(OpBuilder &builder) const {
-    // eco_string_eq(a: hptr, b: hptr) -> i64
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY, HPTR_TY});
     return getOrCreateFunc(builder, "eco_string_eq", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringCmpOrder(OpBuilder &builder) const {
-    // eco_string_cmp_order(a: hptr, b: hptr) -> hptr (Order singleton)
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY, HPTR_TY});
     return getOrCreateFunc(builder, "eco_string_cmp_order", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringLenInlineMarker(OpBuilder &b) const {
-    // __eco_string_len_inline(ptr as1) -> i64. Declaration only: EcoBackend's
-    // expandStringLenMarkers replaces every call with inline code.
+    // Replaced by `expandStringLenMarkers` in EcoBackend.cpp.
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY});
     return getOrCreateFunc(b, "__eco_string_len_inline", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateHashedHashInlineMarker(OpBuilder &b) const {
-    // __eco_hashed_hash_inline(ptr as1) -> i32. Declaration only: EcoBackend's
-    // expandHashedHashMarkers replaces every call with inline code.
+    // Replaced by `expandHashedHashMarkers` in EcoBackend.cpp.
     auto funcTy = LLVM::LLVMFunctionType::get(I32_TY, {HPTR_TY});
     return getOrCreateFunc(b, "__eco_hashed_hash_inline", funcTy, /*gcLeaf=*/true);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringLength(OpBuilder &b) const {
-    // Elm_Kernel_String_length(str: hptr) -> i64
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY});
     return getOrCreateFunc(b, "Elm_Kernel_String_length", funcTy);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringAppend(OpBuilder &builder) const {
-    // eco_string_append(a: hptr, b: hptr) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY, HPTR_TY});
     return getOrCreateFunc(builder, "eco_string_append", funcTy);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateListAppend(OpBuilder &builder) const {
-    // eco_list_append(a: hptr, b: hptr) -> hptr
     auto funcTy = LLVM::LLVMFunctionType::get(HPTR_TY, {HPTR_TY, HPTR_TY});
     return getOrCreateFunc(builder, "eco_list_append", funcTy);
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateUtilsCmp3(OpBuilder &builder) const {
-    // Elm_Kernel_Utils_cmp3(a: hptr, b: hptr) -> i64
     auto funcTy = LLVM::LLVMFunctionType::get(I64_TY, {HPTR_TY, HPTR_TY});
     return getOrCreateFunc(builder, "Elm_Kernel_Utils_cmp3", funcTy);
 }
@@ -1051,7 +1050,7 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateStringFromDouble(OpBuilder &builder) con
 //===----------------------------------------------------------------------===//
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateDbgPrint(OpBuilder &builder) const {
-    // eco_dbg_print(values: ptr, count: i32) -> void
+    // eco_dbg_print(args: ptr, num_args: i32) -> void
     auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {PTR_TY, I32_TY});
     return getOrCreateFunc(builder, "eco_dbg_print", funcTy, /*gcLeaf=*/true);
 }
@@ -1158,33 +1157,26 @@ std::vector<uint16_t> eco::detail::utf8ToUtf16(StringRef utf8) {
         unsigned char c = *ptr++;
 
         if ((c & 0x80) == 0) {
-            // Single-byte ASCII character.
             codepoint = c;
         } else if ((c & 0xE0) == 0xC0) {
-            // 2-byte UTF-8 sequence.
             codepoint = (c & 0x1F) << 6;
             if (ptr < end) codepoint |= (*ptr++ & 0x3F);
         } else if ((c & 0xF0) == 0xE0) {
-            // 3-byte UTF-8 sequence.
             codepoint = (c & 0x0F) << 12;
             if (ptr < end) codepoint |= (*ptr++ & 0x3F) << 6;
             if (ptr < end) codepoint |= (*ptr++ & 0x3F);
         } else if ((c & 0xF8) == 0xF0) {
-            // 4-byte UTF-8 sequence (requires surrogate pair in UTF-16).
             codepoint = (c & 0x07) << 18;
             if (ptr < end) codepoint |= (*ptr++ & 0x3F) << 12;
             if (ptr < end) codepoint |= (*ptr++ & 0x3F) << 6;
             if (ptr < end) codepoint |= (*ptr++ & 0x3F);
         } else {
-            // Invalid UTF-8 sequence, use Unicode replacement character.
             codepoint = 0xFFFD;
         }
 
-        // Encode codepoint as UTF-16.
         if (codepoint <= 0xFFFF) {
             result.push_back(static_cast<uint16_t>(codepoint));
         } else {
-            // Encode as UTF-16 surrogate pair.
             codepoint -= 0x10000;
             result.push_back(static_cast<uint16_t>(0xD800 + (codepoint >> 10)));
             result.push_back(static_cast<uint16_t>(0xDC00 + (codepoint & 0x3FF)));
@@ -1194,7 +1186,10 @@ std::vector<uint16_t> eco::detail::utf8ToUtf16(StringRef utf8) {
     return result;
 }
 
-// A `getOrCreateX` member added to EcoToLLVMInternal.h must also be called here.
+// Every `getOrCreateX` member must be called here, and nothing checks that. If one is
+// missing and the module does not already declare its function, a pattern that asks
+// for it while the object is frozen fails an assertion or, in a build without
+// assertions, changes the module while other threads may be reading it.
 void EcoRuntime::materializeAllRuntimeDecls(OpBuilder &b) const {
     getOrCreateAllocInt(b); getOrCreateAllocFloat(b); getOrCreateAllocChar(b);
     getOrCreateAllocCons(b); getOrCreateAllocTuple2(b); getOrCreateAllocTuple3(b);

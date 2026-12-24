@@ -1,17 +1,18 @@
 //===- eco_native_stub.cpp - Weak stubs for EcoNativeAPI ------------------===//
 //
-// A program built on `EcoEntryStatic` or `EcoEmbedStatic` may call the four
-// functions `EcoNativeAPI.h` declares without linking the MLIR/LLVM driver
-// that implements them, and this file is what makes such a program link. It
-// is compiled into both of those libraries, and into the JIT hosts (`ecoc`,
-// `test`, `stress-test`, `eco-run`), whose symbol table pulls in the kernel
-// that calls them.
+// The kernel functions behind the Elm module `Eco.NativeDriver` call the four
+// functions that `EcoNativeAPI.h` declares, and the working definitions are in
+// libraries built on MLIR and LLVM. This file lets a program that contains the
+// kernel functions link without those libraries: it defines all four functions
+// as stand-ins that do none of the work and return -1.
 //
-// It defines all four as weak symbols that do nothing and return -1,
-// meaning that no lowering is available. When `EcoNativeDriverStatic` (the
-// two native functions and `eco_native_run_jit`) or `EcoJvmDriverStatic`
-// (`eco_jvm_lower_to_jar`) is also linked, the linker takes its strong
-// definitions instead and these are unused. The contracts are on the declarations in `EcoNativeAPI.h`.
+// The stand-ins are weak symbols, so the linker accepts a working definition of
+// the same function beside them and uses that one. This happens only if the
+// object file holding the working definition is part of the link. `EcoNativeAPI.h`
+// says why naming its library is not always enough.
+//
+// This file does not include `EcoNativeAPI.h`. Its signatures are kept the same
+// as the header's by hand, and with C linkage a mismatch still links.
 //
 //===----------------------------------------------------------------------===//
 
@@ -20,7 +21,6 @@
 
 extern "C" {
 
-// Returns -1 without reading its arguments.
 __attribute__((weak)) int eco_native_lower_and_link(const char * /*mlirPath*/,
                                                      const char * /*outputPath*/,
                                                      const char * /*rootModule*/,
@@ -30,14 +30,11 @@ __attribute__((weak)) int eco_native_lower_and_link(const char * /*mlirPath*/,
     return -1;
 }
 
-// Returns -1 without reading its arguments.
 __attribute__((weak)) int eco_native_lower_and_link_bytes(
     const char * /*bytes*/, size_t /*len*/, const char * /*outputPath*/) {
     return -1;
 }
 
-// Returns -1 without reading its arguments; writes nothing to `errBuf`, so the
-// caller gives its own message.
 __attribute__((weak)) int eco_native_run_jit(
     const char * /*mlirPath*/, const char * /*programName*/, const char * /*cacheDir*/,
     int /*optLevel*/, const char *const * /*guestArgs*/, size_t /*guestArgCount*/,
@@ -45,9 +42,9 @@ __attribute__((weak)) int eco_native_run_jit(
     return -1;
 }
 
-// Returns -1, writing into `errBuf` (truncated to fit, when it has room) that this binary was built
-// without the JVM backend: the strong definition (EcoJvmNativeAPI.cpp) is linked only when
-// ECO_JVM_BACKEND is on (the `native` and `release` presets turn it off).
+// The only stand-in that explains itself in `errBuf`. The text names one cause, a build with the CMake option
+// `ECO_JVM_BACKEND` off, but nothing here checks it: a program linked without the working definition for any other
+// reason gives the same text.
 __attribute__((weak)) int eco_jvm_lower_to_jar(const char * /*mlirPath*/,
                                                const char * /*jarPath*/,
                                                const char * /*runtimeJar*/,

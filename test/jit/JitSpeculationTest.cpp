@@ -1,8 +1,44 @@
-// Speculative lowering (plans/eco-run-jit-06-speculative-lowering.md, steps 2, 4 and 6):
-// JitSpec/*. Each case that loads a program runs it in a forked child (ForkedChild.hpp): one
-// engine per process. Most cases use test/jit/many_units_2000.mlir (gen_many_units.py): 2,000
-// one-function units reached through a table, of which main calls 50 and returns 1667225.
-// See JitTests.hpp.
+// The lazy JIT lowers part of a program ahead of its first call, on other threads. This is speculation, and it must
+// never show in what the program does. A mistake in it could give a wrong result, lower a unit twice, hang the exit, or
+// end a run because of code that the run never needed. These tests look for such mistakes.
+//
+// The JIT works on units, normally of one or more functions. The first of them is the unit's head. Lowering a unit
+// makes its object, and publishing it links the object. A unit lowered ahead is held, unlinked, until its first call.
+// A first call that finds the unit still being lowered joins that job, which means that it waits for it. The policy
+// `Plan` lowers units ahead in the order of the unit plan, and `Refs` lowers what other units refer to.
+// `EcoSpeculation.h` and `EcoUnitScheduler.h` have the full rules.
+//
+// The fixtures are MLIR programs. Nine tests use `many_units_2000.mlir`: 2,000 functions, each a unit of its own, which
+// `main` reaches through a table. `main` calls 50 of them and returns 1667225. The other programs are defined below.
+// Every test but `CgroupMemory` runs in a forked child. Those that load a program need one, because a process can have
+// only one started engine, and some tests end the process. Several tests read the unit log, CSV files in which the
+// engine records what it did.
+//
+// What the tests check:
+//
+// - `CancelStopsLowering`: a cancelled lowering gives `LoweringCancelled`, and one that ends all the same gives the
+//   object of an undisturbed lowering.
+// - `HeldHit`, `Joined`: first calls use held units, and join a running job.
+// - `Budget`, `Priority`, `Off`: the limit on held bytes, the nice value of the threads, and the settings that turn
+//   speculation off.
+// - `ExitCancels`: `finishForExit` accounts for every speculative job that began.
+// - `SameBytes`: `produceHeld` gives the same objects as lowering a unit without a cancel flag.
+// - `FailureUncalled`, `FatalParks`: a failed job, and an LLVM fatal error inside the backend, for a unit that is never
+//   called, leave the program's result as it should be.
+// - `FatalOnDemandEnds125`, `FatalBackendOnDemandEnds125`, `FatalBeforeBackendEnds125`: the fatal errors that do end
+//   the run, with status 125 and a message.
+// - `CgroupMemory`: `cgroupMemoryHeadroom` on a made-up tree of files.
+// - `Seeds`: units given to `seedSpeculation` get the first speculative jobs, in order.
+// - `RefsGraph`, `RefsWrappersGraph`, `RefsDeepGraph`, `RefsDeepEdgeKinds`: the lists of references between units.
+// - `RefsRun`: the result of a run under `Refs`, its count of first calls, and that no unit is lowered twice.
+// - `RefsWrappersRun`, `RefsDeepRun`: some units that a run under `Refs` must, or must not, begin to lower ahead.
+//
+// The tests that wait for speculation do not skip themselves where there is none. They fail on a machine with one CPU,
+// where the JIT is not lazy (`lazyUnsupportedReason`), and where too little memory is free for a speculative job to
+// start. On Windows only `CgroupMemory` is registered, and on macOS the test program leaves the suite out.
+//
+// Among what is not tested: the reach and the quiet window as limits, the limit on free memory, a first call that joins
+// a job which then fails without a fatal error, and speculation together with tiering or with a cache.
 
 #include "JitTests.hpp"
 
@@ -47,8 +83,10 @@ using namespace std::chrono_literals;
 using eco::jit::LowerReason;
 using eco::jit::SpeculatePolicy;
 
+/// The value that `main` of `many_units_2000.mlir` returns.
 constexpr int64_t kManyUnitsResult = 1667225;
 
+/// Returns the contents of the file `path`, or an empty string if it cannot be opened.
 std::string readFile(const std::string &path) {
     std::ifstream in(path);
     std::stringstream ss;
@@ -56,13 +94,16 @@ std::string readFile(const std::string &path) {
     return ss.str();
 }
 
+/// Returns the text of `many_units_2000.mlir`, read once. The reference is valid until the process exits.
 const std::string &manyUnits() {
     static const std::string text = readFile(std::string(REPO_ROOT) + "/test/jit/many_units_2000.mlir");
     return text;
 }
 
-// main reads @flag (0) with a volatile load and calls @bad, whose inline assembly is not an
-// instruction, only if it is not zero: @bad is kept by reachability, speculated, and never run.
+/// A program with a function, `@bad`, that cannot be lowered, because its inline assembly is not an instruction.
+///
+/// `main` calls `@bad` only if `@flag` is not zero, and `@flag` is 0, so it returns 11 without the call. The load of
+/// `@flag` is volatile, so the compiler cannot drop the call.
 const char *kFailureUncalled = R"mlir(
 module {
   llvm.mlir.global internal @flag(0 : i64) : i64
@@ -87,7 +128,10 @@ module {
 }
 )mlir";
 
-// main calls @g (another unit, not certain to run) and returns g(5) = 47.
+/// A program whose `main` returns `@g(5)`, which is 47.
+///
+/// The call depends on a volatile load of `@flag`, which is 1. That makes it uncertain to the unit plan, so `@g` is not
+/// put in the unit of `main` and gets one of its own.
 const char *kCallsG = R"mlir(
 module {
   llvm.mlir.global internal @flag(1 : i64) : i64
@@ -112,8 +156,10 @@ module {
 }
 )mlir";
 
-// One function of more than 2,000 dependent multiplications: a unit large enough that its
-// lowering at -O2 takes a while (CancelStopsLowering).
+/// Returns a program with a function, `@big`, of an addition and then 2,499 multiplications, each of the result of the
+/// operation before.
+///
+/// The size is meant to make lowering `@big` at -O2 last long enough to be cancelled part of the way through.
 std::string bigUnitModule() {
     std::string m = "module {\n  llvm.func @big(%x: i64) -> i64 {\n";
     m += "    %v0 = llvm.add %x, %x : i64\n";
@@ -129,6 +175,9 @@ std::string bigUnitModule() {
     return m;
 }
 
+/// Loads the program `mlir`, whose text is copied, with the settings `o`, and returns it with its engine started.
+///
+/// The messages of the engine start with "JitSpec: ", whatever `o` says. Throws `std::runtime_error` if the load fails.
 eco::jit::LinkedProgram load(const std::string &mlir, eco::jit::LoadOptions o) {
     o.fatalPrefix = "JitSpec: ";
     auto linked = eco::jit::loadProgram(llvm::MemoryBuffer::getMemBufferCopy(mlir, "jit-spec"), o);
@@ -136,12 +185,14 @@ eco::jit::LinkedProgram load(const std::string &mlir, eco::jit::LoadOptions o) {
     return std::move(*linked);
 }
 
-// Runs `scenario` in a forked child and fails with its stderr when it does not exit 0. Returns
-// the child's stderr.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Runs `scenario` in a forked child and returns what the child wrote to stderr.
+///
+/// Throws `std::runtime_error`, with that text, if the child does not exit with status 0. An alarm kills a child that
+/// is still running after 120 seconds, which counts as such a failure.
 std::string inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild([&] {
-        alarm(120);   // a hang fails the case instead of the suite
+        alarm(120);
         return scenario();
     });
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
@@ -150,6 +201,8 @@ std::string inChild(const std::function<int()> &scenario) {
 }
 #endif
 
+/// Checks `cond` in a scenario that runs in a child. If it is false, prints it with its line to stderr and returns 1
+/// from the enclosing function or lambda, which must return `int`. A failure therefore becomes the child's exit status.
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
         if (!(cond)) {                                                                         \
@@ -158,7 +211,8 @@ std::string inChild(const std::function<int()> &scenario) {
         }                                                                                      \
     } while (0)
 
-// Waits up to `limit` for `cond`.
+/// Waits until `cond` returns true, and returns whether it did so within about `limit`. It is called at once and then
+/// every 2 ms or so, on the calling thread.
 bool waitFor(const std::function<bool()> &cond, std::chrono::milliseconds limit) {
     const auto end = std::chrono::steady_clock::now() + limit;
     while (!cond()) {
@@ -168,7 +222,10 @@ bool waitFor(const std::function<bool()> &cond, std::chrono::milliseconds limit)
     return true;
 }
 
-// Reads the CSV `path` after its `#` first line, as rows of fields (header first).
+/// Returns the rows of the CSV file `path`, the header first, each as its fields. Lines that start with `#` are left
+/// out.
+///
+/// Fields are split at every comma, because quoting is not supported. A file that cannot be opened gives no rows.
 std::vector<std::vector<std::string>> readCsv(const std::string &path) {
     std::ifstream in(path);
     std::vector<std::vector<std::string>> rows;
@@ -185,6 +242,9 @@ std::vector<std::vector<std::string>> readCsv(const std::string &path) {
     return rows;
 }
 
+/// Returns the path of `name` in a scratch directory for this process, which it creates.
+///
+/// Nothing removes the directory. The path has the process id in it, so a child is given the path that its parent got.
 std::string scratch(const std::string &name) {
     std::string d = std::filesystem::temp_directory_path().string() + "/eco-jit-spec-" +
                     std::to_string(::getpid());
@@ -192,13 +252,25 @@ std::string scratch(const std::string &name) {
     return d + "/" + name;
 }
 
-// The events.csv rows of a unit log (header dropped).
+/// Returns the rows of `<prefix>.events.csv`, the timeline of a unit log, without the header. The result is empty if
+/// there is no such file.
+///
+/// A row normally has 12 fields. The tests use these:
+///
+/// - 0: in a `spec` or `call:` row, the number of the unit.
+/// - 1: what the row is about. `spec` is a speculative job, and `exit` is the first `finishForExit`. A row
+///   `call:<function>` is a unit published for a first call of that function, given by its index.
+/// - 8: in the `exit` row, the pieces of work in flight when the exit began.
+/// - 9: in a `spec` row that says `held`, and in a `call:` row, the size of the unit's object, in bytes.
+/// - 11: in a `spec` row, how the job ended, such as `held`. In a `call:` row, what speculation did for the unit:
+///   `held`, `joined`, `failed` or `none`.
 std::vector<std::vector<std::string>> events(const std::string &prefix) {
     auto rows = readCsv(prefix + ".events.csv");
     if (!rows.empty()) rows.erase(rows.begin());
     return rows;
 }
 
+/// Returns the nice value of the calling thread on Linux, and 0 elsewhere.
 int currentNice() {
 #if defined(__linux__)
     errno = 0;
@@ -208,12 +280,13 @@ int currentNice() {
 #endif
 }
 
-// ---------------------------------------------------------------------------------------------
-
-// CancelStopsLowering: a set flag makes lowerUnitModule return LoweringCancelled; a flag set
-// from another thread while it runs gives LoweringCancelled or an object byte-identical to an
-// uncancelled lowering, never a partly optimised one.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks what `lowerUnitModule` returns for the unit of `@big` at -O2 when its cancel flag is set.
+///
+/// With the flag set before the call, it is `LoweringCancelled`. Then another thread sets the flag 0, 1, 5 and 20 ms
+/// after it starts, once each. Each time the result must be `LoweringCancelled` or an object with the bytes of an
+/// undisturbed lowering, and at least one of the four must be cancelled. Building the unit's module comes first and is
+/// not cancelled, so the flag can be set before the lowering has begun. Nothing checks that one was stopped midway.
 void testCancelStopsLowering() {
     inChild([] {
         llvm::InitializeNativeTarget();
@@ -274,15 +347,18 @@ void testCancelStopsLowering() {
                 ++stopped;
             }
         }
-        CHILD_CHECK(stopped >= 1);   // at least the 0 ms case stops
+        CHILD_CHECK(stopped >= 1);
         return 0;
     });
 }
 #endif
 
-// HeldHit: with policy plan and one speculative thread, every unit not published is lowered
-// ahead; the run then only links, and every call row says `held`.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that first calls use the units that were lowered ahead.
+///
+/// Under `Plan`, with one speculative thread, the test waits until every unit not yet published is held, and only then
+/// runs `main`. The result must be right, with 50 first calls that use 50 held units. The unit log must have 50 `call:`
+/// rows, all of them `held`.
 void testHeldHit() {
     const std::string prefix = scratch("held");
     inChild([&] {
@@ -314,19 +390,28 @@ void testHeldHit() {
 }
 #endif
 
+/// The state shared by `joinedHook` and `testJoined`: whether the speculative job of `f0` has begun, and whether it may
+/// go on.
 std::atomic<bool> gJoinBegun{false}, gJoinRelease{false};
+/// The number of speculative jobs of `f0` that have begun.
 std::atomic<int> gJoinSpecBegins{0};
+/// Holds a speculative job of `f0` at its start until `gJoinRelease` is set. It is a `CompileThreadHooks::unitBegins`,
+/// and it blocks on purpose, although such a hook must not.
 void joinedHook(const char *root) {
     if (std::string(root) == "f0" && eco::jit::currentLoweringReason() == LowerReason::Speculative) {
         ++gJoinSpecBegins;
         gJoinBegun = true;
-        while (!gJoinRelease) std::this_thread::sleep_for(1ms);   // until the first call joined
+        while (!gJoinRelease) std::this_thread::sleep_for(1ms);
     }
 }
 
-// Joined: a first call of a unit whose speculative job runs waits for it; the unit is lowered
-// once (one spec row `held`, no demand lowering) and its call row says `joined`.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that a first call joins the speculative job that is lowering its unit.
+///
+/// The job of `f0` is held at its start while `main` runs, whose first call is of `f0`. A helper thread lets the job go
+/// on when the engine notes that a call has joined it, or after 30 seconds. The result must be right, and `f0` must be
+/// lowered only once: one speculative job began, and the log has one `spec` row that says `held` and one `call:` row
+/// that says `joined`, with none that says `none`.
 void testJoined() {
     const std::string prefix = scratch("joined");
     inChild([&] {
@@ -346,7 +431,7 @@ void testJoined() {
                     30000ms);
             gJoinRelease = true;
         });
-        CHILD_CHECK(p.entry() == kManyUnitsResult);   // calls f0 first, which joins the job
+        CHILD_CHECK(p.entry() == kManyUnitsResult);
         releaser.join();
         p.finishForExit();
         int specHeld = 0, joined = 0, demandLowered = 0;
@@ -363,9 +448,12 @@ void testJoined() {
 }
 #endif
 
-// Budget: with a held budget of one byte and one speculative thread, at most one unit is held at
-// a time: the peak is one HeldUnit's bytes.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks the limit on the bytes of held units, with a limit of one byte and one speculative thread.
+///
+/// Any held unit reaches the limit, so no job may start while one is held. The test sees one unit lowered ahead, and
+/// after 150 ms still only one. It then runs `main`, whose result must be right. The largest size of the held units at
+/// any time must be above 0, and at most 1,024 bytes more than the largest object lowered ahead.
 void testBudget() {
     const std::string prefix = scratch("budget");
     inChild([&] {
@@ -379,7 +467,7 @@ void testBudget() {
         p.engine->markMainStarted();
         CHILD_CHECK(waitFor([&] { return p.lazyTotals().specLowered >= 1; }, 30000ms));
         std::this_thread::sleep_for(150ms);
-        CHILD_CHECK(p.lazyTotals().specLowered == 1);   // nothing more while one is held
+        CHILD_CHECK(p.lazyTotals().specLowered == 1);
         CHILD_CHECK(p.entry() == kManyUnitsResult);
         p.finishForExit();
         uint64_t largest = 0;
@@ -388,14 +476,17 @@ void testBudget() {
                 largest = std::max<uint64_t>(largest, std::stoull(row[9]));
         const auto t = p.lazyTotals();
         CHILD_CHECK(t.heldPeakBytes > 0);
-        // A HeldUnit is its object plus a few names.
+        // The size of a held unit counts some names besides its object.
         CHILD_CHECK(t.heldPeakBytes <= largest + 1024);
         return 0;
     });
 }
 #endif
 
+/// The nice values that `priorityHook` saw last: in a speculative job, and in any other work on a unit. -100 means none
+/// yet.
 std::atomic<int> gSpecNice{-100}, gOtherNice{-100};
+/// Records the nice value of the calling compile thread. It is a `CompileThreadHooks::unitBegins`.
 void priorityHook(const char *) {
     if (eco::jit::currentLoweringReason() == LowerReason::Speculative)
         gSpecNice = currentNice();
@@ -403,10 +494,16 @@ void priorityHook(const char *) {
         gOtherNice = currentNice();
 }
 
-// Priority: a speculative job runs kSpeculativeNice below the process's priority (nice
-// min(19, nice + kSpeculativeNice)); start-up and demand work at the process's priority. Once at
-// the inherited nice, once from nice 12, where 12 + 10 is capped at 19 (06 review S5).
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks the nice values of the compile threads in a child whose main thread has the nice value `startNice`.
+///
+/// The child keeps the value it inherits if that is higher, or if `startNice` is negative. The compile threads start
+/// with the value of the main thread. A speculative job must run at that value plus `kSpeculativeNice`, but at most 19.
+/// Other work must run at the unchanged value, which is checked for the latest piece of it when the load has ended and
+/// when `main` has returned.
+///
+/// The expected values are those for Linux. Where the JIT is not lazy, which includes every other system, no
+/// speculative job begins, and the test fails before it compares the nice value of one.
 void priorityLeg(int startNice) {
     gSpecNice = -100;
     gOtherNice = -100;
@@ -422,25 +519,30 @@ void priorityLeg(int startNice) {
         o.speculate = SpeculatePolicy::Plan;
         o.compileThreadHooks.unitBegins = &priorityHook;
         auto p = load(manyUnits(), o);
-        CHILD_CHECK(gOtherNice == processNice);   // start-up units
+        CHILD_CHECK(gOtherNice == processNice);
         p.engine->markMainStarted();
         CHILD_CHECK(waitFor([] { return gSpecNice != -100; }, 30000ms));
         CHILD_CHECK(gSpecNice == std::min(19, processNice + eco::jit::kSpeculativeNice));
         CHILD_CHECK(p.entry() == kManyUnitsResult);
-        CHILD_CHECK(gOtherNice == processNice);   // publications on thread 0
+        CHILD_CHECK(gOtherNice == processNice);
         return 0;
     });
 }
 
+/// Runs `priorityLeg` at the inherited nice value, and at 12, from which the full step would pass the highest value,
+/// 19.
 void testPriority() {
-    priorityLeg(-1);   // the inherited nice
+    priorityLeg(-1);
     priorityLeg(12);
 }
 #endif
 
-// Off: --speculate=off, one compile thread and --eager each leave speculation off: no
-// speculative thread and no spec row.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that the policy `Off`, a single compile thread and eager mode each leave a run without speculation.
+///
+/// In each case the loaded program must report the policy `Off` and no speculative thread, `main` must return the right
+/// result, and the totals must show nothing lowered ahead. The unit log must have no `spec` and no `exit` row, but the
+/// test does not check that the log was written.
 void testOff() {
     struct Leg {
         const char *name;
@@ -473,23 +575,35 @@ void testOff() {
 }
 #endif
 
+/// The number of speculative jobs that have begun, and the number of threads that have called the hook for their end.
 std::atomic<int> gExitSpecBegins{0}, gExitThreadEnding{0};
+/// The hold on one speculative job in `testExitCancels`: whether `exitBegins` should hold the next one, whether it has
+/// one, and whether that may go on.
 std::atomic<bool> gExitHolding{false}, gExitHoldTaken{false}, gExitRelease{false};
+/// Counts the speculative jobs, and holds the first that begins after `gExitHolding` is set until `gExitRelease` is.
+///
+/// It is a `CompileThreadHooks::unitBegins`, and it blocks on purpose, although such a hook must not. It is there so
+/// that a job is running when `finishForExit` starts, which holds if that is before the release.
 void exitBegins(const char *) {
     if (eco::jit::currentLoweringReason() != LowerReason::Speculative) return;
     ++gExitSpecBegins;
-    // The first speculative job after the test arms the hold waits here, so that a job is
-    // running when finishForExit starts; it then stops at its first cancellation point.
     bool expected = false;
     if (gExitHolding && gExitHoldTaken.compare_exchange_strong(expected, true))
         while (!gExitRelease) std::this_thread::sleep_for(1ms);
 }
+/// Counts a thread that has done its work. It is a `CompileThreadHooks::threadEnding`.
 void exitThreadEnding() { ++gExitThreadEnding; }
 
-// ExitCancels: finishForExit while eight threads speculate: every speculative job is accounted
-// for (lowered, failed or cancelled), the exit row says it waited, the compile threads are still
-// alive, and nothing changes afterwards.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks `finishForExit` while units are being lowered ahead at -O2.
+///
+/// Of the eight compile threads up to three speculate, fewer on a machine with few CPUs. Once 10 units are lowered
+/// ahead, the next job to begin is held, and let go 100 ms after another thread was started to call `finishForExit`.
+/// `main` never runs.
+///
+/// After that call at least one job must be cancelled, and the jobs that were lowered, cancelled or failed must add up
+/// to those that began. The unit log must have an `exit` row. No compile thread may have ended, and 50 ms later that
+/// and the counts of units lowered and jobs cancelled must be unchanged.
 void testExitCancels() {
     const std::string prefix = scratch("exit");
     inChild([&] {
@@ -501,8 +615,7 @@ void testExitCancels() {
         o.compileThreadHooks.unitBegins = &exitBegins;
         o.compileThreadHooks.threadEnding = &exitThreadEnding;
         auto p = load(manyUnits(), o);
-        // The external-name check job (tiering 12, B4) registered and ended before main; the
-        // compile threads must not end below.
+        // The load checks the program's external names on a thread of its own, which has ended by now.
         const int endedBeforeMain = gExitThreadEnding.load();
         CHILD_CHECK(endedBeforeMain == 1);
         p.engine->markMainStarted();
@@ -510,11 +623,11 @@ void testExitCancels() {
         gExitHolding = true;
         CHILD_CHECK(waitFor([] { return gExitHoldTaken.load(); }, 30000ms));
         std::thread exiter([&] { p.finishForExit(); });
-        std::this_thread::sleep_for(100ms);   // finishForExit has set the held job's flag
+        std::this_thread::sleep_for(100ms);   // time for finishForExit to set the held job's flag
         gExitRelease = true;
         exiter.join();
         const auto t = p.lazyTotals();
-        CHILD_CHECK(t.specCancelled >= 1);   // the held job, at least, was cancelled
+        CHILD_CHECK(t.specCancelled >= 1);
         CHILD_CHECK(t.specCancelled + t.specLowered + t.specFailed == (uint32_t)gExitSpecBegins.load());
         bool sawExit = false;
         for (auto &row : events(prefix))
@@ -534,9 +647,11 @@ void testExitCancels() {
 }
 #endif
 
-// SameBytes: produceHeld (with a clear cancellation flag) and the demand stages give
-// byte-identical objects for every unit, at -O0 and -O2.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks, at -O0 and at -O2, that a unit's object does not depend on whether it could have been cancelled.
+///
+/// For each code unit of the program, the object from `produceHeld` with a cancel flag that is never set must have the
+/// same bytes as the one from `buildUnitModule` and `lowerUnitModule` without a flag. The data unit is not compared.
 void testSameBytes() {
     for (unsigned level : {0u, 2u}) {
         inChild([&] {
@@ -562,9 +677,11 @@ void testSameBytes() {
 }
 #endif
 
-// FailureUncalled: a unit whose speculative lowering fails, and which the run never calls,
-// changes nothing: the result is the `off` result and nothing is printed.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that a speculative job that fails neither changes the result nor prints anything to stderr if the run never
+/// calls its unit.
+///
+/// Once the job of `@bad` has failed, `main` must return 11, and the child must have written nothing to stderr.
 void testFailureUncalled() {
     const std::string err = inChild([] {
         eco::jit::LoadOptions o;
@@ -582,9 +699,11 @@ void testFailureUncalled() {
 }
 #endif
 
-// @g uses an AVX-512 intrinsic the pinned x86-64-v3 target cannot select: at -O0 instruction
-// selection reports an LLVM fatal error ("Do not know how to split the result of this
-// operator!") inside the backend. main calls @g only when @flag is not zero (`%FLAG%`).
+/// A program with a function, `@g`, that makes LLVM report a fatal error in the backend at -O0.
+///
+/// `@g` uses an AVX-512 intrinsic, and the target CPU, `kEcoTargetCPU`, has no AVX-512 on x86-64. The error comes from
+/// instruction selection. `main` calls `@g` only if `@flag` is not zero, and otherwise returns 11. `backendFatal` puts
+/// the value of `@flag` in place of `%FLAG%`.
 const char *kBackendFatal = R"mlir(
 module {
   llvm.mlir.global internal @flag(%FLAG% : i64) : i64
@@ -614,16 +733,20 @@ module {
 }
 )mlir";
 
+/// Returns `kBackendFatal` with a `main` that calls `@g` if `called` is true, and does not otherwise.
 std::string backendFatal(bool called) {
     std::string m = kBackendFatal;
     m.replace(m.find("%FLAG%"), 6, called ? "1" : "0");
     return m;
 }
 
-// FatalParks: an LLVM fatal error raised by the backend in a speculative job is absorbed: the
-// thread parks, specFatal is 1, and the run gives the exact result. Nothing of the host's is
-// printed (an assertion-enabled LLVM prints its own debug line before the fatal error).
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that an LLVM fatal error in the backend, during a speculative job, does not end the run.
+///
+/// The engine absorbs it by parking the thread, which means stopping it for good. The test must see the count of such
+/// errors at one, `main`, which does not call `@g`, must return 11, and `finishForExit` must return. A second error
+/// counted later would not be noticed. On stderr there must be neither "JitSpec:" nor "LLVM ERROR". Other text is
+/// allowed there, because LLVM may print lines of its own before the error.
 void testFatalParks() {
     const std::string err = inChild([] {
         eco::jit::installDefaultFatalHandlers("JitSpec: ");
@@ -636,16 +759,19 @@ void testFatalParks() {
         CHILD_CHECK(waitFor([&] { return p.lazyTotals().specFatal == 1; }, 10000ms));
         CHILD_CHECK(p.entry() == 11);
         p.finishForExit();
-        std::_Exit(0);   // the parked thread stays
+        std::_Exit(0);   // without destroying the engine, since a thread is still parked in it
     });
     if (err.find("JitSpec:") != std::string::npos || err.find("LLVM ERROR") != std::string::npos)
         TEST_FAIL("an absorbed fatal error printed: " + err);
 }
 #endif
 
-// The same fatal error after a first call joined or demanded the unit ends the run by the 125
-// path with one line naming the function (S1: lowered again on demand, where it is reported).
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that the fatal error of `@g` ends the run if the program calls `@g`.
+///
+/// The speculative job of `@g` may have failed already when the call comes, may be running, or may not have begun. In
+/// each case the unit is in the end lowered for the call, and an error there is not absorbed. The child must exit with
+/// status 125, and its stderr must contain the message that names `g`.
 void testFatalBackendOnDemandEnds125() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         alarm(60);
@@ -667,7 +793,9 @@ void testFatalBackendOnDemandEnds125() {
 }
 #endif
 
+/// The number of times `fatalHook` raised its error. Nothing reads it.
 std::atomic<int> gFatalHookCalls{0};
+/// Raises an LLVM fatal error at the start of a speculative job of `g`. It is a `CompileThreadHooks::unitBegins`.
 void fatalHook(const char *root) {
     if (std::string(root) == "g" && eco::jit::currentLoweringReason() == LowerReason::Speculative) {
         ++gFatalHookCalls;
@@ -675,10 +803,13 @@ void fatalHook(const char *root) {
     }
 }
 
-// A fatal error in a speculative job outside the backend (here before the unit is cloned out of
-// the shared MLIR context) is not absorbed: shared state could be left locked, so the run ends
-// by the 125 path with one line, even though the unit is never called (06 review S1).
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that a fatal error in a speculative job ends the run if it comes before the backend has started.
+///
+/// There the thread may hold a lock of the MLIR context that all compile threads share. If it were parked with the
+/// lock, other threads could wait for ever. The error is raised before the unit's module is built, and nothing calls
+/// the unit, since `main` never runs. The child must exit with status 125, and its stderr must contain the message that
+/// names `g`.
 void testFatalBeforeBackendEnds125() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         alarm(60);
@@ -690,7 +821,7 @@ void testFatalBeforeBackendEnds125() {
         o.compileThreadHooks.unitBegins = &fatalHook;
         auto p = load(backendFatal(false), o);
         p.engine->markMainStarted();
-        waitFor([] { return false; }, 10000ms);   // the fatal error ends the process first
+        waitFor([] { return false; }, 10000ms);   // the fatal error should end the process first
         return 0;
     });
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 125)
@@ -701,9 +832,16 @@ void testFatalBeforeBackendEnds125() {
 }
 #endif
 
-// CgroupMemory: the memory headroom follows the process's own cgroup v2 path from
-// /proc/self/cgroup and takes the smallest memory.max - memory.current up to the root
-// (06 review S7).
+/// Checks `cgroupMemoryHeadroom` on a made-up cgroup v2 tree of a root, `user.slice` and `user.slice/app.scope`.
+///
+/// Each expected value is for one path and one state of the files:
+///
+/// - `app.scope` has no limit, so the headroom of `user.slice` above it counts: 4000.
+/// - The root has no `memory.max`, and a text without a line for cgroup v2 names no path: no limit, for both.
+/// - `app.scope` has less headroom than `user.slice`, and the cgroup v2 line is not the first: 800.
+/// - `app.scope` is over its limit: 0.
+///
+/// The test runs in the test process and removes its tree if all checks pass.
 void testCgroupMemory() {
     namespace fs = std::filesystem;
     const fs::path root = scratch("cgroup-root");
@@ -712,7 +850,7 @@ void testCgroupMemory() {
         fs::create_directories(p.parent_path());
         std::ofstream(p) << text;
     };
-    write(root / "memory.current", "100\n");            // the root has no memory.max
+    write(root / "memory.current", "100\n");
     write(root / "user.slice/memory.max", "5000\n");
     write(root / "user.slice/memory.current", "1000\n");
     write(root / "user.slice/app.scope/memory.max", "max\n");
@@ -723,13 +861,16 @@ void testCgroupMemory() {
     write(root / "user.slice/app.scope/memory.max", "1500\n");
     TEST_ASSERT(eco::jit::cgroupMemoryHeadroom(root.string(), "1:name=systemd:/a\n0::/user.slice/app.scope\n") ==
                 800);
-    write(root / "user.slice/app.scope/memory.max", "500\n");   // over its limit: no headroom
+    write(root / "user.slice/app.scope/memory.max", "500\n");
     TEST_ASSERT(eco::jit::cgroupMemoryHeadroom(root.string(), "0::/user.slice/app.scope\n") == 0);
     fs::remove_all(root);
 }
 
-// A fatal error on a demand job still ends the run by the 125 path, with one line (3.1.7).
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that a fatal error ends the run when it is raised as `@g` is lowered for a first call, without speculation.
+///
+/// A hook raises it before the unit's module is built. The child must exit with status 125, and its stderr must contain
+/// the message that names `g`.
 void testFatalOnDemandEnds125() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         alarm(60);
@@ -754,8 +895,12 @@ void testFatalOnDemandEnds125() {
 }
 #endif
 
-// Seeds: seeded units are speculated first, in the order given.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that units given to `seedSpeculation` get speculative jobs before any others, and in the order given.
+///
+/// The seeds are the units of `f1777` and `f333`, in that order, given before `main` starts under `Plan` with one
+/// speculative thread. Once three units are lowered ahead, the first two `spec` rows of the unit log must be the seeds.
+/// The test does not read how their jobs ended.
 void testSeeds() {
     const std::string prefix = scratch("seeds");
     inChild([&] {
@@ -783,8 +928,9 @@ void testSeeds() {
 }
 #endif
 
-// main reaches @g only through the descriptor global @desc (an eval-descriptor shape): a
-// call through a pointer loaded from a global, not a direct call.
+/// A program whose `main` calls `@g` through a pointer that it loads from the global `@desc`, so not directly.
+///
+/// `@h` is named only by the global `@hdesc`, to which nothing refers.
 const char *kClosureThroughGlobal = R"mlir(
 module {
   llvm.func @g(%x: i64) -> i64 {
@@ -817,10 +963,12 @@ module {
 }
 )mlir";
 
-// RefsGraph: buildUnitRefs follows a global's initialiser: main's unit refers to @g's unit
-// (through @desc), and not to @h's (named only by @hdesc, which main does not reference) when
-// @h survives reachability.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that `buildUnitRefs` follows the initializer of a global.
+///
+/// There must be one list for each unit. The list of the unit of `main` must be sorted and hold the unit of `@g`, which
+/// `main` reaches through `@desc`. It must not hold the unit of `@h`, if the pipeline has left `@h` in the module. The
+/// pipeline normally erases it, because nothing reaches it, and that check is then skipped.
 void testRefsGraph() {
     inChild([] {
         llvm::InitializeNativeTarget();
@@ -847,8 +995,6 @@ void testRefsGraph() {
         CHILD_CHECK(refs.size() == plan->units.size());
         const auto &r = refs[m];
         CHILD_CHECK(std::find(r.begin(), r.end(), g) != r.end());
-        // @h is named only by @hdesc, which nothing references: closed-world reachability may
-        // drop both; if @h survives, main's unit does not refer to it.
         if (plan->index.byName.count("h")) {
             const uint32_t h = unitOf("h");
             CHILD_CHECK(std::find(r.begin(), r.end(), h) == r.end());
@@ -859,9 +1005,12 @@ void testRefsGraph() {
 }
 #endif
 
-// RefsRun: policy refs lowers what the called units refer to (here every table function, through
-// main's @table), holds it, and the run's result and first calls are as without speculation.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks a whole run under `Refs`, in which the unit of `main` refers to all 2,000 functions through its table.
+///
+/// With one speculative thread, the test waits until 50 units are lowered ahead before it runs `main`. The result must
+/// be right, with 50 first calls, and at least one unit lowered ahead must have been used. The unit log must show no
+/// unit lowered twice, that is, both ahead and for a call, or more than once in either way.
 void testRefsRun() {
     const std::string prefix = scratch("refs");
     inChild([&] {
@@ -884,17 +1033,17 @@ void testRefsRun() {
             if (row.size() == 12 && ((row[1] == "spec" && row[11] == "held") ||
                                      (row[1].rfind("call:", 0) == 0 && row[11] == "none")))
                 if (++seen[row[0]] > 1) ++lowered;
-        CHILD_CHECK(lowered == 0);   // no unit lowered twice
+        CHILD_CHECK(lowered == 0);   // counts each such row of a unit after its first, whatever its name says
         return 0;
     });
 }
 #endif
 
-// main makes a closure of @Target (eco.papCreate, one Int captured) and applies it only if @flag
-// (0) is not zero. The lowering gives @Target's closure wrapper and its saturated-call entry
-// (`__closure_wrapper_typed_Target_ri`, `__closure_sat_Target_n1_ri`), named by the evaluator
-// descriptor main refers to. "Target" sorts before both, so the plan places it first and each
-// wrapper is a unit of its own: main reaches @Target only through wrapper-only units.
+/// A program whose `main` makes a closure of `@Target` that captures one Int, and would apply it if `@flag` were not 0.
+///
+/// The lowering makes two closure wrappers for `@Target`, functions that call it for a closure:
+/// `__closure_wrapper_typed_Target_ri`, and `__closure_sat_Target_n1_ri` for a call that gives all the missing
+/// arguments. Each is a unit of its own, and so is `@Target`. `main` refers to the wrappers and not to `@Target`.
 const char *kClosureWrappers = R"mlir(
 module {
   eco.global @keep
@@ -924,9 +1073,12 @@ module {
 }
 )mlir";
 
-// RefsWrappersGraph: in buildSpeculationRefs no unit refers to a wrapper-only unit, and main's
-// unit refers to @Target's instead; buildUnitRefs (the unit log's refs) still names the wrappers.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that `buildSpeculationRefs` looks through units of closure wrappers alone, and that `buildUnitRefs` does not.
+///
+/// In the lists of `buildUnitRefs`, the unit of `main` must refer to both wrappers and not to `@Target`. In those of
+/// `buildSpeculationRefs`, which must be sorted, no unit may refer to a wrapper, and `main` must refer to `@Target`. So
+/// must each wrapper, so that a wrapper that is called leads to its target.
 void testRefsWrappersGraph() {
     inChild([] {
         llvm::InitializeNativeTarget();
@@ -966,14 +1118,18 @@ void testRefsWrappersGraph() {
             CHILD_CHECK(std::is_sorted(r.begin(), r.end()));
         }
         CHILD_CHECK(has(spec[m], t));
-        CHILD_CHECK(has(spec[w], t) && has(spec[s], t));   // a called wrapper offers its target
+        CHILD_CHECK(has(spec[w], t) && has(spec[s], t));
         return 0;
     });
 }
 #endif
 
+/// Guards `gSpecRoots`, which the compile threads and the tests use at the same time.
 std::mutex gSpecRootsMutex;
-std::vector<std::string> gSpecRoots;   // roots of the units lowered speculatively, in order
+/// The heads of the units whose speculative jobs have begun, in the order in which `specRootsHook` recorded them.
+std::vector<std::string> gSpecRoots;
+/// Adds `root` to `gSpecRoots` if the calling thread begins a speculative job. It is a
+/// `CompileThreadHooks::unitBegins`.
 void specRootsHook(const char *root) {
     if (eco::jit::currentLoweringReason() == LowerReason::Speculative) {
         std::lock_guard<std::mutex> lock(gSpecRootsMutex);
@@ -981,10 +1137,12 @@ void specRootsHook(const char *root) {
     }
 }
 
-// RefsWrappersRun: under policy refs a wrapper-only unit is never lowered speculatively, and the
-// target behind it is (main reaches @Target only through its wrappers). Without the rule the
-// wrappers are offered first and @Target only once a wrapper is held.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that a run under `Refs` begins to lower `@Target` ahead without first beginning one of its wrappers.
+///
+/// If wrappers were not looked through, `@Target` would be offered only once a wrapper is held. So it is enough that no
+/// wrapper has begun by the time `finishForExit` returns, which the test calls as soon as it sees the job of `@Target`.
+/// It would not notice a wrapper that would have been offered later.
 void testRefsWrappersRun() {
     inChild([&] {
         eco::jit::LoadOptions o;
@@ -1000,7 +1158,7 @@ void testRefsWrappersRun() {
         };
         p.engine->markMainStarted();
         CHILD_CHECK(waitFor([&] { return lowered("Target"); }, 30000ms));
-        p.finishForExit();   // main is not run: speculation needs only main's start
+        p.finishForExit();   // `main` is never called: speculation needs only `markMainStarted`
         std::lock_guard<std::mutex> lock(gSpecRootsMutex);
         for (const std::string &root : gSpecRoots)
             CHILD_CHECK(root.rfind("__closure_", 0) != 0);
@@ -1009,10 +1167,12 @@ void testRefsWrappersRun() {
 }
 #endif
 
-// main makes a closure of @Target and, only when @flag (0) is not zero, calls @Called and
-// applies the closure; @Called makes a closure of @DeepTarget and, only when @flag is not zero,
-// calls @Deeper. No call is certain, so each function is a unit of its own, and each closure's
-// wrappers (named after their targets, which sort first) are units of their own.
+/// A program with references of two kinds, calls and closures, at two steps from `main`.
+///
+/// `main` makes a closure of `@Target`, and calls `@Called` and applies the closure only if `@flag`, which is 0, is not
+/// zero. In the same way `@Called` makes a closure of `@DeepTarget`, and calls `@Deeper` only if `@flag` is not zero.
+/// The unit plan takes neither call as certain, so each of the five functions is a unit of its own, and so is each
+/// closure wrapper.
 const char *kDeepRefs = R"mlir(
 module {
   eco.global @keep
@@ -1068,13 +1228,16 @@ module {
 }
 )mlir";
 
-// RefsDeepGraph: the graph over every edge kind (the policy's first step) and the one over
-// kSpeculationDeepEdgeKinds (later steps), both with wrapper-only units transparent. main's
-// first-step list holds @Called (a call) and @Target (a closure creation, through its wrappers);
-// its deep list only @Called. @Called's first-step list holds @Deeper and @DeepTarget, its deep
-// list only @Deeper. A wrapper of @DeepTarget, published by a call, calls its target, so its deep
-// list holds @DeepTarget. No list of either graph names a wrapper-only unit.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks the two graphs that `Refs` uses: one with every kind of reference, for the first step from a starting point,
+/// and the deep graph, with the kinds of `kSpeculationDeepEdgeKinds`, for later steps.
+///
+/// - `main` must refer to `@Called` and `@Target` in the first graph, and in the deep one to `@Called` but not
+///   `@Target`.
+/// - `@Called` must refer to `@Deeper` and `@DeepTarget` in the first graph, and in the deep one to `@Deeper` alone.
+/// - Both wrappers of `@DeepTarget` must refer to it in the deep graph, because they call it.
+///
+/// In both graphs the lists must be sorted, and none may hold a unit of closure wrappers.
 void testRefsDeepGraph() {
     inChild([] {
         llvm::InitializeNativeTarget();
@@ -1130,10 +1293,11 @@ void testRefsDeepGraph() {
 }
 #endif
 
-// main reaches @called by a direct call, @mismatched by an indirect call through its address
-// whose function type differs from @mismatched's (the shape of a known closure's fast call),
-// @taken only by storing its address, and @viaGlobal only through the global @desc's initialiser.
-// The calls are in a branch taken only when @flag is not zero, so none is certain.
+/// A program whose `main` refers to four functions, each in another way.
+///
+/// It calls `@called` directly, and `@mismatched` through its address with another function type than its own. It
+/// stores the address of `@taken`, and reaches `@viaGlobal` only through the initializer of the global `@desc`. The
+/// calls are in a branch taken only if `@flag`, which is 0, is not zero, so none is certain to the unit plan.
 const char *kEdgeKinds = R"mlir(
 module {
   llvm.mlir.global internal @flag(0 : i64) : i64
@@ -1183,10 +1347,12 @@ module {
 }
 )mlir";
 
-// RefsDeepEdgeKinds: the deep graph follows direct calls, matched or not, and nothing else: main's
-// deep list is exactly @called's and @mismatched's units, not @taken's (address only) or
-// @viaGlobal's (a global's initialiser); its first-step list and buildUnitRefs name all four.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks which kinds of reference the graphs follow, by the list of the unit of `main`.
+///
+/// With `kSpeculationDeepEdgeKinds` it must hold exactly the units of `@called` and `@mismatched`, the two functions
+/// that `main` calls with the callee known at the call. With every kind it must hold exactly the units of all four
+/// functions, both from `buildUnitRefs` and from `buildSpeculationRefs`.
 void testRefsDeepEdgeKinds() {
     inChild([] {
         llvm::InitializeNativeTarget();
@@ -1224,12 +1390,14 @@ void testRefsDeepEdgeKinds() {
 }
 #endif
 
-// RefsDeepRun: under policy refs (reach 3), main's references are followed whatever their kind
-// (@Called, a call; @Target, a closure creation), and the references of held @Called only where
-// they are calls: @Deeper is lowered speculatively, @DeepTarget, which @Called only makes a
-// closure of, and every wrapper never are. With every kind followed at every step @DeepTarget is
-// offered at depth 2 with @Deeper.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that a run under `Refs` follows a call and a closure from the unit of `main`, but only the call from the unit
+/// of `@Called`.
+///
+/// The speculative jobs of `@Called` and `@Target`, one step from `main`, must begin, and so must that of `@Deeper`,
+/// which `@Called` calls. That of `@DeepTarget`, of which `@Called` only makes a closure, must not, and neither may
+/// that of any closure wrapper. The test watches for those for one more second, and once more after `finishForExit`. If
+/// every step followed every kind, `@DeepTarget` would be offered two steps from `main`, as `@Deeper` is.
 void testRefsDeepRun() {
     inChild([&] {
         {
@@ -1256,8 +1424,8 @@ void testRefsDeepRun() {
         p.engine->markMainStarted();
         CHILD_CHECK(waitFor([&] { return named("Called") && named("Target") && named("Deeper"); },
                             30000ms));
-        // main is not run, so no first call arms the quiet stop: anything else offered would be
-        // lowered within milliseconds of @Deeper.
+        // `main` is never called, so there is no first call and the quiet window stops nothing. A unit that was
+        // offered would therefore soon be lowered.
         CHILD_CHECK(!waitFor([&] { return lowered(unwanted); }, 1000ms));
         p.finishForExit();
         CHILD_CHECK(!lowered(unwanted));

@@ -1,8 +1,15 @@
 //===- WebSocket.cpp - eco/system kernel module WebSocket -----------------===//
 //
-// Each body copies the fields of its payload into C++ values before its first allocation, since raw pointers into
-// the payload are stale after one; the larger payloads are read inside a braced scope that does not allocate. The
-// reactor commands and the pool job capture shared pointers and copied values, never heap pointers.
+// Two rules about the Elm heap shape the bodies. An allocation there may move objects, so a body copies what it needs
+// out of its payload before it first allocates; the braced scopes that read a payload do not allocate on the Elm heap.
+// And the reactor and pool threads may not touch the heap, so reactor commands and pool jobs capture only shared
+// pointers and copied values.
+//
+// Reactor commands run in the order they were submitted. A body that creates streams submits the command that makes the
+// WebSocket or message ready for them first, so that it runs before any request the streams make.
+//
+// A TLS dial takes two Tasks. The first builds the TLS settings on the worker pool, because that can block. Its result
+// is the second Task, which starts the dial. The dial's inputs wait between the two in `PendingTable`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -34,25 +41,25 @@ namespace Eco::System {
 
 namespace {
 
-/// The message of the ENOTSUP failures on Windows.
+/// The message of the ENOTSUP failures on Windows. Unused in other builds.
 [[maybe_unused]] constexpr const char* kWindows = "eco/system: WebSockets are not supported on Windows yet";
 
-/// Returns the shared reactor.
+/// Returns the process's reactor.
 IoReactor& reactor() { return IoReactor::instance(); }
 
 // --- Payload decoding (no allocation) ---------------------------------------------
 
-/// Returns whether `b` is the boxed True constant. Does not allocate.
+/// Returns whether `b`, an Elm Bool, is True. Does not allocate.
 bool isElmTrue(HPointer b) { return ::Elm::hpBits(b) == ::Elm::hpBits(alloc::elmTrue()); }
 
-/// Returns the Int in field `slot` of a tuple whose unboxed-field mask is `mask`, read from `u` whether the field is
-/// stored unboxed or as a boxed Int. Does not allocate.
+/// Returns the Int in `u`, which is field `slot` of a tuple whose `header.unboxed` is `mask`. The field may hold the
+/// Int raw or refer to a boxed one. Does not allocate.
 int64_t slotInt(const Unboxable& u, u32 mask, int slot) {
     if (Elm::tupleFieldKind(mask, slot) == 1) return u.i;
     return static_cast<ElmInt*>(Allocator::resolveFast(u.p))->value;
 }
 
-/// Returns the value of the boxed Int `captured`. Does not allocate.
+/// Returns the value of the boxed Int `captured`, which must not be a raw one. Does not allocate. Nothing calls it.
 int64_t payloadInt(HPointer captured) {
     return static_cast<ElmInt*>(Allocator::resolveFast(captured))->value;
 }
@@ -69,8 +76,8 @@ HeaderList headerPairs(HPointer list) {
     return out;
 }
 
-/// Resumes the task with `task` at once, without parking, and returns `()` as the body's kill handle. `task` is
-/// rooted across the call; `resume` must be rooted by the caller.
+/// Completes the waiting Task of a body that has not parked `resume`, by calling `resume` with `task`, and returns
+/// `()`, the kill handle that cancels nothing. The caller must have rooted `resume`, but not `task`.
 HPointer resumeNow(HPointer& resume, HPointer task) {
     Elm::StackRootGuard g(&task);
     Scheduler::callClosure1(resume, task);
@@ -79,27 +86,30 @@ HPointer resumeNow(HPointer& resume, HPointer task) {
 
 // --- dial ---------------------------------------------------------------------------
 
-/// The inputs of a dial, copied out of its payload.
+/// The inputs of a dial, copied out of the payload that `wsDialBody` describes.
 struct DialArgs {
     std::vector<std::string> addresses;
     int64_t port = 0;
     int64_t timeoutMs = 0;
     bool tls = false;
     std::string serverName;
-    int64_t verification = 0;  ///< 0 for the system's certificates, 1 for those in `pem`, 2 for none.
+    int64_t verification = 0;  ///< The verification mode that `buildTlsClientConfig` takes.
     std::string pem;
     std::string request;   ///< The serialized HTTP/1.1 request head.
-    // The request target, and whether the dial offers h2; `authority` and `h2Headers` are filled only when it does.
+    // For HTTP/2. `target` is always the request target; `authority` and `h2Headers` are filled only if `http2` was
+    // asked for.
     bool http2 = false;
     std::string target, authority;
     HeaderList h2Headers;
 };
 
-/// Derives the extended CONNECT's fields from the HTTP/1.1 request `headers`: the value of Host is written to
-/// `authority`, and every other header that passes `httpHeaderValid` is appended to `out` with its name lower-cased,
-/// except Upgrade, Connection, Sec-WebSocket-Key, Keep-Alive, Proxy-Connection, Transfer-Encoding, TE, an empty name
-/// and a pseudo-header. Those are the connection-specific fields HTTP/2 does not carry (RFC 9113, "Connection-Specific
-/// Header Fields").
+/// Derives the fields of an HTTP/2 extended CONNECT from the HTTP/1.1 request `headers`.
+///
+/// The value of Host is written to `authority`, unchecked; the last one counts, and without one `authority` is left as
+/// it was. The other headers are appended to `out` in order with their names in lower case, except these: Upgrade,
+/// Connection, Keep-Alive, Proxy-Connection, Transfer-Encoding and TE, which describe an HTTP/1.1 connection;
+/// Sec-WebSocket-Key, which the CONNECT does without; names that are empty or start with a colon, the mark of HTTP/2's
+/// own fields; and any header that fails `httpHeaderValid`.
 void h2RequestFields(const HeaderList& headers, std::string& authority, HeaderList& out) {
     for (const auto& [name, value] : headers) {
         std::string n = name;
@@ -120,26 +130,28 @@ void h2RequestFields(const HeaderList& headers, std::string& authority, HeaderLi
 
 #ifndef _WIN32
 
-/// The inputs of a TLS dial, kept on the eco thread from the end of its first stage (building the TLS client
-/// settings on the work pool) until its second stage starts the dial.
+/// A TLS dial whose TLS settings have been built and which has not started: its inputs and the settings.
 struct PendingDial {
     DialArgs args;
     std::shared_ptr<TlsClientConfig> cfg;
-    std::shared_ptr<TlsClientConfig> cfgH1;   ///< ALPN http/1.1 only, for the redial; null unless h2 is offered.
+    std::shared_ptr<TlsClientConfig> cfgH1;   ///< Offers only http/1.1, for a redial; null unless `cfg` offers h2.
 };
 
-/// The TLS dials between their two stages, keyed by an id that the second stage's payload carries, for one heap
-/// generation.
+/// The TLS dials of one heap generation that are between their two Tasks, keyed by an id that the second Task carries.
+///
+/// An entry stays until the second Task runs. If the process is killed before that, it stays until the generation
+/// changes.
 struct PendingTable {
     std::unordered_map<int64_t, PendingDial> m;
-    int64_t next = 1;
-    uint64_t gen = 0;
+    int64_t next = 1;    ///< The next id. It is not reset with the entries.
+    uint64_t gen = 0;    ///< The heap generation of the entries; meaningful once `init` is true.
     bool init = false;
 };
 
-/// Returns the pending-dial table, emptying it first if the heap generation has changed. Eco thread only.
+/// Returns the table of pending dials, which is never destroyed, emptying it first if the heap generation has changed
+/// since the last call. Eco thread only.
 PendingTable& pendingTable() {
-    static auto* t = new PendingTable();   // leaked; eco thread only
+    static auto* t = new PendingTable();
     uint64_t g = currentHeapGeneration();
     if (!t->init || t->gen != g) {
         t->init = true;
@@ -149,10 +161,14 @@ PendingTable& pendingTable() {
     return *t;
 }
 
-/// Parks the dialling task under a new token with its hold, registers a `DialJob` for `a` as the token's pending
-/// dial, starts it on the reactor, and returns a kill handle that cancels it. `factory` makes the transport (null for
-/// plain TCP), and `h1Factory` the HTTP/1.1-only TLS transport for a redial; h2 is offered only when `a` asks for it
-/// with TLS and `h1Factory` is set. Sets `token` and `counted` for the caller's `ECO_SYSTEM_ASYNC_GUARD`.
+/// Starts the dial that `a` describes, parks `resume` to wait for its result, and returns the kill handle that cancels
+/// it.
+///
+/// `factory` makes the transport, or is null for plain TCP. `h1Factory` makes the TLS transport that offers only
+/// HTTP/1.1, for a redial; if it is null, HTTP/2 is not used. The time limit of `a` starts here.
+///
+/// The caller must have rooted `resume`. `token` and `counted` are the variables of its `ECO_SYSTEM_ASYNC_GUARD`, which
+/// this sets to the resume token and true when it parks.
 HPointer startDial(DialArgs a, TransportFactory factory, TransportFactory h1Factory, HPointer& resume,
                    uint64_t& token, bool& counted) {
     ensureWsTables();
@@ -179,8 +195,10 @@ HPointer startDial(DialArgs a, TransportFactory factory, TransportFactory h1Fact
     return makeKillHandle(token, &cancelPendingDial);
 }
 
-/// The body of a TLS dial's second stage: takes the `PendingTable` entry whose id is the raw Int `captured` and
-/// starts its dial. Fails with ECANCELED "connect ECANCELED" if the entry is gone, as it is after a heap reset.
+/// Starts a TLS dial whose settings are built; the body of the dial's second Task.
+///
+/// `captured` is the id of its `PendingTable` entry, a raw Int, and the entry is removed. The Task gives the result of
+/// the dial, or fails with ECANCELED "connect ECANCELED" if there is no such entry, as after a heap reset.
 HPointer dialStage2Body(uint64_t captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
@@ -197,16 +215,17 @@ HPointer dialStage2Body(uint64_t captured, HPointer resume) {
     )
 }
 
-/// The result of a TLS dial's first stage: the client settings and the dial's inputs, or a failure, when `code`
-/// is not empty.
+/// What the pool job of a TLS dial's first Task produces: the TLS settings with the dial's inputs, or, when `code` is
+/// not empty, a failure.
 struct DialPrep {
     DialArgs args;
-    std::shared_ptr<TlsClientConfig> cfg, cfgH1;
+    std::shared_ptr<TlsClientConfig> cfg, cfgH1;   ///< As in `PendingDial`.
     std::string code, message;
 };
 
-/// Completes a TLS dial's first stage on the eco thread: returns the failure, or files the result in the
-/// `PendingTable` and returns the Task of the second stage, so that the first stage's task continues with it.
+/// Returns the Task that a TLS dial continues with once its pool job has finished: a failure if the job failed,
+/// otherwise the dial's second Task, whose inputs it moves from `pr` to the `PendingTable`. A `CompleteFn`; `pr` must
+/// hold a `DialPrep`.
 HPointer dialPrepared(PoolResult& pr) {
     auto& r = pr.as<DialPrep>();
     if (!r.code.empty()) return failFErr(r.code, r.message);
@@ -218,7 +237,7 @@ HPointer dialPrepared(PoolResult& pr) {
 
 #endif // !_WIN32
 
-/// Builds the Elm `( code, reason, clean )` of `info`. Allocates; the result is not rooted.
+/// Builds the Elm tuple `( code, reason, clean )` of `info`. Allocates on the Elm heap; the result is not rooted.
 HPointer closeInfoTuple(const WsCloseInfo& info) {
     HPointer reason = alloc::allocStringFromUTF8(info.reason);
     return alloc::tuple3(alloc::unboxedInt(info.code), alloc::boxed(reason),
@@ -291,7 +310,6 @@ HPointer wsDialBody(HPointer captured, HPointer resume) {
             a.http2 = false;
             return startDial(std::move(a), nullptr, nullptr, resume, token, counted);
         }
-        // The TLS client settings are built on the pool: loading CA files blocks.
         ensureTlsInit();
         auto& s = Scheduler::instance();
         token = s.parkResume(resume, HoldKind::Task, "WebSocket.dialPrepare");
@@ -378,7 +396,6 @@ HPointer wsReadUpgradeBody(HPointer captured, HPointer resume) {
 void wsOpenOnConn(const std::shared_ptr<Conn>& c, const std::shared_ptr<WsCore>& core, std::string response,
                   uint64_t tok, uint64_t gen, int64_t wsId) {
     HoldProtocol* hold = c ? dynamic_cast<HoldProtocol*>(c->protocol()) : nullptr;
-    // A client handshake over HTTP/2: an answered extended CONNECT parked in its session.
     Http2ClientProtocol* h2c = c && !hold ? dynamic_cast<Http2ClientProtocol*>(c->protocol()) : nullptr;
     WsEvent ev;
     ev.kind = WsEvent::Kind::Opened;
@@ -393,8 +410,6 @@ void wsOpenOnConn(const std::shared_ptr<Conn>& c, const std::shared_ptr<WsCore>&
         postWsEvent(std::move(ev));
         return;
     }
-    // `Opened` is posted only once the core is bound or installed, and failed if that did not take: a success
-    // posted first could leave the core neither attached nor ended, and every request on it unanswered.
     SocketEvent se;
     c->describe(se, std::string());
     ev.local = se.local;
@@ -402,7 +417,7 @@ void wsOpenOnConn(const std::shared_ptr<Conn>& c, const std::shared_ptr<WsCore>&
     if (h2c) {
         auto port = std::make_shared<H2StreamPort>(core);
         if (!h2c->bindPort(port)) {
-            port->bind(nullptr, std::string());   // closes the core
+            port->bind(nullptr, std::string());   // ends the core
             ev.failed = true;
             ev.code = "ECONNRESET";
             ev.message = "socket closed";
@@ -411,10 +426,10 @@ void wsOpenOnConn(const std::shared_ptr<Conn>& c, const std::shared_ptr<WsCore>&
         return;
     }
     std::string left = hold->takeLeftover();
-    (void)c->setNoDelay(true);   // small frames (pongs, pings) go out at once
-    // The codec writes the response when it is installed, so that a failed write reaches the core as an error.
-    // Once it is installed (`onOpen` ran and attached the core), the core ends however the connection does, even if
-    // that happened at once (a failed write, a Close among the leftover bytes), so the open has succeeded.
+    (void)c->setNoDelay(true);   // so that small frames, such as pongs, go out at once
+    // The protocol writes the response, not this function, so that a failed write reaches the core as an error. Once
+    // the core is attached it ends whenever the connection does. The open has then succeeded, even if the connection
+    // ended at once, through a failed write or a Close among the leftover bytes.
     c->setProtocol(std::make_unique<WsProtocol>(core, std::move(response)), std::move(left));
     if (!core->isAttached()) {
         core->portClosed();   // posts `Closed`
@@ -427,9 +442,11 @@ void wsOpenOnConn(const std::shared_ptr<Conn>& c, const std::shared_ptr<WsCore>&
 #endif // !_WIN32
 
 #if ECO_TEST_HOOKS && !defined(_WIN32)
-// Test-only: `ECO_WS_CLOSE_TIMEOUT_MS_FOR_TEST`, when set to a positive number of milliseconds,
-// replaces every connection's close timeout (always 30 s from Elm), so that
-// WebSocketCloseTimeoutTest need not wait 30 s. Read once.
+/// Returns the close timeout, in milliseconds, that the environment variable `ECO_WS_CLOSE_TIMEOUT_MS_FOR_TEST` asks
+/// for, or 0 if it is unset or not a number. The variable is read once, at the first call.
+///
+/// Test-only: a positive value replaces the close timeout of every WebSocket opened. The Elm module always asks for 30
+/// seconds, which is long for a test to wait.
 static int64_t closeTimeoutOverrideForTest() {
     static const int64_t ms = [] {
         const char* v = std::getenv("ECO_WS_CLOSE_TIMEOUT_MS_FOR_TEST");
@@ -476,7 +493,6 @@ HPointer wsOpenBody(HPointer captured, HPointer resume) {
             hbInterval = slotInt(t2->a, t2->header.unboxed, 0);
             hbTimeout = slotInt(t2->b, t2->header.unboxed, 1);
             closeTimeout = slotInt(t2->c, t2->header.unboxed, 2);
-            // ( threshold (-1: no deflate), ( ourNoContext, ourBits ), ( peerNoContext, peerBits ) )
             Tuple3* t3 = asTuple3(p3);
             threshold = slotInt(t3->a, t3->header.unboxed, 0);
             Tuple2* ours = asTuple2(t3->b.p);
@@ -496,14 +512,13 @@ HPointer wsOpenBody(HPointer captured, HPointer resume) {
             return resumeNow(resume, failFErr("EINVAL", "open EINVAL: the handshake was answered already"));
         }
         if (mode != 1 && mode != 2) return resumeNow(resume, failFErr("EINVAL", "open EINVAL: unknown mode"));
-        // The role must be the handshake's own (decision D13); checked before anything is created.
         if (role != (it->second.server ? 1 : 0)) {
             return resumeNow(resume, failFErr("EINVAL", "open EINVAL: the role does not match the handshake"));
         }
         std::shared_ptr<Conn> c = std::move(it->second.conn);
         std::shared_ptr<H2PendingUpgrade> h2 = std::move(it->second.h2);
-        // Released at the end of the scope, after the parkResume below, so that the program is never left with
-        // neither hold.
+        // Released at the end of the scope, after the parkResume below, so that the program is not left without a hold
+        // in between.
         HoldRelease peerHold(it->second.peerHold);
         t.handshakes.erase(it);
         std::string response = role == 1 && !h2 ? serializeResponse(static_cast<int>(status), headers, false,
@@ -548,7 +563,7 @@ HPointer wsOpenBody(HPointer captured, HPointer resume) {
                 if (ok) {
                     auto port = std::make_shared<H2StreamPort>(core);
                     ok = h2->accept(st, headers, port);
-                    if (!ok) port->bind(nullptr, std::string());   // closes the core
+                    if (!ok) port->bind(nullptr, std::string());   // ends the core
                 } else {
                     core->portClosed();
                 }
@@ -557,16 +572,17 @@ HPointer wsOpenBody(HPointer captured, HPointer resume) {
                     ev.code = "ECONNRESET";
                     ev.message = "socket closed";
                 }
-                // After the accept, as in `wsOpenOnConn`: a success means the core is bound to the stream.
+                // Posted last, so that the core has been bound or has ended, as in `wsOpenOnConn`.
                 postWsEvent(std::move(ev));
             });
         }
-        // Submitted before the stream pairs are created below, whose first requests then reach an installed codec:
-        // reactor commands run in submission order.
+        // Either command is submitted before the stream pairs are created below, whose first requests then find the
+        // core attached or ended.
         if (!h2) reactor().submit([c, core, response = std::move(response), tok, gen, wsId]() mutable {
             wsOpenOnConn(c, core, std::move(response), tok, gen, wsId);
         });
-        // fromWire and toWire, rooted since they were read, are stored in the pairs, which scan them.
+        // Rooted since they were read, both words are current here; the pairs keep them where the collector updates
+        // them.
         int64_t rid = createMappedSource(new WsReadChannel(core, wsId), enc(fromWire));
         int64_t wid = createMappedSink(new WsWriteChannel(core, wsId), enc(toWire));
         if (WsEntry* e = findWs(wsId)) {
@@ -601,12 +617,10 @@ HPointer wsRejectBody(HPointer captured, HPointer resume) {
         auto& t = wsTables();
         auto it = t.handshakes.find(id);
         if (it == t.handshakes.end()) return resumeNow(resume, succeedUnit());
-        // Only a server handshake can be refused (decision D13). A client one (made by `dial`) is left in place,
-        // unanswered, and the Task, which cannot fail, completes at once.
         if (!it->second.server) return resumeNow(resume, succeedUnit());
         std::shared_ptr<Conn> c = std::move(it->second.conn);
         std::shared_ptr<H2PendingUpgrade> h2 = std::move(it->second.h2);
-        // Released at the end of the scope, after the parkResume below.
+        // Released at the end of the scope, after the parkResume below, as in `wsOpenBody`.
         HoldRelease peerHold(it->second.peerHold);
         t.handshakes.erase(it);
         if (status < 100 || status > 999) status = 400;
@@ -730,7 +744,7 @@ HPointer wsOpenOutgoingBody(HPointer captured) {
         std::shared_ptr<WsCore> core = e->core;
         uint64_t seq = ++e->outSeq;
         uint8_t opcode = kind == 1 ? ws::kOpText : ws::kOpBinary;
-        // Submitted before any write through the pair created below, which therefore finds the stream open.
+        // Submitted before the pair is created below, so that its writes find the message open.
         reactor().submit([core, seq, opcode] { core->openOutgoing(seq, opcode); });
         auto* ch = new WsOutChannel(core, seq);
         int64_t pid = kind == 1 ? createTextChannelSink(ch) : createChannelSink(ch);

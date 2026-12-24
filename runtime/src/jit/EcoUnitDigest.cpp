@@ -1,4 +1,14 @@
 //===- EcoUnitDigest.cpp - Content digests and facts of cached units ------===//
+//
+// The text form of the unit facts is made of lines, each ended by a newline. The first line gives the version of the
+// format. After it come sections. A section is a line `<name>=<count>` followed by that many lines, each holding one
+// string, escaped so that it cannot contain a newline.
+//
+// Six sections are always present, in a fixed order. Up to three more follow, also in a fixed order, and each is
+// written only when it has something to say: `swap`, `swap-sites` (only after `swap`) and `profile`. A unit that has
+// none of these facts has a text of six sections.
+//
+//===----------------------------------------------------------------------===//
 
 #include "EcoUnitDigest.h"
 
@@ -13,15 +23,15 @@ namespace eco::jit {
 
 namespace {
 
-/**
- * A stream that feeds everything written to it into a BLAKE3 hasher, so a
- * module is digested as it is printed, without its text in memory.
- */
+/// An output stream that computes the BLAKE3 digest of what is written to it.
+///
+/// It does not keep the text, so a large module can be digested as it is printed.
 class Blake3Stream final : public llvm::raw_ostream {
 public:
+    /// Creates a stream to which nothing has been written.
     Blake3Stream() { SetBufferSize(1 << 16); }
     ~Blake3Stream() override { flush(); }
-    // Returns the digest of everything written.
+    /// Returns the digest of everything written so far.
     Digest finish() {
         flush();
         return hasher_.final();
@@ -35,11 +45,11 @@ private:
     uint64_t current_pos() const override { return pos_; }
 
     llvm::BLAKE3 hasher_;
-    uint64_t pos_ = 0;
+    uint64_t pos_ = 0;   ///< The number of bytes given to `hasher_`, without those still in the buffer.
 };
 
-// Escapes `name` for one line of the facts text: `\` as `\\`, a newline as
-// `\n`, every other byte below 0x20 or from 0x7f as `\xHH`.
+/// Returns `name` in a form that fits on one line of the facts text: a backslash becomes `\\`, a newline becomes `\n`,
+/// and any other byte below 0x20 or above 0x7e becomes `\x` and two hexadecimal digits.
 std::string escapeName(llvm::StringRef name) {
     static const char hex[] = "0123456789abcdef";
     std::string out;
@@ -60,7 +70,8 @@ std::string escapeName(llvm::StringRef name) {
     return out;
 }
 
-// Reverses `escapeName`; false on a malformed escape.
+/// Writes to `out` the string that `escapeName` turned into `text`, and returns whether every escape in `text` is well
+/// formed. If one is not, `out` holds the part before it.
 bool unescapeName(llvm::StringRef text, std::string &out) {
     out.clear();
     for (size_t i = 0; i < text.size(); ++i) {
@@ -88,16 +99,26 @@ bool unescapeName(llvm::StringRef text, std::string &out) {
     return true;
 }
 
-// Version 2 adds the diagnostics section (13 review K5): the unit's warnings
-// and remarks, as one escaped line when there are any.
+/// The first line of the facts text, with the version of the format. `decodeUnitFacts` refuses any other, so the number
+/// must change with any change of format that would make an older text be read wrongly.
 const char *const kFactsHeader = "eco-unit-facts=2";
+/// The number of sections that are always present.
 constexpr int kSectionCount = 6;
+/// The names of the sections that are always present, in the order in which they are written. `encodeUnitFacts` and
+/// `decodeUnitFacts` refer to them by index. The first five hold `bodies`, the `stampedDefs`, `allDefs` and
+/// `leafDecls` of `gcReport`, and `externalNames`. `diagnostics` holds the whole text as one string, or nothing if
+/// the lowering reported nothing.
 const char *const kSections[kSectionCount] = {"bodies",     "stamped-defs",   "all-defs",
                                               "leaf-decls", "external-names", "diagnostics"};
-const char *const kSwapSection = "swap";   // optional, after the six (CGEN_109)
-const char *const kSwapSitesSection = "swap-sites";   // optional, after swap only (CGEN_110)
-const char *const kProfileSection = "profile";   // optional, last (CGEN_112)
+/// The name of the optional section for the loop-swap facts: the digest of the loops together, then the names of the
+/// loop entries.
+const char *const kSwapSection = "swap";
+/// The name of the optional section for the digest of each loop by itself, one for each entry in the `swap` section.
+const char *const kSwapSitesSection = "swap-sites";
+/// The name of the optional section for the profile layout, in the lines that `profileLines` makes.
+const char *const kProfileSection = "profile";
 
+/// Appends to `out` the section `name`, with one escaped line for each string in `names`.
 void appendSection(std::string &out, const char *name, const std::vector<std::string> &names) {
     out += name;
     out += '=';
@@ -109,10 +130,12 @@ void appendSection(std::string &out, const char *name, const std::vector<std::st
     }
 }
 
-// The profile layout as section lines (CGEN_112): `words <w> skipped <s>`, then per function
-// `f <member> <hash> <blocks> <lost>` and `e` followed by its sites, each `s<ordinal>:<n>` with
-// `@<first word>` unless lost and `!` when lost. (The `e` line held the branch edges of P3 too,
-// before user ruling U20 removed them; a token that is not a site is refused.)
+/// Returns the lines of the `profile` section for `p`, not yet escaped.
+///
+/// The first is `words <words> skipped <skipped>`. Each function then has two lines. The first is
+/// `f <member> <hash> <blocks> <lost>`, where `<lost>` is 0 or 1. The second is `e`, then for each site a space and
+/// `s<ordinal>:<n>`, followed by `@<word>` if the site has words in the profile block and by `!` if it is lost. A lost
+/// site can have both.
 std::vector<std::string> profileLines(const eco::ProfileLayout &p) {
     std::vector<std::string> out;
     out.push_back("words " + std::to_string(p.words) + " skipped " + std::to_string(p.skipped));
@@ -132,6 +155,8 @@ std::vector<std::string> profileLines(const eco::ProfileLayout &p) {
     return out;
 }
 
+/// Parses `t` as a decimal number of one to ten digits and returns whether it is one and is at most `limit`. `v`
+/// receives the number, and is meaningful only if the result is true.
 bool parseNumber(llvm::StringRef t, uint64_t limit, uint64_t &v) {
     if (t.empty() || t.size() > 10 || t.find_first_not_of("0123456789") != llvm::StringRef::npos ||
         t.getAsInteger(10, v))
@@ -139,8 +164,12 @@ bool parseNumber(llvm::StringRef t, uint64_t limit, uint64_t &v) {
     return v <= limit;
 }
 
-// Reverses `profileLines`; false on anything else (a site's words outside the block or used
-// twice, a token that is not a site, a function without a site).
+/// Reads into `p`, which must be empty, the layout that `profileLines` turned into `lines`, and returns whether the
+/// lines are well formed. If they are not, `p` may be partly filled.
+///
+/// Besides the form of the lines, this checks that each function has a site, and that the words of the sites lie
+/// within the profile block and do not overlap. To do so it allocates one byte for each word of the block. The number
+/// of words is taken from the text and is limited only to 32 bits.
 bool parseProfile(llvm::ArrayRef<std::string> lines, eco::ProfileLayout &p) {
     if (lines.empty() || (lines.size() - 1) % 2 != 0)
         return false;
@@ -209,8 +238,8 @@ bool parseProfile(llvm::ArrayRef<std::string> lines, eco::ProfileLayout &p) {
 } // namespace
 
 Digest unitContentDigest(mlir::ModuleOp module) {
-    // Every flag explicit: the constructor reads MLIR's printing options when
-    // a host registered them (ecoc, eco-boot), and none may change the text.
+    // Every flag is set, because the constructor takes defaults from MLIR's command-line options where a program has
+    // registered them, and those must not change the text.
     mlir::OpPrintingFlags flags;
     flags.printGenericOpForm(true)
         .enableDebugInfo(/*enable=*/true, /*prettyForm=*/false)
@@ -220,9 +249,9 @@ Digest unitContentDigest(mlir::ModuleOp module) {
         .printValueUsers(false)
         .printUniqueSSAIDs(false)
         .printNameLocAsPrefix(false)
-        .elideLargeElementsAttrs(std::numeric_limits<int64_t>::max())    // never elide
-        .elideLargeResourceString(std::numeric_limits<int64_t>::max())   // never elide
-        .printLargeElementsAttrWithHex(100);                              // MLIR's default, fixed
+        .elideLargeElementsAttrs(std::numeric_limits<int64_t>::max())
+        .elideLargeResourceString(std::numeric_limits<int64_t>::max())
+        .printLargeElementsAttrWithHex(100);   // MLIR's own default.
     Blake3Stream os;
     module->print(os, flags);
     return os.finish();
@@ -240,19 +269,13 @@ std::string encodeUnitFacts(const eco::LoweredUnit &lowered) {
     if (!lowered.diagnostics.empty())
         diagnostics.push_back(lowered.diagnostics);
     appendSection(out, kSections[5], diagnostics);
-    // The swap facts (CGEN_109), an optional last section written only when
-    // there are any, so the text of every other unit is unchanged: the
-    // digest, then the loop entries in site order.
     if (!lowered.swap.empty()) {
         std::vector<std::string> swap{lowered.swap.digest};
         swap.insert(swap.end(), lowered.swap.entries.begin(), lowered.swap.entries.end());
         appendSection(out, kSwapSection, swap);
-        // The lazy forms' site digests (CGEN_110), one per entry, only when
-        // there are any: eager facts text is unchanged.
         if (!lowered.swap.siteDigests.empty())
             appendSection(out, kSwapSitesSection, lowered.swap.siteDigests);
     }
-    // The profile layout (CGEN_112), last, only when there is one.
     if (!lowered.profile.empty())
         appendSection(out, kProfileSection, profileLines(lowered.profile));
     return out;
@@ -262,8 +285,7 @@ llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered) {
     auto bad = [](const llvm::Twine &why) {
         return llvm::createStringError(llvm::Twine("unit facts: ") + why);
     };
-    // Every line ends with a newline, so the text splits into whole lines and
-    // nothing trails the last section.
+    // The last newline is dropped, because the split would otherwise give an extra empty line after the last one.
     if (facts.empty() || facts.back() != '\n')
         return bad("not newline-terminated");
     llvm::SmallVector<llvm::StringRef, 64> lines;
@@ -295,16 +317,18 @@ llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered) {
             parsed[s].push_back(std::move(name));
         }
     }
-    // The optional sections, by name, in their one order: swap (CGEN_109), swap-sites (CGEN_110,
-    // only after swap) and profile (CGEN_112); no other order and no repeat.
     eco::LoopSwapFacts swap;
     eco::ProfileLayout profile;
+    // Whether the line at `at` is the header of section `name`, with a count, stored in `n`, that the lines after it
+    // can satisfy.
     auto header = [&](const char *name, uint64_t &n) {
         llvm::StringRef line = lines[at];
         return line.consume_front(name) && line.consume_front("=") && !line.empty() &&
                line.size() <= 9 && line.find_first_not_of("0123456789") == llvm::StringRef::npos &&
                !line.getAsInteger(10, n) && n <= lines.size() - at - 1;
     };
+    // Whether the line at `at` begins with `name=`. A bad count is then an error in that section, not a sign that the
+    // section is absent.
     auto isSection = [&](const char *name) {
         return at < lines.size() && lines[at].starts_with(name) &&
                lines[at].size() > strlen(name) && lines[at][strlen(name)] == '=';
@@ -323,7 +347,6 @@ llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered) {
             else
                 swap.entries.push_back(std::move(name));
         }
-        // Then, optionally, one site digest per entry (CGEN_110).
         if (isSection(kSwapSitesSection)) {
             uint64_t m = 0;
             if (!header(kSwapSitesSection, m) || m != swap.entries.size())
@@ -356,6 +379,7 @@ llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered) {
         return bad("trailing lines");
     if (parsed[5].size() > 1 || (parsed[5].size() == 1 && parsed[5][0].empty()))
         return bad("bad diagnostics");
+    // Nothing can fail from here on, so an error leaves `lowered` unchanged.
     lowered.bodies = std::move(parsed[0]);
     lowered.gcReport.stampedDefs = std::move(parsed[1]);
     lowered.gcReport.allDefs = std::move(parsed[2]);

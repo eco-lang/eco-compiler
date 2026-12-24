@@ -1,6 +1,7 @@
 //===- Socket.cpp - eco/system kernel module Socket: binding bodies -------===//
 //
-// No body holds a raw pointer into its payload across an allocation on the Elm heap, which may move the payload.
+// A body reads a tuple payload through raw pointers, and a GC point may move the tuple. Such a body therefore first
+// copies what it needs into C++ variables, in a scope that has no GC point.
 //
 //===----------------------------------------------------------------------===//
 
@@ -31,25 +32,25 @@ namespace Eco::System {
 
 namespace {
 
-// --- Payload decoding (no allocation) ---------------------------------------------
+// --- Helpers ----------------------------------------------------------------------
 
-// Returns whether `b` is Elm's True.
+/// Returns whether the Bool `b` is True. Not a GC point.
 bool isElmTrue(HPointer b) { return ::Elm::hpBits(b) == ::Elm::hpBits(alloc::elmTrue()); }
 
-// Returns the Int in tuple slot `u`, whose kind is read from the tuple's header mask `mask` at index `slot`: the raw
-// value when the slot is unboxed, else the value of the boxed `ElmInt` it points to.
+/// Returns the Int that `u` holds, raw or boxed, where `u` is slot `slot` of a tuple whose kind mask is `mask`. Not a
+/// GC point.
 int64_t slotInt(const Unboxable& u, u32 mask, int slot) {
     if (Elm::tupleFieldKind(mask, slot) == 1) return u.i;
     return static_cast<ElmInt*>(Allocator::resolveFast(u.p))->value;
 }
 
-// Returns the value of `captured`, which must be a boxed `ElmInt`.
+/// Returns the value of `captured`, which must be a boxed Int. Not a GC point.
 int64_t payloadInt(HPointer captured) {
     return static_cast<ElmInt*>(Allocator::resolveFast(captured))->value;
 }
 
-// Completes an async body's Task now by passing `task` to `resume`, and returns `()` as the kill handle. Runs Elm
-// code. `resume` must be rooted by the caller.
+/// Completes an async body's Task at once by passing the finished Task `task` to `resume`, and returns `()` as the kill
+/// handle. The caller must have rooted `resume` and must not have parked it. A GC point.
 HPointer resumeNow(HPointer& resume, HPointer task) {
     Elm::StackRootGuard g(&task);
     Scheduler::callClosure1(resume, task);
@@ -57,31 +58,32 @@ HPointer resumeNow(HPointer& resume, HPointer task) {
 }
 
 #ifdef _WIN32
-// Completes an async body's Task now with the FErr ENOTSUP, as `resumeNow` does.
+/// Completes an async body's Task at once, as `resumeNow` does, with an FErr whose code is ENOTSUP.
 HPointer unsupported(HPointer& resume) {
     return resumeNow(resume, failFErr("ENOTSUP", "eco/system: sockets are not supported on Windows yet"));
 }
 #endif
 
-// Returns the message `"<syscall> <code>"`, followed by a space and `what` when `what` is not empty.
+/// Returns the message `"<syscall> <code>"`, followed by a space and `what` when `what` is not empty.
 std::string codeMessage(const char* syscall, const std::string& code, const std::string& what) {
     std::string m = std::string(syscall) + " " + code;
     if (!what.empty()) m += " " + what;
     return m;
 }
 
-// Returns the shared IO reactor.
+/// Returns the process's reactor, which is never destroyed.
 IoReactor& reactor() { return IoReactor::instance(); }
 
 // --- lookup -----------------------------------------------------------------------
 
-// The outcome of a lookup on a worker: the addresses, or, when `code` is not empty, the FErr.
+/// The outcome of a lookup: the addresses, or, when `code` is not empty, the FErr it failed with.
 struct LookupRes {
     std::vector<std::string> addresses;
     std::string code, message;
 };
 
-// Resolves `name` on a worker thread, as `socketLookupBody` describes.
+/// Resolves `name` and returns the outcome, as `socketLookupBody` describes. It may block, and touches no Elm value, so
+/// it runs on a worker thread.
 LookupRes lookupWork(const std::string& name) {
     LookupRes r;
     if (name.empty()) {
@@ -97,7 +99,7 @@ LookupRes lookupWork(const std::string& name) {
     hints.ai_flags = 0;
     struct addrinfo* res = nullptr;
     int rc = ::getaddrinfo(name.c_str(), nullptr, &hints, &res);
-    int sysErr = errno;   // read at once: gaiCode needs it for EAI_SYSTEM
+    int sysErr = errno;   // read before another call can change it, as `gaiCode` needs
     if (rc != 0) {
         r.code = gaiCode(rc, sysErr);
         r.message = "getaddrinfo " + r.code + " " + name;
@@ -125,7 +127,8 @@ LookupRes lookupWork(const std::string& name) {
     return r;
 }
 
-// Turns a lookup's outcome into its Task on the eco thread: a failure, or a `List String` of the addresses.
+/// Returns the Task for the lookup outcome in `pr`: a failure, or a success with the addresses as a `List String`. It
+/// is the `CompleteFn` of a lookup.
 HPointer lookupComplete(PoolResult& pr) {
     auto& r = pr.as<LookupRes>();
     if (!r.code.empty()) return failFErr(r.code, r.message);
@@ -137,7 +140,7 @@ HPointer lookupComplete(PoolResult& pr) {
 
 // --- listen -----------------------------------------------------------------------
 
-// Closes `fd` when it is not negative, ignoring failure. Does nothing on Windows.
+/// Closes `fd` if it is not negative, ignoring failure. Does nothing on Windows.
 void closeQuietly(int fd) {
 #ifndef _WIN32
     if (fd >= 0) (void)::close(fd);
@@ -146,7 +149,7 @@ void closeQuietly(int fd) {
 #endif
 }
 
-// Returns a failed `ListenResult` with code `code` and the message `codeMessage("listen", code, what)`.
+/// Returns a failed `ListenResult` with code `code` and the message `codeMessage("listen", code, what)`.
 ListenResult listenFailure(const std::string& code, const std::string& what) {
     ListenResult r;
     r.code = code;
@@ -154,7 +157,8 @@ ListenResult listenFailure(const std::string& code, const std::string& what) {
     return r;
 }
 
-// Finishes a plain-transport listen on the eco thread, as `completeListen` does.
+/// Finishes the listen whose `ListenResult` is in `pr`, over the plain transport, as `completeListen` does. It is the
+/// `CompleteFn` of both listens.
 HPointer listenComplete(PoolResult& pr) { return completeListen(pr.as<ListenResult>(), nullptr); }
 
 } // namespace
@@ -202,13 +206,13 @@ ListenResult tcpListenOn(const std::string& address, int64_t port, int64_t backl
     int one = 1;
     (void)::setsockopt(r.owned.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     if (sa.family() == AF_INET6) {
-        // Set either way, so the system default does not decide.
+        // Set in both cases, so that the system default does not decide.
         int v6 = ipv6Only ? 1 : 0;
         (void)::setsockopt(r.owned.fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6, sizeof(v6));
     }
     if (::bind(r.owned.fd, sa.get(), sa.len) < 0) {
         e = errno;
-        return listenFailure(errnoName(e), what);   // r.owned closes the fd
+        return listenFailure(errnoName(e), what);   // `r.owned` closes the fd
     }
     int bl = backlog < 1 ? 1 : (backlog > 65535 ? 65535 : static_cast<int>(backlog));
     if (::listen(r.owned.fd, bl) < 0) {
@@ -233,7 +237,7 @@ ListenResult tcpListenOn(const std::string& address, int64_t port, int64_t backl
 ListenResult unixListenOn(const std::string& path, bool removeExisting, int64_t mode) {
 #ifndef _WIN32
     SockAddr sa;
-    int e = unixSockaddr(path, sa);   // fails a path that is too long before any system call
+    int e = unixSockaddr(path, sa);   // also rejects a path that is empty, too long or has a NUL
     if (e != 0) return listenFailure(errnoName(e), path);
     struct stat st;
     if (::lstat(path.c_str(), &st) == 0) {
@@ -251,8 +255,8 @@ ListenResult unixListenOn(const std::string& path, bool removeExisting, int64_t 
         e = errno;
         return listenFailure(errnoName(e), path);
     }
-    r.owned.createdPath = path;   // from here on, a failure, or a result nobody takes, unlinks it
-    // chmod before listen, so no client connects before the mode is set.
+    r.owned.createdPath = path;   // from here on, destroying `r` tries to remove the file
+    // Before `listen`, because until then no client can connect.
     if (mode >= 0 && ::chmod(path.c_str(), static_cast<mode_t>(mode & 07777)) < 0) {
         e = errno;
         return listenFailure(errnoName(e), path);
@@ -271,14 +275,14 @@ ListenResult unixListenOn(const std::string& path, bool removeExisting, int64_t 
 
 HPointer completeListen(ListenResult& r, TransportFactory factory) {
     if (!r.code.empty()) return failFErr(r.code, r.message);
-    if (!socketIoAvailable()) return socketIoUnavailable("listen");   // `r` still owns the socket and closes it
+    if (!socketIoAvailable()) return socketIoUnavailable("listen");   // `r` keeps the socket, and closes it
     ensureSocketTables();
     auto& t = socketTables();
     int64_t id = t.nextListenerId++;
     bool ownsPath = !r.owned.createdPath.empty();
     std::string listenPath = r.isUnix ? r.bound.text : std::string();
     int fd = r.owned.fd;
-    r.owned.fd = -1;                 // released to the handler
+    r.owned.fd = -1;                 // the handler owns the socket and the file from here on
     r.owned.createdPath.clear();
     auto h = std::make_shared<ListenerHandler>(fd, id, currentHeapGeneration(), r.isUnix,
                                                listenPath, ownsPath, std::move(factory));
@@ -304,8 +308,8 @@ HPointer socketStartConnect(ConnectSpec spec, TransportFactory factory, HPointer
     auto& sched = Scheduler::instance();
     token = sched.parkResume(resume, HoldKind::Task, "Socket.connect");
     counted = true;
-    // The kill handle first: it allocates, and if it throws, the guard fails the Task and releases the hold, which a
-    // connect already registered and submitted would release a second time when it completes (SOCK-12).
+    // The kill handle is made before the connect is started. If making it throws, the guard fails the Task and releases
+    // the hold, and a connect that had been submitted would release the hold a second time when it completed.
     HPointer kill = makeKillHandle(token, &cancelPendingConnect);
     Elm::StackRootGuard g(&kill);
     socketContinueConnect(std::move(spec), std::move(factory), token);
@@ -326,7 +330,7 @@ void socketContinueConnect(ConnectSpec spec, TransportFactory factory, uint64_t 
         pending.erase(token);
         throw;
     }
-    if (!submitted) {   // not reached while socketIoAvailable holds; nothing would complete the connect
+    if (!submitted) {   // not expected after the check above; nothing would complete the connect
         pending.erase(token);
         throw std::runtime_error(codeMessage("connect", kReactorUnavailableCode, kReactorUnavailableMessage));
     }
@@ -354,7 +358,7 @@ HPointer socketLookupBody(HPointer captured, HPointer resume) {
 
 #ifdef _WIN32
 
-// On Windows, tcpConnect and unixConnect fail with ENOTSUP.
+// These two fail before they reach `socketStartConnect`, which would report the missing reactor as ENOSYS instead.
 HPointer socketTcpConnectBody(HPointer /*captured*/, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
@@ -373,13 +377,13 @@ HPointer socketUnixConnectBody(HPointer /*captured*/, HPointer resume) {
 
 #else
 
-// The payload is ( ( address, port, timeoutMs ), ( noDelay, keepAliveSec ) ), the outer pair boxed.
+// The payload is ( ( address, port, timeoutMs ), ( noDelay, keepAliveSec ) ), all three tuples being heap objects.
 HPointer socketTcpConnectBody(HPointer captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
     ECO_SYSTEM_ASYNC_GUARD(FErr, resume, token, counted,
         ConnectSpec spec;
-        {   // no allocation in this scope
+        {   // no GC point in this scope
             Tuple2* p = asTuple2(captured);
             HPointer target = p->a.p;
             HPointer settings = p->b.p;
@@ -412,7 +416,7 @@ HPointer socketUnixConnectBody(HPointer captured, HPointer resume) {
 
 #endif
 
-// The payload is ( ( address, port ), ( backlog, ipv6Only ) ), the outer pair boxed.
+// The payload is ( ( address, port ), ( backlog, ipv6Only ) ), all three tuples being heap objects.
 HPointer socketTcpListenBody(HPointer captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
@@ -420,7 +424,7 @@ HPointer socketTcpListenBody(HPointer captured, HPointer resume) {
         std::string address;
         int64_t port = 0, backlog = 511;
         bool ipv6Only = false;
-        {   // no allocation in this scope
+        {   // no GC point in this scope
             Tuple2* p = asTuple2(captured);
             HPointer target = p->a.p;
             HPointer settings = p->b.p;
@@ -446,7 +450,7 @@ HPointer socketTcpListenBody(HPointer captured, HPointer resume) {
     )
 }
 
-// The payload is ( path, ( removeExisting, mode ) ), the outer pair boxed.
+// The payload is ( path, ( removeExisting, mode ) ), both tuples being heap objects.
 HPointer socketUnixListenBody(HPointer captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
@@ -454,7 +458,7 @@ HPointer socketUnixListenBody(HPointer captured, HPointer resume) {
         std::string path;
         bool removeExisting = false;
         int64_t mode = -1;
-        {   // no allocation in this scope
+        {   // no GC point in this scope
             Tuple2* p = asTuple2(captured);
             HPointer pathHP = p->a.p;
             HPointer settings = p->b.p;
@@ -488,7 +492,7 @@ HPointer socketAcceptBody(uint64_t captured, HPointer resume) {
         if (!e->held.empty()) {
             SocketEvent ev = std::move(e->held.front());
             e->held.pop_front();
-            int64_t connId = materializeConnection(ev);   // no allocation
+            int64_t connId = materializeConnection(ev);
             HPointer task = alloc::listNil();
             Elm::StackRootGuard g(&task);
             task = buildConnT(connId, ev);
@@ -497,10 +501,10 @@ HPointer socketAcceptBody(uint64_t captured, HPointer resume) {
         }
         token = Scheduler::instance().parkResume(resume, HoldKind::Task, "Socket.accept");
         counted = true;
-        // The kill handle first: it allocates, and a throw must not leave the
-        // token parked (asyncFailure releases it).
+        // The kill handle is made before the token is queued on the listener. If making it throws, the guard releases
+        // the hold, and a token that had been queued would have it released again when the listener closed.
         HPointer kill = makeKillHandle(token, &cancelParkedAccept);
-        e = findListener(id);   // looked up again after the allocation
+        e = findListener(id);   // still there, since no Elm code has run since the first lookup
         e->parkedAccepts.push_back(token);
         auto h = e->handler;
         if (h) reactor().submit([h] { h->addCredit(1); });
@@ -519,7 +523,7 @@ HPointer socketCloseListenerBody(uint64_t captured, HPointer resume) {
         auto& s = Scheduler::instance();
         token = s.parkResume(resume, HoldKind::Task, "Socket.closeListener");
         counted = true;
-        e->closeTokens.push_back(token);   // completed by ListenerClosed
+        e->closeTokens.push_back(token);   // completed when `ListenerClosed` is dispatched
         if (e->closing) return alloc::unit();
         e->closing = true;
         std::deque<uint64_t> parked;
@@ -534,9 +538,8 @@ HPointer socketCloseListenerBody(uint64_t captured, HPointer resume) {
             }
         }
         if (h) reactor().submit([h] { h->close(); });
-        // From here on the loop allocates, so `e` is not used again.
         for (uint64_t t : parked) {
-            HoldRelease acceptHold(t);
+            HoldRelease acceptHold(t);   // released at the end of the iteration, after the accept is resumed
             HPointer r = s.takePendingResume(t);
             if (alloc::isNil(r)) continue;
             HPointer task = alloc::listNil();
@@ -550,7 +553,7 @@ HPointer socketCloseListenerBody(uint64_t captured, HPointer resume) {
 
 namespace {
 
-// Asks the reactor to abort connection `connId`, with `reset` passed to `Conn::abort`. Ignores an unknown id.
+/// Asks the reactor to abort connection `connId`, with `reset` passed to `Conn::abort`. Ignores an unknown id.
 void abortConnection(int64_t connId, bool reset) {
     ensureSocketTables();
     ConnEntry* e = findConn(connId);
@@ -559,8 +562,11 @@ void abortConnection(int64_t connId, bool reset) {
     reactor().submit([c, reset] { c->abort(reset); });
 }
 
-// Runs the body of a socket-option kernel, as `socketSetNoDelayBody` describes, with `fn` as the option's setter.
-// `fn` runs on the reactor thread and returns 0 or an errno; its outcome is posted as an `OpDone` event.
+/// Does the work of a socket-option body for connection `connId`, as `socketSetNoDelayBody` describes, and returns the
+/// body's result, `()`. The other arguments but `fn` are the variables the body gives to `ECO_SYSTEM_ASYNC_GUARD`.
+///
+/// `fn` sets the option. It is called at most once, on the reactor thread, and must return 0 or an errno. It must own
+/// what it uses, because it is called after this has returned.
 HPointer optionBody(int64_t connId, HPointer& resume, uint64_t& token, bool& counted,
                     std::function<int(Conn&)> fn) {
     ensureSocketTables();
@@ -604,6 +610,7 @@ HPointer socketResetBody(uint64_t captured) {
     )
 }
 
+// The payload is ( noDelay, id ).
 HPointer socketSetNoDelayBody(HPointer captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
@@ -619,6 +626,7 @@ HPointer socketSetNoDelayBody(HPointer captured, HPointer resume) {
     )
 }
 
+// The payload is ( seconds, id ).
 HPointer socketSetKeepAliveBody(HPointer captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;

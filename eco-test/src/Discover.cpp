@@ -18,22 +18,26 @@ using JsonTape::Type;
 
 namespace {
 
-// Tells whether `text` holds a glob character.
+/// Returns whether `text` contains a character that makes it a glob: `*`, `?` or `[`.
 bool hasGlobChar(const std::string& text) {
     return text.find_first_of("*?[") != std::string::npos;
 }
 
-// Tells whether `path` names an Elm source file.
+/// Returns whether `path` has the extension `.elm`. The file system is not asked, so it may be a directory or not
+/// exist.
 bool isElmFile(const fs::path& path) {
     return path.extension() == ".elm";
 }
 
-// How the recursive walks go: into linked directories too, as elm-test-rs's globs do (a project may link its test
-// folders, as build/compiler/build-eco-tests does), past what cannot be read.
+/// The options of the recursive walks. They enter linked directories, because a project may link its test folders into
+/// place, and pass over directories that they may not read. Any other error in listing a directory ends the walk.
 constexpr fs::directory_options kWalk =
     fs::directory_options::skip_permission_denied | fs::directory_options::follow_directory_symlink;
 
-// Adds every `.elm` file under `dir` to `out`.
+/// Adds the `.elm` files at any depth under `dir` to `out`, as lexically normal paths.
+///
+/// Directories named `elm-stuff` are not entered, but `dir` itself may have that name. An error other than a refused
+/// permission ends the walk, and the files found until then are kept.
 void addElmFilesUnder(const fs::path& dir, std::set<fs::path>& out) {
     std::error_code ec;
     for (fs::recursive_directory_iterator it(dir, kWalk, ec), end;
@@ -48,7 +52,11 @@ void addElmFilesUnder(const fs::path& dir, std::set<fs::path>& out) {
     }
 }
 
-// Expands the glob components `parts[index...]` below `dir`, adding the regular `.elm` files that match.
+/// Adds to `out` the `.elm` files whose path is `dir` followed by components that match `parts` from `index` on. The
+/// paths are lexically normal.
+///
+/// `index` may be `parts.size()`: nothing is left to match, and `dir` itself is added if it is an `.elm` file. What
+/// cannot be listed is left out, and an error in the middle of a listing ends that listing.
 void expandGlob(const fs::path& dir, const std::vector<std::string>& parts, size_t index, std::set<fs::path>& out) {
     std::error_code ec;
     if (index == parts.size()) {
@@ -81,7 +89,8 @@ void expandGlob(const fs::path& dir, const std::vector<std::string>& parts, size
     }
 }
 
-// Tells whether `name` is a valid module name part: an upper-case ASCII letter, then letters, digits and `_`.
+/// Returns whether `name` can be one part of a module name here: an ASCII capital letter, then ASCII letters, digits
+/// and `_`.
 bool validModulePart(const std::string& name) {
     if (name.empty() || name[0] < 'A' || name[0] > 'Z') {
         return false;
@@ -91,13 +100,18 @@ bool validModulePart(const std::string& name) {
     });
 }
 
-// Tells whether the directory `dir` holds `file`, both absolute and normalized.
+/// Returns whether `file` is below `dir` at any depth, by comparing the paths alone. Both must be absolute and
+/// lexically normal.
+///
+/// If `dir` ends in a separator and is not a root directory, the answer is false for a file directly in it, because the
+/// empty last component uses up the file's name. `dir` must not be `file` itself with a separator added, which would
+/// step past the end of `file`.
 bool holds(const fs::path& dir, const fs::path& file) {
     auto d = dir.begin();
     auto f = file.begin();
     for (; d != dir.end(); ++d, ++f) {
         if (d->empty()) {
-            continue;  // A trailing separator.
+            continue;  // What a trailing separator leaves. The loop still steps `f`.
         }
         if (f == file.end() || *d != *f) {
             return false;
@@ -111,7 +125,9 @@ bool holds(const fs::path& dir, const fs::path& file) {
 // ========== Globs ==========
 
 bool globComponentMatches(const std::string& pattern, const std::string& name) {
-    // Backtracking matcher over one component; `*` never crosses a separator, since there is none.
+    // `starP` is the last `*` seen, and `starN` is the place in `name` from which the pattern after that `*` is being
+    // tried. On a mismatch that `*` takes one more byte and matching resumes after it. Earlier stars need no second
+    // try: the last one can take whatever they would.
     size_t p = 0;
     size_t n = 0;
     size_t starP = std::string::npos;
@@ -253,7 +269,7 @@ bool collectTestFiles(const fs::path& root, const fs::path& cwd, const std::vect
                 }
                 continue;
             }
-            // A glob: walk its components from the first directory without a glob character.
+            // Split from the file system's root, so a glob character in `cwd` counts as one too.
             const fs::path pattern = given.lexically_normal();
             fs::path base = pattern.root_path();
             std::vector<std::string> parts;
@@ -334,6 +350,7 @@ bool classifyExposed(const std::string& json, std::vector<ExposedTest>& out, std
                 if (doc.at(h).type != Type::Object) {
                     continue;
                 }
+                // Returns the text of a member of this `head` entry, or "" if it is missing or not a string.
                 auto field = [&](const char* key) -> std::string {
                     const uint32_t i = doc.member(doc.at(h), key);
                     return i != kNone && doc.at(i).type == Type::String ? doc.at(i).text : std::string();

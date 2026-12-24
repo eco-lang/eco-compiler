@@ -43,7 +43,7 @@ bool MappedFile::create(const std::filesystem::path& path, std::size_t size, std
         error = "cannot create " + path.string() + " (error " + std::to_string(GetLastError()) + ")";
         return false;
     }
-    // A new file mapping of `size` bytes extends the file with zeros.
+    // The file is empty here. Creating a mapping of `size` bytes extends it to that length.
     const unsigned long long n = size;
     HANDLE m = CreateFileMappingW(f, nullptr, PAGE_READWRITE, static_cast<DWORD>(n >> 32),
                                   static_cast<DWORD>(n & 0xFFFFFFFFull), nullptr);
@@ -107,7 +107,8 @@ bool MappedFile::create(const std::filesystem::path& path, std::size_t size, std
         error = "cannot create " + path.string() + ": " + std::strerror(errno);
         return false;
     }
-    // ftruncate extends with zeros, without writing them: the bitmap of 10^8 ids stays sparse until bits are set.
+    // ftruncate extends the file with zeros without writing them, so a large file can stay sparse on disk until its
+    // bytes are set.
     if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
         error = "cannot size " + path.string() + ": " + std::strerror(errno);
         ::close(fd);

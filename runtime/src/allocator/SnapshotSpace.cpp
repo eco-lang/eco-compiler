@@ -1,10 +1,12 @@
-// Snapshot space and the two copies between it and the heap (SnapshotSpace.hpp, HEAP_095).
+// How the two copies work. SnapshotSpace.hpp says what they do.
 //
-// `retain` walks the value's graph once, children before parents, deciding everything before it allocates, then
-// copies each object into snapshot memory in that order and points the copies at each other. `materialize` copies a
-// snapshot into the heap in the same order: every child exists before its parent is made, so each new object points
-// only at older ones and no write barrier is needed, and the copies made so far are held in one root record, so a
-// collection between two allocations moves them safely.
+// `copyInto`, which does the work of `retain`, first walks the value's graph without writing anything, to put its
+// objects in an order with children before parents and to find any that must be declined. Then it copies them in that
+// order, and last it points the copies at each other.
+//
+// `materialize` relies on that order. It copies the objects one by one, so each child is in the heap before its
+// parent is made. So no copy made earlier has to be changed to point at a later one, and no write barrier is needed.
+// The copies made so far are kept in a `RootedSlots`, so a collection between two of them corrects their addresses.
 
 #include "SnapshotSpace.hpp"
 
@@ -32,8 +34,8 @@ SnapshotSpace& SnapshotSpace::instance() {
 
 bool SnapshotSpace::ensureReservedLocked() {
     if (base_.load(std::memory_order_relaxed) != nullptr) return true;
-    // Below the HPointer address limit, so a snapshot address fits an HPointer word; not at a fixed address, so it
-    // cannot overlap the heap's mapping, which keeps isInHeap false for it.
+    // Below the limit, so that an address fits an HPointer word. The heap's reservation is made by the same function,
+    // which returns only addresses that were free, so the two cannot overlap, and `isInHeap` is false for this one.
     void* p = platform::reserveAddressSpaceBelow(kReserve, HPOINTER_ADDRESS_LIMIT);
     if (p == nullptr) return false;
     base_.store(static_cast<char*>(p), std::memory_order_release);
@@ -105,11 +107,13 @@ void* SnapshotSpace::allocateSmall(size_t bytes, snapshot::Chunk** chunk) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!ensureReservedLocked()) return nullptr;
         if (small_ == nullptr || small_->used + bytes > small_->size) {
-            // The space lets go of the full chunk; the snapshots written into it keep it alive.
+            // The space drops its own reference on a chunk with too little room. Any snapshots still in it hold
+            // references of their own.
             toRelease = small_;
             small_ = nullptr;
             char* p = takeRunLocked(kGranule);
             if (p == nullptr) {
+                // As `release` does, which cannot be called here because it takes `mutex_`.
                 if (toRelease && toRelease->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     giveRunLocked(toRelease->base, toRelease->size);
                     live_chunks_.fetch_sub(1, std::memory_order_relaxed);
@@ -220,7 +224,7 @@ void* Writer::allocate(size_t bytes) {
         p = SnapshotSpace::instance().allocateSmall(bytes, &c);
         if (p == nullptr) return nullptr;
         if (!s_->chunks.empty() && s_->chunks.back() == c) {
-            SnapshotSpace::instance().release(c);   // already held once
+            SnapshotSpace::instance().release(c);   // The snapshot has a reference on it already.
         } else {
             s_->chunks.push_back(c);
         }
@@ -238,41 +242,47 @@ void* Writer::allocate(size_t bytes) {
 
 namespace {
 
-// Returns whether `t` is the header of a large String or Bytes, whose body is payload and never a child.
+/// Returns whether `t` is the tag of a large String or Bytes. `visitHeapChildren` passes the body of such an object on
+/// as a child, but it has no header and must not be treated as an object.
 inline bool isLargeHeader(u32 t) { return t == Tag_LargeStringHeader || t == Tag_LargeByteHeader; }
 
-// Returns the size in bytes, rounded up to 8, of the body of the large header `o`.
+/// Returns the size in bytes, rounded up to a multiple of 8, of the contents of `o`, which must be the header object of
+/// a large String or Bytes.
 size_t largeBodyBytes(void* o) {
     const Header* h = getHeader(o);
     const size_t n = h->tag == Tag_LargeStringHeader ? size_t(h->size) * sizeof(u16) : size_t(h->size);
     return (n + 7) & ~size_t(7);
 }
 
+/// Returns the address of the contents of the large String or Bytes `o`, wherever they are held. It is valid as long as
+/// the body is.
 const void* largeBodyOf(void* o) {
     return getHeader(o)->tag == Tag_LargeStringHeader ? largeBodyAddr(static_cast<LargeStringHeader*>(o))
                                                       : largeBodyAddr(static_cast<LargeByteHeader*>(o));
 }
 
-// The `body` word of the large header `o`.
+/// Returns the `body` word of the large String or Bytes `o`. The reference is into `o`, so it is valid until `o` moves
+/// or is freed.
 HPointer& largeBodyWord(void* o) {
     return getHeader(o)->tag == Tag_LargeStringHeader ? static_cast<LargeStringHeader*>(o)->body
                                                       : static_cast<LargeByteHeader*>(o)->body;
 }
 
-// Returns whether the copy of the large header `o` gets its body in a chunk of its own.
+/// Returns whether a snapshot copy of the large String or Bytes `o` has its body in a chunk of its own.
 bool ownChunkBody(void* o) {
     return !hasExternalBody(getHeader(o)) && largeBodyBytes(o) >= SnapshotSpace::kOwnChunkMin;
 }
 
-// The bytes the copy of the large header `o` takes for its body in the writer's run: an external entry, the body,
-// or nothing (a body in a chunk of its own).
+/// Returns how many bytes a snapshot copy of the large String or Bytes `o` takes from the writer for its body: the size
+/// of an external body's entry, 0 for a body in a chunk of its own, and otherwise the size of the body.
 size_t inlineBodyBytes(void* o) {
     if (hasExternalBody(getHeader(o))) return sizeof(ExternalBodyEntry);
     return ownChunkBody(o) ? 0 : largeBodyBytes(o);
 }
 
-// Returns the object a source word addresses, or null when it is not a copyable object: an embedded constant,
-// null, or an address outside both the heap and snapshot space (a permanent object, kept as it is).
+/// Returns the address of the object that `hp` refers to if it is in the heap or in snapshot space, following a forward
+/// word in the heap. Returns null for any other word, which a copy keeps as it is: a constant, the null word, or one
+/// for a permanent object. The address is valid until the object moves or is freed.
 void* sourceObject(HPointer hp) {
     if (hp.ptr_ind != 0 || hp.ptr == 0) return nullptr;
     void* addr = hpToAddr(hp);
@@ -281,8 +291,9 @@ void* sourceObject(HPointer hp) {
     return Allocator::resolveFast(hp);
 }
 
-// Calls `visit(HPointer&)` on each child slot of `o`, skipping a large header's body. Returns false for an object
-// the copy declines: a closure, a Task or a process (only a Dynamic's payload can hold one).
+/// Calls `visit` on each child slot of `o`, as `visitHeapChildren` does and with the same requirements, but not on the
+/// body of a large String or Bytes. Returns false, with nothing visited, for an object that must not be copied: a
+/// closure, a Task, or one that `visitHeapChildren` declines, such as a process.
 template <typename F>
 bool visitChildren(void* o, F&& visit) {
     const u32 t = getHeader(o)->tag;
@@ -296,18 +307,19 @@ bool visitChildren(void* o, F&& visit) {
 bool copyInto(Snapshot* s, Writer& w, tg::Slot root, std::unordered_map<void*, void*>& copyOf, bool reserveFirst,
               uint64_t* outBits, std::string* error) {
     *outBits = root.bits;
-    if (root.kind != 0) return true;   // an unboxed Int, Float or Char: nothing to copy
+    if (root.kind != 0) return true;   // A raw Int, Float or Char.
     void* top = sourceObject(hpFromBits(root.bits));
-    if (top == nullptr) return true;   // a constant or a permanent object
+    if (top == nullptr) return true;   // A constant or a permanent object.
     if (auto it = copyOf.find(top); it != copyOf.end()) {
         *outBits = hpBits(retarget(hpFromBits(root.bits), it->second));
         return true;
     }
 
-    // Phase 1: children-first order, deciding everything before allocating. States: 1 pushed, 2 expanded, 3 done.
-    // An object copied by an earlier call (`copyOf`) counts as done.
+    // Phase 1: put the objects in `order`, children first, and decline before anything is written. The states are 1
+    // pushed, 2 expanded (its children are pushed) and 3 done. An object in `copyOf` counts as done. The graph must
+    // have no cycle, because the walk might not end on one.
     std::unordered_map<void*, uint8_t> state;
-    std::vector<std::pair<void*, bool>> work;   // (object, expanded)
+    std::vector<std::pair<void*, bool>> work;   // Each object, and whether it is expanded.
     std::vector<void*> order;
     size_t total = 0;
     work.emplace_back(top, false);
@@ -334,7 +346,7 @@ bool copyInto(Snapshot* s, Writer& w, tg::Slot root, std::unordered_map<void*, v
             if (c == nullptr || copyOf.count(c)) return;
             uint8_t& cs = state[c];
             if (cs == 3) return;
-            // Not yet done: push it (again, if it waits lower on the stack), so it is finished before `o`.
+            // Pushed again even if it waits lower on the stack, so that it is done before `o`.
             cs = 1;
             work.emplace_back(c, false);
         });
@@ -344,7 +356,7 @@ bool copyInto(Snapshot* s, Writer& w, tg::Slot root, std::unordered_map<void*, v
         }
     }
 
-    // Phase 2: copy in that order, and remember each copy.
+    // Phase 2: copy in that order. The child slots of the copies still hold the words of the source.
     if (reserveFirst && !w.reserve(total)) {
         if (error) *error = "snapshot space is exhausted";
         return false;
@@ -362,7 +374,7 @@ bool copyInto(Snapshot* s, Writer& w, tg::Slot root, std::unordered_map<void*, v
         if (isLargeHeader(getHeader(o)->tag)) {
             void* body;
             if (hasExternalBody(getHeader(o))) {
-                // HEAP_097: the copy shares the buffer, and holds a reference of its own on it.
+                // The copy shares the buffer. The reference is added only once `s` has a place for it.
                 auto* src = static_cast<const ExternalBodyEntry*>(hpToAddr(largeBodyWord(o)));
                 auto* buf = static_cast<ext::Buffer*>(src->buffer);
                 body = externalEntry(s, w, buf, src->data);
@@ -384,7 +396,7 @@ bool copyInto(Snapshot* s, Writer& w, tg::Slot root, std::unordered_map<void*, v
         s->heapBytes += sz + (isLargeHeader(getHeader(o)->tag) ? inlineBodyBytes(o) : 0);
     }
 
-    // Phase 3: point the new copies at each other (and at earlier ones), keeping each word's tag bits (HEAP_086).
+    // Phase 3: point the new copies at each other and at those of earlier calls.
     for (void* c : fresh) {
         visitChildren(c, [&](HPointer& hp) {
             void* src = sourceObject(hp);
@@ -418,21 +430,29 @@ Snapshot* retain(tg::Slot root, std::string* error) {
 
 namespace {
 
+/// The function `materialize` calls before it copies each object, or null. Set by `setMaterializeHookForTest`.
 void (*g_materializeHook)(void*) = nullptr;
+/// The argument for `g_materializeHook`. Not owned.
 void* g_materializeHookCtx = nullptr;
 
-// The release of a snapshot chunk handed to the heap as an external body: the chunk's reference goes back.
+/// Drops the reference that an `ext::Buffer` over a body in snapshot space holds on `chunk`, a `Chunk*`. It is the
+/// release function of such a buffer, and runs on whichever thread `ext::ReleaseFn` says.
 void releaseChunk(void* chunk) { SnapshotSpace::instance().release(static_cast<Chunk*>(chunk)); }
 
-// Finds the index of the snapshot object at `addr` in `s.objects`.
+/// A lookup from the address of an object of a snapshot to its index in `Snapshot::objects`.
+///
+/// It keeps a reference to the snapshot, which must outlive it and whose `objects` must not change meanwhile.
 class IndexOf {
 public:
+    /// Creates the lookup for `s`. The cost is linear in the number of objects if they are not sorted.
     explicit IndexOf(const Snapshot& s) : s_(s) {
         if (!s.sorted) {
             map_.reserve(s.objects.size() * 2);
             for (uint32_t i = 0; i < s.objects.size(); ++i) map_.emplace(s.objects[i], i);
         }
     }
+    /// Returns the index of the object at `addr`, which must be one of the snapshot's objects. For any other address
+    /// the result is meaningless, or `std::out_of_range` is thrown.
     uint32_t operator()(void* addr) const {
         if (s_.sorted) {
             auto it = std::lower_bound(s_.objects.begin(), s_.objects.end(), addr);
@@ -443,7 +463,7 @@ public:
 
 private:
     const Snapshot& s_;
-    std::unordered_map<void*, uint32_t> map_;
+    std::unordered_map<void*, uint32_t> map_;   // Filled only if the objects are not sorted.
 };
 
 }  // namespace
@@ -467,8 +487,8 @@ tg::Slot materialize(const Snapshot& s) {
         const u32 tag = sh->tag;
         if (isLargeHeader(tag)) {
             const bool isString = tag == Tag_LargeStringHeader;
-            // HEAP_097: an external body is shared, and a body in a chunk of its own is handed over as one, both by
-            // reference; any other body is copied.
+            // `buf` is set if the body is to be shared, and then holds a reference that `allocExternalLarge` takes
+            // over: on the source's buffer, or on a new one over a body in a chunk of its own.
             ext::Buffer* buf = nullptr;
             const void* data = largeBodyOf(src);
             if (hasExternalBody(sh)) {
@@ -501,12 +521,14 @@ tg::Slot materialize(const Snapshot& s) {
         void* p = alloc.allocateFast(sz);
         Header fresh{};
         if (p != nullptr) {
-            // A nursery object, header not written: colour, pin, age and builder all 0.
+            // A nursery object whose header is not written yet: the collector's bits in `fresh` stay 0.
         } else {
-            p = alloc.allocate(sz, static_cast<Tag>(tag));   // may collect; `made` keeps the earlier copies
+            p = alloc.allocate(sz, static_cast<Tag>(tag));   // May collect; `made` keeps the earlier copies.
             fresh = *getHeader(p);
         }
-        // The collector's bits from the fresh header, the object's own from the source; one 8-byte store.
+        // The collector's bits come from the fresh header, `builder` is cleared, and the rest comes from the source,
+        // whose collector bits, if it was copied from the heap, are those its original had then. The header is
+        // written as a whole.
         Header h = *sh;
         h.color = fresh.color;
         h.pin = fresh.pin;
@@ -515,7 +537,8 @@ tg::Slot materialize(const Snapshot& s) {
         std::memcpy(static_cast<char*>(p) + sizeof(Header), static_cast<const char*>(src) + sizeof(Header),
                     sz - sizeof(Header));
         std::memcpy(p, &h, sizeof(Header));
-        // Children: every child is already in `made`, current because nothing has allocated since `p`.
+        // Each child in the snapshot is already in `made`. Its address is current, and so is `p`, because nothing has
+        // allocated since `p` was.
         visitHeapChildren(p, [&](HPointer& hp) {
             if (hp.ptr_ind != 0 || hp.ptr == 0) return;
             void* addr = hpToAddr(hp);
@@ -530,7 +553,7 @@ tg::Slot materialize(const Snapshot& s) {
         out.bits = hpBits(retarget(hpFromBits(s.root.bits), Allocator::resolveFast(made[indexOf(rootAddr)])));
     }
 #if ECO_HEAP_VALIDATE
-    // HEAP_095: nothing in the heap points into snapshot space.
+    // Check that no child slot points into snapshot space.
     for (size_t i = 0; i < made.size(); ++i) {
         void* o = Allocator::resolveFast(made[i]);
         visitHeapChildren(o, [&](HPointer& hp) {

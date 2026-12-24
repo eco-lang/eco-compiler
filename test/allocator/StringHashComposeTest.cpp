@@ -1,14 +1,41 @@
-/**
- * Tests for value-hash definition v4 and the hashes Strings are given at build
- * (plans/hash-reuse-explicit-vs-cached.md B5a-B5c; HEAP_088).
- *
- * B5a: Crc32c.cpp (hardware and portable paths) against a bit-by-bit CRC32C, for UTF-16 and UTF-8 runs,
- * continued states and joins of many pieces; every String form's raw state and hash against the
- * definition. B5b: a new form of a String keeps its slot. B5c: a rope hashed on demand fills its
- * children's slots, and every build site gives its result the raw state of its units, or leaves the slot
- * 0, as the configuration says. Every slot is also checked with `checkStringHashSlot`, the validate
- * builds' check.
- */
+//===- StringHashComposeTest.cpp - Tests of String hashes composed from parts ---===//
+//
+// The hash of a String is computed from its raw state, the CRC32C state of its UTF-16 units (`Crc32c.hpp`). The raw
+// state of a String built from parts can be composed from the raw states of the parts, without reading their units. If
+// a state were composed wrongly, two equal Strings could have different hashes. They could also be found unequal,
+// because `StringOps::equal` takes two long Strings of the same length whose states differ to be different.
+//
+// A String may have a hash slot, which holds its raw state, or 0 if that is not known. A String of at least
+// `kStringHashSlotMinUnits` units has one, and is called long here. A flat String below that length, called short, has
+// none here. `StringOps::BuildHashConfig` sets which new Strings are given a state when they are built.
+//
+// The tests compare raw states with those of a CRC32C written here bit by bit. The Strings are fixed. Nearly all are
+// made of lower-case ASCII letters, or of CJK ideographs where the text must not be ASCII. `Pool` keeps them rooted.
+// `expectSlot` checks that a slot holds the right state, or is 0, and that `checkStringHashSlot`, the check that
+// `ECO_HEAP_VALIDATE` builds make, finds nothing wrong.
+//
+// What the tests establish:
+//
+// - `update16`, `update8` and their portable forms agree with the bit-by-bit CRC32C for each length from 0 to 700 units
+//   and six greater ones, at eight offsets into a buffer, from the empty state and from random ones. `combine` and
+//   `combinePortable` give the state of the whole for a grid of splits in two, and `combine` does so for a run cut at
+//   random into up to 61 pieces and joined in three orders.
+// - For eight Strings, among them flat, sliced, large and rope Strings, the raw state is the CRC32C of the units, and
+//   `eco_hash_string` gives the hash worked out by a formula written in the test.
+// - Hashing a rope of two long flat Strings fills its slot and theirs. With the default configuration, a new rope of
+//   two long hashed Strings, or of a long hashed String and a short one, has its slot filled when it is built.
+// - `append` fills or leaves empty the slot of its result as four settings of the configuration require. With the
+//   default configuration the calls of `concat`, `join` and `cons` here fill it. When `append` makes a rope of two long
+//   flat Strings, the slot is left empty if neither is hashed, and filled if both are.
+// - `flattenToLeaf` copies the state of a long hashed slice to the flat String it makes, unless `propagate` is off.
+//
+// Among what is not tested: the other operations that build Strings, such as `repeat`, `reverse` and the case mappings;
+// `concat`, `join` and `cons` with a configuration other than the default; short Strings that have a slot because their
+// header is flagged; and whether a slot keeps its state through a collection, since no test asks for one. On a machine
+// where `crc32c::hardware()` is false, `update16`, `update8` and `combine` are themselves the portable code, so the
+// hardware code is not tested, and nothing reports that.
+//
+//===----------------------------------------------------------------------===//
 
 #include "StringHashComposeTest.hpp"
 #include "../../runtime/src/allocator/Allocator.hpp"
@@ -30,14 +57,22 @@ using namespace Elm::TestHelpers;
 
 namespace {
 
+/// The length in units from which every String has a hash slot.
 constexpr u32 T = kStringHashSlotMinUnits;
 
-// A fixed block of HPointer slots rooted as one range record.
+/// Up to `kMax` heap words that are roots from the construction of the pool to its destruction.
+///
+/// A test keeps its Strings here and refers to them by index, because a collection may move them. The calling thread
+/// must have a heap when the pool is made, and must not get a new one, as `initAllocator` gives it, while the pool
+/// lives. The destructor also pops whatever else was pushed on the thread's root stacks after the pool was made. A pool
+/// cannot be copied, because the collector holds the address of `slot`.
 struct Pool {
+    /// The number of words a pool can hold, more than any test here uses.
     static constexpr unsigned kMax = 64;
-    HPointer slot[kMax];
+    HPointer slot[kMax];  ///< The words. Those not yet used are the Empty constant.
     unsigned used = 0;
-    EcoRootMark mark;
+    EcoRootMark mark;     ///< Where the root stacks stood before the pool was pushed.
+    /// Makes an empty pool and roots all its words.
     Pool() {
         for (auto& s : slot) s = alloc::emptyString();
         mark = ecoRootMark();
@@ -46,21 +81,26 @@ struct Pool {
     ~Pool() { ecoRootRelease(mark); }
     Pool(const Pool&) = delete;
     Pool& operator=(const Pool&) = delete;
+    /// Stores `h` in the next free word and returns its index. Fails the test if the pool is full.
     unsigned put(HPointer h) {
         if (used >= kMax) TEST_FAIL("Pool full");
         slot[used] = h;
         return used++;
     }
+    /// Returns the address of the object that word `i` refers to, which is valid until the next GC point. The word must
+    /// not be an embedded constant.
     void* obj(unsigned i) { return Allocator::instance().resolve(slot[i]); }
 };
 
-// Restores the build-hash configuration when it goes out of scope.
+/// A copy of the process-wide `StringOps::buildHashConfig()`, taken at construction and written back at destruction, so
+/// that a test that changes the configuration does not affect later tests, even if it fails.
 struct ConfigGuard {
     StringOps::BuildHashConfig saved = StringOps::buildHashConfig();
     ~ConfigGuard() { StringOps::buildHashConfig() = saved; }
 };
 
-// CRC32C bit by bit over the little-endian bytes of `units`, from register `c`, no final inversion.
+/// Returns the CRC32C state that follows the state `c` once the `n` units at `units` have been added, each as two
+/// bytes, low byte first. It works bit by bit, with no final inversion, and shares no code with `crc32c`.
 u32 refCrc(u32 c, const u16* units, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         for (u32 byte : {static_cast<u32>(units[i] & 0xFF), static_cast<u32>(units[i] >> 8)}) {
@@ -70,29 +110,39 @@ u32 refCrc(u32 c, const u16* units, size_t n) {
     }
     return c;
 }
+/// Returns the raw state of the String `s` by `refCrc`, from a copy of its units. It does not read the slot.
 u32 refRaw(void* s) {
     std::u16string u = StringOps::toStdU16String(s);
     return refCrc(crc32c::kEmpty, reinterpret_cast<const u16*>(u.data()), u.size());
 }
 
+/// Returns `n` lower-case ASCII letters in a repeating pattern of 26, which starts at a place that `seed` decides.
 std::string text(size_t n, char seed) {
     std::string s(n, 'a');
     for (size_t i = 0; i < n; ++i) s[i] = static_cast<char>('a' + (i * 7 + seed) % 26);
     return s;
 }
+/// Returns the ASCII text `s` as UTF-16 units.
 std::u16string wide(const std::string& s) { return std::u16string(s.begin(), s.end()); }
+/// Returns `n` units from U+4E00 to U+59B7, none of them ASCII, in a pattern that `seed` shifts.
 std::u16string nonAscii(size_t n, int seed) {
     std::u16string w(n, u'a');
     for (size_t i = 0; i < n; ++i) w[i] = static_cast<char16_t>(0x4E00 + (i * 13 + seed) % 3000);
     return w;
 }
+/// Returns a new String of the ASCII text `s`, which is a UTF-8 leaf unless it is so long that `makeUtf8LeafFromBytes`
+/// makes a large UTF-16 String. `s` must have at least two characters. The result is not rooted. A GC point.
 HPointer utf8(const std::string& s) {
     return StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(s.data()), static_cast<u32>(s.size()));
 }
+/// Returns a new UTF-16 String of the units `w`, a leaf or a large String depending on its size. `w` must not be empty.
+/// The result is not rooted. A GC point.
 HPointer utf16(const std::u16string& w) { return alloc::allocString(reinterpret_cast<const u16*>(w.data()), w.size()); }
+/// Returns the address of the object that `h` refers to, which is valid until the next GC point.
 void* res(HPointer h) { return Allocator::instance().resolve(h); }
 
-// The slot of `o` must hold its raw state (`filled`) or 0, and pass the validate check.
+/// Fails the test, with a message that starts with `what`, unless the String `o` has a hash slot that holds its raw
+/// state if `filled` is true, or 0 if it is false, and `checkStringHashSlot` finds nothing wrong.
 void expectSlot(void* o, bool filled, const std::string& what) {
     u32* slot = stringHashSlot(o);
     if (!slot) TEST_FAIL(what + ": no slot");
@@ -102,8 +152,16 @@ void expectSlot(void* o, bool filled, const std::string& what) {
     if (const char* bad = checkStringHashSlot(o)) TEST_FAIL(what + ": " + bad);
 }
 
-// ---- B5a: the CRC module
+// ---- The CRC32C functions and the hash of each String form
 
+/// Checks `update16`, `update8` and their portable forms against `refCrc`, and `combine` against `update16`.
+///
+/// The units for `update16` are random. Those for `update8` are random bytes below 0x80. The even offsets start from a
+/// random state and the odd ones from `kEmpty`. The splits in two have a first piece of up to 294 units, in steps of 7,
+/// and a second of up to 1495, in steps of 13, and are joined by `combinePortable` too. The run of many pieces is 20000
+/// units, cut in 20 random ways and joined from the left, from the right and in pairs as a tree. Pieces may be empty.
+/// The expected state of a joined run is that of `update16` over the whole of it. The random numbers are the same each
+/// time the test runs.
 void test_crc_module_matches_reference() { G1SyntheticHeapScope g1Synthetic;
     std::mt19937_64 rng(7);
     std::vector<u16> u16s(70000 + 16);
@@ -127,7 +185,6 @@ void test_crc_module_matches_reference() { G1SyntheticHeapScope g1Synthetic;
                 TEST_FAIL("update8 n=" + std::to_string(n) + " off=" + std::to_string(off));
         }
     }
-    // Joins: every split of a String, and many pieces joined left to right, right to left and as a tree.
     const u16* p = u16s.data();
     for (size_t na = 0; na < 300; na += 7) {
         for (size_t nb = 0; nb < 1500; nb += 13) {
@@ -169,7 +226,11 @@ void test_crc_module_matches_reference() { G1SyntheticHeapScope g1Synthetic;
     }
 }
 
-// Every String form's raw state is the CRC32C of its units, and its hash is the definition's.
+/// Checks, for eight Strings, that `stringRawUncached` gives the CRC32C of the units, that `eco_hash_string` gives the
+/// hash computed here from that state and the length, and that the slot, if there is one, then holds the state.
+///
+/// The Strings are UTF-16 leaves of ASCII and of other text, UTF-8 leaves with and without a slot, a slice, a UTF-8
+/// view, a rope and a large String. The test does not check that each has the form meant.
 void test_forms_follow_definition_v4() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Pool p;
@@ -188,6 +249,8 @@ void test_forms_follow_definition_v4() { G1SyntheticHeapScope g1Synthetic;
         const u32 raw = refRaw(o);
         if (stringRawUncached(o) != raw) TEST_FAIL("stringRawUncached differs from CRC32C, form " + std::to_string(i));
         const u32 n = static_cast<Header*>(o)->size;
+        // The definition is written out here, so that the test does not rely on the code it checks. `sh` is the raw
+        // state and the length, scrambled, and `h` is the value hash made from it.
         u32 sh = (raw ^ n);
         sh ^= sh >> 16; sh *= 0x85ebca6bu; sh ^= sh >> 13; sh *= 0xc2b2ae35u; sh ^= sh >> 16;
         if (sh == 0) sh = 1;
@@ -202,8 +265,11 @@ void test_forms_follow_definition_v4() { G1SyntheticHeapScope g1Synthetic;
     }
 }
 
-// ---- B5c: ropes composed on demand
+// ---- Ropes
 
+/// Checks that a rope of two long unhashed flat Strings is built with its slot 0, and that hashing it fills its slot
+/// and theirs. Checks also that a rope is given its state when it is built from two long hashed flat Strings, from a
+/// hashed rope and a long hashed flat String, or from a long hashed String and a short one.
 void test_rope_hash_fills_children() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Pool p;
@@ -215,49 +281,51 @@ void test_rope_hash_fills_children() { G1SyntheticHeapScope g1Synthetic;
     expectSlot(p.obj(r), true, "the rope after hashing");
     expectSlot(p.obj(a), true, "the rope's left child after hashing the rope");
     expectSlot(p.obj(b), true, "the rope's right child after hashing the rope");
-    // A new rope from a hashed child and a hashed String is given its raw state at build.
     unsigned c = p.put(utf8(text(500, 7)));
     eco_hash_string(HPtr::fromHPointer(p.slot[c]));
     unsigned r2 = p.put(StringOps::makeRope(p.slot[a], p.slot[c]));
     expectSlot(p.obj(r2), true, "a rope of two hashed children");
     unsigned r3 = p.put(StringOps::makeRope(p.slot[r], p.slot[c]));
     expectSlot(p.obj(r3), true, "a rope of a hashed rope and a hashed String");
-    // A short child (no slot) is hashed at build.
+    // The short child has no slot, so building the rope has to read its units.
     unsigned sh = p.put(utf8(text(5, 8)));
     unsigned r4 = p.put(StringOps::makeRope(p.slot[c], p.slot[sh]));
     expectSlot(p.obj(r4), true, "a rope of a hashed String and a short one");
 }
 
-// ---- B5c: composition at the build sites
+// ---- Operations that build a String from parts
 
+/// Checks the slots of the results of `append`, `concat`, `join` and `cons`, and in some cases those of the parts.
+///
+/// `append` runs with the default configuration, with the hashing of long parts not allowed (`hashUnknown` off), with
+/// no budget for short parts as well, and with composition off. The others run with the default only. `concat` and
+/// `join` get long, short and empty parts, all UTF-8 or some of them UTF-16. The form of the result is checked for
+/// three of the `append` calls, one each for UTF-16, UTF-8 and a rope, and for no `concat` or `join`.
 void test_compose_at_build_sites() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     ConfigGuard guard;
     auto& hc = StringOps::buildHashConfig();
-    hc = StringOps::BuildHashConfig{};  // compose, hash unknown parts, budget T
+    hc = StringOps::BuildHashConfig{};
     Pool p;
 
-    // append, both UTF-8: an unhashed long part is hashed (its slot filled) and the result composed.
+    // `a8` is long and not hashed yet, so `append` has to hash it, and stores the state in its slot too.
     unsigned a8 = p.put(utf8(text(300, 1)));
     unsigned s8 = p.put(utf8(text(10, 2)));
     unsigned r = p.put(StringOps::append(p.obj(a8), p.obj(s8)));
     expectSlot(p.obj(r), true, "append UTF-8 ++ UTF-8");
     expectSlot(p.obj(a8), true, "append's long part after the build");
-    // append, UTF-16 non-ASCII ++ UTF-8: a UTF-16 result.
     unsigned a16 = p.put(utf16(nonAscii(200, 3)));
     r = p.put(StringOps::append(p.obj(a16), p.obj(s8)));
     if (static_cast<Header*>(p.obj(r))->tag != Tag_String) TEST_FAIL("precondition: UTF-16 result");
     expectSlot(p.obj(r), true, "append UTF-16 ++ UTF-8");
-    // append, UTF-16 ASCII ++ UTF-8: re-encoded as UTF-8.
+    // An all-ASCII result is stored as UTF-8 although one operand is UTF-16.
     unsigned w16 = p.put(utf16(wide(text(100, 4))));
     r = p.put(StringOps::append(p.obj(w16), p.obj(s8)));
     if (!StringOps::isUtf8(p.obj(r))) TEST_FAIL("precondition: re-encoded UTF-8 result");
     expectSlot(p.obj(r), true, "append UTF-16 ASCII ++ UTF-8");
-    // A short result (no slot) is left alone.
     r = p.put(StringOps::append(p.obj(s8), p.obj(s8)));
     if (stringHashSlot(p.obj(r))) TEST_FAIL("a 20-unit result has a slot");
 
-    // Known parts only: an unhashed long part leaves the result's slot 0, a hashed one composes.
     hc.hashUnknown = false;
     unsigned b8 = p.put(utf8(text(300, 5)));
     r = p.put(StringOps::append(p.obj(b8), p.obj(s8)));
@@ -266,18 +334,18 @@ void test_compose_at_build_sites() { G1SyntheticHeapScope g1Synthetic;
     eco_hash_string(HPtr::fromHPointer(p.slot[b8]));
     r = p.put(StringOps::append(p.obj(b8), p.obj(s8)));
     expectSlot(p.obj(r), true, "append of a hashed part, known parts only");
-    // Budget 0: a short part may not be hashed, so nothing composes.
+    // `b8` is hashed by now, so it is the short part, which may no longer be read, that prevents composing.
     hc.shortBudget = 0;
     r = p.put(StringOps::append(p.obj(b8), p.obj(s8)));
     expectSlot(p.obj(r), false, "append with a short part and budget 0");
     hc = StringOps::BuildHashConfig{};
-    // Composition off.
     hc.compose = false;
     r = p.put(StringOps::append(p.obj(b8), p.obj(s8)));
     expectSlot(p.obj(r), false, "append with composition off");
     hc = StringOps::BuildHashConfig{};
 
-    // concat and join, UTF-8 and UTF-16 paths, with long, short and empty parts.
+    // `w16` and `a16` are both UTF-16, so any result that includes `x` is built as UTF-16. With `w16` it is all ASCII,
+    // and is then stored again as UTF-8.
     unsigned c8 = p.put(utf8(text(250, 9)));
     unsigned e = p.put(alloc::emptyString());
     for (bool nonAsciiPart : {false, true}) {
@@ -298,13 +366,13 @@ void test_compose_at_build_sites() { G1SyntheticHeapScope g1Synthetic;
     r = p.put(StringOps::concat(allUtf8));
     expectSlot(p.obj(r), true, "concat of UTF-8 parts");
 
-    // cons, ASCII and non-ASCII Char.
     r = p.put(StringOps::cons('x', p.obj(c8)));
     expectSlot(p.obj(r), true, "cons ASCII");
     r = p.put(StringOps::cons(0x1F600, p.obj(c8)));
     expectSlot(p.obj(r), true, "cons non-ASCII");
 
-    // The rope path of append (over string_flatten_limit): composed only when both sides are known.
+    // The two sides together are longer than `string_flatten_limit`, so `append` makes a rope. Neither side is a
+    // rope, so `makeRope` makes it directly, and that never hashes a long side, whatever `hashUnknown` says.
     const size_t half = Allocator::instance().getConfig().string_flatten_limit / 2 + 10;
     unsigned big1 = p.put(utf8(text(half, 12)));
     unsigned big2 = p.put(utf16(nonAscii(half, 13)));
@@ -317,8 +385,10 @@ void test_compose_at_build_sites() { G1SyntheticHeapScope g1Synthetic;
     expectSlot(p.obj(r), true, "append rope of hashed sides");
 }
 
-// ---- B5b: propagation
+// ---- Copies in another form
 
+/// Checks that `flattenToLeaf` of a hashed slice of 290 units gives a UTF-16 leaf whose slot holds the state, and
+/// leaves the slot of the copy 0 when `propagate` is off.
 void test_propagation() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     ConfigGuard guard;

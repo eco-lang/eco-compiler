@@ -1,10 +1,3 @@
-//===- EcoDialect.cpp - Eco dialect implementation ------------------------===//
-//
-// Compiles the TableGen-generated dialect and type definitions, and registers
-// the generated types and operations when the dialect is loaded.
-//
-//===----------------------------------------------------------------------===//
-
 #include "EcoDialect.h"
 #include "EcoOps.h"
 
@@ -16,10 +9,8 @@ using namespace eco;
 
 #include "eco/EcoDialect.cpp.inc"
 
-// Pull in the generated TypeStorage class definitions, getters, and
-// parse/print methods. These must be complete in this TU because
-// EcoDialect::initialize() below calls addTypes<>, which instantiates
-// templates that require TypeStorage types to be complete.
+// The type definitions must come before `EcoDialect::initialize`: `addTypes` needs each type's storage class to be
+// complete, and for a type with parameters the header only declares that class.
 #define GET_TYPEDEF_CLASSES
 #include "eco/EcoTypes.cpp.inc"
 
@@ -27,8 +18,7 @@ using namespace eco;
 // Dialect Initialization
 //===----------------------------------------------------------------------===//
 
-// Registers every type and operation that TableGen generated for the dialect.
-// MLIR calls this once, when the dialect is loaded into a context.
+/// Registers every type and operation that TableGen generated for the dialect. The generated constructor calls it.
 void EcoDialect::initialize() {
   addTypes<
 #define GET_TYPEDEF_LIST
@@ -45,10 +35,14 @@ void EcoDialect::initialize() {
 // Discardable attributes
 //===----------------------------------------------------------------------===//
 
-// Checks the discardable `eco.*` attributes the dialect gives a meaning to; any other passes.
-//
-// `eco.flags_type` (on `@main`, CGEN_101): an integer type id (a key or a rank, or 0xFFFFFFFF for no flags), or
-// with type descriptors a symbol naming an `eco.type_desc` (CGEN_114).
+/// Checks `eco.flags_type`, a discardable attribute that names the type of the flags a program takes from its host. Any
+/// other attribute passes. The native back end reads it from `@main`, but this check accepts it on any operation.
+///
+/// The value may be an integer or a symbol. An integer is a type id, either an index into the program's
+/// `eco.type_table` or a stable type key, or else `kNoFlagsType` from `EcoTypeKeys.h` for a program without flags.
+/// It is accepted whatever its value, so an id that names no type is not caught here. A symbol must name an
+/// `eco.type_desc`, the operation that describes one type, in the nearest symbol table, which is `op` itself if `op`
+/// is one. A symbol that does not, or a value of any other kind, is reported as an error at `op` and fails the check.
 LogicalResult EcoDialect::verifyOperationAttribute(Operation *op, NamedAttribute attr) {
   if (attr.getName().getValue() != "eco.flags_type")
     return success();

@@ -1,8 +1,28 @@
-/**
- * The box census (plans/primitive-boxing-elimination.md step 0): `eco_box_census_note` is reached from every
- * helper that boxes an Int, Float or Char, once per box, and from nothing else; `eco_box_census_write`'s rows add
- * up to `eco_box_census_totals`.
- */
+// A heap object made just to hold one Int, Float or Char is called a *box*. The box census, while it is on, counts the
+// boxes that the runtime's boxing functions report to it. A boxing function that forgot to report its box, or reported
+// it twice, would make the census wrong while programs still ran correctly. The first test below guards against that
+// for the boxing functions it calls.
+//
+// Each test resets the allocator and turns the census on with `eco_box_census_start`. Nothing turns it off again, which
+// is why each test needs a process of its own. In a default build, making a box aborts the process unless
+// `eco_primitive_boxes_permitted` is set (`BoxPolicy.hpp`), so the tests rely on the test program setting it.
+//
+// What the tests establish:
+// - `box-census/every-helper-counts-once`: `alloc::allocInt`, `allocFloat` and `allocChar`, `alloc::boxElement` for
+//   each of the three types, and `eco_alloc_int`, `eco_alloc_float` and `eco_alloc_char` with their `_slow` and `_fast`
+//   forms add one box each to the counts. The first three are checked one call at a time, the others in groups of one
+//   call per type. Consing a raw Int onto the empty list, making a raw Int slot value and getting the constant True
+//   count nothing.
+// - `box-census/write-adds-up`: after ten Int boxes and one Float box, `eco_box_census_write` returns 0, the file
+//   starts with the expected header line, and each count column adds up to the total from `eco_box_census_totals`.
+//   Where the C library has no `<execinfo.h>`, as with musl, the test makes and removes a temporary file and checks
+//   nothing about the census.
+//
+// On Windows neither test is compiled or registered.
+//
+// Among what is not tested: `SnapshotStore::box`, which also reports boxes; the stacks in the file, and the order of
+// its rows; the totals in the second test against the numbers of boxes made; the census while it is off; and turning it
+// on through `ECO_BOX_CENSUS_OUT`, with the write at exit.
 
 #include "BoxCensusTest.hpp"
 
@@ -16,7 +36,7 @@
 #include <sstream>
 #include <string>
 
-// The census tests are POSIX-only (mkstemp, close); on Windows they are neither compiled nor registered.
+// For `mkstemp` and `close`, which are POSIX functions.
 #if !defined(_WIN32)
 #include <cstdlib>
 #include <unistd.h>
@@ -28,17 +48,20 @@ using namespace Elm;
 
 namespace {
 
+/// The numbers of boxes the census has counted.
 struct Totals {
-    uint64_t v[3];
+    uint64_t v[3];  ///< Int, Float and Char, in that order.
 };
 
+/// Returns the counts so far, which are all 0 while the census is off.
 Totals totals() {
     Totals t{};
     eco_box_census_totals(t.v);
     return t;
 }
 
-// Asserts that `f` counts exactly (int, flt, chr) new boxes.
+/// Calls `f` and fails the test unless the census counted exactly `i` Int, `fl` Float and `c` Char boxes during the
+/// call. On a mismatch it first prints `what` and both sets of counts to stderr.
 template <class F>
 void expectBoxes(const char* what, uint64_t i, uint64_t fl, uint64_t c, F&& f) {
     const Totals before = totals();
@@ -54,6 +77,8 @@ void expectBoxes(const char* what, uint64_t i, uint64_t fl, uint64_t c, F&& f) {
     TEST_ASSERT(ok);
 }
 
+/// Checks how many boxes of each type the census counts for each group of calls. A group that makes
+/// a box of each type is checked by its totals, so counts swapped between two of its calls would not be noticed.
 void testEveryHelperCounts() {
     initAllocator();
     eco_box_census_start();
@@ -76,12 +101,13 @@ void testEveryHelperCounts() {
         (void)eco_alloc_char_slow('z');
     });
     expectBoxes("eco_alloc_*_fast", 1, 1, 1, [] {
-        // A full nursery would return null and count nothing; a fresh heap has room.
+        // These return the null word and count nothing when the nursery has no room. The test began by resetting the
+        // heap and has allocated little since, so there is room.
         TEST_ASSERT(eco_alloc_int_fast(1).toBits() != 0);
         TEST_ASSERT(eco_alloc_float_fast(2.0).toBits() != 0);
         TEST_ASSERT(eco_alloc_char_fast('z').toBits() != 0);
     });
-    // Not boxes: a Bool, a list cell with a raw head, an unboxed slot.
+    // The last argument of `eco_alloc_cons`, 1, says that the head is a raw Int.
     expectBoxes("non-boxes", 0, 0, 0, [] {
         (void)eco_alloc_cons(7, HPtr::fromHPointer(alloc::listNil()), 1);
         (void)alloc::unboxedInt(5);
@@ -89,6 +115,8 @@ void testEveryHelperCounts() {
     });
 }
 
+/// Checks the header line of the file that `eco_box_census_write` writes, and that its count columns add up to the
+/// totals. If an assertion fails once the temporary file exists, the file is left behind.
 void testWriteAddsUp() {
     initAllocator();
     eco_box_census_start();

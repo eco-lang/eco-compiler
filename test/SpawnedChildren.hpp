@@ -1,22 +1,32 @@
 #pragma once
 
-// plans/spawn-not-fork.md Phase 3: the test harnesses run every isolated test
-// and every E2E program in a SPAWNED child process (platform::spawnChild:
-// posix_spawn / CreateProcessW), never a forked one. A child starts from
-// nothing: no allocator config, address reservation, GC threads or
-// singletons inherited from the test process (the inherited-legacy-nursery
-// defect of plans/region-nursery-everywhere.md was exactly that).
+// A test that crashes, hangs or changes process-wide state would spoil the tests after it if they all ran in
+// one process. This header runs such tests in processes of their own, and reports what became of each.
 //
-// Protocol. The parent runs `<self> --isolated-child <result> <kind> <args…>`
-// with stdout + stderr redirected into a per-test output file:
-//   * <result>: a file of the caller's result-record size, zero-filled by the
-//     parent. The child maps it SHARED (mmap / CreateFileMapping), so what it
-//     wrote before a crash, std::exit or _exit is there for the parent, as
-//     the old MAP_SHARED|MAP_ANONYMOUS block was across fork.
-//   * <kind> <args…>: dispatched by the binary's main (runIsolatedChild).
-// The parent polls its children (pollChild), kills one at its timeout
-// (killChild: SIGKILL, or its Job on Windows) and reads the output and
-// result files when it ends.
+// The process of a test is a child, started by the test binary, its parent. It is spawned with
+// `Elm::platform::spawnChild` and not forked, so it begins without the parent's heap, collector threads or
+// singletons. It does get the parent's environment and working directory.
+//
+// There are two ways to use it:
+//
+// - `runSpawnedChildren` runs a list of tests, several at once, each in a copy of this same binary, and prints
+//   each result. Most of the header is in service of this.
+// - `runCaptured` runs one program, which can be any, and returns its output and how it ended.
+//
+// A child of `runSpawnedChildren` is started as `<self> --isolated-child <result> <kind> <args…>`:
+//
+// - `<result>` is the path of a result file, which the parent creates full of zeros, with the size of a result
+//   record that the caller chooses. The child maps the file shared, so what it stored there reaches the parent
+//   even if it then crashes or exits early.
+// - `<kind> <args…>` come from the caller, and say which test to run. The `main` of the binary must recognise
+//   `--isolated-child` and act on them.
+//
+// The child's stdout and stderr go together to a second file, and its stdin is the null device. The parent polls
+// its children, kills one that passes its time limit, and reads both files when a child has ended.
+//
+// `defaultVerdict` and `runChildBody`, the usual parent and child ends of this protocol, are templates over the
+// type of the result record. It must be trivially copyable and have at least the members `bool completed`,
+// `bool passed` and `char error[N]`.
 
 #include "../runtime/src/platform/Spawn.hpp"
 #include "TestSuite.hpp"
@@ -61,10 +71,13 @@
 
 namespace eco_test {
 
+/// The first argument of a process started to run one test, which tells `main` not to run the whole suite.
 constexpr const char* kChildFlag = "--isolated-child";
+/// The largest number of children `runSpawnedChildren` has running at once.
 constexpr size_t kMaxParallelChildren = 8;
 
-// This executable's own path, to spawn it again in child mode.
+/// Returns the path of the running executable, in UTF-8 on Windows. The result is empty if the system does not
+/// give the path.
 inline std::string selfExePath() {
 #if defined(_WIN32)
     wchar_t buf[32768];
@@ -85,6 +98,7 @@ inline std::string selfExePath() {
 #endif
 }
 
+/// Returns the process id of this process.
 inline int currentPid() {
 #if defined(_WIN32)
     return static_cast<int>(GetCurrentProcessId());
@@ -93,6 +107,7 @@ inline int currentPid() {
 #endif
 }
 
+/// Returns the bytes of the file at `path`, or an empty string if it cannot be opened.
 inline std::string readWholeFile(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     std::ostringstream ss;
@@ -100,7 +115,11 @@ inline std::string readWholeFile(const std::string& path) {
     return ss.str();
 }
 
-// A fresh directory for one parallel run's result and output files.
+/// Creates an empty directory under the system's temporary directory and returns its path. The caller removes it.
+///
+/// The name is made of the process id and a counter, so each call in a process gives another directory. One left
+/// behind with the same name is deleted first. Errors are ignored: the directory may not exist, and if the system's
+/// temporary directory cannot be found, the path is relative to the working directory.
 inline std::filesystem::path makeRunDir() {
     static std::atomic<int> counter{0};
     std::error_code ec;
@@ -111,8 +130,11 @@ inline std::filesystem::path makeRunDir() {
     return dir;
 }
 
-// The child's view of its result file: `size` bytes mapped shared, kept for
-// the life of the process.
+/// Maps the first `size` bytes of the existing file at `path`, shared and writable, and returns their address, or
+/// null on failure. What is stored there goes to the file even if the process then crashes.
+///
+/// The file should already have at least `size` bytes. The mapping is never undone, so the pointer is valid until
+/// the process ends.
 inline void* mapResultFile(const std::string& path, size_t size) {
 #if defined(_WIN32)
     const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
@@ -135,40 +157,52 @@ inline void* mapResultFile(const std::string& path, size_t size) {
 #endif
 }
 
-// Child side: the parent wrote nothing to the console we inherit, and a
-// write to a closed pipe must return EPIPE instead of killing a test child.
+/// Prepares a child process to run a test: on POSIX it ignores `SIGPIPE`, so that a write to a closed pipe fails
+/// with `EPIPE` instead of killing the child. On Windows it does nothing.
 inline void childProcessSetup() {
 #if !defined(_WIN32)
     std::signal(SIGPIPE, SIG_IGN);
 #endif
 }
 
-// How a spawned child ended, as the parent saw it.
+/// How a child of `runSpawnedChildren` ended, and what it left behind.
+///
+/// Look at `timedOut` and `interrupted` before `exit`. After a kill, `exit` normally describes that death, which on
+/// Windows looks like an ordinary exit with code 1. If `Elm::platform::pollChild` failed for the child, neither flag
+/// of `exit` is set.
 struct ChildOutcome {
-    bool timedOut = false;
+    bool timedOut = false;           ///< The parent killed it at its time limit.
+    /// A `SIGINT` stopped the run before the parent had found that the child had ended.
     bool interrupted = false;
+    /// The child could not be started. `runSpawnedChildren` reports that itself, and never passes such an outcome
+    /// to its `finish`.
     bool spawnFailed = false;
     std::string spawnError;
     Elm::platform::ChildExit exit;
-    std::string output;              // its stdout + stderr
-    std::vector<char> result;        // its result file
+    std::string output;              ///< Its stdout and stderr, in the order written.
+    std::vector<char> result;        ///< The bytes of its result file.
 };
 
-// What the caller makes of an outcome.
+/// Whether a test passed, and what to print about it.
 struct ChildVerdict {
     bool passed = false;
-    std::string error;
-    std::string output;              // printed under the test name
-    std::string note;                // printed after OK, e.g. "XFAIL: <reason> -- <error>"
+    std::string error;               ///< Printed only when the test failed.
+    std::string output;              ///< Printed under the test's name, whether or not it passed.
+    /// Printed after `OK`, such as `XFAIL: <reason> -- <error>`. A pass with a note is counted as an expected
+    /// failure. Ignored when the test failed.
+    std::string note;
 };
 
+/// The counts of one `runSpawnedChildren` call, and the names of the tests that failed.
 struct SpawnedRunSummary {
     size_t passCount = 0;
     size_t failCount = 0;
-    size_t xfailCount = 0;           // passes that are expected failures (`-- XFAIL-NATIVE:`)
+    size_t xfailCount = 0;           ///< How many of `passCount` had a `ChildVerdict::note`.
     std::vector<std::string> failedTests;
 };
 
+/// Returns text for `sig`, the `signal` of a `ChildExit`: on POSIX the signal's name or number, on Windows the
+/// exception code in hexadecimal.
 inline std::string signalDescription(int sig) {
 #if defined(_WIN32)
     char buf[64];
@@ -188,8 +222,9 @@ inline std::string signalDescription(int sig) {
 #endif
 }
 
-// ECO_TEST_TIMES=1: each result line also shows the child's wall time (spawn to exit),
-// e.g. `- FooTest [3.42 s]`, to find the slow tests of a suite.
+/// Returns whether result lines show how long each child ran, as in `- FooTest [3.42 s]`. That is asked for by
+/// setting the environment variable `ECO_TEST_TIMES` to anything but `0` or an empty string. The variable is read
+/// once, at the first call.
 inline bool showChildTimes() {
     static const bool on = [] {
         const char* env = std::getenv("ECO_TEST_TIMES");
@@ -198,6 +233,12 @@ inline bool showChildTimes() {
     return on;
 }
 
+/// Prints the result of the test `name` to stdout: its name, then `output`, then `OK` with any `note`, or `FAILED`
+/// with `error`.
+///
+/// `seconds` is the time the test took, printed if `showChildTimes` says so. A negative value means that it is not
+/// known. If the write to stdout fails, this says so on stderr and clears the error, so that later results are
+/// still attempted.
 inline void printChildResult(const std::string& name, const std::string& output, bool passed,
                              const std::string& error, const std::string& note = std::string(),
                              double seconds = -1) {
@@ -220,9 +261,9 @@ inline void printChildResult(const std::string& name, const std::string& output,
     }
     std::cout << oss.str() << std::flush;
     if (!std::cout) {
-        // A failed write sets the stream's badbit, after which it drops everything silently: the run's later results
-        // and summary vanish (seen once on linux-aot, mid-way through a 50,000-line output). Say so on stderr, with
-        // fd 1's non-blocking flag (a write to a full non-blocking pipe fails with EAGAIN), and let later writes try.
+        // Until its error state is cleared, the stream silently drops everything written to it, which would lose the
+        // later results and the summary. The non-blocking flag is printed because it is a likely cause: a write to a
+        // full non-blocking pipe fails with EAGAIN.
         const int err = errno;
 #if defined(_WIN32)
         const char* nonBlocking = "n/a";
@@ -237,21 +278,38 @@ inline void printChildResult(const std::string& name, const std::string& output,
     }
 }
 
-// Ctrl+C: the parent stops starting children and kills the running ones.
-// (On Windows each child is in a kill-on-close Job, so a parent that dies
-// takes its children with it anyway.)
+/// Whether `SIGINT` (Ctrl+C) has arrived during the current `runSpawnedChildren` call, which clears it at its start.
 inline volatile std::sig_atomic_t g_childRunInterrupted = 0;
+/// Handles `SIGINT` during `runSpawnedChildren` by setting `g_childRunInterrupted`.
 inline void childRunSigint(int) { g_childRunInterrupted = 1; }
 
+/// What one child of `runSpawnedChildren` is to run, and for how long.
 struct ChildJob {
-    std::vector<std::string> args;                                   // <kind> <args…>
-    std::vector<std::pair<std::string, std::string>> env;            // added to ours
+    std::vector<std::string> args;                                   ///< `<kind> <args…>` of the command line.
+    std::vector<std::pair<std::string, std::string>> env;            ///< Added to the parent's, replacing equal names.
+    /// Counted from the start of the child. Zero does not mean no limit: with zero or less, a child still running at
+    /// the first check is killed.
     int timeoutSeconds = 60;
 };
 
-// Runs every job in a spawned child, up to kMaxParallelChildren at once, and
-// prints each test as it ends (completion order). `finish` turns an outcome
-// into a verdict; it runs in the parent, in completion order.
+/// Runs one child of this binary for each entry of `names`, up to `kMaxParallelChildren` at once, prints each result
+/// as its child ends, and returns the counts. Blocks until all of them have ended.
+///
+/// `resultSize` is the size in bytes of the result record. `makeJob` is given an index into `names` and says what
+/// that child runs. It is called just before the child is started, in index order. `finish` is given the same index
+/// and the outcome, and decides whether the test passed. It is called as children are found to have ended, which
+/// need not be index order. Both are called on the calling thread, and neither may throw: children would be left
+/// running and the `SIGINT` handler left in place.
+///
+/// A test whose child cannot be started fails without a call to `finish`. On Ctrl+C the children not yet found to
+/// have ended are killed and passed to `finish` with `ChildOutcome::interrupted` set, and the tests not yet started
+/// are reported as failed. The call then returns normally, so a caller with more tests to run goes on to them.
+///
+/// Only one call may be active at a time, because the `SIGINT` handler and its flag belong to the process. The
+/// handler that was there before is put back at the end.
+///
+/// A kill reaches only the child itself on POSIX, and normally the processes it started too on Windows, where a
+/// child is normally also killed when the parent dies.
 inline SpawnedRunSummary runSpawnedChildren(
     const std::vector<std::string>& names, size_t resultSize,
     const std::function<ChildJob(size_t)>& makeJob,
@@ -381,8 +439,8 @@ inline SpawnedRunSummary runSpawnedChildren(
     return summary;
 }
 
-// The common verdict for a result record with `completed`, `passed` and
-// `error[]` fields (IsolatedTestRunner::SharedTestResult, ElmSharedTestResult).
+/// Returns a copy of the result record the child left in `o`. `Record` must be trivially copyable, and the type the
+/// child wrote. Where `o.result` is too short, the rest of the record keeps its initial value.
 template <class Record>
 Record resultRecord(const ChildOutcome& o) {
     Record rec{};
@@ -390,6 +448,12 @@ Record resultRecord(const ChildOutcome& o) {
     return rec;
 }
 
+/// Returns the usual verdict on `o`: the test passed if its `Record` says `completed` and `passed`.
+///
+/// It failed if the child was interrupted, timed out or crashed, whatever the record says, or if the record is not
+/// `completed`, as when the child exits in the middle of the test. Once a record is `completed`, the child's exit
+/// code is ignored. `timeoutSeconds` is used only in the message for a timeout. The verdict carries the child's
+/// output and no note.
 template <class Record>
 ChildVerdict defaultVerdict(const ChildOutcome& o, int timeoutSeconds) {
     ChildVerdict v;
@@ -412,8 +476,12 @@ ChildVerdict defaultVerdict(const ChildOutcome& o, int timeoutSeconds) {
     return v;
 }
 
-// Child side: maps the result record and runs `body`, recording whether it
-// threw. Returns the child's exit status.
+/// Runs the test `body` in a child process, records in the result file at `resultPath` whether it passed, and
+/// returns the exit status for the child: 0 for a pass, 1 for a failure, and 2 if the file cannot be mapped, in
+/// which case `body` is not run.
+///
+/// The test fails if `body` throws, and the message of a `std::exception` is recorded, cut to fit the record. If
+/// `body` ends the process, the record is not marked `completed`. Call this once in a process, on a file of zeros.
 template <class Record>
 int runChildBody(const std::string& resultPath, const std::function<void()>& body) {
     childProcessSetup();
@@ -441,22 +509,30 @@ int runChildBody(const std::string& resultPath, const std::function<void()>& bod
     return rec->passed ? 0 : 1;
 }
 
-// A program run to completion with its stdout + stderr captured (the AOT and
-// MLIR-equivalence runners): spawned, never forked. `extraEnv` holds
-// "KEY=VALUE" strings added to ours; `cwd` empty = ours; `stdinText` absent =
-// the null device. A program that cannot be started reports exit 127 and the
-// reason in `output`, as an execvp failure in a forked child did.
-// `timeoutSeconds` > 0 kills the program (SIGKILL) when it runs longer and sets
-// `timedOut`; 0 waits for ever. `maxRssKiB` is the program's peak resident set
-// (wait4), -1 when not known.
+/// What `runCaptured` returns: how a program ended, and what it printed.
 struct CapturedRun {
+    /// The program's exit code, or 128 plus `termSignal` if a signal ended it. It is 127 if the program could not be
+    /// started, and -1 if none was given. On POSIX it is also 0, as for a success, if waiting for the program
+    /// failed.
     int exitCode = -1;
-    int termSignal = 0;
-    bool timedOut = false;
+    int termSignal = 0;              ///< The `signal` of the program's `ChildExit`, or 0 if that is not `signaled`.
+    bool timedOut = false;           ///< The program was killed at the time limit.
+    /// The peak resident set as `Elm::platform::ChildUsage` gives it, so on Linux it can be higher than the program's
+    /// own peak. It is -1 when not known, which is always so on Windows.
     long maxRssKiB = -1;
-    std::string output;
+    std::string output;              ///< Its stdout and stderr together, or why no program was started.
 };
 
+/// Runs the program `argv[0]` with the rest of `argv` as its arguments, waits for it to end, and returns its output
+/// and how it ended.
+///
+/// The program is found as `Elm::platform::spawnChild` finds one without a shell. `extraEnv` holds `KEY=VALUE`
+/// strings, added to this process's environment. A string with no `=` is ignored. An empty `cwd` means this
+/// process's working directory. `stdinText` is what the program reads from its stdin, which is the null device when
+/// there is none.
+///
+/// A program still running after `timeoutSeconds` is killed. On POSIX the processes it started are not. With zero or
+/// less there is no limit.
 inline CapturedRun runCaptured(const std::vector<std::string>& argv,
                                const std::vector<std::string>& extraEnv,
                                const std::string& cwd,

@@ -1,11 +1,25 @@
 #pragma once
 
-// The area files of eco-system-core-test (test/eco-system-core/<Area>Test.cpp). Each defines
-//   void run<Area>Tests();            its in-process checks (CHECK, CHECK_MSG), run by main after the
-//                                     tests of EcoSystemCoreTest.cpp and before testReactorQuiesce;
-//   void register<Area>Scenarios();   ChildScenario::add(...) for its child scenarios.
-// Scenario names are "<area>/<what>"; `eco-system-core-test --list-scenarios` lists them, and
-// `eco-system-core-test --child <name>` runs one.
+// The tests of eco/system's C++ services are too many for one source file, yet they share one binary,
+// `eco-system-core-test`. This header is what ties the sources together.
+//
+// Besides EcoSystemCoreTest.cpp, which has `main` and tests of its own, each source is an *area*: a file
+// `<Area>Test.cpp` that covers one part of eco/system and defines two functions.
+//
+//   * `run<Area>Tests()` runs the area's tests, which count their checks with `CoreCheck.hpp`. `main` calls it with
+//     the runtime already set up, after the tests of EcoSystemCoreTest.cpp and before `testReactorQuiesce`, which
+//     stops the socket event loop for good.
+//   * `register<Area>Scenarios()` adds the area's child scenarios with `ChildScenario::add`. A child scenario is a
+//     function that runs in a fresh process, for a test that needs services nobody has used yet, or that may crash.
+//     `main` registers them all before it sets up the runtime, in the child as well as in the parent. By convention a
+//     scenario is named "<area>/<what>".
+//
+// `kCoreAreas` lists the areas. A new one needs an entry there, a `CORE_DECLARE_AREA` line here, and its name in the
+// list in system-kernel/CMakeLists.txt.
+//
+// Run with `--only <area>`, the binary runs one area without the tests of EcoSystemCoreTest.cpp, apart from the
+// self-test of the child-scenario harness. `--list-scenarios` prints the scenario names, and `--child <name>` runs
+// one scenario.
 
 #include "../ChildScenario.hpp"
 #include "CoreCheck.hpp"
@@ -13,15 +27,19 @@
 #include <string>
 #include <vector>
 
-// Initializes what the in-process tests share and what a child scenario usually needs first:
-// the allocator on this thread and the Scheduler singleton. A child scenario calls it itself
-// (after setting any environment it needs); the parent process has called it before any area runs.
+/// Sets up the Elm heap for the calling thread and creates the Scheduler, which makes that thread the eco thread, the
+/// one that may use both.
+///
+/// In the parent process `main` has called it before any area runs. A child scenario starts without a runtime, so one
+/// that needs it must call this itself, after setting any environment variable that the runtime is to read.
 void initCoreRuntime();
 
-// The `argv` main received, set as main's first statement (the system-args area compares the System kernel's
-// `args` with it).
+/// The arguments `main` received, the program name included. `main` sets it before it registers or runs anything, in a
+/// child process too, so a test can compare what the System kernel reports as the program's arguments with it.
 extern std::vector<std::string> g_coreMainArgv;
 
+/// Declares the two functions of the area `Area`, `run<Area>Tests` and `register<Area>Scenarios`. It is a macro
+/// because it builds the names. It ends in a semicolon, so a use needs none.
 #define CORE_DECLARE_AREA(Area)    \
     void run##Area##Tests();       \
     void register##Area##Scenarios();
@@ -44,13 +62,14 @@ CORE_DECLARE_AREA(SystemArgs)
 
 #undef CORE_DECLARE_AREA
 
+/// One area as `main` sees it: its name and its two functions, neither of which is null.
 struct CoreArea {
-    const char* name;             // the `--only` argument
+    const char* name;             ///< The argument that `--only` takes.
     void (*run)();
     void (*registerScenarios)();
 };
 
-// In run order.
+/// Every area, in the order in which `main` registers their scenarios and runs their tests.
 inline constexpr CoreArea kCoreAreas[] = {
     {"websocket", runWebSocketTests, registerWebSocketScenarios},
     {"heap-reset", runHeapResetTests, registerHeapResetScenarios},

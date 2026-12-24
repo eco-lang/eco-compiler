@@ -1,32 +1,33 @@
 //===- Stream.cpp - eco/system stream table, pump and kernel bodies -------===//
 //
-// How the stream table works. StreamTable.hpp describes pairs and pumping; this file rests on four further
-// rules.
+// How the stream table works. StreamTable.hpp describes pairs and pumping; this file rests on four further rules.
 //
-// Heap values and pair pointers. Calling Elm or allocating may run the collector, and calling Elm may
-// re-enter a kernel that pumps and erases pairs. So a body reads every input out of the heap first, then
-// acts on the table (and, for a channel pair, queues POD channel requests), and allocates its result last.
-// A value taken out of a queue is rooted before the next allocation, a fresh value is stored into a scanned
-// queue before the next allocation, and a `StreamPair*` is looked up again by id after any allocation or
-// Elm call that could have erased the pair.
+// Heap values and pair pointers. Calling Elm or allocating may run the collector, which moves values, and calling
+// Elm may re-enter a kernel that pumps and erases pairs. So a kernel body reads its inputs out of the heap before it
+// allocates anything. A value taken out of a queue is rooted, copied off the heap or put in another queue before the
+// next allocation, or handed to a call that roots it. A fresh value meant for a queue is stored there before the next
+// allocation. A `StreamPair*` is looked up again by id after any pump or Elm call that could have erased the pair.
+// Int, Float and Char values pass through the queues raw, each with its kind, and need no rooting.
 //
-// Parking. A read, write, enqueue or close completes at once when it can, and otherwise parks the task's
-// resume under a token kept on the pair. A park on an in-memory pair holds nothing, since only Elm code can
-// complete it. A channel request is outside work, so it normally holds one liveness hold, named by its
-// token, and the channel dispatch releases it on every path (with `HoldRelease`). An uncounted token
-// (`streamUncountedToken`), for a mapped source's read-ahead and a subscription reader's kick, is not itself
-// a hold; but a read-ahead requested while a pipe reads from the pair takes a separate hold, kept on the
-// pair and released when the result arrives. A source's untokened close (token 0) holds nothing.
+// Parking. A read, write, enqueue or close that is not answered at once parks the task's resume closure under a token
+// kept on the pair. A park on an in-memory pair holds nothing, since it asks for no outside work; a pipe that feeds
+// the pair from a channel takes holds of its own. A channel request is outside work, so it normally carries a liveness
+// hold, named by its token, which `channelDispatch` releases with the result. The exceptions are:
+//   * a withdrawn read, whose hold the kill handle has already released;
+//   * a mapped source's read-ahead, requested under an uncounted token (`streamUncountedToken`). It has no hold of
+//     its own. A read parked on the mapped source holds the program itself, and a read-ahead that a pipe waits for is
+//     given a separate hold, kept on the pair until the result arrives;
+//   * the close of a source's channel, sent with token 0, whose result is ignored.
 //
-// Completion. Completing a token calls the parked resume closure, which only queues the resumed process.
-// The channel drain that calls `channelDispatch` runs the scheduler once afterwards.
+// Completion. Completing a token calls the parked resume closure, which only queues the resumed process. The channel
+// drain that calls `channelDispatch` runs the scheduler once afterwards.
 //
-// Elm calls inside a pump. A Custom pair's action closure and a mapped pair's closures run in the middle of
-// a pump. The value being written has left `writeQ` before the call, so the pair is consistent if the call
-// re-enters the table; the closure, its arguments and its result are rooted across the call; and the
-// result is decoded without allocating, each output moving into `readQ` as soon as it is read or boxed.
-// A Codec pair copies its input off the heap, runs the C++ engine, and allocates its outputs one by one,
-// storing each into `readQ` at once.
+// Elm calls in mid-operation. A Custom pair's action and a mapped source's closure run in the middle of a pump or a
+// read, and a mapped sink's closure in the middle of a write or a pipe step. The value being converted is in no
+// queue during the call, so the pair is consistent if the call re-enters the table. The closure, its boxed arguments
+// and its result are rooted as long as they are needed, and the result is decoded without allocating. A Codec pair
+// calls no Elm: it copies its input off the heap, runs the C++ engine, and allocates its outputs one by one, storing
+// each into `readQ` at once.
 //
 //===----------------------------------------------------------------------===//
 
@@ -57,22 +58,26 @@ namespace Eco::System {
 
 namespace {
 
-/// The failure reason of writes behind a Custom transform that closed its stream, marked as ended.
-/// (`kWritableClosed`, the other ended reason used here, is shared from Core.hpp.)
+/// The reason given to writes and closes refused because a Custom action closed the stream. It carries the marker of an
+/// ended stream, so that Elm sees the stream as ended rather than failed.
 constexpr char kTerminated[] = ECO_SYSTEM_ENDED_MARKER "TransformStream has been terminated";
 static_assert(kTerminated[0] == kEndedMarker[0] && kTerminated[1] == 'T',
               "kTerminated starts with the ended marker, then its text");
-/// The most bytes one channel read asks for.
+/// The most bytes one channel read issued by this file asks for.
 constexpr size_t kChannelReadChunk = 64 * 1024;
 
-/// The next uncounted request id. The ids start at 2^61, a value resume tokens are assumed never to reach,
-/// and `streamIsUncountedToken` accepts them up to 2^62, below every free-standing hold token (which has bit
-/// 63 set). Nothing checks that the counter stays below 2^62.
+/// The next uncounted request id. Eco thread only.
+///
+/// The ids start at 2^61, which resume tokens, counting up from 1, are assumed never to reach.
+/// `streamIsUncountedToken` accepts ids below 2^62, so they stay apart from the tokens of free-standing holds, which
+/// have bit 63 set. Nothing checks that the counter stays below 2^62.
 uint64_t g_nextUncountedToken = uint64_t{1} << 61;
 
-/// Returns the map from channel id to the id of the pair that owns the channel, for every channel pair,
-/// created on first use and never destroyed. An entry is checked on use (the pair must still exist and own
-/// that channel), so an entry left behind by a heap reset is harmless. Eco thread only.
+/// Returns the map from channel id to the id of the pair that owns the channel, created on first use and never
+/// destroyed. Eco thread only.
+///
+/// A heap reset empties the stream table and not this map, so an entry may name a pair that is gone. Whoever looks one
+/// up must check that the pair exists and owns that channel.
 std::unordered_map<uint64_t, int64_t>& channelPairs() {
     static auto* m = new std::unordered_map<uint64_t, int64_t>();
     return *m;
@@ -80,7 +85,7 @@ std::unordered_map<uint64_t, int64_t>& channelPairs() {
 
 /// Returns the marked failure reason for the failed channel result `r`: the channel's own `encodeFailure`
 /// when `p` has a channel, otherwise `r.reason` if it is already marked, else a "stream" reason built from
-/// `r.err` (`EIO` when 0) or from `r.reason`. `p` may be null.
+/// `r.err` (`EIO` when 0) or, if it is not empty, from `r.reason`. `p` may be null.
 std::string channelFailure(const StreamPair* p, const ChannelResult& r) {
     if (p && p->channel) return p->channel->encodeFailure(r.err, r.reason);
     if (isMarkedReason(r.reason)) return r.reason;
@@ -99,12 +104,12 @@ HPointer makeBytes(const std::string& b) {
 
 // --- Payload decoding (no allocation) --------------------------------------
 
-/// Returns the value of the boxed Int `captured`.
+/// Returns the value of the boxed Int `captured`, which must not be a raw one.
 int64_t payloadInt(HPointer captured) {
     return static_cast<ElmInt*>(Allocator::resolveFast(captured))->value;
 }
 
-/// Reads the payload `tuple2( boxed x, Int id )` (kind mask 0x4: slot 1 is an unboxed Int) into `x` and `id`.
+/// Reads the payload `tuple2( x, Int id )` (kind mask 0x4: slot 0 boxed, slot 1 a raw Int) into `x` and `id`.
 /// `x` is unrooted and stale after the next allocation.
 void payloadBoxedAndId(HPointer captured, HPointer& x, int64_t& id) {
     Tuple2* t = asTuple2(captured);
@@ -112,9 +117,8 @@ void payloadBoxedAndId(HPointer captured, HPointer& x, int64_t& id) {
     id = t->b.i;
 }
 
-/// Reads the payload `tuple2( x, Int id )` of a write or an enqueue into `x`, in its own kind (a raw Int, Float or
-/// Char from `write_Int` and its kin, plans/primitive-boxing-elimination.md step 7), and `id`. A boxed `x` is
-/// unrooted and stale after the next allocation.
+/// Reads the payload `tuple2( x, Int id )` of a write or an enqueue into `x`, in its own kind, and `id`. An `x` of
+/// kind 0 is unrooted and stale after the next allocation.
 void payloadAndId(HPointer captured, QVal& x, int64_t& id) {
     Tuple2* t = asTuple2(captured);
     x.kind = static_cast<uint8_t>(Elm::tupleFieldKind(t->header.unboxed, 0));
@@ -122,8 +126,8 @@ void payloadAndId(HPointer captured, QVal& x, int64_t& id) {
     id = t->b.i;
 }
 
-/// Returns `Task.succeed v`, a raw Int, Float or Char stored raw with its kind (the Task records it). A GC point; a
-/// boxed `v` must be current.
+/// Returns `Task.succeed v`, with a raw Int, Float or Char stored raw in the Task. Allocates; a `v` of kind 0 must be
+/// current.
 HPointer succeedSlot(QVal v) {
     if (v.kind == 0) return succeed(dec(v.bits));
     Unboxable u;
@@ -131,14 +135,15 @@ HPointer succeedSlot(QVal v) {
     return Scheduler::instance().taskSucceedKind(u, v.kind);
 }
 
-/// The slot `v` as a closure argument.
+/// Returns `v` as an argument for a closure call, in the same kind.
 Elm::Platform::KSlot argOf(QVal v) { return Elm::Platform::KSlot{v.bits, v.kind}; }
 
 // --- Completion --------------------------------------------------------------
 
 } // namespace
 
-// The hold is released after the resumed process is queued, so the program cannot be seen idle in between.
+// In the three completions below, the hold is released only after the resumed process is queued, so the program cannot
+// be seen as idle in between.
 void streamCompleteOk(uint64_t token, bool counted, HPointer value) {
     auto& s = Scheduler::instance();
     HPointer resume = s.takePendingResume(token);   // no allocation
@@ -201,8 +206,9 @@ void completeErr(uint64_t token, bool counted, int kind, const std::string& reas
     streamCompleteErr(token, counted, kind, reason);
 }
 
-/// Resumes the running task at once with `task`, for a body that can answer without parking, and returns
-/// Unit for the body to return. `resume` is the body's parameter, which `ECO_SYSTEM_ASYNC_GUARD` roots.
+/// Resumes the running task with `task`, for a body that can answer without parking, and returns Unit for the body to
+/// return. `task` must be current, and `resume` must be rooted by the caller; it is the body's parameter, which
+/// `ECO_SYSTEM_ASYNC_GUARD` roots.
 HPointer resumeNow(HPointer& resume, HPointer task) {
     Elm::StackRootGuard g(&task);
     Scheduler::callClosure1(resume, task);
@@ -215,14 +221,16 @@ struct TokenRef {
     bool counted;
 };
 
-/// Fails every token in `toks` with a Cancelled SErr carrying `reason`. Allocates and calls Elm.
+/// Fails every token in `toks` with a Cancelled SErr carrying `reason`. Allocates, but runs no Elm code: the tasks are
+/// only queued.
 void failAll(const std::vector<TokenRef>& toks, const std::string& reason) {
     for (const auto& t : toks) completeErr(t.token, t.counted, kSErrCancelled, reason);
 }
 
-/// Empties the write side of `p`, appending to `out` the tokens of the writes waiting for room, of the writes
-/// queued in memory, and of a parked close, and releases the write lock. A ChannelSink's queued writes and
-/// close are in flight, so they stay and complete through the channel dispatch.
+/// Empties the write side of `p` and releases the write lock, appending to `out` the tokens that must now be completed:
+/// those of the writes waiting for room, of the writes queued in memory, and of a parked close.
+///
+/// A ChannelSink's queued writes and close are requests in flight, so they stay, and complete when the channel answers.
 void drainWriteSide(StreamPair* p, std::vector<TokenRef>& out) {
     if (p->kind != StreamKind::ChannelSink) {
         for (auto& pw : p->writeQ)
@@ -240,10 +248,9 @@ void drainWriteSide(StreamPair* p, std::vector<TokenRef>& out) {
     }
 }
 
-/// Makes both sides of `p` Errored with `reason`, empties `readQ` and the write side as `drainWriteSide`
-/// does, and appends to `out` every token that must now fail: those `drainWriteSide` collects and, except on
-/// a ChannelSource, a parked read. A
-/// ChannelSource's parked read completes when its channel answers.
+/// Makes both sides of `p` Errored with `reason`, drops the values in `readQ`, empties the write side as
+/// `drainWriteSide` does, and appends to `out` every token that must now fail. Those are the ones `drainWriteSide`
+/// collects and that of a parked read, except on a ChannelSource, whose parked read completes when its channel answers.
 void errorPair(StreamPair* p, const std::string& reason, std::vector<TokenRef>& out) {
     p->w = WState::Errored;
     p->wReason = reason;
@@ -259,9 +266,9 @@ void errorPair(StreamPair* p, const std::string& reason, std::vector<TokenRef>& 
     }
 }
 
-/// Ends `p` for a Custom transform that closed it, as WHATWG's transform-stream terminate does: an Open
-/// readable side becomes Closed, so it ends once `readQ` drains, and an Open or Closing writable side becomes
-/// Errored with `kTerminated`, with the tokens of its queued writes and close appended to `out`.
+/// Ends `p` for a Custom action that closed it. An Open readable side becomes Closed, so it ends once `readQ` has
+/// drained. An Open or Closing writable side becomes Errored with `kTerminated`, and the tokens of its queued writes
+/// and parked close are appended to `out`.
 void terminatePair(StreamPair* p, std::vector<TokenRef>& out) {
     if (p->w == WState::Open || p->w == WState::Closing) {
         p->w = WState::Errored;
@@ -271,7 +278,8 @@ void terminatePair(StreamPair* p, std::vector<TokenRef>& out) {
     if (p->r == RState::Open) p->r = RState::Closed;
 }
 
-/// The reasons of an erased pair one of whose sides was Errored, which its missing id still answers with.
+/// What is kept of an erased pair with an Errored side, so that reads, writes and closes of an Errored side still
+/// fail with its reason. The reason of a side that was not Errored is empty.
 struct ErasedReasons {
     bool wErrored = false;
     bool rErrored = false;
@@ -281,20 +289,23 @@ struct ErasedReasons {
 /// The most erased pairs whose reasons are kept; the oldest is forgotten first.
 constexpr size_t kErasedReasonsCap = 4096;
 
-/// The reasons of the most recently erased pairs that had an Errored side, by pair id, and their ids in the
-/// order they were erased. Plain strings, off the heap. Pair ids are never reused (the table's id counter only
-/// grows, even across a heap reset), so an entry can never answer for a newer pair. Eco thread only.
+/// The reasons of the pairs with an Errored side that were erased most recently, by pair id, and those ids in the order
+/// the pairs were erased. Every id in `order` has its entry in `byId`.
+///
+/// Pair ids are never reused, not even after a heap reset, so an entry cannot answer for a newer pair.
 struct ErasedStore {
     std::unordered_map<int64_t, ErasedReasons> byId;
     std::deque<int64_t> order;
 };
 
+/// Returns the one store of erased pairs' reasons, created on first use and never destroyed. Eco thread only.
 ErasedStore& erasedStore() {
     static auto* s = new ErasedStore();
     return *s;
 }
 
-/// Keeps the reasons of `p`, about to be erased as pair `id`, if one of its sides is Errored.
+/// Keeps the reasons of `p`, about to be erased as pair `id`, if one of its sides is Errored, forgetting the oldest
+/// entry when the store is full.
 void rememberErased(int64_t id, const StreamPair& p) {
     const bool wErr = p.w == WState::Errored;
     const bool rErr = p.r == RState::Errored;
@@ -329,8 +340,8 @@ std::string missingWriteReason(int64_t id) {
     return kWritableClosed;
 }
 
-/// Erases pair `id` if the erasure rule in StreamTable.hpp allows it, keeps the reasons of an Errored side,
-/// and forgets its channel.
+/// Erases pair `id`, and its channel with it, if the erasure rule in StreamTable.hpp allows it, keeping the reasons of
+/// an Errored side. Does nothing for a missing id. Any pointer to the pair may be stale afterwards.
 void maybeErase(int64_t id) {
     auto& t = streamTable();
     StreamPair* p = t.find(id);
@@ -351,8 +362,8 @@ void channelDispatch(ChannelResult& r);
 void mapHead(int64_t id);
 void mappedReadResult(int64_t id, ChannelResult& r);
 
-/// Adds a ChannelSource or ChannelSink pair that owns `channel`, with the side it lacks Closed, and returns
-/// its id. `channel` must not be null.
+/// Adds a pair of kind ChannelSource or ChannelSink that owns `channel`, with the side it lacks Closed, and returns its
+/// id. `channel` must not be null.
 int64_t insertChannelPair(StreamKind kind, ByteChannel* channel) {
     auto& t = streamTable();
     StreamPair p;
@@ -406,14 +417,14 @@ bool streamErasedWriteReason(int64_t id, std::string& reason) {
 }
 
 // ---------------------------------------------------------------------------
-// The pump. One action per iteration; the pair is looked up again each time,
-// because a completion allocates and a Custom step calls Elm.
+// The pump
 // ---------------------------------------------------------------------------
 
 namespace {
 
-/// Completes the write `pw` once its value has been transformed: with success if `ok`, otherwise with a
-/// Cancelled SErr carrying `reason`. Does nothing for an enqueued value, which was completed on acceptance.
+/// Completes the write `pw` once its value has been transformed: with success if `ok`, otherwise with a Cancelled SErr
+/// carrying `reason`. Does nothing if no task waits for it: an enqueue was completed on acceptance, and a value moved
+/// by a pipe has no task.
 void finishWrite(const PendingWrite& pw, bool ok, const std::string& reason) {
     if (!pw.token || !pw.completeOnTransform) return;
     if (ok) completeOk(pw.token, pw.counted, alloc::unit());
@@ -432,14 +443,14 @@ void pushCodecOutputs(int64_t id, const std::vector<std::string>& outs, bool asS
     }
 }
 
-/// Returns a copy of the UTF-16 code units of the String `s`. No heap allocation.
+/// Returns a copy of the UTF-16 code units of the String `s`. Does not allocate on the Elm heap.
 std::u16string stringUnits(HPointer s) {
     if (alloc::isEmptyString(s)) return {};
     return StringOps::toStdU16String(Allocator::resolveFast(s));
 }
 
-/// Appends the elements of the Elm list `outs` to the `readQ` of pair `id`, each in its own kind: an Int, Float
-/// or Char raw (no box; `read` hands it to Elm raw, its Task recording the kind). Stops if the pair is gone.
+/// Appends the elements of the Elm list `outs` to the `readQ` of pair `id`, each in its own kind, so an Int, Float or
+/// Char stays raw. Stops if the pair is gone. `outs` must be current.
 void pushListOutputs(int64_t id, HPointer outs) {
     alloc::RootedListCursor c(outs);
     Unboxable head;
@@ -455,15 +466,16 @@ void pushListOutputs(int64_t id, HPointer outs) {
     }
 }
 
-/// Runs one Custom step on pair `id` for the write `pw`, which has already left `writeQ`: calls the action
-/// closure with the state and the value, stores the new state, and acts on the result's constructor.
-/// UpdateState only updates the state; Send appends the outputs to an Open readable side, even past its
-/// capacity; Close appends them and then terminates the pair (`terminatePair`); Cancel makes both sides
-/// Errored with the result's reason. `pw` itself succeeds in every case but a vanished pair, and the writes
-/// queued behind a Close or Cancel fail.
+/// Runs one Custom step on pair `id`, which must exist, for the write `pw`, which has already left `writeQ`: calls the
+/// Elm action with the state and the value, stores the new state, and does what the result's constructor says.
+///
+/// UpdateState only updates the state. Send appends the outputs to an Open readable side, even past its capacity.
+/// Close appends them and then ends the pair (`terminatePair`). Cancel makes both sides Errored with the result's
+/// reason. After Close or Cancel, the writes queued behind `pw` and a parked close fail, but `pw` itself succeeds, as
+/// the WHATWG Streams standard has it. `pw` fails only if the pair was erased during the call.
 void transformCustom(int64_t id, const PendingWrite& pw) {
-    // The state and the value in their own kinds: a raw Int, Float or Char is passed raw (the action's slot
-    // boxes it if it is boxed, its ABI). `callClosureK` roots the boxed arguments for the call.
+    // The state and the value go in their own kinds. `callClosureBoxed` roots those of kind 0 for the call, and
+    // neither is used after it.
     HPointer fn = alloc::listNil(), res = alloc::listNil();
     QVal st;
     {
@@ -475,8 +487,8 @@ void transformCustom(int64_t id, const PendingWrite& pw) {
     const Elm::Platform::KSlot args[2] = {argOf(st), argOf(QVal{pw.valueEnc, pw.valueKind})};
     res = Elm::Platform::callClosureBoxed(fn, args, 2);   // may collect and re-enter the table
 
-    // Decode ( Int ctor, state, ( List out, String reason ) ) without
-    // allocating; keep only rooted handles and plain copies.
+    // Decode ( Int ctor, state, ( List out, String reason ) ) without allocating, so that the words read stay
+    // current.
     int64_t ctor = 0;
     Unboxable stSlot;
     u32 stKind = 0;
@@ -498,8 +510,8 @@ void transformCustom(int64_t id, const PendingWrite& pw) {
     }
     Elm::StackRootGuard g2(&outs);
 
-    // The new state, in its own kind (a raw Int, Float or Char kept raw). Nothing has allocated since it was read.
-    StreamPair* p = streamTable().find(id);   // re-resolve after the call
+    // `stSlot` is still current: nothing has allocated since it was read.
+    StreamPair* p = streamTable().find(id);
     if (!p) {
         finishWrite(pw, false, missingWriteReason(id));
         return;
@@ -526,18 +538,18 @@ void transformCustom(int64_t id, const PendingWrite& pw) {
         failReason = reason;
         break;
     }
-    // WHATWG: the write whose transform ended or errored the stream still
-    // succeeds; the writes queued behind it fail.
     finishWrite(pw, true, "");
     failAll(toFail, failReason);
 }
 
-/// Runs one Codec step on pair `id` for the write `pw`, which has already left `writeQ`: feeds its value to
-/// the codec, appends the outputs to an Open readable side, and completes `pw`. A codec error makes both
-/// sides Errored with a "codec" failure reason and fails `pw` and every other parked task.
+/// Runs one Codec step on pair `id`, which must exist, for the write `pw`, which has already left `writeQ`: feeds its
+/// value to the codec, appends the outputs to an Open readable side, even past its capacity, and completes `pw`.
+///
+/// A codec error makes both sides Errored with a failure reason of origin "codec", and fails `pw` and every other task
+/// parked on the pair. The outputs of the failing step are dropped.
 void transformCodec(int64_t id, const PendingWrite& pw) {
     StreamPair* p = streamTable().find(id);
-    CodecState& codec = *p->codec;            // off-heap; stable address
+    CodecState& codec = *p->codec;
     std::string bytes;
     std::u16string units;
     if (codecTakesString(codec)) units = stringUnits(dec(pw.valueEnc));
@@ -546,7 +558,7 @@ void transformCodec(int64_t id, const PendingWrite& pw) {
     std::string err = codecTransform(codec, bytes, units, outs);
     bool asString = codecMakesString(codec);
     if (!err.empty()) {
-        err = failureReason("codec", "", err);   // Stream.Failed
+        err = failureReason("codec", "", err);
         std::vector<TokenRef> toFail;
         errorPair(p, err, toFail);
         finishWrite(pw, false, err);
@@ -557,9 +569,11 @@ void transformCodec(int64_t id, const PendingWrite& pw) {
     finishWrite(pw, true, "");
 }
 
-/// Moves pair `id` forward until no step applies. Applies to an in-memory pair (Identity, Custom, Codec) and
-/// to the `readQ` side of a MappedSource; a ChannelSource or ChannelSink is moved by its channel results
-/// instead, and is left alone here.
+/// Moves pair `id` forward until no step applies. This serves an in-memory pair (Identity, Custom, Codec) and the
+/// readable side of a MappedSource. A ChannelSource or ChannelSink is left alone, since its channel's results move it.
+///
+/// Each turn of the loop takes the first step that applies and then looks the pair up again, because a step may call
+/// Elm. Pipes and erasure are left to `drive`.
 void pumpCore(int64_t id) {
     auto& t = streamTable();
     for (;;) {
@@ -567,11 +581,11 @@ void pumpCore(int64_t id) {
         if (!p) return;
         if (p->kind == StreamKind::ChannelSource || p->kind == StreamKind::ChannelSink) return;
 
-        // 0. MappedSource: a waiting consumer (a parked read, or a pipe
-        //    whose destination has room) takes the next raw chunk: map it.
+        // 0. MappedSource: a waiting consumer (a parked read, or a pipe whose destination has room) takes the next
+        //    raw chunk, so map it.
         if (p->kind == StreamKind::MappedSource && p->readQ.empty() && !p->rawQ.empty() &&
             (p->parkedReadToken || streamPipeDemand(p))) {
-            mapHead(id);   // calls Elm
+            mapHead(id);
             continue;
         }
 
@@ -591,9 +605,8 @@ void pumpCore(int64_t id) {
             continue;
         }
 
-        // 2. Transform one value. A waiting reader (a parked read, or a
-        //    pipe whose destination has room) opens the gate even when
-        //    readQ is at capacity 0 (rendezvous).
+        // 2. Transform one value. A waiting consumer lets one through even when `readCap` is 0, which makes the pair a
+        //    rendezvous: a value passes only when a consumer is there to take it.
         bool demand = p->readQ.empty() && (p->parkedReadToken || streamPipeDemand(p));
         if (!p->writeQ.empty() && p->r == RState::Open &&
             (p->readQ.size() < p->readCap || demand)) {
@@ -607,15 +620,15 @@ void pumpCore(int64_t id) {
                 transformCodec(id, pw);
                 break;
             default:   // Identity
-                p->readQ.push_back(QVal{pw.valueEnc, pw.valueKind});   // no allocation: still scanned
+                p->readQ.push_back(QVal{pw.valueEnc, pw.valueKind});   // scanned again before any allocation
                 finishWrite(pw, true, "");
                 break;
             }
             continue;
         }
 
-        // 3. Room in writeQ: admit a write that was waiting, releasing the
-        //    lock once nothing waits. An enqueue completes on admission.
+        // 3. Room in writeQ: admit a write that was waiting, releasing the lock once nothing waits. An enqueue
+        //    completes on admission.
         if (!p->waitingForRoom.empty() && p->writeQ.size() < p->writeCap) {
             PendingWrite pw = p->waitingForRoom.front();
             p->waitingForRoom.pop_front();
@@ -633,15 +646,15 @@ void pumpCore(int64_t id) {
             continue;
         }
 
-        // 4. A pending close finishes once every accepted write is through.
-        //    A codec flushes first (Z_FINISH / carried UTF-8 state).
+        // 4. A pending close finishes once every accepted write is through. A codec is flushed first, which may
+        //    produce last outputs or fail.
         if (p->w == WState::Closing && p->writeQ.empty() && p->waitingForRoom.empty()) {
             if (p->kind == StreamKind::Codec && p->codec) {
                 std::vector<std::string> outs;
                 std::string err = codecFlush(*p->codec, outs);
                 bool asString = codecMakesString(*p->codec);
                 if (!err.empty()) {
-                    err = failureReason("codec", "", err);   // Stream.Failed
+                    err = failureReason("codec", "", err);
                     std::vector<TokenRef> toFail;
                     errorPair(p, err, toFail);   // fails the close too
                     failAll(toFail, err);
@@ -661,7 +674,7 @@ void pumpCore(int64_t id) {
             continue;
         }
 
-        // 5. A parked reader on a drained, terminal readable.
+        // 5. A parked read on a readable side that has ended or failed and is drained.
         if (p->parkedReadToken && p->readQ.empty() && p->rawQ.empty() && p->r != RState::Open) {
             uint64_t tok = p->parkedReadToken;
             bool counted = p->parkedReadCounted;
@@ -680,19 +693,23 @@ void pumpCore(int64_t id) {
     }
 }
 
-/// The pump driver's work list: pair ids, which are positive, and pipe ids, stored negated. Eco thread only.
+/// The work list of `drive`: the ids of pairs to pump, and the ids of pipes to run, stored negated. Both kinds of id
+/// are positive. Eco thread only.
 std::deque<int64_t> g_work;
-/// Whether `drive` is running, so that a re-entrant call only adds to `g_work`.
+/// Whether `drive` is running, in which case a further call returns at once and leaves its items to the running one.
+/// Eco thread only.
 bool g_driving = false;
 
-/// Adds `item` to the work list unless it is already there.
+/// Adds `item`, a pair id or a negated pipe id, to the work list unless it is already there.
 void schedule(int64_t item) {
     if (std::find(g_work.begin(), g_work.end(), item) == g_work.end()) g_work.push_back(item);
 }
 
-/// Runs the work list until it is empty, unless a run is already in progress. Each pair item is pumped, has
-/// its read-ahead issued if it is a MappedSource and one is due, has its pipes scheduled, and is erased if it
-/// may be. Each pipe item is run. If an item throws, the list is cleared and the exception propagates.
+/// Runs the work list until it is empty, or does nothing if a run is already in progress.
+///
+/// A pipe item is run. A pair item is pumped, has its read-ahead issued if it is a MappedSource and one is due, has the
+/// pipes at either end scheduled, and is erased if it may be. If an item throws, the rest of the list is dropped and
+/// the exception propagates.
 void drive() {
     if (g_driving) return;
     g_driving = true;
@@ -733,28 +750,27 @@ void streamSchedulePipe(int64_t pipeId) {
 }
 
 // ---------------------------------------------------------------------------
-// Channel results, on the eco thread from the Core channel drain, which runs
-// the scheduler once afterwards. A counted channel request is its own
-// liveness hold, released here by its token on every path. An uncounted
-// token is not a hold (a piped read-ahead's separate hold is released with
-// its result), and an untokened close holds nothing.
+// Channel results
 // ---------------------------------------------------------------------------
 
 namespace {
 
-/// Returns the request ids of withdrawn reads: ChannelSource reads still in flight whose parked task was
-/// killed. The kill released their holds, so their results release nothing. Created on first use and never
-/// destroyed or cleared, not even by a heap reset, so a late result still finds its id here.
+/// Returns the request ids of the withdrawn reads: ChannelSource reads still in flight whose parked task was killed.
+/// The kill released their holds, so a result must not release its own token's hold again. Eco thread only.
+///
+/// The set is created on first use and never destroyed. An id leaves it when the read's result arrives, and not on a
+/// heap reset, so that a result arriving after one is still recognised.
 std::unordered_set<uint64_t>& withdrawnReads() {
     static auto* s = new std::unordered_set<uint64_t>();
     return *s;
 }
 
-/// Withdraws the read parked under `token`, for the kill handle of a `read` or `readChunk`, and returns
-/// whether that read held a liveness hold, which the kill handle then releases. The pair is no longer
-/// read-locked. A ChannelSource's channel request stays in flight as a withdrawn read; a MappedSource's
-/// read-ahead goes on and is not the read's hold; an in-memory read held nothing. A pipe's read is never withdrawn.
-/// Returns false if no read is parked under `token`, because it has completed already.
+/// Withdraws the read parked under `token`, as the cancel function of a read's kill handle, and returns whether the
+/// read held a liveness hold, which the kill handle must then release.
+///
+/// The readable side is unlocked. On a ChannelSource, a channel request the read had made stays in flight as a
+/// withdrawn read. On a MappedSource the read-ahead goes on. Returns false, doing nothing, if no read is parked under
+/// `token`, because it has completed already; a pipe's read is never withdrawn. Searches every pair in the table.
 bool cancelParkedRead(uint64_t token) {
     for (auto& kv : streamTable().map()) {
         StreamPair& p = kv.second;
@@ -767,13 +783,16 @@ bool cancelParkedRead(uint64_t token) {
             withdrawnReads().insert(token);
         return counted;
     }
-    return false;   // completed already: its completion released (or will)
+    return false;   // completed already, and its completion releases the hold
 }
 
-/// Applies the channel result `r` to the pair that owns its channel: completes the read, write or close it
-/// answers, updates the pair's state, releases the request's hold, and pumps the pair. A result for a pair
-/// that is gone, or for a token no longer parked, drops the token's resume and releases its hold if it has
-/// one.
+/// Applies the channel result `r` to the pair that owns its channel: completes the read, write or close it answers,
+/// updates the pair's state, releases the request's hold, and pumps the pair. Called on the eco thread, from the
+/// channel drain.
+///
+/// The result of a withdrawn read answers the read now parked on the pair, if any; otherwise its data is kept in
+/// `readQ` if the readable side is still Open. If the pair is gone, or the token is no longer parked on it, the
+/// token's resume closure is dropped and its hold, if it has one, is released. A Close result with token 0 is ignored.
 void channelDispatch(ChannelResult& r) {
     auto& t = streamTable();
     int64_t id = 0;
@@ -795,8 +814,6 @@ void channelDispatch(ChannelResult& r) {
 
     switch (r.op) {
     case ChannelResult::Op::Read: {
-        // A withdrawn read (its reader was killed, and the kill handle released its
-        // hold): its result belongs to the read parked behind it, if any, else to readQ.
         bool withdrawn = r.token != 0 && withdrawnReads().erase(r.token) > 0;
         if (p && p->chanReadTok == r.token) p->chanReadTok = 0;
         if (withdrawn) {
@@ -818,9 +835,10 @@ void channelDispatch(ChannelResult& r) {
                 pumpStream(id);
                 return;
             }
-            r.token = p->parkedReadToken;   // adopted: completed (and released) below as its own
+            r.token = p->parkedReadToken;   // completed, and its hold released, below
         }
-        HoldRelease release(streamIsUncountedToken(r.token) ? kNoHold : r.token);   // mapped read-ahead: uncounted
+        // An uncounted token gets here only when its MappedSource is gone.
+        HoldRelease release(streamIsUncountedToken(r.token) ? kNoHold : r.token);
         if (!p || r.token == 0 || p->parkedReadToken != r.token) {
             (void)s.takePendingResume(r.token);   // orphaned: drop it
             return;
@@ -829,8 +847,7 @@ void channelDispatch(ChannelResult& r) {
         p->parkedReadCounted = false;
         p->readLock = false;
         if (p->pipeOutId) {
-            // A pipe's read (synthetic token, no resume): the chunk goes to
-            // readQ, where the pipe picks it up.
+            // A pipe's read has no resume closure to complete. Its chunk goes to `readQ`, where the pipe takes it.
             if (r.err) {
                 if (p->r == RState::Open) {
                     p->r = RState::Errored;
@@ -858,7 +875,7 @@ void channelDispatch(ChannelResult& r) {
             completeErr(r.token, false, kind, reason);
         } else if (r.eof) {
             p->r = RState::Closed;
-            p->channel->close(0);   // release the fd (never 0–2); uncounted
+            p->channel->close(0);   // token 0: nobody waits for the result
             completeErr(r.token, false, kSErrClosed, "");
         } else {
             HPointer v = r.text ? alloc::allocStringFromUTF8(r.bytes) : makeBytes(r.bytes);
@@ -903,7 +920,7 @@ void channelDispatch(ChannelResult& r) {
     }
 
     case ChannelResult::Op::Close: {
-        if (r.token == 0) return;   // a source's own release: not counted
+        if (r.token == 0) return;   // the close of a source's channel, which nobody waits for
         HoldRelease release(r.token);
         if (!p || p->closeToken != r.token) {
             (void)s.takePendingResume(r.token);
@@ -938,8 +955,8 @@ void channelDispatch(ChannelResult& r) {
 
 namespace {
 
-/// Returns a new `( Int tag, String, Bytes )` for the chunk `c` (kind mask 0x1: slot 0 is an unboxed Int).
-/// A text chunk gives its String and empty Bytes, any other chunk "" and its Bytes. The result is unrooted.
+/// Returns a new `( Int tag, String, Bytes )` for the chunk `c`, with the Int raw. A text chunk gives its String and
+/// empty Bytes, any other chunk "" and its Bytes. Allocates; the result is unrooted.
 HPointer wireTuple(const ChannelResult& c) {
     HPointer str = alloc::listNil(), bytes = alloc::listNil();
     Elm::StackRootGuard g(&str, &bytes);
@@ -949,7 +966,8 @@ HPointer wireTuple(const ChannelResult& c) {
 }
 
 /// Maps the oldest raw chunk of MappedSource `id` through its `fromWire` closure and appends the result to
-/// `readQ`. Does nothing if the pair is gone or has no raw chunk. Calls Elm.
+/// `readQ`. Does nothing if the pair is missing or has no raw chunk, and drops the result if the pair is erased during
+/// the call. Calls Elm.
 void mapHead(int64_t id) {
     ChannelResult c;
     HPointer fn = alloc::listNil();
@@ -964,19 +982,20 @@ void mapHead(int64_t id) {
     Elm::StackRootGuard g(&fn, &arg, &res);
     arg = wireTuple(c);
     res = Scheduler::callClosure1(fn, arg);   // may collect and re-enter the table
-    StreamPair* p = streamTable().find(id);  // re-fetch after the call
+    StreamPair* p = streamTable().find(id);
     if (!p) return;
-    p->readQ.push_back(QVal{enc(res), 0});            // no allocation since the call
+    p->readQ.push_back(QVal{enc(res), 0});   // no allocation since the call
 }
 
-/// Hands the subscription reader of pair `id` every raw chunk it has not seen, then the end once if the
-/// readable side has ended, and otherwise requests the next read-ahead. If the reader was detached
-/// meanwhile, pumps the pair instead. Runs from the channel drain.
+/// Hands the subscription reader of pair `id` every raw chunk waiting for it. Then, if the readable side has ended,
+/// tells the reader so, once, and pumps the pair so that it can be erased; otherwise requests the next read-ahead. If
+/// the reader has been detached, by itself for example, pumps the pair for its ordinary consumers instead. Runs from
+/// the channel drain.
 void feedReader(int64_t id) {
     for (;;) {
         StreamPair* p = streamTable().find(id);
         if (!p) return;
-        if (!p->reader) {   // detached meanwhile: back to normal reading
+        if (!p->reader) {
             pumpStream(id);
             return;
         }
@@ -1003,7 +1022,7 @@ void feedReader(int64_t id) {
                 fn(id, c, ctx);
                 continue;
             }
-            pumpStream(id);   // erasure checks
+            pumpStream(id);
             return;
         }
         streamMappedMaybeRead(id);
@@ -1011,19 +1030,20 @@ void feedReader(int64_t id) {
     }
 }
 
-/// Applies the read result `r` of MappedSource `id`'s channel. A subscription reader's kick feeds the
-/// reader. The read-ahead's result releases the hold a pipe gave it, records an end or failure, or keeps the
-/// chunk in `rawQ`, and then feeds the reader or pumps the pair. Any other result is stale and only drops
-/// its token's resume. Pair `id` must exist.
+/// Applies the read result `r` to MappedSource `id`, which must exist.
+///
+/// The kick `attachReader` posted feeds the reader. The read-ahead's result releases the hold a pipe gave it and, if
+/// the readable side is still Open, records an end or a failure or keeps the chunk in `rawQ`. It then feeds an attached
+/// reader, unless a kick is on its way to do so, or else pumps the pair. Any other result is stale and is dropped.
 void mappedReadResult(int64_t id, ChannelResult& r) {
     auto& s = Scheduler::instance();
     StreamPair* p = streamTable().find(id);
-    if (r.token != 0 && r.token == p->readerKick) {   // attachReader's kick (uncounted)
+    if (r.token != 0 && r.token == p->readerKick) {
         p->readerKick = 0;
         feedReader(id);
         return;
     }
-    if (r.token == 0 || r.token != p->readInFlight) {   // stale
+    if (r.token == 0 || r.token != p->readInFlight) {
         (void)s.takePendingResume(r.token);
         return;
     }
@@ -1039,9 +1059,9 @@ void mappedReadResult(int64_t id, ChannelResult& r) {
         if (p->channel) p->channel->shutdown();
     } else if (r.eof) {
         if (p->r == RState::Open) p->r = RState::Closed;
-        if (p->channel) p->channel->close(0);   // uncounted release
+        if (p->channel) p->channel->close(0);   // token 0: nobody waits for the result
     } else if (p->r == RState::Open) {
-        p->rawQ.push_back(std::move(r));   // POD until a consumer takes it
+        p->rawQ.push_back(std::move(r));
     }
     if (p->reader && !p->readerKick) {
         feedReader(id);
@@ -1056,10 +1076,10 @@ void streamMappedMaybeRead(int64_t id) {
     StreamPair* p = streamTable().find(id);
     if (!p || p->kind != StreamKind::MappedSource || !p->channel) return;
     if (p->r != RState::Open || p->readInFlight || p->readerKick) return;
-    if (!p->rawQ.empty() || !p->readQ.empty()) return;   // read-ahead: one chunk
+    if (!p->rawQ.empty() || !p->readQ.empty()) return;   // one chunk is already ahead
     uint64_t tok = streamUncountedToken();
     p->readInFlight = tok;
-    if (p->pipeOutId != 0)   // a pipe waits for it: keep the program alive
+    if (p->pipeOutId != 0)   // no parked read holds the program for a pipe
         p->readInFlightHold = Scheduler::instance().acquireHold(HoldKind::Task, "Stream.mappedReadAhead");
     p->channel->requestRead(tok, kChannelReadChunk);
 }
@@ -1068,7 +1088,7 @@ void streamMapForSink(uint64_t toWireEnc, QVal value, int64_t& tag, bool& text,
                       std::string& bytes) {
     HPointer fn = dec(toWireEnc), res = alloc::listNil();
     Elm::StackRootGuard g(&fn, &res);
-    // The value in its own kind; `callClosureK` roots a boxed one for the call.
+    // `callClosureBoxed` roots a `value` of kind 0 for the call, and it is not used afterwards.
     const Elm::Platform::KSlot arg[1] = {argOf(value)};
     res = Elm::Platform::callClosureBoxed(fn, arg, 1);   // may collect and re-enter the table
     // Decode ( Int, String, Bytes ) without allocating.
@@ -1100,7 +1120,7 @@ int64_t createMappedSource(ByteChannel* channel, uint64_t fromWireEnc) {
     uint64_t chan = channel->id();
     int64_t id = t.insert(std::move(p));
     channelPairs()[chan] = id;
-    streamMappedMaybeRead(id);   // read ahead (no heap allocation)
+    streamMappedMaybeRead(id);
     return id;
 }
 
@@ -1114,12 +1134,12 @@ bool attachReader(int64_t pairId, ReaderFn fn, void* ctx) {
     StreamPair* p = streamTable().find(pairId);
     if (!p || p->kind != StreamKind::MappedSource || !fn) return false;
     if (p->reader || p->readLock || p->pipedOut) return false;
-    if (!p->readQ.empty()) return false;   // mapped values wait for a reader
+    if (!p->readQ.empty()) return false;   // already mapped, so `fn` could not take them
     p->reader = fn;
     p->readerCtx = ctx;
     if (!p->rawQ.empty() || p->r != RState::Open) {
-        // Chunks already read (or the end): handed over from the channel
-        // drain, in order (no read is in flight while rawQ holds a chunk).
+        // Chunks already read, or the end, are handed over later, by the channel drain: a *kick*, a result posted
+        // here with an uncounted token, makes it call `feedReader`.
         if (!p->readerKick && p->channel) {
             p->readerKick = streamUncountedToken();
             ChannelResult kick;
@@ -1162,10 +1182,10 @@ void discardWritable(int64_t id) {
     StreamPair* p = streamTable().find(id);
     if (!p || p->w == WState::Closed || p->w == WState::Errored) return;
     std::vector<TokenRef> toFail;
-    p->w = WState::Closed;   // Closed, not Errored, so that the pair can be erased
+    p->w = WState::Closed;   // there is no reason to record, so not Errored
     drainWriteSide(p, toFail);
     if (p->kind == StreamKind::ChannelSink && p->channel) p->channel->shutdown();
-    failAll(toFail, std::string());   // allocates: `p` is dead from here
+    failAll(toFail, std::string());
     pumpStream(id);
 }
 
@@ -1175,9 +1195,9 @@ int64_t createChannelSink(ByteChannel* channel) {
 
 namespace {
 
-/// Returns the fd the channel will own: `fd` itself when the stream owns it, for fds 0 to 2 (which
-/// `FdChannel` never closes), and always on Windows; otherwise a close-on-exec duplicate numbered 3 or
-/// above, or -1 if duplicating fails.
+/// Returns the fd to build the channel on: `fd` itself when the stream owns it, for fds 0 to 2 (which `FdChannel` never
+/// closes), and always on Windows; otherwise a new close-on-exec duplicate numbered 3 or above, or -1 if duplicating
+/// fails. A negative `fd` gives a negative result.
 int channelFd(int fd, bool owns) {
 #ifdef _WIN32
     (void)owns;
@@ -1192,12 +1212,12 @@ int channelFd(int fd, bool owns) {
 } // namespace
 
 int64_t createFdSource(int fd, bool owns, const char* origin) {
-    (void)streamTable();   // dispatch installed before the channel exists
+    (void)streamTable();   // installs the dispatch, without which results are discarded
     int cfd = channelFd(fd, owns);
     if (cfd < 0) return 0;
     FdChannelOptions o;
     o.origin = origin;
-    o.nonBlocking = owns && cfd > 2;   // an fd the stream owns has a description of its own
+    o.nonBlocking = owns && cfd > 2;   // a shared description must keep its blocking mode
     return createChannelSource(new FdChannel(cfd, o));
 }
 
@@ -1215,7 +1235,8 @@ int64_t createFdSink(int fd, bool owns, const char* origin) {
 // Kernel bodies
 // ---------------------------------------------------------------------------
 
-// Payload tuple2( Int readCap, Int writeCap ), mask 0x5. Capacities below 1 are raised to 1.
+// Payload tuple2( Int readCap, Int writeCap ), kind mask 0x5 (2 bits per slot: 0 boxed, 1 Int, 2 Float, 3 Char).
+// Capacities below 1 are raised to 1.
 HPointer streamIdentityBody(HPointer captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         int64_t readCap, writeCap;
@@ -1233,9 +1254,10 @@ HPointer streamIdentityBody(HPointer captured) {
     )
 }
 
-// Payload tuple2( boxed tuple2( fn, state ) mask 0, boxed tuple2( Int readCap, Int writeCap ) mask 0x5 ),
-// mask 0. A negative read capacity becomes 0, which makes the pair a rendezvous; a write capacity below 1
-// becomes 1. The fn and state words go straight into the scanned table entry before the result allocates.
+// Payload tuple2( tuple2( fn, state ), tuple2( Int readCap, Int writeCap ) ), kind masks 0 outside and 0x5 for the
+// capacities. The state may be boxed or a raw Int, Float or Char, and is kept in its own kind. A negative read capacity
+// becomes 0, which makes the pair a rendezvous; a write capacity below 1 becomes 1. The fn and state words go into the
+// table, where the collector finds them, before the result allocates.
 HPointer streamCustomBody(HPointer captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         StreamPair p;
@@ -1246,7 +1268,6 @@ HPointer streamCustomBody(HPointer captured) {
             HPointer caps = outer->b.p;
             Tuple2* fs = asTuple2(fnState);
             p.customFnEnc = enc(fs->a.p);
-            // The first state in its own kind (a raw Int, Float or Char from `custom_Int` and its kin).
             std::memcpy(&p.customStateEnc, &fs->b, sizeof p.customStateEnc);
             p.customStateKind = static_cast<uint8_t>(Elm::tupleFieldKind(fs->header.unboxed, 1));
             Tuple2* c = asTuple2(caps);
@@ -1260,8 +1281,8 @@ HPointer streamCustomBody(HPointer captured) {
 
 namespace {
 
-/// Adds a Codec pair running `codec`, with read and write capacities of 1, and returns `Task.succeed` of its
-/// id.
+/// Adds a Codec pair running `codec`, with read and write capacities of 1, and returns a Task that succeeds with its
+/// id. Allocates.
 HPointer insertCodecPair(CodecPtr codec) {
     StreamPair p;
     p.kind = StreamKind::Codec;
@@ -1286,7 +1307,7 @@ HPointer streamTextDecoderBody(HPointer) {
     )
 }
 
-// Payload: boxed Int algorithm, a `newZlibCodec` value (0 gzip, 1 deflate, 2 raw deflate).
+// Payload: a raw Int, the `algorithm` of `newZlibCodec`.
 HPointer streamCompressorBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         int algorithm = static_cast<int>(static_cast<int64_t>(captured));
@@ -1294,7 +1315,7 @@ HPointer streamCompressorBody(uint64_t captured) {
     )
 }
 
-// Payload: boxed Int algorithm, as for the compressor.
+// Payload: a raw Int, the `algorithm` of `newZlibCodec`.
 HPointer streamDecompressorBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         int algorithm = static_cast<int>(static_cast<int64_t>(captured));
@@ -1304,15 +1325,17 @@ HPointer streamDecompressorBody(uint64_t captured) {
 
 namespace {
 
-/// Reads the next value of pair `id` (the boxed Int `captured`) for `read` and `readChunk`. With
-/// `carryFirst`, the unread part of the `Stream.readLine` carry is handed out first, as one Bytes value.
+/// Reads the next value of the pair whose id is the raw Int `captured`, for `read` and `readChunk`. With `carryFirst`,
+/// the bytes `Stream.readLine` has left in the carry come first, all of them as one Bytes value.
 ///
-/// Answers at once with the next buffered value, with Closed for a missing pair or an ended side, with the
-/// reason for an Errored one (also one erased since, as StreamTable.hpp says), and with Locked when the side
-/// is in use. Otherwise parks the task and returns
-/// its kill handle. A park on a channel or mapped source holds the program alive; one on an in-memory pair
-/// does not. A ChannelSource issues a channel read for the park unless a withdrawn read is still in flight,
-/// whose result then answers this read.
+/// Answers at once, and returns Unit, when it can: with Locked if the side is in use, with the carry or the next
+/// buffered value, with Closed for a missing pair or a side that has ended, or with the reason of an Errored side,
+/// also for a pair erased since if its reason is still kept. A MappedSource's chunk read ahead is mapped first, which
+/// calls Elm.
+///
+/// Otherwise parks the task and returns its kill handle. A park on a channel or mapped source holds the program alive;
+/// one on an in-memory pair does not. On a ChannelSource the park issues a channel read, unless a withdrawn read is
+/// still in flight, whose result then answers this one.
 HPointer readImpl(uint64_t captured, HPointer resume, bool carryFirst) {
     uint64_t token = 0;
     bool counted = false;
@@ -1323,23 +1346,22 @@ HPointer readImpl(uint64_t captured, HPointer resume, bool carryFirst) {
         if (!p) return resumeNow(resume, missingReadFailure(id));
         if (streamReadLocked(p)) return resumeNow(resume, failSErr(kSErrLocked, ""));
         if (carryFirst && p->carryPos < p->carry.size()) {
-            std::string rest = p->carry.substr(p->carryPos);   // copy out first
+            std::string rest = p->carry.substr(p->carryPos);
             p->carry.clear();
             p->carryPos = 0;
             return resumeNow(resume, succeed(makeBytes(rest)));
         }
         if (p->kind == StreamKind::MappedSource && p->readQ.empty() && !p->rawQ.empty()) {
-            mapHead(id);                        // the chunk read ahead (calls Elm)
+            mapHead(id);
             p = streamTable().find(id);
             if (!p) return resumeNow(resume, missingReadFailure(id));
         }
         if (!p->readQ.empty()) {
-            // The value in its own kind: a raw Int, Float or Char is handed to Elm raw (no box).
             QVal v = p->readQ.front();
             p->readQ.pop_front();
             HPointer vh = v.kind == 0 ? dec(v.bits) : alloc::listNil();
             Elm::StackRootGuard g(&vh);
-            pumpStream(id);                     // may complete writers (allocates)
+            pumpStream(id);   // the room may let a write through; allocates
             if (v.kind == 0) v.bits = enc(vh);
             return resumeNow(resume, succeedSlot(v));
         }
@@ -1349,30 +1371,29 @@ HPointer readImpl(uint64_t captured, HPointer resume, bool carryFirst) {
             return resumeNow(resume, failSErr(kSErrCancelled, reason));
         }
         if (p->kind == StreamKind::ChannelSource) {
-            // External IO keeps the program alive.
             token = sched.parkResume(resume, HoldKind::Task, "Stream.read");
             counted = true;
             p->parkedReadCounted = true;
         } else if (p->kind == StreamKind::MappedSource) {
-            // The read-ahead request is uncounted: the parked read holds.
+            // The read-ahead has no hold of its own, so the parked read takes one.
             token = sched.parkResume(resume, HoldKind::Task, "Stream.readMapped");
             counted = true;
             p->parkedReadCounted = true;
         } else {
-            token = sched.registerPendingResume(resume);   // in-memory: only Elm code can complete it
+            token = sched.registerPendingResume(resume);   // in memory: no outside work to hold for
         }
-        // The kill handle first: it allocates, and a throw must not leave the
-        // token parked (asyncFailure releases it).
+        // The kill handle is made before the pair names the token: making it allocates, and if that throws, the guard
+        // completes the task with a failure and releases the hold, so the token must not still be parked on the pair.
         HPointer kill = makeKillHandle(token, &cancelParkedRead);
         Elm::StackRootGuard kg(&kill);
-        p = streamTable().find(id);             // looked up again after the allocation
+        p = streamTable().find(id);
         p->readLock = true;
         p->parkedReadToken = token;
         if (p->kind == StreamKind::ChannelSource && p->chanReadTok == 0) {
             p->chanReadTok = token;
             p->channel->requestRead(token, kChannelReadChunk);
-        }   // else a withdrawn read is in flight: its result is this read's
-        pumpStream(id);                         // MappedSource: issues the read-ahead if due
+        }
+        pumpStream(id);   // for a MappedSource, issues the read-ahead if one is due
         return kill;
     )
 }
@@ -1387,20 +1408,21 @@ HPointer streamReadChunkBody(uint64_t captured, HPointer resume) {
     return readImpl(captured, resume, /*carryFirst=*/false);
 }
 
-// Payload tuple2( Int atEnd, Int id ), mask 0x5, with `atEnd` 0 or 1. Succeeds with the next line of the
-// carry without its "\n" and any "\r" before it; when no newline is left, with the rest of the carry if
-// `atEnd` is set, else Nothing. A missing pair or an empty carry gives Nothing.
+// Payload tuple2( Int atEnd, Int id ), kind mask 0x5, with `atEnd` 0 or 1. Succeeds with Just the Bytes of the next
+// line of the carry, without its "\n" and without a "\r" just before it. When no newline is left, succeeds with Just
+// the rest of the carry, unaltered, if `atEnd` is set, and with Nothing otherwise. A missing pair or an empty carry
+// gives Nothing.
 HPointer streamCarryLineBody(HPointer captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         int64_t atEnd = 0, id = 0;
         {
-            Tuple2* t = asTuple2(captured);   // no allocation in scope
+            Tuple2* t = asTuple2(captured);
             atEnd = t->a.i;
             id = t->b.i;
         }
         StreamPair* p = streamTable().find(id);
         if (!p || p->carryPos >= p->carry.size()) return succeed(alloc::nothing());
-        std::string line;   // copy out, update the carry, then allocate
+        std::string line;
         const char* base = p->carry.data() + p->carryPos;
         size_t avail = p->carry.size() - p->carryPos;
         const void* nl = std::memchr(base, '\n', avail);
@@ -1424,13 +1446,13 @@ HPointer streamCarryLineBody(HPointer captured) {
             p->carry.erase(0, p->carryPos);
             p->carryPos = 0;
         }
-        if (drained) maybeErase(id);   // the carry kept an ended pair; `p` is dead from here
+        if (drained) maybeErase(id);   // an ended pair may have been waiting for this
         HPointer bytes = makeBytes(line);
-        return succeed(alloc::just(alloc::boxed(bytes), true));   // fresh: `just` roots it
+        return succeed(alloc::just(alloc::boxed(bytes), true));   // `just` roots `bytes`
     )
 }
 
-// Payload tuple2( boxed Bytes, Int id ), mask 0x4. A missing pair drops the bytes.
+// Payload tuple2( Bytes, Int id ), kind mask 0x4. Succeeds with Unit.
 HPointer streamCarryAppendBody(HPointer captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         HPointer b = alloc::listNil();
@@ -1444,18 +1466,22 @@ HPointer streamCarryAppendBody(HPointer captured) {
 
 namespace {
 
-/// Writes the value in `captured` (payload tuple2( boxed value, Int id ), mask 0x4) to pair `id`, for
-/// `write` and, with `isEnqueue`, `enqueue`. Sets `token` and `counted` when it parks, for the async guard.
+/// Writes a value to a pair, for `write` and, with `isEnqueue`, for `enqueue`, and returns Unit. The payload `captured`
+/// is tuple2( value, Int id ), with the value in its own kind. If it parks the task, it sets `token`, and also
+/// `counted` if the park holds the program alive, for the caller's `ECO_SYSTEM_ASYNC_GUARD`.
 ///
-/// A missing pair, a source, or a writable side that is Closing or Closed fails with the closed reason; an
-/// Errored side fails with its reason, also once its pair has been erased; a side in use fails Locked. On a channel sink the value becomes one
-/// channel write, holding the program alive until the channel answers it: a write parks until then, an
-/// enqueue succeeds at once. On an in-memory pair, a write parks until its value is transformed and an
-/// enqueue succeeds once its value is accepted; when `writeQ` is full, either waits for room and holds the
-/// write lock meanwhile.
+/// Fails at once, with Locked if the writable side is in use; with the closed reason for a missing pair, a source, or a
+/// side that is Closing or Closed; and with its reason for an Errored side, also for a pair erased since if its reason
+/// is still kept.
+///
+/// On a channel sink the value becomes one channel write, through the Elm closure first on a mapped sink, and the
+/// request holds the program alive until the channel answers it. A write parks until then, and an enqueue succeeds at
+/// once.
+///
+/// On an in-memory pair nothing is held. A write parks until its value is transformed, and an enqueue succeeds once its
+/// value is accepted. When `writeQ` is full, either one parks to wait for room, and holds the write lock meanwhile.
 HPointer writeOrEnqueue(HPointer captured, HPointer& resume, uint64_t& token,
                         bool& counted, bool isEnqueue) {
-    // The value in its own kind: a raw Int, Float or Char from `write_Int` and its kin stays raw in the queues.
     QVal v;
     int64_t id = 0;
     payloadAndId(captured, v, id);
@@ -1472,18 +1498,17 @@ HPointer writeOrEnqueue(HPointer captured, HPointer& resume, uint64_t& token,
     }
 
     if (p->kind == StreamKind::ChannelSink && p->mapFnEnc) {
-        // Mapped sink: toWire first (an Elm call), then the tagged channel write.
         int64_t tag = 0;
         bool text = false;
         std::string bytes;
         streamMapForSink(p->mapFnEnc, v, tag, text, bytes);
-        p = streamTable().find(id);              // re-fetch after the call
+        p = streamTable().find(id);
         if (!p) return resumeNow(resume, failSErr(kSErrCancelled, missingWriteReason(id)));
         if (p->w != WState::Open) {
             std::string reason = p->w == WState::Errored ? p->wReason : std::string(kWritableClosed);
             return resumeNow(resume, failSErr(kSErrCancelled, reason));
         }
-        uint64_t req;   // its hold is released by the channel dispatch
+        uint64_t req;   // `channelDispatch` releases its hold
         if (isEnqueue) {
             req = streamHeldToken("Stream.enqueue");
         } else {
@@ -1498,9 +1523,9 @@ HPointer writeOrEnqueue(HPointer captured, HPointer& resume, uint64_t& token,
     }
 
     if (p->kind == StreamKind::ChannelSink) {
-        // A channel sink's values are Strings or Bytes, always boxed.
-        std::string bytes = p->textSink ? toStdString(dec(v.bits)) : toStdBytes(dec(v.bits));   // copy out first
-        uint64_t req;   // its hold is released by the channel dispatch
+        // A plain channel sink's values are Strings or Bytes, so `v` is of kind 0.
+        std::string bytes = p->textSink ? toStdString(dec(v.bits)) : toStdBytes(dec(v.bits));
+        uint64_t req;   // `channelDispatch` releases its hold
         if (isEnqueue) {
             req = streamHeldToken("Stream.enqueue");
         } else {
@@ -1515,11 +1540,10 @@ HPointer writeOrEnqueue(HPointer captured, HPointer& resume, uint64_t& token,
     }
 
     if (p->kind == StreamKind::ChannelSource || p->kind == StreamKind::MappedSource) {
-        // A source has no writable side.
         return resumeNow(resume, failSErr(kSErrCancelled, kWritableClosed));
     }
 
-    // In-memory pair. No allocation between reading `v` and storing it.
+    // An in-memory pair. Nothing allocates between reading `v` and storing it, so `v` needs no root.
     if (p->writeQ.size() < p->writeCap) {
         if (isEnqueue) {
             p->writeQ.push_back(PendingWrite{0, v.bits, false, false, v.kind});
@@ -1531,7 +1555,6 @@ HPointer writeOrEnqueue(HPointer captured, HPointer& resume, uint64_t& token,
         pumpStream(id);
         return alloc::unit();
     }
-    // Full: wait for room, holding the write lock.
     token = sched.registerPendingResume(resume);
     p->writeLock = true;
     p->waitingForRoom.push_back(PendingWrite{token, v.bits, !isEnqueue, false, v.kind});
@@ -1557,9 +1580,9 @@ HPointer streamEnqueueBody(HPointer captured, HPointer resume) {
     )
 }
 
-// Payload: boxed Int id. A ChannelSink's close holds the program alive until the channel answers it; an
-// in-memory pair closes at once when nothing is queued (except a codec, which must flush), and otherwise
-// parks until the queued writes are through.
+// Payload: a raw Int, the pair's id. A ChannelSink's close parks, holding the program alive, until the channel answers
+// it. An in-memory pair closes at once when nothing is queued, unless it is a codec, which must be flushed; otherwise
+// the close parks, holding nothing, until the queued writes are through.
 HPointer streamCloseWritableBody(uint64_t captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
@@ -1579,8 +1602,6 @@ HPointer streamCloseWritableBody(uint64_t captured, HPointer resume) {
         }
         p->w = WState::Closing;
         if (p->kind == StreamKind::ChannelSink) {
-            // Succeeds once the channel has written everything and released
-            // the fd (never 0–2).
             token = sched.parkResume(resume, HoldKind::Task, "Stream.closeWritable");
             counted = true;
             p->closeToken = token;
@@ -1591,10 +1612,9 @@ HPointer streamCloseWritableBody(uint64_t captured, HPointer resume) {
         if (p->writeQ.empty() && p->waitingForRoom.empty() && p->kind != StreamKind::Codec) {
             p->w = WState::Closed;
             if (p->r == RState::Open) p->r = RState::Closed;
-            pumpStream(id);                     // wakes a parked reader with Closed
+            pumpStream(id);   // completes a parked read with Closed
             return resumeNow(resume, succeedUnit());
         }
-        // Park until the queued writes are through (a codec also flushes).
         token = sched.registerPendingResume(resume);
         p->closeToken = token;
         pumpStream(id);
@@ -1606,7 +1626,7 @@ void streamCancelReadableNow(int64_t id, const std::string& reason) {
     StreamPair* p = streamTable().find(id);
     if (!p) return;
     std::vector<TokenRef> toFail;
-    if (p->r == RState::Open) p->r = RState::Closed;   // later reads give Closed
+    if (p->r == RState::Open) p->r = RState::Closed;
     p->readQ.clear();
     p->rawQ.clear();
     if (p->w == WState::Open || p->w == WState::Closing) {
@@ -1617,7 +1637,7 @@ void streamCancelReadableNow(int64_t id, const std::string& reason) {
     if ((p->kind == StreamKind::ChannelSource || p->kind == StreamKind::MappedSource) && p->channel) {
         p->channel->shutdown();
     }
-    failAll(toFail, reason);                    // allocates: `p` is dead from here
+    failAll(toFail, reason);
     pumpStream(id);
 }
 
@@ -1626,13 +1646,13 @@ void streamCancelWritableNow(int64_t id, const std::string& reason) {
     if (!p) return;
     if (p->w == WState::Closed || p->w == WState::Errored) return;
     std::vector<TokenRef> toFail;
-    errorPair(p, reason, toFail);               // reads give Cancelled reason
+    errorPair(p, reason, toFail);
     if (p->kind == StreamKind::ChannelSink && p->channel) p->channel->shutdown();
     failAll(toFail, reason);
     pumpStream(id);
 }
 
-// Payload tuple2( boxed String reason, Int id ), mask 0x4. A missing pair succeeds.
+// Payload tuple2( String reason, Int id ), kind mask 0x4. Succeeds for a missing pair.
 HPointer streamCancelReadableBody(HPointer captured) {
     ECO_SYSTEM_BODY_GUARD(SErr,
         HPointer reasonHP = alloc::listNil();
@@ -1647,7 +1667,7 @@ HPointer streamCancelReadableBody(HPointer captured) {
     )
 }
 
-// Payload tuple2( boxed String reason, Int id ), mask 0x4. A missing pair succeeds.
+// Payload tuple2( String reason, Int id ), kind mask 0x4. Succeeds for a missing pair.
 HPointer streamCancelWritableBody(HPointer captured) {
     ECO_SYSTEM_BODY_GUARD(SErr,
         HPointer reasonHP = alloc::listNil();
@@ -1663,7 +1683,7 @@ HPointer streamCancelWritableBody(HPointer captured) {
 }
 
 // ---------------------------------------------------------------------------
-// Strict UTF-8
+// UTF-8 validation
 // ---------------------------------------------------------------------------
 
 bool isValidUtf8(const std::string& s) {
@@ -1677,8 +1697,8 @@ bool isValidUtf8(const std::string& s) {
         if (c >= 0xC2 && c <= 0xDF) { len = 2; cp = c & 0x1F; }
         else if (c >= 0xE0 && c <= 0xEF) { len = 3; cp = c & 0x0F; }
         else if (c >= 0xF0 && c <= 0xF4) { len = 4; cp = c & 0x07; }
-        else return false;                      // continuation byte, C0/C1, F5..FF
-        if (i + len > n) return false;          // truncated
+        else return false;   // continuation byte, C0/C1, F5..FF
+        if (i + len > n) return false;   // truncated
         for (size_t k = 1; k < len; ++k) {
             unsigned char cc = b[i + k];
             if ((cc & 0xC0) != 0x80) return false;

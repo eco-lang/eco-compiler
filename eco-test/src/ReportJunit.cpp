@@ -1,17 +1,36 @@
-//===- ReportJunit.cpp - elm-test-runner's Junit reporter --------------------===//
+//===- ReportJunit.cpp - The junit report -----------------------------------===//
 //
-// elm-test-runner 6.0.0 `Reporter/Junit.elm`, written only at the end:
+// This report is for tools, such as CI systems, that read test results as JUnit XML. It is one document:
 //
 //   <?xml version="1.0"?>
-//   <testsuite errors="0" failures="F" hostname="localhost" name="eco-test" skipped="0|1" tests="N" time="S">
-//   <testcase ...>...</testcase>          (one per result, "\n"-separated)
-//   </testsuite>                          (no trailing newline)
+//   <testsuite errors="0" failures="F" hostname="localhost" name="eco-test" skipped="K" tests="N" time="S">
+//   <testcase ...>...</testcase>
+//   </testsuite>
 //
-// and `<testsuite ...></testsuite>` on one line for zero tests. Attributes are in name order (a `Dict`). Their values
-// are escaped (`xmlAttributeValue`), here and in the worker's `XmlEncode`: elm-test-runner does not escape them, so a
-// label or message with `<`, `&` or `"` gives invalid XML under elm-test-rs; eco-test's report is always
-// well-formed (a deliberate difference, 2026-12-17). The test cases are the worker's text (a crash record's is
-// written here), spooled to `junit.body` because the `<testsuite>` attributes are known only at the end.
+// There is one `testcase` element for each result, in the order the results arrive, with a line feed between two of
+// them. The document does not end in a line feed. Without results, `</testsuite>` follows the opening tag on the same
+// line.
+//
+// Some of the attributes of `testsuite` mean less, or something else, than their names suggest:
+//
+//   - `tests` is the number of results.
+//   - `failures` is the number of failed results, among them the tests that crashed or ran out of time. A result that
+//     has only a todo is not counted, although its `testcase` holds a `failure` element too.
+//   - `errors` is always 0.
+//   - `skipped` is not a number of tests. It is 1 if `RunTotals::kind` says that the run was narrowed down, with
+//     `Test.only` or `Test.skip`, and otherwise 0. It is also 0 if the tests were invalid, and nothing in the document
+//     tells of that.
+//   - `time` is the sum of the durations of the tests, in seconds.
+//
+// These totals are known only when the run ends, but they come before the test cases. So the test cases wait in a
+// `Spool`, the file `junit.body` in the results directory, and the whole document is written at the end.
+//
+// The report is written in two languages. The workers render the `testcase` elements of the results they report, with
+// the Elm module `Eco.Test.Internal.Reporter.Junit` of `eco-test/package`. The code here writes the rest, among it
+// the `testcase` elements of tests that crashed or ran out of time. The Elm module also has code for the `testsuite`
+// element, which the workers do not use. The C++ code repeats the module's form by hand, with the attributes of an
+// element in the order of their names, so the two must be kept in step. The name of the suite is different on
+// purpose. Both languages escape the attribute values, as `xmlAttributeValue` in Report.hpp describes.
 //
 //===----------------------------------------------------------------------===//
 
@@ -24,11 +43,10 @@ namespace Elm::EcoTest {
 
 namespace {
 
-/**
- * The junit reporter.
- */
+/// The reporter for the `junit` format.
 class JunitReporter final : public Reporter {
 public:
+    /// Creates a reporter that writes to `out`, which must outlive it.
     explicit JunitReporter(OutputSink& out) : out_(out) {}
 
     void begin(const RunInfo& info) override { spool_.setPath(info.resultsDir / "junit.body"); }
@@ -40,13 +58,17 @@ public:
         spool_.append(text);
     }
 
+    /// The test's own label becomes the `name`, and the labels of the groups around it, outermost first and joined by
+    /// ` > `, become the `classname`. Without labels both are empty. The `Debug.log` output goes into the attribute
+    /// `system-out`, with a line feed added between two of its lines although each line keeps its own. The workers
+    /// build these attributes in the same way.
     void crash(const CrashReport& crash) override {
-        // classAndName: the innermost label is the name, the others (outermost first) joined by " > ".
         std::string classname;
         std::string name;
         if (!crash.labels.empty()) {
             name = crash.labels[0];
             for (std::size_t i = crash.labels.size(); i-- > 1;) {
+                // The index is tested because an empty outermost label is also followed by a separator.
                 if (!classname.empty() || i + 1 != crash.labels.size()) {
                     classname += " > ";
                 }
@@ -66,6 +88,9 @@ public:
                xmlAttributeValue(crash.description) + "\"></failure>\n</testcase>");
     }
 
+    /// Writes the whole document. If `Spool::copyTo` reports an error, the document is cut short, `</testsuite>` is
+    /// not written, and the result is false. Other errors go unnoticed, and the result can then be true although test
+    /// cases are missing. For example, if `junit.body` could not be opened for writing, the spool counts as empty.
     bool end(const RunTotals& t) override {
         const bool skipped = !t.invalid && t.kind != RunKind::Plain;
         out_.write("<?xml version=\"1.0\"?>\n<testsuite errors=\"0\" failures=\"" + std::to_string(t.failed) +
@@ -86,8 +111,8 @@ public:
     }
 
 private:
-    OutputSink& out_;  // Where the report goes.
-    Spool spool_;      // The test cases.
+    OutputSink& out_;  ///< Must outlive the reporter.
+    Spool spool_;      ///< The test cases, with a line feed between two of them.
 };
 
 } // namespace

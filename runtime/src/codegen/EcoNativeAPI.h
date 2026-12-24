@@ -1,21 +1,36 @@
-//===- EcoNativeAPI.h - C ABI bridge for Elm-side kernel intrinsics ------===//
+//===- EcoNativeAPI.h - C interface to the native, JVM and run drivers ----===//
 //
-// A program can lower eco-dialect MLIR to a native binary in-process (the
-// final link still runs an external linker), or to a jar, or hand it to
-// eco-run, which runs it in memory, and this header is the C interface it
-// does that through. It declares four functions with C linkage, two native
-// ones taking the MLIR in a file or in memory, a JVM one, and the one behind
-// `eco run`, so that code outside the codegen library, such as the C++ kernel
-// functions behind the Elm module `Eco.NativeDriver`, can call them.
+// The Eco compiler is itself an Elm program, and the code that turns its MLIR
+// output into something that runs is C++ built on LLVM. This header is the C
+// interface between the two: it lets C++ code that includes no MLIR or LLVM
+// header ask for a compiled program to be built or run.
 //
-// Two definitions of each exist and the linker chooses.
-// `EcoNativeDriverStatic` defines the two native functions and
-// `eco_native_run_jit`, and `EcoJvmDriverStatic` the JVM one, and they do the
-// work. `eco_native_stub.cpp`, which is linked into `EcoEntryStatic` and
-// `EcoEmbedStatic`, defines all four as weak symbols that return -1. A
-// binary that links a driver gets the driver's definitions; one that does not
-// still links, and a call returns -1 at run time. This header adds no linkage
-// attribute of its own.
+// The kernel functions behind the Elm module `Eco.NativeDriver` do not include
+// this header. `eco-kernel/src/eco-kernel/NativeDriver.cpp` declares the same
+// functions again, so a signature changed here must be changed there too. The
+// functions have C linkage, so a mismatch does not stop the program linking.
+//
+// There are three things to ask for. The program can be built into a native
+// binary, from a file or from memory. It can be built into a jar for the JVM.
+// Or it can be run at once: the calling process gives way to `eco-run`, a
+// separate program that compiles the MLIR in memory and runs it.
+//
+// The drivers that do this work are large, and a program that can call these
+// functions need not contain them. Each function therefore has two
+// definitions. The working ones are in the libraries `EcoNativeDriverStatic`
+// (building native binaries, and running) and `EcoJvmDriverStatic` (jars).
+// `eco_native_stub.cpp`, which is part of `EcoEntryStatic` and
+// `EcoEmbedStatic` among others, holds weak stand-ins for all four, which do
+// no work and return -1. A program that has only the stand-in for a function
+// still links, and learns at run time, from the -1, that the working definition
+// is missing.
+//
+// A program can link a driver library and still have the stand-ins for some or
+// all of these functions. A stand-in already satisfies the reference, so the
+// linker may never take the working definition from the library.
+//
+// Strings are NUL-terminated. The functions use the strings and buffers they
+// are given only during the call and keep none of them.
 //
 //===----------------------------------------------------------------------===//
 
@@ -28,84 +43,132 @@
 extern "C" {
 #endif
 
-// Lowers the MLIR in the file at `mlirPath` and links it into a native
-// binary at `outputPath`. Returns 0 on success and nonzero on failure.
-//
-// The file may hold MLIR text or bytecode. The kind of binary follows from
-// the extension of `outputPath`: `.o` gives an object file, `.so` or `.node`
-// a shared library, and anything else an executable. `rootModule`, which may
-// be null or empty, is the name of the program's root Elm module; when it is
-// non-empty and the output is a shared library, the name is stored in the
-// binary as the symbol `__eco_root_module`, and otherwise it is ignored. The
-// driver's errors are written to standard error. The stub definition returns
-// -1 without doing anything.
-//
-// The last three arguments are the `eco::EcoNativeOptions` fields of the
-// same names: `optLevel` 0 to 3 (above 3 is 3), `splitCodegen` 0 for
-// automatic, 1 for none or a partition count, and `parallelOpt` 0 for the
-// None tier, 1 for Dev and 2 for Cgu. A negative value leaves that field at
-// its default.
+/// Compiles the MLIR in the file at `mlirPath`, text or bytecode, into a
+/// native binary at `outputPath`. Returns 0 on success, 1 on failure with the
+/// reason written to standard error, and -1, writing nothing, when the program
+/// has only the stand-in for this function.
+///
+/// Neither path may be null. The `mlirPath` `-` means standard input. After a
+/// failure, a file that was already at `outputPath` may be gone or overwritten.
+///
+/// The extension of `outputPath` decides the kind of binary: `.o` gives an
+/// object file, `.so` or `.node` a shared library, and anything else an
+/// executable. Shared libraries can be built only on Linux. After linking a
+/// `.node` file the call also writes a JavaScript loader beside it, under the
+/// same name with the extension `.js`, replacing any file already there. If the
+/// loader cannot be opened for writing, that is not reported and the call still
+/// succeeds, but an error while writing it ends the process.
+///
+/// Unless the output is an object file compiled in one piece, the call starts
+/// an external linker and waits for it. In an Eco built with the CMake option
+/// `ECO_BUNDLE_NATIVE_OUTPUT` turned off, the working definition refuses every
+/// request, which counts as a failure and returns 1.
+///
+/// `rootModule` is the name of the program's root Elm module, and may be null
+/// or empty. A shared library stores a non-empty name as the symbol
+/// `__eco_root_module`; other outputs ignore it.
+///
+/// `optLevel`, `splitCodegen` and `parallelOpt` set the fields of the same
+/// names in `eco::EcoNativeOptions`, which says what their values mean. A
+/// negative value leaves the field at its default.
+///
+/// The first call to the native driver in a process must not overlap another,
+/// because it registers LLVM's target as `eco::initializeLLVMNativeTarget`
+/// describes.
 int eco_native_lower_and_link(const char *mlirPath, const char *outputPath,
                               const char *rootModule, int optLevel,
                               int splitCodegen, int parallelOpt);
 
-// Lowers the `mlirLen` bytes of MLIR at `mlirBytes` and links them into a
-// native binary at `outputPath`, as `eco_native_lower_and_link` does for a
-// file, except that no root module name or settings can be given: it
-// lowers with the default `eco::EcoNativeOptions`. The bytes are read only
-// during the call.
+/// Compiles the `mlirLen` bytes of MLIR at `mlirBytes`, text or bytecode, into
+/// a native binary at `outputPath`. The result, the kinds of output and the
+/// rule about the first call are those of `eco_native_lower_and_link`. Neither
+/// `mlirBytes` nor `outputPath` may be null, and the bytes need no NUL after
+/// them.
+///
+/// No root module name or settings can be given: the defaults of
+/// `eco::EcoNativeOptions` apply.
 int eco_native_lower_and_link_bytes(const char *mlirBytes, size_t mlirLen,
                                     const char *outputPath);
 
-// Lowers the eco MLIR file at `mlirPath` (text or bytecode) to JVM classes
-// and writes a self-contained runnable jar at `jarPath`
-// (plans/jvm-phase2-08-driver.md): Main-Class eco.program.Main, the entries
-// of the stored runtime jar copied in, deterministic bytes (JVM_CGEN_007).
-// `runtimeJar` names the runtime jar; null or empty finds it as
-// `jvm/EcoJvmNativeAPI.cpp` says (ECO_JVM_RUNTIME_JAR, then
-// lib/eco-runtime/jvm/eco-runtime.jar through the runtime-file resolver).
-//
-// Returns 0 on success, 1 when the lowering failed and -1 when this binary
-// has no JVM lowering. On failure the reason, one `eco-jvmc: <message>` line
-// per error, is written NUL-terminated (truncated to fit) into `errBuf` of
-// capacity `errBufLen` when that is non-null. Lowering warnings go to
-// standard error. The definition is `EcoJvmDriverStatic`'s; the weak stub
-// returns -1 and writes an empty message.
+/// Compiles the MLIR in the file at `mlirPath`, text or bytecode, to JVM
+/// classes and writes them to a jar at `jarPath`. Returns 0 on success, 1 on
+/// failure, and -1 when the program has only the stand-in for this function. A
+/// null `mlirPath` or `jarPath` is a failure. The `mlirPath` `-` means standard
+/// input.
+///
+/// If the result is not 0, any file already at `jarPath` is unchanged. The jar
+/// is first written to a file named `jarPath` plus `.tmp`, overwriting any file
+/// of that name, and a failed write can leave that file behind. Missing parent
+/// directories of `jarPath` are created before the jar is written.
+///
+/// The jar runs on its own: the files in Eco's runtime jar, apart from its
+/// manifest, are copied into it, and for MLIR in the `eco` dialect its main
+/// class is `eco.program.Main`. Its entries carry a fixed time stamp, not the
+/// time of the build.
+///
+/// `runtimeJar` is the path of the runtime jar. When it is null or empty, the
+/// path is the value of the environment variable `ECO_JVM_RUNTIME_JAR` if that
+/// is set and not empty. Otherwise `eco::config::resolveFile` chooses it, and in
+/// an installed Eco it is normally `lib/eco-runtime/jvm/eco-runtime.jar`. Having
+/// no file at the chosen path is a failure.
+///
+/// `errBuf` receives the reason when the result is not 0, and an empty string
+/// when it is 0. It has room for `errBufLen` bytes, and the text is cut short
+/// to fit and always NUL-terminated. Nothing is written if `errBuf` is null or
+/// `errBufLen` is 0. With the result 1, each error starts on a new line with
+/// `eco-jvmc: `. Warnings go to standard error.
 int eco_jvm_lower_to_jar(const char *mlirPath, const char *jarPath,
                          const char *runtimeJar, char *errBuf,
                          size_t errBufLen);
 
-// Replaces the process with eco-run running the program in the MLIR file at
-// `mlirPath` (plans/eco-run-jit-09-cli.md, invariant ExecHandOver). eco-run is
-// found as `ECO_RUN`, then beside this executable, then at the build-tree path
-// when this executable is inside that build tree. Its command line is
-// `-O<optLevel> --program-name=<programName>`, then `--cache-dir=<cacheDir>`
-// when `cacheDir` is non-empty and `--no-cache` otherwise, then
-// `--delete-input <mlirPath> --` and the `guestArgCount` strings of
-// `guestArgs`; a level above 3 is 3. Two negative level codes: -2 sends
-// `--optimize` in the place of `-O<optLevel>` (eco-run then starts every unit
-// at -O0 and lowers hot units again at -O2, or lowers every unit at -O2 when
-// tiering is off; the front end sends it for an optimized-mode build at the
-// mode's default level, `Terminal.Make.runLevel`), and any other negative
-// value leaves the level out (the front end sends -1 for a dev-mode build at
-// the mode's default level: eco-run then runs its dev mode, which tiers from
-// -O0 the same way, or lowers every unit at -O0 when tiering is off). Nothing
-// else about lowering is passed: eco-run lowers each unit on first call, on
-// its automatic thread count. Before the hand-over it removes hand-off files
-// of the same root older than a day.
-//
-// POSIX: the process is replaced in place (execv; posix_spawn with
-// POSIX_SPAWN_SETEXEC on macOS) after the streams are flushed, with an empty
-// signal mask and SIGPIPE at SIG_DFL. Windows: refused (-3, "eco run is not
-// supported on Windows yet") when built with ECO_RUN_WINDOWS=OFF; with it ON
-// (the default), eco-run is spawned with the standard handles inherited,
-// waited for, and this process ends with its exit code.
-//
-// Returns only on failure: -1 when no native driver is linked (the stub), -2
-// when eco-run is not found, -3 when it cannot be started or is refused. A
-// message without a trailing newline is written to `errBuf` (truncated to
-// `errBufLen - 1` bytes and NUL-terminated) when that is non-null; the stub
-// writes nothing.
+/// Runs the program in the MLIR file at `mlirPath` by handing this process
+/// over to `eco-run`. Returns only on failure.
+///
+/// The C and C++ standard output streams are flushed before the hand-over, but
+/// this process's exit handlers do not run when it succeeds. On POSIX systems
+/// `eco-run` takes the process over, keeping its id, environment, working
+/// directory and standard streams. The other threads of this process end at
+/// that point, so work they must complete has to be finished before the call.
+/// `eco-run` starts with no signal blocked and with SIGPIPE at its default
+/// action. On Windows `eco-run` is a child process with the same standard
+/// streams; this process waits for it and then ends with its exit code.
+///
+/// `eco-run` is the program named by the environment variable `ECO_RUN` if
+/// that is set and not empty, with no other place tried if it cannot be
+/// executed. Otherwise it is the `eco-run` beside this executable, or failing
+/// that the one in the build tree, if this executable is inside that tree.
+///
+/// `eco-run` is told to delete the file at `mlirPath` once it has read it. The
+/// path must not start with `-`, which `eco-run` would take for an option. A
+/// null `mlirPath` is passed on as an empty string.
+///
+/// Before the hand-over, this function also deletes other files, meant to be
+/// those that earlier runs left behind. It goes by name and age. The prefix is
+/// the file name in `mlirPath` up to and including its last `-`. Another file
+/// in the same directory is deleted if its name is that prefix, then digits,
+/// then `.mlir`, and it was last modified more than a day ago. If the file name
+/// in `mlirPath` has no `-`, nothing is deleted. The files stay deleted if
+/// `eco-run` then cannot be started.
+///
+/// `programName` is the name the program sees as its own (`argv[0]`); null or
+/// empty leaves the choice to `eco-run`. `cacheDir` is the directory of
+/// `eco-run`'s cache of compiled code; null or empty means no cache.
+/// `guestArgs` holds the `guestArgCount` arguments for the program, and a null
+/// element is passed as an empty string. `guestArgs` may be null if
+/// `guestArgCount` is 0.
+///
+/// `optLevel` chooses how `eco-run` optimizes. From 0 up it is the level,
+/// passed as `-O<n>`, and a level above 3 counts as 3. The value -2 passes
+/// `--optimize`, `eco-run`'s optimized mode. Any other negative value passes
+/// no level, which gives `eco-run`'s development mode.
+/// `eco::run::chooseRunLevel` says what the two modes do.
+///
+/// The result is -1 when the program has only the stand-in for this function,
+/// -2 when `eco-run` is not found, and -3 when it cannot be started or this is
+/// a Windows build with the CMake option `ECO_RUN_WINDOWS`, on by default,
+/// turned off. For -2 and -3 the reason, without a trailing newline, is written
+/// to `errBuf`, cut short to fit in `errBufLen` bytes and NUL-terminated.
+/// Nothing is written for -1, or if `errBuf` is null or `errBufLen` is 0.
 int eco_native_run_jit(const char *mlirPath, const char *programName,
                        const char *cacheDir, int optLevel,
                        const char *const *guestArgs, size_t guestArgCount,

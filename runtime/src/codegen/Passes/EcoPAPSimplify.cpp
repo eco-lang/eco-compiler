@@ -1,30 +1,38 @@
 //===- EcoPAPSimplify.cpp - PAP optimization pass -------------------------===//
 //
-// A partial application that is built only to be applied straight away costs a heap allocation for nothing, and
-// this pass removes such allocations from the eco dialect before it is lowered.
+// A closure that is built only to be applied straight away usually costs a heap allocation for nothing. This pass
+// removes such closures from the `eco` dialect before it is lowered.
 //
-// A closure is made by `eco.papCreate`, which names an evaluator function, its `arity` and the values it captures.
-// `eco.papExtend` applies a closure to further arguments, its newargs. An extend is in typed mode when it carries
-// `remaining_arity`, the number of arguments the closure still needs; it is saturated when it supplies exactly that
-// many, and then it calls the evaluator instead of building a new closure. An extend without `remaining_arity` is in
-// generic mode: whether it saturates is decided at run time from the closure, so it may call code. The evaluator a
-// `papCreate` names takes the captures first and then the parameters (for a capturing closure this is its `$cap`
-// clone), which is what lets a saturated application be written as an ordinary call.
+// `eco.papCreate` makes a closure from the function it names, the `arity` of that function, and the values the closure
+// captures. A `func.func` takes the captures first and then the remaining parameters, which is what lets an
+// application of the closure be written as an ordinary call. An `llvm.func` may take all its arguments in one array
+// instead. The two patterns that make calls skip a function that `usesArgsArrayConvention` accepts.
 //
-// Five rewrite patterns follow from those facts:
-// - `SaturatedPapToCallPattern` turns a single-use create applied by a saturated typed extend into `eco.call`.
-// - `MultiUsePapElisionPattern` does the same for a create with several uses, all of them saturated typed extends.
+// `eco.papExtend` applies a closure to further arguments, its newargs. It has two modes:
+// - In typed mode it carries `remaining_arity`, the number of arguments the closure still needs. With exactly that many
+//   newargs it is saturated: it calls the function. With fewer it only builds a new closure.
+// - In generic mode it has no `remaining_arity`. Whether it calls the function is decided at run time from the closure,
+//   so this pass must assume that it may.
+//
+// Five rewrite patterns use these facts:
+// - `SaturatedPapToCallPattern` turns a create and the saturated extend that is its only use into a call.
+// - `MultiUsePapElisionPattern` does the same for a create with several uses.
 // - `FusePapExtendChainPattern` merges an extend of an extend into one extend.
-// - `FuseCreateIntoExtendPattern` merges a non-saturating typed extend of a create into one create.
-// - `DeadPapExtendPattern` erases an unused, non-saturating typed extend.
-// `papCreate` is `Pure`, so a create left with no uses is removed by the rewrite driver; `papExtend` is not, because a
-// saturating extend calls code, so the patterns erase the extends they make dead themselves.
+// - `FuseCreateIntoExtendPattern` merges an unsaturated extend of a create into one create.
+// - `DeadPapExtendPattern` erases an unused, unsaturated extend.
+// Only `FusePapExtendChainPattern` rewrites generic extends.
 //
-// No pattern touches a create with `self_capture_indices`. Such a closure captures itself: the create stores a
-// placeholder (Unit) in the self slot, which is overwritten with the closure's own pointer after allocation, so
-// forwarding its captures elsewhere would pass the placeholder. The two fusion patterns recompute `slot_kinds` for
-// the closure op they build from its operands' SSA types, and keep it within the closure size limits of
-// `PapCreateOp::verify` and `PapExtendOp::verify`, since nothing guarantees the verifier runs after this pass.
+// `eco.papCreate` is `Pure`, so the rewrite driver removes a create left without uses. `eco.papExtend` is not, because
+// it may call code, so the patterns must erase the extends they leave unused.
+//
+// No pattern moves the captures of a create that has `self_capture_indices`. Such a closure captures itself: the
+// operand in each listed position is a placeholder, and the closure's own reference takes its place when the closure is
+// made. Anywhere else the placeholder would be passed on as a value.
+//
+// The two fusion patterns build a closure op that combines the values of both originals, so it could exceed a limit
+// that each of them kept. They compute its `slot_kinds`, the numbers that say whether each value is an Int, a Float, a
+// Char or boxed, from the operand types. They keep it within the closure size limits that `PapCreateOp::verify` and
+// `PapExtendOp::verify` check, because the verifier does not always run after this pass.
 //
 //===----------------------------------------------------------------------===//
 
@@ -45,13 +53,14 @@ using namespace eco;
 
 namespace {
 
-// The largest number of values one closure op may carry, equal to `Elm::CLOSURE_MAX_ARITY` (HEAP_078).
-//
-// A fused extend may have at most this many newargs, and a fused create at most one fewer captures.
+/// The largest arity a closure may have. It must equal `Elm::CLOSURE_MAX_ARITY`.
+///
+/// It bounds the newargs of a fused extend. A closure must have a parameter left to fill, so a fused create may have at
+/// most one capture fewer.
 constexpr size_t kClosureMaxArity = 2047;
 
-// Returns the `slot_kinds` entry for each of `vals`, from its SSA type: 1 for `i64` (Int), 2 for `f64` (Float),
-// 3 for `i32` (Char), and 0 (boxed) for anything else, `i1` included.
+/// Returns the `slot_kinds` entry for each of `vals`, from its type: 1 for `i64` (Int), 2 for `f64` (Float), 3 for
+/// `i32` (Char), and 0 (boxed) for any other type.
 static SmallVector<int8_t> slotKindsOf(ValueRange vals) {
     SmallVector<int8_t> kinds;
     kinds.reserve(vals.size());
@@ -62,10 +71,10 @@ static SmallVector<int8_t> slotKindsOf(ValueRange vals) {
     return kinds;
 }
 
-// Returns whether `funcOp` is an `llvm.func` taking one pointer and returning `i64` or a pointer.
-//
-// Such a function takes its arguments as one array, so the patterns that make direct calls leave a closure whose
-// evaluator looks like this alone. A `func.func` never matches.
+/// Returns whether `funcOp` is an `llvm.func` with exactly one parameter, a pointer, that returns `i64` or a pointer.
+///
+/// The patterns that make direct calls take this shape to mean that the function receives all its arguments in one
+/// array, so that it cannot be called with separate operands. A `func.func` never matches.
 static bool usesArgsArrayConvention(Operation *funcOp) {
     if (auto llvmFunc = dyn_cast<LLVM::LLVMFuncOp>(funcOp)) {
         auto funcType = llvmFunc.getFunctionType();
@@ -81,25 +90,23 @@ static bool usesArgsArrayConvention(Operation *funcOp) {
     return false;
 }
 
-/**
- * A rewrite of a saturated typed extend of a single-use create into a direct call.
- *
- *   %c = eco.papCreate @f(%captured...)
- *   %r = eco.papExtend %c(%newargs...) { remaining_arity = K }   // K == |newargs|
- * becomes
- *   %r = eco.call @f(%captured..., %newargs...)
- *
- * The call's result type is the extend's, which CGEN_056 makes equal to the evaluator's return type. It does not
- * fire for a self-capturing create, an evaluator missing from `symTable`, or an args-array evaluator. The create,
- * left unused, is removed by the driver.
- */
+/// A rewrite of a create and the saturated typed extend that is its only use into a direct call.
+///
+///   %c = eco.papCreate @f(%captured...)
+///   %r = eco.papExtend %c(%newargs...) { remaining_arity = K }   // K == |newargs|
+/// becomes
+///   %r = eco.call @f(%captured..., %newargs...)
+///
+/// The call has the extend's result type, which must be the function's. The pattern does not check that it is.
+///
+/// The pattern does not match a create with `self_capture_indices`, a function that `symTable` does not hold, or one
+/// that `usesArgsArrayConvention` accepts.
 struct SaturatedPapToCallPattern : public OpRewritePattern<PapExtendOp> {
-    const mlir::SymbolTable &symTable; // The module's symbol table, which must outlive the pattern.
-    // Creates the pattern, which keeps a reference to `symTable`.
+    const mlir::SymbolTable &symTable; ///< The module's symbols. The table must outlive the pattern.
+    /// Creates the pattern, which keeps a reference to `symTable`.
     SaturatedPapToCallPattern(MLIRContext *ctx, const mlir::SymbolTable &symTable)
         : OpRewritePattern(ctx), symTable(symTable) {}
 
-    // Rewrites `extendOp` into a call when it matches, and fails otherwise.
     LogicalResult matchAndRewrite(PapExtendOp extendOp,
                                   PatternRewriter &rewriter) const override {
         auto remainingArityAttr = extendOp.getRemainingArityAttr();
@@ -110,14 +117,14 @@ struct SaturatedPapToCallPattern : public OpRewritePattern<PapExtendOp> {
 
         int64_t remainingArity = remainingArityAttr.getInt();
         if (static_cast<int64_t>(newargs.size()) != remainingArity)
-            return failure();  // Not saturated
+            return failure();
 
         auto createOp = extendOp.getClosure().getDefiningOp<PapCreateOp>();
         if (!createOp)
-            return failure();  // Closure not from papCreate
+            return failure();
 
         if (!extendOp.getClosure().hasOneUse())
-            return failure();  // Closure used elsewhere
+            return failure();
 
         if (createOp->hasAttr("self_capture_indices"))
             return failure();
@@ -126,7 +133,7 @@ struct SaturatedPapToCallPattern : public OpRewritePattern<PapExtendOp> {
 
         auto targetFunc = symTable.lookup(calleeAttr.getValue());
         if (!targetFunc)
-            return failure();  // Function not found - let later passes handle it
+            return failure();
 
         if (usesArgsArrayConvention(targetFunc))
             return failure();
@@ -151,23 +158,19 @@ struct SaturatedPapToCallPattern : public OpRewritePattern<PapExtendOp> {
     }
 };
 
-/**
- * A rewrite of a create with several uses, every one of them as the closure of a saturated typed extend, into one
- * direct call per use.
- *
- * Each extend is rewritten as `SaturatedPapToCallPattern` rewrites one, and the create is erased. A create with
- * zero or one use is left to the driver and to `SaturatedPapToCallPattern`. Any other use (the create passed as a
- * newarg, captured, or given to a call) means the closure escapes, and nothing is rewritten. The same exclusions as
- * `SaturatedPapToCallPattern` apply.
- */
+/// A rewrite of a create with several uses, each of them as the closure of a saturated typed extend, into one direct
+/// call per use.
+///
+/// Each extend becomes the call that `SaturatedPapToCallPattern` would make of it, and the create is erased. If there
+/// is any other use, such as the closure being captured or passed as an argument, nothing is rewritten, because that
+/// use needs the closure. As there, a create with `self_capture_indices`, a function that `symTable` does not hold, and
+/// one that `usesArgsArrayConvention` accepts are left alone.
 struct MultiUsePapElisionPattern : public OpRewritePattern<PapCreateOp> {
-    const mlir::SymbolTable &symTable; // The module's symbol table, which must outlive the pattern.
-    // Creates the pattern, which keeps a reference to `symTable`.
+    const mlir::SymbolTable &symTable; ///< The module's symbols. The table must outlive the pattern.
+    /// Creates the pattern, which keeps a reference to `symTable`.
     MultiUsePapElisionPattern(MLIRContext *ctx, const mlir::SymbolTable &symTable)
         : OpRewritePattern(ctx), symTable(symTable) {}
 
-    // Rewrites every use of `createOp` into a call and erases it when it matches, and fails, changing nothing,
-    // otherwise.
     LogicalResult matchAndRewrite(PapCreateOp createOp,
                                   PatternRewriter &rewriter) const override {
         Value pap = createOp.getResult();
@@ -186,20 +189,20 @@ struct MultiUsePapElisionPattern : public OpRewritePattern<PapCreateOp> {
         if (usesArgsArrayConvention(targetFunc))
             return failure();
 
-        // Every use is checked before anything is rewritten. An extend appears here at most once: a second use of
-        // %pap on the same op would be a newarg, with operand number other than 0, which fails.
+        // Every use is checked before anything is rewritten. No extend is added twice: a second use by the same op
+        // would be one of its newargs, and that fails the operand number test.
         SmallVector<PapExtendOp> extends;
         for (OpOperand &use : pap.getUses()) {
             auto ext = dyn_cast<PapExtendOp>(use.getOwner());
             if (!ext)
                 return failure();
             if (use.getOperandNumber() != 0)
-                return failure();  // %pap escapes as a newarg
+                return failure();  // Passed as an argument.
             auto remainingArityAttr = ext.getRemainingArityAttr();
             if (!remainingArityAttr)
-                return failure();  // generic mode: saturation unknown
+                return failure();
             if (static_cast<int64_t>(ext.getNewargs().size()) != remainingArityAttr.getInt())
-                return failure();  // not saturated
+                return failure();
             extends.push_back(ext);
         }
 
@@ -229,37 +232,45 @@ struct MultiUsePapElisionPattern : public OpRewritePattern<PapCreateOp> {
     }
 };
 
-/**
- * A rewrite of an extend whose closure is a single-use extend into one extend with both sets of newargs.
- *
- *   %c1 = eco.papExtend %c0(%a...)
- *   %c2 = eco.papExtend %c1(%b...)
- * becomes
- *   %c2 = eco.papExtend %c0(%a..., %b...)
- *
- * When both extends are typed, the fused extend is typed, with the first one's `remaining_arity`,
- * `_fast_evaluator` and `_call_kind`; it does not fire if the first one saturates. When either is generic, the fused
- * extend is generic, with no `remaining_arity` or `_fast_evaluator`, `_call_kind` `segmentation_unknown`, and the
- * second extend's `_result_kind`. That rests on the runtime's generic apply continuing through saturation: it calls
- * the closure once it has enough arguments and applies the rest to the result, so one extend with `%a ++ %b`
- * behaves as the two in sequence. `_gencall_reason` is taken from the second extend, else the first, else set to
- * 10 for a generic fusion. It does not fire when the fused newargs would exceed `kClosureMaxArity`.
- *
- * It does not fire either when the first extend carries `_stage_hint = h` (CGEN_094) and the fused extend would
- * have more than h newargs: the first extend's closure takes h arguments in its first stage, so the fused extend
- * would be an over-application, which the guarded `sat[N]` edge cannot take, where the two extends can each take
- * it. When it does fire on such an extend, the generic fused extend keeps the hint.
- */
+/// A rewrite of two extends, the second applying the closure that the first returns and being its only use, into one
+/// extend with both sets of newargs.
+///
+///   %c1 = eco.papExtend %c0(%a...)
+///   %c2 = eco.papExtend %c1(%b...)
+/// becomes
+///   %c2 = eco.papExtend %c0(%a..., %b...)
+///
+/// When both extends are typed, so is the fused one. It has the `remaining_arity`, `_fast_evaluator` and `_call_kind`
+/// of the first.
+///
+/// When either is generic, the fused extend is generic. It has the `_result_kind` of the second and the `_call_kind`
+/// `segmentation_unknown`. A generic application with more arguments than the closure needs calls the function with
+/// those it needs and applies the result to the rest.
+///
+/// A generic first extend may call the function. Fusion moves that call to where the second extend stood, and the
+/// pattern does not check what lies between the two. The call can therefore move past other ops, calls included. If the
+/// second extend is in a branch or a loop body that the first is outside, the call may not be made, or may be repeated.
+///
+/// The fused extend also takes `_gencall_reason`, the number under which the statistics that `ECO_GENCALL_COUNTERS`
+/// turns on count a generic extend: that of the second extend, else that of the first, else 10 if it is generic. Apart
+/// from `_stage_hint`, described next, no other attribute is kept.
+///
+/// `_stage_hint = h` on an extend says that its closure is expected to take h arguments in its first stage. Native
+/// code has a fast path for a generic extend whose newargs are exactly those the closure still needs. If the first
+/// extend has a hint and the fused one would have more than h newargs, it could not take that path if the hint is
+/// right, where the first extend might, so the two are not fused. A generic fused extend keeps the hint, so that a
+/// further fusion respects it too.
+///
+/// The pattern does not match if the first extend is typed and has at least `remaining_arity` newargs, or if the two
+/// have more than `kClosureMaxArity` newargs in all.
 struct FusePapExtendChainPattern : public OpRewritePattern<PapExtendOp> {
     using OpRewritePattern::OpRewritePattern;
 
-    // Replaces `extendOp` and the extend that produced its closure with one fused extend when it matches, and fails
-    // otherwise.
     LogicalResult matchAndRewrite(PapExtendOp extendOp,
                                   PatternRewriter &rewriter) const override {
         auto prevExtend = extendOp.getClosure().getDefiningOp<PapExtendOp>();
         if (!prevExtend)
-            return failure();  // Not a chain
+            return failure();
 
         if (!extendOp.getClosure().hasOneUse())
             return failure();
@@ -267,9 +278,6 @@ struct FusePapExtendChainPattern : public OpRewritePattern<PapExtendOp> {
         auto prevNewargs = prevExtend.getNewargs();
         auto curNewargs = extendOp.getNewargs();
 
-        // A generic extend carrying `_stage_hint = h` applies a closure whose lambda set says it takes h arguments
-        // in its first stage (CGEN_094). Fusing a following extend past h would turn a call that can take the
-        // guarded `sat[h]` edge into an over-application, which cannot.
         auto stageHint = prevExtend->getAttrOfType<IntegerAttr>("_stage_hint");
         if (stageHint && static_cast<int64_t>(prevNewargs.size() + curNewargs.size()) > stageHint.getInt())
             return failure();
@@ -278,8 +286,8 @@ struct FusePapExtendChainPattern : public OpRewritePattern<PapExtendOp> {
         auto curRemainingAttr = extendOp.getRemainingArityAttr();
         bool bothTyped = static_cast<bool>(prevRemainingAttr) && static_cast<bool>(curRemainingAttr);
 
-        // A typed first extend that saturates is a call, and a typed fusion must not fold a call away. A generic
-        // first extend may saturate too, but the fused extend is then generic and makes the same call.
+        // A typed first extend that is saturated calls the function, so it is not fused. A generic one may call it too,
+        // but that is not known here, and it is fused all the same.
         if (prevRemainingAttr) {
             int64_t prevRemaining = prevRemainingAttr.getInt();
             if (static_cast<int64_t>(prevNewargs.size()) >= prevRemaining)
@@ -297,12 +305,11 @@ struct FusePapExtendChainPattern : public OpRewritePattern<PapExtendOp> {
 
         Type resultType = extendOp.getResult().getType();
 
-        // Builder arguments: result, closure, newargs, remaining_arity, slot_kinds, _fast_evaluator, _call_kind.
         auto fusedOp = PapExtendOp::create(rewriter,
             extendOp.getLoc(),
-            resultType,                             // Result type
-            prevExtend.getClosure(),                // Original closure (skip intermediate)
-            fusedNewargs,                           // Fused newargs
+            resultType,
+            prevExtend.getClosure(),
+            fusedNewargs,
             bothTyped ? prevRemainingAttr : IntegerAttr(),
             rewriter.getDenseI8ArrayAttr(fusedKinds),
             bothTyped ? prevExtend.get_fastEvaluatorAttr() : FlatSymbolRefAttr(),
@@ -320,47 +327,44 @@ struct FusePapExtendChainPattern : public OpRewritePattern<PapExtendOp> {
             fusedOp->setAttr("_gencall_reason", prevReason);
         else if (!bothTyped)
             fusedOp->setAttr("_gencall_reason", rewriter.getI64IntegerAttr(10));
-        // The fused extend stays within the hint, and keeps it so that a further extend is held to it too.
         if (stageHint && !bothTyped)
             fusedOp->setAttr("_stage_hint", stageHint);
 
         rewriter.replaceOp(extendOp, fusedOp.getResult());
-        // The first extend is now unused, but it is not Pure, so the driver would leave it to run as a discarded
-        // allocation and keep a create it extends multi-use. Erasing it loses nothing: a typed one was checked not to
-        // saturate, and a generic one's possible call is made by the fused extend, with the same arguments in order.
+        // The first extend is now unused. `DeadPapExtendPattern` would not erase a generic one, and a call that it
+        // makes could then be made twice. While it stays, either kind also counts as a second use of a create that it
+        // extends, which stops the patterns that need a single use.
         rewriter.eraseOp(prevExtend);
         return success();
     }
 };
 
-/**
- * A rewrite of a non-saturating typed extend of a single-use create into one create that captures the newargs too.
- *
- *   %c = eco.papCreate @f(%caps...) { arity = A, num_captured = C }
- *   %r = eco.papExtend %c(%args...) { remaining_arity = R }   // 0 < |args| < R
- * becomes
- *   %r = eco.papCreate @f(%caps..., %args...) { arity = A, num_captured = C + |args| }
- *
- * This assumes that the runtime treats a closure's captured values and its applied arguments alike, so the two
- * forms build the same closure, the second with one allocation. The new create is a clone of the old one, keeping
- * its other attributes, with new operands, `num_captured` and `slot_kinds`. It does not fire for a generic extend,
- * a self-capturing create, a result that is not `!eco.value`, or when the fused captures would reach `arity` or
- * exceed `kClosureMaxArity - 1`.
- */
+/// A rewrite of a create and the unsaturated typed extend that is its only use into one create that captures the
+/// newargs too.
+///
+///   %c = eco.papCreate @f(%caps...) { arity = A, num_captured = C }
+///   %r = eco.papExtend %c(%args...) { remaining_arity = R }   // 0 < |args| < R
+/// becomes
+///   %r = eco.papCreate @f(%caps..., %args...) { arity = A, num_captured = C + |args| }
+///
+/// The result is the same closure, because an unsaturated extend adds its newargs to the closure's captures. The new
+/// create stands where the extend stood. It keeps the attributes of the old one except `num_captured` and `slot_kinds`.
+///
+/// The pattern does not match a create with `self_capture_indices`, an extend whose result is not `!eco.value`, or a
+/// pair whose captures would reach `arity` or exceed `kClosureMaxArity - 1`.
 struct FuseCreateIntoExtendPattern : public OpRewritePattern<PapExtendOp> {
     using OpRewritePattern::OpRewritePattern;
 
-    // Replaces `extendOp` and its create with one create when it matches, and fails otherwise.
     LogicalResult matchAndRewrite(PapExtendOp extendOp,
                                   PatternRewriter &rewriter) const override {
         auto remainingArityAttr = extendOp.getRemainingArityAttr();
         if (!remainingArityAttr)
-            return failure();  // Generic-mode: runtime saturation unknown
+            return failure();
 
         auto newargs = extendOp.getNewargs();
 
         if (newargs.empty())
-            return failure();  // Nothing to fuse
+            return failure();
 
         int64_t remaining = remainingArityAttr.getInt();
         if (static_cast<int64_t>(newargs.size()) >= remaining)
@@ -383,7 +387,7 @@ struct FuseCreateIntoExtendPattern : public OpRewritePattern<PapExtendOp> {
             static_cast<int64_t>(caps.size()) + static_cast<int64_t>(newargs.size());
         if (fusedCaptured >= static_cast<int64_t>(createOp.getArity()) ||
             fusedCaptured > static_cast<int64_t>(kClosureMaxArity) - 1)
-            return failure();  // Verifier limits (strict PAP, 2046 captures)
+            return failure();
 
         SmallVector<Value> allOperands;
         allOperands.append(caps.begin(), caps.end());
@@ -402,16 +406,12 @@ struct FuseCreateIntoExtendPattern : public OpRewritePattern<PapExtendOp> {
     }
 };
 
-/**
- * A rewrite that erases a typed extend whose result is unused and which does not saturate.
- *
- * Such an extend only allocates a closure, but `papExtend` is not `Pure`, so the driver does not remove it. A
- * generic extend, or one that saturates, may call code and is kept.
- */
+/// A rewrite that erases an unsaturated typed extend whose result is unused.
+///
+/// Such an extend does nothing but build a closure. Any other extend is kept, because it may call code.
 struct DeadPapExtendPattern : public OpRewritePattern<PapExtendOp> {
     using OpRewritePattern::OpRewritePattern;
 
-    // Erases `extendOp` when it matches, and fails otherwise.
     LogicalResult matchAndRewrite(PapExtendOp extendOp,
                                   PatternRewriter &rewriter) const override {
         if (!extendOp.getResult().use_empty())
@@ -419,20 +419,19 @@ struct DeadPapExtendPattern : public OpRewritePattern<PapExtendOp> {
 
         auto remainingArityAttr = extendOp.getRemainingArityAttr();
         if (!remainingArityAttr)
-            return failure();  // Generic mode: may saturate (and call) at runtime
+            return failure();
 
         if (static_cast<int64_t>(extendOp.getNewargs().size()) >=
             remainingArityAttr.getInt())
-            return failure();  // Saturating (or over): calls code — never erase
+            return failure();
 
         rewriter.eraseOp(extendOp);
         return success();
     }
 };
 
-/**
- * The module pass `eco-pap-simplify`, which applies the five patterns above greedily.
- */
+/// The pass `eco-pap-simplify`, which applies the five patterns to a module with MLIR's greedy rewrite driver. It fails
+/// if the driver reports that it did not converge.
 struct EcoPAPSimplifyPass
     : public PassWrapper<EcoPAPSimplifyPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoPAPSimplifyPass)
@@ -443,12 +442,11 @@ struct EcoPAPSimplifyPass
         return "Optimize PAP patterns: saturated->call, chain fusion";
     }
 
-    // Rewrites the module's closure ops with the five patterns, and signals failure if the greedy driver does not
-    // converge.
     void runOnOperation() override {
         ModuleOp module = getOperation();
         MLIRContext *ctx = &getContext();
 
+        // Shared by two patterns. It stays correct during the rewrite because no pattern adds or removes a symbol.
         mlir::SymbolTable symTable(module);
 
         RewritePatternSet patterns(ctx);
@@ -459,8 +457,9 @@ struct EcoPAPSimplifyPass
         patterns.add<DeadPapExtendPattern>(ctx);
         FrozenRewritePatternSet frozen(std::move(patterns));
 
-        // Every pattern is rooted on papExtend or papCreate, so only those ops are given to the driver, not the
-        // whole module. The driver still visits the ops a rewrite creates, and the producers of ops it replaces.
+        // Every pattern matches a papExtend or a papCreate, so the driver starts from those alone, not from the whole
+        // module. It may also visit the ops a rewrite creates, and those that use the results or supply the operands of
+        // a rewritten op.
         SmallVector<Operation *> seeds;
         module.walk([&](PapExtendOp op) { seeds.push_back(op); });
         module.walk([&](PapCreateOp op) { seeds.push_back(op); });

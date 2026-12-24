@@ -1,46 +1,37 @@
 //===- HttpTransfer.cpp - Streaming HTTP transfers over libcurl -----------===//
 //
-// A transfer's thread runs curl and its callbacks, which post events. The eco
-// thread runs channel requests, `start` (whose failure path posts an event),
-// `cancel`, and `abort` (called only from the event drain in HttpStream.cpp).
-// Nothing here touches the GC heap.
-// All of a transfer's mutable state is guarded by its mutex `m`, and the curl
-// callbacks wait on its `cv`.
+// A transfer's changing state is guarded by its mutex `m`. The transfer thread runs curl, and curl calls back into
+// `headerCb`, `writeCb` and `readCb` on that thread. The last two block on the transfer's `cv` when they have to wait,
+// and curl does nothing else for the transfer meanwhile.
 //
-// `serviceLocked` answers whatever channel requests the state allows. The
-// operations here call it under `m` after changing the state, so the results it
-// posts for one side are in the order the requests were made. Some requests are
-// answered at once instead: an empty upload write, a write after `close`, and a
-// second `close`.
+// One function, `serviceLocked`, looks at the state and answers whatever channel requests it allows. Code whose change
+// may settle a request calls it before releasing `m`, so the results of each side go out in the order the requests were
+// made. Some requests are answered at once instead, even ahead of earlier ones: an empty upload write, an upload write
+// after `close`, a second upload `close`, and a read or write on a channel of the other direction.
 //
-// Curl setup:
-//   * Only http and https, for the request and for redirects, which are
-//     followed up to 20 times.
-//   * The header callback starts the header list again on every `HTTP/` status
-//     line, so only the last response's fields are kept. The event is posted at
-//     the end of the first header block that is neither interim (1xx) nor a
-//     redirect that curl follows (3xx other than 304, with a non-empty Location
-//     field). Curl passes no body of an interim response or of a redirect it
-//     follows to the write callback, so body bytes that arrive before the event
-//     belong to a block curl took as final where that rule did not (its own
-//     rule differs at the edges: a Location value of C whitespace, a space
-//     before the colon). The write callback then posts the event from that
-//     block before queueing them, and a transfer that ends with no event posts
-//     it from the last block too (`finishTransfer`).
-//   * The header deadline is checked by the multi loop, which polls for at most
-//     a second, or until just past the deadline, and by an upload read that is
-//     waiting for data.
-//   * Stream bodies are sent with chunked transfer encoding, and `Expect:` is
-//     sent empty so that curl does not wait for a 100-continue. A HEAD request
-//     sends no body: its stream body is accepted and dropped as it is written
-//     (`upDiscard`), and neither header is sent.
-//   * A proxy's answer to CONNECT is not passed to the header callback
-//     (CURLOPT_SUPPRESS_CONNECT_HEADERS), so it is never taken for the
-//     response.
-//   * No `CURLOPT_ACCEPT_ENCODING`: the response body is delivered as sent,
-//     still encoded if the server encoded it.
-//   * Peer and host are verified, and a non-empty `CURL_CA_BUNDLE` in the
-//     environment names the CA file.
+// Recognising the final response is the delicate part. Curl passes on the header lines of every response in a chain:
+// interim (1xx) ones, redirects it follows, and the final one. The header callback starts its list again at each status
+// line, and at the end of a block decides by `isFollowedRedirect` whether curl will go on to another response. That
+// rule is an approximation of curl's own, and the two can differ, for example over a Location value of other whitespace
+// or a space before the colon. Two fallbacks cover a final response taken for a redirect. They rest on curl passing no
+// body to the write callback for a response it does not stop at:
+//   * If body bytes arrive before the event was posted, `writeCb` posts it from the last header block parsed.
+//   * If the transfer ends without an event, `finishTransfer` posts one from that block.
+// Nothing covers the opposite mistake, a response taken as final that curl goes on from. Once the event is posted,
+// later header lines are ignored, and a later response's body is queued as if it belonged to the first.
+//
+// How curl is set up:
+//   * Only http and https are allowed, for the request and for redirects.
+//   * The header deadline is not a curl option. The multi loop checks it, polling for at most a second at a time and no
+//     longer than just past the deadline, and so does an upload read that is waiting for data.
+//   * For a stream body the header list asks for chunked transfer encoding, which curl does not use over HTTP/2, and
+//     has an empty `Expect:` so that curl does not wait for a 100 response before sending the body. These two headers
+//     are set on the handle, so they are not tied to the first request of a redirect chain. A HEAD request has neither.
+//   * The headers of a proxy's answer to CONNECT are kept from the header callback, given a libcurl that has the
+//     option, so they are not taken for the response.
+//   * `CURLOPT_ACCEPT_ENCODING` is not set, so a compressed response body is delivered still compressed.
+//   * The peer's certificate and host name are verified. A non-empty `CURL_CA_BUNDLE` in the environment names the CA
+//     file.
 //
 //===----------------------------------------------------------------------===//
 
@@ -68,12 +59,13 @@ namespace Eco::System {
 
 namespace {
 
-/// The size in bytes of one buffer chunk, and the largest piece curl is asked
-/// to hand the write callback at once.
+/// The receive buffer size, in bytes, that curl is asked to use, and the unit `kCap` is counted in.
 constexpr size_t kChunk = 64 * 1024;
-/// The bound, in bytes, on each side's buffer: 4 chunks.
+/// The queue size, in bytes, that the back-pressure of each side is based on. The write callback waits rather than let
+/// a download queue that holds anything pass it. An upload write is acknowledged only while fewer bytes than this are
+/// queued ahead of it.
 constexpr size_t kCap = 4 * kChunk;
-/// The most redirects curl follows for one request.
+/// The most redirects curl follows for one request. One more fails the transfer.
 constexpr long kMaxRedirs = 20;
 
 /// The clock the header deadline is measured on.
@@ -85,15 +77,11 @@ using Clock = std::chrono::steady_clock;
 // Shared transfer state
 // ---------------------------------------------------------------------------
 
-/// The state of one transfer, shared by its thread, its channels and its event,
-/// and kept alive by whichever of them holds it last; the service refers to it
-/// weakly.
-///
-/// `token`, `spec`, `upDiscard`, `hasDeadline` and `deadline` are fixed at construction.
-/// Everything else is guarded by `m`.
+// `token`, `spec`, `upDiscard`, `hasDeadline` and `deadline` do not change after construction and are read without a
+// lock. Everything else is guarded by `m`. The service's map of running transfers refers to them only weakly.
 struct HttpTransfer : std::enable_shared_from_this<HttpTransfer> {
-    /// Makes the state for `s`, whose event will carry `tok`, and starts the
-    /// header deadline if `s` has a timeout.
+    /// Makes a transfer for request `s` whose event will carry `tok`. If `s` has a timeout, the header deadline starts
+    /// counting now.
     HttpTransfer(uint64_t tok, HttpRequestSpec s)
         : token(tok), spec(std::move(s)), upDiscard(spec.bodyKind == 2 && spec.method == "HEAD") {
         if (spec.timeoutMs > 0) {
@@ -104,56 +92,56 @@ struct HttpTransfer : std::enable_shared_from_this<HttpTransfer> {
 
     const uint64_t token;
     const HttpRequestSpec spec;
-    /// A HEAD request with a stream body: curl sends no body, so upload writes
-    /// are acknowledged and dropped at once and a close succeeds at once.
+    /// Whether this is a HEAD request with a stream body. Curl sends no body for it, so the upload side drops what is
+    /// written.
     const bool upDiscard;
     bool hasDeadline = false;
-    Clock::time_point deadline;
+    Clock::time_point deadline;   ///< The header deadline. Meaningful only if `hasDeadline`.
 
     std::mutex m;
-    /// Notified when the callbacks may be able to go on: data, room, the end of
-    /// the body, an abort, or the end of the transfer.
+    /// What the write and read callbacks wait on. Notified when upload data or its end arrives, when a read may have
+    /// made room, when the download side is closed, on an abort, and when the transfer finishes.
     std::condition_variable cv;
 
     // --- Guarded by m ---
-    /// The transfer's multi handle, owned by its thread, for `curl_multi_wakeup`.
-    /// Null before the thread has set it up and once it stops driving curl.
+    /// The multi handle, there so that an abort can wake the transfer thread with `curl_multi_wakeup`. It belongs to
+    /// `runTransfer`, which sets it once curl is ready and clears it before freeing the handle. Null otherwise.
     CURLM* multi = nullptr;
     bool resolved = false;       ///< The event was posted, or `cancel` claimed the transfer.
     bool abort = false;
-    bool timedOut = false;
+    bool timedOut = false;       ///< The header deadline passed.
+    /// The final response's headers have been dealt with: posted, or withheld because `cancel` came first.
     bool headersPosted = false;
-    bool discardBody = false;    ///< `discardNon2xx` applies: the status was not 2xx.
-    bool finished = false;
-    int curlCode = 0;            ///< The `CURLcode` the transfer finished with.
-    /// "network error: " and curl's message, once finished with an error.
+    bool discardBody = false;    ///< The body is to be dropped: `discardNon2xx` is set and the status was not 2xx.
+    bool finished = false;       ///< The transfer is over: no more bytes will be sent or received.
+    int curlCode = 0;            ///< The `CURLcode` the transfer finished with. Meaningful once `finished`.
+    /// "network error: " and a description, once the transfer has finished with an error. Empty otherwise.
     std::string errReason;
 
     // Upload side.
-    /// One write on the upload side: its bytes, how many curl has taken, and
-    /// whether its result has been posted.
+    /// One write on the upload side.
     struct UpChunk {
         std::string bytes;
-        size_t off = 0;
+        size_t off = 0;          ///< How many of `bytes` curl has taken.
         uint64_t token = 0;
-        bool acked = false;
+        bool acked = false;      ///< Whether its result has been posted.
     };
     std::deque<UpChunk> up;
     size_t upBytes = 0;          ///< Bytes in `up` that curl has not taken.
     uint64_t upChannel = 0;      ///< The upload channel's id, or 0 before one is made.
     bool upCloseRequested = false;
     uint64_t upCloseToken = 0;
-    bool upClosePosted = false;
-    bool upEofSent = false;      ///< The read callback has returned 0, ending the body.
+    bool upClosePosted = false;  ///< The result of the close has been posted.
+    bool upEofSent = false;      ///< Curl has been told that the body has ended, or `upDiscard` leaves nothing to end.
     bool upShut = false;         ///< The upload channel was shut down.
 
     // Download side.
-    std::deque<std::string> down;
+    std::deque<std::string> down;   ///< Body bytes received and not yet read, oldest first.
     size_t downBytes = 0;        ///< Bytes in `down`.
     /// A read request not yet answered.
     struct PendingRead {
         uint64_t token;
-        size_t max;
+        size_t max;              ///< The most bytes it asked for. 0 is treated as 1.
     };
     std::deque<PendingRead> reads;
     uint64_t downChannel = 0;    ///< The download channel's id, or 0 before one is made.
@@ -162,8 +150,7 @@ struct HttpTransfer : std::enable_shared_from_this<HttpTransfer> {
 
 namespace {
 
-/// Returns an empty, successful result of kind `op` for request `token` on
-/// channel `channel`.
+/// Returns an empty, successful result of kind `op` for request `token` on channel `channel`.
 ChannelResult makeResult(uint64_t channel, uint64_t token, ChannelResult::Op op) {
     ChannelResult r;
     r.channelId = channel;
@@ -172,26 +159,26 @@ ChannelResult makeResult(uint64_t channel, uint64_t token, ChannelResult::Op op)
     return r;
 }
 
-/// Returns the reason an upload write or close fails with: an abort, the curl
-/// error, or the response having ended before the body was sent. Requires `t.m`.
+/// Returns the text that describes why an upload write or close failed: an abort, the transfer's error, or the response
+/// having ended before the body was sent. The caller must hold `t.m`.
 std::string uploadFailure(const HttpTransfer& t) {
     if (t.abort || t.upShut) return "the HTTP request was aborted";
     if (!t.errReason.empty()) return t.errReason;
     return "the HTTP response ended before the request body was sent";
 }
 
-/// Answers what the state of `t` allows, under `t.m`, which the caller must
-/// hold. Pending reads are answered, in order, with buffered bytes, the end of
-/// the input or an error, until one has to wait for data. Upload writes are
-/// acknowledged while fewer than `kCap` bytes are queued ahead of them, and all
-/// unacknowledged ones fail once the transfer is finished, aborted or shut, which
-/// also empties the upload queue. A requested upload close is answered once the
-/// end of the body has been sent or the transfer is dead. Under `upDiscard`
-/// (HEAD) a live transfer acknowledges and drops every write at once, and
-/// answers a close with success at once.
+/// Posts a result for every pending channel request that the state of `t` now allows. The caller must hold `t.m`.
 ///
-/// Results are posted while `t.m` is held, so that a later call cannot post a
-/// result for a later request first.
+/// Reads are answered in order, until one has to wait for data. If the download side is shut, they fail, even with
+/// bytes still queued. Otherwise bytes already received are handed out before the end of the input or an error is
+/// reported.
+///
+/// An upload write is acknowledged while fewer than `kCap` bytes are queued ahead of it. An upload close is answered
+/// once curl has been told that the body has ended. If the transfer has finished or been aborted, or the upload side is
+/// shut, whatever is unanswered on the upload side fails and the upload queue is emptied. Under `upDiscard`, writes are
+/// acknowledged and dropped, and a close succeeds.
+///
+/// Results are posted with the lock held, so that no other thread can post the result of a later request first.
 void serviceLocked(HttpTransfer& t) {
     while (!t.reads.empty()) {
         HttpTransfer::PendingRead rd = t.reads.front();
@@ -275,8 +262,8 @@ void serviceLocked(HttpTransfer& t) {
     }
 }
 
-/// Marks `t` aborted, wakes its callbacks and its multi loop, and answers what
-/// the abort allows. The caller must hold `t.m`.
+/// Aborts `t`: wakes a waiting callback and the transfer thread's poll, which then end the transfer, and answers the
+/// requests the abort settles. The caller must hold `t.m`.
 void abortLocked(HttpTransfer& t) {
     t.abort = true;
     t.cv.notify_all();
@@ -288,20 +275,20 @@ void abortLocked(HttpTransfer& t) {
 // Curl callbacks (transfer thread)
 // ---------------------------------------------------------------------------
 
-/// The response head being parsed by the header callback, on the transfer
-/// thread, and read by the write callback when body bytes arrive before the
-/// head was posted. It belongs to `runTransfer`'s frame, and `t` and `easy`
-/// point at that call's transfer and easy handle.
+/// The header block curl is delivering, or the last one it delivered, as parsed so far.
+///
+/// It is local to `runTransfer` and used only on the transfer thread, so it needs no lock. `t` and `easy` point to that
+/// call's transfer and curl handle, which outlive curl's use of the callbacks.
 struct HeaderState {
     HttpTransfer* t = nullptr;
     CURL* easy = nullptr;
-    long status = 0;
+    long status = 0;            ///< 0 until a status line with a code has been parsed.
     std::string statusText;
     bool sawLocation = false;   ///< The block has a Location field with a non-empty value.
     HttpHeaderList headers;
 };
 
-/// Returns `s` with ASCII letters lower-cased.
+/// Returns `s` with each byte lower-cased by `std::tolower`.
 std::string lowerAscii(std::string s) {
     for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
@@ -315,17 +302,19 @@ std::string trimHttp(const std::string& s) {
     return s.substr(b, e - b);
 }
 
-/// Returns whether a response with `status`, and with a non-empty Location
-/// field if `sawLocation`, is a redirect that curl follows rather than a final
-/// response. Curl ignores an empty Location, so it is not counted.
+/// Returns whether a response is treated as a redirect that curl follows, and so not as the final one: a 3xx `status`
+/// other than 304, with a non-empty Location field (`sawLocation`).
+///
+/// An empty Location does not count, on the assumption that curl ignores one.
 bool isFollowedRedirect(long status, bool sawLocation) {
     return sawLocation && status >= 300 && status < 400 && status != 304;
 }
 
-/// Records that the final response's headers have arrived and, unless the
-/// transfer is already resolved, posts its status event with the parsed head.
-/// With `discardNon2xx` and a status that is not 2xx it then aborts the
-/// transfer, whose reads see the end of the input. Takes `t.m`.
+/// Takes the header block in `hs` as the final response's: posts its status event, unless the transfer is already
+/// resolved. If the body is to be dropped, also aborts the transfer. Does nothing if the headers were already dealt
+/// with.
+///
+/// Moves the header fields out of `hs`. Takes `t.m`, so the caller must not hold it.
 void postHeaders(HeaderState& hs) {
     HttpTransfer& t = *hs.t;
     const char* eff = nullptr;
@@ -335,7 +324,7 @@ void postHeaders(HeaderState& hs) {
     t.headersPosted = true;
     bool ok2xx = hs.status >= 200 && hs.status < 300;
     t.discardBody = t.spec.discardNon2xx && !ok2xx;
-    if (t.resolved) return;   // cancelled: the abort `cancel` made ends the transfer
+    if (t.resolved) return;   // cancelled, and `cancel` has aborted the transfer
     t.resolved = true;
     HttpEvent ev;
     ev.token = t.token;
@@ -354,10 +343,11 @@ void postHeaders(HeaderState& hs) {
     }
 }
 
-/// Curl's header callback: parses one header line into `userdata`, a
-/// `HeaderState`, and posts the event at the end of the final header block.
-/// Returns 0, which fails the transfer, once it is aborted; lines after the
-/// event (trailers) are ignored.
+/// Handles one header line for curl. `userdata` is the transfer's `HeaderState`, and must not be null.
+///
+/// Adds the line to the block being parsed, and at the end of the final response's block posts the event. Later lines,
+/// such as trailers, are ignored. Returns the size of the line, or 0 to make curl fail the transfer if it has been
+/// aborted.
 size_t headerCb(char* buffer, size_t size, size_t nitems, void* userdata) {
     size_t n = size * nitems;
     auto* hs = static_cast<HeaderState*>(userdata);
@@ -370,7 +360,7 @@ size_t headerCb(char* buffer, size_t size, size_t nitems, void* userdata) {
     while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
 
     if (line.rfind("HTTP/", 0) == 0) {
-        // A new response (a redirect hop or an interim one) starts over.
+        // Every response in the chain has a status line. Only the last one's fields are wanted.
         hs->headers.clear();
         hs->sawLocation = false;
         hs->status = 0;
@@ -395,7 +385,7 @@ size_t headerCb(char* buffer, size_t size, size_t nitems, void* userdata) {
         return n;
     }
     if ((line[0] == ' ' || line[0] == '\t') && !hs->headers.empty()) {
-        // obs-fold continuation line.
+        // A line that starts with whitespace continues the field before it.
         std::string more = trimHttp(line);
         if (!more.empty()) hs->headers.back().second += " " + more;
         return n;
@@ -410,14 +400,15 @@ size_t headerCb(char* buffer, size_t size, size_t nitems, void* userdata) {
     return n;
 }
 
-/// Curl's write callback: queues the body bytes for the download side of the
-/// transfer of `userdata`, a `HeaderState`, waiting while that would take it
-/// past `kCap` (a piece is always taken into an empty buffer). Bytes that
-/// arrive before the event first post it from the header block being parsed:
-/// curl delivers only the final response's body, so that block is the final
-/// response, though the header callback took it for a followed redirect
-/// (HTTPS-04). Bytes under `discardBody` are dropped. Returns 0, which fails
-/// the transfer, once it is aborted or the download side is shut.
+/// Queues response body bytes from curl on the download side. `userdata` is the transfer's `HeaderState`, and must not
+/// be null.
+///
+/// Blocks while the bytes would take a non-empty queue past `kCap`. An empty queue accepts any amount. If the event has
+/// not been posted yet, posts it first from the last header block parsed, because curl is taken to deliver only the
+/// final response's body. Bytes that arrive when that block has no status of 200 or more are dropped.
+///
+/// Returns the number of bytes, or 0 to make curl fail the transfer if it has been aborted or the download side is
+/// shut.
 size_t writeCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     size_t n = size * nmemb;
     auto* hs = static_cast<HeaderState*>(userdata);
@@ -425,7 +416,7 @@ size_t writeCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     std::unique_lock<std::mutex> lk(t->m);
     if (t->abort || t->downShut) return 0;
     if (!t->headersPosted) {
-        if (hs->status < 200) return n;       // no final status line parsed yet
+        if (hs->status < 200) return n;       // not a final response, so there is no head to post
         lk.unlock();
         postHeaders(*hs);
         lk.lock();
@@ -443,12 +434,12 @@ size_t writeCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     return n;
 }
 
-/// Curl's read callback: copies up to `size * nitems` queued upload bytes of
-/// `userdata`, a `HttpTransfer`, into `buffer`, waiting while there are none.
-/// Returns 0, ending the body, once the upload close is requested and the
-/// queue is empty, and aborts the transfer once it is aborted, the upload side
-/// is shut, or the header deadline passes while it waits. A write whose bytes
-/// are all taken has its result posted if it was not acknowledged already.
+/// Gives curl the next bytes of the request body: up to `size * nitems` of them, copied into `buffer`. `userdata` is
+/// the `HttpTransfer`, and must not be null.
+///
+/// Blocks while nothing is queued. Returns the number of bytes copied, or 0 to end the body once the upload side has
+/// been closed and everything queued has been taken. Returns `CURL_READFUNC_ABORT` if the transfer is aborted, the
+/// upload side is shut, or the header deadline passes during the wait.
 size_t readCb(char* buffer, size_t size, size_t nitems, void* userdata) {
     size_t max = size * nitems;
     auto* t = static_cast<HttpTransfer*>(userdata);
@@ -492,8 +483,8 @@ size_t readCb(char* buffer, size_t size, size_t nitems, void* userdata) {
     return copied;
 }
 
-/// Returns whether `c` is reported as BadUrl: a malformed URL, or a scheme other
-/// than http/https, including one reached by a redirect.
+/// Returns whether curl's result `c` is reported as BadUrl: its malformed-URL or unsupported-protocol error. Either may
+/// concern a URL that a redirect led to, and curl can also report the second for a reply that is not HTTP.
 bool isBadUrlCode(CURLcode c) {
     return c == CURLE_URL_MALFORMAT || c == CURLE_UNSUPPORTED_PROTOCOL;
 }
@@ -502,17 +493,18 @@ bool isBadUrlCode(CURLcode c) {
 // The transfer thread
 // ---------------------------------------------------------------------------
 
-/// Builds the request's header list: Content-Type, then `spec.headers`, then,
-/// for a stream body that is sent (not under HEAD), chunked transfer encoding and
-/// an empty `Expect:`. A field
-/// that could inject a header line is left out. Returns null for an empty list;
-/// otherwise the caller frees it with `curl_slist_free_all`.
+/// Builds curl's list of the header fields to send: Content-Type if there is a body with a type, then `spec.headers`,
+/// then the two fields a stream body needs, unless the method is HEAD.
+///
+/// A field from `spec` whose name is empty or contains CR, LF or ':', or whose value contains CR or LF, is left out, so
+/// that it cannot add header lines of its own. Returns null if there is nothing to send. Otherwise the caller must free
+/// the list with `curl_slist_free_all`, after curl has finished with it.
 curl_slist* buildHeaderList(const HttpRequestSpec& spec) {
     curl_slist* list = nullptr;
     auto add = [&list](const std::string& name, const std::string& value) {
         if (name.find_first_of("\r\n:") != std::string::npos || name.empty()) return;
         if (value.find_first_of("\r\n") != std::string::npos) return;
-        // "Name;" sends an empty value ("Name:" would remove the header).
+        // To curl, "Name;" is a field with an empty value, and "Name:" is a request to leave the field out.
         std::string line = value.empty() ? name + ";" : name + ": " + value;
         list = curl_slist_append(list, line.c_str());
     };
@@ -520,13 +512,15 @@ curl_slist* buildHeaderList(const HttpRequestSpec& spec) {
     for (const auto& h : spec.headers) add(h.first, h.second);
     if (spec.bodyKind == 2 && spec.method != "HEAD") {
         list = curl_slist_append(list, "Transfer-Encoding: chunked");
-        list = curl_slist_append(list, "Expect:");
+        list = curl_slist_append(list, "Expect:");   // left out, so curl does not wait for a 100 response
     }
     return list;
 }
 
-/// Sets every option of `easy` for `t`'s request. `t`, `hs` and `errbuf` are kept
-/// by curl for the handle's life; `errbuf` must hold `CURL_ERROR_SIZE` bytes.
+/// Sets the options of `easy` for `t`'s request, except for the header list.
+///
+/// Curl keeps pointers to `t`, `hs` and `errbuf`, which must outlive `easy`. `errbuf` must hold `CURL_ERROR_SIZE`
+/// bytes, and receives curl's description of an error.
 void configure(CURL* easy, HttpTransfer& t, HeaderState& hs, char* errbuf) {
     const HttpRequestSpec& spec = t.spec;
     curl_easy_setopt(easy, CURLOPT_URL, spec.url.c_str());
@@ -548,20 +542,19 @@ void configure(CURL* easy, HttpTransfer& t, HeaderState& hs, char* errbuf) {
     curl_easy_setopt(easy, CURLOPT_WRITEDATA, &hs);
     if (spec.timeoutMs > 0) curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(spec.timeoutMs));
 #if LIBCURL_VERSION_NUM >= 0x073600
-    // A proxy's "200 Connection established" is not the response.
+    // A proxy's answer to CONNECT is not the response.
     curl_easy_setopt(easy, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
 #endif
 
-    // libcurl does not read CURL_CA_BUNDLE itself.
+    // libcurl itself is not expected to read CURL_CA_BUNDLE.
     curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
     if (const char* ca = std::getenv("CURL_CA_BUNDLE")) {
         if (*ca) curl_easy_setopt(easy, CURLOPT_CAINFO, ca);
     }
 
-    // POST and HEAD use curl's own verbs, so curl's redirect handling for those
-    // verbs applies. Any other method is sent with CURLOPT_CUSTOMREQUEST, except
-    // a GET without a body. HEAD sends no body even if one is given.
+    // POST and HEAD are made with curl's own options rather than as custom names, so that curl's redirect rules for
+    // those methods apply.
     const std::string& m = spec.method;
     bool hasBody = spec.bodyKind != 0;
     if (m == "HEAD") {
@@ -582,12 +575,18 @@ void configure(CURL* easy, HttpTransfer& t, HeaderState& hs, char* errbuf) {
     }
 }
 
-/// Records that `t` has finished with `code` (with `errbuf` as the message if
-/// not empty), posts its event if it is not yet resolved, and answers what the
-/// channels wait for. A clean finish with a `status` but no posted head posts a
-/// status event with `effUrl` as its URL and a body that has already ended; its
-/// status text and headers are those of `hs`, the last header block parsed, when
-/// that block has the same status, and empty otherwise. Takes `t.m`.
+/// Ends `t` with curl's result `code`: posts its event if it is not yet resolved, and answers every request the
+/// channels are still waiting on.
+///
+/// `errbuf` describes the error. If it is null or empty, curl's text for `code` is used. `status` is the response code,
+/// or 0 for none, and `effUrl` the final URL, or null to use the request's.
+///
+/// The event is a status event if `code` is `CURLE_OK` and there is a `status`. Its head is then taken from `hs`, the
+/// last header block parsed, if that has the same status, and moved out of it. With another status, or a null `hs`, the
+/// status text and header fields are empty. In every other case the event is Timeout if the header deadline passed or
+/// curl reports a timeout, BadUrl if `isBadUrlCode` accepts `code`, and NetworkError if not.
+///
+/// Takes `t.m`, so the caller must not hold it.
 void finishTransfer(HttpTransfer& t, CURLcode code, const char* errbuf, long status,
                     const char* effUrl, HeaderState* hs = nullptr) {
     std::lock_guard<std::mutex> lk(t.m);
@@ -609,8 +608,7 @@ void finishTransfer(HttpTransfer& t, CURLcode code, const char* errbuf, long sta
             ev.kind = ok2xx ? HttpOutcome::GoodStatus : HttpOutcome::BadStatus;
             ev.status = status;
             if (hs && hs->status == status) {
-                // A block the header callback did not take as final (curl's rule
-                // for following differed): it is the response after all.
+                // The header callback took this block for a redirect, but curl stopped at it.
                 ev.statusText = hs->statusText;
                 ev.headers = std::move(hs->headers);
                 hs->headers.clear();
@@ -631,9 +629,11 @@ void finishTransfer(HttpTransfer& t, CURLcode code, const char* errbuf, long sta
     serviceLocked(t);
 }
 
-/// Runs `tp`'s transfer to its end on the calling thread, then finishes it with
-/// curl's result, the response code and the effective URL. Hitting the header
-/// deadline or an abort stops the loop with a timeout or abort code.
+/// Runs `tp`'s transfer to its end on the calling thread, and finishes it. `tp` must not be null.
+///
+/// Drives curl until it reports a result. Also stops, without one, on finding that the transfer has been aborted or the
+/// header deadline has passed, when `curl_multi_perform` fails, or when curl has nothing left to do. If curl cannot be
+/// initialised, it is not driven at all and the transfer finishes with an error.
 void runTransfer(std::shared_ptr<HttpTransfer> tp) {
     HttpTransfer& t = *tp;
     char errbuf[CURL_ERROR_SIZE];
@@ -676,7 +676,7 @@ void runTransfer(std::shared_ptr<HttpTransfer> tp) {
             std::snprintf(errbuf, sizeof errbuf, "%s", curl_multi_strerror(mc));
             break;
         }
-        if (running == 0) break;   // no DONE message: finished with CURLE_OK
+        if (running == 0) break;   // curl has nothing left to do but reported no result: `result` stays CURLE_OK
         int waitMs = 1000;
         {
             std::lock_guard<std::mutex> lk(t.m);
@@ -699,7 +699,7 @@ void runTransfer(std::shared_ptr<HttpTransfer> tp) {
     }
     {
         std::lock_guard<std::mutex> lk(t.m);
-        t.multi = nullptr;   // before the handle is cleaned up below
+        t.multi = nullptr;   // under the lock, so that no abort can wake a freed handle
         if (t.timedOut && result != CURLE_OK) result = CURLE_OPERATION_TIMEDOUT;
     }
 
@@ -722,14 +722,13 @@ void runTransfer(std::shared_ptr<HttpTransfer> tp) {
 // HttpStreamService
 // ---------------------------------------------------------------------------
 
-/// The service's state.
 struct HttpStreamService::Impl {
     std::mutex m;   ///< Guards `live` and `events`.
-    /// Started transfers whose thread has not ended, by token. Not owning.
+    /// The running transfers, by token: each is added by `start` and removed when its thread ends.
     std::unordered_map<uint64_t, std::weak_ptr<HttpTransfer>> live;
     std::deque<HttpEvent> events;
     std::atomic<size_t> count{0};   ///< The size of `events`, readable without `m`.
-    /// The scheduler `post` wakes, bound by the constructor. Leaky, like the service.
+    /// The scheduler that `post` wakes. Set by the constructor and never null after it. It is never destroyed.
     Scheduler* sched = nullptr;
 };
 
@@ -739,7 +738,7 @@ HttpStreamService::HttpStreamService() : impl_(new Impl()) {
 }
 
 HttpStreamService& HttpStreamService::instance() {
-    static auto* s = new HttpStreamService();   // never destroyed
+    static auto* s = new HttpStreamService();   // never destroyed: detached threads may still use it at exit
     return *s;
 }
 
@@ -845,7 +844,7 @@ void HttpTransferChannel::requestRead(uint64_t token, size_t maxBytes) {
     }
     t_->reads.push_back({token, maxBytes});
     serviceLocked(*t_);
-    t_->cv.notify_all();   // the read may have made room for the write callback
+    t_->cv.notify_all();   // the write callback may be waiting for room
 }
 
 void HttpTransferChannel::requestWrite(uint64_t token, std::string bytes) {

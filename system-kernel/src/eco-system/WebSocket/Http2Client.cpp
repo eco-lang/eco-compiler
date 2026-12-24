@@ -1,10 +1,10 @@
-//===- Http2Client.cpp - The WebSocket client over HTTP/2 (RFC 8441) ------===//
+//===- Http2Client.cpp - The WebSocket client over HTTP/2 ----------------===//
 //
 // Re-entrancy. `nghttp2_session_mem_recv2` and `nghttp2_session_mem_send2` are never called from inside a session
 // callback, yet a callback can reach the port, and the port's codec can call straight back into the tunnel (for
-// example, to answer a ping while DATA is being received). `processing_` and `flushing_` make such a call only queue:
-// the IO step that is running frames it, in `afterIo`'s second flush, and a call made while a flush runs makes that
-// flush loop once more.
+// example, to answer a ping while DATA is being received). `processing_` and `flushing_` make such a call only queue.
+// While input is being read, the IO step that is running frames it, in `afterIo`'s second flush. While a flush runs,
+// that flush loops once more.
 //
 //===----------------------------------------------------------------------===//
 
@@ -24,8 +24,8 @@ namespace Eco::System {
 
 namespace {
 
-// Returns the code part of a `ConnProtocol::onError` reason, the text after the first space: "read ECONNRESET" gives
-// "ECONNRESET". A reason with no space is returned whole.
+/// Returns the code part of a `ConnProtocol::onError` reason, the text after the first space: "read ECONNRESET" gives
+/// "ECONNRESET". A reason with no space is returned whole.
 std::string codeOfReason(const std::string& reason) {
     size_t sp = reason.find(' ');
     return sp == std::string::npos ? reason : reason.substr(sp + 1);
@@ -38,11 +38,11 @@ std::string codeOfReason(const std::string& reason) {
 // ---------------------------------------------------------------------------
 
 struct Http2ClientProtocol::Cb {
-    // Returns the protocol a callback's user data points to.
+    /// Returns the protocol that a callback's user data points to. It owns the session, so it outlives the callbacks.
     static Http2ClientProtocol* self(void* ud) { return static_cast<Http2ClientProtocol*>(ud); }
 
-    // Clears the response read so far when a HEADERS frame starts on the opening stream before the answer, so that
-    // an informational response leaves nothing behind.
+    /// Clears the response read so far when a HEADERS frame starts on the opening stream before the answer, so that
+    /// an informational response leaves nothing behind.
     static int beginHeaders(nghttp2_session*, const nghttp2_frame* f, void* ud) {
         Http2ClientProtocol* p = self(ud);
         if (f->hd.type == NGHTTP2_HEADERS && f->hd.stream_id == p->sid_ && p->phase_ == Phase::Requested) {
@@ -52,13 +52,13 @@ struct Http2ClientProtocol::Cb {
         return 0;
     }
 
-    // Records one field of the response before the answer: `:status` when it is all digits and at most 999, any
-    // other field not starting with ':'. Fields of other frames and streams, and trailers, are ignored.
+    /// Records one field of the response: `:status` if it is all digits and at most 999, and any other field that does
+    /// not start with ':'. Ignores the fields of other frames and streams, and trailers, which come after the answer.
     static int header(nghttp2_session*, const nghttp2_frame* f, const uint8_t* name, size_t nl,
                       const uint8_t* value, size_t vl, uint8_t, void* ud) {
         Http2ClientProtocol* p = self(ud);
         if (f->hd.type != NGHTTP2_HEADERS || f->hd.stream_id != p->sid_ || p->phase_ != Phase::Requested)
-            return 0;   // trailers are ignored
+            return 0;
         std::string_view n(reinterpret_cast<const char*>(name), nl);
         std::string_view v(reinterpret_cast<const char*>(value), vl);
         if (n == ":status") {
@@ -76,8 +76,8 @@ struct Http2ClientProtocol::Cb {
         return 0;
     }
 
-    // Acts on a whole received frame: the server's SETTINGS (step 2 of the file comment), the response HEADERS
-    // (step 3), and END_STREAM on the opening stream.
+    /// Acts on a received frame: sends the request or falls back to HTTP/1.1 on the server's first SETTINGS, reports
+    /// the final response HEADERS to the job, and passes on END_STREAM of the opening stream.
     static int frameRecv(nghttp2_session* session, const nghttp2_frame* f, void* ud) {
         Http2ClientProtocol* p = self(ud);
         if (p->done_) return 0;
@@ -85,7 +85,7 @@ struct Http2ClientProtocol::Cb {
         switch (f->hd.type) {
         case NGHTTP2_SETTINGS:
             if ((f->hd.flags & NGHTTP2_FLAG_ACK) == 0 && p->phase_ == Phase::Settings) {
-                // nghttp2 does not check ENABLE_CONNECT_PROTOCOL for a client.
+                // Checked here because `nghttp2_submit_request2` does not refuse a request that breaks this rule.
                 if (nghttp2_session_get_remote_settings(session, NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL) == 1) {
                     p->submitRequest();
                 } else {
@@ -122,8 +122,9 @@ struct Http2ClientProtocol::Cb {
         }
     }
 
-    // Takes received DATA. The connection window is credited at once. DATA of another stream, or before the answer,
-    // or once closing, is dropped and credited; the opening stream's DATA goes to the port, or is held.
+    /// Takes received DATA, and credits the connection's window at once. DATA of the opening stream goes to the port,
+    /// or is held until there is one. DATA of another stream, before the answer, or once closing, is dropped and
+    /// credited to its stream too.
     static int dataChunk(nghttp2_session* session, uint8_t, int32_t sid, const uint8_t* data,
                          size_t len, void* ud) {
         Http2ClientProtocol* p = self(ud);
@@ -142,15 +143,16 @@ struct Http2ClientProtocol::Cb {
         return 0;
     }
 
-    // Reports the close of the opening stream to `streamGone`.
+    /// Reports the close of the opening stream to `streamGone`.
     static int streamClose(nghttp2_session*, int32_t sid, uint32_t code, void* ud) {
         Http2ClientProtocol* p = self(ud);
         if (sid == p->sid_) p->streamGone(code);
         return 0;
     }
 
-    // Supplies the opening stream's DATA from the tunnel's queue: ends the stream once the queue is empty after
-    // `tunnelEnd`, and defers when it is empty otherwise.
+    /// Copies up to `len` bytes of the tunnel's queue to `buf`, to be sent as DATA. After `tunnelEnd`, ends our side of
+    /// the stream with the last of them. Otherwise, defers when the queue is empty, and the session then does not ask
+    /// again until `nghttp2_session_resume_data`.
     static nghttp2_ssize readData(nghttp2_session*, int32_t, uint8_t* buf, size_t len, uint32_t* flags,
                                   nghttp2_data_source*, void* ud) {
         Http2ClientProtocol* p = self(ud);
@@ -250,7 +252,6 @@ void Http2ClientProtocol::process() {
                      std::string("invalid HTTP/2 from the server: ") + nghttp2_strerror(static_cast<int>(rv)));
             return;
         }
-        // A connection error after the answer: nghttp2 queued a GOAWAY.
         streamGone(H2StreamPort::kCancel);
         ending_ = true;
     }
@@ -273,7 +274,7 @@ void Http2ClientProtocol::flush() {
                 nghttp2_ssize n = nghttp2_session_mem_send2(session_, &data);
                 if (n < 0) {
                     more = false;
-                    ending_ = true;   // a fatal session error: close after what is framed
+                    ending_ = true;   // the session has failed: close after what is framed, queueing no GOAWAY
                     streamGone(H2StreamPort::kCancel);
                     break;
                 }
@@ -323,7 +324,7 @@ void Http2ClientProtocol::afterIo() {
     bool wantRead = nghttp2_session_want_read(session_) != 0;
     bool wantWrite = nghttp2_session_want_write(session_) != 0;
     if (!wantRead && !wantWrite) {
-        // The session is over (the server's GOAWAY with no stream left, or ours).
+        // The session is over: a GOAWAY came with no stream left, or one of ours has been framed.
         if (phase_ == Phase::Settings || phase_ == Phase::Requested) {
             failDial("ERR_WS_HANDSHAKE", "the server closed the HTTP/2 session during the opening handshake");
             return;
@@ -388,7 +389,6 @@ void Http2ClientProtocol::streamGone(uint32_t code) {
         std::shared_ptr<H2StreamPort> port = port_;
         port->streamReset(code);
     }
-    // One WebSocket per connection: the session ends with its stream.
     endSession();
 }
 

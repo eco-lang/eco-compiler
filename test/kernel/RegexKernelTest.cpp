@@ -1,18 +1,28 @@
-// Unit tests of the Regex kernel's extern-"C" exports (elm-kernel/src/regex/).
+// Two of the kernel's rules can be broken without the output of an Elm program showing it, so these tests call the
+// kernel directly. One is that when the regex engine gives up part-way, `replaceAtMost` returns its subject, and
+// `splitAtMost` a list holding only its subject, by the subject's current heap word. A collection may have moved the
+// subject since the call began, and the word it was passed as may then name memory that has been reused. The other is
+// that a pattern that has compiled once is not compiled again for the same options: its compiled engine is reused.
+// Compiled engines are never freed, so a kernel that compiled anew each time would leak one per call.
 //
-//   error-path rooting (REGEX-03)  `Elm_Kernel_Regex_replaceAtMost` and `Elm_Kernel_Regex_splitAtMost` returned
-//                                  the word their `str` argument was passed as from their `catch (...)` paths.
-//                                  `str` was not rooted, so after a GC inside the loop (the replacer, or a part's
-//                                  string allocation) that word named the pre-GC copy. The cases force a moving
-//                                  minor GC (legacy semi-space nursery), then make the loop throw (srell runs out
-//                                  of its backtracking budget on `(a+)+b`), and compare the returned word with the
-//                                  rooted, forwarded `str`. Decision D7 narrowed the catch to srell's
-//                                  `regex_error`, so a third case checks that an exception thrown by the replacer
-//                                  propagates. The E2E twin is test/eco-divergence/src/RegexCatchRootingTest.elm.
-//   interning (REGEX-08)           `Elm_Kernel_Regex_fromStringWith` and `Elm_Kernel_Regex_never` `new`ed a
-//                                  compiled pattern into a side table under a fresh id on every call and never
-//                                  freed it, so compiling the same pattern twice gave two ids (and two leaked
-//                                  engines). Equal patterns and flags are now interned to one id.
+// The failure cases use the pattern `,|(a+)+b` on a subject of many `x,` followed by 30 `a`. Each comma matches, and
+// gives the kernel something to do for which a collection can run. On the run of `a`, which no `b` follows,
+// `(a+)+b` backtracks until the regex engine, SRELL, gives up and throws, and the kernel takes its failure path. These
+// cases use the legacy semi-space nursery, where a minor collection moves every live object in the nursery, and they
+// hold the subject in a root. After the call the root has the subject's current word, to compare with the one returned.
+//
+// The tests establish that:
+//
+// - `replaceAtMost`, when the engine gives up after 50 calls of the replacer, the first of which ran a collection,
+//   returns the subject's current word.
+// - `replaceAtMost` lets a `std::runtime_error` thrown by the replacer reach the caller.
+// - `splitAtMost`, when the engine gives up after a collection run by its own allocations, returns a one-element list
+//   that holds the subject's current word.
+// - Compiling a pattern twice with the same options gives one id, and another pattern or `caseInsensitive` gives
+//   another id. Two calls of `never` give one id.
+//
+// Among what is not tested: the results of ordinary matching, `contains`, `findAtMost`, limits on the number of
+// matches, the `multiline` option, and patterns that do not compile.
 
 #include "RegexKernelTest.hpp"
 
@@ -39,11 +49,8 @@ namespace Export = Elm::Kernel::Export;
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-// Returns the Elm record { caseInsensitive, multiline } (two boxed Bool slots, in that order).
+/// Returns a new options record for `compileRegex`, `{ caseInsensitive : Bool, multiline : Bool }`, with its fields in
+/// that order. A GC point.
 HPointer regexOptions(bool caseInsensitive, bool multiline) {
     std::vector<Unboxable> fields(2);
     fields[0].p = Export::decode(Export::encodeBoxedBool(caseInsensitive));
@@ -51,8 +58,9 @@ HPointer regexOptions(bool caseInsensitive, bool multiline) {
     return alloc::record(fields, /*unboxed_mask=*/0);
 }
 
-// Returns the encoded Regex Custom inside the `Just` that `fromStringWith` returned, or 0 for
-// Nothing / anything else.
+/// Returns the word of the Regex in `maybe`, which must be a result of `fromStringWith`, or 0 if it is Nothing.
+///
+/// A `Custom` is taken for a `Just` without a look at its constructor. Any other object gives 0.
 uint64_t unwrapJustRegex(HPtr maybe) {
     void* p = Export::toPtr(maybe.toBits());
     if (!p) return 0;
@@ -61,7 +69,8 @@ uint64_t unwrapJustRegex(HPtr maybe) {
     return Export::encode(just->values[0].p);
 }
 
-// Compiles `pattern` with the given flags; returns the encoded Regex or 0 when it did not compile.
+/// Compiles `pattern`, given in UTF-8, with the given options, and returns the word of the new Regex, or 0 if the
+/// pattern does not compile. A GC point. The word is not rooted, so it is good only until the next one.
 uint64_t compileRegex(const std::string& pattern, bool caseInsensitive = false, bool multiline = false) {
     HPointer opts = regexOptions(caseInsensitive, multiline);
     StackRootGuard optsRoot(&opts);
@@ -71,7 +80,9 @@ uint64_t compileRegex(const std::string& pattern, bool caseInsensitive = false, 
     return unwrapJustRegex(Elm_Kernel_Regex_fromStringWith(optsW, patW));
 }
 
-// Returns the side-table id (field 0) of an encoded Regex Custom, or -1.
+/// Returns the id by which the Regex `regexEnc` names its compiled pattern in the kernel's table, or -1 if the word has
+/// no object behind it or the object's constructor tag is not that of a Regex. An object must be a `Custom`, which is
+/// not checked.
 int64_t regexId(uint64_t regexEnc) {
     void* p = Export::toPtr(regexEnc);
     if (!p) return -1;
@@ -80,7 +91,8 @@ int64_t regexId(uint64_t regexEnc) {
     return c->values[0].i;
 }
 
-// Returns the UTF-8 text of an encoded Elm string ("" for the Empty constant / non-pointers).
+/// Returns the text of the Elm String `enc` in UTF-8. The Empty constant, and any other embedded constant, gives "".
+/// Does not allocate on the Elm heap.
 std::string elmText(uint64_t enc) {
     HPointer hp = Export::decode(enc);
     if (alloc::isEmptyString(hp)) return "";
@@ -89,20 +101,18 @@ std::string elmText(uint64_t enc) {
     return StringOps::toStdString(p);
 }
 
+/// Returns `w` in hexadecimal with a `0x` prefix, for failure messages.
 std::string hex(uint64_t w) {
     std::ostringstream o;
     o << "0x" << std::hex << w;
     return o.str();
 }
 
-// ---------------------------------------------------------------------------
-// REGEX-03 (a): replaceAtMost's catch path returns the unrooted `str`
-// ---------------------------------------------------------------------------
-
+/// How many times a replacer has been called since the running test set this to 0.
 int g_replacerCalls = 0;
 
-// The replacer, a 1-arity Match -> String closure evaluator. Call 1 runs a moving minor GC; every
-// call returns "R".
+/// Returns the String "R" for any match, after running a minor collection if `g_replacerCalls` was 0. It is the
+/// evaluator of a closure that takes one `Regex.Match`, which it does not read.
 void* replacerGcOnce(void* args[]) {
     (void)args;
     ++g_replacerCalls;
@@ -113,15 +123,21 @@ void* replacerGcOnce(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(r));
 }
 
-// A replacer that throws on its first call.
+/// Throws `std::runtime_error` on every call, after counting it. It is the evaluator of a closure that takes one
+/// `Regex.Match`.
 void* replacerThrows(void* args[]) {
     (void)args;
     ++g_replacerCalls;
     throw std::runtime_error("replacer throws");
 }
 
+/// Checks that `replaceAtMost` returns the subject's current word when the engine gives up after a collection has moved
+/// the subject.
+///
+/// It first checks what the comparison depends on: that the replacer was called 50 times, that the subject moved with
+/// its text unchanged, and that the result is the subject and not a text with replacements.
 void testReplaceCatchUnrooted() {
-    initLegacyAllocator();  // the semi-space nursery always evacuates, so the GC moves `s`
+    initLegacyAllocator();
     g_replacerCalls = 0;
 
     uint64_t reEnc = compileRegex(",|(a+)+b");
@@ -129,8 +145,6 @@ void testReplaceCatchUnrooted() {
     HPointer reHP = Export::decode(reEnc);
     StackRootGuard reRoot(&reHP);
 
-    // 50 "x," matches, each one a replacer call, then 30 'a's with no 'b': srell throws
-    // error_complexity there, after the replacer's GC moved the subject.
     std::string subject;
     for (int i = 0; i < 50; ++i) subject += "x,";
     subject += std::string(30, 'a');
@@ -141,17 +155,18 @@ void testReplaceCatchUnrooted() {
     HPointer clHP = Export::decode(cl.toBits());
     StackRootGuard clGuard(&clHP);
 
-    // No allocation from here to the call: these words are current.
+    // Nothing allocates between here and the call, so the words taken from the roots are current when it begins.
     const uint64_t sBefore = Export::encode(sRoot);
     HPtr ret = Elm_Kernel_Regex_replaceAtMost(-1, HPtr::fromBits(Export::encode(reHP)),
                                               HPtr::fromBits(Export::encode(clHP)),
                                               HPtr::fromBits(sBefore));
     const uint64_t sAfter = Export::encode(sRoot);
 
-    // Preconditions: the replacer ran (and collected) and the GC moved `s`.
     if (g_replacerCalls != 50) TEST_FAIL("replacer called " + std::to_string(g_replacerCalls) + " times, want 50");
     if (sAfter == sBefore) TEST_FAIL("the minor GC did not move the subject string; check is vacuous");
     TEST_ASSERT(elmText(sAfter) == subject);
+    // The subject's old word is let through here, because reading a stale word may give any text. The comparison at the
+    // end reports it.
     if (elmText(ret.toBits()) != subject && ret.toBits() != sBefore)
         TEST_FAIL("replaceAtMost did not take its error path (srell did not throw): got \"" +
                   elmText(ret.toBits()).substr(0, 20) + "...\"");
@@ -161,7 +176,8 @@ void testReplaceCatchUnrooted() {
                   "), not the forwarded subject " + hex(sAfter));
 }
 
-// D7: only the regex engine's errors are caught; an exception from the replacer propagates.
+/// Checks that an exception thrown by the replacer leaves `replaceAtMost`, which catches only the regex engine's own
+/// errors, and that the replacer was called once, for the subject's only match.
 void testReplacerExceptionPropagates() {
     initAllocator();
     g_replacerCalls = 0;
@@ -188,14 +204,15 @@ void testReplacerExceptionPropagates() {
     if (!propagated) TEST_FAIL("replaceAtMost swallowed the replacer's exception");
 }
 
-// ---------------------------------------------------------------------------
-// REGEX-03 (b): splitAtMost's catch path returns the unrooted `str`
-// ---------------------------------------------------------------------------
-
+/// Checks that `splitAtMost` returns a list of one element, the subject's current word, when the engine gives up after
+/// a collection has moved the subject.
+///
+/// It first checks what the comparison depends on: that the list has one element, so that the split did not succeed,
+/// and that the subject moved with its text unchanged.
 void testSplitCatchUnrooted() {
-    // A small nursery, so that the parts' allocations run minor GCs inside the loop.
+    // With so small a nursery, the Strings that the kernel makes for the parts are enough to run a collection.
     HeapConfig cfg;
-    cfg.nursery_block_count = 2;  // the minimum: one from-space and one to-space block
+    cfg.nursery_block_count = 2;  // The fewest allowed: one block for each semi-space.
     initLegacyAllocator(cfg);
 
     uint64_t reEnc = compileRegex(",|(a+)+b");
@@ -203,8 +220,7 @@ void testSplitCatchUnrooted() {
     HPointer reHP = Export::decode(reEnc);
     StackRootGuard reRoot(&reHP);
 
-    // 40,000 "x," parts (each one a string allocation, several MB in all), then 30 'a's with no
-    // 'b': the alternative (a+)+b backtracks exponentially there and srell throws error_complexity.
+    // Each `x` becomes a String of 16 bytes, so the parts take 640,000 bytes, more than the 512 KiB of one block.
     std::string subject;
     for (int i = 0; i < 40000; ++i) subject += "x,";
     subject += std::string(30, 'a');
@@ -216,7 +232,6 @@ void testSplitCatchUnrooted() {
     HPtr ret = Elm_Kernel_Regex_splitAtMost(-1, HPtr::fromBits(Export::encode(reHP)), HPtr::fromBits(sBefore));
     const uint64_t sAfter = Export::encode(sRoot);
 
-    // Preconditions: the result is the catch path's one-element list, and a GC moved `s`.
     void* lp = Export::toPtr(ret.toBits());
     if (!lp) TEST_FAIL("splitAtMost returned a non-pointer " + hex(ret.toBits()));
     Cons* cell = static_cast<Cons*>(lp);
@@ -233,10 +248,8 @@ void testSplitCatchUnrooted() {
                   "), not the forwarded subject " + hex(sAfter));
 }
 
-// ---------------------------------------------------------------------------
-// REGEX-08: equal pattern and flags compile to one interned side-table entry
-// ---------------------------------------------------------------------------
-
+/// Checks that compiling a pattern again with the same options gives the same id, that a different pattern or
+/// `caseInsensitive` gives a different one, and that `never` gives the same id twice.
 void testRegexNotInterned() {
     initAllocator();
 
@@ -248,7 +261,6 @@ void testRegexNotInterned() {
     const int64_t n2 = regexId(Elm_Kernel_Regex_never().toBits());
 
     TEST_ASSERT(a1 > 0 && a2 > 0 && ci > 0 && other > 0 && n1 > 0 && n2 > 0);
-    // Controls: a different flag set or a different pattern is a different engine, interned or not.
     TEST_ASSERT(ci != a1);
     TEST_ASSERT(other != a1);
     TEST_ASSERT(other != ci);
@@ -262,8 +274,6 @@ void testRegexNotInterned() {
 }  // namespace
 
 void registerRegexKernelTests(IsolatedTestRunner::IsolatedTestCaseSuite& suite) {
-    // Each case initializes its own allocator (legacy nursery / small nursery), so it runs in a
-    // fresh process.
     suite.add(Testing::TestCase("regex-kernel/replace-at-most-error-path-returns-rooted-subject", testReplaceCatchUnrooted));
     suite.add(Testing::TestCase("regex-kernel/replace-at-most-propagates-replacer-exception", testReplacerExceptionPropagates));
     suite.add(Testing::TestCase("regex-kernel/split-at-most-error-path-returns-rooted-subject", testSplitCatchUnrooted));

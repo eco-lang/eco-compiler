@@ -1,14 +1,14 @@
-// The serial semi-space minor collection, and the parts of `NurserySpace` both modes share: setup, the allocation
-// limit and semi-space growth. The parallel copier, the region minor and the tenure job are in NurseryParallel.cpp,
-// NurseryRegion.cpp and NurseryTenure.cpp.
+// The serial minor collection of semi-space mode, and what both modes share: setup, the allocation limit and growth.
+// The parallel copier, the region minor and the tenure job are in NurseryParallel.cpp, NurseryRegion.cpp and
+// NurseryTenure.cpp.
 //
 // The serial minor is Cheney's algorithm. Copies are made by bumping `copy_ptr_` through to-space, and the copies
 // between `scan_ptr_` and `copy_ptr_` are those not yet scanned, so to-space is its own queue of work. Two kinds of
-// object a minor must also scan do not land in to-space: promoted copies, which are in the old generation, and young
-// large objects, which never move. Each has its own queue (`promoted_buf_`, `young_large_scan_`). The drain takes
+// object that a minor must also scan do not land in to-space: promoted copies, which are in the old generation, and
+// young large objects, which never move. Each has its own queue (`promoted_buf_`, `young_large_scan_`). The drain takes
 // from the three in turn until all are empty, because scanning an object of one kind can add to the others.
 //
-// The rest of the file is checks compiled only into validate builds, and the survivor-write census.
+// The rest of the file is checks compiled only into validate builds, and the survivor-write census of both modes.
 
 #include "NurserySpace.hpp"
 #include "ValueHash.hpp"
@@ -31,35 +31,38 @@
 #include <atomic>
 #include <cstdlib>
 #if ECO_HEAP_VALIDATE
-// The validate-build diagnostics print a backtrace. Where <execinfo.h> is missing, as with musl, the three
-// functions are no-ops.
 #if defined(__has_include) && __has_include(<execinfo.h>)
 #  include <execinfo.h>
 #else
+/// Stands in for the `backtrace` of <execinfo.h> where that is missing, as with musl. Finds no frames.
 [[maybe_unused]] static inline int backtrace(void**, int) { return 0; }
+/// Stands in for `backtrace_symbols`. Returns null.
 [[maybe_unused]] static inline char** backtrace_symbols(void* const*, int) { return nullptr; }
+/// Stands in for `backtrace_symbols_fd`. Prints nothing.
 [[maybe_unused]] static inline void backtrace_symbols_fd(void* const*, int, int) {}
 #endif
 #endif
 
 #if ECO_HEAP_VALIDATE
-// The object this thread is scanning, recorded so that the stale-pointer diagnostics can name the parent of a bad
-// slot. Thread-local (HEAP_053) because each thread that scans records its own object.
+/// The object that this thread last began to scan in a semi-space minor, with its tag and size, so that a report of a
+/// bad reference can name what held it. A list cell whose head `evacuateListHeads` evacuates is not recorded. Null
+/// before the first such scan. Each thread that scans has its own.
 thread_local void* g_scan_parent = nullptr;
 thread_local int g_scan_tag = -1;
 thread_local Elm::u32 g_scan_size = 0;
 #endif
 
-// The word that a payload slot never written by its allocation site holds, once `ECO_NURSERY_POISON=1` has
-// filled free to-space with the byte 0xD8 (validate builds).
-//
-// The byte is chosen so that the word is taken for a heap pointer. 0xD8 has bit 2, the `ptr_ind` bit of an
-// `HPointer`, clear, so `evacuate` follows the word and its check recognises it. A byte with bit 2 set, such as
-// 0xDD, would make the word an embedded constant, which `evacuate` skips, and the check would never fire.
+/// What a word that was never written reads as when `ECO_NURSERY_POISON` starts with 1 and free nursery memory has been
+/// filled with the byte 0xD8 (validate builds): free to-space in semi-space mode, and eden in region mode.
+///
+/// The byte is chosen so that the word is taken for a heap pointer: 0xD8 has bit 2, the `ptr_ind` bit of an
+/// `HPointer`, clear. Some code, such as the scan of a list tail, skips embedded constants before it calls
+/// `evacuate`, which makes the check. With a byte that has bit 2 set, such as 0xDD, the check would miss the
+/// unwritten words found there.
 static constexpr uint64_t ECO_POISON_WORD = 0xD8D8D8D8D8D8D8D8ull;
 
-// Returns whether `ECO_NURSERY_POISON` is set to a value starting with `1`. The environment is read on the first
-// call only.
+/// Returns whether `ECO_NURSERY_POISON` is set to a value starting with 1. The environment is read on the first call
+/// only. Any thread may call it.
 bool nursery_poison_enabled() {
     static const bool on =
         []{ const char* e = std::getenv("ECO_NURSERY_POISON");
@@ -85,21 +88,20 @@ NurserySpace::NurserySpace() :
 }
 
 NurserySpace::~NurserySpace() {
-    // Freeing the slot lets another heap claim it and reuse its pages, which stay committed as the slot's retained
-    // commit. Without this, every heap ever created would use up a slot for good.
+    // Freeing the slot lets another heap claim it and reuse its pages, which stay committed. A slot that is not given
+    // back stays taken until the allocator's slot table is rebuilt.
     if (allocator_ && slice_.capacity != 0) {
         allocator_->releaseNurserySlicePair(slice_);
     }
-    releaseRegions();   // the owner must already have run tenureTeardown
+    releaseRegions();  // the owner has already run `tenureTeardown`
 }
 
 void NurserySpace::initializeFromConfig() {
     growth_threshold_ = config_->nursery_growth_threshold;
     gc_threshold_     = config_->nursery_gc_threshold;
 
-    // The per-heap growth ceiling is the smaller of what the allocator's
-    // slice geometry can offer and what this config asks for, so a clamped
-    // slice never RAISES a config's cap.
+    // The smaller of the two, so that the allocator's slice size, which it may have had to reduce, never raises the
+    // config's cap.
     const size_t config_max_per_side =
         (config_->nursery_max_block_count / 2) * config_->alloc_buffer_size;
     const size_t slice_bytes = allocator_->getNurserySliceBytes();
@@ -110,7 +112,6 @@ void NurserySpace::initializeFromConfig() {
     if (initial > growth_ceiling_bytes_) initial = growth_ceiling_bytes_;
 
     if (config_->nursery_regions == 1) {
-        // Region mode (HEAP_069): a slice set instead of the pair.
         initRegions();
         return;
     }
@@ -121,16 +122,15 @@ void NurserySpace::initializeFromConfig() {
     low_base_  = slice_.low_base;
     high_base_ = slice_.high_base;
 
-    // Start with low as from-space.
     from_is_low_ = true;
     updateBounds();
     refreshCapacityCaches();
     bump_.ptr = fromBase();
-    filler_bytes_ = filler_bytes_to_ = 0;   // no survivor prefix yet
+    filler_bytes_ = filler_bytes_to_ = 0;
 #if ENABLE_GC_STATS
-    // Test switches read from the environment once per process, and applied to every nursery: ECO_TEST_PROMO_VIA_CTX=1
-    // sets `test_serial_promo_via_ctx_`, and ECO_TEST_MINOR_ENGINE starting with `P` sets
-    // `test_force_parallel_engine_`.
+    // Test switches read from the environment once per process, and applied to every semi-space nursery:
+    // ECO_TEST_PROMO_VIA_CTX starting with 1 sets `test_serial_promo_via_ctx_`, and ECO_TEST_MINOR_ENGINE starting with
+    // P sets `test_force_parallel_engine_`.
     {
         static const bool via_ctx = [] {
             const char* e = std::getenv("ECO_TEST_PROMO_VIA_CTX");
@@ -168,7 +168,6 @@ void NurserySpace::initialize(ThreadLocalHeap* heap, const HeapConfig* config) {
 void NurserySpace::reset(OldGenSpace &oldgen, const HeapConfig* new_config) {
     (void)oldgen;
 
-    // Release the address space before `initializeFromConfig` acquires it again.
     if (slice_.capacity != 0) {
         allocator_->releaseNurserySlicePair(slice_);
         slice_ = NurserySlicePair{};
@@ -186,7 +185,7 @@ void NurserySpace::reset(OldGenSpace &oldgen, const HeapConfig* new_config) {
 
     root_set.reset();
 
-    // The statistics are kept; `initializeFromConfig` refreshes only `nursery_size_bytes`.
+    // `stats` is kept on purpose; `initializeFromConfig` refreshes only its nursery size.
 }
 
 // ============================================================================
@@ -205,8 +204,7 @@ void* NurserySpace::allocateSlow(size_t size) {
 
     void* result = nullptr;
 
-    // Reaching here means `ptr + size` passed `end`, which `computeAllocEnd` set either where a collection becomes
-    // due or at the extent end. Either way only a collection can make room, so the answer is null.
+    // Nothing is tried here. The caller makes room, by a collection or by raising the limit with `failSoftUnclamp`.
 
 #if ENABLE_GC_STATS
     if (!minor_gc_running_) {
@@ -219,8 +217,8 @@ void* NurserySpace::allocateSlow(size_t size) {
     return result;
 }
 
-// Compared as integers: `end` below `ptr` is legal and means a collection is due, and `end - ptr` taken as a size
-// would wrap round to a huge headroom.
+// Compared as integers, since `end` may be below `ptr`, and `end - ptr` taken as a size would then wrap round to a huge
+// room.
 bool NurserySpace::ensureHeadroom(size_t n) {
     const uintptr_t p = reinterpret_cast<uintptr_t>(bump_.ptr);
     const uintptr_t e = reinterpret_cast<uintptr_t>(bump_.end);
@@ -228,7 +226,7 @@ bool NurserySpace::ensureHeadroom(size_t n) {
 }
 
 void NurserySpace::failSoftUnclamp() {
-    if (rg_) {   // eden may hold the capacity less S_m
+    if (rg_) {  // eden may hold the capacity less S_m
         const size_t room = rg_->S_m < from_capacity_bytes_ ? from_capacity_bytes_ - rg_->S_m : 0;
         bump_.end = rg_->eden_base + room;
         if (bump_.end < bump_.ptr) bump_.end = bump_.ptr;
@@ -258,8 +256,8 @@ void NurserySpace::refreshCapacityCaches() {
     from_capacity_bytes_ = rg_ ? rg_->set.capacity : slice_.capacity;
     threshold_total_bytes_ =
         static_cast<size_t>(static_cast<double>(from_capacity_bytes_) * gc_threshold_);
-    // A minor's survivors can reach the threshold, and eden then gets only the capacity less them, so the
-    // threshold holds back room for the largest nursery object (HEAP_087).
+    // The survivors of a minor can reach the threshold, and eden then gets only the capacity less them, so the
+    // threshold holds back room for the largest object below the large-object threshold.
     if (config_ != nullptr) {
         const size_t reserve = config_->nurseryReserveBytes();
         const size_t limit = from_capacity_bytes_ > reserve ? from_capacity_bytes_ - reserve : 0;
@@ -269,8 +267,8 @@ void NurserySpace::refreshCapacityCaches() {
 
 char* NurserySpace::computeAllocEnd() {
     if (rg_) {
-        // The survivors are counted as `S_m` object bytes. Eden gets what is left of the threshold, or of the
-        // capacity once `S_m` has reached the threshold.
+        // `S_m` is the object bytes of the last fill. Eden gets what is left of the threshold, or of the capacity once
+        // `S_m` has reached the threshold.
         const size_t sm = rg_->S_m;
         if (sm >= threshold_total_bytes_) {
             return rg_->eden_base + (sm < from_capacity_bytes_ ? from_capacity_bytes_ - sm : 0);
@@ -279,8 +277,7 @@ char* NurserySpace::computeAllocEnd() {
     }
     char* base = fromBase();
     char* extent_end = base + from_capacity_bytes_;
-    // Object bytes (HEAP_068): the fillers in the survivor prefix are not counted, so the limit lies
-    // `filler_bytes_` further on.
+    // Object bytes: the fillers in the survivor prefix are not counted, so the limit lies `filler_bytes_` further on.
     size_t already = static_cast<size_t>(bump_.ptr - base) - filler_bytes_;
     if (already >= threshold_total_bytes_) {
         return extent_end;
@@ -317,8 +314,7 @@ bool NurserySpace::scanHasMore() const {
 
 void NurserySpace::checkAndGrow() {
     if (rg_) { regionCheckAndGrow(); return; }
-    // Occupancy in object bytes (HEAP_068): the fillers in to-space are excluded, so growth does not depend on how
-    // many threads copied.
+    // Occupancy in object bytes, without the fillers, so that growth does not depend on how many threads copied.
     const size_t bytes_used = static_cast<size_t>(copy_ptr_ - toBase()) - filler_bytes_to_;
     const size_t total_to_capacity = slice_.capacity;
     if (total_to_capacity == 0) return;
@@ -326,15 +322,15 @@ void NurserySpace::checkAndGrow() {
     const float occupancy =
         static_cast<float>(bytes_used) / static_cast<float>(total_to_capacity);
     if (occupancy <= growth_threshold_) {
-        return;  // No growth needed.
+        return;
     }
 
     if (slice_.capacity >= growth_ceiling_bytes_) {
-        return;  // Already at the configured / geometric ceiling.
+        return;
     }
 
-    // Grow by half, in whole multiples of alloc_buffer_size so that the block counts in the config keep their
-    // meaning, and no further than the ceiling, so that the last step meets it exactly.
+    // In whole multiples of `alloc_buffer_size`, so that the block counts in the config keep their meaning, and no
+    // further than the ceiling, so that the last step meets it exactly.
     const size_t quantum = config_->alloc_buffer_size;
     size_t delta = slice_.capacity / 2;
     delta -= delta % quantum;
@@ -344,7 +340,6 @@ void NurserySpace::checkAndGrow() {
     if (delta == 0) return;
 
     if (!allocator_->growNurserySlicePair(slice_, delta)) {
-        // Commit refused: the capacity is unchanged and both extents stay equal.
         if (Allocator::heapTraceEnabled()) {
             std::fprintf(stderr,
                 "[heap-trace] nursery grow declined: +%zu KB refused "
@@ -354,10 +349,8 @@ void NurserySpace::checkAndGrow() {
         return;
     }
 
-    // Both extents are longer now: re-derive the membership bounds BEFORE
-    // anything can consult them, then the capacity-derived caches. Stale
-    // bounds would make the next minor GC treat objects in the grown region
-    // as non-nursery and skip evacuating them.
+    // The bounds before anything can consult them: with the old ones the next minor would take objects in the new part
+    // for objects outside the nursery and not copy them.
     updateBounds();
     refreshCapacityCaches();
 
@@ -376,25 +369,24 @@ void NurserySpace::checkAndGrow() {
     }
 }
 
-// The order of a semi-space minor: the roots, the drain to a fixed point (see the file comment), growth, the swap of
-// from-space and to-space, and the sweep of large bodies. When `chooseMinorWorkers` returns a thread count, the
-// parallel copier runs the roots and the drain instead; what follows them is shared.
+// A semi-space minor goes through the roots, the drain (see the file comment), growth, the swap of from-space and
+// to-space, and the sweep of large bodies. When `chooseMinorWorkers` returns a thread count, the parallel copier does
+// the roots and the drain instead. What follows them is shared.
 //
-// A promoted object's children are normally old enough to be promoted with it, because Elm values are immutable.
-// Kernel mutation and builders can break this. A release build then copies the young child into to-space, where the
-// drain scans it. A validate build aborts: `in_phase3_` is set while a promoted object is scanned, and `evacuate`
-// rejects a child too young to promote.
+// The children of a promoted object are normally old enough to be promoted with it, because Elm values are immutable.
+// Writes by runtime code can break this. A release build then copies the young child to to-space, and the old object is
+// left with a reference to it that later minors do not see. A validate build aborts: `in_phase3_` is set while a
+// promoted object is scanned, and `evacuate` rejects a child too young to promote.
 void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_roots,
                            MinorGCRecord* rec) {
-    ++minor_seq_;   // counted in both modes (HEAP_076)
-    if (rg_) {   // region mode (HEAP_069)
+    ++minor_seq_;  // counted in both modes
+    if (rg_) {
         minorGCRegion(oldgen, stackmap_roots, rec);
         return;
     }
 #if !ENABLE_GC_PHASE_TIMERS
     (void)rec;
 #endif
-    // Both flags stay set until the large-body sweep at the end is done.
     minor_gc_running_ = true;
     oldgen.setInMinorGC(true);
 
@@ -402,7 +394,6 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
     young_large_scan_.clear();
 
 #if ECO_HEAP_VALIDATE
-    // Used by stale-pointer detection in `debugAssertValidNurseryPointer`.
     in_minor_gc_ = true;
 #endif
 #if ECO_GC_DEBUG
@@ -415,9 +406,8 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
     preEvacuationFromSpaceWalk();
 #endif
 #if P1_CENSUS_COMPILED
-    // The survivor-write census (see its section below): the survivors recorded at the end of the last minor are
-    // hashed again before anything moves.
-    // `onMinorStart` runs the old-generation detector (`P1Census.hpp`).
+    // Before anything moves, the survivors recorded by the last minor are hashed again. `onMinorStart` runs the census
+    // of the old generation.
     if (censusEnabled()) censusCheck(oldgen);
     p1::onMinorStart(oldgen, ++census_minor_seq_);
 #endif
@@ -428,8 +418,7 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
 #endif
 
 #if ENABLE_GC_PHASE_TIMERS
-    // The phase timers read the clock only at phase boundaries, and nothing they measure feeds a collection
-    // decision.
+    // The phase timers read the clock mostly at phase boundaries, and nothing they measure feeds a collection decision.
     const bool T = rec != nullptr;
     uint64_t tp = T ? GCStats::nowSinceProcessStartNs() : 0;
     auto lap = [&]() -> uint64_t {
@@ -459,20 +448,14 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
 #endif
 #endif
 
-    // Reset to-space allocation and the Cheney scan: one contiguous extent,
-    // so both cursors start at its base and the copy limit is its end.
     copy_ptr_ = toBase();
     copy_end_ = toBase() + slice_.capacity;
     scan_ptr_ = toBase();
-    filler_bytes_to_ = 0;   // only the parallel copier writes fillers
+    filler_bytes_to_ = 0;  // only the parallel copier writes fillers
 
-    // Kept across minors: `clear` keeps the capacity, so a minor that promotes many objects does not regrow the
-    // buffer from nothing.
     promoted_buf_.clear();
     std::vector<void*>& promoted_objects = promoted_buf_;
 
-    // The parallel copier (HEAP_067) when `chooseMinorWorkers` returns a thread count; otherwise the serial core
-    // below.
     const unsigned par_n = chooseMinorWorkers(oldgen);
     if (par_n != 0) {
 #if ENABLE_GC_STATS
@@ -482,10 +465,8 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
 #if ENABLE_GC_STATS
         stats.pmin.drain_ns_sum += GCStats::nowSinceProcessStartNs() - tpar0;
 #endif
-    } else {   // ---- the serial core: roots, then the alternating drain ----
+    } else {  // the serial copier: the roots, then the drain
 #if ENABLE_GC_STATS
-    // `test_serial_promo_via_ctx_`: promote through worker 0 of a one-worker promotion context, which must place
-    // every object where `OldGenSpace::allocate` would.
     promo_w0_ = nullptr;
     if (__builtin_expect(test_serial_promo_via_ctx_, 0) && oldgen.config_->old_gen_bitmap_alloc) {
         OldGenSpace::PromoCtx& ctx = oldgen.promoCtx();
@@ -494,7 +475,7 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
     }
 #endif
 
-    // The roots, in this order. Long-lived roots:
+    // Long-lived roots.
 #if ECO_GC_DEBUG
     std::fprintf(stderr, "[gc] phase 1a: %zu long-lived roots\n", root_set.getRoots().size());
 #endif
@@ -505,7 +486,7 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
     if (T) rec->roots_longlived_jit_ns += lap();
 #endif
 
-    // Roots found through the LLVM stack maps:
+    // Roots found through the LLVM stack maps.
 #if ECO_GC_DEBUG
     std::fprintf(stderr, "[gc] phase 1b: %zu stackmap roots\n", stackmap_roots.get().size());
 #endif
@@ -521,7 +502,7 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
     if (T) rec->roots_stackmap_ns = lap();
 #endif
 
-    // Compiled code's globals, which hold raw addresses rather than `HPointer`s:
+    // The globals of compiled code, which hold raw addresses rather than `HPointer`s.
 #if ECO_GC_DEBUG
     std::fprintf(stderr, "[gc] phase 1c: %zu jit roots\n", root_set.getJitRoots().size());
 #endif
@@ -532,7 +513,7 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
     if (T) rec->roots_longlived_jit_ns += lap();
 #endif
 
-    // Ranges of stack slots, of which the mask selects the roots:
+    // Ranges of stack slots, of which the mask selects the roots.
 #if ECO_GC_DEBUG
     std::fprintf(stderr, "[gc] phase 1e: %zu stack root ranges\n", root_set.getStackRootRanges().size());
 #endif
@@ -552,7 +533,6 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
         }
     }
 
-    // Single stack slots:
 #if ECO_GC_DEBUG
     std::fprintf(stderr, "[gc] phase 1e': %zu single stack roots\n", root_set.getSingleRoots().size());
 #endif
@@ -563,13 +543,13 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
     if (T) rec->roots_ranges_ns = lap();
 #endif
 
-    // External root scanners, last:
+    // External root scanners.
 #if ECO_GC_DEBUG
     std::fprintf(stderr, "[gc] phase 1d: %zu external scanners\n", root_set.getExternalRootScanners().size());
 #endif
 #if ENABLE_GC_PHASE_TIMERS
     if (T) {
-        // Same scanners, same order; each timed and its slots counted.
+        // The same scanners in the same order as below, each timed and its slots counted.
         const auto& scanners = root_set.getExternalRootScanners();
         for (size_t i = 0; i < scanners.size(); ++i) {
             uint64_t slots = 0;
@@ -599,11 +579,9 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
     std::fprintf(stderr, "[gc] phase 2: Cheney scan starts\n");
 #endif
 
-    // The drain: to-space, then the promoted queue, then the young large objects that stay young, and round again
-    // while any of them has work.
-    //
-    // `in_phase3_` is set only while a promoted object is scanned. A young child of a to-space copy or of a young
-    // large object is normal, so the check must be off for those.
+    // The drain: to-space, then the promoted queue, then the young large objects that stay young, and round again while
+    // any of them has work. `in_phase3_` is set only while a promoted object is scanned, because a young child of
+    // anything else is normal.
     size_t promoted_idx = 0;
     size_t young_large_idx = 0;
     while (scanHasMore() || promoted_idx < promoted_objects.size() ||
@@ -614,7 +592,7 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
         while (scanHasMore()) {
             void *obj = scan_ptr_;
 #if ECO_HEAP_VALIDATE
-            in_phase3_ = false;   // to-space parent: young children are normal
+            in_phase3_ = false;
 #endif
             scanObject(obj, oldgen, &promoted_objects);
             scan_ptr_ += getObjectSize(obj);
@@ -624,14 +602,14 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
 #endif
         while (promoted_idx < promoted_objects.size()) {
 #if ECO_HEAP_VALIDATE
-            in_phase3_ = true;    // promoted parent: its children must be old enough to promote
+            in_phase3_ = true;
 #endif
             scanObject(promoted_objects[promoted_idx++], oldgen, &promoted_objects);
         }
 #if ENABLE_GC_PHASE_TIMERS
         if (T) rec->drain_promoted_ns += lap();
 #endif
-        // A young parent, scanned in place: its young children are normal.
+        // Scanned where they are.
         while (young_large_idx < young_large_scan_.size()) {
 #if ECO_HEAP_VALIDATE
             in_phase3_ = false;
@@ -650,13 +628,13 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
 #endif
     last_minor_promoted_ = promoted_objects.size();
 
-    }   // ---- end of the serial core ----
+    }  // end of the serial copier
 #if ECO_HEAP_VALIDATE
     in_phase3_ = false;
-    validatePromotedHaveNoYoungChildren(oldgen, promoted_buf_);   // V2
+    validatePromotedHaveNoYoungChildren(oldgen, promoted_buf_);
 #endif
 #if ENABLE_GC_PHASE_TIMERS
-    // Promotion-path old-generation counters for this minor, read at drain exit, after the last promotion.
+    // What promotion cost the old generation in this minor, read after the last promotion.
     if (T) {
         const OldGenSpace::PromoInstr& p1 = oldgen.promoInstr();
         rec->lazy_sweep_calls = p1.sweep.calls - promo0.sweep.calls;
@@ -678,8 +656,9 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
     clearToSpaceFreeRegion();
 
 #if ECO_HEAP_VALIDATE
-    // Reports, without aborting, every boxed field of a to-space copy that still refers to a from-space object
-    // whose header is not a forward word: a reference the minor failed to update.
+    // Reports, without aborting, a boxed field of a to-space copy that still refers to a from-space object whose
+    // header is not a forward word: a reference the minor failed to update. The fields of Task and Process objects
+    // are not checked.
     {
         {
             char* scan = toBase();
@@ -738,7 +717,7 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
                     case Tag_Custom: {
                         Custom* c = static_cast<Custom*>(static_cast<void*>(scan));
                         validateExtKinds(c, "NurserySpace pre-walk");
-                        for (u32 i = 0; i < h->size; i++) {   // tail slots: ext kind words
+                        for (u32 i = 0; i < h->size; i++) {
                             if (Elm::customSlotKind(c, i) == 0)
                                 checkChild(c->values[i].p, "custom", i);
                         }
@@ -754,7 +733,7 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
                         break;
                     }
                     case Tag_Closure: {
-                        // n_values, matching the scan this is verifying.
+                        // Up to `n_values`, as in `scanObject`.
                         Closure* cl = static_cast<Closure*>(static_cast<void*>(scan));
                         for (u32 i = 0; i < cl->n_values; i++) {
                             if (Elm::closureSlotKind(cl, i) == 0)
@@ -816,24 +795,23 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
         }
     }
 
-    // Reports, without aborting, every boxed field of an old-generation object that still refers into from-space.
+    // Reports, without aborting, a boxed field of an old-generation object that still refers into from-space. Array,
+    // Task and Process objects, and young large objects that this minor did not reach, are not checked.
     {
-        // The GC has not yet flipped from_is_low_, so from-space is still the
-        // space we just evacuated FROM.  Objects there are garbage / stale.
+        // The swap has not happened yet, so from-space is still the extent that this minor emptied.
         auto isInCurrentFromSpace = [this](void* p) -> bool {
             return isInFromSpace(p);
         };
 
         auto checkOGChild = [&](HPointer &hp, void* parent, const char* field, int idx) {
             if (hp.ptr_ind != 0 || hp.ptr == 0) return;
-            // A young large object this minor did not reach is dead and is freed by the sweep at the end, so its
+            // A young large object that this minor did not reach is dead and is freed by the sweep at the end, so its
             // stale fields are not a defect.
             if (const auto* m = oldgen.youngLargeMeta(parent); m && m->color != minor_color_)
                 return;
             void* child = Allocator::fromPointerRaw(hp);
             if (!child) return;
             if (!isInCurrentFromSpace(child)) return;
-            // child still points into old from-space — dangling old→nursery pointer
             uint64_t raw = 0;
             memcpy(&raw, &hp, sizeof(raw));
             std::fprintf(stderr,
@@ -853,9 +831,9 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
             const BlockInfo& blk = oldgen.blocks_.info(blk_id);
             char* scan = blk.start;
             char* end  = blk.end_of_objects;
-            // Which cells hold objects. A raw LOS block holds header-less bodies and no references, so it is
-            // skipped. In bitmap mode, and in an object LOS block, only the cells whose bit is set hold objects
-            // (HEAP_024, HEAP_056): a dead cell keeps a stale header and a gap may have none.
+            // Which cells hold objects. A raw block of the large-object space holds bodies with no header and no
+            // references, so it is skipped. In bitmap mode, and in an object block of that space, only the cells whose
+            // bit is set hold objects: a dead cell keeps a stale header and a gap may have none.
             if (blk.los & kLosRaw) continue;
             const bool bitmap_walk =
                 (oldgen.config_->old_gen_bitmap_alloc || blk.los != 0) && !blk.is_large;
@@ -884,13 +862,13 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
                 }
                 size_t obj_size = getObjectSize(scan);
                 if (obj_size == 0) {
-                    // Never a real object; step by 8 rather than loop for ever.
+                    // Never a real object. Stepping by 8 avoids looping for ever.
                     scan += 8;
                     continue;
                 }
                 switch (h->tag) {
                     case Tag_Closure: {
-                        // n_values, matching the scan this is verifying.
+                        // Up to `n_values`, as in `scanObject`.
                         Closure* cl = static_cast<Closure*>(static_cast<void*>(scan));
                         for (u32 i = 0; i < cl->n_values; i++) {
                             if (Elm::closureSlotKind(cl, i) == 0)
@@ -913,7 +891,7 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
                     }
                     case Tag_Custom: {
                         Custom* c = static_cast<Custom*>(static_cast<void*>(scan));
-                        for (u32 i = 0; i < h->size; i++) {   // tail slots: ext kind words
+                        for (u32 i = 0; i < h->size; i++) {
                             if (Elm::customSlotKind(c, i) == 0)
                                 checkOGChild(c->values[i].p, scan, "custom", i);
                         }
@@ -991,34 +969,29 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
 
 #if ECO_HEAP_VALIDATE
 
-    // Paired with the assignment at the start of minorGC.
     in_minor_gc_ = false;
 
-    // Done before the swap, while `fromBase` is still the space just emptied.
+    // Before the swap, while from-space is still the extent just emptied.
     poisonOldFromSpaceUsedRegion();
 #endif
 
-    // Swap from-space and to-space.
     from_is_low_ = !from_is_low_;
 
-    // The caches derive from the from-space capacity, which `checkAndGrow` may just have changed.
+    // After the swap and after `checkAndGrow`, which may have changed the capacity they come from.
     refreshCapacityCaches();
 
-    // Resume allocation immediately after the survivors: the old to-space
-    // (now from-space) holds them as one contiguous prefix (objects and, after
-    // a parallel minor, Tag_Free fillers: HEAP_068).
     filler_bytes_ = filler_bytes_to_;
     bump_.ptr = copy_ptr_;
     bump_.end = computeAllocEnd();
-    survivor_end_ = bump_.ptr;   // checked by forEachSurvivor (IM7)
+    survivor_end_ = bump_.ptr;
 
     assert(bump_.ptr >= fromBase() && bump_.ptr <= bump_.end &&
            bump_.end <= fromBase() + from_capacity_bytes_ &&
            "post-swap bump state must lie inside the from-space extent");
 
 #if P1_CENSUS_COMPILED
-    // Detector N records this minor's survivors; the old-generation detector samples its promotions, whose contents
-    // are now final.
+    // The census of survivors records them, and that of the old generation samples the promotions, whose contents are
+    // now final.
     if (censusEnabled()) censusRecord(oldgen);
     p1::recordPromoted(&oldgen, promoted_buf_);
 #endif
@@ -1043,19 +1016,18 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
     }
 #endif
 
-    // The recorded pause includes promotion allocation, which is not timed separately.
     GC_STATS_MINOR_RECORD_GC_END(stats, elapsed_ns, bytes_freed);
 #endif
 
-    // Frees the large bodies whose headers this minor did not reach; `OldGenSpace::sweepNurseryLargeBodies` decides
-    // when to defer. It runs after the statistics' pause timer has stopped, so their minor pause excludes it; the
-    // phase timers record it separately.
+    // Frees large bodies and young large objects that this minor did not reach, or defers that, as
+    // `sweepNurseryLargeBodies` decides. The timer of the minor pause has already stopped, so the statistics leave this
+    // out, and the phase timers record it separately.
 #if ENABLE_GC_PHASE_TIMERS
     const uint64_t t_lb = T ? GCStats::nowSinceProcessStartNs() : 0;
 #endif
     oldgen.sweepNurseryLargeBodies(minor_color_);
 #if ECO_HEAP_VALIDATE
-    validateYoungLarge(oldgen);   // V1
+    validateYoungLarge(oldgen);
 #endif
 #if ENABLE_GC_PHASE_TIMERS
     if (T) {
@@ -1070,11 +1042,9 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
     }
 #endif
 
-    // Cleared only now, after the large-body sweep, which is part of the minor.
     minor_gc_running_ = false;
     oldgen.setInMinorGC(false);
 #if ECO_HEAP_VALIDATE
-    // Old-generation metadata validators (HEAP_048 to HEAP_052).
     oldgen.validateEveryNthMinor();
 #endif
 }
@@ -1084,8 +1054,8 @@ void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_ro
 // ============================================================================
 
 #if ECO_HEAP_VALIDATE
-// Asserts that `dst`, a minor's copy of an object whose header was `src`, kept every header field a copy must not
-// change. A copy is a `memcpy`, after which a copier may edit only `age` and `color`; those two are not compared.
+/// Asserts that `dst`, the header of a minor's copy of an object whose header was `src`, has every field that a copy
+/// must keep. A copier may change only `age` and `color`, and those are not compared.
 static inline void assertHeaderPreservedAcrossCopy(const Header &src, const Header *dst) {
     assert(dst->tag == src.tag && dst->pin == src.pin &&
            dst->unboxed == src.unboxed && dst->refcount == src.refcount &&
@@ -1096,8 +1066,7 @@ static inline void assertHeaderPreservedAcrossCopy(const Header &src, const Head
 
 void NurserySpace::evacuate(HPointer &ptr, OldGenSpace &oldgen, std::vector<void*> *promoted_objects) {
 #if ECO_HEAP_VALIDATE
-    // This boxed slot still holds the poison of free to-space, so the allocation site that made its parent never
-    // wrote it.
+    // The slot still holds the poison of free memory, so the code that allocated its parent never wrote it.
     if (nursery_poison_enabled()) {
         uint64_t raw_slot;
         memcpy(&raw_slot, &ptr, sizeof(raw_slot));
@@ -1112,8 +1081,8 @@ void NurserySpace::evacuate(HPointer &ptr, OldGenSpace &oldgen, std::vector<void
                     g_scan_parent, g_scan_tag, (unsigned)g_scan_size);
             }
             std::fflush(stderr);
-            // ECO_POISON_NONFATAL=1 reports every such slot, sets it to null and carries on, so that one run lists
-            // every parent left with an unwritten slot. The program's results are then meaningless.
+            // With ECO_POISON_NONFATAL starting with 1, every such slot is reported and set to null and the run goes
+            // on, so that one run lists every parent with an unwritten slot. The program's results then mean nothing.
             static const bool nonfatal =
                 []{ const char* e = std::getenv("ECO_POISON_NONFATAL");
                     return e != nullptr && e[0] == '1'; }();
@@ -1131,9 +1100,9 @@ void NurserySpace::evacuate(HPointer &ptr, OldGenSpace &oldgen, std::vector<void
 #endif
     // Boxed, non-null slots are the common case, so both early returns are marked unlikely.
     if (__builtin_expect(ptr.ptr_ind != 0, 0))
-        return;  // It's a constant.
+        return;
     if (__builtin_expect(ptr.ptr == 0, 0))
-        return;  // Null.
+        return;
 
     void *obj = Allocator::fromPointerRaw(ptr);
     if (!obj)
@@ -1145,8 +1114,8 @@ void NurserySpace::evacuate(HPointer &ptr, OldGenSpace &oldgen, std::vector<void
     }
 #endif
 
-    // An address outside the heap is legal: a permanent-space object (HEAP_036) is never collected and needs no
-    // evacuation. Validate builds abort on an address outside both.
+    // An address outside the heap is legal: a permanent-space object is never collected or moved. Validate builds abort
+    // on an address outside both.
     char *heap_base = heap_base_;
     if (static_cast<char*>(obj) < heap_base ||
         static_cast<char*>(obj) >= heap_base + heap_reserved_) {
@@ -1162,11 +1131,9 @@ void NurserySpace::evacuate(HPointer &ptr, OldGenSpace &oldgen, std::vector<void
     }
 
     // The from-space test comes before the header load. It is arithmetic on an address already held, while the load
-    // touches another object, and most references do not point into from-space. Skipping the load for them loses
-    // nothing, because the semi-space copiers write forward words only over from-space objects.
+    // touches another object, and the branch hint expects most references to point elsewhere. Skipping the load for
+    // them loses nothing, because the semi-space copiers write forward words only over from-space objects.
     if (__builtin_expect(!isInFromSpace(obj), 1)) {
-        // A young large object is outside from-space but young: it is reached in place and the reference stays.
-        // `mayBeYoungLarge` is a range test.
         if (__builtin_expect(oldgen.mayBeYoungLarge(obj), 0))
             (void)reachYoungLarge(obj, oldgen, promoted_objects);
         return;
@@ -1207,7 +1174,6 @@ void NurserySpace::evacuate(HPointer &ptr, OldGenSpace &oldgen, std::vector<void
 #endif
     assert(hdr->tag <= Tag_Forward && "Invalid tag value!");
     if (hdr->tag == Tag_Forward) {
-        // Follow forward pointer and update ptr.
         Forward *fwd = static_cast<Forward *>(obj);
         char* tgt = decodeForwardPtr(fwd->header.forward_ptr, heap_base);
 #if ECO_HEAP_VALIDATE
@@ -1226,7 +1192,7 @@ void NurserySpace::evacuate(HPointer &ptr, OldGenSpace &oldgen, std::vector<void
             }
         }
 #endif
-        ptr = retarget(ptr, tgt);   // keeps a tagged word's bits 43-52 (HEAP_086)
+        ptr = retarget(ptr, tgt);   // keeps the constructor tag in bits 43-52
         return;
     }
 
@@ -1240,8 +1206,8 @@ void NurserySpace::evacuate(HPointer &ptr, OldGenSpace &oldgen, std::vector<void
 #endif
     void *new_obj = nullptr;
 
-    // A builder is never promoted, so that kernel writes into it never make an old object refer to a young one
-    // (HEAP_BUILDER_001/002). `pin` forbids moving an object, `builder` forbids promoting it.
+    // A builder is never promoted, so that writes into it by runtime code never make an old object refer to a young
+    // one. `shouldPromote` also refuses a pinned object, but no object in the nursery's own memory is pinned.
     if (shouldPromote(hdr)) {
         new_obj = promoteAllocate(oldgen, size);
         assert(new_obj && "Failed to allocate in old gen during promotion");
@@ -1250,16 +1216,14 @@ void NurserySpace::evacuate(HPointer &ptr, OldGenSpace &oldgen, std::vector<void
 
         Header *new_hdr = getHeader(new_obj);
         new_hdr->age = 0;
-        // The source's colour should already be white; it is reset anyway so that the copy does not depend on
-        // that.
+        // The source should be white already. Setting it means the copy does not depend on that.
         new_hdr->color = static_cast<u32>(Color::White);
         ctorCensusPromoted(*new_hdr);
 #if ECO_HEAP_VALIDATE
         assertHeaderPreservedAcrossCopy(srcHdr, new_hdr);
 #endif
 
-        // Split-header forms transfer body ownership from nursery_owned to
-        // major-GC-managed on promotion (HEAP_026).
+        // The body of a large String or Bytes is from now on kept or freed by major collections.
         if (new_hdr->tag == Tag_LargeStringHeader) {
             LargeStringHeader* h = static_cast<LargeStringHeader*>(new_obj);
             oldgen.promoteLargeHeader(h->body);
@@ -1275,7 +1239,6 @@ void NurserySpace::evacuate(HPointer &ptr, OldGenSpace &oldgen, std::vector<void
         GC_STATS_MINOR_INC_PROMOTED(stats, new_hdr->tag, size, new_hdr->size);
     }
 
-    // Copy to to_space if not promoted.
     if (!new_obj) {
 #if ECO_HEAP_VALIDATE
         // `in_phase3_`: the parent is a promoted object, and its child is too young to promote.
@@ -1305,9 +1268,7 @@ void NurserySpace::evacuate(HPointer &ptr, OldGenSpace &oldgen, std::vector<void
             void *bt[40];
             int n = backtrace(bt, 40);
             backtrace_symbols_fd(bt, n, fileno(stderr));
-            // A builder bit reaching this point means a kernel published a
-            // builder object into a parent that was already old enough to
-            // promote — HEAP_BUILDER_003 was violated.
+            // A builder here means that the promoted parent refers to an object that is still marked as being filled.
             assert(!hdr->builder && "Elm invariant: builder object reached as child of promoted parent (HEAP_BUILDER_003)");
             assert(false && "Elm invariant: child of promoted object has age < promotion_age");
         }
@@ -1318,12 +1279,10 @@ void NurserySpace::evacuate(HPointer &ptr, OldGenSpace &oldgen, std::vector<void
         std::memcpy(new_obj, obj, size);
 
         Header *new_hdr = getHeader(new_obj);
-        // HEAP_BUILDER_002: a builder keeps age 0. Once its builder bit is cleared it ages like a fresh
-        // allocation.
+        // A builder keeps age 0. Once its builder bit is cleared it ages like a new object.
         if (!new_hdr->builder) {
             new_hdr->age++;
         }
-        // Defensive (see promotion path above).
         new_hdr->color = static_cast<u32>(Color::White);
 #if ECO_HEAP_VALIDATE
         assert(!(new_hdr->builder && new_hdr->age != 0) &&
@@ -1340,26 +1299,22 @@ void NurserySpace::evacuate(HPointer &ptr, OldGenSpace &oldgen, std::vector<void
     fwd->header.forward_ptr = encodeForwardPtr(new_obj, heap_base);
     fwd->header.unused = 0;
 
-    ptr = retarget(ptr, new_obj);   // keeps a tagged word's bits 43-52 (HEAP_086)
+    ptr = retarget(ptr, new_obj);   // keeps the constructor tag in bits 43-52
 }
 
 
 void NurserySpace::evacuateJitPtr(uint64_t &ptr, OldGenSpace &oldgen, std::vector<void*> *promoted_objects) {
-    // Skip embedded constants (ptr_ind set) and null; only real pointers are evacuated.
     if (isConstantBits(ptr) || ptr == 0) {
         return;
     }
 
-    // An address outside the heap is left as it is. Unlike `evacuate`, validate builds do not check it. A tagged
-    // word (HEAP_086) is decoded to its address first, and its tag is kept on the word written back.
+    // An address outside the heap is left as it is; unlike in `evacuate`, validate builds do not check it. A tagged
+    // word is decoded to its address for the test, and `evacuate` keeps its tag.
     char *p = static_cast<char*>(hpToAddr(hpFromBits(ptr)));
     if (p < heap_base_ || p >= heap_base_ + heap_reserved_) {
         return;
     }
 
-    // Everything else is `evacuate`'s, through an `HPointer`, as the parallel and region minors do: a promotion
-    // then transfers a large String or Bytes body to the old generation (`promoteLargeHeader`, HEAP_026) and resets
-    // the copy's colour, which a copy of its own here once skipped.
     HPointer hp = hpFromBits(ptr);
     evacuate(hp, oldgen, promoted_objects);
     ptr = hpBits(hp);
@@ -1368,7 +1323,6 @@ void NurserySpace::evacuateJitPtr(uint64_t &ptr, OldGenSpace &oldgen, std::vecto
 void NurserySpace::evacuateValueSlot(uint64_t &encoded, OldGenSpace &oldgen,
                                      std::vector<void*> *promoted_objects) {
     HPointer &hp = reinterpret_cast<HPointer&>(encoded);
-    // An embedded constant (`ptr_ind` set) is not a heap object.
     if (hp.ptr_ind != 0) {
         return;
     }
@@ -1376,10 +1330,9 @@ void NurserySpace::evacuateValueSlot(uint64_t &encoded, OldGenSpace &oldgen,
 }
 
 #if ECO_HEAP_VALIDATE
-// Would check that a slot whose kind says unboxed does not hold a word that decodes to an object in the allocated
-// part of from-space, which would mean the kind is wrong and the reference would not be updated. It is disabled and
-// returns at once: an Int field's value can decode to such an address by chance, and filtering on the target's tag
-// does not remove all of those false reports. `validateBitmapSlotKindStrict` is the check it would run.
+/// Does nothing: the check it stands for is disabled. That check, `validateBitmapSlotKindStrict`, looks for a slot
+/// whose kind says unboxed although it holds a reference, which the minor would then not update. An Int can equal such
+/// a reference by chance, and testing the target's tag does not remove all of those false reports.
 static inline void validateBitmapSlotKind(NurserySpace* /*self*/,
                                           char* /*heap_base*/,
                                           uintptr_t /*heap_reserved*/,
@@ -1389,11 +1342,12 @@ static inline void validateBitmapSlotKind(NurserySpace* /*self*/,
                                           uint32_t /*parent_tag*/,
                                           const char* /*container*/,
                                           uint32_t /*idx*/) {
-    return;  // disabled — see comment above
+    return;
 }
 
-// Aborts with a report if `slot`, field `idx` of `parent`, is unboxed but decodes to what looks like an object in the
-// allocated part of from-space. Not called; `validateBitmapSlotKind` describes why.
+/// Aborts with a report if `slot`, field `idx` of `parent`, is unboxed but decodes to what looks like an object in the
+/// allocated part of from-space. `container` names the type of `parent` in the report. Not called, for the reason given
+/// at `validateBitmapSlotKind`.
 [[maybe_unused]] static inline void validateBitmapSlotKindStrict(
     NurserySpace* self,
     char* heap_base,
@@ -1411,10 +1365,10 @@ static inline void validateBitmapSlotKind(NurserySpace* /*self*/,
     if (tgt < heap_base || tgt >= heap_base + heap_reserved) return;
     if (!self->isInFromSpaceAllocatedRegion(tgt)) return;
 
-    // Primitive boxes (Int, Float, Char) are dense in the nursery, so an Int field can land on one by chance and
-    // those targets are ignored. Other tags have layouts a random Int is much less likely to hit.
+    // A target that looks like a boxed Int, Float or Char is ignored, which avoids some of the false reports from an
+    // Int that equals an address by chance.
     Header* tgt_hdr = getHeader(tgt);
-    if (tgt_hdr->tag <= Tag_Char) return;          // primitive coincidence
+    if (tgt_hdr->tag <= Tag_Char) return;
     if (tgt_hdr->tag > Tag_Forward) return;
     if (tgt_hdr->size == 0) return;
     if (tgt_hdr->size > 0x10000) return;
@@ -1438,13 +1392,12 @@ bool NurserySpace::reachYoungLarge(void* obj, OldGenSpace& oldgen,
 #if ENABLE_GC_STATS
     stats.lp.ylos_reach_calls++;
 #endif
-    if (m->color == minor_color_) return true;   // already reached this minor
+    if (m->color == minor_color_) return true;
     m->color = minor_color_;
     Header* h = getHeader(obj);
-    // shouldPromote minus pin: YLOS objects are pinned (never moved) but age.
+    // `shouldPromote` without the test of `pin`: these objects are always pinned, but they age.
     if (!h->builder && h->age >= promotion_age_) {
-        oldgen.promoteYoungLarge(obj);   // invalidates m
-        // Scanned as a promoted parent, or as a young one when the caller passes no promotion queue.
+        oldgen.promoteYoungLarge(obj);  // `m` is now an old object's entry
         (promoted_objects ? *promoted_objects : young_large_scan_).push_back(obj);
         return true;
     }
@@ -1485,7 +1438,7 @@ void NurserySpace::validateYoungLarge(OldGenSpace& oldgen) const {
 void NurserySpace::validatePromotedHaveNoYoungChildren(
         OldGenSpace& oldgen, const std::vector<void*>& promoted) const {
     for (void* parent : promoted) {
-        validateCanonicalKinds(parent, "serial minor (promoted)");   // G1
+        validateCanonicalKinds(parent, "serial minor (promoted)");
         visitHeapChildren(parent, [&](HPointer& hp) {
             if (hp.ptr_ind != 0 || hp.ptr == 0) return;
             void* child = Allocator::fromPointerRaw(hp);
@@ -1513,8 +1466,6 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
     uintptr_t hres = Allocator::instance().getHeapReserved();
 #endif
     switch (hdr->tag) {
-        // Objects with several fields: each boxed field is evacuated in turn, so siblings are copied next to each
-        // other.
 
         case Tag_Tuple2: {
             Tuple2 *t = static_cast<Tuple2 *>(obj);
@@ -1544,7 +1495,7 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
             break;
         }
         case Tag_Custom: {
-            // Header-bitmap slots, then the tail (ext kind words, HEAP_019).
+            // The slots whose kind is in the header bitmap, then those whose kind is in the words at the tail.
             Custom *c = static_cast<Custom *>(obj);
 #if ECO_HEAP_VALIDATE
             validateExtKinds(obj, "NurserySpace::scanObject");
@@ -1585,11 +1536,10 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
             break;
         }
         case Tag_Closure: {
-            // Only the applied slots, below `n_values`, are traced. `hdr->size` also counts the unapplied capacity
-            // and the extension kind words at the tail (HEAP_078), and the slots from `n_values` up may never have
-            // been written. This relies on every writer of a closure keeping the slots below `n_values` written at
-            // every safepoint (HEAP_034): too low a count loses a live capture, too high traces an unwritten slot.
-            // `eco_store_field` and its variants assert rather than write into a closure.
+            // Only the applied slots, below `n_values`, are traced. `hdr->size` also counts the capacity not yet
+            // applied and the kind words at the tail, and the slots from `n_values` up may never have been written.
+            // This relies on every writer of a closure having written the slots below `n_values` whenever a collection
+            // can run. A count too low loses a live capture, and one too high traces an unwritten slot.
             Closure *cl = static_cast<Closure *>(obj);
 #if ECO_HEAP_VALIDATE
             if (!Elm::closureWellFormed(cl)) {
@@ -1608,7 +1558,6 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
 #endif
 #if ECO_GC_DEBUG
                 if (!is_boxed) {
-                    // Warn if a "unboxed" slot has a value that looks like a nursery HPointer
                     uint64_t raw; memcpy(&raw, &cl->values[i], sizeof(raw));
                     HPointer hp; memcpy(&hp, &raw, sizeof(hp));
                     if (hp.ptr_ind == 0 && hp.ptr != 0 && raw == 0x20039995ULL)
@@ -1627,8 +1576,8 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
             break;
         }
 
-        // Lists. With `use_hybrid_dfs_` the tail spine is copied cell after cell (`evacuateListSpine`), so the copy
-        // of a list is contiguous, and the heads after (`evacuateListHeads`).
+        // Lists. With `use_hybrid_dfs_` the tail spine is copied cell after cell (`evacuateListSpine`) and the heads
+        // after (`evacuateListHeads`), so that the cells one pass copies to to-space lie next to each other.
 
         case Tag_Cons: {
             Cons *c = static_cast<Cons *>(obj);
@@ -1639,10 +1588,8 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
 
             if (use_hybrid_dfs_) {
 
-                // First evacuate this cell's head
                 evacuateUnboxable(c->head, head_boxed, oldgen, promoted_objects);
 
-                // Then copy the tail spine if it's in from-space
                 if (c->tail.ptr_ind == 0) {
                     void* tail_obj = Allocator::fromPointerRaw(c->tail);
                     if (tail_obj && isInFromSpace(tail_obj)) {
@@ -1657,9 +1604,7 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
                         evacuate(c->tail, oldgen, promoted_objects);
                     }
                 }
-                // A constant tail (Nil) needs nothing.
             } else {
-                // Standard BFS: evacuate head and tail normally
                 evacuateUnboxable(c->head, head_boxed, oldgen, promoted_objects);
                 evacuate(c->tail, oldgen, promoted_objects);
             }
@@ -1687,8 +1632,7 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
 
         case Tag_Task: {
             Task *t = static_cast<Task *>(obj);
-            // Skip t->value when it carries an unboxed primitive (slot 0 of
-            // header.unboxed != 0); only the boxed-payload case has a child.
+            // The value may be a raw Int, Float or Char.
             if ((t->header.unboxed & 0x3) == 0) {
                 evacuate(t->value.p, oldgen, promoted_objects);
             }
@@ -1710,9 +1654,8 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
             ElmArray *arr = static_cast<ElmArray *>(obj);
             bool is_boxed = (arr->header.unboxed & 0x3) == 0;
 #if ECO_HEAP_VALIDATE
-            // An array whose kind says unboxed but whose elements decode to plausible objects in the allocated part
-            // of from-space has the wrong kind, and those references would not be updated. Aborts naming the
-            // array.
+            // As `validateBitmapSlotKindStrict` does for a field, aborts at an array whose kind says unboxed although
+            // an element decodes to what looks like an object in the allocated part of from-space.
             if (!is_boxed) {
                 char* hbase = Allocator::instance().getHeapBase();
                 uintptr_t hres = Allocator::instance().getHeapReserved();
@@ -1722,7 +1665,6 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
                     char* tgt = static_cast<char*>(hpToAddr(hp));
                     if (tgt < hbase || tgt >= hbase + hres) continue;
                     if (!isInFromSpaceAllocatedRegion(tgt)) continue;
-                    // Target-header sanity check (see validateBitmapSlotKind).
                     Header* tgt_hdr = getHeader(tgt);
                     if (tgt_hdr->tag <= Tag_Char) continue;
                     if (tgt_hdr->tag > Tag_Forward) continue;
@@ -1753,7 +1695,6 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
         }
 
         case Tag_StringUtf8View: {
-            // Same shape as Tag_StringSlice: the only boxed field is `base`.
             ElmStringUtf8View *v = static_cast<ElmStringUtf8View *>(obj);
             evacuate(v->base, oldgen, promoted_objects);
             break;
@@ -1766,7 +1707,6 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
         }
 
         case Tag_Hashed: {
-            // A raw Int, Float or Char value (kind 1 to 3, HEAP_089) is not a pointer.
             ElmHashed *hd = static_cast<ElmHashed *>(obj);
             if (hashedValueKind(hd) == 0) evacuate(hd->value.p, oldgen, promoted_objects);
             break;
@@ -1780,9 +1720,7 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
         }
 
         case Tag_LargeStringHeader: {
-            // Body lives in old gen and is never copied. Record that the
-            // header is still live for this minor cycle, then return without
-            // touching the body HPointer (it stays as-is).
+            // The body is in the old generation and does not move, so there is nothing to evacuate.
             LargeStringHeader *h = static_cast<LargeStringHeader *>(obj);
             oldgen.markLargeBodySeen(h->body, minor_color_);
             break;
@@ -1794,20 +1732,18 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
             break;
         }
 
-        // Tag_ByteBuffer: No pointers to scan (raw bytes only).
-        // Tag_Tensor: No pointers to scan (dims and elements only, HEAP_099).
-        // Tag_FieldGroup: No pointers to scan (field IDs only).
-        // Tag_Int, Tag_Float, Tag_Char, Tag_String: No children.
+        // The other tags have no children: Int, Float, Char, String, the UTF-8 leaf String, ByteBuffer, Tensor
+        // (dimensions and elements only) and FieldGroup (field ids only).
         default:
             break;
     }
 #if ECO_HEAP_VALIDATE
-    validateCanonicalKinds(obj, "serial minor (scanned copy)");   // G1: its slots are current now
+    validateCanonicalKinds(obj, "serial minor (scanned copy)");   // its slots are up to date only now
 #endif
 }
 
 // ============================================================================
-// List Locality Optimization - Two-Pass Spine Copying
+// Two-pass list copying
 // ============================================================================
 
 void* NurserySpace::evacuateListSpine(HPointer &ptr, OldGenSpace &oldgen,
@@ -1816,7 +1752,7 @@ void* NurserySpace::evacuateListSpine(HPointer &ptr, OldGenSpace &oldgen,
     needs_head_pass = false;
 
     if (ptr.ptr_ind != 0) {
-        return nullptr;  // Nil or other constant - nothing to copy
+        return nullptr;
     }
 
     void* first_copied = nullptr;
@@ -1830,28 +1766,24 @@ void* NurserySpace::evacuateListSpine(HPointer &ptr, OldGenSpace &oldgen,
 
         Header* hdr = getHeader(obj);
 
-        // Already forwarded? Update pointer and stop - rest of list already copied
+        // Already copied. The scan of that copy deals with the rest of the list.
         if (hdr->tag == Tag_Forward) {
             Forward* fwd = static_cast<Forward*>(obj);
             HPointer forwarded = retarget(current, decodeForwardPtr(fwd->header.forward_ptr, heap_base));
 
             if (prev_copied) {
-                // Link previous copied cell to the forwarded location
                 Cons* prev_cons = static_cast<Cons*>(prev_copied);
                 prev_cons->tail = forwarded;
             } else {
-                // First cell was already forwarded
                 ptr = forwarded;
             }
             break;
         }
 
-        // Not in from-space? Stop spine copying
         if (!isInFromSpace(obj)) {
             break;
         }
 
-        // Not a Cons? Delegate to regular evacuate and stop
         if (hdr->tag != Tag_Cons) {
             if (prev_copied) {
                 Cons* prev_cons = static_cast<Cons*>(prev_copied);
@@ -1864,32 +1796,27 @@ void* NurserySpace::evacuateListSpine(HPointer &ptr, OldGenSpace &oldgen,
 
         Cons* cons = static_cast<Cons*>(obj);
 
-        // Check if head needs evacuation (boxed pointer, not a constant)
         bool head_is_boxed = Elm::tupleFieldKind(hdr->unboxed, 0) == 0;
         if (head_is_boxed && cons->head.p.ptr_ind == 0) {
             needs_head_pass = true;
         }
 
-        // Save tail before we overwrite the object with forwarding pointer
+        // Read before the forward word replaces the header of the cell.
         HPointer next_tail = cons->tail;
 
-        // Copy this Cons cell (may go to old gen if aged)
         size_t size = sizeof(Cons);
 #if ECO_HEAP_VALIDATE
         const Header srcHdr = *hdr;
 #endif
         void* new_obj = nullptr;
 
-        // HEAP_BUILDER_001/002: pin and builder are respected as for any object.
         if (shouldPromote(hdr)) {
-            // Promote to old gen
             new_obj = promoteAllocate(oldgen, size);
             assert(new_obj && "Failed to allocate in old gen during list spine copy");
             std::memcpy(new_obj, obj, size);
 
             Header* new_hdr = getHeader(new_obj);
             new_hdr->age = 0;
-            // As in `evacuate`: the copy does not depend on the source being white.
             new_hdr->color = static_cast<u32>(Color::White);
 #if ECO_HEAP_VALIDATE
             assertHeaderPreservedAcrossCopy(srcHdr, new_hdr);
@@ -1900,7 +1827,6 @@ void* NurserySpace::evacuateListSpine(HPointer &ptr, OldGenSpace &oldgen,
             }
             GC_STATS_MINOR_INC_PROMOTED(stats, new_hdr->tag, size, new_hdr->size);
         } else {
-            // Copy to to-space
             new_obj = copyToSpace(size);
             assert(new_obj && "Failed to copy Cons to to-space during spine copy");
             std::memcpy(new_obj, obj, size);
@@ -1916,18 +1842,15 @@ void* NurserySpace::evacuateListSpine(HPointer &ptr, OldGenSpace &oldgen,
             GC_STATS_MINOR_INC_SURVIVORS(stats, new_hdr->tag, size, new_hdr->size);
         }
 
-        // Leave forwarding pointer at original location
         Forward* fwd = static_cast<Forward*>(obj);
         fwd->header.tag = Tag_Forward;
         fwd->header.forward_ptr = encodeForwardPtr(new_obj, heap_base);
         fwd->header.unused = 0;
 
-        // Link previous cell to this new cell
         if (prev_copied) {
             Cons* prev_cons = static_cast<Cons*>(prev_copied);
             prev_cons->tail = retarget(current, new_obj);
         } else {
-            // This is the first cell - update the original pointer
             first_copied = new_obj;
             ptr = retarget(ptr, new_obj);
         }
@@ -1936,10 +1859,9 @@ void* NurserySpace::evacuateListSpine(HPointer &ptr, OldGenSpace &oldgen,
         current = next_tail;
     }
 
-    // Handle Nil terminator or end of list - update last cell's tail
     if (prev_copied && current.ptr_ind != 0) {
         Cons* prev_cons = static_cast<Cons*>(prev_copied);
-        prev_cons->tail = current;  // Keep the Nil constant
+        prev_cons->tail = current;
     }
 
     return first_copied;
@@ -1952,30 +1874,26 @@ void NurserySpace::evacuateListHeads(void* first_cons, OldGenSpace &oldgen,
     void* current = first_cons;
 
     while (current) {
-        // Stop at anything that is not a list cell.
         Header* hdr = getHeader(current);
         if (hdr->tag != Tag_Cons) break;
 
         Cons* cons = static_cast<Cons*>(current);
 
-        // Evacuate head if it's boxed
         bool head_is_boxed = Elm::tupleFieldKind(hdr->unboxed, 0) == 0;
         if (head_is_boxed) {
             evacuate(cons->head.p, oldgen, promoted_objects);
         }
 #if ECO_HEAP_VALIDATE
-        validateCanonicalKinds(current, "serial minor (list spine)");   // G1
+        validateCanonicalKinds(current, "serial minor (list spine)");
 #endif
 
-        // Move to next cell in spine
         if (cons->tail.ptr_ind != 0) {
-            break;  // Reached Nil or other constant
+            break;
         }
 
         void* next = Allocator::fromPointerRaw(cons->tail);
 
-        // Stop if we've left the contiguous region we just copied
-        // (tail might point to something copied earlier or in old gen)
+        // A tail that does not lead to to-space or the old generation leads to nothing that `evacuateListSpine` copied.
         if (!next || (!isInToSpace(next) && !oldgen.contains(next))) {
             break;
         }
@@ -1989,16 +1907,13 @@ void NurserySpace::evacuateListHeads(void* first_cons, OldGenSpace &oldgen,
 // ============================================================================
 
 void NurserySpace::clearToSpaceFreeRegion() {
-    // Off by default, because allocation sites are expected to write every word of what they allocate.
-    // ECO_NURSERY_BULK_CLEAR=1 turns the clear on.
+    // Off by default, because the code that allocates is expected to write every word. `ECO_NURSERY_POISON` checks that
+    // it does.
     static const bool bulk_clear =
         []{ const char* e = std::getenv("ECO_NURSERY_BULK_CLEAR");
             return e != nullptr && e[0] == '1'; }();
 
 #if ECO_HEAP_VALIDATE
-    // ECO_NURSERY_POISON=1 checks that expectation: the free part is filled with 0xD8 instead of zero, so a word an
-    // allocation site leaves unwritten reads back as `ECO_POISON_WORD`, and `evacuate` aborts naming the parent. It
-    // costs a fill of free to-space every minor.
     const bool poison = nursery_poison_enabled();
     if (!bulk_clear && !poison) return;
 #else
@@ -2019,10 +1934,10 @@ void NurserySpace::clearToSpaceFreeRegion() {
 }
 
 #if ECO_HEAP_VALIDATE
-// The byte 0xDD makes a stale reference fail loudly. As a header it has tag 29, past `Tag_Forward`, which the tag
-// checks reject. As an `HPointer` it has bit 2 (`ptr_ind`) set, so a poisoned word is itself taken for an embedded
-// constant and skipped. After the swap the poisoned space is to-space, which `debugAssertValidNurseryPointer`
-// rejects outside a minor. The cost is a fill of what from-space held.
+// As a header the byte 0xDD gives tag 29, past `Tag_Forward`, which the tag checks reject. As an `HPointer` it has bit
+// 2 (`ptr_ind`) set, so a poisoned word is itself taken for an embedded constant and skipped. After the swap the
+// poisoned extent is to-space, which `debugAssertValidNurseryPointer` rejects outside a minor. The cost is a fill of
+// what from-space held.
 void NurserySpace::poisonOldFromSpaceUsedRegion() {
     constexpr uint8_t kPoisonByte = 0xDD;
     char* base = fromBase();
@@ -2067,7 +1982,6 @@ void NurserySpace::preEvacuationFromSpaceWalk() {
             std::fflush(stderr);
             std::abort();
         }
-        // A nullary constructor is an embedded constant (HEAP_044), never a heap object.
         if (h->tag == Tag_Custom && h->size == 0) {
             std::fprintf(stderr,
                 "[heap-validate] from-space pre-walk: 0-field Tag_Custom at "
@@ -2085,7 +1999,7 @@ void NurserySpace::preEvacuationFromSpaceWalk() {
 
 bool NurserySpace::isInFromSpaceAllocatedRegion(void* ptr) const {
     char* p = static_cast<char*>(ptr);
-    if (rg_) return p >= rg_->eden_base && p < bump_.ptr;   // region mode: eden
+    if (rg_) return p >= rg_->eden_base && p < bump_.ptr;
     return p >= fromBase() && p < bump_.ptr;
 }
 
@@ -2097,16 +2011,12 @@ bool NurserySpace::isInToSpaceAllocatedRegion(void* ptr) const {
 
 void NurserySpace::debugAssertValidNurseryPointer(void* ptr) const {
     assert(contains(ptr) && "debugAssertValidNurseryPointer called on non-nursery pointer");
-    if (rg_) { regionAssertValidPointer(ptr); return; }   // TV7
+    if (rg_) { regionAssertValidPointer(ptr); return; }
 
     bool ok = false;
     if (!in_minor_gc_) {
-        // Mutator phase: all live nursery objects must be in the allocated
-        // prefix of from-space.
         ok = isInFromSpaceAllocatedRegion(ptr);
     } else {
-        // GC phase: pointers may refer to from-space (not yet evacuated)
-        // or to-space (already evacuated), but never to free regions.
         ok = isInFromSpaceAllocatedRegion(ptr) || isInToSpaceAllocatedRegion(ptr);
     }
 
@@ -2142,8 +2052,7 @@ void NurserySpace::debugAssertValidNurseryPointer(void* ptr) const {
         int n = backtrace(bt, 40);
         backtrace_symbols_fd(bt, n, fileno(stderr));
 
-        // Scan parent tracking: if we crashed during scanObject, show
-        // which heap object was being scanned.
+        // `g_scan_parent` is what was being scanned, if the reference was found in a scan.
         if (g_scan_parent) {
             std::fprintf(stderr, "  SCAN PARENT: obj=%p tag=%d size=%u\n",
                          g_scan_parent, g_scan_tag, (unsigned)g_scan_size);
@@ -2163,55 +2072,58 @@ void NurserySpace::debugAssertValidNurseryPointer(void* ptr) const {
 // The survivor-write census (detector N)
 // ============================================================================
 //
-// At the end of each minor the survivors, apart from builders and free cells, are hashed, and at the start of the
-// next each is hashed again; a changed hash is a write into an object that had already survived a minor. The hash
-// leaves out the colour, age and builder bits of the header. The counts are kept for the whole process and, unless
-// a test has forced the census on, printed at exit. In census mode 2, unless a test has forced the census on, the
-// first change aborts.
+// Hashes of the survivors are recorded at the end of a minor. In semi-space mode they are compared at the start of
+// the next one, and in region mode only when `tenureJoin` is about to merge a job and `why` is not 2. A changed hash
+// is a write into an object that had already survived a minor. The hash leaves out the colour, age and builder bits
+// of the header, and the slot where an object keeps its own hash, which may be filled in after it has survived. An
+// object that was a builder when it was recorded is counted but not compared.
+//
+// The counts are kept for the whole process and printed at exit, and in census mode 2 the first change aborts. Neither
+// happens because of a nursery whose census a test has forced on.
 
 namespace {
 
-/**
- * The census's process-wide counts and its table of changes by kind. Every field is guarded by `mu`.
- */
+/// The process-wide counts of the survivor-write census, and its table of changes by kind. `mu` guards the other
+/// fields.
 struct SurvivorWriteCensus {
     std::mutex mu;
     uint64_t checked = 0;
     uint64_t mismatched = 0;
     uint64_t skipped_builder = 0;
-    uint64_t base_mismatch = 0;     // Checks skipped because from-space had moved since the record.
+    /// Checks skipped because from-space was not where it was when the survivors were recorded.
+    uint64_t base_mismatch = 0;
     uint64_t minors = 0;
-    uint64_t ylos_checked = 0;      // Of `checked`, the young large objects.
+    uint64_t ylos_checked = 0;  ///< Of `checked`, the young large objects.
     uint64_t ylos_mismatched = 0;
-    std::unordered_map<uint64_t, uint64_t> hits;          // packed key -> count
-    std::unordered_map<uintptr_t, uint32_t> eval_id;      // EvaluatorDesc* -> id
-    std::vector<uintptr_t> eval_fn;                       // id -> generic fn
+    std::unordered_map<uint64_t, uint64_t> hits;  ///< `censusKey` to count.
+    std::unordered_map<uintptr_t, uint32_t> eval_id;  ///< `EvaluatorDesc*` to number.
+    std::vector<uintptr_t> eval_fn;  ///< Number to generic function.
     bool report_registered = false;
 };
 
-// Returns the process's census, created on first use and never destroyed, so that it still exists for the exit
-// report.
+/// Returns the process's census. It is created on first use and never destroyed, so that it still exists for the report
+/// at exit.
 SurvivorWriteCensus& survivorCensus() {
     static SurvivorWriteCensus* g = new SurvivorWriteCensus;
     return *g;
 }
 
-// Packs `tag`, `sub` and `word` into one key of `hits`.
+/// Packs `tag`, `sub` and `word` into one key of `hits`. `survivorWriteCensusHits` says what `sub` and `word` are.
 inline uint64_t censusKey(int tag, uint32_t sub, uint16_t word) {
     return (static_cast<uint64_t>(tag & 0xFF) << 48) |
            (static_cast<uint64_t>(sub) << 16) | word;
 }
 
-// Returns the census hash of the object at `obj`: `p1::hashObject`, which ignores the header's colour, age and
-// builder bits.
+/// Returns the census hash of the `size` bytes of the object at `obj`. The header's colour, age and builder bits do
+/// not count, nor does the object's hash slot, if it has one.
 inline uint64_t censusHash(const char* obj, size_t size) {
     return p1::hashObject(obj, size);
 }
 
-// Prints the census's counts and its 50 most frequent changes to stderr. `g.mu` must be held.
+/// Prints the counts and the 50 most frequent changes to stderr. `g.mu` must be held.
 void survivorCensusReportLocked(SurvivorWriteCensus& g);
 
-// Prints the census report, taking the lock. Registered with `atexit`.
+/// Prints the report, taking the lock. Registered with `atexit`.
 void survivorCensusReport() {
     SurvivorWriteCensus& g = survivorCensus();
     std::lock_guard<std::mutex> lock(g.mu);
@@ -2285,7 +2197,7 @@ void nurseryCensusReport(bool from_signal) {
 }
 
 void NurserySpace::censusRecord(OldGenSpace& oldgen) {
-    // Young large objects that stay young are survivors too; they never move, so they are recorded by address.
+    // Young large objects that stay young are survivors too. They never move, so an address will do.
     census_ylos_.clear();
     census_ylos_epoch_ = oldgen.majorEpoch();
     for (void* obj : young_large_scan_) {
@@ -2302,7 +2214,7 @@ void NurserySpace::censusRecord(OldGenSpace& oldgen) {
     char* end = bump_.ptr;
     for (char* scan = base; scan < end;) {
         const size_t sz = getObjectSize(scan);
-        if (sz == 0 || scan + sz > end) break;   // pre-walk would have aborted
+        if (sz == 0 || scan + sz > end) break;  // not expected; the rest is left unrecorded
         const Header* h = getHeader(scan);
         if (h->tag == Tag_Free) { scan += sz; continue; }   // a filler
         CensusEntry e;
@@ -2334,7 +2246,7 @@ void NurserySpace::censusCheck(OldGenSpace& oldgen) {
     SurvivorWriteCensus& g = survivorCensus();
     std::lock_guard<std::mutex> lock(g.mu);
     g.minors++;
-    // Young large objects, unless a major collection has run since they were recorded.
+    // A major collection may have freed a recorded young large object, so after one they are not checked.
     if (!census_ylos_.empty() && oldgen.majorEpoch() == census_ylos_epoch_) {
         for (const CensusYlosEntry& e : census_ylos_) {
             if (!oldgen.isYoungLarge(e.obj)) continue;
@@ -2411,8 +2323,8 @@ void NurserySpace::censusCheck(OldGenSpace& oldgen) {
     census_.clear();
 }
 
-// Records the survivor parts of the Young and Tenuring extents, the builder area of the age-1 Young extent, and the
-// young large objects of each Young extent's generation that are still young.
+// Covers the survivors in the Young and Tenuring extents, the builder area of the extent of age 1, and the young large
+// objects that belong to a Young extent.
 void NurserySpace::censusRecordRegion(OldGenSpace& oldgen) {
     RegionState& R = *rg_;
     R.census.clear();
@@ -2460,7 +2372,7 @@ void NurserySpace::censusCheckRegion(OldGenSpace& oldgen) {
     for (const RegionState::CensusObj& e : R.census) {
         if (e.builder) { g.skipped_builder++; continue; }
         if (!R.contains(e.obj)) {
-            if (!ylos_valid || !oldgen.isYoungLarge(e.obj)) continue;   // a YLOS object freed / retired
+            if (!ylos_valid || !oldgen.isYoungLarge(e.obj)) continue;  // it may be freed or promoted
             g.ylos_checked++;
         }
         g.checked++;

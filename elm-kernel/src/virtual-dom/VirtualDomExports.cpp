@@ -1,35 +1,39 @@
 //===- VirtualDomExports.cpp - Elm.Kernel.VirtualDom (heap model) -----------===//
 //
-// Implements the `Elm.Kernel.VirtualDom` kernel natively, so that a native program can build
-// `Html msg` and `Svg msg` values.
+// A native program has no browser to hold its page, but it can still build `Html msg` and `Svg msg` values, for example
+// to turn them into text. This file implements the kernel functions of elm/virtual-dom that build them.
 //
-// Every VirtualDom value is an ordinary `Tag_Custom` object with the layout of eco/system's
-// transparent `Html.Dom.Node` and `Html.Dom.Fact`, as `VirtualDomLayout.hpp` defines it. A node or
-// fact holds nothing off the heap and is never written after it is built (HEAP_SNAPSHOT_001); a
-// function that "changes" one, such as `mapAttribute`, builds a new object.
+// A value here is a node of a page, or a fact: an attribute, property, style or event handler of an element. Both are
+// ordinary `Custom` objects on the Elm heap, with the constructors and fields that `VirtualDomLayout.hpp` describes.
+// The functions keep nothing between calls, and never write to a node or fact that is already built: `mapAttribute`,
+// which adds a function to an event handler, returns a new fact. `KernelExports.h` says what each function returns.
 //
-// Two kernel operations behave differently from the browser runtime. `lazy` applies its thunk at once and
-// returns its node, so nothing is ever deferred or memoised: code generation passes a saturated
-// `lazyN f a1 ... an` as `lazyThunk (lazyApplyN f a1 ... an)`, a closure with only its `()` parameter left whose
-// captures are `[f, a1 ... an]` in their own kinds (plans/primitive-boxing-zero.md §4), so an Int, Float or Char
-// argument is never boxed, and a renderer could memoise by comparing those captures, as the browser compares its
-// refs. `map` and
-// `mapAttribute` keep the tagger function in the value instead of composing a new closure: `map`
-// builds a `Mapped` node, and `mapAttribute` conses the tagger onto an event's tagger list, so the
-// list holds the outermost tagger first. The XSS filters return what elm/virtual-dom 1.0.5's
-// production build returns (VDOM_003), using the predicates in `XssFilters.hpp`; when nothing
-// matches, a filter returns its argument word unchanged.
+// Two operations treat the functions that a program gives them differently from the JavaScript of elm/virtual-dom:
 //
-// Every allocation is a GC point, at which unrooted handles go stale. The functions here follow
-// four rooting rules:
-//   R1  a constructor that allocates once hands its decoded arguments straight to `alloc::custom`,
-//       which roots them across its allocation;
-//   R2  a constructor that allocates twice guards every `HPointer` it uses after the first
-//       allocation with one `StackRootGuard`;
-//   R3  a String argument whose characters are read is read through `Export::toPtr`, because it may
-//       be the raw address of an interned literal, and is copied into C++ memory before anything
-//       allocates;
-//   R4  `lazyThunk` calls Elm and returns its result, holding nothing across the call.
+//   - `lazy` to `lazy8` make a node there that calls the view function only when it is rendered, and not even then if
+//     the function and arguments are the ones of the last render. Here the view function is called at once. The
+//     compiler turns a full call of one of them into a call of `lazyThunk`, with a closure that has captured the view
+//     function and then its arguments, and still needs a `()`. An Int, Float or Char is captured raw, so it need not
+//     be boxed. The captures are also what a renderer would have to compare to skip a call.
+//   - `mapAttribute` composes its function into the event's decoder there. Here it puts the function, called a tagger,
+//     at the front of a list in the fact. The list holds the outermost tagger first, so the last one is the first to
+//     apply to a message.
+//
+// The filters, `noScript` to `noJavaScriptOrHtmlJson`, replace a name or value that could run script. Given a String,
+// they return what elm/virtual-dom 1.0.5 returns as compiled for production; its debug build puts a warning URI where
+// these put `""`. `noJavaScriptOrHtmlJson` can differ for a JSON array: for example, it does not see text that is more
+// than 256 arrays deep. The tests that the filters make are in `XssFilters.hpp`.
+//
+// An allocation on the Elm heap may run a collection, which moves objects, and so may a call of an Elm closure. An
+// `HPointer` or address in a C++ variable must then be treated as stale, unless it was rooted. The functions here deal
+// with that in one of four ways:
+//
+//   - One that builds a node or fact with a single allocation passes its arguments to `alloc::custom`, which roots
+//     them while it allocates.
+//   - One that allocates twice roots, with a `StackRootGuard`, each argument or field that it uses after the first
+//     allocation.
+//   - One that reads the characters of a String copies them into C++ memory before it allocates.
+//   - `lazyThunk`, which calls Elm code, uses nothing after the call but its result.
 //
 //===----------------------------------------------------------------------===//
 
@@ -51,13 +55,15 @@ using namespace Elm::Kernel::VirtualDom;
 
 namespace {
 
-/// Returns the heap handle that the kernel word `h` carries.
+/// Returns the kernel word `h` as an `HPointer`. The result is not rooted.
 HPointer dec(HPtr h) { return Export::decode(h.toBits()); }
-/// Returns the kernel word for the heap handle `h`.
+/// Returns `h` as a kernel word. The result is not rooted.
 HPtr enc(HPointer h) { return HPtr::fromBits(Export::encode(h)); }
 
-/// Returns a new object of constructor `ctor` whose boxed fields are `fields`, in order. A GC point,
-/// across which `alloc::custom` roots the fields (R1).
+/// Returns a new object of constructor `ctor` with the fields `fields`, in order, all of them boxed.
+///
+/// `fields` must not be empty. This may run a collection. The fields are rooted for it, but the caller's own copies of
+/// them are not.
 HPointer make(u16 ctor, std::initializer_list<HPointer> fields) {
     std::vector<Unboxable> v;
     v.reserve(fields.size());
@@ -69,21 +75,25 @@ HPointer make(u16 ctor, std::initializer_list<HPointer> fields) {
     return alloc::custom(ctor, v, u64{0});
 }
 
-/// Returns a new element of constructor `ctor` whose namespace field is `Just ns`, followed by `tag`,
-/// `facts` and `kids`. Two GC points (R2): `t`, `f` and `k` are guarded across the `just`
-/// allocation, and `make` roots `justNs` across the second.
+/// Returns a new element named `tag` in the namespace `ns`, with the facts `facts` and the children `kids`.
+///
+/// `ctor` must be `NODE_ELEMENT` or `NODE_KEYED_ELEMENT`, and `kids` a list of what that constructor takes. This may
+/// run a collection, after which the caller's words are stale.
 HPointer makeNS(u16 ctor, HPtr ns, HPtr tag, HPtr facts, HPtr kids) {
     HPointer n = dec(ns), t = dec(tag), f = dec(facts), k = dec(kids);
     Elm::StackRootGuard g(&t, &f, &k);
+    // `n` needs no guard: `just` roots it, and it is not used again.
     HPointer justNs = alloc::just(alloc::boxed(n), true);
     return make(ctor, {justNs, t, f, k});
 }
 
-/// Returns a copy, in C++ memory, of the UTF-16 units of the String `s` (R3). The copy stays valid
-/// across collections.
+/// Returns a copy of the UTF-16 units of the String `s`. The copy is in C++ memory, so a collection does not affect it.
+///
+/// `s` may be any String word, including the constant `""` and a literal stored outside the collected heap. Nothing is
+/// allocated on the Elm heap.
 std::u16string toU16(HPtr s) { return StringOps::toStdU16String(Export::toPtr(s.toBits())); }
 
-/// Returns a new String of `key` with `data-` before it. A GC point.
+/// Returns a new String of `key` with `data-` in front. This may run a collection.
 HPtr dataPrefixed(const std::u16string& key) {
     return enc(alloc::allocString(u"data-" + key));
 }
@@ -117,7 +127,6 @@ HPtr Elm_Kernel_VirtualDom_keyedNodeNS(HPtr ns, HPtr tag, HPtr factList, HPtr ke
     return enc(makeNS(NODE_KEYED_ELEMENT, ns, tag, factList, keyedKidList));
 }
 
-// The tagger is kept in a `Mapped` node; no closure is built.
 HPtr Elm_Kernel_VirtualDom_map(HPtr closure, HPtr vnode) {
     return enc(make(NODE_MAPPED, {dec(closure), dec(vnode)}));
 }
@@ -157,14 +166,14 @@ HPtr Elm_Kernel_VirtualDom_mapAttribute(HPtr closure, HPtr fact) {
     HPointer handler = ev->values[EV_HANDLER].p;
     HPointer taggers = ev->values[EV_TAGGERS].p;
     HPointer f = dec(closure);
-    // `ev` is a bare address and is not used past here: the next line may GC (R2).
+    // `cons` may collect, which would leave `ev` stale, so every field was read first.
     Elm::StackRootGuard g({&name, &handler, &taggers, &f});
     HPointer consed = alloc::cons(alloc::boxed(f), taggers, true);
     return enc(make(FACT_EVENT, {name, handler, consed}));
 }
 
 //===----------------------------------------------------------------------===//
-// Lazy: applies the thunk at once and returns the node.
+// Lazy
 //===----------------------------------------------------------------------===//
 
 HPtr Elm_Kernel_VirtualDom_lazyThunk(HPtr thunk) {
@@ -173,7 +182,7 @@ HPtr Elm_Kernel_VirtualDom_lazyThunk(HPtr thunk) {
 }
 
 //===----------------------------------------------------------------------===//
-// XSS filters (elm/virtual-dom 1.0.5 production behaviour, VDOM_003)
+// XSS filters
 //===----------------------------------------------------------------------===//
 
 HPtr Elm_Kernel_VirtualDom_noScript(HPtr tag) {
@@ -201,6 +210,7 @@ HPtr Elm_Kernel_VirtualDom_noJavaScriptOrHtmlUri(HPtr value) {
 HPtr Elm_Kernel_VirtualDom_noJavaScriptOrHtmlJson(HPtr value) {
     std::u16string s;
     if (!JsonRead::jsToString(value.toBits(), s) || !Xss::isJavaScriptOrHtmlUri(s)) return value;
+    // `Json.Encode.string ""`. A String is its own JSON value, so `wrap` returns it unchanged.
     return Elm_Kernel_Json_wrap(enc(alloc::emptyString()));
 }
 

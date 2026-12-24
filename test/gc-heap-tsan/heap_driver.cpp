@@ -1,16 +1,52 @@
-// threaded-gc-05c Step 8 (D9): the real allocator under TSan with background
-// marking. A synthetic mutator keeps an old random graph plus a churning set
-// of rooted young/large objects, forces a cycle every ~40 minors, and checks
-// every rooted value after each handoff. Validators (IM1-IM16) are on.
+// The garbage collector does much of its work on other threads: background markers trace the old generation between
+// pauses, several workers can copy survivors in a minor collection, tenure collectors promote objects while the program
+// runs, and a helper pool discards and populates pages. A data race between two of them may damage nothing in any one
+// run. This program drives the real allocator with those threads on, built so that ThreadSanitizer (TSan) can report
+// such races. It is the `main` of two executables of a standalone CMake project (CMakeLists.txt here), which build it
+// with assertions and `ECO_HEAP_VALIDATE` on.
 //
-// TLA+ trace build (-DECO_TLA_TRACE=ON, test/tla/README.md "Trace
-// validation"): `gc-heap-trace cycle <name>` runs one of the traceScenarios
-// below, shorter and with fork stops and explicit majors, and records M1's
-// cycle events (plans/threaded-gc-tla-M1-snapshot-mark.md §8 (a));
-// `gc-heap-trace tiny <seed>` runs tiny_graph.cpp (§8 (b)). With no arguments
-// the trace build runs nothing. The TSan build and its scenarios are unchanged.
+// The words used below. A *minor* collects the nursery, where objects are born, and a *major* the old generation. A
+// *mark cycle* is a major's marking spread over several minors: it starts with a snapshot in one pause (*t0*), takes
+// one step at the end of each of a set number of later minors, and ends in the pause of the minor after those (the
+// *handoff*), unless it is finished early. An *episode* is one run of the background markers within a cycle. An
+// explicit major, by contrast, does all its marking in one pause. The *region nursery* is the default nursery, and the
+// *semi-space nursery* the alternative. A *YLOS* object is a large object with references that is still young; it lives
+// in the old generation's address space and is never moved.
+//
+// The fixture is `scenario`: one thread allocates, collects and checks, for a number of steps. It keeps an old
+// population of (Int, Int) pairs, replaces some of them with young pairs, adds large strings, and forces a mark cycle
+// every so many steps, unless one is running, so that minors run while the background markers do. `Knobs` adds other
+// things. Stack walking is stubbed out in these builds, so every value the driver holds across a collection is in the
+// `RootSet` or rooted by the function it is passed to. The driver boxes Ints on purpose, which compiled programs never
+// do.
+//
+// `gc-heap-tsan` is the TSan build. What it runs depends on its first argument:
+//
+//   - none: eleven scenarios, all on the region nursery, then the `ylos-sweep` arm with its defaults. The eleven cover
+//     serial minors and minors that may use three or four workers, one and four tenure collectors and promotion ages 1
+//     to 3. The last two add the helper pool and the families of `buildFamily`. A first argument that is not listed
+//     here does the same.
+//   - `pool` or `ylos`: `armMain`.
+//   - `lbaba`: `lbabaMain`.
+//   - `promo`, `ylos-sweep`, `cr012` and the `det-cr0...` names: the other source files, as `main` shows.
+//
+// `gc-heap-trace` is built instead with `-DECO_TLA_TRACE=ON`, without TSan. It records the collector's events, to be
+// replayed against the TLA+ models under test/tla. `gc-heap-trace cycle <name>` runs one of `kTraceScenarios`; `tiny`,
+// `promo` and `tenure` run the other source files. Anything else prints a usage message and exits with status 2.
+//
+// What a run establishes:
+//
+//   - The allocator's own validators, which abort, and TSan, in its build, report nothing. TSan's reports do not stop
+//     the PASS line from being printed, so its output or the exit status must be looked at too.
+//   - Every `verify_every` steps, each kept pair still holds the Int expected of it, which is an old pair's number or
+//     the step in which a replacement was made, and each live family passes `checkFamily`. A failure prints a message
+//     and exits with status 1.
+//
+// Among what is not tested: the contents of the large strings and of the short strings in the replacement pairs; the
+// second Int of an old pair; and whether the threads really overlapped. The counters that show the overlap, such as
+// episodes, parallel minors and pool jobs, are printed and not checked. The TSan build does not fork.
 #include "Allocator.hpp"
-#include "GCHelperPool.hpp"   // CR-006: the pool arm's counters
+#include "GCHelperPool.hpp"
 #include "HeapHelpers.hpp"
 #include "OldGenSpace.hpp"
 #include "PageWork.hpp"
@@ -30,116 +66,135 @@
 #include <unistd.h>
 #include "GCHelperPool.hpp"
 
-int tinyGraphMain(int argc, char** argv);   // tiny_graph.cpp (M1 trace (b))
-int promoTraceMain(int argc, char** argv);  // promo_sweep.cpp (M4 trace)
-int tinyTenureMain(int argc, char** argv);  // tiny_tenure.cpp (M5 trace (b))
+/// Runs the trace build's `tiny` arm (tiny_graph.cpp), which records every marking decision on a heap of at most eight
+/// objects. `argv[0]` is the arm's name. Returns the exit status.
+int tinyGraphMain(int argc, char** argv);
+/// Runs the trace build's `promo` arm (promo_sweep.cpp), which records one parallel minor that promotes objects while a
+/// lazy sweep is pending. `argv[0]` is the arm's name. Returns the exit status.
+int promoTraceMain(int argc, char** argv);
+/// Runs the trace build's `tenure` arm (tiny_tenure.cpp), which records tenure jobs and pauses on a heap of at most
+/// eight objects. `argv[0]` is the arm's name. Returns the exit status.
+int tinyTenureMain(int argc, char** argv);
 #endif
 
 #if ECO_FORBID_PRIMITIVE_BOXES
-// A unit test, which boxes Ints on purpose: the box assert (REP_BOX_002) is for programs, so it is permitted here.
-// Outside the ECO_TLA_TRACE_ENABLED block above: the TSan build boxes as much as the trace build does.
+/// A variable whose initialiser permits boxed Ints in this process. The runtime otherwise aborts when one is made, and
+/// this driver makes them on purpose, in both builds.
 static const bool g_unitTestPermitsBoxes = (eco_primitive_boxes_permitted = true);
 #endif
 
 using namespace Elm;
 
 namespace {
+/// Prints `w` to stderr as a failure and exits with status 1. `w` must not be null.
 [[noreturn]] void fail(const char* w) {
     std::fprintf(stderr, "heap_driver FAIL: %s\n", w);
     std::exit(1);
 }
+/// A heap reference registered as a root of the calling thread's heap, from construction until destruction.
+///
+/// A collection that moves the object updates `h`, and `h` may be assigned at any time. The `Allocator` must outlive
+/// the `Root`. Do not copy one: the copy would not be registered, although its destructor would remove it.
 struct Root {
     Allocator& a;
     HPointer h;
+    /// Roots `v`. Does not allocate on the Elm heap.
     Root(Allocator& al, HPointer v) : a(al), h(v) { a.getRootSet().addRoot(&h); }
     ~Root() { a.getRootSet().removeRoot(&h); }
 };
+/// Returns the value of the boxed Int that `hp` refers to, and fails the run if it refers to another kind of object.
+/// `hp` must not be an embedded constant.
 i64 intOf(Allocator& a, HPointer hp) {
     void* o = a.resolve(hp);
     if (!o || getHeader(o)->tag != Tag_Int) fail("expected an Int");
     return static_cast<ElmInt*>(o)->value;
 }
 
-// threaded-gc-06 Step 8: `minor` > 1 runs every minor on that many parallel
-// workers (a 1 MiB nursery side leaves room for their LABs), overlapping the
-// background markers' episodes.
-// threaded-gc-07 Step 10: `regions` runs the region nursery in tenure mode 2
-// with `collectors` tenure collector threads (1 = the exact engine; > 1 = L3).
-// It is the default (plans/region-nursery-everywhere.md Phase 4); only the
-// TLA+ trace scenarios named legacy-* and the CR-019 ylos-sweep arm (a legacy
-// parallel minor by construction) still run the legacy nursery.
-// Knobs: the defaults are the TSan scenarios' values; the fork, major and
-// trace knobs act only in a TLA+ trace build.
+/// What one `scenario` does beyond its positional arguments. The defaults are those of the first nine scenarios of the
+/// default run. An `..._every` of 0 turns its feature off, except for `cycle_every` and `verify_every`, which must not
+/// be 0. An `..._at` is the remainder of the step number at which the feature acts.
 struct Knobs {
     int steps = 900;
-    int cycle_every = 40;               // force a cycle at step % cycle_every == 0 when idle
-    int old_pairs = 60000;
-    int fork_every = 0, fork_at = 0;    // fork (the child _exits) while a cycle runs
-    // plans/threaded-gc-register-fixes.md Phase 5 (CR-013/004): a fork's hold set by the
-    // test hook around the minor right after each fork (its relaunch is REFUSED) and
-    // around every second cycle's t0 minor once the gang exists (the t0 launch refused).
+    int cycle_every = 40;               ///< Force a mark cycle at such a step, unless one is running.
+    int old_pairs = 60000;              ///< Old pairs built. One in 16 is kept.
+    int fork_every = 0, fork_at = 0;    ///< Fork if a cycle is running. Trace build only.
+    /// Whether to have launches of the background markers refused, as they are while a fork is in progress. It is done
+    /// for the minor right after each fork, which could otherwise launch them again, and for the minor that starts
+    /// every second forced cycle, once the markers exist. Trace build only.
     bool refuse = false;
-    int major_every = 0, major_at = 0;  // an explicit STW major while a cycle runs
-    double finish_fraction = 0;         // incremental_mark_finish_fraction; 0 = the default
-    // plans/large-body-deferral-pacing.md: dying 60 KiB Bytes per step, so cycles end on the
-    // deferred-bytes finish.
+    int major_every = 0, major_at = 0;  ///< Run an explicit major if a cycle is running. Trace build only.
+    double finish_fraction = 0;         ///< `incremental_mark_finish_fraction`; 0 keeps the default.
+    /// 60 KiB Bytes values allocated and dropped in each step. The memory of one found dead during a cycle is freed at
+    /// the handoff, and a cycle that has put off enough of that ends early.
     int churn_bodies = 0;
-    float global_fraction = 0;          // major_gc_global_pressure_fraction; 0 = the default
-    size_t max_heap_mb = 0;             // max_heap_size; 0 = the default (512 MiB)
-    const char* trace = nullptr;        // record this scenario's M1 cycle events
-    // Register CR-006 (`pool` arm): gc_thread_mode 2, so the helper pool runs
-    // deferred-decommit and commit-ahead jobs while background markers and
-    // parallel minors run (a gang worker may wait on a posted discard: CR-007).
+    float global_fraction = 0;          ///< `major_gc_global_pressure_fraction`; 0 keeps the default.
+    size_t max_heap_mb = 0;             ///< `max_heap_size` in MiB; 0 means 512.
+    /// The name to record the scenario's cycle events under, or null to record nothing. Not owned; it must last for the
+    /// call. Trace build only.
+    const char* trace = nullptr;
+    /// Whether to run the helper pool with two threads (`gc_thread_mode` 2), so that its discard and populate jobs can
+    /// run beside the background markers and parallel minors.
     bool pool = false;
-    // Register CR-020 (`ylos` arm): every `ylos_every` steps a young large
-    // object family (buildFamily below); 0 = none.
-    int ylos_every = 0;
-    // Register CR-037 / CR-017 (`lbaba` arm, plans/threaded-gc-register-repros-
-    // impl.md Step 30). The defaults leave every other scenario unchanged.
-    int cycle_at = 0;                              // force at step % cycle_every == cycle_at
-    int idle_major_every = 0, idle_major_at = 0;   // an explicit STW major, cycle or not
-    int lb_every = 0;                              // CR-037: a dying large string, 8+2L == 16+8*ylos_len
-    int doom_every = 0;                            // CR-017: young x -> old doomed Tuple2; both die next period step
-    size_t ylos_len = 0;                           // the families' fixed length (0 = random)
-    int verify_every = 25;
+    int ylos_every = 0;                 ///< Build a family (`buildFamily`) in every such step.
+    int cycle_at = 0;                   ///< The remainder that goes with `cycle_every`.
+    int idle_major_every = 0, idle_major_at = 0;   ///< Run an explicit major, whether or not a cycle is running.
+    /// Allocate a large string in every such step and drop it in the next. Its body is 8 bytes smaller than an Array of
+    /// `ylos_len` elements.
+    int lb_every = 0;
+    /// In every such step from step 8 on, make a young pair the only holder, apart from its root, of an old pair. Both
+    /// are dropped in the next step, for which the value must be above 1.
+    int doom_every = 0;
+    size_t ylos_len = 0;                ///< The number of elements in each family's Array; 0 picks it at random.
+    int verify_every = 25;              ///< Check the kept values and the families in every such step.
 };
 
-// CR-020: a young large object family. A pointer-bearing Array above
-// large_object_threshold (legacy: the nursery up to 12 KiB, else the YLOS;
-// region mode: always the YLOS) -- a mixed bag page below alloc_buffer_size,
-// one in eight a large block above it -- whose elements point at eight young
-// Ints, at old Tuple2s (keep[] entries) and, at element 0, at the previous
-// family's Array (a YLOS -> YLOS edge; the chain is cut every fourth family),
-// under kFamilyParents young Tuple2 parents (Array, Int serial), each its own
-// RootSet root: a parallel minor's worker 0 copies the roots and deals their
-// grey entries round-robin to the gang (minorGCParallel step 4), so several
-// workers scan a parent of one Array and reach it in the same minor (the
-// parallel YLOS reach under ylos_mu_: reachYoungLargeP / reachYoungLargeR).
-// (A tree of parents under one root stays on one worker: a private stack is
-// published only from 64 entries up.)
+/// The number of parents in a family, each a root of its own.
+///
+/// A parallel minor visits the roots on one worker and then deals the objects found there to all of them in turn.
+/// With eight separate roots, several workers can therefore reach one Array in the same minor. Parents joined in a
+/// tree under one root would tend to stay with one worker, which shares its private work only now and then.
 constexpr int kFamilyParents = 8;
-constexpr size_t kFamilyRing = 16;   // live families; each lives 16 x ylos_every steps
+/// The number of families alive at once. A new one replaces the oldest.
+constexpr size_t kFamilyRing = 16;
+/// The roots of one family of objects around a large Array, and what its contents must be. `buildFamily` describes the
+/// objects.
 struct Family {
-    std::vector<std::unique_ptr<Root>> parents;   // empty: no family in this slot
-    int64_t serial = 0;
-    size_t len = 0;
-    bool chained = false;
+    std::vector<std::unique_ptr<Root>> parents;   ///< Empty when there is no family in this slot.
+    int64_t serial = 0;                           ///< The number that identifies the family and determines its Ints.
+    size_t len = 0;                               ///< The number of elements in the Array.
+    bool chained = false;                         ///< Whether element 0 is the previous family's Array.
 };
+/// Returns the value of the young Int at element `i` of the Array of family `serial`. There are eight per family.
 i64 familyInt(int64_t serial, size_t i) { return serial * 16 + static_cast<i64>(i % 8); }
+/// Returns whether element `i` of a family's Array is a kept pair, old or a replacement. Element 0 is one only in an
+/// unchained family.
 bool familyOld(size_t i) { return i % 3 == 0; }
+/// Returns the index in `keep`, below `n`, of the pair that `buildFamily` uses for element `i` of the Array of family
+/// `serial`, where `familyOld(i)` holds. `n` must not be 0.
 size_t familyOldIndex(int64_t serial, size_t i, size_t n) {
     return (static_cast<size_t>(serial) * 7919 + i) % n;
 }
 
-// keep[0, tuples) are the old graph's Tuple2 roots (replaced by Tuple2s).
+/// Builds a family and replaces the contents of `parents` with the roots of its parents. Allocates, so it can collect.
+///
+/// A family is an Array of `len` references under `kFamilyParents` young pairs, each of the Array and the Int
+/// `serial`. Every third element, from element 0, is one of the first `tuples` entries of `keep`, all of which must
+/// be pairs. The others are eight young boxed Ints, `familyInt`. If `chained`, element 0 is `prev_array`, the
+/// previous family's Array, instead of a pair, which gives a reference from one YLOS object to another. `prev_array`
+/// must be a current reference or an embedded constant even if `chained` is false, because it is rooted either way. It
+/// may be stale after the call.
+///
+/// Boxed Ints in an Array of references break a rule that the validators check on objects in the nursery, and in a
+/// serial semi-space minor on YLOS objects too. So the Array must be large enough to be a YLOS object, over 8 KiB as
+/// `scenario` sets up the heap, and families are for the region nursery.
 void buildFamily(Allocator& a, int64_t serial, size_t len, bool chained, HPointer prev_array,
                  const std::vector<std::unique_ptr<Root>>& keep, size_t tuples,
                  std::vector<std::unique_ptr<Root>>& parents) {
-    Root prev(a, prev_array);   // a nursery Array moves in the minors below
+    Root prev(a, prev_array);
     std::vector<std::unique_ptr<Root>> young;
     for (size_t j = 0; j < 8; ++j)
         young.push_back(std::make_unique<Root>(a, alloc::allocInt(familyInt(serial, j))));
-    std::vector<HPointer> e(len);   // no allocation between the fill and the Array
+    std::vector<HPointer> e(len);   // Nothing may collect between the fill and the Array: these are not roots.
     for (size_t i = 0; i < len; ++i) {
         if (i == 0 && chained) e[i] = prev.h;
         else if (familyOld(i)) e[i] = keep[familyOldIndex(serial, i, tuples)]->h;
@@ -154,17 +209,24 @@ void buildFamily(Allocator& a, int64_t serial, size_t len, bool chained, HPointe
     }
 }
 
+/// Returns the family parent that `r` holds, and fails the run if it is not a pair. The pointer is valid until the next
+/// collection.
 Tuple2* familyParent(Allocator& a, const Root& r) {
     void* o = a.resolve(r.h);
     if (!o || getHeader(o)->tag != Tag_Tuple2) fail("a family parent changed");
     return static_cast<Tuple2*>(o);
 }
 
-// A family's Array (its first parent's field a).
+/// Returns the Array of `f`, taken from its first parent. `f` must have parents. The result is not rooted.
 HPointer familyArray(Allocator& a, const Family& f) {
     return familyParent(a, *f.parents[0])->a.p;
 }
 
+/// Checks a family, and fails the run if anything differs. `f` must have parents.
+///
+/// Every parent must hold the same Array and the family's serial number, and the Array must have the right length. Each
+/// young Int must have its value. An element taken from the kept pairs, or the previous family's Array, is only checked
+/// to be a pair or an Array.
 void checkFamily(Allocator& a, const Family& f) {
     void* arr = nullptr;
     for (const auto& r : f.parents) {
@@ -191,8 +253,8 @@ void checkFamily(Allocator& a, const Family& f) {
 }
 
 #if ECO_TLA_TRACE_ENABLED
-// A mutator fork: the atfork prepare handlers stop every running background
-// episode (GCBackgroundGang::stopAllForFork); the child exits at once.
+/// Forks, and waits for the child, which exits at once. The fork's prepare handlers stop every running background
+/// episode in this process. Fails the run if the fork fails or the child does not exit with status 0.
 void forkNow() {
     const pid_t pid = fork();
     if (pid < 0) fail("fork");
@@ -202,6 +264,23 @@ void forkNow() {
 }
 #endif
 
+/// Runs one scenario on a freshly reset heap, checks it, and prints its counters.
+///
+/// `bg` is the number of background markers and `slices` the number of steps a mark cycle is spread over. `minor` is
+/// the most workers that a minor may use; above 1 the nursery is eight times larger, to leave room for the buffers each
+/// worker copies into. `regions` chooses the region nursery, with `collectors` threads for tenure jobs beside the
+/// program, and the semi-space nursery if false; `collectors` and `age`, the promotion age, then have no effect. More
+/// than one collector shares a tenure job only if the age is 1. The same `seed` makes the same allocations, but the
+/// threads' timing varies.
+///
+/// Each step, in this order: allocates 300 young pairs of a short string and the step number, about one in 64 of which
+/// replaces a kept value; does most of what `kn` asks for; asks for a mark cycle if one is due and none is running; and
+/// runs a minor. A fork comes just before that minor. A `major_every` major comes just after it, and then the checks.
+/// Other minors and cycles happen too, when the heap's own triggers call for them. Every ninth step also adds a large
+/// string that is kept until a pair replaces it.
+///
+/// The process's first scenario fixes the size of the heap's reservation, so a later one can lower `max_heap_size` but
+/// not raise it.
 void scenario(unsigned bg, unsigned slices, uint64_t seed, unsigned minor = 1,
               bool regions = true, unsigned collectors = 1, unsigned age = 1,
               const Knobs& kn = Knobs{}) {
@@ -225,25 +304,21 @@ void scenario(unsigned bg, unsigned slices, uint64_t seed, unsigned minor = 1,
     cfg.conc_mark_threads = bg;
     cfg.conc_mark_priority = 0;
     cfg.conc_mark_assist_lag = 1;
-    // plans/region-nursery-everywhere.md Phase 4: region is the default; a
-    // legacy scenario (regions = false) asks for nursery_regions = 0 explicitly.
     cfg.nursery_regions = 0;
     if (regions) {
         cfg.nursery_regions = 1;
         cfg.tenure_mode = 2;
         cfg.tenure_collector_threads = collectors;
         cfg.tenure_help_threads = 0;
-        cfg.promotion_age = age;   // threaded-gc-07b: the tenure age k
+        cfg.promotion_age = age;
     }
     if (kn.finish_fraction > 0) cfg.incremental_mark_finish_fraction = kn.finish_fraction;
     if (kn.global_fraction > 0) cfg.major_gc_global_pressure_fraction = kn.global_fraction;
     if (kn.max_heap_mb > 0) cfg.max_heap_size = kn.max_heap_mb << 20;
     if (kn.pool) {
-        // CR-006: two pool workers; a released extent is discarded (a posted
-        // Discard job) at the next pause end, so a reuse soon after -- a
-        // promotion worker's virgin block under promo_mu_ included (CR-007)
-        // -- can meet a posted job; a 1 MiB commit-ahead window posts a
-        // Populate job each time the bump crosses a 2 MiB granule.
+        // A released extent is discarded as early as the next pause end, so it can be taken for reuse while its discard
+        // job is still outstanding. The commit-ahead window is small but not off, so that populate jobs can be posted
+        // too.
         cfg.gc_thread_mode = 2;
         cfg.gc_helper_threads = 2;
         cfg.decommit_on_oldgen_release = true;
@@ -251,9 +326,8 @@ void scenario(unsigned bg, unsigned slices, uint64_t seed, unsigned minor = 1,
         cfg.decommit_delay_majors = 1;
         cfg.commit_ahead_bytes = 1 << 20;
     }
-    // CR-020: legacy mode places a pointer-bearing large object up to 12 KiB
-    // in the nursery and a larger one in the YLOS (region mode: every one
-    // above the largest size class, 8 KiB, is a YLOS).
+    // This has no effect on the families' Arrays: an object over 8 KiB, the largest size class, never goes to the
+    // nursery, so they are YLOS objects in both nurseries.
     if (kn.ylos_every > 0 && !regions) cfg.large_ptr_nursery_max_size = 12 * 1024;
     cfg.validate();
     auto& a = Allocator::instance();
@@ -262,7 +336,8 @@ void scenario(unsigned bg, unsigned slices, uint64_t seed, unsigned minor = 1,
     a.initThread();
     ThreadLocalHeap* h = AllocatorTestAccess::getThreadHeap(a);
     std::mt19937_64 rng(seed);
-    // Old graph: a list of (Int, Int) pairs.
+    // `want[k]` says what `keep[k]` holds. From 0 up it is an old pair, and this is its first Int. -1 is a large
+    // string. -1000000 - s is a pair made in step s, with s as its second Int.
     std::vector<std::unique_ptr<Root>> keep;
     std::vector<i64> want;
     for (int i = 0; i < kn.old_pairs; ++i) {
@@ -271,23 +346,22 @@ void scenario(unsigned bg, unsigned slices, uint64_t seed, unsigned minor = 1,
         HPointer t = alloc::tuple2(alloc::boxed(x.h), alloc::boxed(y.h), 0);
         if (i % 16 == 0) { keep.push_back(std::make_unique<Root>(a, t)); want.push_back(i); }
     }
-    const size_t tuples = keep.size();   // CR-020: the old Tuple2 roots a family points at
+    const size_t tuples = keep.size();   // These entries always hold pairs; the later ones can be strings.
     std::vector<Family> fams(kFamilyRing);
-    std::mt19937_64 frng(seed * 7919 + 1);   // families only: the base churn is unchanged
+    std::mt19937_64 frng(seed * 7919 + 1);   // For the families only, so that they leave the other choices as they are.
     int64_t serial = 0;
     uint64_t fam_ylos = 0, fam_large = 0;
-    // CR-017 (lbaba): old Tuple2s, each in turn the target of one young x
-    // (x_slot) and dropped together with it one step later.
+    // Each in turn is the target of one young pair (`x_slot`), and is dropped together with it one step later.
     std::vector<std::unique_ptr<Root>> doomed;
     if (kn.doom_every > 0)
         for (int i = 0; i < 4096; ++i)
             doomed.push_back(std::make_unique<Root>(
                 a, alloc::tuple2(alloc::unboxedInt(i), alloc::unboxedInt(-i), 0x3)));
-    std::unique_ptr<Root> lb_slot, x_slot;   // CR-037's dying string, CR-017's young x
+    std::unique_ptr<Root> lb_slot, x_slot;   // The dying string of `lb_every`, the young pair of `doom_every`.
     size_t doom_next = 0;
 #if ECO_TLA_TRACE_ENABLED
     if (kn.trace != nullptr) {
-        // Start between collections: no cycle may be half recorded.
+        // The recording must not start in the middle of a cycle.
         while (OldGenSpaceTestAccess::cycleActive(h->getOldGen())) a.minorGC();
         char hdr[256];
         std::snprintf(hdr, sizeof hdr,
@@ -312,16 +386,14 @@ void scenario(unsigned bg, unsigned slices, uint64_t seed, unsigned minor = 1,
                 want[k] = -1000000 - step;
             }
         }
-        // A young body that dies at once: during a cycle its minor defers it to the handoff.
+        // Each is dead at once. A minor that finds one dead during a cycle leaves its memory to the handoff.
         for (int i = 0; i < kn.churn_bodies; ++i) (void)a.allocLargeByteBuffer(nullptr, 60 * 1024);
         if (step % 9 == 0) {
             std::vector<u16> big(5000, 'L');
             keep.push_back(std::make_unique<Root>(a, alloc::allocString(big.data(), big.size())));
             want.push_back(-1);
         }
-        // lbaba (CR-037 / CR-017): the previous period's string, x and doomed
-        // Tuple2 die now; an idle STW major frees them (so the next family can
-        // reuse the string's cell).
+        // The last period's string, young pair and old pair die here, just before the major that can free them.
         if (kn.lb_every && step % kn.lb_every == 1) lb_slot.reset();
         if (kn.doom_every && step % kn.doom_every == 1) {
             x_slot.reset();
@@ -329,17 +401,14 @@ void scenario(unsigned bg, unsigned slices, uint64_t seed, unsigned minor = 1,
         }
         if (kn.idle_major_every && step % kn.idle_major_every == kn.idle_major_at) a.majorGC();
         if (kn.ylos_every > 0 && step % kn.ylos_every == 0) {
-            // CR-020: a new family replaces the oldest (whose Array, by now
-            // promoted in place, becomes old garbage).
             ++serial;
             const bool large = frng() % 8 == 0;
             const size_t len = kn.ylos_len ? kn.ylos_len
-                             : large ? 4100 + frng() % 1900    // 32.8-48 KiB: a large block
-                                     : 1030 + frng() % 2600;   // 8.1-29 KiB: a mixed bag page
+                             : large ? 4100 + frng() % 1900    // Over 32 KiB: a large block of its own.
+                                     : 1030 + frng() % 2600;   // 8 to 29 KiB: part of a block for large objects.
             Family& prev = fams[static_cast<size_t>(serial - 1) % kFamilyRing];
             const bool chained = serial % 4 != 0 && !prev.parents.empty();
-            // The previous family's Array, through its first parent (rooted
-            // by buildFamily before it allocates).
+            // Not rooted here. `buildFamily` roots it before it allocates.
             const HPointer pa = chained ? familyArray(a, prev) : alloc::unit();
             Family& f = fams[static_cast<size_t>(serial) % kFamilyRing];
             f.parents.clear();
@@ -350,14 +419,12 @@ void scenario(unsigned bg, unsigned slices, uint64_t seed, unsigned minor = 1,
             if (large) ++fam_large;
             if (h->getOldGen().isYoungLarge(a.resolve(familyArray(a, f)))) ++fam_ylos;
         }
-        // CR-037: a large string whose body (8 + 2L bytes) is the family
-        // Array's size, so after the idle major the next family can land in
-        // its freed cell (a reused lb_bodies address).
+        // After the next step's major has freed the string's body, a new family's Array may be given its address.
         if (kn.lb_every && step % kn.lb_every == 0) {
             std::vector<u16> lb(4 * kn.ylos_len + 4, u'l');
             lb_slot = std::make_unique<Root>(a, alloc::allocString(lb.data(), lb.size()));
         }
-        // CR-017: a young x pointing at the next doomed old Tuple2.
+        // By step 8 the doomed pairs are old and no longer move, so the word read here cannot go stale in `allocInt`.
         if (kn.doom_every && step >= 8 && step % kn.doom_every == 0 && doom_next < doomed.size())
             x_slot = std::make_unique<Root>(
                 a, alloc::tuple2(alloc::boxed(doomed[doom_next++]->h), alloc::boxed(alloc::allocInt(step)), 0));
@@ -365,15 +432,15 @@ void scenario(unsigned bg, unsigned slices, uint64_t seed, unsigned minor = 1,
             h->test_force_major_trigger_ = true;
             ++cycles;
         }
-        gc::GCBackgroundGang* held = nullptr;   // a test fork hold around this minor
+        gc::GCBackgroundGang* held = nullptr;   // The markers to refuse launches of during this minor, if any.
 #if ECO_TLA_TRACE_ENABLED
         if (kn.fork_every > 0 && step % kn.fork_every == kn.fork_at &&
             OldGenSpaceTestAccess::cycleActive(h->getOldGen())) {
             forkNow();
-            if (kn.refuse) held = OldGenSpaceTestAccess::bgGang(h->getOldGen());   // the relaunch
+            if (kn.refuse) held = OldGenSpaceTestAccess::bgGang(h->getOldGen());   // Refuses any launch after a fork.
         }
         if (kn.refuse && h->test_force_major_trigger_ && cycles % 2 == 0)
-            held = OldGenSpaceTestAccess::bgGang(h->getOldGen());                 // the t0 launch
+            held = OldGenSpaceTestAccess::bgGang(h->getOldGen());   // Refuses the launch at t0. Null before any launch.
 #endif
         if (held != nullptr) held->setForkHoldForTesting(true);
         a.minorGC();
@@ -384,13 +451,11 @@ void scenario(unsigned bg, unsigned slices, uint64_t seed, unsigned minor = 1,
             a.majorGC();
         }
 #endif
-        // lbaba: this step's family, right after the minor that follows the
-        // idle major (the reused-address window, CR-037).
+        // This step's family, which may lie where the dead string's body was, soon after a minor first visits it.
         if (kn.lb_every && step % kn.lb_every == 1 && kn.ylos_every > 0) {
             const Family& f = fams[static_cast<size_t>(serial) % kFamilyRing];
             if (!f.parents.empty()) checkFamily(a, f);
         }
-        // Verify everything rooted.
         if (step % kn.verify_every == 0) {
             for (size_t k = 0; k < keep.size(); ++k) {
                 void* o = a.resolve(keep[k]->h);
@@ -454,7 +519,7 @@ void scenario(unsigned bg, unsigned slices, uint64_t seed, unsigned minor = 1,
                     (unsigned long long)pc.reuse_waits, (unsigned long long)pc.release_waits,
                     (unsigned long long)pc.slot_full_waits, (unsigned long long)ps.posts.load(),
                     (unsigned long long)ps.stall_count.load(), (unsigned long long)ps.stall_outside_pause.load());
-        // CR-007 (register-fixes 6.3): the no-wait acquire of a promotion holder (n > 1).
+        // How blocks were acquired by requests that may not wait for an outstanding discard job.
         std::printf("  nowait: pending reuses %llu KiB, skipped %llu extents, fresh %llu KiB, cap fallbacks %llu; "
                     "process pool stall_max %.1f ms; old-gen hiwater %llu KiB\n",
                     (unsigned long long)(pc.nowait_pending_reuse_bytes >> 10),
@@ -465,16 +530,20 @@ void scenario(unsigned bg, unsigned slices, uint64_t seed, unsigned minor = 1,
     }
 }
 #if ECO_TLA_TRACE_ENABLED
-// M1 trace (a): the cycle projection (plans/threaded-gc-tla-M1-snapshot-mark.md
-// §8 (a)). Shorter than the TSan scenarios; each forks a few steps after a t0
-// (a fork stop, then a relaunch or a finished episode) and runs explicit
-// majors mid-cycle (a join).
+/// A named scenario of the trace build: the arguments it passes to `scenario`. The seed, the number of tenure
+/// collectors and the promotion age are the same for all.
 struct TraceScenario {
-    const char* name;
+    const char* name;   ///< The name given on the command line. A string constant.
     unsigned bg, slices, minor;
     bool regions;
     Knobs kn;
 };
+/// Returns the knobs the trace scenarios start from: shorter than the TSan scenarios, with a cycle due every 20
+/// steps, a fork `fork_at` steps after each of those and an explicit major at steps whose remainder by 60 is
+/// `major_at`.
+///
+/// The fork and the major happen only if a cycle is running at that step. The fork then stops any background markers
+/// still at work, and the major finishes the cycle at once.
 Knobs traceKnobs(int fork_at, int major_at) {
     Knobs k;
     k.steps = 200;
@@ -486,30 +555,32 @@ Knobs traceKnobs(int fork_at, int major_at) {
     k.major_at = major_at;
     return k;
 }
-// A small heap near its cap: cycles start on global pressure, and some end
-// early on the pressure finish.
+/// Returns knobs for a heap so small that the old generation comes near its cap, which starts cycles on its own account
+/// and can make a running one finish early.
 Knobs pressureKnobs() {
     Knobs k = traceKnobs(3, 37);
-    k.max_heap_mb = 20;          // tuned: about half the cycles end on pressure
+    k.max_heap_mb = 20;   // Chosen so that some cycles, but not all, finish early.
     k.global_fraction = 0.4f;
     k.finish_fraction = 0.7;
     return k;
 }
-// plans/large-body-deferral-pacing.md: large-body churn on a roomy heap, so cycles end early on the
-// deferred-bytes finish (HEAP_084), at the second or third minor end; it traces as a pressure finish.
-// The pressure line itself is never reached at the default fraction of 512 MiB.
+/// Returns knobs that drop large bodies quickly on a heap with plenty of room, so that cycles finish early because of
+/// the frees they have put off and not because the old generation is nearly full. Both kinds of early finish are
+/// recorded as the same event, `pressure`.
 Knobs deferredKnobs() {
     Knobs k = traceKnobs(3, 37);
     k.churn_bodies = 16;
     return k;
 }
-// Register-fixes Phase 5 (CR-013/004): launches refused under a (test) fork hold, at t0
-// and at the relaunch after a fork stop -- to M1, episodes a fork stopped at once.
+/// Returns knobs under which some launches of the background markers are refused, both at t0 and after a fork, as
+/// `Knobs::refuse` describes.
 Knobs refuseKnobs() {
     Knobs k = traceKnobs(2, 23);
     k.refuse = true;
     return k;
 }
+/// The scenarios that `gc-heap-trace cycle` can run. The name says what sets each apart; all but `region-b2` use the
+/// semi-space nursery.
 const TraceScenario kTraceScenarios[] = {
     {"legacy-b2", 2, 4, 1, false, traceKnobs(2, 23)},
     {"legacy-b4-t8", 4, 8, 1, false, traceKnobs(1, 25)},
@@ -520,6 +591,10 @@ const TraceScenario kTraceScenarios[] = {
     {"refuse-b2", 2, 4, 1, false, refuseKnobs()},
 };
 
+/// Runs the arm of the trace build that `argv` names, and returns the exit status: 2, after a usage message, if it
+/// names none. A failed check exits at once with status 1.
+///
+/// `cycle` writes its recording to the file named by `ECO_TLA_TRACE_OUT`, and nowhere if that is unset.
 int traceMain(int argc, char** argv) {
     tlatrace::nameThread("mut", -1);
     if (argc >= 3 && std::strcmp(argv[1], "cycle") == 0) {
@@ -544,17 +619,28 @@ int traceMain(int argc, char** argv) {
 }  // namespace
 
 #if ECO_TLA_TRACE_ENABLED
+/// Runs the trace build, as `traceMain` describes.
 int main(int argc, char** argv) { return traceMain(argc, argv); }
 #else
-int promoSweepMain(int argc, char** argv);   // promo_sweep.cpp (M4; not in the default run)
-int ylosSweepMain(int argc, char** argv);    // ylos_sweep.cpp (CR-019; in the default run since its fix)
-// Register reproductions, Phase C (plans/threaded-gc-register-repros-impl.md
-// §5): deterministic TSan pairs, not in the default run (each reports by design).
-int promoDetMain(int argc, char** argv);     // promo_sweep.cpp: det-cr014-live, det-cr001, det-cr002
-int ylosDetMain(int argc, char** argv);      // ylos_sweep.cpp: det-cr019
-int cr012Main(int argc, char** argv);        // cr012_two_heap.cpp: cr012 a|e
+/// Runs the `promo` arm (promo_sweep.cpp): parallel promotion while a lazy sweep is pending. `argv[0]` is the arm's
+/// name. Returns the exit status.
+int promoSweepMain(int argc, char** argv);
+/// Runs the `ylos-sweep` arm (ylos_sweep.cpp): parallel minors of a semi-space nursery that sweep on demand while they
+/// age young large objects. `argv[0]` is the arm's name. Returns the exit status.
+int ylosSweepMain(int argc, char** argv);
+/// Runs one of `det-cr014-live`, `det-cr001` and `det-cr002` (promo_sweep.cpp), named by `argv[0]`. Each puts two
+/// threads into one particular pair of accesses to the old generation's state. Returns 0, 3 if the pair was not
+/// reached, or 2 for another name.
+int promoDetMain(int argc, char** argv);
+/// Runs `det-cr019` (ylos_sweep.cpp), which was made to have one thread sweep over a young large object while another
+/// promotes it. Such objects now lie in blocks that are not swept, so it says that this cannot happen and returns 0, or
+/// 3 if its setup fails.
+int ylosDetMain(int argc, char** argv);
+/// Runs `cr012` (cr012_two_heap.cpp), in which two mutators share one allocator, a use that has to be opted into.
+/// `argv[1]` is the case, `a` or `e`. Returns 0, 3 if the case was not reached, or 2 for another case.
+int cr012Main(int argc, char** argv);
 namespace {
-// The default run's nine scenarios, for the arms below.
+/// The arguments of one entry of `kDefaultList`, as `scenario` takes them.
 struct ListEntry {
     unsigned bg, slices;
     uint64_t seed;
@@ -562,20 +648,23 @@ struct ListEntry {
     bool regions;
     unsigned collectors, age;
 };
+/// The first nine scenarios of the default run, for `armMain`. `main` writes them out again, so the two must be kept
+/// alike by hand.
 const ListEntry kDefaultList[] = {
     {2, 4, 1, 1, true, 1, 1}, {4, 16, 2, 1, true, 1, 1}, {3, 8, 3, 1, true, 1, 1},
     {2, 4, 4, 4, true, 1, 1}, {4, 16, 5, 3, true, 1, 1},
     {2, 4, 6, 4, true, 1, 1},  {2, 4, 7, 4, true, 4, 1},
     {2, 4, 8, 4, true, 1, 2},  {2, 4, 9, 4, true, 1, 3},
 };
-// `gc-heap-tsan pool|ylos [jitter_us [first [count]]]`: the default list (or
-// entries [first, first + count) of it) with the arm's knobs. jitter_us sets
-// ECO_GC_HELPER_JITTER_US before the allocator's first initialize (pool jobs,
-// mark gang, background gang and tenure collectors sleep a random [0, n) us).
-//   pool: CR-006 -- gc_thread_mode 2 (Knobs::pool) plus the CR-020 families
-//         every 2 steps, whose promoted Arrays become old garbage the
-//         post-sweep shrink releases (so the pool has discard work);
-//   ylos: CR-020 -- the families every 2 steps, gc_thread_mode 0.
+/// Runs `gc-heap-tsan pool|ylos [jitter_us [first [count]]]` and returns 0. A failed check exits with status 1.
+///
+/// It runs the entries of `kDefaultList` from index `first`, at most `count` of them, by default all, with a new family
+/// every second step. `pool` also turns the helper pool on; the families' Arrays, once promoted and dead, give a major
+/// blocks to release and so the pool pages to discard. If the range holds no entry it still prints PASS.
+///
+/// A `jitter_us` other than 0 sets `ECO_GC_HELPER_JITTER_US`, which makes the collector's threads sleep for a random
+/// time up to that many microseconds before their work, to vary the timing. The allocator reads it when it is first
+/// initialised. With 0 the variable is left as it was.
 int armMain(int argc, char** argv) {
     const bool pool = std::strcmp(argv[1], "pool") == 0;
     if (argc > 2 && std::strcmp(argv[2], "0") != 0) setenv("ECO_GC_HELPER_JITTER_US", argv[2], 1);
@@ -592,17 +681,26 @@ int armMain(int argc, char** argv) {
     std::printf("heap_driver %s PASS\n", argv[1]);
     return 0;
 }
-// Register CR-037 / CR-017 (plans/threaded-gc-register-repros-impl.md Step
-// 30): `gc-heap-tsan lbaba [jitter_us [seed0]]`. Region nursery (mode 2, one
-// collector), ages 1 and 2, B = 1..4 background markers, fixed family lengths
-// 1600 and 4500 (12,816 / 36,016 B: a bag cell and a large block). Every third
-// step a large string of the family Array's size dies and an idle STW major
-// frees it, so the next family's YLOS Array can take its freed lb_bodies cell
-// (CR-037); a young x -> an old doomed Tuple2, both dying one step later
-// (CR-017); cycles forced off the idle major's step. Oracles: "a family's young
-// element changed" or TV7 (CR-037); IM4 or "parallel marker reached nursery
-// object" (CR-017); TSan reports. Passes since register-fixes Phase 3 (2026-09-30: CR-037 and CR-017
-// fixed); not in the default run.
+/// Runs `gc-heap-tsan lbaba [jitter_us [seed0]]` and returns 0. A failed check exits with status 1.
+///
+/// The sixteen scenarios look for two faults in which the collector trusts an address after its object has died:
+///
+///   - A minor notes the bodies of the large strings that its survivors hold, by address. If the string dies, an
+///     explicit major frees the body, and a new young large Array gets the address, the note must not make the next
+///     minor take the Array for one already visited, or its young elements would be lost. The family check would show
+///     that.
+///   - A young pair dies while it refers to an old pair that also dies, and an explicit major frees the old one. The
+///     snapshot of the next mark cycle visits the young objects still in the nursery and must not follow the dead one's
+///     reference. The validators would show that.
+///
+/// So in every third step a large string and, from step 9 on, such a pair are made, and in the next they are dropped, a
+/// major runs, a new family is built and its first minor is followed by a check. A cycle is due every two to four
+/// steps, and is forced if none is running, after the major when both fall in one step. The runs cover promotion ages 1
+/// and 2, one to four background markers and two Array lengths. At 4500 elements the string's body and the Array each
+/// take a large block of their own. At 1600 they are placed in separate sets of shared blocks, so the Array can get the
+/// body's address only if the whole block is given back in between. Nothing checks that an address was reused.
+///
+/// `jitter_us` is as for `armMain`. The runs are seeded from `seed0`, 1 by default, upwards.
 int lbabaMain(int argc, char** argv) {
     if (argc > 2 && std::strcmp(argv[2], "0") != 0) setenv("ECO_GC_HELPER_JITTER_US", argv[2], 1);
     const uint64_t seed0 = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 1;
@@ -631,55 +729,43 @@ int lbabaMain(int argc, char** argv) {
     return 0;
 }
 }  // namespace
+/// Runs the arm that the first argument names, or the default run if it names none, and returns the exit status. The
+/// file comment lists the arms. A misspelt name therefore starts the default run, unless it begins with `det-cr0`.
 int main(int argc, char** argv) {
-    // M4: `gc-heap-tsan promo [seed [rounds [workers [jitter_us [exact
-    // [sweep_bytes]]]]]]`, parallel promotion during a pending lazy sweep
-    // (promo_sweep.cpp). Clean since CR-001, CR-002 and CR-016 were fixed
-    // (register-fixes Phases 1-2); the default run below still leaves it out.
+    // promo [seed [rounds [workers [jitter_us [exact [sweep_bytes [tail]]]]]]]
     if (argc >= 2 && std::strcmp(argv[1], "promo") == 0) return promoSweepMain(argc - 1, argv + 1);
-    // CR-006 / CR-020 arms (armMain above).
     if (argc >= 2 && (std::strcmp(argv[1], "pool") == 0 || std::strcmp(argv[1], "ylos") == 0))
         return armMain(argc, argv);
-    // CR-037 / CR-017: `gc-heap-tsan lbaba [jitter_us [seed0]]` (lbabaMain above).
     if (argc >= 2 && std::strcmp(argv[1], "lbaba") == 0) return lbabaMain(argc, argv);
-    // CR-019: `gc-heap-tsan ylos-sweep [seed [rounds [workers [jitter_us [age
-    // [sweep_bytes]]]]]]` (ylos_sweep.cpp): a legacy parallel minor sweeps a
-    // mixed block holding a young large object that another worker ages.
+    // ylos-sweep [seed [rounds [workers [jitter_us [age [sweep_bytes]]]]]]
     if (argc >= 2 && std::strcmp(argv[1], "ylos-sweep") == 0) return ylosSweepMain(argc - 1, argv + 1);
-    // Register reproductions (Phase C): `det-cr014-live`, `det-cr001 {rf|wf}
-    // {inloop|tail}`, `det-cr002`, `det-cr019 {t1first|t2first}`, `cr012 {a|e}`.
-    // Exit 0 clean, 3 NOT REACHED, 66 a TSan report (expected today).
+    // det-cr014-live, det-cr001 {rf|wf} {inloop|tail}, det-cr002, det-cr019 {t1first|t2first}, cr012 {a|e}. These
+    // return 0 or 3; a TSan report replaces the exit status with TSan's own. The second test catches every other
+    // det-cr0 name.
     if (argc >= 2 && std::strcmp(argv[1], "det-cr019") == 0) return ylosDetMain(argc - 1, argv + 1);
     if (argc >= 2 && std::strncmp(argv[1], "det-cr0", 7) == 0) return promoDetMain(argc - 1, argv + 1);
     if (argc >= 2 && std::strcmp(argv[1], "cr012") == 0) return cr012Main(argc - 1, argv + 1);
-    // plans/region-nursery-everywhere.md Phase 4: every scenario of the default
-    // run is on the region nursery (scenarios 1-5 and 10 were legacy until
-    // 2026-10-09).
+    // Serial minors.
     scenario(2, 4, 1);
     scenario(4, 16, 2);
     scenario(3, 8, 3);
-    // threaded-gc-06: parallel minors overlapping background episodes.
+    // Minors that may use several workers.
     scenario(2, 4, 4, 4);
     scenario(4, 16, 5, 3);
-    // threaded-gc-07: the region nursery with concurrent tenuring (mode 2),
-    // a 5c cycle every ~40 minors, 4 parallel minor workers.
+    // The same with other seeds, then with four tenure collectors, which can share a tenure job.
     scenario(2, 4, 6, 4, /*regions=*/true, /*collectors=*/1);
     scenario(2, 4, 7, 4, /*regions=*/true, /*collectors=*/4);
-    // threaded-gc-07b: tenure ageing (k = 2, 3): the ageing mark on the
-    // collector, the zap in the merge, 5c cycles, 4 minor workers.
+    // Objects that survive two or three minors before they are promoted, so that a tenure job also marks the ones that
+    // stay in the nursery, and the merge clears those found dead.
     scenario(2, 4, 8, 4, /*regions=*/true, /*collectors=*/1, /*age=*/2);
     scenario(2, 4, 9, 4, /*regions=*/true, /*collectors=*/1, /*age=*/3);
-    // Register CR-006 and CR-020: the helper pool (gc_thread_mode 2) and the
-    // young large object families, two region scenarios (the `pool` arm runs
-    // all nine).
+    // The helper pool and the families together.
     Knobs pool_ylos;
     pool_ylos.pool = true;
     pool_ylos.ylos_every = 2;
     scenario(2, 4, 10, 4, /*regions=*/true, 1, 1, pool_ylos);
     scenario(2, 4, 11, 4, /*regions=*/true, 1, 1, pool_ylos);
-    // Register CR-019 (fixed 2026-10-01, register-fixes 6.1): the ylos-sweep
-    // arm at its defaults (a legacy parallel minor sweeps a mixed block whose
-    // young YLOS another worker ages; about 3 s), expected clean.
+    // The only part of the default run on the semi-space nursery.
     {
         char a0[] = "ylos-sweep";
         char* av[] = {a0, nullptr};

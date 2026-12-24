@@ -1,15 +1,13 @@
 //===- UdpManager.cpp - The C++ effect manager of Socket.Udp --------------===//
 //
-// The manager's state is one `ManagerState` entry in a `Registry`, which keeps the router and the taggers as encoded
-// words the collector updates, and empties itself on a heap reset; `state()` then makes a fresh entry.
+// The state is one `ManagerState`, kept in a `Registry` because it holds heap references between calls. The state that
+// `PlatformRuntime` keeps for a manager is not used: here it is always unit.
 //
-// onEffects copies the subscriptions out of the list without allocating, replaces the state with them, and then
-// calls `udpTablesSyncSubscriptions` so that each socket's receiving and hold follow the new subscriptions. It calls
-// no tagger: datagrams held while a socket had no subscriber are delivered later, from the socket event drain.
+// Nothing is delivered during an update. If a subscribed socket already has held datagrams,
+// `udpTablesSyncSubscriptions` only asks the socket event drain to deliver them.
 //
-// Delivery copies a socket's taggers into a vector rooted as a stack-root range before calling any of them, since
-// sending a message to the application and running the scheduler may lead to onEffects replacing the state. Every
-// tagger receives the same DgramT value.
+// A delivery can change the subscriptions it is working through. A message runs the program's `update`, and the
+// subscriptions that follow from it replace the state, so a delivery works from its own rooted copy of the taggers.
 //
 //===----------------------------------------------------------------------===//
 
@@ -29,12 +27,14 @@ namespace {
 
 using namespace UdpManager;
 
-/// The manager's state: the router of the last update and the taggers of its subscriptions.
+/// What the last update gave the manager: its router, the value through which messages are sent to the program, and the
+/// taggers of the current subscriptions. The words are encoded heap references, which the registry's scanner keeps
+/// current.
 struct ManagerState {
-    uint64_t routerEnc = 0;
-    std::map<int64_t, std::vector<uint64_t>> taggers;   ///< Encoded taggers by socket id, in subscription order.
+    uint64_t routerEnc = 0;   ///< 0 until the first update.
+    std::map<int64_t, std::vector<uint64_t>> taggers;   ///< By socket id, in subscription order.
 
-    /// Calls `f` on the router word and every tagger word, for the registry's scanner.
+    /// Calls `f` on the router word, which may be 0, and on every tagger word, as `Registry` requires of an entry.
     template <typename F>
     void forEachWord(F&& f) {
         f(routerEnc);
@@ -43,14 +43,15 @@ struct ManagerState {
     }
 };
 
-/// Returns the registry holding the manager's state, created on first use and never deleted.
+/// Returns the registry that holds the state. It is made on first use and never destroyed, so the reference stays
+/// valid.
 Registry<ManagerState>& registry() {
     static auto* r = new Registry<ManagerState>("eco-system-socket-udp-manager");   // leaky
     return *r;
 }
 
-/// Returns the manager's state entry, making a new, empty one when there is none, as after a heap reset. The
-/// reference is valid until the registry next discards its entries on a heap reset.
+/// Returns the manager's state, making an empty one if there is none, as on the first call and the first after a heap
+/// reset. The reference is valid until the registry is next used after a heap reset.
 ManagerState& state() {
     static int64_t id = 0;
     auto& r = registry();
@@ -61,21 +62,25 @@ ManagerState& state() {
 
 // --- Manager closures ------------------------------------------------------------
 
-/// Evaluates `init : Task Never ()`, a closure of no arguments: returns a Task that succeeds with unit.
+/// Returns a Task that succeeds with unit, the manager's initial state. It is the manager's `init`, a closure of no
+/// arguments.
 void* initEval(void*[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(alloc::unit())));
 }
 
-/// Evaluates `onEffects : Router -> List (MyCmd msg) -> List (MySub msg) -> () -> Task Never ()`: replaces the
-/// router and the taggers with those of `args[0]` and `args[2]`, brings the UDP sockets in line with them, and returns
-/// a Task that succeeds with unit. List elements for which `resolve` returns null, or with another constructor, are
-/// skipped.
+/// Replaces the manager's router with `args[0]` and its taggers with those of the subscriptions `args[2]`, brings the
+/// UDP sockets in line with them, and returns a Task that succeeds with unit. An element whose constructor is not
+/// `OnMessage` is skipped. On Windows it ends the process if there is any subscription.
+///
+/// It is the manager's `onEffects : Router -> List (MyCmd msg) -> List (MySub msg) -> () -> Task Never ()`. The
+/// commands `args[1]` and the state `args[3]` are not read.
 void* onEffectsEval(void* args[]) {
     HPointer router = dec(args[0]);
     HPointer subs = dec(args[2]);
     Elm::StackRootGuard g(&router, &subs);
 
-    // Nothing allocates during the walk, so the raw `sub` pointers stay valid.
+    // Neither the cursor nor the words in `wanted` are seen by the collector, so nothing may allocate on the Elm heap
+    // from here until `wanted` has been moved into the state.
     std::map<int64_t, std::vector<uint64_t>> wanted;
     for (alloc::ListCursor c(subs); !c.done(); c.next()) {
         void* obj = Allocator::resolveFast(c.current().p);
@@ -86,12 +91,11 @@ void* onEffectsEval(void* args[]) {
     }
 
 #if defined(_WIN32)
-    // A Sub cannot fail, so an unsupported one is fatal.
+    // A subscription has no way to report an error to the program.
     if (!wanted.empty())
         ::Eco::Kernel::reportFatal("eco/system: Socket.Udp.onMessage is not supported on Windows yet");
 #endif
 
-    // Registry update: POD only, no heap allocation while `st` is live.
     {
         ManagerState& st = state();
         st.routerEnc = enc(router);
@@ -103,15 +107,16 @@ void* onEffectsEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(alloc::unit())));
 }
 
-/// Evaluates `onSelfMsg : Router -> Never -> () -> Task Never ()`: returns a Task that succeeds with the state
-/// `args[2]`. No self message is ever sent.
+/// Returns a Task that succeeds with the state `args[2]`, unchanged. It is the manager's
+/// `onSelfMsg : Router -> Never -> () -> Task Never ()`. The manager sends itself no messages.
 void* onSelfMsgEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(dec(args[2]))));
 }
 
 
-/// Evaluates `subMap : (a -> b) -> MySub a -> MySub b`: returns a new `OnMessage` with the same socket id whose
-/// tagger applies `args[0]` after the old one. A value that is not an `OnMessage` heap object is returned unchanged.
+/// Returns an `OnMessage` for the same socket as the subscription `args[1]`, whose tagger applies `args[0]` to the
+/// result of the old one. A value with another constructor is returned unchanged. It is the manager's
+/// `subMap : (a -> b) -> MySub a -> MySub b`.
 void* subMapEval(void* args[]) {
     HPointer f = dec(args[0]);
     HPointer sub = dec(args[1]);
@@ -120,12 +125,12 @@ void* subMapEval(void* args[]) {
     int64_t socketId = 0;
     Elm::StackRootGuard g({&f, &sub, &old, &composed});
     {
-        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));   // no allocation in scope
+        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));   // not rooted: nothing in this block allocates
         if (s->ctor != CTOR_ON_MESSAGE) return reinterpret_cast<void*>(enc(sub));
         socketId = s->values[ON_MESSAGE_SOCKET_FIELD].i;
         old = s->values[ON_MESSAGE_TAGGER_FIELD].p;
     }
-    composed = Elm::Platform::composeTaggers(f, old);  // f (old x), each in its own kind
+    composed = Elm::Platform::composeTaggers(f, old);
     std::vector<Unboxable> fields{alloc::unboxedInt(socketId), alloc::boxed(composed)};
     return reinterpret_cast<void*>(enc(alloc::custom(CTOR_ON_MESSAGE, fields, ON_MESSAGE_MASK)));
 }
@@ -143,8 +148,7 @@ void udpManagerDeliver(int64_t socketId, HPointer& dgramT) {
     if (!udpManagerHasSubscribers(socketId)) return;
     HPointer router = alloc::listNil();
     Elm::StackRootGuard g(&router);
-    // Sending a message and running the scheduler may replace the taggers, so deliver from a rooted copy. Nothing
-    // allocates from the decodes to the range push.
+    // `taggers` is not rooted until its range is pushed, so nothing may allocate on the Elm heap before that.
     ManagerState& st = state();
     const std::vector<uint64_t>& words = st.taggers[socketId];
     std::vector<HPointer> taggers;
@@ -156,7 +160,7 @@ void udpManagerDeliver(int64_t socketId, HPointer& dgramT) {
     rs.pushStackRootRange(taggers.data(), taggers.size(), ~0ULL);
     for (size_t i = 0; i < taggers.size(); ++i) {
         {
-            // The tagger's message, in its own kind (PLAT_MSG_001).
+            // The message is passed on in the kind the tagger returns, so an Int, Float or Char stays raw.
             const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(dgramT);
             const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(taggers[i], &taggerArg, 1);
             PlatformRuntime::instance().sendToApp(router, msgSlot);
@@ -172,8 +176,8 @@ using namespace Eco::System;
 
 namespace {
 
-/// Allocates the manager's closures, rooted until they are encoded, and registers them under "Socket.Udp". There
-/// are no commands, so the `cmdMap` slot holds the Nil constant rather than a closure.
+/// Makes the manager's closures and registers them under "Socket.Udp". There are no commands, so `cmdMap` is left as
+/// the empty list, which `PlatformRuntime::ManagerInfo` takes to mean that there is no such closure.
 void registerUdpManager() {
     HPointer initCl = alloc::listNil();
     HPointer effCl = alloc::listNil();
@@ -185,9 +189,10 @@ void registerUdpManager() {
     effCl = alloc::allocClosure(&onEffectsEval, 4);
     selfCl = alloc::allocClosure(&onSelfMsgEval, 3);
     subMapCl = alloc::allocClosure(&subMapEval, 2);
+    // From here to the registration nothing may allocate: the words in `info` are not roots.
     PlatformRuntime::ManagerInfo info{enc(initCl), enc(effCl), enc(selfCl),
                                       enc(cmdMapCl), enc(subMapCl)};
-    PlatformRuntime::instance().registerManager("Socket.Udp", info);   // no allocation after encode
+    PlatformRuntime::instance().registerManager("Socket.Udp", info);
 }
 
 } // namespace

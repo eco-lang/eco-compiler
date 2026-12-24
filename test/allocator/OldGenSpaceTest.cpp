@@ -1,3 +1,44 @@
+// The old generation (`OldGenSpace`) keeps long-lived objects where they are and finds the dead ones by marking from
+// the roots and then sweeping. A fault in a phase can lose a live object or keep garbage, and in a whole program it
+// would show only later, far from its cause. These tests drive the phases one at a time through
+// `OldGenSpaceTestAccess`.
+//
+// Each test is a rapidcheck property. All but the size-class test start with `initAllocator`, which replaces the heap
+// with an empty one, so a test may stop with a mark or sweep unfinished. Objects are allocated straight into the old
+// generation, not promoted from the nursery. Most are Ints made by `allocateIntInOldGen`. The tests that take a
+// `HeapGraphDesc` build a small random graph instead, with at least one root index, in which an object refers only to
+// objects allocated before it. `runMarkAndSweep` runs a whole stop-the-world mark, the work after it and the first
+// slice of the sweep. No test here uses the mark cycles that run in steps beside the program.
+//
+// Where a test takes a count or a size from a rapidcheck range, rapidcheck scales the range from its lower end by the
+// generator size. At 50, the runner's default maximum size, about the lower half of a range is reached.
+// `rc::sizedRange(a, b, f)` asks for `[a, b + size * f)`, which is then scaled in the same way.
+//
+// An object is marked when its bit is set in the mark bitmap of its block. The marker sets the bit when it first finds
+// the object, before it scans the object's fields, so the bit of a root is set by `startMark` itself.
+//
+// What the tests establish:
+//
+// - Ints allocated in the old generation hold the values written to them.
+// - Rooted objects are marked once marking has run, in one large step, in small steps and in steps of one unit.
+// - With no roots there is nothing to mark, and no object is marked.
+// - Rooted Ints read back unchanged after one collection, after several, and after several with garbage allocated
+//   between them.
+// - `sizeClass` and `classToSize` agree on sizes up to 256 bytes, and slightly above.
+// - At least one freed cell is allocated again.
+// - A sweep driven in slices ends in the Idle phase.
+// - An Int allocated during a mark is marked at once. One allocated during a sweep holds its value when the sweep ends.
+// - `live_bytes` is 0 when everything is garbage, and close to the size of the rooted Ints when only they are live.
+// - Where a compaction leaves a forwarding stub, the stub leads to an Int with the original value.
+// - Embedded constants, which are words that stand for a value and refer to no object, are accepted as roots and in the
+//   fields of a `Cons`, a `DynRecord` and a `Closure`, and are not changed.
+//
+// Two tests assert only that nothing crashed: the collection of an unrooted graph, and collections of an empty heap.
+//
+// Among what is not tested: the mark bit of an object that is not a root, in the tests that mark a random graph with
+// roots; that a compaction selects any block; that a compaction updates references; pinned and large objects;
+// allocation without bitmap mode; and collection by several markers.
+
 #include "OldGenSpaceTest.hpp"
 #include <cstring>
 #include <iostream>
@@ -13,15 +54,17 @@
 
 using namespace Elm;
 
-// Helper to get thread-local OldGenSpace reference.
+/// Returns the old generation of the calling thread's heap, which must exist. The reference is valid until the heap is
+/// replaced, as the next `initAllocator` does.
 static OldGenSpace& getOldGen(Allocator& alloc) {
     auto* heap = AllocatorTestAccess::getThreadHeap(alloc);
     RC_ASSERT(heap != nullptr);
     return heap->getOldGen();
 }
 
-// Helper to get thread-local GCStats reference.
 #if ENABLE_GC_STATS
+/// Returns the statistics of the calling thread's heap, which must exist. The reference is valid until the heap is
+/// replaced. The marking functions take it only in builds with statistics.
 static GCStats& getStats(Allocator& alloc) {
     auto* heap = AllocatorTestAccess::getThreadHeap(alloc);
     RC_ASSERT(heap != nullptr);
@@ -29,16 +72,15 @@ static GCStats& getStats(Allocator& alloc) {
 }
 #endif
 
-// ============================================================================
-// Tests
-// ============================================================================
+// ---- Allocation, marking and collection ----
 
+/// Allocates random Ints and checks that at least one allocation succeeded and that each Int then holds its value. It
+/// stops at the first allocation that fails, so a later failure goes unnoticed.
 Testing::TestCase testOldGenAllocate("OldGenSpace allocate returns valid objects", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
-        // Allocate objects directly in old gen (size-scaled: 1-10 at size 0, up to 1-110 at size 1000)
         size_t num_objects = *rc::sizedRange<size_t>(1, 10, 0.1);
         std::vector<void*> objects;
         std::vector<i64> expected_values;
@@ -54,7 +96,6 @@ Testing::TestCase testOldGenAllocate("OldGenSpace allocate returns valid objects
 
         RC_ASSERT(!objects.empty());
 
-        // Verify all values intact
         for (size_t i = 0; i < objects.size(); i++) {
             ElmInt* elm_int = static_cast<ElmInt*>(objects[i]);
             RC_ASSERT(elm_int->value == expected_values[i]);
@@ -62,13 +103,15 @@ Testing::TestCase testOldGenAllocate("OldGenSpace allocate returns valid objects
     });
 });
 
+/// Roots every Int, starts a mark, runs one step of up to 1,000 units, and checks that each Int is marked.
+///
+/// `startMark` alone sets these bits, so the check does not depend on the step.
 Testing::TestCase testRootsMarkedAtStart("startMark pushes roots to mark stack", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
 
-        // Allocate objects in old gen (size-scaled: 1-10 at size 0, up to 1-110 at size 1000)
         size_t num_values = *rc::sizedRange<size_t>(1, 10, 0.1);
         std::vector<void*> objects;
         std::vector<HPointer> root_storage;
@@ -81,12 +124,10 @@ Testing::TestCase testRootsMarkedAtStart("startMark pushes roots to mark stack",
             root_storage.push_back(AllocatorTestAccess::toPointer(obj));
         }
 
-        // Register all objects as roots.
         for (auto& root : root_storage) {
             rootset.addRoot(&root);
         }
 
-        // Start marking
 #if ENABLE_GC_STATS
         GCStats& stats = getStats(alloc);
         OldGenSpaceTestAccess::startMark(oldgen, rootset.getRoots(), Allocator::instance(), stats);
@@ -94,7 +135,6 @@ Testing::TestCase testRootsMarkedAtStart("startMark pushes roots to mark stack",
         OldGenSpaceTestAccess::startMark(oldgen, rootset.getRoots(), Allocator::instance());
 #endif
 
-        // Do incremental marking
 #if ENABLE_GC_STATS
         bool more_work = OldGenSpaceTestAccess::incrementalMark(oldgen, 1000, stats);
 #else
@@ -102,17 +142,14 @@ Testing::TestCase testRootsMarkedAtStart("startMark pushes roots to mark stack",
 #endif
         (void)more_work;
 
-        // All roots should now be marked in the per-block bitmap.
         for (void* obj : objects) {
             RC_ASSERT(OldGenSpaceTestAccess::isObjectMarked(oldgen, obj));
         }
 
-        // Clean up roots.
         for (auto& root : root_storage) {
             rootset.removeRoot(&root);
         }
 
-        // Complete the GC to reset state.
 #if ENABLE_GC_STATS
         OldGenSpaceTestAccess::finishMarkAndSweep(oldgen, stats);
 #else
@@ -121,20 +158,19 @@ Testing::TestCase testRootsMarkedAtStart("startMark pushes roots to mark stack",
     });
 });
 
+/// Marks a random graph in small steps until no work is left, and checks that each root object is marked. The objects
+/// that the roots refer to are not checked.
 Testing::TestCase testRootsPreservedAfterIncrementalMark("Roots remain marked Black after incremental mark steps", []() {
     Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
-        // Allocate complex heap graph directly in old gen.
         std::vector<void*> objects = allocateHeapGraphInOldGen(oldgen, graph.nodes);
         RC_ASSERT(!objects.empty());
 
-        // Set up roots from graph description (RAII - auto-unregisters).
         GraphRoots roots = setupRootsFromGraph(alloc, graph, objects);
         RC_ASSERT(!roots.empty());
 
-        // Start marking.
 #if ENABLE_GC_STATS
         GCStats& stats = getStats(alloc);
         OldGenSpaceTestAccess::startMark(oldgen, alloc.getRootSet().getRoots(), Allocator::instance(), stats);
@@ -142,7 +178,6 @@ Testing::TestCase testRootsPreservedAfterIncrementalMark("Roots remain marked Bl
         OldGenSpaceTestAccess::startMark(oldgen, alloc.getRootSet().getRoots(), Allocator::instance());
 #endif
 
-        // Do incremental marking in small steps (size-scaled: 1-5 at size 0, up to 1-55 at size 1000).
         size_t step_size = *rc::sizedRange<size_t>(1, 5, 0.05);
         while (true) {
 #if ENABLE_GC_STATS
@@ -153,14 +188,12 @@ Testing::TestCase testRootsPreservedAfterIncrementalMark("Roots remain marked Bl
             if (!more) break;
         }
 
-        // All rooted objects should be marked in the per-block bitmap.
         for (size_t idx : graph.root_indices) {
             if (idx < objects.size()) {
                 RC_ASSERT(OldGenSpaceTestAccess::isObjectMarked(oldgen, objects[idx]));
             }
         }
 
-        // Complete the GC to reset state.
 #if ENABLE_GC_STATS
         OldGenSpaceTestAccess::finishMarkAndSweep(oldgen, stats);
 #else
@@ -169,13 +202,15 @@ Testing::TestCase testRootsPreservedAfterIncrementalMark("Roots remain marked Bl
     });
 });
 
+/// Checks that rooted random Ints hold their values after one collection.
+///
+/// Nothing is allocated afterwards, so an Int that was wrongly freed is noticed only if the sweep wrote over its value.
 Testing::TestCase testRootsPreservedAfterSweep("Root objects survive full GC cycle with values intact", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
 
-        // Allocate objects in old gen (size-scaled: 1-10 at size 0, up to 1-110 at size 1000)
         size_t num_values = *rc::sizedRange<size_t>(1, 10, 0.1);
         std::vector<void*> objects;
         std::vector<i64> expected_values;
@@ -190,38 +225,34 @@ Testing::TestCase testRootsPreservedAfterSweep("Root objects survive full GC cyc
             root_storage.push_back(AllocatorTestAccess::toPointer(obj));
         }
 
-        // Register all objects as roots.
         for (auto& root : root_storage) {
             rootset.addRoot(&root);
         }
 
-        // Run full GC.
         runMarkAndSweep(alloc);
 
-        // Verify all values preserved after GC.
         for (size_t i = 0; i < objects.size(); i++) {
             void* obj = readBarrier(root_storage[i]);
             ElmInt* elm_int = static_cast<ElmInt*>(obj);
             RC_ASSERT(elm_int->value == expected_values[i]);
         }
 
-        // Clean up roots.
         for (auto& root : root_storage) {
             rootset.removeRoot(&root);
         }
     });
 });
 
+/// Starts a mark with no roots over a random graph, and checks that the first step reports no work left and that no
+/// object of the graph is marked.
 Testing::TestCase testGarbageUnmarkedInIncrementalSteps("Objects with no roots remain White after incremental marking", []() {
     Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
-        // Allocate complex heap graph directly in old gen - but DON'T root them.
         std::vector<void*> garbage_objects = allocateHeapGraphInOldGen(oldgen, graph.nodes);
         RC_ASSERT(!garbage_objects.empty());
 
-        // Start mark with empty root set (no roots!).
 #if ENABLE_GC_STATS
         GCStats& stats = getStats(alloc);
         OldGenSpaceTestAccess::startMark(oldgen, alloc.getRootSet().getRoots(), Allocator::instance(), stats);
@@ -229,20 +260,17 @@ Testing::TestCase testGarbageUnmarkedInIncrementalSteps("Objects with no roots r
         OldGenSpaceTestAccess::startMark(oldgen, alloc.getRootSet().getRoots(), Allocator::instance());
 #endif
 
-        // Incremental mark should have nothing to do.
 #if ENABLE_GC_STATS
         bool more_work = OldGenSpaceTestAccess::incrementalMark(oldgen, 1000, stats);
 #else
         bool more_work = OldGenSpaceTestAccess::incrementalMark(oldgen, 1000);
 #endif
-        RC_ASSERT(!more_work);  // No roots means no work.
+        RC_ASSERT(!more_work);
 
-        // All garbage objects should be unmarked in the per-block bitmap.
         for (void* obj : garbage_objects) {
             RC_ASSERT(!OldGenSpaceTestAccess::isObjectMarked(oldgen, obj));
         }
 
-        // Clean up by running sweep.
 #if ENABLE_GC_STATS
         OldGenSpaceTestAccess::finishMarkAndSweep(oldgen, stats);
 #else
@@ -251,46 +279,43 @@ Testing::TestCase testGarbageUnmarkedInIncrementalSteps("Objects with no roots r
     });
 });
 
+/// Collects a random graph that has no roots. It shows only that the collection does not crash: nothing checks that the
+/// memory was reclaimed.
 Testing::TestCase testGarbageReclaimedAfterSweep("Unreachable objects are reclaimed by sweep", []() {
     Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
-        // Allocate complex heap graph directly in old gen - but DON'T root them.
         std::vector<void*> garbage_objects = allocateHeapGraphInOldGen(oldgen, graph.nodes);
         RC_ASSERT(!garbage_objects.empty());
 
-        // Run full GC with no roots - sweep processes everything.
         runMarkAndSweep(alloc);
 
-        // Test passes if GC completes without error.
         RC_ASSERT(true);
     });
 });
 
-// ============================================================================
-// Phase 1-2 Tests: Free-List Allocation
-// ============================================================================
+// ---- Size classes and reuse of freed cells ----
 
+/// Checks `sizeClass` and `classToSize` for one size, asked for from 1 to 512 bytes.
+///
+/// Up to `MAX_SMALL_SIZE` the class's cell size is exactly the size rounded up to 8. Above it the class is a medium one
+/// whose cells are large enough. At the runner's default maximum size no size exceeds 257, so the second case is almost
+/// never reached.
 Testing::TestCase testSizeClassCorrectness("Size class and class-to-size are consistent", []() {
     Testing::rcCheck([]() {
-        // Test sizes from 1 to 512 bytes.
         size_t size = *rc::gen::inRange<size_t>(1, 513);
 
         size_t cls = OldGenSpaceTestAccess::sizeClass(size);
 
         if (size <= MAX_SMALL_SIZE) {
-            // Should be a valid size class.
             RC_ASSERT(cls < NUM_SIZE_CLASSES);
 
-            // classToSize should return a size >= original (after alignment).
             size_t class_size = OldGenSpaceTestAccess::classToSize(cls);
             size_t aligned_size = (size + 7) & ~7;
             RC_ASSERT(class_size >= aligned_size);
-            RC_ASSERT(class_size == aligned_size);  // Should be exact for small sizes.
+            RC_ASSERT(class_size == aligned_size);
         } else {
-            // Above the small classes a size gets the first medium class whose cells hold it (MEDIUM_CLASS_BASE,
-            // doubling); 512 is within the first. The sentinel NUM_SIZE_CLASSES is only for sizes no class holds.
             RC_ASSERT(cls >= NUM_SMALL_CLASSES);
             RC_ASSERT(cls < NUM_SIZE_CLASSES);
             RC_ASSERT(OldGenSpaceTestAccess::classToSize(cls) >= ((size + 7) & ~size_t(7)));
@@ -298,17 +323,16 @@ Testing::TestCase testSizeClassCorrectness("Size class and class-to-size are con
     });
 });
 
+/// Roots every other Int, collects, allocates as many Ints as were freed, and checks that at least one of them has the
+/// address of a freed Int.
+///
+/// The rooted Ints keep the block in use and lie between the freed ones, so most freed cells are holes of one Int.
 Testing::TestCase testFreeListRoundTrip("Free list recycles memory after GC", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
 
-        // Allocate objects in old gen, rooting every other one. The rooted
-        // cells keep the underlying page alive across major GC, so the
-        // unrooted cells become individual entries on the size-class free
-        // list (rather than the whole page being released back to the bag,
-        // which would defeat the address-reuse property we want to test).
         size_t num_objects = *rc::gen::inRange<size_t>(64, 128);
         std::vector<void*> first_batch;
         std::vector<HPointer> root_storage;
@@ -328,12 +352,8 @@ Testing::TestCase testFreeListRoundTrip("Free list recycles memory after GC", []
             rootset.addRoot(&root);
         }
 
-        // Run GC: rooted cells survive in place, unrooted cells go on the
-        // free list of the corresponding size class.
         runMarkAndSweep(alloc);
 
-        // Allocate the unrooted slots back. They should come from the free
-        // list, landing at the same addresses as the freed cells.
         size_t num_freed = num_objects - root_storage.size();
         std::vector<void*> second_batch;
         for (size_t i = 0; i < num_freed; i++) {
@@ -342,8 +362,6 @@ Testing::TestCase testFreeListRoundTrip("Free list recycles memory after GC", []
             second_batch.push_back(obj);
         }
 
-        // At least one second-batch address should match a first-batch
-        // unrooted slot (i.e., a freed cell was recycled via the free list).
         size_t reused = 0;
         for (void* obj : second_batch) {
             for (size_t i = 0; i < first_batch.size(); i++) {
@@ -362,13 +380,16 @@ Testing::TestCase testFreeListRoundTrip("Free list recycles memory after GC", []
     });
 });
 
+/// Checks that the rooted ones among some random Ints hold their values after one or more collections.
+///
+/// Every object is an Int, so there is only one size. Each Int is rooted at random, and there may be no rooted one.
+/// Nothing is allocated between the collections.
 Testing::TestCase testMixedSizeAllocation("Mixed size allocations survive GC correctly", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
 
-        // Allocate objects of varying sizes, root some of them.
         size_t num_objects = *rc::gen::inRange<size_t>(5, 15);
         std::vector<void*> objects;
         std::vector<i64> values;
@@ -382,7 +403,6 @@ Testing::TestCase testMixedSizeAllocation("Mixed size allocations survive GC cor
             objects.push_back(obj);
             values.push_back(val);
 
-            // Root about half the objects.
             bool rooted = *rc::gen::arbitrary<bool>();
             is_rooted.push_back(rooted);
             if (rooted) {
@@ -390,18 +410,15 @@ Testing::TestCase testMixedSizeAllocation("Mixed size allocations survive GC cor
             }
         }
 
-        // Register roots.
         for (auto& root : root_storage) {
             rootset.addRoot(&root);
         }
 
-        // Run multiple GC cycles.
         size_t gc_cycles = *rc::gen::inRange<size_t>(1, 4);
         for (size_t c = 0; c < gc_cycles; c++) {
             runMarkAndSweep(alloc);
         }
 
-        // Verify rooted objects still have correct values.
         size_t root_idx = 0;
         for (size_t i = 0; i < num_objects; i++) {
             if (is_rooted[i]) {
@@ -412,30 +429,28 @@ Testing::TestCase testMixedSizeAllocation("Mixed size allocations survive GC cor
             }
         }
 
-        // Clean up roots.
         for (auto& root : root_storage) {
             rootset.removeRoot(&root);
         }
     });
 });
 
-// ============================================================================
-// Phase 3 Tests: Lazy Sweeping
-// ============================================================================
+// ---- Sweeping in slices ----
 
+/// Marks a random graph, sweeps it in slices of about 256 bytes until the phase is no longer Sweeping, and checks that
+/// no root object's header has become a forwarding stub.
+///
+/// A freed object would pass that check, since a free cell has a tag of its own. The values are not checked.
 Testing::TestCase testLazySweepPreservesLive("Lazy sweep preserves all live objects", []() {
     Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
-        // Allocate heap graph in old gen.
         std::vector<void*> objects = allocateHeapGraphInOldGen(oldgen, graph.nodes);
         RC_ASSERT(!objects.empty());
 
-        // Root some objects.
         GraphRoots roots = setupRootsFromGraph(alloc, graph, objects);
 
-        // Start marking.
 #if ENABLE_GC_STATS
         GCStats& stats = getStats(alloc);
         OldGenSpaceTestAccess::startMark(oldgen, alloc.getRootSet().getRoots(), Allocator::instance(), stats);
@@ -443,7 +458,6 @@ Testing::TestCase testLazySweepPreservesLive("Lazy sweep preserves all live obje
         OldGenSpaceTestAccess::startMark(oldgen, alloc.getRootSet().getRoots(), Allocator::instance());
 #endif
 
-        // Complete marking.
         while (true) {
 #if ENABLE_GC_STATS
             bool more = OldGenSpaceTestAccess::incrementalMark(oldgen, 100, stats);
@@ -453,39 +467,38 @@ Testing::TestCase testLazySweepPreservesLive("Lazy sweep preserves all live obje
             if (!more) break;
         }
 
-        // Transition to sweeping.
         OldGenSpaceTestAccess::transitionToSweeping(oldgen);
         RC_ASSERT(OldGenSpaceTestAccess::getGCPhase(oldgen) == GCPhase::Sweeping);
 
-        // Do lazy sweeps in small chunks.
         while (OldGenSpaceTestAccess::getGCPhase(oldgen) == GCPhase::Sweeping) {
             OldGenSpaceTestAccess::lazySweep(oldgen, 0, 256);
         }
 
-        // Verify rooted objects still intact.
         for (size_t idx : graph.root_indices) {
             if (idx < objects.size()) {
                 void* obj = objects[idx];
                 Header* hdr = getHeader(obj);
-                // After sweep, live objects should be White (reset from Black).
                 RC_ASSERT(hdr->tag != Tag_Forward);
             }
         }
     });
 });
 
+/// Sweeps some unrooted Ints in slices of about 64 bytes. It checks before each slice that the sweep's block position
+/// has not gone back, nor its address within the same block, and at the end that the phase is Idle.
+///
+/// A slice takes the whole gap up to the next marked object at once. Here nothing is marked and the Ints share one
+/// block, so the first slice should finish the sweep, leaving no two positions to compare.
 Testing::TestCase testSweepProgressMonotonicity("Sweep progress only moves forward", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
-        // Allocate some garbage objects.
         size_t num_objects = *rc::gen::inRange<size_t>(10, 30);
         for (size_t i = 0; i < num_objects; i++) {
             allocateIntInOldGen(oldgen, static_cast<i64>(i));
         }
 
-        // Start marking with no roots (all garbage).
 #if ENABLE_GC_STATS
         GCStats& stats = getStats(alloc);
         OldGenSpaceTestAccess::startMark(oldgen, alloc.getRootSet().getRoots(), Allocator::instance(), stats);
@@ -495,21 +508,17 @@ Testing::TestCase testSweepProgressMonotonicity("Sweep progress only moves forwa
         OldGenSpaceTestAccess::incrementalMark(oldgen, 1000);
 #endif
 
-        // Transition to sweeping.
         OldGenSpaceTestAccess::transitionToSweeping(oldgen);
 
         size_t prev_buffer_idx = 0;
         const char* prev_cursor = nullptr;
 
-        // Track sweep progress.
         while (OldGenSpaceTestAccess::getGCPhase(oldgen) == GCPhase::Sweeping) {
             size_t curr_buffer_idx = OldGenSpaceTestAccess::getSweepBufferIndex(oldgen);
             const char* curr_cursor = OldGenSpaceTestAccess::getSweepCursor(oldgen);
 
-            // Buffer index should only increase or stay same.
             RC_ASSERT(curr_buffer_idx >= prev_buffer_idx);
 
-            // Within same buffer, cursor should only move forward.
             if (curr_buffer_idx == prev_buffer_idx && prev_cursor != nullptr && curr_cursor != nullptr) {
                 RC_ASSERT(curr_cursor >= prev_cursor);
             }
@@ -520,23 +529,24 @@ Testing::TestCase testSweepProgressMonotonicity("Sweep progress only moves forwa
             OldGenSpaceTestAccess::lazySweep(oldgen, 0, 64);
         }
 
-        // Should end in Idle state.
         RC_ASSERT(OldGenSpaceTestAccess::getGCPhase(oldgen) == GCPhase::Idle);
     });
 });
 
+/// Allocates an Int before each slice of a sweep, and checks when the sweep has ended that each holds its value.
+///
+/// The new Ints are rooted only after the sweep, and no collection follows. At least one is allocated. How many more
+/// there are depends on how soon the sweep ends, and allocating also advances the sweep.
 Testing::TestCase testAllocationDuringSweep("Allocations during sweep are correctly handled", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
 
-        // Allocate some initial objects (garbage).
         for (size_t i = 0; i < 10; i++) {
             allocateIntInOldGen(oldgen, static_cast<i64>(i));
         }
 
-        // Start GC cycle.
 #if ENABLE_GC_STATS
         GCStats& stats = getStats(alloc);
         OldGenSpaceTestAccess::startMark(oldgen, alloc.getRootSet().getRoots(), Allocator::instance(), stats);
@@ -548,13 +558,11 @@ Testing::TestCase testAllocationDuringSweep("Allocations during sweep are correc
 
         OldGenSpaceTestAccess::transitionToSweeping(oldgen);
 
-        // Allocate new objects during sweep and root them.
         std::vector<void*> new_objects;
         std::vector<i64> new_values;
         std::vector<HPointer> new_roots;
 
         while (OldGenSpaceTestAccess::getGCPhase(oldgen) == GCPhase::Sweeping) {
-            // Allocate a new object.
             i64 val = static_cast<i64>(new_objects.size() + 1000);
             void* obj = allocateIntInOldGen(oldgen, val);
             if (obj) {
@@ -563,46 +571,41 @@ Testing::TestCase testAllocationDuringSweep("Allocations during sweep are correc
                 new_roots.push_back(AllocatorTestAccess::toPointer(obj));
             }
 
-            // Do a small sweep.
             OldGenSpaceTestAccess::lazySweep(oldgen, 0, 128);
         }
 
-        // Register roots for the new objects.
         for (auto& root : new_roots) {
             rootset.addRoot(&root);
         }
 
-        // New objects allocated during sweep should survive.
         for (size_t i = 0; i < new_objects.size(); i++) {
             void* obj = readBarrier(new_roots[i]);
             ElmInt* elm_int = static_cast<ElmInt*>(obj);
             RC_ASSERT(elm_int->value == new_values[i]);
         }
 
-        // Clean up.
         for (auto& root : new_roots) {
             rootset.removeRoot(&root);
         }
     });
 });
 
-// ============================================================================
-// Phase 4 Tests: Incremental Marking
-// ============================================================================
+// ---- Marking in steps ----
 
+/// Marks a random graph one unit at a time, and checks that this ends in at most 10,000 steps with each root object
+/// marked.
+///
+/// It does not compare the result with that of a full mark, and does not check the objects that the roots refer to.
 Testing::TestCase testIncrementalMarkEquivalence("Incremental marking produces same result as full marking", []() {
     Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
-        // Allocate heap graph.
         std::vector<void*> objects = allocateHeapGraphInOldGen(oldgen, graph.nodes);
         RC_ASSERT(!objects.empty());
 
-        // Root some objects.
         GraphRoots roots = setupRootsFromGraph(alloc, graph, objects);
 
-        // Do incremental marking with small steps.
 #if ENABLE_GC_STATS
         GCStats& stats = getStats(alloc);
         OldGenSpaceTestAccess::startMark(oldgen, alloc.getRootSet().getRoots(), Allocator::instance(), stats);
@@ -610,7 +613,6 @@ Testing::TestCase testIncrementalMarkEquivalence("Incremental marking produces s
         OldGenSpaceTestAccess::startMark(oldgen, alloc.getRootSet().getRoots(), Allocator::instance());
 #endif
 
-        // Use very small work units to test incremental behavior.
         size_t total_steps = 0;
         while (true) {
 #if ENABLE_GC_STATS
@@ -620,17 +622,15 @@ Testing::TestCase testIncrementalMarkEquivalence("Incremental marking produces s
 #endif
             total_steps++;
             if (!more) break;
-            RC_ASSERT(total_steps < 10000);  // Sanity check.
+            RC_ASSERT(total_steps < 10000);
         }
 
-        // All rooted objects and their transitive closure should be marked.
         for (size_t idx : graph.root_indices) {
             if (idx < objects.size()) {
                 RC_ASSERT(OldGenSpaceTestAccess::isObjectMarked(oldgen, objects[idx]));
             }
         }
 
-        // Complete sweep.
 #if ENABLE_GC_STATS
         OldGenSpaceTestAccess::finishMarkAndSweep(oldgen, stats);
 #else
@@ -639,13 +639,16 @@ Testing::TestCase testIncrementalMarkEquivalence("Incremental marking produces s
     });
 });
 
+/// Allocates five Ints between the steps of a mark and checks that each is marked at once, though the mark did not
+/// reach it. An Int allocated here would get its bit even if no mark were running, so this does not show that the
+/// allocation took the mark into account. After the collection it checks the values of these and of five Ints rooted
+/// before the mark.
 Testing::TestCase testMarkingWithAllocation("New allocations during marking survive", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
 
-        // Create some initial rooted objects.
         std::vector<void*> initial_objects;
         std::vector<HPointer> initial_roots;
         std::vector<i64> initial_values;
@@ -662,7 +665,6 @@ Testing::TestCase testMarkingWithAllocation("New allocations during marking surv
             rootset.addRoot(&root);
         }
 
-        // Start marking.
 #if ENABLE_GC_STATS
         GCStats& stats = getStats(alloc);
         OldGenSpaceTestAccess::startMark(oldgen, alloc.getRootSet().getRoots(), Allocator::instance(), stats);
@@ -670,28 +672,23 @@ Testing::TestCase testMarkingWithAllocation("New allocations during marking surv
         OldGenSpaceTestAccess::startMark(oldgen, alloc.getRootSet().getRoots(), Allocator::instance());
 #endif
 
-        // Allocate new objects during marking.
         std::vector<void*> new_objects;
         std::vector<HPointer> new_roots;
         std::vector<i64> new_values;
 
         for (size_t i = 0; i < 5; i++) {
-            // Do some marking work.
 #if ENABLE_GC_STATS
             OldGenSpaceTestAccess::incrementalMark(oldgen, 2, stats);
 #else
             OldGenSpaceTestAccess::incrementalMark(oldgen, 2);
 #endif
 
-            // Allocate during marking.
             i64 val = static_cast<i64>(i + 100);
             void* obj = allocateIntInOldGen(oldgen, val);
             new_objects.push_back(obj);
             new_roots.push_back(AllocatorTestAccess::toPointer(obj));
             new_values.push_back(val);
 
-            // New objects should be marked (survive this cycle): initObjectHeader
-            // sets the bit when allocating mid-cycle.
             RC_ASSERT(OldGenSpaceTestAccess::isObjectMarked(oldgen, obj));
         }
 
@@ -699,14 +696,12 @@ Testing::TestCase testMarkingWithAllocation("New allocations during marking surv
             rootset.addRoot(&root);
         }
 
-        // Complete GC.
 #if ENABLE_GC_STATS
         OldGenSpaceTestAccess::finishMarkAndSweep(oldgen, stats);
 #else
         OldGenSpaceTestAccess::finishMarkAndSweep(oldgen);
 #endif
 
-        // Verify all objects survived.
         for (size_t i = 0; i < initial_objects.size(); i++) {
             void* obj = readBarrier(initial_roots[i]);
             ElmInt* elm_int = static_cast<ElmInt*>(obj);
@@ -719,7 +714,6 @@ Testing::TestCase testMarkingWithAllocation("New allocations during marking surv
             RC_ASSERT(elm_int->value == new_values[i]);
         }
 
-        // Clean up.
         for (auto& root : initial_roots) {
             rootset.removeRoot(&root);
         }
@@ -729,17 +723,18 @@ Testing::TestCase testMarkingWithAllocation("New allocations during marking surv
     });
 });
 
-// ============================================================================
-// Phase 5 Tests: Fragmentation Statistics
-// ============================================================================
+// ---- Live-byte statistics ----
 
+/// Roots every other Int, collects, and checks that `live_bytes` is above 0 and at most `heap_bytes`, and that the
+/// utilization is from 0 to 1.
+///
+/// The last check follows from the others. `live_bytes` is not compared with the size of the rooted Ints.
 Testing::TestCase testUtilizationCalculation("Fragmentation stats are computed correctly", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
 
-        // Allocate objects, root about half.
         size_t num_objects = *rc::gen::inRange<size_t>(10, 30);
         std::vector<void*> objects;
         std::vector<HPointer> roots;
@@ -749,7 +744,6 @@ Testing::TestCase testUtilizationCalculation("Fragmentation stats are computed c
             void* obj = allocateIntInOldGen(oldgen, static_cast<i64>(i));
             objects.push_back(obj);
 
-            // Root every other object.
             if (i % 2 == 0) {
                 roots.push_back(AllocatorTestAccess::toPointer(obj));
                 expected_live += sizeof(ElmInt);
@@ -760,38 +754,33 @@ Testing::TestCase testUtilizationCalculation("Fragmentation stats are computed c
             rootset.addRoot(&root);
         }
 
-        // Run GC.
         runMarkAndSweep(alloc);
 
-        // Check fragmentation stats.
         const auto& stats = OldGenSpaceTestAccess::getFragStats(oldgen);
 
-        // Live bytes should be approximately what we rooted.
-        // (May have slight variance due to header alignment etc.)
         RC_ASSERT(stats.live_bytes > 0);
         RC_ASSERT(stats.heap_bytes >= stats.live_bytes);
 
-        // Utilization should be reasonable.
         float util = stats.utilization();
         RC_ASSERT(util >= 0.0f && util <= 1.0f);
 
-        // Clean up.
         for (auto& root : roots) {
             rootset.removeRoot(&root);
         }
     });
 });
 
+/// Checks that after a collection with rooted and unrooted Ints, `live_bytes` is from 0.9 to 1.5 times the size of the
+/// rooted ones.
 Testing::TestCase testLiveBytesAccuracy("Live bytes matches actual live objects", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
 
-        // Allocate and root specific objects.
         size_t num_roots = *rc::gen::inRange<size_t>(3, 10);
         std::vector<HPointer> roots;
-        size_t object_size = (sizeof(ElmInt) + 7) & ~7;  // Aligned size.
+        size_t object_size = (sizeof(ElmInt) + 7) & ~7;
 
         for (size_t i = 0; i < num_roots; i++) {
             void* obj = allocateIntInOldGen(oldgen, static_cast<i64>(i));
@@ -802,41 +791,38 @@ Testing::TestCase testLiveBytesAccuracy("Live bytes matches actual live objects"
             rootset.addRoot(&root);
         }
 
-        // Allocate garbage.
         size_t num_garbage = *rc::gen::inRange<size_t>(5, 15);
         for (size_t i = 0; i < num_garbage; i++) {
             allocateIntInOldGen(oldgen, static_cast<i64>(i + 1000));
         }
 
-        // Run GC.
         runMarkAndSweep(alloc);
 
-        // Check that live_bytes is close to expected.
         const auto& stats = OldGenSpaceTestAccess::getFragStats(oldgen);
         size_t expected_live = num_roots * object_size;
 
-        // Allow some tolerance for metadata/alignment.
         RC_ASSERT(stats.live_bytes >= expected_live * 0.9);
         RC_ASSERT(stats.live_bytes <= expected_live * 1.5);
 
-        // Clean up.
         for (auto& root : roots) {
             rootset.removeRoot(&root);
         }
     });
 });
 
-// ============================================================================
-// Phase 6 Tests: Incremental Compaction
-// ============================================================================
+// ---- Compaction, which only tests start ----
 
+/// Runs a compaction to its end after a collection, and checks that the Ints hold their values at the addresses the
+/// roots still have.
+///
+/// A compaction does not update roots, and leaves an evacuated Int's value in place beside the forwarding stub. So this
+/// reads the original Ints, not the copies. It does not check that any block was selected for evacuation.
 Testing::TestCase testEvacuationPreservesValues("Evacuated objects have correct values", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
 
-        // Allocate objects and root them.
         size_t num_objects = *rc::gen::inRange<size_t>(5, 15);
         std::vector<HPointer> roots;
         std::vector<i64> values;
@@ -852,38 +838,36 @@ Testing::TestCase testEvacuationPreservesValues("Evacuated objects have correct 
             rootset.addRoot(&root);
         }
 
-        // Run GC to establish buffer metadata.
         runMarkAndSweep(alloc);
 
-        // Trigger compaction if possible.
         OldGenSpaceTestAccess::scheduleCompaction(oldgen);
 
-        // Do compaction work.
         while (OldGenSpaceTestAccess::getCompactPhase(oldgen) != CompactionPhase::Idle) {
             OldGenSpaceTestAccess::incrementalCompactionSlice(oldgen, 1024);
         }
 
-        // Verify all values are preserved.
         for (size_t i = 0; i < roots.size(); i++) {
             void* obj = readBarrier(roots[i]);
             ElmInt* elm_int = static_cast<ElmInt*>(obj);
             RC_ASSERT(elm_int->value == values[i]);
         }
 
-        // Clean up.
         for (auto& root : roots) {
             rootset.removeRoot(&root);
         }
     });
 });
 
+/// Runs the evacuation part of a compaction, and checks that each forwarding stub found at an original address leads to
+/// an Int with the original value.
+///
+/// Nothing is checked if no block is selected for evacuation, and the test does not say so.
 Testing::TestCase testForwardingPointerCorrectness("Forwarding pointers point to valid objects", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
 
-        // Allocate objects.
         size_t num_objects = *rc::gen::inRange<size_t>(5, 15);
         std::vector<void*> original_addrs;
         std::vector<HPointer> roots;
@@ -901,23 +885,18 @@ Testing::TestCase testForwardingPointerCorrectness("Forwarding pointers point to
             rootset.addRoot(&root);
         }
 
-        // Run GC to establish metadata.
         runMarkAndSweep(alloc);
 
-        // Schedule and partially run compaction.
         OldGenSpaceTestAccess::scheduleCompaction(oldgen);
 
         if (OldGenSpaceTestAccess::getCompactPhase(oldgen) == CompactionPhase::Evacuating) {
-            // Do just the evacuation phase.
             while (OldGenSpaceTestAccess::getCompactPhase(oldgen) == CompactionPhase::Evacuating) {
                 OldGenSpaceTestAccess::incrementalCompactionSlice(oldgen, 256);
             }
 
-            // Check forwarding pointers (if any were created).
             for (size_t i = 0; i < original_addrs.size(); i++) {
                 void* fwd = OldGenSpaceTestAccess::getForwardingAddress(oldgen, original_addrs[i]);
                 if (fwd != nullptr) {
-                    // Forwarding pointer should point to a valid object.
                     Header* hdr = getHeader(fwd);
                     RC_ASSERT(hdr->tag == Tag_Int);
                     ElmInt* elm_int = static_cast<ElmInt*>(fwd);
@@ -926,29 +905,26 @@ Testing::TestCase testForwardingPointerCorrectness("Forwarding pointers point to
             }
         }
 
-        // Complete compaction.
         while (OldGenSpaceTestAccess::getCompactPhase(oldgen) != CompactionPhase::Idle) {
             OldGenSpaceTestAccess::incrementalCompactionSlice(oldgen, 1024);
         }
 
-        // Clean up.
         for (auto& root : roots) {
             rootset.removeRoot(&root);
         }
     });
 });
 
-// ============================================================================
-// Integration / Stress Tests
-// ============================================================================
+// ---- Whole collections ----
 
+/// Runs several collections, allocating unrooted Ints before each, and checks after each that the rooted Ints hold
+/// their values. An Int that was wrongly freed can be written over by a later allocation, which this would notice.
 Testing::TestCase testMultipleCycleStability("Multiple GC cycles maintain heap stability", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
 
-        // Create some long-lived rooted objects.
         size_t num_roots = *rc::gen::inRange<size_t>(3, 8);
         std::vector<HPointer> roots;
         std::vector<i64> values;
@@ -964,19 +940,15 @@ Testing::TestCase testMultipleCycleStability("Multiple GC cycles maintain heap s
             rootset.addRoot(&root);
         }
 
-        // Run many GC cycles with interleaved allocation.
         size_t num_cycles = *rc::gen::inRange<size_t>(5, 15);
         for (size_t cycle = 0; cycle < num_cycles; cycle++) {
-            // Allocate some garbage each cycle.
             size_t garbage_count = *rc::gen::inRange<size_t>(5, 20);
             for (size_t g = 0; g < garbage_count; g++) {
                 allocateIntInOldGen(oldgen, static_cast<i64>(cycle * 1000 + g));
             }
 
-            // Run GC.
             runMarkAndSweep(alloc);
 
-            // Verify roots still valid.
             for (size_t i = 0; i < roots.size(); i++) {
                 void* obj = readBarrier(roots[i]);
                 if (!obj) RC_FAIL("Root object became null after GC");
@@ -985,46 +957,39 @@ Testing::TestCase testMultipleCycleStability("Multiple GC cycles maintain heap s
             }
         }
 
-        // Clean up.
         for (auto& root : roots) {
             rootset.removeRoot(&root);
         }
     });
 });
 
+/// Collects a random graph and checks each root object's header: its tag is at most `Tag_Forward` and, unless it is a
+/// forwarding stub, its colour is White or Black.
+///
+/// The tag is not compared with the object's own, and a free cell would pass both checks. The collector never stores
+/// Grey, and it decides what is live from the mark bitmap, not from the colour.
 Testing::TestCase testHeaderConsistency("Rooted object headers remain valid after GC", []() {
     Testing::rcCheck([](const HeapGraphDesc& graph) {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
-        // Allocate heap graph.
         std::vector<void*> objects = allocateHeapGraphInOldGen(oldgen, graph.nodes);
         RC_ASSERT(!objects.empty());
 
-        // Root some objects.
         GraphRoots roots = setupRootsFromGraph(alloc, graph, objects);
 
-        // Verify all roots are registered
         RC_ASSERT(!roots.empty());
 
-        // Run GC.
         runMarkAndSweep(alloc);
 
-        // Verify rooted objects have valid headers.
-        // Note: After sweep, live objects should be White (reset from Black).
-        // But some objects may still be Black if they weren't in the sweep range
-        // (e.g., objects allocated in new buffers during marking).
         for (size_t idx : graph.root_indices) {
             if (idx < objects.size()) {
                 void* obj = objects[idx];
                 Header* hdr = getHeader(obj);
 
-                // Tag should be valid for this object type (0 to Tag_Forward=14).
                 bool valid_tag = hdr->tag <= Tag_Forward;
                 RC_ASSERT(valid_tag);
 
-                // Live objects should not be Grey (in the middle of marking).
-                // They should be either White (reset after sweep) or Black (survived).
                 if (hdr->tag != Tag_Forward) {
                     RC_ASSERT(hdr->color == static_cast<u32>(Color::White) ||
                               hdr->color == static_cast<u32>(Color::Black));
@@ -1034,11 +999,11 @@ Testing::TestCase testHeaderConsistency("Rooted object headers remain valid afte
     });
 });
 
+/// Runs three collections with nothing allocated. It shows only that they do not crash.
 Testing::TestCase testEmptyHeapBehavior("GC on empty heap completes without error", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
-        // Run GC on empty old gen - should complete without error.
         runMarkAndSweep(alloc);
         runMarkAndSweep(alloc);
         runMarkAndSweep(alloc);
@@ -1047,33 +1012,31 @@ Testing::TestCase testEmptyHeapBehavior("GC on empty heap completes without erro
     });
 });
 
+/// Checks that `live_bytes` is 0 after a collection of Ints with no roots.
 Testing::TestCase testAllGarbageHeap("GC reclaims all objects when none are rooted", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
 
-        // Allocate many objects but don't root any.
         size_t num_objects = *rc::gen::inRange<size_t>(20, 50);
         for (size_t i = 0; i < num_objects; i++) {
             allocateIntInOldGen(oldgen, static_cast<i64>(i));
         }
 
-        // Run GC.
         runMarkAndSweep(alloc);
 
-        // Check that live_bytes is 0 (all garbage).
         const auto& stats = OldGenSpaceTestAccess::getFragStats(oldgen);
         RC_ASSERT(stats.live_bytes == 0);
     });
 });
 
+/// Checks that Ints which are all rooted hold their values after a collection, and that `live_bytes` is above 0.
 Testing::TestCase testAllLiveHeap("GC preserves all objects when all are rooted", []() {
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
         auto& oldgen = getOldGen(alloc);
         auto& rootset = alloc.getRootSet();
 
-        // Allocate objects and root all of them.
         size_t num_objects = *rc::gen::inRange<size_t>(5, 15);
         std::vector<HPointer> roots;
         std::vector<i64> values;
@@ -1089,58 +1052,51 @@ Testing::TestCase testAllLiveHeap("GC preserves all objects when all are rooted"
             rootset.addRoot(&root);
         }
 
-        // Run GC.
         runMarkAndSweep(alloc);
 
-        // Verify all objects survived.
         for (size_t i = 0; i < roots.size(); i++) {
             void* obj = readBarrier(roots[i]);
             ElmInt* elm_int = static_cast<ElmInt*>(obj);
             RC_ASSERT(elm_int->value == values[i]);
         }
 
-        // Check that live_bytes is positive.
         const auto& stats = OldGenSpaceTestAccess::getFragStats(oldgen);
         RC_ASSERT(stats.live_bytes > 0);
 
-        // Clean up.
         for (auto& root : roots) {
             rootset.removeRoot(&root);
         }
     });
 });
 
-// ============================================================================
-// Embedded-constant HPointer coverage
-// ============================================================================
+// ---- Embedded constants ----
 //
-// Embedded constants (Unit, EmptyRec, True, False, Nil, Nothing, EmptyString)
-// are encoded in the HPointer `constant` field (values 1..7; the Heap.hpp
-// `Constant` enum is off-by-one from the MLIR/runtime encoding, so these
-// tests build HPointers directly using the runtime encoding 1..7).
-//
-// `Allocator::fromPointerRaw` asserts that `constant == 0`. Every mark-path
-// site must therefore filter embedded constants *before* the call, otherwise
-// a major GC crashes as soon as an embedded constant appears as a root or
-// an object field. This suite pins that contract.
-//
-// Encoding (from RuntimeExports.cpp:MlirConstantKind):
-//   1=Unit 2=EmptyRec 3=True 4=False 5=Nil 6=Nothing 7=EmptyString
+// An embedded constant is an `HPointer` with `ptr_ind` set, whose `constant` field says which value it stands for. It
+// has no address, and `Allocator::fromPointerRaw` asserts that it is not given one. The marker must therefore skip
+// these words wherever it finds them, as a root or in a field, or a collection aborts in a build with assertions. The
+// codes below repeat those of `Constant` in `Heap.hpp`. Unit, the empty record, Nil, Nothing and the empty String share
+// one.
 
 namespace {
 
-// New 2-bit constant codes (plan D3): False=0, True=1, Empty=2. The five former
-// empties (Unit/EmptyRec/Nil/Nothing/EmptyString) all collapse to Empty.
+/// The code of False.
 constexpr u64 kConstFalse       = 0;
+/// The code of True.
 constexpr u64 kConstTrue        = 1;
+/// The code that every empty value shares.
 constexpr u64 kConstEmpty       = 2;
+/// The code of Unit, the same as that of the other empty values.
 constexpr u64 kConstUnit        = kConstEmpty;
+/// The code of the empty record, the same as that of the other empty values.
 constexpr u64 kConstEmptyRec    = kConstEmpty;
+/// The code of the empty list, the same as that of the other empty values.
 constexpr u64 kConstNil         = kConstEmpty;
+/// The code of Nothing, the same as that of the other empty values.
 constexpr u64 kConstNothing     = kConstEmpty;
+/// The code of the empty String, the same as that of the other empty values.
 constexpr u64 kConstEmptyString = kConstEmpty;
 
-// Build an HPointer that encodes one of the embedded constants (ptr_ind set).
+/// Returns the embedded constant with the code `constant_index`, one of the `kConst` values above.
 HPointer makeEmbeddedConstant(u64 constant_index) {
     HPointer hp{};
     hp.ptr_ind  = 1;
@@ -1150,11 +1106,10 @@ HPointer makeEmbeddedConstant(u64 constant_index) {
 
 } // namespace
 
-// Regression: startMark currently calls `fromPointerRaw(*root)` unconditionally,
-// so registering any embedded-constant HPointer as a root fires the
-// `ptr.constant == 0` assertion in debug builds. The jit_roots loop in the
-// same function already filters values with a non-zero constant tag; the
-// root-HPointer loop must do the same.
+/// Collects with two roots, the embedded constant Nil and an Int. It checks that the Int holds its value and that the
+/// constant's address and code fields are unchanged.
+///
+/// It guards against `startMark` treating every root as an address.
 Testing::TestCase testStartMarkSkipsEmbeddedConstantRoot(
     "startMark does not crash when an embedded-constant HPointer is in the root set",
     []() {
@@ -1181,13 +1136,10 @@ Testing::TestCase testStartMarkSkipsEmbeddedConstantRoot(
         OldGenSpaceTestAccess::finishMarkAndSweep(oldgen);
 #endif
 
-        // Real rooted object is the authoritative signal that startMark
-        // walked the root set without aborting.
         ElmInt* live = static_cast<ElmInt*>(readBarrier(real_root));
         if (!live) RC_FAIL("real root did not survive mark/sweep");
         RC_ASSERT(live->value == 42);
 
-        // Embedded-constant root must be unchanged — no forwarding, no mutation.
         RC_ASSERT(nil_root.ptr == 0);
         RC_ASSERT(nil_root.constant == kConstNil);
 
@@ -1196,8 +1148,10 @@ Testing::TestCase testStartMarkSkipsEmbeddedConstantRoot(
     });
 });
 
-// Exhaustive coverage of every embedded-constant tag value to catch a
-// regression if a new kind is added without extending the filter.
+/// Does the same with seven constants as roots, and checks that each is still the same embedded constant.
+///
+/// Five of the seven are the same word, so only three different constants are tested: False, True and Empty. A
+/// null-cons word, the fourth kind, is not tested.
 Testing::TestCase testStartMarkAcceptsAllEmbeddedConstantTags(
     "startMark accepts all seven embedded-constant tags as roots",
     []() {
@@ -1235,8 +1189,8 @@ Testing::TestCase testStartMarkAcceptsAllEmbeddedConstantTags(
 
         for (size_t i = 0; i < const_roots.size(); i++) {
             RC_ASSERT(const_roots[i].ptr == 0);
-            RC_ASSERT(const_roots[i].ptr_ind == 1);           // still an embedded constant
-            RC_ASSERT(const_roots[i].constant == kVals[i]);   // unchanged by mark/sweep
+            RC_ASSERT(const_roots[i].ptr_ind == 1);
+            RC_ASSERT(const_roots[i].constant == kVals[i]);
         }
 
         for (auto& r : const_roots) rootset.removeRoot(&r);
@@ -1244,9 +1198,8 @@ Testing::TestCase testStartMarkAcceptsAllEmbeddedConstantTags(
     });
 });
 
-// Cons.tail = Nil is the most common embedded-constant field site: every
-// list terminates here. markHPointer handles it correctly; this test locks
-// that in.
+/// Collects a rooted `Cons` whose head is an Int object and whose tail is Nil. It checks that the cell keeps its tag
+/// and its tail, and that the Int, reachable only through the cell, holds its value.
 Testing::TestCase testMarkConsTailIsEmbeddedNil(
     "Mark traversal skips Nil embedded constant in Cons.tail",
     []() {
@@ -1283,8 +1236,8 @@ Testing::TestCase testMarkConsTailIsEmbeddedNil(
     });
 });
 
-// DynRecord.fieldgroup = EmptyRec arises for `{}`; values may also hold
-// embedded constants. markChildren walks both through markHPointer.
+/// Collects a rooted `DynRecord` whose field group is the empty record and whose two values are True and an Int object.
+/// It checks the tag, both constants, and the value of the Int, which is reachable only through the record.
 Testing::TestCase testMarkDynRecordWithEmbeddedConstants(
     "Mark traversal handles DynRecord with embedded-constant fieldgroup and values",
     []() {
@@ -1330,8 +1283,8 @@ Testing::TestCase testMarkDynRecordWithEmbeddedConstants(
     });
 });
 
-// Closures routinely capture Bool/Maybe values, which are embedded constants
-// in the ABI. Exercises the boxed-slot branch of Tag_Closure in markChildren.
+/// Collects a rooted `Closure` with one captured value, False, in a slot of kind 0, the kind that holds an `HPointer`.
+/// It checks the tag and the captured constant. The closure has no evaluator and is never called.
 Testing::TestCase testMarkClosureCapturesEmbeddedConstant(
     "Mark traversal handles Closure capturing an embedded-constant boolean",
     []() {

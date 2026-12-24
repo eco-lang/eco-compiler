@@ -1,4 +1,26 @@
 //===- StringExports.cpp - C-linkage exports for String module -------------===//
+//
+// Defines the C entry points of elm/core's `String` kernel, which `KernelExports.h` declares and describes.
+//
+// Most of them only turn argument words into addresses, call the function of the same name in `String.hpp`, and turn
+// the result back into a word. The addresses are taken just before the call, with nothing between that can collect.
+//
+// `map`, `filter`, `any`, `all`, `foldl` and `foldr` have their loops here, because they call an Elm closure for each
+// Char. Two facts shape those loops.
+//
+// - A closure call is a *GC point*: it may run a collection, which can move the String, the closure and the
+//   accumulator. So a loop reads the Chars from a copy in C++ memory, a `CharSnapshot`, and keeps the closure and a
+//   boxed accumulator in roots. It needs no root for the String.
+// - A closure has a *slot kind* for each argument and for its result: 0 for an `HPointer` word, 1 for a raw Int, 2 for
+//   a raw Float and 3 for a raw Char. A loop calls the closure through a `DirectCall`, which reads these kinds only
+//   once, if `DirectCall::ok` is true and the kinds the loop tests are the ones it needs. Otherwise it takes the
+//   general path, through `eco_apply_closure_eval` or `eco_apply_closure_typed`, which inspect the closure at each
+//   call.
+//
+// A Char is one code point. The loops take a valid surrogate pair as one Char, and a surrogate that is not part of one
+// as a Char of its own.
+//
+//===----------------------------------------------------------------------===//
 
 #include "../KernelExports.h"
 #include "../ExportHelpers.hpp"
@@ -17,6 +39,7 @@ using namespace Elm::Kernel;
 
 extern "C" {
 
+// This must not collect: the compiler's table of kernel facts records that it allocates nothing on the Elm heap.
 int64_t Elm_Kernel_String_length(HPtr str) {
     uint64_t str_bits = str.toBits();
     HPointer h = Export::decode(str_bits);
@@ -38,8 +61,7 @@ HPtr Elm_Kernel_String_join(HPtr sep, HPtr stringList) {
     return HPtr::fromBits(Export::encode(result));
 }
 
-// See CharExports.cpp for why this takes uint64_t instead of uint32_t. The
-// Char is a code point; String::cons encodes it as 1 or 2 UTF-16 units.
+// The mask discards the upper half of the argument register, which native code leaves unspecified for a Char.
 HPtr Elm_Kernel_String_cons(uint64_t c_raw, HPtr str) {
     uint32_t c = static_cast<uint32_t>(c_raw & 0xFFFFFFFFu);
     HPointer result = String::cons(c, Export::toPtr(str.toBits()));
@@ -114,6 +136,7 @@ HPtr Elm_Kernel_String_endsWith(HPtr suffix, HPtr str) {
     return HPtr::fromBits(Export::encodeBoxedBool(String::endsWith(Export::toPtr(suffix.toBits()), Export::toPtr(str.toBits()))));
 }
 
+// This must not collect, for the reason given at `Elm_Kernel_String_length`. `startsWith` and `endsWith` may.
 HPtr Elm_Kernel_String_contains(HPtr needle, HPtr haystack) {
     return HPtr::fromBits(Export::encodeBoxedBool(String::contains(Export::toPtr(needle.toBits()), Export::toPtr(haystack.toBits()))));
 }
@@ -135,14 +158,13 @@ HPtr Elm_Kernel_String_toFloat(HPtr str) {
 
 HPtr Elm_Kernel_String_fromNumber(HPtr n) {
     uint64_t n_bits = n.toBits();
-    // n is an HPointer to either ElmInt or ElmFloat (polymorphic number type).
     void* ptr = Export::toPtr(n_bits);
     HPointer result = String::fromNumber(ptr);
     return HPtr::fromBits(Export::encode(result));
 }
 
-// The Int and Float variants format through the same StringOps functions as `String::fromNumber`
-// and the intrinsic trampolines below, so every route gives the same text.
+// This function and the three below it format through `StringOps::fromInt` or `StringOps::fromFloat`, as
+// `String::fromNumber` does, so a number has the same text whichever of them formats it.
 HPtr Elm_Kernel_String_fromNumber_Int(int64_t n) {
     HPointer result = Elm::StringOps::fromInt(n);
     return HPtr::fromBits(Export::encode(result));
@@ -153,8 +175,6 @@ HPtr Elm_Kernel_String_fromNumber_Float(double n) {
     return HPtr::fromBits(Export::encode(result));
 }
 
-// The call targets of the eco.string.from_int and eco.string.from_float intrinsics, formatting
-// through the same StringOps functions as `String::fromNumber`.
 HPtr elm_string_from_int(int64_t n) {
     HPointer result = Elm::StringOps::fromInt(n);
     return HPtr::fromBits(Export::encode(result));
@@ -172,24 +192,23 @@ HPtr elm_string_from_double(double f) {
 //===----------------------------------------------------------------------===//
 // Closure-calling helpers.
 //
-// A closure these kernels are given may take all its arguments at once or one at a time, and
-// nothing here says which. So each is applied through `eco_apply_closure_eval` or
-// `eco_apply_closure_typed`, which read the closure's header and handle a closure that takes fewer
-// or more arguments than it is given. A call may collect and move the closure, so each kernel
-// roots it and encodes it afresh before every call.
+// The three `call...` functions make one call on the general path. A closure may take its arguments all at once or in
+// stages, and the `eco_apply_closure_*` functions handle both. A call may collect, and does not correct the words it
+// was given. So a caller that needs the closure or a boxed accumulator again must root it, and encode it again from the
+// root for the next call.
 //===----------------------------------------------------------------------===//
 
-// The argument layouts for the calls below, which tell the apply call each argument's slot kind
-// (3 is Char, 0 boxed) so it can box or unbox an argument to match the closure. The result kind given
-// is not read.
-//
-// The layout of a call with one unboxed Char argument.
+/// The argument kinds of a call with one raw Char, which the apply function compares with those of the closure's slots.
+/// For a boxed slot it makes a box, which aborts the process unless boxes are allowed (`BoxPolicy.hpp`). The first
+/// argument of `makeEvalParamLayout`, the result kind, is not read.
 static constexpr auto kLayoutChar1     = Elm::makeEvalParamLayout<1>(0, {3});      // (Char)
-// The layout of a call with an unboxed Char argument followed by a boxed one.
+/// The argument kinds of a call with a raw Char, treated as in `kLayoutChar1`, followed by a boxed value, which is
+/// unboxed for a raw slot.
 static constexpr auto kLayoutCharBoxed = Elm::makeEvalParamLayout<2>(0, {3, 0});   // (Char, a)
 
-// Returns the Char that `closure_hptr` returns for the Char `c`. The argument is passed unboxed,
-// and the result is asked for unboxed, so a closure that returns a boxed `ElmChar` has it read.
+/// Returns the Char that the closure `closure_hptr` returns for the Char `c`. A GC point.
+///
+/// The closure must return its Char raw. One that returns it boxed aborts the process.
 static uint32_t callCharToCharClosure(HPtr closure_hptr, uint32_t c) {
     const auto* layout = Elm::asLayout(&kLayoutChar1);
     int64_t args[1] = { static_cast<int64_t>(c) };
@@ -198,8 +217,8 @@ static uint32_t callCharToCharClosure(HPtr closure_hptr, uint32_t c) {
     return result;
 }
 
-// Returns whether `closure_hptr` returns True for the Char `c`. The argument is passed unboxed; a
-// Bool is never unboxed, so the result is the True or False constant word and is decoded here.
+/// Returns whether the closure `closure_hptr` returns True for the Char `c`. The closure must return a Bool, which is
+/// always the word of True or False and never raw. A GC point.
 static bool callCharToBoolClosure(HPtr closure_hptr, uint32_t c) {
     const auto* layout = Elm::asLayout(&kLayoutChar1);
     int64_t args[1] = { static_cast<int64_t>(c) };
@@ -207,40 +226,46 @@ static bool callCharToBoolClosure(HPtr closure_hptr, uint32_t c) {
     return Export::decodeBoxedBool(result_hptr.toBits());
 }
 
-// Returns the encoded accumulator that the fold step `closure_hptr` returns for the Char `c` and
-// the encoded accumulator `acc`. The Char is passed unboxed and the accumulator boxed.
+/// Returns the word of the next accumulator, which the fold step `closure_hptr` returns for the Char `c` and the
+/// accumulator word `acc`. A GC point, and the word returned is not rooted.
+///
+/// An accumulator is boxed on both sides of this call. If the step returns an Int, Float or Char raw, a box is made for
+/// it, which aborts the process unless boxes are allowed (`BoxPolicy.hpp`).
 static uint64_t callFoldClosure(HPtr closure_hptr, uint32_t c, uint64_t acc) {
     const auto* layout = Elm::asLayout(&kLayoutCharBoxed);
     int64_t args[2] = { static_cast<int64_t>(c), static_cast<int64_t>(acc) };
     return eco_apply_closure_typed(closure_hptr, args, 2, layout).toBits();
 }
 
-// Whether a fold step can be called through `dc` with the Char unboxed and the accumulator in
-// one kind, `accKind`, that its slot takes and the step returns: then the fold carries the
-// accumulator in that kind, unboxed for an Int, Float or Char, from one call to the next.
+/// Returns whether `dc` can be used, its first argument is a raw Char, and its second argument has the kind of its
+/// result. If so, writes that kind to `accKind`; otherwise leaves `accKind` unchanged.
+///
+/// `dc` must have been made for two arguments. When the result is true, each call's result already has the kind the
+/// next call takes, so an accumulator of a raw kind stays raw between calls.
 static bool foldCallFits(const Elm::DirectCall& dc, uint32_t& accKind) {
     if (!dc.ok() || dc.argKind(0) != 3 || dc.argKind(1) != dc.resultKind()) return false;
     accKind = dc.resultKind();
     return true;
 }
 
-// Whether a `Char -> b` closure can be called through `dc` with its Char unboxed: then each call
-// takes one register argument, and its result comes back in `dc.resultKind()` (a Char raw or boxed,
-// a Bool always as its True/False constant word).
+/// Returns whether `dc` can be used and its first argument is a raw Char. It does not look at the result kind, which
+/// a caller that needs a raw result must test.
 static bool charCallFits(const Elm::DirectCall& dc) {
     return dc.ok() && dc.argKind(0) == 3;
 }
 
-// A copy of the UTF-16 units of the String `str`, of any form, empty for null. The copy is C++
-// memory, outside the collected heap, so closures called while it is walked may allocate without
-// invalidating it. A UTF-8 form's bytes are ASCII, so each is copied as one unit.
-//
-// Most strings these kernels see are short (a word, a line of text), so up to `kInline` units are
-// copied into the object itself, on the caller's stack, and only a longer string is copied to the C
-// heap. The kernels that use it call a closure per character, and two heap allocations per call (the
-// u16string and then the vector) used to cost as much as a short string's closure calls.
+/// A copy of the UTF-16 units of a String, in C++ memory.
+///
+/// The copy is made at construction and does not refer to the String afterwards, so a collection does not affect it.
+/// It cannot be copied or moved. The units of a short String are copied without allocating C++ heap memory for the
+/// copy.
 class CharSnapshot {
 public:
+    /// Copies the units of the String at address `str`, which may have any form. Null, which stands for `""`, gives an
+    /// empty copy. Never collects.
+    ///
+    /// The length in the String's header must be its true length. A rope of 2^32 units or more breaks this, and its
+    /// units are then written past the end of the copy.
     explicit CharSnapshot(void* str) {
         if (!str) return;
         n_ = static_cast<Header*>(str)->size;
@@ -251,6 +276,7 @@ public:
         }
         data_ = dst;
         if (Elm::StringOps::isUtf8(str)) {
+            // The bytes are ASCII, so each is one unit.
             auto pr = Elm::StringOps::utf8Bytes(str);
             n_ = pr.second;
             for (size_t i = 0; i < n_; ++i) dst[i] = pr.first[i];
@@ -266,21 +292,28 @@ public:
     CharSnapshot(const CharSnapshot&) = delete;
     CharSnapshot& operator=(const CharSnapshot&) = delete;
 
+    /// Returns the address of the first unit. It is never null, and stays valid as long as this object.
     const u16* data() const { return data_; }
+    /// Returns the number of units, which is not the number of Chars if there is a surrogate pair.
     size_t size() const { return n_; }
+    /// Returns whether there are no units.
     bool empty() const { return n_ == 0; }
 
 private:
+    /// The most units that are kept in `inline_`. It adds twice this many bytes to the stack frame of each kernel that
+    /// makes a `CharSnapshot`.
     static constexpr size_t kInline = 256;
     u16 inline_[kInline];
-    std::vector<u16> heap_;
-    const u16* data_ = inline_;
+    std::vector<u16> heap_;      ///< Holds the units of a String longer than `kInline`, and is otherwise empty.
+    const u16* data_ = inline_;  ///< The units, in `inline_` or in `heap_`.
     size_t n_ = 0;
 };
 
-// Returns the String of the UTF-16 units in `result`: the Empty constant when there are none, a
-// UTF-8 form when they are all ASCII and UTF-8 Strings are enabled, and a UTF-16 String otherwise.
-// `result` is C++ memory, so the allocation cannot move it. A GC point.
+/// Returns the word of the String of the UTF-16 units in `result`: the Empty constant if there are none, a UTF-8 form
+/// if they are all ASCII and UTF-8 Strings are enabled, and otherwise a UTF-16 String. A GC point unless `result` is
+/// empty. The word returned is not rooted.
+///
+/// `result` must hold at most `UINT32_MAX` units, which is not checked for a UTF-16 String.
 static HPtr materializeString(const std::vector<u16>& result) {
     if (result.empty()) return HPtr::fromBits(Export::encode(Elm::alloc::emptyString()));
     u16 acc = 0;
@@ -308,8 +341,8 @@ HPtr Elm_Kernel_String_map(HPtr closure, HPtr str) {
     const size_t n = chars.size();
     {
         Elm::DirectCall dc(&closureHP, 1);
-        // A Char-returning closure returns its Char raw (REP_CLOSURE_003); any other closure takes the
-        // general path, whose eco_apply_closure_eval aborts on a boxed result.
+        // A closure whose Elm result type is Char returns it raw. If this one does not, the general path calls it and
+        // aborts on the boxed result.
         if (charCallFits(dc) && dc.resultKind() == 3) {
             for (size_t i = 0; i < n;) {
                 uint64_t args[1] = { Elm::StringOps::nextCodePoint(chars.data(), n, i) };
@@ -342,6 +375,7 @@ HPtr Elm_Kernel_String_filter(HPtr closure, HPtr str) {
         Elm::DirectCall dc(&closureHP, 1);
         if (charCallFits(dc)) {
             for (size_t i = 0; i < n;) {
+                // `start` marks the Char's own units, so a Char that is kept is copied and not encoded again.
                 size_t start = i;
                 uint64_t args[1] = { Elm::StringOps::nextCodePoint(chars.data(), n, i) };
                 if (Export::decodeBoxedBool(dc.call(args)))
@@ -354,7 +388,6 @@ HPtr Elm_Kernel_String_filter(HPtr closure, HPtr str) {
         size_t start = i;
         uint32_t c = Elm::StringOps::nextCodePoint(chars.data(), n, i);
         HPtr cl = HPtr::fromBits(Export::encode(closureHP));
-        // The kept Char's own units are copied, so a lone surrogate stays as it was.
         if (callCharToBoolClosure(cl, c))
             result.insert(result.end(), chars.data() + start, chars.data() + i);
     }
@@ -434,6 +467,8 @@ HPtr Elm_Kernel_String_foldl(HPtr closure, HPtr acc, HPtr str) {
         Elm::DirectCall dc(&closureHP, 2);
         uint32_t ak;
         if (foldCallFits(dc, ak)) {
+            // A raw accumulator is carried in `a`. A boxed one is carried in the root `accHP`, because `a` is stale
+            // after the next collection.
             uint64_t a = Elm::DirectCall::unbox(Export::encode(accHP), ak);
             for (size_t i = 0; i < n;) {
                 uint32_t c = Elm::StringOps::nextCodePoint(chars.data(), n, i);
@@ -462,12 +497,11 @@ HPtr Elm_Kernel_String_foldr(HPtr closure, HPtr acc, HPtr str) {
     HPointer accHP     = Export::decode(acc.toBits());
     Elm::StackRootGuard loopRoots(&closureHP, &accHP);
 
-    // Walk back by code point: a low surrogate combines only with a
-    // preceding high one (StringOps::prevCodePoint).
     {
         Elm::DirectCall dc(&closureHP, 2);
         uint32_t ak;
         if (foldCallFits(dc, ak)) {
+            // The accumulator is carried as in `foldl`.
             uint64_t a = Elm::DirectCall::unbox(Export::encode(accHP), ak);
             for (size_t i = chars.size(); i > 0;) {
                 uint32_t c = Elm::StringOps::prevCodePoint(chars.data(), i);

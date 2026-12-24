@@ -1,15 +1,29 @@
 //===- JvmStackify.cpp - jvm-stackify: SSA form -> stack form ---------------===//
 //
-// See JvmStackify.h. One Stackifier per method:
+// A `Stackifier` converts one method, in four steps. The first three only
+// decide, and the last one writes.
 //
-//   1. classify values: parameters (entry-block arguments: their own locals),
-//      rematerialised values, sunk ops (and every jvm.new, sunk into its
-//      jvm.invokespecial_init), per-block emission lists;
-//   2. per block, simulate the operand stack to decide which single-use values
-//      stay on it;
-//   3. give every other used value a local: number the emission positions,
-//      compute CFG liveness, scan intervals in order of their start;
-//   4. build the stack-form body block by block and replace the old one.
+//   1. `classify` finds the rematerialised and the sunk ops, and gives each block
+//      an emission list of the ops to emit in place, called list ops below. The
+//      list also has the *tentative* ops: rematerialised constants that are first
+//      tried in place.
+//   2. `schedule` simulates the operand stack over one block's list and decides
+//      which values are stacked. Most of the subtlety of this file is there.
+//      `finishSchedule` then takes the tentative ops whose value is not stacked
+//      off the lists.
+//   3. `allocate` gives the other used values locals. It numbers the positions
+//      in the lists, computes which values are live across blocks, and scans the
+//      resulting intervals in order of their start.
+//   4. `build` writes a new body from the lists and replaces the old one.
+//
+// The simulation works from the first op of a block to the last and treats a
+// candidate as stacked until a use shows that it cannot be. By then, earlier
+// decisions may rest on that value, so the simulation records what depends on
+// what, and withdraws those decisions with it.
+//
+// The simulation decides on two kinds of push, each recorded as an `Action`. A
+// *dup* copies a value that has later uses. A *hoist* pushes an operand early so
+// that it lies below a stacked operand of the same op.
 //
 //===----------------------------------------------------------------------===//
 
@@ -35,32 +49,47 @@ namespace eco::jvm::ir {
 
 namespace {
 
+/// Returns whether `op` pushes a constant: a `const` or `ldc` op, or `jvm.aconst_null`.
 bool isConstantOp(Operation *op) {
     return isa<IConstOp, LConstOp, FConstOp, DConstOp, AConstNullOp, LdcStringOp, LdcClassOp, LdcMethodHandleOp,
                LdcMethodTypeOp>(op);
 }
 
+/// The conversion of one method from SSA form to stack form.
+///
+/// A `Stackifier` refers to the method and does not own it. The method must have an SSA-form body and must outlive the
+/// object. `run` may be called once.
 class Stackifier {
 public:
+    /// Prepares to convert `m`, without changing it. `m` must have a body.
     explicit Stackifier(MethodOp m) : m(m), ctx(m.getContext()), entry(&m.getBody().front()) {}
 
+    /// Converts the method. Success does not mean that the new body satisfies the verifier, as `stackifyMethod` says.
+    /// On failure an error has been reported on the method, and its body is unchanged.
     LogicalResult run();
 
 private:
     // ----- Classification -----
+    /// Returns whether `v` is a parameter of the method, the receiver included.
     bool isParam(Value v) const {
         auto a = dyn_cast<BlockArgument>(v);
         return a && a.getOwner() == entry;
     }
+    /// Returns whether `v` is rematerialised. The answer is remembered, and the op that defines a rematerialised value
+    /// is added to `remat_ops`.
     bool isRemat(Value v);
+    /// Returns whether `op` is sunk. `op` may be null, which is not. The answer is valid once `classify` has run.
     bool isSunk(Operation *op) const { return sunk.contains(op); }
-    // The op of the emission list whose operand production evaluates `op` (op itself unless sunk).
+    /// Returns the op at whose place `op` is evaluated: `op` itself, or for a sunk op the first op that is not sunk
+    /// along the chain of single uses.
     Operation *emitter(Operation *op) const {
         while (isSunk(op)) {
             op = *op->getResult(0).getUsers().begin();
         }
         return op;
     }
+    /// Returns whether `op` is emitted in place whatever the stack simulation decides, because it is neither sunk nor
+    /// rematerialised.
     bool emitted(Operation *op) const {
         if (isSunk(op)) {
             return false;
@@ -68,15 +97,23 @@ private:
         return op->getNumResults() != 1 || !remat_ops.contains(op);
     }
 
+    /// Finds the rematerialised, sunk and tentative ops, and fills the emission list of each block.
     void classify();
+    /// Decides which values computed in `b` are stacked, and records the dups and hoists that this needs.
     void schedule(Block &b);
-    // Drops the rematerialised values tried in place that did not stay on the stack.
+    /// Removes from the emission lists the tentative ops whose value is not stacked. They are emitted at their use
+    /// instead. Must be called after `schedule` has run on every block.
     void finishSchedule();
+    /// Assigns the locals: fills `local_of` and `local_types`. Fails, with an error on the method, if a value that
+    /// needs a local has a type that no local can hold, or if a value is used by an op that is not emitted.
     LogicalResult allocate();
+    /// Writes the stack-form body from the decisions made and replaces the method's body with it, as its last step.
+    /// On failure an error has been reported on the method, and its body is unchanged.
     LogicalResult build();
 
     // ----- Building -----
-    // Operand `i` of list op `x`: pushed early (hoisted) or now.
+    /// Returns the stack-form value for `v`, which is operand `i` of list op `x`. If the operand was not hoisted, it is
+    /// pushed now, as `produce` does. For a `jvm.goto`, `i` counts only the operands whose block argument is read.
     Value operand(Value v, size_t i, Operation *x, OpBuilder &b) {
         auto it = hoisted.find({x, i});
         if (it != hoisted.end()) {
@@ -84,45 +121,65 @@ private:
         }
         return produce(v, b, x);
     }
-    // Pushes `v` as an operand of `consumer` (null inside a rematerialised or sunk tree).
+    /// Emits at `b` what is needed for `v` to be the next operand on the stack, and returns the stack-form value for
+    /// it. Nothing is needed if `v` is stacked and this is its last use, or if a dup has already made the copy. Returns
+    /// a null value if `v`, or a value needed to compute `v` here, is not stacked, has no local, and is neither
+    /// rematerialised nor sunk.
+    ///
+    /// `consumer` is the list op that takes `v` as an operand. It is null if `v` is hoisted, or is an operand of a
+    /// rematerialised or sunk op.
     Value produce(Value v, OpBuilder &b, Operation *consumer = nullptr);
+    /// Inserts at `b` a copy of `op` with the given operands and successors, without the `jvm.remat` and `jvm.sink`
+    /// marks, and returns it. `op` must have no regions. The new op belongs to the block it is inserted in.
     Operation *cloneWith(OpBuilder &b, Operation *op, ValueRange operands, BlockRange successors);
+    /// Emits a load of entry `local` of the locals table, as a value of type `t`, and returns the loaded value.
     Value load(OpBuilder &b, unsigned local, Type t) {
         return LoadOp::create(b, op_loc, t, b.getI32IntegerAttr(static_cast<int32_t>(local)));
     }
 
+    // Every `Operation *`, `Block *` and `Value` below belongs to the method's old body, unless its comment says that
+    // it is in stack form. Those of the old body are dangling once `build` has succeeded.
+
     MethodOp m;
-    MLIRContext *ctx;
-    Block *entry;
+    MLIRContext *ctx; ///< The method's context, which outlives it. Never null.
+    Block *entry;     ///< The entry block of the old body, whose arguments are the parameters. Never null.
+    /// The unknown location, given to the loads, stores, dups, pops and fallthroughs that are inserted.
     Location op_loc = UnknownLoc::get(m.getContext());
 
-    llvm::DenseMap<Value, bool> remat_memo;          // Rematerialised values.
-    llvm::DenseSet<Operation *> remat_ops;           // Their defining ops.
-    llvm::DenseSet<Operation *> sunk;                // Ops emitted at their single use.
-    llvm::DenseSet<Operation *> tentative;           // Rematerialised ops tried in place first.
-    llvm::DenseMap<Block *, std::vector<Operation *>> emit_list; // Per block: the ops emitted in place.
-    llvm::DenseSet<Value> stacked;                   // Values passed on the operand stack.
-    llvm::DenseMap<Value, unsigned> local_of;        // Value -> local index.
-    std::vector<Type> local_types;                   // The locals table.
-    llvm::DenseMap<Value, Value> stacked_new;        // Stacked value -> its stack-form value.
-    llvm::DenseMap<Value, unsigned> uses_left;       // Stacked multi-use value -> uses not yet emitted.
-    /**
-     * Something emitted before a list op for a later consumer: the dup of a stacked multi-use value
-     * (its copy is the consumer's first operand), or an operand pushed early (it sits below a
-     * stacked operand computed after it).
-     */
+    // What `classify` finds
+    llvm::DenseMap<Value, bool> remat_memo; ///< The answers `isRemat` has given, false ones included.
+    llvm::DenseSet<Operation *> remat_ops;  ///< The ops that define the rematerialised values.
+    llvm::DenseSet<Operation *> sunk;
+    /// The rematerialised ops that `schedule` first tries to leave in place, with their value stacked.
+    llvm::DenseSet<Operation *> tentative;
+    /// The list ops of each block, in order. Tentative ops are included until `finishSchedule` removes some.
+    llvm::DenseMap<Block *, std::vector<Operation *>> emit_list;
+
+    // Where the other values live, as `schedule` and `allocate` decide
+    llvm::DenseSet<Value> stacked;
+    llvm::DenseMap<Value, unsigned> local_of; ///< Indexes into `local_types`.
+    std::vector<Type> local_types;            ///< The method's `locals` table, parameters first.
+
+    // The progress of `build`
+    llvm::DenseMap<Value, Value> stacked_new;  ///< Stacked value -> the stack-form value that now stands for it.
+    llvm::DenseMap<Value, unsigned> uses_left; ///< Stacked value -> uses to come. Counted down only if it has several.
+
+    /// A push that is emitted just before a list op. The op that pops it, the consumer, is that op or a later one.
     struct Action {
+        /// What is pushed. `Dup` is a copy of a stacked value that has later uses, and becomes the consumer's first
+        /// operand. `Hoist` is an operand that must lie below a stacked operand of the consumer.
         enum Kind { Dup, Hoist } kind;
-        Value value;          // The value dup'ed or pushed.
-        Operation *consumer;  // The op that pops it.
-        size_t operand;       // Its operand position there (Hoist).
-        bool cancelled;       // Void: a value it relied on left the stack.
+        Value value;         ///< The value copied or pushed.
+        Operation *consumer; ///< The list op that pops it. Never null.
+        size_t operand;      ///< For `Hoist`, the operand's position, counted as `operand()` does. Otherwise 0.
+        bool cancelled;      ///< Set when a value the action relied on turned out not to be stacked.
     };
     std::vector<Action> actions;
-    llvm::DenseMap<Operation *, std::vector<size_t>> before; // List op -> actions emitted before it.
-    llvm::DenseMap<Operation *, Value> copy_for;              // Consumer -> the dup'ed copy.
-    std::map<std::pair<Operation *, size_t>, Value> hoisted;  // (consumer, operand) -> pushed value.
-    llvm::DenseMap<Block *, Block *> new_block;      // Old block -> new block.
+    /// List op -> the actions emitted just before it, in order, as indexes into `actions`.
+    llvm::DenseMap<Operation *, std::vector<size_t>> before;
+    llvm::DenseMap<Operation *, Value> copy_for; ///< Consumer -> the stack-form copy a dup made for it, until used.
+    std::map<std::pair<Operation *, size_t>, Value> hoisted; ///< Consumer and operand position -> stack-form value.
+    llvm::DenseMap<Block *, Block *> new_block;              ///< Old block -> its stack-form block.
 };
 
 bool Stackifier::isRemat(Value v) {
@@ -171,15 +228,12 @@ void Stackifier::classify() {
             }
         }
     }
-    // A rematerialised value with one use, by an emitted op of its own block, and not marked
-    // jvm.remat (so it stands where its value is needed, as the lowering placed it), is first tried in
-    // place: on the operand stack it costs nothing and keeps the lowering's order (an array index
-    // pushed before the element is computed). If it cannot stay on the stack it is re-emitted at
-    // its use after all (finishSchedule).
+    // A constant with one use, by a list op of its own block, is first tried in place. If its value can be stacked
+    // there, it costs nothing and may lie below operands computed after it, such as an array index pushed before the
+    // element is computed.
     for (Block &b : m.getBody()) {
         for (Operation &op : b) {
-            // An op marked jvm.remat is defined away from its uses (a constant where the source
-            // defines it) and is always re-emitted at them.
+            // The mark `jvm.remat` asks for the op to be emitted at its uses, so it is not tried in place.
             if (op.getNumResults() != 1 || !remat_ops.contains(&op) || op.hasAttr("jvm.remat")) {
                 continue;
             }
@@ -188,8 +242,8 @@ void Stackifier::classify() {
                 continue;
             }
             Operation *u = *r.getUsers().begin();
-            // Not an argument of the superclass constructor call on `this`: that call loads `this`
-            // where it stands, so its arguments are produced after it (re-emitted there).
+            // A constructor call on `this` loads `this` itself, below its arguments, so an argument pushed before the
+            // call would be in the wrong place. Only constants are kept out here; a computed argument is not.
             auto super_init = dyn_cast<InvokeSpecialInitOp>(u);
             if (super_init && isParam(super_init.getReceiver())) {
                 continue;
@@ -217,14 +271,17 @@ void Stackifier::finishSchedule() {
     }
 }
 
-// The operand-stack simulation (JvmStackify.h): no reordering, so a single-use value stays on the
-// stack exactly when, at its use, the values on the stack above it are gone and it is in place.
+// Goes through the list ops in order, keeping the simulated stack `s`. Each op pops those of its operands that can stay
+// stacked, and takes the others off the simulated stack for good. Its results are then pushed if they are candidates,
+// except the result of a constructor call on `this`. The operands of a `jvm.goto` for block arguments that nothing
+// reads are left out of this. A stacked one stays on the stack, which is not handled.
 void Stackifier::schedule(Block &b) {
     const std::vector<Operation *> &list = emit_list[&b];
     llvm::DenseSet<Operation *> in_list(list.begin(), list.end());
-    // A single-use value of this block; or a value whose every use is in this block, by a distinct
-    // op, as its first operand (kept on the stack and dup'ed for every use but the last: the
-    // `anewarray; dup; ...; aastore; dup; ...` of an array initialiser).
+    // Whether `r` may be stacked at all. Its uses must all be by different list ops of this block. If there are
+    // several, each but the last must take `r` as first operand, because the copy is made before the op's other
+    // operands are pushed, and must not be a constructor call. An array initialiser has this shape:
+    // `anewarray; dup; ...; aastore; dup; ...; aastore`.
     auto candidate = [&](Value r) {
         if (r.use_empty()) {
             return false;
@@ -239,7 +296,6 @@ void Stackifier::schedule(Block &b) {
         if (r.hasOneUse()) {
             return true;
         }
-        // Every use but the last (in emission order) takes it as its first operand.
         Operation *last = nullptr;
         for (Operation *o : list) {
             if (users.contains(o)) {
@@ -253,9 +309,9 @@ void Stackifier::schedule(Block &b) {
         }
         return true;
     };
-    llvm::DenseMap<Value, unsigned> left; // Uses of a stacked multi-use value not yet reached.
-    std::vector<Value> s;
-    llvm::DenseSet<Value> t;
+    llvm::DenseMap<Value, unsigned> left; // Candidate -> uses to come. Counted down only if it has several.
+    std::vector<Value> s;                 // The simulated stack, top last.
+    llvm::DenseSet<Value> t; // The values taken to be stacked so far, those already popped included.
     llvm::DenseMap<Operation *, size_t> order;
     for (auto [i, x] : llvm::enumerate(list)) {
         order[x] = i;
@@ -270,12 +326,12 @@ void Stackifier::schedule(Block &b) {
         }
         return v;
     };
-    // Multi-use value -> the values that sat on its copies at its earlier uses: if it leaves the
-    // stack, they must too (they were pushed after it).
+    // Multi-use value -> the stacked operands that lay above its copies at its earlier uses. If it turns out not to be
+    // stacked, neither are they, because they were to be pushed after it.
     llvm::DenseMap<Value, llvm::SmallVector<Value, 4>> riders;
-    // Multi-use value -> the actions recorded at its earlier uses (its dup, hoisted operands):
-    // void if it leaves the stack later.
+    // Multi-use value -> the actions recorded at its earlier uses, cancelled if it turns out not to be stacked.
     llvm::DenseMap<Value, llvm::SmallVector<size_t, 4>> deps;
+    // Withdraws the decision to stack `v`, and what rests on it. The caller removes `v` from `s`.
     std::function<void(Value)> unstack = [&](Value v) {
         if (!t.erase(v)) {
             return;
@@ -296,9 +352,9 @@ void Stackifier::schedule(Block &b) {
             deps.erase(d);
         }
     };
-    // Can operand `v` be pushed before list op `at` (earlier than its consumer)? Only if its value
-    // exists there: a parameter, a block argument, a value of another block, a rematerialised
-    // value, or a local stored by an op before `at`.
+    // Whether operand `v` can be pushed before list op `at`, that is, whether its value exists there. It does if `v` is
+    // a block argument, comes from another block, is rematerialised and not taken to be stacked, or was put in a local
+    // by a list op before `at`.
     auto hoistable = [&](Value v, Operation *at) {
         if (isa<BlockArgument>(v)) {
             return true;
@@ -317,11 +373,10 @@ void Stackifier::schedule(Block &b) {
         return it != order.end() && !t.contains(v) && it->second < order.lookup(at);
     };
     for (Operation *x : list) {
-        // The values x pops, in push order. A constructor call's receiver (a sunk jvm.new) is pushed
-        // by x itself, after any stacked operand below it would have to be.
+        // The operands of x that are considered for the stack, in the order they are pushed.
         llvm::SmallVector<Value, 8> ops;
         if (auto g = dyn_cast<GotoOp>(x)) {
-            // A goto pushes only what goes into an argument that is read.
+            // `build` pushes nothing for a block argument that is never read, and does not pop a value stacked for one.
             for (auto [i, o] : llvm::enumerate(g.getDestOperands())) {
                 if (!g.getDest()->getArgument(static_cast<unsigned>(i)).use_empty()) {
                     ops.push_back(o);
@@ -331,7 +386,8 @@ void Stackifier::schedule(Block &b) {
             ops.assign(x->getOperands().begin(), x->getOperands().end());
         }
         if (auto init = dyn_cast<InvokeSpecialInitOp>(x); init && isSunk(init.getReceiver().getDefiningOp())) {
-            ops.clear(); // Nothing below the receiver can be stacked: the receiver comes first.
+            // `build` creates the object as part of x, below the arguments, so no argument can already be stacked.
+            ops.clear();
             for (Value a : init.getArgs()) {
                 if (t.contains(a)) {
                     unstack(a);
@@ -339,8 +395,8 @@ void Stackifier::schedule(Block &b) {
                 }
             }
         }
-        // The operands on the stack: those still tentatively there, in operand order, that are
-        // the top of the stack in that order.
+        // `st` holds the positions of the operands still taken to be stacked, and `p` how many of them, from the first,
+        // are the top of the stack in operand order.
         llvm::SmallVector<size_t, 8> st;
         for (size_t i = 0; i < ops.size(); ++i) {
             if (t.contains(ops[i])) {
@@ -357,10 +413,10 @@ void Stackifier::schedule(Block &b) {
                 break;
             }
         }
-        // An operand between stacked ones is pushed just before the next stacked one is computed,
-        // if it exists by then; otherwise the stacked operands from there on leave the stack.
-        // A stacked operand's evaluation must have left nothing else on the stack (a dup'ed value
-        // kept for a later use) for an operand to be pushed before it.
+        // An operand that comes before a stacked one must be pushed before the stacked one is computed. If it does not
+        // exist by then, the stacked operands from there on are given up. They are also given up if computing the
+        // stacked one leaves something else below it, such as a value kept for a later use, because the early push
+        // would then lie below that too.
         size_t base = s.size() - p;
         for (size_t j = 0; j < p; ++j) {
             Operation *ts = tree_start.lookup(ops[st[j]]);
@@ -383,7 +439,7 @@ void Stackifier::schedule(Block &b) {
                 s.erase(at);
             }
         }
-        // The first list op whose evaluation pushes x's stacked operands.
+        // The first list op that belongs to computing x, the ops that compute its stacked operands included.
         Operation *start = x;
         for (size_t j = 0; j < p; ++j) {
             Operation *ts = tree_start.lookup(ops[st[j]]);
@@ -391,16 +447,14 @@ void Stackifier::schedule(Block &b) {
                 start = ts;
             }
         }
-        // A multi-use value consumed here, not for the last time, is dup'ed before anything else of
-        // x is pushed, and stays.
-        // x's actions per list op. x consumes after every op already scheduled whose actions share
-        // a list op with it (those are nested inside x's operands), so x's go first there.
+        // The new actions of x, by the list op they are emitted before.
         llvm::MapVector<Operation *, llvm::SmallVector<size_t, 4>> mine;
         bool keep = false;
         Value kept;
         if (p >= 1 && st[0] == 0 && !ops[0].hasOneUse() && left[ops[0]] > 1 && p > 1 &&
             effective(below.lookup(ops[st[1]])) != ops[0]) {
-            // The copy cannot go below the next stacked operand: that operand leaves the stack.
+            // Something else lies between the value and the next stacked operand, so a copy cannot be placed directly
+            // below that operand. All stacked operands but the value itself are given up.
             for (size_t j = 1; j < st.size(); ++j) {
                 if (t.contains(ops[st[j]])) {
                     unstack(ops[st[j]]);
@@ -413,6 +467,7 @@ void Stackifier::schedule(Block &b) {
             p = 1;
         }
         if (p >= 1 && st[0] == 0 && !ops[0].hasOneUse() && --left[ops[0]] > 0) {
+            // This is not the last use, so x takes a copy, made before its other operands are pushed.
             keep = true;
             kept = ops[0];
             Operation *at = p > 1 ? tree_start.lookup(ops[st[1]]) : x;
@@ -435,6 +490,8 @@ void Stackifier::schedule(Block &b) {
             }
         }
         for (auto &[at, list_of] : mine) {
+            // The actions already there belong to ops that compute operands of x. What x needs lies below what they
+            // push.
             auto &v = before[at];
             v.insert(v.begin(), list_of.begin(), list_of.end());
         }
@@ -443,8 +500,8 @@ void Stackifier::schedule(Block &b) {
         if (keep) {
             s.push_back(kept);
         }
-        // The superclass constructor call on `this` leaves nothing on the stack: its result (the
-        // initialised `this`) is local 0 (allocate).
+        // A constructor call on `this` leaves nothing on the stack, because its result, the initialised `this`, is
+        // local 0.
         auto init = dyn_cast<InvokeSpecialInitOp>(x);
         if (!x->hasTrait<OpTrait::IsTerminator>() && !(init && isParam(init.getReceiver()))) {
             for (Value r : x->getResults()) {
@@ -464,8 +521,7 @@ void Stackifier::schedule(Block &b) {
 }
 
 LogicalResult Stackifier::allocate() {
-    // Parameters: the first locals, at the descriptor's types (an <init>'s receiver is !jvm.ref<C>
-    // in the table even while it is !jvm.uninit<C> as a value).
+    // The table gives a receiver that is an `!jvm.uninit<C>` parameter as `!jvm.ref<C>`.
     for (BlockArgument a : entry->getArguments()) {
         Type t = a.getType();
         if (auto u = dyn_cast<UninitType>(t)) {
@@ -474,14 +530,14 @@ LogicalResult Stackifier::allocate() {
         local_of[a] = static_cast<unsigned>(local_types.size());
         local_types.push_back(t);
     }
-    // The initialised `this` of an <init> is local 0 again.
+    // A constructor called on `this` initialises the object in place, so the initialised `this` is still local 0.
     m.walk([&](InvokeSpecialInitOp init) {
         if (isParam(init.getReceiver()) && init.getR()) {
             local_of[init.getR()] = 0;
         }
     });
 
-    // Values that need a local, numbered.
+    // The values that need a local. `id` and the arrays below number them by their place in `vals`.
     std::vector<Value> vals;
     llvm::DenseMap<Value, unsigned> id;
     auto need = [&](Value v) {
@@ -530,8 +586,7 @@ LogicalResult Stackifier::allocate() {
         hi[i] = std::max(hi[i], p);
     };
 
-    // Uses: where the op that evaluates them is emitted. A value used by a sunk op is read where
-    // the sunk tree is evaluated.
+    // A value used by a sunk op is read where the sunk op is evaluated, so that is where its use counts.
     size_t nb = blocks.size();
     llvm::DenseMap<Block *, size_t> bidx;
     for (size_t i = 0; i < nb; ++i) {
@@ -586,8 +641,8 @@ LogicalResult Stackifier::allocate() {
         }
     }
 
-    // Linear scan: intervals in order of their start; a local is reused by a value of the same type
-    // whose interval starts after the previous one ended; the lowest free index first.
+    // A linear scan. Intervals include both ends, so a local is free again only for an interval that starts after the
+    // previous one ended. Of the free locals that have the value's type, the one with the lowest index is taken.
     std::vector<unsigned> order(n);
     for (unsigned i = 0; i < n; ++i) {
         order[i] = i;
@@ -644,8 +699,6 @@ Operation *Stackifier::cloneWith(OpBuilder &b, Operation *op, ValueRange operand
     return c;
 }
 
-// Pushes `v` for its consumer: nothing when it is on the stack, else a load, or its defining ops
-// again (rematerialised or sunk).
 Value Stackifier::produce(Value v, OpBuilder &b, Operation *consumer) {
     if (stacked.contains(v)) {
         Value cur = stacked_new.lookup(v);
@@ -657,7 +710,7 @@ Value Stackifier::produce(Value v, OpBuilder &b, Operation *consumer) {
             }
         }
         if (!v.hasOneUse() && --uses_left[v] > 0) {
-            // Not the last use: dup it; the copy is consumed, the original stays below.
+            // Not the last use: the copy on top is consumed, and the original stays below it.
             auto d = DupOp::create(b, op_loc, cur.getType(), cur.getType(), cur);
             stacked_new[v] = d.getA();
             return d.getB();
@@ -720,7 +773,8 @@ LogicalResult Stackifier::build() {
                     }
                 }
             }
-            // Constructor call on a fresh object: new; dup; arguments; invokespecial (keep).
+            // A constructor pops its receiver and returns nothing, so the new object is duplicated first. The copy that
+            // is left on the stack becomes the initialised object.
             if (auto init = dyn_cast<InvokeSpecialInitOp>(x)) {
                 Operation *n = init.getReceiver().getDefiningOp();
                 if (n && isSunk(n)) {
@@ -751,7 +805,7 @@ LogicalResult Stackifier::build() {
                     continue;
                 }
                 if (isParam(init.getReceiver())) {
-                    // The superclass constructor on `this`: no result on the stack; `this` is local 0.
+                    // No copy of `this` is kept on the stack, because the initialised object is in local 0.
                     llvm::SmallVector<Value, 8> args;
                     args.push_back(load(b, 0, init.getReceiver().getType()));
                     for (Value a : init.getArgs()) {
@@ -770,10 +824,10 @@ LogicalResult Stackifier::build() {
             }
             if (auto g = dyn_cast<GotoOp>(x)) {
                 Block *target = g.getDest();
-                // The parallel copy into the target's argument locals: push every source, then store
-                // in reverse. An argument without a local (never read) takes nothing.
+                // All sources are pushed before the first store, so no store can overwrite a source. An argument that
+                // is never read has no local, and its operand is skipped. If that operand is stacked, nothing pops it.
                 std::vector<std::pair<Value, unsigned>> pushed;
-                size_t k = 0; // Position among the pushed operands (as the schedule counts them).
+                size_t k = 0; // The position among the pushed operands, as `schedule` counts them.
                 for (auto [i, o] : llvm::enumerate(g.getDestOperands())) {
                     auto dest = local_of.find(target->getArgument(static_cast<unsigned>(i)));
                     if (dest == local_of.end()) {
@@ -808,7 +862,7 @@ LogicalResult Stackifier::build() {
             for (Block *s : x->getSuccessors()) {
                 succs.push_back(new_block[s]);
             }
-            // A conditional branch falls through to its not-taken successor, which must come next.
+            // Stack form requires the not-taken successor of a conditional branch to be the next block.
             bool conditional = isa<IfOp, IfICmpOp, IfACmpOp, IfNullOp, IfNonNullOp>(x);
             if (conditional && nb->getNextNode() != succs[1]) {
                 Block *hop = new Block();
@@ -855,6 +909,7 @@ LogicalResult Stackifier::run() {
     return build();
 }
 
+/// The pass `jvm-stackify`, as `createJvmStackifyPass` describes it.
 class JvmStackifyPass : public PassWrapper<JvmStackifyPass, OperationPass<>> {
 public:
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(JvmStackifyPass)
@@ -869,8 +924,8 @@ public:
                 methods.push_back(mo);
             }
         });
-        // On one class (the driver's per-class tasks, which are themselves the parallelism) the
-        // methods go in order: a nested parallel loop would let the waiting task run other classes.
+        // Anything smaller than a module may be one of several tasks on the context's thread pool. A parallel loop here
+        // could make this task run other pending tasks of the pool while it waits, so the methods go in order.
         if (isa<ModuleOp>(getOperation())) {
             if (failed(failableParallelForEach(&getContext(), methods,
                                                [](MethodOp mo) { return stackifyMethod(mo); }))) {

@@ -1,8 +1,48 @@
-/**
- * Property-based tests for HeapHelpers.hpp.
- *
- * Tests allocation utilities for creating Elm values on the GC-managed heap.
- */
+// Tests of the functions in HeapHelpers.hpp that make and read Elm values on the collected heap.
+//
+// C++ code in the kernels and the runtime makes many of its Elm values with these functions. A function that writes a
+// wrong field, slot kind or size gives a value that reads back wrongly, or that makes a collection drop, corrupt or
+// misread an object, and the failure then shows far from its cause.
+//
+// Tests that use the heap start from a fresh one, made by `initAllocator` with the default configuration, apart from
+// the minor-collection settings that `ECO_TEST_MINOR_THREADS` can change if it is set; a property test makes one for
+// each generated case. A value is usually held in a plain variable until the test registers it as a root, which is
+// safe only because a case allocates far too little to start a collection of its own.
+//
+// A field that may hold either a reference or a raw number is a slot, and a 2-bit slot kind says which: 0 boxed (an
+// `HPointer`), 1 Int, 2 Float, 3 Char. A tuple, `Custom`, `Record` or closure records the kinds of its slots, or of
+// the first ones if it has many, in a mask, slot `i` at bits `2i` and `2i + 1`, so 0x5 is two Ints and 0x15 is three.
+// An array records one kind, which all its elements have.
+//
+// Many tests store boxed Ints in slots, because an `ElmInt` is a convenient small heap object. Compiled programs keep
+// Ints raw, and `ECO_HEAP_VALIDATE` builds abort on some boxed ones. Every property test therefore opens a
+// `G1SyntheticHeapScope`, which turns off those checks on its thread, whether or not it stores a boxed Int.
+//
+// What the tests establish:
+// - Constants: False, True and Empty are the words 0x4, 0x5 and 0x6, and Nil, Unit, `Nothing`, `""` and `{}` are all
+//   Empty.
+// - Primitives: `allocInt`, `allocFloat` and `allocChar` store the value and the tag, and the `unboxed...` helpers
+//   store the value.
+// - Strings and Bytes: the length reads back, for ASCII text of up to 99 characters and Bytes of up to 99 bytes, and so
+//   do the contents, for text of up to 49 characters and the same Bytes.
+// - Tags: `getTag` tells a boxed Int, a String and a list cell apart.
+// - Lists, tuples and `just`: the raw Int fields read back.
+// - Arrays: capacity, length, contents and slot kind, and the refusal of a push into a full array.
+// - Closures: 30 captures, with kinds recorded for the first `CLOSURE_HDR_SLOTS`.
+// - Survival: rooted Strings, Bytes, lists, arrays, boxed Floats and Chars, tuples, customs, records, closures,
+//   Processes, Tasks, `DynRecord`s and `FieldGroup`s still hold what each test checks after one minor collection, or
+//   two in `testMixedStructuresSurviveGC`.
+//
+// Among what is not tested:
+// - major collections and promotion to the old generation;
+// - raw Floats and Chars as fields of lists, tuples, customs, records and closures;
+// - NaN and infinite Floats, UTF-8 text that is not ASCII, and large Strings and Bytes;
+// - chunked lists, builders, `ok`, `err` and `allocTaskUnboxed`;
+// - whether a collection takes a raw Int for a reference. The Ints used are small numbers that are not addresses in
+//   the heap, and in an ordinary build a minor collection leaves such a word alone even if it looks at it;
+// - in an ordinary build, whether a collection follows every reference. No test allocates on the heap after a
+//   collection, so after a single one, an object that was missed is by default still intact at its old address and
+//   reads back right.
 
 #include "HeapHelpersTest.hpp"
 #include <rapidcheck.h>
@@ -19,6 +59,8 @@ using namespace Elm::alloc;
 // Embedded Constants Tests
 // ============================================================================
 
+/// Checks that `listNil` returns the word 0x6, that its address bits are 0, and that `isNil`, `isEmpty` and
+/// `isConstant` accept it.
 Testing::UnitTest testNilConstant("Nil is the merged empty constant (word 0x6)", []() {
     HPointer nil = listNil();
     TEST_ASSERT(Elm::hpBits(nil) == 0x6ULL);
@@ -28,15 +70,18 @@ Testing::UnitTest testNilConstant("Nil is the merged empty constant (word 0x6)",
     TEST_ASSERT(isConstant(nil));
 });
 
+/// Checks that `unit` returns the word 0x6, and that `isConstant`, `isEmpty` and `isNil` accept it. `isNil` does
+/// because Unit and Nil are one word.
 Testing::UnitTest testUnitConstant("Unit is the merged empty constant", []() {
     HPointer u = unit();
     TEST_ASSERT(Elm::hpBits(u) == 0x6ULL);
     TEST_ASSERT(isConstant(u));
-    // Post-merge Unit, Nil, Nothing, "", {} are all the one empty constant.
     TEST_ASSERT(isNil(u));
     TEST_ASSERT(isEmpty(u));
 });
 
+/// Checks the words of True and False, that `isConstant` and `isBoolConst` accept both, that `boolValue` tells them
+/// apart, and that `isEmpty` accepts neither.
 Testing::UnitTest testBoolConstants("Bool constants are distinct (False 0x4, True 0x5)", []() {
     HPointer t = elmTrue();
     HPointer f = elmFalse();
@@ -49,11 +94,11 @@ Testing::UnitTest testBoolConstants("Bool constants are distinct (False 0x4, Tru
     TEST_ASSERT(isBoolConst(f));
     TEST_ASSERT(boolValue(t));
     TEST_ASSERT(!boolValue(f));
-    // Bool is not the empty constant.
     TEST_ASSERT(!isEmpty(t));
     TEST_ASSERT(!isEmpty(f));
 });
 
+/// Checks that `nothing` returns the word 0x6, and that `isConstant` and `isEmpty` accept it.
 Testing::UnitTest testNothingConstant("Nothing is the merged empty constant", []() {
     HPointer n = nothing();
     TEST_ASSERT(Elm::hpBits(n) == 0x6ULL);
@@ -61,6 +106,7 @@ Testing::UnitTest testNothingConstant("Nothing is the merged empty constant", []
     TEST_ASSERT(isEmpty(n));
 });
 
+/// Checks that `emptyString` returns the word 0x6, and that `isConstant` and `isEmptyString` accept it.
 Testing::UnitTest testEmptyStringConstant("Empty string is the merged empty constant", []() {
     HPointer e = emptyString();
     TEST_ASSERT(Elm::hpBits(e) == 0x6ULL);
@@ -68,6 +114,7 @@ Testing::UnitTest testEmptyStringConstant("Empty string is the merged empty cons
     TEST_ASSERT(isEmptyString(e));
 });
 
+/// Checks that `emptyRecord` returns the word 0x6, and that `isConstant` and `isEmpty` accept it.
 Testing::UnitTest testEmptyRecordConstant("Empty record is the merged empty constant", []() {
     HPointer r = emptyRecord();
     TEST_ASSERT(Elm::hpBits(r) == 0x6ULL);
@@ -75,9 +122,9 @@ Testing::UnitTest testEmptyRecordConstant("Empty record is the merged empty cons
     TEST_ASSERT(isEmpty(r));
 });
 
+/// Checks the words of False, True and Empty, and that Nil, Unit, `Nothing`, `""` and `{}` all equal Empty. The
+/// null-cons words, which are constants too, are not looked at.
 Testing::UnitTest testAllConstantsDistinct("There are exactly three distinct constant words", []() {
-    // Post-merge: the five empties collapse to one word; only False/True/Empty
-    // are distinguishable (plan D3).
     TEST_ASSERT(Elm::hpBits(elmFalse()) == 0x4ULL);
     TEST_ASSERT(Elm::hpBits(elmTrue()) == 0x5ULL);
     TEST_ASSERT(Elm::hpBits(empty()) == 0x6ULL);
@@ -94,8 +141,9 @@ Testing::UnitTest testAllConstantsDistinct("There are exactly three distinct con
 // Primitive Allocation Tests
 // ============================================================================
 
+/// Checks that `allocInt` returns a heap object, not a constant, with the tag `Tag_Int` and the generated value.
 Testing::TestCase testAllocIntPreservesValue("allocInt preserves value", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -113,12 +161,12 @@ Testing::TestCase testAllocIntPreservesValue("allocInt preserves value", []() {
     });
 });
 
+/// Checks the tag and the value of the object that `allocFloat` makes, for a finite Float.
 Testing::TestCase testAllocFloatPreservesValue("allocFloat preserves value", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
-        // Generate finite floats only
         f64 value = *rc::gen::suchThat(rc::gen::arbitrary<f64>(), [](f64 f) {
             return std::isfinite(f);
         });
@@ -134,8 +182,10 @@ Testing::TestCase testAllocFloatPreservesValue("allocFloat preserves value", [](
     });
 });
 
+/// Checks the tag and the value of the object that `allocChar` makes, for a number from 0 to 0x10FFFF. The range
+/// includes the surrogates.
 Testing::TestCase testAllocCharPreservesValue("allocChar preserves value", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -155,8 +205,9 @@ Testing::TestCase testAllocCharPreservesValue("allocChar preserves value", []() 
 // Unboxable Helper Tests
 // ============================================================================
 
+/// Checks that the `i` member of what `unboxedInt` returns is the generated value.
 Testing::TestCase testUnboxedIntValue("unboxedInt creates correct Unboxable", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         i64 value = *rc::gen::arbitrary<i64>();
         Unboxable u = unboxedInt(value);
@@ -164,8 +215,9 @@ Testing::TestCase testUnboxedIntValue("unboxedInt creates correct Unboxable", []
     });
 });
 
+/// Checks that the `f` member of what `unboxedFloat` returns is the generated value, for a finite Float.
 Testing::TestCase testUnboxedFloatValue("unboxedFloat creates correct Unboxable", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         f64 value = *rc::gen::suchThat(rc::gen::arbitrary<f64>(), [](f64 f) {
             return std::isfinite(f);
@@ -175,12 +227,13 @@ Testing::TestCase testUnboxedFloatValue("unboxedFloat creates correct Unboxable"
     });
 });
 
+/// Checks that `unboxedChar` gives a word that equals the code point as a whole, so that its upper 32 bits are 0. Code
+/// that reads a Char slot as a word relies on that.
 Testing::TestCase testUnboxedCharValue("unboxedChar creates correct Unboxable", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         u32 value = *rc::gen::inRange<u32>(0, 0x110000);
-        // Start from a dirty word: unboxedChar must set all 64 bits so the
-        // slot holds the code point zero-extended (raw-word readers rely on it).
+        // The -1 has no bearing on the result, because the assignment below replaces the whole word.
         Unboxable u;
         u.i = -1;
         u = unboxedChar(value);
@@ -193,6 +246,7 @@ Testing::TestCase testUnboxedCharValue("unboxedChar creates correct Unboxable", 
 // String Allocation Tests
 // ============================================================================
 
+/// Checks that `allocString` returns the Empty constant for text of length 0, not an object.
 Testing::UnitTest testEmptyStringReturnsConstant("Empty string returns constant", []() {
     initAllocator();
 
@@ -202,8 +256,9 @@ Testing::UnitTest testEmptyStringReturnsConstant("Empty string returns constant"
     TEST_ASSERT(Elm::hpBits(ptr) == 0x6ULL);
 });
 
+/// Checks that `allocString` makes a heap object whose length is that of the text, 1 to 99 ASCII characters.
 Testing::TestCase testStringLengthPreserved("String length preserved", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -223,8 +278,9 @@ Testing::TestCase testStringLengthPreserved("String length preserved", []() {
     });
 });
 
+/// Checks each UTF-16 unit of the String that `allocString` makes from 1 to 49 ASCII characters.
 Testing::TestCase testStringDataPreserved("String data preserved", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -244,12 +300,13 @@ Testing::TestCase testStringDataPreserved("String data preserved", []() {
     });
 });
 
+/// Checks the length and each character of the String that `allocStringFromUTF8` makes from 1 to 49 ASCII characters.
+/// The decoding of longer UTF-8 sequences is not tested.
 Testing::TestCase testAllocStringFromUTF8("UTF-8 string allocation works", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
-        // Generate ASCII string for simplicity
         size_t len = *rc::gen::inRange<size_t>(1, 50);
         std::string ascii;
         for (size_t i = 0; i < len; ++i) {
@@ -261,9 +318,8 @@ Testing::TestCase testAllocStringFromUTF8("UTF-8 string allocation works", []() 
 
         RC_ASSERT(stringLength(obj) == len);
 
-        // allocStringFromUTF8 now yields a UTF-8 form for ASCII input
-        // (HEAP_032), so read content through the representation-agnostic
-        // StringOps::charAt rather than stringData() (UTF-16-leaf only).
+        // With the default configuration `allocStringFromUTF8` makes a UTF-8 leaf of ASCII text this short, and
+        // `stringData` cannot read one. `StringOps::charAt` reads every form.
         for (size_t i = 0; i < len; ++i) {
             RC_ASSERT(Elm::StringOps::charAt(obj, static_cast<i64>(i))
                       == static_cast<u16>(ascii[i]));
@@ -275,6 +331,7 @@ Testing::TestCase testAllocStringFromUTF8("UTF-8 string allocation works", []() 
 // List Allocation Tests
 // ============================================================================
 
+/// Checks that `cons` makes a heap object with the tag `Tag_Cons`. Its fields are not checked here.
 Testing::UnitTest testConsCreatesValidCell("cons creates valid Cons cell", []() {
     auto& alloc = initAllocator();
 
@@ -289,8 +346,10 @@ Testing::UnitTest testConsCreatesValidCell("cons creates valid Cons cell", []() 
     TEST_ASSERT(hdr->tag == Tag_Cons);
 });
 
+/// Checks the raw Int head and the Nil tail of a list of one element, and that the low bit of its slot kind is set, as
+/// for an Int.
 Testing::TestCase testConsPreservesHeadAndTail("cons preserves head and tail", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -302,12 +361,16 @@ Testing::TestCase testConsPreservesHeadAndTail("cons preserves head and tail", [
 
         RC_ASSERT(cell->head.i == value);
         RC_ASSERT(isNil(cell->tail));
-        RC_ASSERT(cell->header.unboxed & 1);  // Head is unboxed
+        RC_ASSERT(cell->header.unboxed & 1);
     });
 });
 
+/// Checks that a walk along the list made by `listFromInts` gives the same 0 to 19 Ints in order.
+///
+/// The walk reads each node as a `Cons`. It relies on `eco_g_list_chunks` being off, as it is by default; with it on, a
+/// list of `LIST_CHUNK_MIN_ELEMS` elements or more could be made of chunk views.
 Testing::TestCase testListFromIntsRoundtrip("listFromInts roundtrip", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -319,7 +382,6 @@ Testing::TestCase testListFromIntsRoundtrip("listFromInts roundtrip", []() {
 
         HPointer list = listFromInts(values);
 
-        // Extract values back
         std::vector<i64> extracted;
         HPointer current = list;
         while (!isNil(current)) {
@@ -335,20 +397,19 @@ Testing::TestCase testListFromIntsRoundtrip("listFromInts roundtrip", []() {
     });
 });
 
+/// Checks the low bit of the head's slot kind: 1 for a raw Int and 0 for a boxed one.
 Testing::TestCase testUnboxedFlagSetCorrectly("Unboxed flag set correctly for cons", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         i64 value = *rc::gen::arbitrary<i64>();
 
-        // Unboxed head
         HPointer unboxedPtr = cons(unboxedInt(value), listNil(), false);
         void* unboxedObj = alloc.resolve(unboxedPtr);
         Cons* unboxedCell = static_cast<Cons*>(unboxedObj);
         RC_ASSERT((unboxedCell->header.unboxed & 1) == 1);
 
-        // Boxed head
         HPointer boxedInt = allocInt(value);
         HPointer boxedPtr = cons(boxed(boxedInt), listNil(), true);
         void* boxedObj = alloc.resolve(boxedPtr);
@@ -361,15 +422,15 @@ Testing::TestCase testUnboxedFlagSetCorrectly("Unboxed flag set correctly for co
 // Tuple Allocation Tests
 // ============================================================================
 
+/// Checks the tag, both fields and the kind mask of a pair of raw Ints.
 Testing::TestCase testTuple2PreservesValues("tuple2 preserves values", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         i64 a = *rc::gen::arbitrary<i64>();
         i64 b = *rc::gen::arbitrary<i64>();
 
-        // 2-bit-per-slot: both Int (kind=1) => bits[1:0]=01, bits[3:2]=01 = 0x5
         HPointer ptr = tuple2(unboxedInt(a), unboxedInt(b), 0x5);
 
         void* obj = alloc.resolve(ptr);
@@ -383,8 +444,9 @@ Testing::TestCase testTuple2PreservesValues("tuple2 preserves values", []() {
     });
 });
 
+/// Checks the tag, the three fields and the kind mask of a triple of raw Ints.
 Testing::TestCase testTuple3PreservesValues("tuple3 preserves values", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -392,7 +454,6 @@ Testing::TestCase testTuple3PreservesValues("tuple3 preserves values", []() {
         i64 b = *rc::gen::arbitrary<i64>();
         i64 c = *rc::gen::arbitrary<i64>();
 
-        // 2-bit-per-slot: all Int (kind=1) => bits[1:0]=01, bits[3:2]=01, bits[5:4]=01 = 0x15
         HPointer ptr = tuple3(unboxedInt(a), unboxedInt(b), unboxedInt(c), 0x15);
 
         void* obj = alloc.resolve(ptr);
@@ -410,8 +471,9 @@ Testing::TestCase testTuple3PreservesValues("tuple3 preserves values", []() {
 // Array Allocation Tests
 // ============================================================================
 
+/// Checks that a new array has the capacity asked for, 1 to 63, and length 0.
 Testing::TestCase testAllocArrayCapacity("allocArray creates correct capacity", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -425,8 +487,10 @@ Testing::TestCase testAllocArrayCapacity("allocArray creates correct capacity", 
     });
 });
 
+/// Checks that pushes of raw Ints succeed while there is room, and that the length is then the number pushed. The
+/// array is never filled.
 Testing::TestCase testArrayPushIncrementsLength("arrayPush increments length", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -445,8 +509,9 @@ Testing::TestCase testArrayPushIncrementsLength("arrayPush increments length", [
     });
 });
 
+/// Checks that `arrayPush` returns false for a full array and leaves its length alone.
 Testing::TestCase testArrayPushRespectsCapacity("arrayPush respects capacity", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -454,19 +519,19 @@ Testing::TestCase testArrayPushRespectsCapacity("arrayPush respects capacity", [
         HPointer ptr = allocArray(capacity);
         void* obj = alloc.resolve(ptr);
 
-        // Fill to capacity
         for (size_t i = 0; i < capacity; ++i) {
             RC_ASSERT(arrayPush(obj, unboxedInt(static_cast<i64>(i)), false));
         }
 
-        // Next push should fail
         RC_ASSERT(!arrayPush(obj, unboxedInt(999), false));
         RC_ASSERT(arrayLength(obj) == capacity);
     });
 });
 
+/// Checks the length and the elements of the array that `arrayFromInts` makes from 1 to 29 Ints, and that it is marked
+/// as raw.
 Testing::TestCase testArrayFromIntsRoundtrip("arrayFromInts roundtrip", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -480,7 +545,7 @@ Testing::TestCase testArrayFromIntsRoundtrip("arrayFromInts roundtrip", []() {
         void* obj = alloc.resolve(ptr);
 
         RC_ASSERT(arrayLength(obj) == len);
-        RC_ASSERT(arrayIsUnboxed(obj));  // Arrays are uniform - check once
+        RC_ASSERT(arrayIsUnboxed(obj));
 
         for (size_t i = 0; i < len; ++i) {
             RC_ASSERT(arrayGet(obj, i).i == values[i]);
@@ -488,8 +553,10 @@ Testing::TestCase testArrayFromIntsRoundtrip("arrayFromInts roundtrip", []() {
     });
 });
 
+/// Checks that `arrayFromPointers` makes an array marked as boxed, whose 1 to 19 elements refer to the boxed Ints
+/// given, in order.
 Testing::TestCase testCreateBoxedArrayRoundtrip("createBoxedArray roundtrip", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -517,8 +584,9 @@ Testing::TestCase testCreateBoxedArrayRoundtrip("createBoxedArray roundtrip", []
     });
 });
 
+/// Checks that filling an array with boxed values leaves it marked as boxed and full. The elements are not read back.
 Testing::TestCase testBoxedArrayPush("boxedArrayPush keeps unboxed flag 0", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -538,18 +606,18 @@ Testing::TestCase testBoxedArrayPush("boxedArrayPush keeps unboxed flag 0", []()
     });
 });
 
+/// Checks the slot kind in the header itself: 0 for an array of boxed values and 1 for one of raw Ints. The arrays are
+/// the same in every case.
 Testing::TestCase testArrayUnboxedFlagInHeader("array unboxed flag stored in header", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
-        // Boxed array
         std::vector<HPointer> ptrs = {allocInt(1), allocInt(2)};
         HPointer boxedArr = arrayFromPointers(ptrs);
         ElmArray* ba = static_cast<ElmArray*>(alloc.resolve(boxedArr));
         RC_ASSERT(ba->header.unboxed == 0);
 
-        // Unboxed array
         std::vector<i64> ints = {10, 20, 30};
         HPointer unboxedArr = arrayFromInts(ints);
         ElmArray* ua = static_cast<ElmArray*>(alloc.resolve(unboxedArr));
@@ -561,8 +629,9 @@ Testing::TestCase testArrayUnboxedFlagInHeader("array unboxed flag stored in hea
 // ByteBuffer Allocation Tests
 // ============================================================================
 
+/// Checks the length and each byte of a Bytes value made from 1 to 99 generated bytes.
 Testing::TestCase testAllocByteBufferPreservesData("allocByteBuffer preserves data", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -584,8 +653,9 @@ Testing::TestCase testAllocByteBufferPreservesData("allocByteBuffer preserves da
     });
 });
 
+/// Checks the length of a Bytes value made by `allocByteBufferZero`, 1 to 99, and that each byte is 0.
 Testing::TestCase testAllocByteBufferZeroIsZeroed("allocByteBufferZero is zeroed", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -606,8 +676,10 @@ Testing::TestCase testAllocByteBufferZeroIsZeroed("allocByteBufferZero is zeroed
 // Custom Type Allocation Tests
 // ============================================================================
 
+/// Checks that `just` makes a `Custom` with one field that holds the raw Int given. The constructor index and the slot
+/// kind of the field are not checked.
 Testing::TestCase testJustPreservesValue("just preserves value", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -628,6 +700,8 @@ Testing::TestCase testJustPreservesValue("just preserves value", []() {
 // Type Checking Tests
 // ============================================================================
 
+/// Checks `getTag` on a boxed Int, a String and a list cell, and that `isString` and `isCons` accept the last two. No
+/// test here gives either predicate an object that it should reject.
 Testing::UnitTest testGetTagReturnsCorrectTag("getTag returns correct tag", []() {
     auto& alloc = initAllocator();
 
@@ -650,8 +724,9 @@ Testing::UnitTest testGetTagReturnsCorrectTag("getTag returns correct tag", []()
 // GC Survival Tests
 // ============================================================================
 
+/// Checks the length and each unit of a rooted String of 1 to 49 letters after a minor collection.
 Testing::TestCase testAllocatedStringSurvivesMinorGC("Allocated string survives minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -663,13 +738,10 @@ Testing::TestCase testAllocatedStringSurvivesMinorGC("Allocated string survives 
 
         HPointer ptr = allocString(str);
 
-        // Register as root
         alloc.getRootSet().addRoot(&ptr);
 
-        // Trigger GC
         alloc.minorGC();
 
-        // Verify via possibly-updated ptr
         void* obj = alloc.resolve(ptr);
         RC_ASSERT(static_cast<bool>(obj));
         RC_ASSERT(stringLength(obj) == len);
@@ -683,8 +755,10 @@ Testing::TestCase testAllocatedStringSurvivesMinorGC("Allocated string survives 
     });
 });
 
+/// Checks that a rooted list of 1 to 19 raw Ints holds the same Ints in order after a minor collection. Like
+/// `testListFromIntsRoundtrip`, it reads each node as a `Cons`.
 Testing::TestCase testAllocatedListSurvivesMinorGC("Allocated list survives minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -699,7 +773,6 @@ Testing::TestCase testAllocatedListSurvivesMinorGC("Allocated list survives mino
 
         alloc.minorGC();
 
-        // Verify list
         std::vector<i64> extracted;
         HPointer current = list;
         while (!isNil(current)) {
@@ -716,8 +789,9 @@ Testing::TestCase testAllocatedListSurvivesMinorGC("Allocated list survives mino
     });
 });
 
+/// Checks the length and the elements of a rooted array of 1 to 29 raw Ints after a minor collection.
 Testing::TestCase testAllocatedArraySurvivesMinorGC("Allocated array survives minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -744,8 +818,10 @@ Testing::TestCase testAllocatedArraySurvivesMinorGC("Allocated array survives mi
     });
 });
 
+/// Checks a rooted array of 2 to 14 boxed Ints after a minor collection: its length, that it is still marked as boxed,
+/// and the Int that each element refers to.
 Testing::TestCase testBoxedArraySurvivesMinorGC("Boxed array survives minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -755,7 +831,6 @@ Testing::TestCase testBoxedArraySurvivesMinorGC("Boxed array survives minor GC",
             values.push_back(*rc::gen::inRange<i64>(-500, 500));
         }
 
-        // Create boxed array of ElmInt pointers
         std::vector<HPointer> ptrs;
         for (size_t i = 0; i < len; ++i) {
             ptrs.push_back(allocInt(values[i]));
@@ -782,12 +857,15 @@ Testing::TestCase testBoxedArraySurvivesMinorGC("Boxed array survives minor GC",
     });
 });
 
+/// Checks that each element of a rooted array of 3 to 19 boxed Ints still leads to an Int with its own value after a
+/// minor collection. The Ints are not rooted themselves, and each is different, so an element that came to refer to
+/// another's object would be noticed. In an ordinary build, an element that the collector had not followed would by
+/// default still read back right.
 Testing::TestCase testBoxedArrayElementsTracedByGC("Boxed array elements all traced by GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
-        // Create several ElmInts that are ONLY reachable through the array
         size_t len = *rc::gen::inRange<size_t>(3, 20);
         std::vector<i64> values;
         std::vector<HPointer> ptrs;
@@ -798,12 +876,11 @@ Testing::TestCase testBoxedArrayElementsTracedByGC("Boxed array elements all tra
         }
         HPointer arr = arrayFromPointers(ptrs);
 
-        // Only root the array, not the individual ints
+        // The Ints are deliberately not rooted.
         alloc.getRootSet().addRoot(&arr);
 
         alloc.minorGC();
 
-        // All elements (not just element 0) must survive
         void* obj = alloc.resolve(arr);
         RC_ASSERT(static_cast<bool>(obj));
         RC_ASSERT(arrayLength(obj) == len);
@@ -820,12 +897,16 @@ Testing::TestCase testBoxedArrayElementsTracedByGC("Boxed array elements all tra
     });
 });
 
+/// Checks that a rooted array of 2 to 29 raw Ints is still marked as raw, and has the same length and elements, after a
+/// minor collection.
+///
+/// In an ordinary build this would not show that the collector had taken an element for a reference. The Ints lie
+/// between -100000 and 99999, and a minor collection leaves a word alone if it is not an address in the heap.
 Testing::TestCase testUnboxedArrayElementsNotTracedByGC("Unboxed array elements not traced as pointers", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
-        // Create unboxed array with arbitrary integer values
         size_t len = *rc::gen::inRange<size_t>(2, 30);
         std::vector<i64> values;
         for (size_t i = 0; i < len; ++i) {
@@ -834,7 +915,6 @@ Testing::TestCase testUnboxedArrayElementsNotTracedByGC("Unboxed array elements 
         HPointer arr = arrayFromInts(values);
         alloc.getRootSet().addRoot(&arr);
 
-        // GC should not crash trying to trace integers as pointers
         alloc.minorGC();
 
         void* obj = alloc.resolve(arr);
@@ -850,12 +930,13 @@ Testing::TestCase testUnboxedArrayElementsNotTracedByGC("Unboxed array elements 
     });
 });
 
+/// Checks that a minor collection leaves the slot kind in the header at 0 for an array of boxed values and at 1 for one
+/// of raw Ints. The elements are not checked.
 Testing::TestCase testArrayUnboxedFlagPreservedAcrossGC("Array unboxed flag preserved across GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
-        // Create one boxed and one unboxed array
         std::vector<HPointer> bPtrs = {allocInt(1), allocInt(2)};
         HPointer boxedArr = arrayFromPointers(bPtrs);
 
@@ -878,8 +959,9 @@ Testing::TestCase testArrayUnboxedFlagPreservedAcrossGC("Array unboxed flag pres
     });
 });
 
+/// Checks that a rooted array of capacity 0 still has length 0 after a minor collection.
 Testing::TestCase testEmptyArraySurvivesGC("Empty array survives GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -896,8 +978,10 @@ Testing::TestCase testEmptyArraySurvivesGC("Empty array survives GC", []() {
     });
 });
 
+/// Checks the length and every element of a rooted array of 100 to 149 boxed Ints after a minor collection. At about
+/// 1 KiB, the array is far below the size at which an object is allocated as a large one.
 Testing::TestCase testLargeBoxedArraySurvivesGC("Large boxed array (100+ elements) survives GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -930,8 +1014,9 @@ Testing::TestCase testLargeBoxedArraySurvivesGC("Large boxed array (100+ element
     });
 });
 
+/// Checks the length and each byte of a rooted Bytes value of 1 to 99 bytes after a minor collection.
 Testing::TestCase testAllocatedByteBufferSurvivesMinorGC("Allocated ByteBuffer survives minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -959,29 +1044,27 @@ Testing::TestCase testAllocatedByteBufferSurvivesMinorGC("Allocated ByteBuffer s
     });
 });
 
+/// Checks that a String of 4 units, reachable only through a rooted pair, still has its length after two minor
+/// collections. The pair also refers to a list, but no assertion here tests that the list survives: `resolve` never
+/// returns null, so the one on its result cannot fail.
 Testing::TestCase testMixedStructuresSurviveGC("Mixed structures survive GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
-        // Create a string
         std::u16string str = u"test";
         HPointer strPtr = allocString(str);
 
-        // Create a list
         std::vector<i64> listVals = {1, 2, 3};
         HPointer listPtr = listFromInts(listVals);
 
-        // Create a tuple containing both
         HPointer tuple = tuple2(boxed(strPtr), boxed(listPtr), 0);
 
         alloc.getRootSet().addRoot(&tuple);
 
-        // Trigger multiple GCs
         alloc.minorGC();
         alloc.minorGC();
 
-        // Verify tuple and its contents
         void* tupleObj = alloc.resolve(tuple);
         RC_ASSERT(static_cast<bool>(tupleObj));
 
@@ -999,11 +1082,12 @@ Testing::TestCase testMixedStructuresSurviveGC("Mixed structures survive GC", []
 });
 
 // ============================================================================
-// Group A: ElmFloat GC Survival
+// ElmFloat GC Survival
 // ============================================================================
 
+/// Checks the tag and the value of a rooted boxed Float after a minor collection, for a finite Float.
 Testing::TestCase testAllocatedFloatSurvivesMinorGC("Allocated float survives minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1024,11 +1108,12 @@ Testing::TestCase testAllocatedFloatSurvivesMinorGC("Allocated float survives mi
 });
 
 // ============================================================================
-// Group B: ElmChar GC Survival
+// ElmChar GC Survival
 // ============================================================================
 
+/// Checks the tag and the value of a rooted boxed Char after a minor collection.
 Testing::TestCase testAllocatedCharSurvivesMinorGC("Allocated char survives minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1049,11 +1134,13 @@ Testing::TestCase testAllocatedCharSurvivesMinorGC("Allocated char survives mino
 });
 
 // ============================================================================
-// Group C: Tuple3 GC Survival and Tracing
+// Tuple3 GC Survival and Tracing
 // ============================================================================
 
+/// Checks the values of the three boxed Ints that a rooted triple refers to, and that its kind mask is still 0, after a
+/// minor collection.
 Testing::TestCase testTuple3BoxedSurvivesMinorGC("Tuple3 boxed children survive minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1065,7 +1152,6 @@ Testing::TestCase testTuple3BoxedSurvivesMinorGC("Tuple3 boxed children survive 
         HPointer ib = allocInt(vb);
         HPointer ic = allocInt(vc);
 
-        // All boxed: unboxed_mask = 0
         HPointer t = tuple3(boxed(ia), boxed(ib), boxed(ic), 0);
         alloc.getRootSet().addRoot(&t);
 
@@ -1086,8 +1172,9 @@ Testing::TestCase testTuple3BoxedSurvivesMinorGC("Tuple3 boxed children survive 
     });
 });
 
+/// Checks the three raw Ints and the kind mask of a rooted triple after a minor collection.
 Testing::TestCase testTuple3UnboxedSurvivesMinorGC("Tuple3 unboxed fields survive minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1095,7 +1182,6 @@ Testing::TestCase testTuple3UnboxedSurvivesMinorGC("Tuple3 unboxed fields surviv
         i64 vb = *rc::gen::inRange<i64>(-1000, 1000);
         i64 vc = *rc::gen::inRange<i64>(-1000, 1000);
 
-        // All Int: 2-bit-per-slot mask = 0x15 (kind=1 per slot)
         HPointer t = tuple3(unboxedInt(va), unboxedInt(vb), unboxedInt(vc), 0x15);
         alloc.getRootSet().addRoot(&t);
 
@@ -1112,8 +1198,9 @@ Testing::TestCase testTuple3UnboxedSurvivesMinorGC("Tuple3 unboxed fields surviv
     });
 });
 
+/// Checks a rooted triple of one boxed Int and two raw ones after a minor collection, and its kind mask.
 Testing::TestCase testTuple3MixedSurvivesMinorGC("Tuple3 mixed boxed/unboxed survive minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1122,8 +1209,7 @@ Testing::TestCase testTuple3MixedSurvivesMinorGC("Tuple3 mixed boxed/unboxed sur
         i64 vc = *rc::gen::inRange<i64>(-1000, 1000);
 
         HPointer ia = allocInt(va);
-        // 2-bit-per-slot: a=boxed(kind=0), b=Int(kind=1), c=Int(kind=1)
-        // bits[1:0]=00, bits[3:2]=01, bits[5:4]=01 = 0x14
+        // 0x14: `a` is boxed, `b` and `c` are Ints.
         HPointer t = tuple3(boxed(ia), unboxedInt(vb), unboxedInt(vc), 0x14);
         alloc.getRootSet().addRoot(&t);
 
@@ -1143,11 +1229,13 @@ Testing::TestCase testTuple3MixedSurvivesMinorGC("Tuple3 mixed boxed/unboxed sur
 });
 
 // ============================================================================
-// Group D: Custom GC Survival and Tracing
+// Custom GC Survival and Tracing
 // ============================================================================
 
+/// Checks a rooted `Custom` with 2 to 5 boxed Ints after a minor collection: its size, its kind mask and each field.
+/// The constructor index is not checked.
 Testing::TestCase testCustomBoxedFieldsSurviveMinorGC("Custom boxed fields survive minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1180,8 +1268,9 @@ Testing::TestCase testCustomBoxedFieldsSurviveMinorGC("Custom boxed fields survi
     });
 });
 
+/// Checks the kind mask and each field of a rooted `Custom` with 1 to 5 raw Ints after a minor collection.
 Testing::TestCase testCustomUnboxedFieldsSurviveMinorGC("Custom unboxed fields survive minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1193,7 +1282,6 @@ Testing::TestCase testCustomUnboxedFieldsSurviveMinorGC("Custom unboxed fields s
             i64 v = *rc::gen::inRange<i64>(-100000, 100000);
             vals.push_back(v);
             fields.push_back(unboxedInt(v));
-            // 2-bit-per-slot: Int is kind=1, placed at bits [2i:2i+1]
             mask |= (1ULL << (2 * i));
         }
 
@@ -1214,13 +1302,13 @@ Testing::TestCase testCustomUnboxedFieldsSurviveMinorGC("Custom unboxed fields s
     });
 });
 
+/// Checks a rooted `Custom` after a minor collection, and its kind mask. Fields 0 and 2 are boxed Ints, and fields 1
+/// and 3 raw ones.
 Testing::TestCase testCustomMixedFieldsSurviveMinorGC("Custom mixed boxed/unboxed fields survive minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
-        // 4 fields: 0,2 boxed(kind=0); 1,3 Int(kind=1)
-        // 2-bit-per-slot mask: slot0=00, slot1=01, slot2=00, slot3=01 = 0x44
         i64 v0 = *rc::gen::inRange<i64>(-1000, 1000);
         i64 v1 = *rc::gen::inRange<i64>(-100000, 100000);
         i64 v2 = *rc::gen::inRange<i64>(-1000, 1000);
@@ -1232,6 +1320,7 @@ Testing::TestCase testCustomMixedFieldsSurviveMinorGC("Custom mixed boxed/unboxe
         fields[2] = boxed(allocInt(v2));
         fields[3] = unboxedInt(v3);
 
+        // 0x44: fields 1 and 3 are Ints, and the others boxed.
         HPointer c = custom(0, fields, 0x44);
         alloc.getRootSet().addRoot(&c);
 
@@ -1253,11 +1342,12 @@ Testing::TestCase testCustomMixedFieldsSurviveMinorGC("Custom mixed boxed/unboxe
 });
 
 // ============================================================================
-// Group E: Record GC Survival and Tracing
+// Record GC Survival and Tracing
 // ============================================================================
 
+/// Checks a rooted `Record` with 1 to 4 boxed Ints after a minor collection: its size, its kind mask and each field.
 Testing::TestCase testRecordBoxedFieldsSurviveMinorGC("Record boxed fields survive minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1290,13 +1380,13 @@ Testing::TestCase testRecordBoxedFieldsSurviveMinorGC("Record boxed fields survi
     });
 });
 
+/// Checks a rooted `Record` after a minor collection, and its kind mask. Fields 0 and 2 are boxed Ints, and fields 1
+/// and 3 raw ones.
 Testing::TestCase testRecordMixedFieldsSurviveMinorGC("Record mixed boxed/unboxed fields survive minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
-        // 4 fields: 0,2 boxed(kind=0); 1,3 Int(kind=1)
-        // 2-bit-per-slot mask: slot0=00, slot1=01, slot2=00, slot3=01 = 0x44
         i64 v0 = *rc::gen::inRange<i64>(-1000, 1000);
         i64 v1 = *rc::gen::inRange<i64>(-100000, 100000);
         i64 v2 = *rc::gen::inRange<i64>(-1000, 1000);
@@ -1308,6 +1398,7 @@ Testing::TestCase testRecordMixedFieldsSurviveMinorGC("Record mixed boxed/unboxe
         fields[2] = boxed(allocInt(v2));
         fields[3] = unboxedInt(v3);
 
+        // 0x44: fields 1 and 3 are Ints, and the others boxed.
         HPointer r = record(fields, 0x44);
         alloc.getRootSet().addRoot(&r);
 
@@ -1329,11 +1420,13 @@ Testing::TestCase testRecordMixedFieldsSurviveMinorGC("Record mixed boxed/unboxe
 });
 
 // ============================================================================
-// Group F: Closure GC Survival and Tracing
+// Closure GC Survival and Tracing
 // ============================================================================
 
+/// Checks a rooted closure with 1 to 4 boxed Ints captured, which is all its parameters, after a minor collection: the
+/// count, the kind mask and each capture. The closure has a null evaluator and is never called.
 Testing::TestCase testClosureBoxedCapturesSurviveMinorGC("Closure boxed captures survive minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1368,12 +1461,13 @@ Testing::TestCase testClosureBoxedCapturesSurviveMinorGC("Closure boxed captures
     });
 });
 
+/// Checks a rooted closure that has captured one boxed Int and two raw ones, after a minor collection: the count, the
+/// three slot kinds and the three values. The closure has a null evaluator and is never called.
 Testing::TestCase testClosureMixedCapturesSurviveMinorGC("Closure mixed captures survive minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
-        // 3 captures: 0=boxed, 1=unboxed, 2=unboxed
         i64 v0 = *rc::gen::inRange<i64>(-1000, 1000);
         i64 v1 = *rc::gen::inRange<i64>(-100000, 100000);
         i64 v2 = *rc::gen::inRange<i64>(-100000, 100000);
@@ -1393,8 +1487,6 @@ Testing::TestCase testClosureMixedCapturesSurviveMinorGC("Closure mixed captures
         Closure* cp = static_cast<Closure*>(alloc.resolve(cl));
         RC_ASSERT(static_cast<bool>(cp));
         RC_ASSERT(cp->n_values == 3);
-        // 2-bit kinds: slot 0 boxed (00), slots 1 and 2 Int (01 each).
-        // Bitmap = (01 << 2) | (01 << 4) = 0b010100 = 0x14.
         RC_ASSERT(fieldKind(cp->unboxed, 0) == 0);
         RC_ASSERT(fieldKind(cp->unboxed, 1) == 1);
         RC_ASSERT(fieldKind(cp->unboxed, 2) == 1);
@@ -1410,11 +1502,13 @@ Testing::TestCase testClosureMixedCapturesSurviveMinorGC("Closure mixed captures
 });
 
 // ============================================================================
-// Group G: Process GC Survival and Tracing
+// Process GC Survival and Tracing
 // ============================================================================
 
+/// Checks the tag and the identifier of a rooted `Process` after a minor collection, and the boxed Ints that stand in
+/// its root, stack and mailbox fields.
 Testing::TestCase testProcessChildrenSurviveMinorGC("Process children survive minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1448,11 +1542,13 @@ Testing::TestCase testProcessChildrenSurviveMinorGC("Process children survive mi
 });
 
 // ============================================================================
-// Group H: Task GC Survival and Tracing
+// Task GC Survival and Tracing
 // ============================================================================
 
+/// Checks the tag of a rooted Task after a minor collection, and the boxed Ints that stand in its value, callback, kill
+/// and task fields.
 Testing::TestCase testTaskChildrenSurviveMinorGC("Task children survive minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
@@ -1489,17 +1585,20 @@ Testing::TestCase testTaskChildrenSurviveMinorGC("Task children survive minor GC
 });
 
 // ============================================================================
-// Group I: DynRecord GC Survival and Tracing
+// DynRecord GC Survival and Tracing
 // ============================================================================
 
+/// Checks a rooted `DynRecord` with two boxed Ints after a minor collection: its tag and size, the `FieldGroup` that
+/// only it refers to, and both values.
+///
+/// No function in HeapHelpers.hpp makes either object, so the test allocates them and writes their fields itself.
 Testing::TestCase testDynRecordSurvivesMinorGC("DynRecord with fieldgroup survives minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
-        // Allocate a FieldGroup with 2 field IDs.
-        // header.size must equal count for getObjectSize to compute the right
-        // byte size (used by minor-GC evacuation to decide how much to copy).
+        // `getObjectSize` works out the size of a `FieldGroup` from `header.size`, and a minor collection copies that
+        // many bytes, so `header.size` must be the number of entries, like `count`.
         size_t fg_size = sizeof(FieldGroup) + 2 * sizeof(u32);
         fg_size = (fg_size + 7) & ~7;
         FieldGroup* fg = static_cast<FieldGroup*>(alloc.allocate(fg_size, Tag_FieldGroup));
@@ -1509,13 +1608,11 @@ Testing::TestCase testDynRecordSurvivesMinorGC("DynRecord with fieldgroup surviv
         fg->fields[1] = 200;
         HPointer fgPtr = alloc.wrap(fg);
 
-        // Allocate 2 ElmInts as field values
         i64 v0 = *rc::gen::inRange<i64>(-1000, 1000);
         i64 v1 = *rc::gen::inRange<i64>(-1000, 1000);
         HPointer iv0 = allocInt(v0);
         HPointer iv1 = allocInt(v1);
 
-        // Allocate DynRecord manually
         size_t dr_size = sizeof(DynRecord) + 2 * sizeof(HPointer);
         dr_size = (dr_size + 7) & ~7;
         DynRecord* dr = static_cast<DynRecord*>(alloc.allocate(dr_size, Tag_DynRecord));
@@ -1535,14 +1632,12 @@ Testing::TestCase testDynRecordSurvivesMinorGC("DynRecord with fieldgroup surviv
         RC_ASSERT(drp->header.tag == Tag_DynRecord);
         RC_ASSERT(drp->header.size == 2);
 
-        // Verify fieldgroup survived
         FieldGroup* fgp = static_cast<FieldGroup*>(alloc.resolve(drp->fieldgroup));
         RC_ASSERT(static_cast<bool>(fgp));
         RC_ASSERT(fgp->count == 2);
         RC_ASSERT(fgp->fields[0] == 100);
         RC_ASSERT(fgp->fields[1] == 200);
 
-        // Verify values survived
         ElmInt* r0 = static_cast<ElmInt*>(alloc.resolve(drp->values[0]));
         ElmInt* r1 = static_cast<ElmInt*>(alloc.resolve(drp->values[1]));
         RC_ASSERT(r0->value == v0);
@@ -1553,19 +1648,20 @@ Testing::TestCase testDynRecordSurvivesMinorGC("DynRecord with fieldgroup surviv
 });
 
 // ============================================================================
-// Group J: FieldGroup GC Survival
+// FieldGroup GC Survival
 // ============================================================================
 
+/// Checks the tag, the count and each identifier of a rooted `FieldGroup` of 1 to 9 entries after a minor collection.
+/// The test allocates the object and writes its fields itself.
 Testing::TestCase testFieldGroupSurvivesMinorGC("FieldGroup survives minor GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck([]() {
         auto& alloc = initAllocator();
 
         u32 count = *rc::gen::inRange<u32>(1, 10);
 
-        // header.size must equal count: getObjectSize uses header.size to
-        // determine the FieldGroup's byte footprint, and minor-GC evacuation
-        // copies exactly that many bytes.
+        // `header.size` must be the number of entries, like `count`: a minor collection works out from it how many
+        // bytes to copy.
         size_t fg_size = sizeof(FieldGroup) + count * sizeof(u32);
         fg_size = (fg_size + 7) & ~7;
         FieldGroup* fg = static_cast<FieldGroup*>(alloc.allocate(fg_size, Tag_FieldGroup));
@@ -1596,14 +1692,15 @@ Testing::TestCase testFieldGroupSurvivesMinorGC("FieldGroup survives minor GC", 
 });
 
 // ============================================================================
-// 2-bit bitmap overflow policy (§0.3 of the 2-bit migration plan; B6 of
-// plans/wide-object-tail-kind-words-phase-1.md step 1c.3).
-// Closure.unboxed is 40 bits wide → params 0..19 have inline kinds; kernel
-// closures keep slots 20+ boxed (closureCapture never writes an ext kind word,
-// HEAP_077): a boxed capture there is allowed, a typed one aborts (the
-// `WideClosure: closureCapture of a typed kind at idx 20` test).
+// Slot Kinds of Closures and Arrays
 // ============================================================================
 
+/// Checks that a closure of 30 parameters takes a raw Int in each of its first `CLOSURE_HDR_SLOTS` slots and a boxed
+/// value in each of the rest, and that `closureSlotKind` then gives 1 for the former and 0 for the latter.
+///
+/// `closureCapture` records kinds only in the closure's inline bitmap, which covers `CLOSURE_HDR_SLOTS` slots. A later
+/// slot therefore always reads as boxed, and capturing a raw value there aborts, which is not tested here. The boxed
+/// value is Nil. The captured values are not read back, and nothing is collected.
 Testing::UnitTest testClosureCaptureBoxedBeyond25Allowed(
     "closureCapture of a boxed value at slot 20..29 is allowed",
     []() {
@@ -1630,6 +1727,9 @@ Testing::UnitTest testClosureCaptureBoxedBeyond25Allowed(
         }
     });
 
+/// Checks that the first `arrayPushKind` into an array sets the slot kind of the array, for each of the kinds 1 to 3,
+/// and leaves it 0 for kind 0, and that `arrayIsUnboxed` agrees. The element is not read back. For kinds 1 to 3 it is
+/// the word 42, whatever the kind.
 Testing::UnitTest testArrayUniformKindRoundtripsAllPrimitiveKinds(
     "arrayPushKind records correct uniform kind",
     []() {
@@ -1658,6 +1758,7 @@ Testing::UnitTest testArrayUniformKindRoundtripsAllPrimitiveKinds(
 // Test Registration
 // ============================================================================
 
+/// Adds every test in this file to `suite`.
 void registerHeapHelpersTests(Testing::TestSuite& suite) {
     // Embedded constants
     suite.add(testNilConstant);
@@ -1756,7 +1857,7 @@ void registerHeapHelpersTests(Testing::TestSuite& suite) {
     suite.add(testDynRecordSurvivesMinorGC);
     suite.add(testFieldGroupSurvivesMinorGC);
 
-    // 2-bit bitmap overflow policy
+    // Slot kinds of closures and arrays
     suite.add(testClosureCaptureBoxedBeyond25Allowed);
     suite.add(testArrayUniformKindRoundtripsAllPrimitiveKinds);
 }

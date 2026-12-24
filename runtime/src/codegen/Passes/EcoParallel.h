@@ -1,15 +1,17 @@
 //===- EcoParallel.h - Chunked parallel loops over the MLIR thread pool ---===//
 //
-// Passes that visit every function of a large module want to do it in parallel,
-// but `mlir::parallelFor` and `mlir::parallelForEach` are costly per element:
-// they install a `ParallelDiagnosticHandler`, which takes an order-ID mutex
-// twice for each element so that diagnostics come out in index order. With tens
-// of thousands of elements that mutex serializes the pool.
+// Work that visits every function of a large module can be spread over MLIR's
+// thread pool, but `mlir::parallelFor` and `mlir::parallelForEach` do too much
+// bookkeeping per element when there are many small elements. They give each
+// element an order number, so that diagnostics come out in element order, and
+// recording and clearing that number each take a mutex shared by all the
+// threads. With tens of thousands of elements the threads contend for it.
 //
-// `forEachChunk` therefore splits the index range into a bounded number of
-// contiguous chunks and runs `mlir::parallelFor` over the chunks, so the mutex
-// is taken per chunk rather than per element. Diagnostics stay ordered: by
-// chunk, then in index order within a chunk, as the callback emits them.
+// `forEachChunk` makes the element a chunk, which is a contiguous range of
+// indices, and limits the number of chunks. The mutex is then taken per chunk.
+// Diagnostics still come out in chunk order, and within a chunk in the order the
+// callback emits them. The limit allows several chunks per thread, so that
+// a thread whose chunks are cheap can take more of them.
 //
 //===----------------------------------------------------------------------===//
 #ifndef ECO_PASSES_ECOPARALLEL_H
@@ -23,23 +25,24 @@
 
 namespace eco {
 
-// Calls `fn(lo, hi)` for contiguous half-open ranges that together cover
-// `[0, n)` exactly once, in parallel on `ctx`'s thread pool.
-//
-// The number of chunks is `ceil(n / minPerChunk)`, capped at 8 times the
-// context's thread count. When multithreading is disabled on `ctx`, or the
-// chunk count is 1 (`n <= minPerChunk`), `fn(0, n)` is called once on the
-// calling thread. Nothing is called when `n` is 0. `minPerChunk` must not be
-// 0.
-//
-// Calls may run concurrently on different threads, so `fn` must touch only
-// state owned by the indices it is given. The call returns after every chunk
-// has finished. `fn` is captured by reference and not kept after the call.
-//
-// With `serial`, `fn(0, n)` is called once on the calling thread whatever the
-// context's setting, and nothing is scheduled on its pool: for a caller that
-// must keep the work at its own thread's priority (eco-run's tier split
-// facts, HEAP_106).
+/// Calls `fn(lo, hi)` for non-empty half-open ranges that together cover `[0, n)`
+/// exactly once, in parallel on `ctx`'s thread pool, and returns when all the
+/// calls have. Does nothing when `n` is 0.
+///
+/// The same `fn` object may be called from several threads at once, so a call
+/// must not touch anything another call writes, unless it synchronizes. Where the ranges
+/// begin and end depends on the number of threads, so a result that must be
+/// reproducible must not depend on it.
+///
+/// The number of ranges is `n / minPerChunk` rounded up, but at most 8 times the
+/// context's thread count. `minPerChunk` must not be 0. It sets the number of
+/// ranges and is not a strict minimum: 17 indices with a `minPerChunk` of 16 make
+/// ranges of 8 and 9.
+///
+/// `fn(0, n)` is called once, on the calling thread, when there is only one range, when
+/// multithreading is disabled on `ctx`, or when `serial` is true. `serial` is for
+/// a caller that must keep the work on its own thread, for instance because that
+/// thread runs at a low priority.
 template <typename Fn>
 void forEachChunk(mlir::MLIRContext *ctx, size_t n, Fn &&fn,
                   size_t minPerChunk = 16, bool serial = false) {

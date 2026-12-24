@@ -1,34 +1,55 @@
 #pragma once
 
-// The minor collector's definition of which slots of an object are its children. The region
-// drain's validators, the tenure engine and the hand-over closure check on a Tenuring extent
-// call it; `NurserySpace::scanObject` and `scanEntryP` keep their own per-tag walks.
+// The code that collects the nursery, the space where most new objects are allocated, has to follow and rewrite the
+// references inside an object, and builds with `ECO_HEAP_VALIDATE` check them again afterwards. This component is a
+// walk over those references. The nursery runs in one of two modes, region or semi-space, chosen by the
+// `nursery_regions` setting. The walk is used in region mode, by the minor collection and by the tenure job, which
+// copies objects that have survived long enough to the old generation.
 //
-// A child slot is a slot that may hold an HPointer: a field whose slot kind (00 boxed, 01 Int,
-// 10 Float, 11 Char) is boxed, or a pointer field that has no kind. `forEachChildSlot` visits
-// exactly these, per tag, and `nurseryTagHasChildren` names the tags for which it can visit any.
+// A child slot is a slot that the collector reads as an HPointer. A field declared `HPointer` is one, apart from the
+// `body` described below. A field declared `Unboxable` is one only when its 2-bit slot kind is 0 (boxed); any other
+// kind means that it holds the bits of an Int, Float or Char. `Heap.hpp` describes where each object keeps its kinds.
 //
-// A large String or Bytes header's `body` is not a child. The body is a header-less payload in
-// the old generation, tracked by the large-body index rather than traced (HEAP_026, HEAP_081).
-// A Process's three pointers are children.
+// The `body` of a large String or Bytes is not a child slot here. It addresses memory that has no `Header`, so it
+// cannot be copied or scanned as an object. In a region minor collection or a tenure job, the code that copies the
+// header object records the body's address instead, so that the body is known to be in use.
+//
+// `forEachChildSlot` visits the child slots of one object. `nurseryTagHasChildren` tells from the tag alone whether
+// there can be any, so that an object without them need not be queued for a scan. The two must agree: a new tag whose
+// objects have child slots needs a case in both. Nothing here reports a missing one: the object is taken to have no
+// children.
+//
+// Some scans do not use this walk for every tag. `NurserySpace::scanEntryR`, the region minor collection's scan, has
+// its own code for `Cons`, `ListBacking` and `ElmArray`, and the code that copies objects in a tenure job has its own
+// for `Cons`. A change to the child slots of one of those types must be made there too.
+//
+// Other walks are separate, and a new tag whose objects have child slots needs a case in them as well. Among them are
+// the semi-space scans, `NurserySpace::scanObject` and `scanEntryP`, the second of which has its own tag test,
+// `tagHasChildren` in NurseryParallel.cpp, and the old generation's `scanChildren` and `fixPointersInObject`.
+// `visitHeapChildren` in HeapChildWalk.hpp visits large bodies, declines a `Process`, whose three pointers are visited
+// here, and returns whether it handled the tag.
 
 #include "AllocatorCommon.hpp"
 #include "Heap.hpp"
 
 namespace Elm {
 
-// Calls `f(HPointer&)` once for each child slot of the object at `obj`, in slot order.
-//
-// Per tag: a tuple's fields, a Cons head, a Custom's or Record's values, and a Task's `value`
-// are visited only when their kind is boxed. A Closure's slots are visited below `n_values` only,
-// and then only the boxed ones. A ListBacking's elements `[hd, header.size)` and an Array's
-// `[0, length)` are visited only when the uniform kind in `header.unboxed` bits 1:0 is boxed.
-// Every DynRecord value and its `fieldgroup` are visited; its kind bitmap is not read.
-// The other pointer fields (Cons tail, ConsChunk, Task, Process, slice, view and rope links)
-// are always visited. Any other tag, including large String and Bytes headers, visits nothing.
-//
-// A visited slot may hold null, an embedded constant or a pointer outside the nursery, so `f`
-// must filter those itself. `f` gets a reference into the object and may rewrite the slot.
+/// Calls `f` on each child slot of the object at `obj`, in field order.
+///
+/// `obj` must point at the `Header` of an object, so it must not be null or the body of a large String or Bytes. The
+/// object need not be in the nursery. It must not move during the call, and because the walk reads it without locks or
+/// atomics, no other thread may change its tag, counts, slot kinds or child slots meanwhile.
+///
+/// `f` is called as `f(HPointer&)`, and its result is ignored. The reference is to the slot inside `obj`, valid until
+/// the object next moves or is freed, and `f` may rewrite the slot through it. `f` must not change the object's tag,
+/// counts or slot kinds, which the walk goes on reading. A slot may hold null, an embedded constant or the address of
+/// an object outside the nursery, and `f` must tell these apart itself. The word can hold other bits besides the
+/// address, so read the address with `hpToAddr`, and use `retarget` to point the slot at an object's new place.
+///
+/// Of an object with room for more slots than it uses, only those in use are considered: the first `n_values` of a
+/// `Closure`, `elems[hd, header.size)` of a `ListBacking` and `elements[0, length)` of an `ElmArray`. A `DynRecord`'s
+/// `fieldgroup` and all its values are visited, whatever its `unboxed` field holds. Hash slots are not visited. An
+/// object whose tag has no case here, a large String or Bytes header among them, gives no calls.
 template <typename F>
 inline void forEachChildSlot(void* obj, F&& f) {
     Header* hdr = getHeader(obj);
@@ -47,7 +68,8 @@ inline void forEachChildSlot(void* obj, F&& f) {
             break;
         }
         case Tag_Custom: {
-            // Kinds of the first slots are in the header word, the rest in ext words (HEAP_019).
+            // `customSlotKind` would serve for every field. The first loop reads the bitmap directly, without that
+            // function's test for the fields whose kinds are in extension words. The `Record` case does the same.
             Custom* c = static_cast<Custom*>(obj);
             const u32 n = hdr->size, h = n < CUSTOM_HDR_SLOTS ? n : CUSTOM_HDR_SLOTS;
             for (u32 i = 0; i < h; i++)
@@ -72,7 +94,7 @@ inline void forEachChildSlot(void* obj, F&& f) {
             break;
         }
         case Tag_Closure: {
-            Closure* cl = static_cast<Closure*>(obj);   // Only the applied arguments.
+            Closure* cl = static_cast<Closure*>(obj);
             for (u32 i = 0; i < cl->n_values; i++)
                 if (closureSlotKind(cl, i) == 0) f(cl->values[i].p);
             break;
@@ -120,7 +142,6 @@ inline void forEachChildSlot(void* obj, F&& f) {
         case Tag_StringUtf8View: f(static_cast<ElmStringUtf8View*>(obj)->base); break;
         case Tag_ByteBufferSlice: f(static_cast<ElmByteBufferSlice*>(obj)->base); break;
         case Tag_Hashed: {
-            // A raw Int, Float or Char value (kind 1 to 3, HEAP_089) is not a pointer.
             ElmHashed* hd = static_cast<ElmHashed*>(obj);
             if (hashedValueKind(hd) == 0) f(hd->value.p);
             break;
@@ -136,9 +157,11 @@ inline void forEachChildSlot(void* obj, F&& f) {
     }
 }
 
-// Returns whether an object with tag `tag` can have a child slot, that is, whether
-// `forEachChildSlot` has a case for it. An object of such a tag may still visit nothing, for
-// example an Array of unboxed Ints.
+/// Returns whether an object with tag `tag` can have a child slot, that is, whether `forEachChildSlot` has a case for
+/// it.
+///
+/// True does not mean that a given object has one: an `ElmArray` of raw Ints, for example, has none. A large String or
+/// Bytes header gives false, although its `body` refers to memory that the collector must keep.
 inline bool nurseryTagHasChildren(uint32_t tag) {
     switch (tag) {
         case Tag_Tuple2: case Tag_Tuple3: case Tag_Custom: case Tag_Record:

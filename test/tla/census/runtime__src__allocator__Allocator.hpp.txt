@@ -1,6 +1,4 @@
 #include <mutex>
-* - getCombinedStats() acquires mutex to iterate all thread heaps
-* - initThread() acquires mutex to allocate regions
 a.thread_mutex_.unlock();
 const size_t v = old_gen_in_use_bytes_.load(std::memory_order_relaxed);
 if (!a.thread_mutex_.try_lock()) return true;

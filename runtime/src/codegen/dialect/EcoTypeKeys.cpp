@@ -1,7 +1,6 @@
-// `eco::densifyTypeIds` and `eco::lowerTypeDescsToTable`, whose contracts are in `EcoTypeKeys.h`.
-//
-// The walk names no op of another dialect by class (`arith.constant` and `func.func` are matched through their
-// attributes), so the dialect library needs no dependency on the arith or func dialects.
+// Operations of other dialects are recognised here by name or by their attributes, and never by their C++ class.
+// `arith.constant` is also created by name. This file therefore needs neither the `arith` nor the `func` dialect's
+// headers.
 
 #include "EcoTypeKeys.h"
 
@@ -52,7 +51,8 @@ LogicalResult eco::densifyTypeIds(ModuleOp module) {
     StringRef constantName = "arith.constant";
     bool failed = false;
 
-    // Returns the index of `key`, or reports `site` on `op` and returns nothing.
+    // Returns the index of `key`. If the table lacks it, reports an error at `op` that calls the place `site`, sets
+    // `failed` and returns nothing, so that the walk goes on and further errors are found too.
     auto indexOf = [&](Operation *op, int64_t key, StringRef site) -> std::optional<int64_t> {
         auto it = keyToIndex.find(key);
         if (it != keyToIndex.end())
@@ -65,7 +65,8 @@ LogicalResult eco::densifyTypeIds(ModuleOp module) {
         return std::nullopt;
     };
 
-    // Rewrites the integer attribute `name` of `op`, keeping its type.
+    // Replaces the key in `attr`, the attribute `name` of `op`, by its index, keeping the integer type. Leaves it as it
+    // is if the key is unknown.
     auto rewriteInt = [&](Operation *op, StringAttr name, IntegerAttr attr, StringRef site) {
         if (auto idx = indexOf(op, attr.getInt(), site))
             op->setAttr(name, IntegerAttr::get(attr.getType(), *idx));
@@ -135,7 +136,7 @@ LogicalResult eco::lowerTypeDescsToTable(ModuleOp module) {
     Type i64 = IntegerType::get(ctx, 64);
     TypeDescOp first = descs.front();
 
-    // Ranks: ascending key order.
+    // Returns the two numbers of the key, as a pair that sorts in rank order.
     auto keyOf = [](TypeDescOp d) {
         ArrayRef<int64_t> k = d.getKey();
         return std::make_pair(k.size() > 0 ? uint64_t(k[0]) : 0, k.size() > 1 ? uint64_t(k[1]) : 0);
@@ -149,6 +150,8 @@ LogicalResult eco::lowerTypeDescsToTable(ModuleOp module) {
     }
 
     bool failed = false;
+    // Returns the rank of the descriptor that the symbol `a` names. If there is none, reports an error at `at` that
+    // calls the reference `what`, sets `failed` and returns 0, so that further errors are found too.
     auto rankOf = [&](Operation *at, Attribute a, StringRef what) -> int64_t {
         auto sym = dyn_cast_or_null<FlatSymbolRefAttr>(a);
         if (sym) {
@@ -160,7 +163,9 @@ LogicalResult eco::lowerTypeDescsToTable(ModuleOp module) {
         failed = true;
         return 0;
     };
+    // Returns `v` as an `i64` attribute.
     auto I = [&](int64_t v) -> Attribute { return IntegerAttr::get(i64, v); };
+    // Returns `vs` as an array of `i64` attributes, the form of an entry of the table.
     auto row = [&](ArrayRef<int64_t> vs) -> Attribute {
         SmallVector<Attribute> as;
         for (int64_t v : vs)
@@ -170,13 +175,14 @@ LogicalResult eco::lowerTypeDescsToTable(ModuleOp module) {
 
     SmallVector<Attribute> types, fields, ctors, funcArgs, strings, meta;
     llvm::StringMap<int64_t> stringIndex;
+    // Returns the index of `s` in `strings`, adding it at the end if it is new.
     auto str = [&](StringRef s) -> int64_t {
         auto [it, added] = stringIndex.try_emplace(s, static_cast<int64_t>(strings.size()));
         if (added)
             strings.push_back(StringAttr::get(ctx, s));
         return it->second;
     };
-    // Appends `[[name, @type], ...]` to `fields`; a tuple's elements have no names and name index 0.
+    // Appends the fields of a record or a constructor, given as `[[name, @type], ...]`, to `fields`.
     auto addFields = [&](Operation *at, ArrayAttr list) {
         for (Attribute e : list) {
             auto pair = cast<ArrayAttr>(e);
@@ -185,6 +191,7 @@ LogicalResult eco::lowerTypeDescsToTable(ModuleOp module) {
         }
     };
 
+    // The kinds are the numbers of `EcoTypeKind` in allocator/TypeInfo.hpp.
     for (size_t r = 0; r < descs.size(); ++r) {
         TypeDescOp d = descs[r];
         Operation *at = d;
@@ -270,7 +277,6 @@ LogicalResult eco::lowerTypeDescsToTable(ModuleOp module) {
     if (failed)
         return failure();
 
-    // The uses, rewritten to ranks.
     StringAttr flagsName = StringAttr::get(ctx, "eco.flags_type");
     StringAttr typeName = StringAttr::get(ctx, "type");
     StringAttr typeIdName = StringAttr::get(ctx, "type_id");

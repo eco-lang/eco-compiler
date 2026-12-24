@@ -1,27 +1,41 @@
-// Unit tests of the JsArray kernel entry points (elm-kernel/src/core/JsArrayExports.cpp), called directly.
-// The compiler never reaches the boxed `unsafeSet`/`push` roots with a primitive array, and elm/core masks every
-// index to 0..31, so no Elm program can show the first three; `push_int` into a boxed array also has an E2E
-// trigger (test/elm-conformance/src/ArrayMapDebugLogKindTest.elm, ARRAY-NEW-1). Each case asserts the fixed
-// behaviour; before the fixes:
+// The JsArray kernel (`elm-kernel/src/core/JsArrayExports.cpp`) has paths that compiled Elm programs do not normally
+// take. elm/core's `Array` masks the index of an element to the range 0 to 31, and code compiled for an array of
+// Ints, Floats or Chars does not normally pass a new element boxed to `push` or `unsafeSet`. A fault in the handling
+// of a huge index, or of a boxed value given to an array of raw ones, would therefore go unnoticed in tests written
+// in Elm, so these tests call the functions directly.
 //
-//   wide-index (ARRAY-01)       unsafeSet/unsafeGet checked the index on its low 32 bits only: (2^32 + 1) passed
-//                               the range check against length 2, so the store landed 32 GiB past the array and
-//                               the get returned element 1.
-//   boxed-unsafe-set (ARRAY-02) the boxed unsafeSet on a Float or Char array read the new value as an ElmInt and
-//                               marked the copy kind 1 (Int).
-//   boxed-push (ARRAY-03)       the boxed push on a Float or Char array copied the 64 bits after the value's
-//                               header (a Char's padding included) and marked the copy kind 1.
-//   push-int (ARRAY-05)         elm_array_push_int on a nonempty kind-0 (boxed) array stored the raw Int in a
-//                               slot the GC traces as a pointer, and kept kind 0. Under HEAP_046 no producer
-//                               builds such an array any more, so the fixture is built by hand; the case keeps
-//                               testing bindPrimitiveKind's defensive conversion.
-//   HEAP_046                    every producer binds an array holding boxed Ints, Floats or Chars to their
-//                               primitive kind and stores them unboxed; before, singleton, push onto an empty
-//                               array, push_box and the kKeep builders made kind-0 arrays of boxed primitives,
-//                               and push_box relabelled a primitive array boxed.
+// An array records one kind for all its elements: 0 for heap words, 1 for raw Ints, 2 for raw Floats, 3 for raw Chars.
+// The collector follows the elements of a kind-0 array as references, and compiled code reads the elements of the
+// other kinds as plain bits. So a value stored in a form that does not match the kind is a wrong value to one of them.
+// A boxed Int, Float or Char is a heap object holding that one value; the kernel must store its raw value.
 //
-// Each case runs in its own spawned process: it initializes the allocator, and the cases that may crash run in
-// a forked child (ForkedChild::runInChild).
+// Each case runs in its own spawned process and starts with a fresh heap. The cases hold unrooted heap words across
+// allocations. That relies on the few small objects they make not causing a collection; two cases run one themselves,
+// and root what they read afterwards. The first and fourth cases run the calls that could crash in a forked child. On
+// Windows, which has no `fork`, those two print a line and pass without checking anything.
+//
+// What the tests establish, in the order in which they are registered:
+//
+//   - `unsafeSet` and `unsafeSet_Int` with index 2^32 + 1 on a two-element array return its two elements unchanged, so
+//     the index is not cut to its low 32 bits. `unsafeGet_Int` with that index does not return element 1. Any other
+//     outcome of the get passes, a crash included.
+//   - The boxed `unsafeSet` on a Float or Char array keeps the kind and stores the raw value. On an array of Strings it
+//     keeps kind 0 and stores the heap word.
+//   - The boxed `push` on a Char or Float array keeps the kind and stores the value raw, and a Char's upper 32 bits are
+//     0 even if the padding of its box is not.
+//   - `elm_array_push_int` on a kind-0 array of boxed Ints either makes it an array of raw Ints or aborts.
+//   - `singleton`, `push`, `elm_array_singleton_box`, `elm_array_push_box` and `initializeFromList` give an array the
+//     kind of the boxed values they are given. Two of the arrays are read again after a minor collection.
+//   - `unsafeInsert` and `removeIndex` give the expected arrays at the front, middle and end of an Int array and with
+//     an index outside it, and leave that array as it was. Some insertions of a Float, Char or String are checked too.
+//
+// `ArrayMapDebugLogKindTest` in `test/elm-conformance` covers a related case from Elm: a push onto an array that
+// `Array.map` made with a polymorphic function.
+//
+// Among what is not tested: `slice`, `appendN`, the functions that take a closure, `elm_array_push_float` and
+// `elm_array_push_char` on a kind-0 array, a huge index in the Float and Char forms of `unsafeSet`, `removeIndex` on an
+// empty array or on one that does not hold Ints, and the elements of the array made by `unsafeInsert` after the
+// collection, where only the length and kind are checked.
 
 #include "JsArrayKernelTest.hpp"
 
@@ -57,22 +71,31 @@ namespace Ex = Elm::Kernel::Export;
 
 namespace {
 
-// ---- JsArray helpers --------------------------------------------------------
+// ---- Helpers --------------------------------------------------------
 
+/// Returns `h` in the form in which kernel functions take and return Elm values.
 HPtr enc(HPointer h) { return HPtr::fromBits(Ex::encode(h)); }
 
+/// Returns the array object that `a` refers to. `a` must refer to an array. The pointer is valid until the next
+/// collection.
 ElmArray* arrayOf(HPtr a) { return static_cast<ElmArray*>(Ex::toPtr(a.toBits())); }
 
+/// Returns the element kind of the array `a`: 0 heap words, 1 raw Int, 2 raw Float, 3 raw Char.
 uint32_t kindOf(HPtr a) { return arrayOf(a)->header.unboxed & 0x3; }
 
-// The heap object a boxed kernel result names (null for an embedded constant).
+/// Returns the heap object that `h` refers to, or null if `h` is an embedded constant. The pointer is valid until the
+/// next collection.
 Header* objectOf(HPtr h) { return static_cast<Header*>(Ex::toPtr(h.toBits())); }
 
+/// Returns a new heap object holding the Int `v`.
 HPtr boxedInt(int64_t v) { return enc(alloc::allocInt(v)); }
+/// Returns a new heap object holding the Float `v`.
 HPtr boxedFloat(double v) { return enc(alloc::allocFloat(v)); }
+/// Returns a new heap object holding the Char with code point `v`.
 HPtr boxedChar(uint32_t v) { return enc(alloc::allocChar(v)); }
 
-// "kind K [e0, e1, ...]" with each slot printed as a raw 64-bit hex word.
+/// Returns the kind, length and elements of the array `a` as text for a failure message, such as
+/// "kind 1 len 2 [0xa,0x14]". Each element is its 64-bit word in hexadecimal, whatever the kind.
 std::string describeArray(HPtr a) {
     ElmArray* arr = arrayOf(a);
     std::ostringstream os;
@@ -86,6 +109,7 @@ std::string describeArray(HPtr a) {
 }
 
 #if !defined(_WIN32)
+/// Returns how the child of `r` ended, by signal or exit status, and what it wrote to stderr, for a failure message.
 std::string describeStatus(const ForkedChild::ChildResult& r) {
     std::ostringstream os;
     if (WIFSIGNALED(r.status)) os << "child signal " << WTERMSIG(r.status);
@@ -96,16 +120,22 @@ std::string describeStatus(const ForkedChild::ChildResult& r) {
 }
 #endif
 
-constexpr int64_t kWideIndex = (int64_t{1} << 32) + 1;   // low 32 bits = 1
-constexpr int kChildDefect = 10;   // exit status: the child saw the defect's value
-constexpr int kChildOther = 3;     // exit status: neither the fixed nor the defective result
+/// An index far outside every array here, whose low 32 bits are 1. Code that looks only at those bits takes it for the
+/// index of the second element.
+constexpr int64_t kWideIndex = (int64_t{1} << 32) + 1;
+/// The exit status of a forked child that got exactly the wrong result its case looks for.
+constexpr int kChildDefect = 10;
+/// The exit status of a forked child that got some other unexpected result.
+constexpr int kChildOther = 3;
 
-// ---- ARRAY-01 ---------------------------------------------------------------
+// ---- An index above 32 bits -------------------------------------------------
 
-// unsafeSet_Int / boxed unsafeSet with index 2^32 + 1 on [10, 20]: fixed, the copy is returned unchanged.
-// Today the index passes the 32-bit check and the store goes 32 GiB past the copy (usually SIGSEGV; a store
-// into mapped memory cannot be seen). unsafeGet_Int with the same index: fixed, it traps (an assert) or at
-// least does not return an in-range element; today it returns element 1 (20), deterministically.
+/// Checks that `unsafeSet_Int` and the boxed `unsafeSet` with index 2^32 + 1 on the array [10, 20] return an array of
+/// the same two elements, and that `unsafeGet_Int` with that index does not return 20, which is element 1.
+///
+/// Each call runs in a forked child. With only the low 32 bits checked, a set would write 32 GiB past the array, which
+/// usually crashes; a write that happens to hit mapped memory goes unnoticed. For the get, every outcome but the value
+/// 20 passes: with assertions on, `unsafeGet_Int` aborts at an index outside the array. Checks nothing on Windows.
 void testArray01WideIndex() {
 #if defined(_WIN32)
     std::cout << "  skipped on Windows (fork)\n";
@@ -150,10 +180,14 @@ void testArray01WideIndex() {
 #endif
 }
 
-// ---- ARRAY-02 ---------------------------------------------------------------
+// ---- The boxed `unsafeSet` --------------------------------------------------
 
-// The boxed unsafeSet on a Float array and on a Char array must keep the array's kind and store the value
-// in that kind; a boxed (kind 0) array of Strings must stay kind 0 (control, a plain assertion).
+/// Checks that the boxed `unsafeSet` at index 0 of a Float array and of a Char array keeps the array's kind and stores
+/// the raw value. Treating every boxed value as an Int, which would mark the new array as one of Ints, fails the test.
+///
+/// It also reads an element back with `unsafeGet`, which must return it boxed with the right type: for the Float array
+/// the untouched element 1, for the Char array the new element. An array of Strings is the control: it must keep kind
+/// 0 and hold the heap words of the new String at 0 and of the untouched one at 1.
 void testArray02BoxedUnsafeSetKind() {
     initAllocator();
     std::ostringstream how;
@@ -188,7 +222,7 @@ void testArray02BoxedUnsafeSetKind() {
             << ", unsafeGet 0 tag " << (g ? static_cast<int>(g->tag) : -1) << " (want Tag_Char "
             << static_cast<int>(Tag_Char) << ")";
     }
-    // Control: a boxed array of Strings stays boxed and gets the new pointer.
+    // The control: Strings.
     {
         HPtr s1 = enc(alloc::allocString(u"one"));
         HPtr s2 = enc(alloc::allocString(u"two"));
@@ -203,11 +237,15 @@ void testArray02BoxedUnsafeSetKind() {
     if (defect) TEST_FAIL("ARRAY-02: " + how.str());
 }
 
-// ---- ARRAY-03 ---------------------------------------------------------------
+// ---- The boxed `push` -------------------------------------------------------
 
-// The boxed push on a Char array, with a boxed Char whose padding word is 0xFFFFFFFF (what nursery poison
-// would leave), must give a kind-3 array whose new slot has its upper 32 bits zero (REP_HEAP_002); on a
-// Float array, a kind-2 array holding the value.
+/// Checks that the boxed `push` onto a Char array and onto a Float array, each of one element, keeps the array's kind,
+/// and that `unsafeGet` returns the pushed value boxed with the right type. Treating every boxed value as an Int, which
+/// would mark the new array as one of Ints, fails the test.
+///
+/// The pushed Char's object has its padding set to all ones. The upper 32 bits of the new element must still be 0, as
+/// they must be for any raw Char, so copying the 64 bits after the object's header is not enough. For the Float the new
+/// element's raw value is checked too.
 void testArray03BoxedPushKind() {
     initAllocator();
     std::ostringstream how;
@@ -246,17 +284,21 @@ void testArray03BoxedPushKind() {
     if (defect) TEST_FAIL("ARRAY-03: " + how.str());
 }
 
-// ---- ARRAY-05 ---------------------------------------------------------------
+// ---- A raw push onto an array of boxed Ints ---------------------------------
 
-// elm_array_push_int(4) on the kind-0 array [boxed 1, boxed 2]: fixed, either a kind-1 [1,2,4] (convert) or
-// an abort (assert). Today the result is kind 0 with the raw word 4 in slot 2, which a GC would trace as a
-// pointer.
+/// Checks that `elm_array_push_int` of 4 onto a kind-0 array of the boxed Ints 1 and 2 either returns the kind-1 array
+/// [1, 2, 4] or aborts.
+///
+/// Leaving the kind at 0 would be the worst result: the collector would follow the raw 4 as a reference. No kernel
+/// function should build such an array, so this one is made by hand, and the conversion it tests is a safeguard. In an
+/// `ECO_HEAP_VALIDATE` build the call aborts when it checks its argument. The call runs in a forked child, and any
+/// abort of that child passes. Checks nothing on Windows.
 void testArray05PushIntIntoBoxed() {
 #if defined(_WIN32)
     std::cout << "  skipped on Windows (fork)\n";
 #else
     initAllocator();
-    // A kind-0 array of boxed Ints, which no producer builds under HEAP_046, built by hand.
+    // `arrayPush` stores a boxed Int as it is, where the kernel functions would unbox it.
     HPointer one = alloc::allocInt(1);
     HPointer two = alloc::allocInt(2);
     HPointer raw = alloc::allocArray(2);
@@ -282,10 +324,15 @@ void testArray05PushIntIntoBoxed() {
 #endif
 }
 
-// ---- HEAP_046 ---------------------------------------------------------------
+// ---- The kind of a new array ------------------------------------------------
 
-// Each producer that receives boxed values builds an array of the values' primitive kind, holding them raw,
-// and keeps it through a minor collection. A boxed non-primitive (a String) still gives a kind-0 array.
+/// Checks that the functions that put a boxed value into a new array give the array that value's kind: 1, 2 or 3 for an
+/// Int, Float or Char, and 0 for a String.
+///
+/// Int, Float, Char and String are each tried with `elm_array_singleton_box`, and only an Int with `singleton`, `push`
+/// and `elm_array_push_box` onto an empty array, `elm_array_push_box` onto an Int array, and `initializeFromList`.
+/// These checks look at the kind and length. The elements are checked only for the last two arrays, as raw Ints, after
+/// a minor collection, and the element that `elm_array_push_box` added also before it.
 void testHeap046ProducersBindPrimitiveKind() {
     initAllocator();
     std::ostringstream how;
@@ -308,8 +355,8 @@ void testHeap046ProducersBindPrimitiveKind() {
     check("push_box onto kind 1", pushed, 1, 3);
     if (arrayOf(pushed)->elements[2].i != 9) { defect = true; how << "push_box element 2 not 9; "; }
 
-    // kKeep: a list of boxed Ints gives an Int array. An Elm heap never holds such a list (G1, HEAP_046);
-    // the unboxing it exercises is kept, so this synthetic one still tests it.
+    // A list must hold Ints raw, and a validate build aborts at a cell that does not. The scope turns that check off
+    // while this list of boxed Ints is built, so that the unboxing in `initializeFromList` has something to unbox.
     std::vector<HPointer> heads = {alloc::allocInt(10), alloc::allocInt(11), alloc::allocInt(12)};
     HPointer list;
     {
@@ -320,7 +367,6 @@ void testHeap046ProducersBindPrimitiveKind() {
     HPtr fromList = enc(static_cast<Tuple2*>(Ex::toPtr(pair.toBits()))->a.p);
     check("initializeFromList kKeep", fromList, 1, 3);
 
-    // The values survive a minor collection, read raw.
     uint64_t roots[2] = {pushed.toBits(), fromList.toBits()};
     eco_gc_add_value_root(&roots[0]);
     eco_gc_add_value_root(&roots[1]);
@@ -338,17 +384,24 @@ void testHeap046ProducersBindPrimitiveKind() {
     if (defect) TEST_FAIL("HEAP_046: " + how.str());
 }
 
-// ---- unsafeInsert / removeIndex ---------------------------------------------
+// ---- `unsafeInsert` and `removeIndex` ---------------------------------------
 
-// unsafeInsert and removeIndex (plans/retire-jsarray2.md W2), which eco/system's JsArray module calls for
-// SeqDict's and Kv's trie nodes: insertion at the front, middle and end and with an out-of-range index,
-// removal of each position and of an out-of-range one, each element kind, an empty array taking the
-// inserted value's kind, and the input left unchanged. The results survive a minor collection.
+/// Checks `unsafeInsert` and `removeIndex`, which the JsArray module of eco/system calls.
+///
+/// On the Int array [10, 20, 30] it checks the kind and every element of the result: of an insertion at the front, in
+/// the middle and at the end, of one at an index below 0 (goes to the front) and at 2^32 + 1 (goes to the end), of the
+/// removal of each element, and of a removal at 2^32 + 1 (removes nothing). The array itself must be unchanged after
+/// all of them.
+///
+/// Inserting an Int or a Float into an empty array must give it that value's kind, a Char inserted after another must
+/// be stored raw, and a String inserted before another must be stored as its heap word. Removing the only element of an
+/// Int array must leave an empty array of kind 1. An array of three Strings must keep its length and kind over a minor
+/// collection; its elements are not compared.
 void testUnsafeInsertRemoveIndex() {
     initAllocator();
     std::ostringstream how;
     bool defect = false;
-    // Raw words of `a`, for kinds 1 to 3, or the Int value each boxed element names, for kind 0.
+    // The raw words of `a` for kinds 1 to 3. For kind 0, the Ints its elements refer to: they must all be boxed Ints.
     auto ints = [&](HPtr a) {
         std::vector<int64_t> out;
         ElmArray* arr = arrayOf(a);
@@ -367,7 +420,6 @@ void testUnsafeInsertRemoveIndex() {
         }
     };
 
-    // An Int array [10, 20, 30].
     HPtr base = elm_array_push_int(30, elm_array_push_int(20, elm_array_push_int(10, Elm_Kernel_JsArray_empty())));
     expect("insert front", Elm_Kernel_JsArray_unsafeInsert(0, boxedInt(5), base), 1, {5, 10, 20, 30});
     expect("insert middle", Elm_Kernel_JsArray_unsafeInsert(2, boxedInt(25), base), 1, {10, 20, 25, 30});
@@ -380,7 +432,6 @@ void testUnsafeInsertRemoveIndex() {
     expect("remove out of range", Elm_Kernel_JsArray_removeIndex(kWideIndex, base), 1, {10, 20, 30});
     expect("input unchanged", base, 1, {10, 20, 30});
 
-    // An empty array takes the inserted value's kind; a boxed array keeps the value as a pointer.
     expect("insert Int into empty", Elm_Kernel_JsArray_unsafeInsert(0, boxedInt(7), Elm_Kernel_JsArray_empty()), 1, {7});
     HPtr f = Elm_Kernel_JsArray_unsafeInsert(0, boxedFloat(2.5), Elm_Kernel_JsArray_empty());
     if (kindOf(f) != 2 || arrayOf(f)->elements[0].f != 2.5) { defect = true; how << "insert Float into empty: " << describeArray(f) << "; "; }
@@ -397,7 +448,6 @@ void testUnsafeInsertRemoveIndex() {
     }
     expect("remove only element", Elm_Kernel_JsArray_removeIndex(0, Elm_Kernel_JsArray_singleton(boxedInt(3))), 1, {});
 
-    // The results survive a minor collection: a boxed array's pointers are traced.
     HPtr boxedInts = Elm_Kernel_JsArray_unsafeInsert(1, s1, strs);
     uint64_t root = boxedInts.toBits();
     eco_gc_add_value_root(&root);

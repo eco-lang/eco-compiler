@@ -1,21 +1,34 @@
-//===- EcoProfile.h - Tier-0 profile numbering and probes (CGEN_112) ------===//
+//===- EcoProfile.h - Call-target profiles in a unit's LLVM IR -----------===//
 //
-// The tier-0 target profile of plans/jit-runtime-opt-01-branch-hints-and-
-// guarded-inlining.md (Design 1, 2, P4; the branch profile of P3 was removed
-// by user ruling U20). On the translated LLVM IR of a unit, after
-// `finishReachability` and before the loop-swap transforms (the last point
-// where both tiers have the same IR), `numberProfileSites` gives each owned
-// function that has a generic call site (`__eco_sat_begin`):
+// When the JIT recompiles a hot unit, it can make the unit's closure calls
+// faster if it knows which functions they reached before. This component does
+// the work on LLVM IR for that: it makes the first compile's code record the
+// targets of its calls, and it hands what was learned to the second compile.
 //
-// - a shape hash (xxh3_64 over its type, block and instruction counts, every
-//   opcode, every block's successors, every switch case value and each
-//   site's constants), which the tier-1 lowering recomputes and compares
-//   before it uses any count;
-// - kProfileSiteWords words per site in the unit's block.
+// `EcoProfileLayout.h` describes the data, and defines the terms used here: a
+// unit's members, tier 0 and tier 1, generic call sites, the profile block, the
+// shape hash of a function, feedback and arms.
 //
-// `addProfileCounters` adds the site probes after RS4GC, beside the unit
-// counters (CGEN_108): plain loads, compares and stores, no call, no
-// safepoint, no data.
+// Each compile translates the unit to IR of its own, so a call site is identified
+// by its position in its function, and the shape hash guards against a function
+// whose IR has another shape. Both tiers must therefore look at the same stage of
+// the IR: after translation to LLVM IR and `finishReachability`, and before the
+// transforms of `EcoLoopSwap.h`, which change the IR so that a call can move from
+// tier-0 to tier-1 code in the middle of a loop. At that stage:
+//
+// - at tier 0, `numberProfileSites` hashes each function that has a call site and
+//   gives its sites words in the profile block, until the limit on the block's
+//   size is reached;
+// - at tier 1, `applyUnitFeedback` computes the hashes again and attaches the
+//   arms to the call sites of the functions whose hash is equal.
+//
+// The code that counts, the probes, is added much later. `addProfileCounters`
+// runs after the pass that inserts GC safepoints, and after the optimiser if the
+// compile runs it, so the probes must not need a safepoint. They have no calls.
+// By then a call site may be gone, because the backend did not expand it or a
+// pass deleted it, so `ProfilePoints` tracks the sites from the numbering to the
+// probes, and `settleProfileLayout` then corrects the layout for the sites that
+// were lost.
 //
 //===----------------------------------------------------------------------===//
 
@@ -39,70 +52,101 @@ namespace eco {
 
 struct LazyUnitNames;
 
-/**
- * The side table from the numbering to the probes, holding the translated IR
- * it belongs to by value handles (which follow the instructions through
- * every block split and rename of the backend).
- */
+/// What the backend must know, and reports back, about a unit's generic call
+/// sites while it lowers the unit.
+///
+/// At tier 0 it holds the sites that `numberProfileSites` numbered. At tier 1 it
+/// has no sites and receives the arms that the backend builds.
+///
+/// The handles refer to parts of the LLVM module and do not own them. One becomes
+/// null when what it refers to is deleted, and it does not move to a
+/// replacement, so test each before use.
 struct ProfilePoints {
-    // One entry per numbered generic call site (`ProfileSite`): its
-    // `__eco_sat_begin` call (numbering), and the descriptor load and the
-    // generic sequence's block `expandSatMarkers` made for it, where
-    // `addProfileCounters` puts the site's probes. `siteLost` (output, per
-    // entry): the probes could not be placed.
+    /// One numbered call site, and where in the IR its probes go.
     struct Site {
-        uint32_t function = 0;   // index into ProfileLayout::functions
-        uint32_t site = 0;       // index into that function's sites
-        uint32_t word = 0;
+        uint32_t function = 0;   ///< The index in `ProfileLayout::functions`.
+        uint32_t site = 0;       ///< The index in that function's `sites`.
+        uint32_t word = 0;       ///< The index in the profile block of the site's first word.
+        /// The site's `__eco_sat_begin` call. The backend erases it when it expands
+        /// the site into its checks and calls, or keeps only the slower sequence.
         llvm::WeakVH begin;
+        /// The load of the closure's descriptor, made when the backend expands
+        /// the site. Null before that, and for a site that the backend does not
+        /// expand.
         llvm::WeakVH desc;
+        /// The basic block where the site's slower sequence, the one that suits any
+        /// closure, starts. Set together with `desc`.
         llvm::WeakVH slow;
     };
     std::vector<Site> sites;
+    /// For each of `sites`, 1 if `addProfileCounters` could not place its probes,
+    /// and otherwise 0.
     std::vector<uint8_t> siteLost;
-    // Tier 1: the arm calls `expandSatMarkers` emitted (for
-    // `inlineArmCalls`) and what was done with them.
+    /// The direct call of each arm the backend built, for it to inline.
     std::vector<llvm::WeakVH> armCalls;
-    uint32_t armsEmitted = 0;
-    uint32_t armsInlined = 0;
+    uint32_t armsEmitted = 0;   ///< As in `ProfileApplied`.
+    uint32_t armsInlined = 0;   ///< As in `ProfileApplied`.
 };
 
-// Numbers and hashes the generic call sites (`__eco_sat_begin` calls) of
-// the owned functions `owned` of `m` (public names; `main` is `eco_main`) in
-// member order, appending to `layout` (whose `words` grows by
-// kProfileSiteWords per site) and, when `points` is not null, to the side
-// table. A function whose sites would take `layout.words` past `wordsMax`,
-// and every later one, gets no layout (`skipped`). Changes nothing in `m`.
+/// Appends to `layout`, in the order of `owned`, each function there that `m`
+/// defines with at least one generic call site, with its hash and its sites. Gives
+/// each site the next `kProfileSiteWords` words of the block. Does not change `m`.
+///
+/// `owned` holds the unit's members by their LLVM names, in which the program's
+/// `main` is `eco_main`. The first function whose sites would take `layout.words`
+/// past `wordsMax` is only counted in `layout.skipped`, and so is every later one
+/// that has a site.
+///
+/// If `points` is not null, the sites are also appended to `points->sites`, and
+/// `points->siteLost` is reset to 0 for every site there.
 void numberProfileSites(llvm::Module &m, llvm::ArrayRef<std::string> owned, uint32_t wordsMax,
                         ProfileLayout &layout, ProfilePoints *points);
 
-// The tier-1 half (CGEN_113, Design 8): for each function of `feedback`
-// whose member `owned[member]` `m` defines and whose shape hash, recomputed
-// here on `m` (the numbering above, uncapped), equals the feedback's, and for
-// each of its sites whose arms are resolved (`FeedbackSite::entries`), sets
-// the call-site string attribute `eco-sat-arms` = "<desc> <entry> ..." on the
-// `ordinal`-th `__eco_sat_begin` call (pairs with an empty entry left out),
-// which `expandSatMarkers` reads. Adds no instruction and no block. Called
-// on the translated tier-1 module before the loop-swap transforms, so loop
-// entries clone the attribute. Returns what it did.
+/// Attaches the arms in `feedback` to the generic call sites of `m`, and returns
+/// what it did. The backend's own counts in the result, `armsEmitted` and
+/// `armsInlined`, are left at 0.
+///
+/// `owned` is as for `numberProfileSites`. A function's feedback is used only if
+/// the hash of its IR in `m`, computed here without a limit on words, equals the
+/// feedback's. The arms of a site become the value of the attribute `kSatArmsAttr`
+/// on its `__eco_sat_begin` call. An arm with no entry is left out, so feedback
+/// that `resolveFeedbackArms` has not resolved attaches nothing.
+///
+/// No instruction or block is added. Call it before the loop-swap transforms, so
+/// that the copies they make of a function carry the attribute too.
 ProfileApplied applyUnitFeedback(llvm::Module &m, llvm::ArrayRef<std::string> owned,
                                  const UnitFeedback &feedback);
 
-// The layout a lowering reports, after `addProfileCounters` (CGEN_112): each
-// site with a flag in `points.siteLost` is marked lost; and when the object
-// names no block (`namesBlock` false: no probe references it), the layout
-// keeps its functions, all lost with every site lost, but has no words, so
-// it says what the object does (the engine's link check: the object names
-// its block exactly when the layout has words).
+/// Makes `layout` agree with the object that was compiled, once
+/// `addProfileCounters` has run: marks as lost each site that
+/// `points.siteLost` marks. `layout` and `points` must come from the same
+/// `numberProfileSites` call.
+///
+/// `namesBlock` says whether the object refers to its profile block. If it does
+/// not, no probe was placed. Then every function and site is marked as lost and
+/// the layout has no words, although it still lists the functions. A nonzero
+/// `layout.words` thus means that the object refers to its block, which the JIT
+/// engine checks when it links the object.
 void settleProfileLayout(ProfileLayout &layout, const ProfilePoints &points, bool namesBlock);
 
-// The probes of `names.profilePoints` into `__eco_prof.<names.owned[0]>`
-// (nothing without a profiling form), per site a value profile with no call
-// and no safepoint: in the generic sequence's block `generic += 1`; right
-// after the descriptor load `reached += 1`, then the first pair's count when
-// its descriptor is the closure's, else (an out-of-line chain) the first pair
-// holding it or the first empty pair (claimed), else `other += 1`. Sets
-// `profilePoints->siteLost` for each site whose probes could not be placed.
+/// Adds the probes of the sites in `names.profilePoints` to `m`, and sets
+/// `siteLost` there for each site whose probes cannot be placed. Those are the
+/// sites that the backend did not expand, and those whose `desc` or `slow` has
+/// been deleted since.
+///
+/// The probes keep the counts that `kProfileSiteWords` describes, in the block
+/// named `kUnitProfilePrefix` followed by `names.owned[0]`. That symbol is only
+/// declared here, so if any probe was placed, whoever links the object must define
+/// it. A copy of a site that the optimiser made, by inlining for example, gets no
+/// probes.
+///
+/// Does nothing if `names.profiling` is `None`, if `names.profilePoints` is null
+/// or has no sites, or if `names.owned` is empty.
+///
+/// The probes are loads, compares, branches and stores, with no call, so they can
+/// be added after GC safepoints have been inserted. The loads and stores are not
+/// atomic: if several threads run the code at once, counts can be lost or added
+/// to the wrong target.
 void addProfileCounters(llvm::Module &m, const LazyUnitNames &names);
 
 } // namespace eco

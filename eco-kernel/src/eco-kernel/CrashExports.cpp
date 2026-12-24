@@ -10,9 +10,8 @@ HPtr Eco_Kernel_Crash_crash(HPtr message) {
     ECO_KERNEL_GUARD( return HPtr::fromBits(Crash::crash(message.toBits())); )
 }
 
-// The variants a call whose result is an Int, Float or Char uses (plans/primitive-boxing-elimination.md step 2): the
-// same crash, declared with that primitive result, so that the call's result needs no unbox and the join with the
-// call's other branch no box.
+// `Crash::crash` is declared to return a word but never returns, so the casts below never run. They only give each
+// `return` its function's result type.
 
 int64_t Eco_Kernel_Crash_crash_Int(HPtr message) {
     ECO_KERNEL_GUARD( return static_cast<int64_t>(Crash::crash(message.toBits())); )

@@ -1,4 +1,13 @@
 //===- EcoUnitPlan.cpp - Cut a program into lazily lowered units ----------===//
+//
+// The blocks on every path from a function's entry to a return are the entry and its chain of immediate
+// post-dominators, in the control-flow graph limited to blocks that can be reached and can reach a return. The
+// post-dominators are found with the iterative algorithm of Cooper, Harvey and Kennedy, run on the reversed graph
+// from a virtual exit that joins all the returns. Loops are the strongly connected components found by Tarjan's
+// algorithm, where a single block counts only if it branches to itself. The depth-first walk that orders the reversed
+// graph and Tarjan's algorithm are both written without recursion, so their depth is not limited by the call stack.
+//
+//===----------------------------------------------------------------------===//
 
 #include "EcoUnitPlan.h"
 #include "EcoSplit.h"
@@ -28,14 +37,16 @@ namespace eco {
 
 namespace {
 
-// The blocks of one function body, numbered in region order, with their
-// successor and predecessor lists.
+/// The control-flow graph of one function body. A block is identified by its position in the region.
+///
+/// It does not own the blocks, and is valid until the function's blocks or their terminators change.
 struct Cfg {
     std::vector<Block *> blocks;
-    std::vector<std::vector<uint32_t>> succ, pred;
-    std::vector<char> isReturn;   // ends in llvm.return
+    std::vector<std::vector<uint32_t>> succ, pred; ///< Each neighbour once, however many edges lead to it.
+    std::vector<char> isReturn;   ///< Whether each block ends in `llvm.return`.
 };
 
+/// Builds the control-flow graph of `body`, which may be empty.
 Cfg buildCfg(Region &body) {
     Cfg c;
     llvm::DenseMap<Block *, uint32_t> num;
@@ -65,16 +76,14 @@ Cfg buildCfg(Region &body) {
     return c;
 }
 
-// Returns the blocks every entry-to-return path of `c` passes through, plus
-// the loops that contain one of them or are entered from one, as a flag per
-// block (the file comment of EcoUnitPlan.h).
+/// Returns a flag for each block of `c`, set when a call in the block is certain to run with the function, in the sense
+/// of the file comment of EcoUnitPlan.h.
 std::vector<char> certainBlocks(const Cfg &c) {
     const uint32_t n = (uint32_t)c.blocks.size();
     std::vector<char> certain(n, 0);
     if (n == 0)
         return certain;
 
-    // Forward reachability from the entry.
     std::vector<char> reach(n, 0);
     {
         std::vector<uint32_t> work{0};
@@ -89,7 +98,7 @@ std::vector<char> certainBlocks(const Cfg &c) {
                 }
         }
     }
-    // R: reachable blocks that can reach a return.
+    // R is the set of reachable blocks that can reach a return.
     std::vector<char> inR(n, 0);
     {
         std::vector<uint32_t> work;
@@ -110,13 +119,11 @@ std::vector<char> certainBlocks(const Cfg &c) {
     }
 
     if (!inR[0]) {
-        certain[0] = 1;   // the function never returns: the entry only
+        certain[0] = 1;   // The function never returns.
     } else {
-        // Post-dominators of R with a virtual exit `n` (Cooper, Harvey and
-        // Kennedy on the reversed graph): order the reversed graph's nodes in
-        // reverse post-order from the virtual exit.
+        // The virtual exit is numbered after the last block.
         const uint32_t exitNode = n;
-        auto rsucc = [&](uint32_t b, auto &&f) {   // successors in the reversed graph
+        auto rsucc = [&](uint32_t b, auto &&f) {   // Visits successors in the reversed graph.
             if (b == exitNode) {
                 for (uint32_t r = 0; r < n; ++r)
                     if (inR[r] && c.isReturn[r])
@@ -127,7 +134,7 @@ std::vector<char> certainBlocks(const Cfg &c) {
                         f(p);
             }
         };
-        std::vector<uint32_t> order;   // post-order of the reversed graph
+        std::vector<uint32_t> order;   // Post-order of the reversed graph.
         std::vector<int> po(n + 1, -1);
         {
             std::vector<std::pair<uint32_t, std::vector<uint32_t>>> stack;
@@ -156,7 +163,7 @@ std::vector<char> certainBlocks(const Cfg &c) {
                 }
             }
         }
-        // idom in the reversed graph = immediate post-dominator.
+        // An immediate dominator in the reversed graph is an immediate post-dominator in `c`.
         std::vector<int> idom(n + 1, -1);
         idom[exitNode] = (int)exitNode;
         auto intersect = [&](int a, int b) {
@@ -168,8 +175,8 @@ std::vector<char> certainBlocks(const Cfg &c) {
             }
             return a;
         };
-        // Predecessors in the reversed graph = successors in the CFG (within
-        // R), plus the virtual exit for return blocks.
+        // Predecessors in the reversed graph are successors in `c` that are in R, and the virtual exit for a return
+        // block.
         bool changed = true;
         while (changed) {
             changed = false;
@@ -198,9 +205,7 @@ std::vector<char> certainBlocks(const Cfg &c) {
             certain[b] = 1;
     }
 
-    // Loops: the non-trivial strongly connected components of the reachable
-    // CFG (iterative Tarjan) that contain a certain block or are entered by
-    // an edge from one.
+    // The loops are taken over every reachable block, not only R, so one that is never left can count too.
     std::vector<int> index(n, -1), low(n, 0), comp(n, -1);
     std::vector<char> onStack(n, 0);
     std::vector<uint32_t> sstack;
@@ -245,6 +250,8 @@ std::vector<char> certainBlocks(const Cfg &c) {
                 low[call.back().first] = std::min(low[call.back().first], low[done]);
         }
     }
+    // Chosen before any block is added, so a block that is added only as part of a loop does not cause another loop
+    // to be added.
     std::vector<char> addComp(comps.size(), 0);
     for (size_t k = 0; k < comps.size(); ++k) {
         const auto &cc = comps[k];
@@ -268,8 +275,8 @@ std::vector<char> certainBlocks(const Cfg &c) {
     return certain;
 }
 
-// Returns the callees of direct `llvm.call`s in `func`'s blocks flagged in
-// `blocks` (all blocks when null), in block and op order, each once.
+/// Returns the callees of the direct `llvm.call`s in the blocks of `c` that are flagged in `blocks`, in block and
+/// operation order, each once. A null `blocks` means every block. `func` is not used.
 std::vector<StringAttr> directCallees(LLVM::LLVMFuncOp func, const Cfg &c,
                                       const std::vector<char> *blocks) {
     std::vector<StringAttr> out;
@@ -287,7 +294,12 @@ std::vector<StringAttr> directCallees(LLVM::LLVMFuncOp func, const Cfg &c,
     return out;
 }
 
-// Returns why the resolver cannot serve `f` (HEAP_102), or empty when it can.
+/// Returns the first reason found not to rely on the JIT's lazy resolver to preserve the arguments of a call to `f`,
+/// or an empty string if none is found. It does not look inside a struct or array parameter.
+///
+/// The resolver saves the registers in which the C calling convention passes integer, pointer, `float` and `double`
+/// arguments. What the function refuses is another calling convention, a vector or `x86_fp80` parameter, and a
+/// parameter with one of the `inalloca`, `preallocated` or Swift attributes.
 std::string abiReason(LLVM::LLVMFuncOp f) {
     if (f.getCConv() != LLVM::cconv::CConv::C)
         return "calling convention " +
@@ -355,11 +367,10 @@ llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps) {
         byAttr[funcs[i].getSymNameAttr()] = i;
     }
 
-    // Per function: op count, ABI facts, direct callees, certain callees, and
-    // the functions it names other than as a direct callee (address taken).
+    // `named` holds the functions that each function names other than as the callee of a direct call.
     std::vector<std::vector<uint32_t>> allCallees(n), certain(n), named(n);
     MLIRContext *ctx = module.getContext();
-    // Every symbol an attribute of `op` names, except a call's callee.
+    // Appends the defined functions that the attributes of `op` name, except a call's callee.
     auto namedBy = [&](Operation *op, std::vector<uint32_t> &out) {
         const bool isCall = isa<LLVM::CallOp>(op);
         for (NamedAttribute na : op->getAttrs()) {
@@ -399,12 +410,6 @@ llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps) {
         }
     });
 
-    // Sole-caller trees (plans/incremental-front-end-03-order-free-output.md
-    // B8d): g's parent is f when f is the only function that calls g directly,
-    // the call is certain to run with f, nothing else names g (no address taken,
-    // no reference from a global's initialiser) and g is not a root
-    // (`__eco_init_globals`, `main`). Each fact is about g and its one caller
-    // only, so an edit elsewhere never moves g.
     std::vector<char> taken(n, 0);
     for (uint32_t i = 0; i < n; ++i)
         for (uint32_t t : named[i])
@@ -417,7 +422,7 @@ llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps) {
                 for (uint32_t t : refs)
                     taken[t] = 1;
             });
-    std::vector<int64_t> soleCaller(n, -1);   // -1 none yet, -2 two or more
+    std::vector<int64_t> soleCaller(n, -1);   // -1 for none, -2 for two or more.
     for (uint32_t f = 0; f < n; ++f)
         for (uint32_t g : allCallees[f])
             soleCaller[g] = soleCaller[g] == -1 ? (int64_t)f : -2;
@@ -441,17 +446,14 @@ llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps) {
     for (auto &ch : children)
         std::sort(ch.begin(), ch.end(), byNameLess);
 
-    // Groups: each root's tree, breadth first with children in name order;
-    // a child that would take the group past the cap heads a group of its own
-    // with its subtree. What a tree is cut into depends on that tree alone.
-    // Functions left over sit on cycles of sole callers (no root reaches them):
-    // the least name on each heads its group.
+    // A group is a unit before it is numbered.
     std::vector<uint32_t> byName(n);
     for (uint32_t i = 0; i < n; ++i)
         byName[i] = i;
     std::sort(byName.begin(), byName.end(), byNameLess);
     std::vector<int64_t> groupOf(n, -1);
     std::vector<std::vector<uint32_t>> groups;
+    // Cuts the tree under `root` into groups.
     auto grow = [&](uint32_t root) {
         std::vector<uint32_t> heads{root};
         while (!heads.empty()) {
@@ -489,17 +491,14 @@ llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps) {
     for (uint32_t i : byName)
         if (!hasParent[i])
             grow(i);
+    // What is left is on a cycle of sole callers or hangs off one, so no root reaches it.
     for (uint32_t i : byName)
         if (groupOf[i] < 0)
             grow(i);
 
-    // Unit ids follow the heads in a depth-first pre-order over direct calls
-    // from __eco_init_globals, then main, then every other function in
-    // byte-wise name order (the order lazy and plan speculation expect), so
-    // unit 0 holds __eco_init_globals and unit 1 main. A unit's members are
-    // its head, then the others in name order.
     std::vector<char> visited(n, 0);
     std::vector<int64_t> unitOfGroup(groups.size(), -1);
+    // Gives the unit that holds `f` the next number, unless it has one.
     auto place = [&](uint32_t f) {
         const int64_t gid = groupOf[f];
         if (unitOfGroup[gid] >= 0)
@@ -545,6 +544,7 @@ llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps) {
 }
 
 namespace {
+/// The bytes that an encoded plan starts with, which name the format and its version.
 constexpr llvm::StringLiteral kPlanMagic("eco-unit-plan=1\n");
 } // namespace
 
@@ -578,7 +578,7 @@ llvm::Expected<UnitPlan> decodeUnitPlan(llvm::StringRef in) {
     r.expect(kPlanMagic);
     UnitPlan plan;
     plan.maxOps = r.u32();
-    // Each function takes at least 4 + 4 + 4 + 4 + 1 + 4 bytes.
+    // The least a function takes: three empty strings and two numbers of 4 bytes each, and a flag of 1.
     const uint32_t n = r.count(21);
     plan.index.functions.resize(n);
     for (IndexedFunction &f : plan.index.functions) {
@@ -591,6 +591,7 @@ llvm::Expected<UnitPlan> decodeUnitPlan(llvm::StringRef in) {
         if (!r.ok())
             return bad("truncated function");
     }
+    // The least a unit takes: an empty array of 4 bytes, a number of 8 and a flag of 1.
     const uint32_t units = r.count(13);
     plan.units.resize(units);
     for (Unit &u : plan.units) {
@@ -657,8 +658,7 @@ std::vector<std::vector<uint32_t>> buildSpeculationRefs(const SplitFacts &facts,
     std::vector<std::vector<uint32_t>> refs = buildUnitRefs(facts, plan, cancel, edgeKinds);
     const auto &fns = plan.index.functions;
     const uint32_t units = (uint32_t)plan.units.size();
-    // Transparent: every member is a closure wrapper (one that holds its
-    // target as well is ordinary).
+    // A transparent unit holds closure wrappers alone.
     std::vector<char> transparent(units, 0);
     for (uint32_t u = 0; u < units; ++u) {
         const auto &members = plan.units[u].members;
@@ -668,7 +668,7 @@ std::vector<std::vector<uint32_t>> buildSpeculationRefs(const SplitFacts &facts,
                          });
     }
     std::vector<std::vector<uint32_t>> out(refs.size());
-    std::vector<uint32_t> seen(units, UINT32_MAX);   // last unit whose list reached it
+    std::vector<uint32_t> seen(units, UINT32_MAX);   // The last unit whose list reached each unit.
     for (uint32_t u = 0; u < refs.size(); ++u) {
         if (cancel && cancel->load(std::memory_order_relaxed))
             break;

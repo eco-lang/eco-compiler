@@ -1,10 +1,10 @@
 //===- Crash.hpp - Crash kernel module -------------------------------------===//
 //
-// The Crash kernel module gives an Elm program a way to stop at an unrecoverable error and report why it stopped,
-// with a native backtrace where the C library provides one. It holds one function, `crash`, which the C-linkage
-// export for `Crash.crash` in `KernelExports.h` calls; that export's comment is the contract seen by generated code.
+// An Elm program that meets an error it cannot recover from calls `Eco.Crash.crash` to stop and say why. This component
+// is the C++ implementation of that function: it reports the message, with a native backtrace where the C library can
+// provide one, and ends the process.
 //
-// `crash` acts when called: it does not build a Task, and it never returns, because it ends the process.
+// `crash` makes no Task, so its effect does not wait for one to run: it acts as soon as it is called.
 //
 //===----------------------------------------------------------------------===//
 #ifndef ECO_CRASH_HPP
@@ -14,13 +14,14 @@
 
 namespace Eco::Kernel::Crash {
 
-/// Writes `Eco crash: ` followed by the Elm String `message` and a newline to stderr, then the line
-/// `Backtrace (N frames):` and up to 64 native stack frames, and exits the process with status 1.
+/// Reports `message` on stderr and ends the process with status 1.
 ///
-/// `message` must be a String word, as `toString` requires. Where `<execinfo.h>` is not available, no frames are
-/// captured and N is 0. The exit goes through `eco_terminate_process`, so on POSIX it runs the process's normal exit
-/// handlers and on Windows it ends the process with `TerminateProcess`, which runs none. Never returns; the `uint64_t` return type
-/// only matches the other kernel functions.
+/// `message` must be the word of an Elm String. The report is `Eco crash: ` and the message, cut at its first NUL
+/// character if it has one, then the line `Backtrace (N frames):` and N native stack frames, at most 64. N is 0 where
+/// the C library has no `<execinfo.h>`.
+///
+/// The process ends through `eco_terminate_process`, so `atexit` handlers run on POSIX and do not on Windows. The
+/// function never returns, so it has no result, whatever its return type suggests.
 uint64_t crash(uint64_t message);
 
 } // namespace Eco::Kernel::Crash

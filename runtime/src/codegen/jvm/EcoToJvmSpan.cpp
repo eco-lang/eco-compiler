@@ -1,42 +1,38 @@
-//===- EcoToJvmSpan.cpp - span ops on the JVM: cursor classes, the bytes family ===//
+//===- EcoToJvmSpan.cpp - lowering of the ops that encode Bytes ----------===//
 //
-// JVM phase 6 K1 and K10 (plans/jvm-phase6-01-bytes-fusion.md, JVM_SPAN_001): the lowering of the
-// span ops that fused Bytes encoders consist of (compiler/src/Compiler/GenerateMlir/BytesFusion/
-// Emit.elm), built as a family layer that later families (the array family, the bytes decode side)
-// extend:
+// This file finds the span that each cursor of a function moves in, and lowers
+// the ops that encode Bytes: those that measure, allocate, write and copy.
 //
-//   * a cursor (`!eco.span.cursor<family, elem>`) is an int position (JvmTypes.cpp ssaKind). Nothing
-//     moves under a JVM reference, so there is none of native's rebase or builder machinery
-//     (BFOPS_025, BFOPS_039, SPAN_002);
-//   * every cursor value belongs to a cursor class, the cursors derived from one root: an
-//     eco.span.alloc (a span being built) or an eco.span.cursor (a published object). analyseCursors
-//     finds the classes before the body is lowered, by a union-find over the function's cursor-typed
-//     values through the ops that advance a cursor and through the block arguments, results and
-//     yields of scf.while, scf.if, scf.for, eco.case and eco.joinpoint/eco.jump. A cursor no root
-//     reaches, or a class two roots reach, is an error (JVM_CGEN_003): the lowering never guesses;
-//   * each root keeps the span's typed array in a hidden local (and, for an eco.span.cursor, the offset
-//     of the object's first element in it), so eco.string.utf8_encode and eco.bytes.encoder_write,
-//     which carry only a cursor, find their array, and no write re-reads the buffer object;
-//   * reads, writes and copies are array accesses, small static helpers and System.arraycopy.
+// A span is a run of elements in a heap object, here the bytes of a Bytes value,
+// and a cursor is a position in one. On the JVM a cursor is an int, counted from
+// the start of its span. An int does not say which array it is a position in, and
+// some ops, such as `eco.string.utf8_encode`, are given a cursor and no buffer. So
+// before the body is lowered, `analyseCursors` traces every cursor to its root, the
+// op that made the first cursor of the span:
 //
-// Lowered now, the bytes family's encoder side (Emit.elm before its decoder part):
+//   * `eco.span.alloc` makes a new buffer, which is then written;
+//   * `eco.span.cursor` starts to read a Bytes value that already exists. Such a
+//     span is called published, and a write to it is an error.
 //
-//   eco.span.alloc         SpanBytes.alloc(n) into the array local; the buffer is ElmBytes.wrap(a)
-//                          (Empty for 0 bytes, HEAP_071's JVM twin); the cursor 0
-//   eco.span.cursor        SpanBytes.arrayOf(b) / offsetOf(b) into the locals (Empty: an empty array);
-//                          the cursor 0
-//   eco.span.length        ElmBytes.width(b)
-//   eco.span.write         SpanBytes.putU8(a, pos, v)
-//   eco.span.write_scalar  SpanBytes.put<U16|I16|U32|I32|F32|F64><LE|BE>(a, pos, v)
-//   eco.span.copy          System.arraycopy; both result cursors advance by the count
-//   eco.span.finish        nothing (the publication point, SPAN_003)
-//   eco.string.utf8_width  (int) Utf8.width(s)
-//   eco.string.utf8_encode Utf8.encodeInto(s, a, pos)
-//   eco.bytes.encoder_width  SpanBytes.encoderWidth(enc)
-//   eco.bytes.encoder_write  Encoder.writeAt(enc, a, pos)
+// The cursors that come from one root form a cursor class. The classes are found
+// with a union-find: two cursors are put in one set if an op makes one from the
+// other, or if control flow passes one on as the other. A set with no root, or with
+// two, is an error, because the lowering would have to guess the array.
 //
-// The decoder side (eco.span.require/read/read_scalar/advance/extract, eco.string.utf8_decode) stays
-// unlowered: the JVM profile keeps bytesFusion.decode off (K1), and eco-jvmc names that switch.
+// The root's lowering stores the span's `byte[]` in a variable of the method, and
+// the later ops of the class use that variable instead of reading the array from
+// the Bytes value again. A published span can start inside its array, because a
+// Bytes value may be a slice that shares the array of another. Its root therefore
+// has a second variable, the index where the span starts. A new buffer starts at
+// index 0 and needs none.
+//
+// A cursor counts from the start of its span and holds no address, so it stays
+// correct if a garbage collection moves the array.
+//
+// The ops that decode Bytes, such as `eco.span.read`, are not lowered here or
+// elsewhere in the JVM back end, which reports them as unsupported. For a jar,
+// `eco make` turns the compiler's setting `bytesFusion.decode` off, and a call of
+// `Bytes.Decode.decode` then stays a kernel call.
 //
 //===----------------------------------------------------------------------===//
 
@@ -56,25 +52,36 @@ namespace eco::jvm {
 
 namespace {
 
+/// The internal name of the runtime class with the helper functions for spans of bytes.
 constexpr const char *SpanBytes = "eco/kernel/elm/bytes/SpanBytes";
+/// The internal name of the runtime class of the non-empty Bytes values. The empty one is the shared object `Empty`.
 constexpr const char *ElmBytes = "eco/kernel/elm/bytes/ElmBytes";
+/// The internal name of the runtime class that measures and writes Strings as UTF-8.
 constexpr const char *Utf8 = "eco/kernel/elm/bytes/Utf8";
+/// The internal name of the runtime class that writes the bytes an elm/bytes `Encoder` value describes.
 constexpr const char *Encoder = "eco/kernel/elm/bytes/Encoder";
 
+/// Returns whether `v` is a span cursor, of any family and element. A null `v` is not one.
 bool isCursor(mlir::Value v) { return v && llvm::isa<::eco::SpanCursorType>(v.getType()); }
 
-// Whether eco-jvmc lowers spans of this family and element (JVM_SPAN_001): the bytes family, u8.
+/// Returns whether `t` is the cursor type of the family `bytes` with elements `u8`, the only one that is lowered.
+///
+/// `ssaKind` makes the same test to give such a cursor its kind, and the two must agree.
 bool familyLowered(::eco::SpanCursorType t) {
     return t.getFamily() == ::eco::SpanFamily::Bytes && t.getElem() == ::eco::SpanElem::U8;
 }
 
-// A union-find over values, each set with at most one root op.
+/// A partition of cursors into sets that move in the same span, each with the root op of that span once it is known.
+///
+/// It is a union-find. Each cursor has a number, and each set is known by the number of one member, its representative.
+/// The cursors and roots belong to the function being converted, which must not change while this is in use.
 struct CursorClasses {
-    llvm::DenseMap<mlir::Value, unsigned> id;
-    std::vector<unsigned> parent;
-    std::vector<mlir::Operation *> root;
-    std::string error; // First conflict.
+    llvm::DenseMap<mlir::Value, unsigned> id; ///< From a cursor to its number. Numbers count up from 0.
+    std::vector<unsigned> parent;            ///< From a number to another of its set. A representative has its own.
+    std::vector<mlir::Operation *> root;     ///< The set's root, or null if none is known. Valid at a representative.
+    std::string error;                       ///< The message for the first set found to have two roots, or empty.
 
+    /// Returns the number of `v`, which gets a set of its own if it is new.
     unsigned of(mlir::Value v) {
         auto [it, added] = id.try_emplace(v, static_cast<unsigned>(parent.size()));
         if (added) {
@@ -83,6 +90,7 @@ struct CursorClasses {
         }
         return it->second;
     }
+    /// Returns the representative of the set that the number `x` is in. Shortens the path to it on the way.
     unsigned find(unsigned x) {
         while (parent[x] != x) {
             parent[x] = parent[parent[x]];
@@ -90,6 +98,8 @@ struct CursorClasses {
         }
         return x;
     }
+    /// Joins the sets of `a` and `b`. Does nothing unless both are cursors, so a caller can pass any pair of values.
+    /// Two sets with different roots are joined all the same. Only the first such conflict is recorded in `error`.
     void unite(mlir::Value a, mlir::Value b) {
         if (!isCursor(a) || !isCursor(b)) {
             return;
@@ -106,6 +116,8 @@ struct CursorClasses {
         }
         parent[y] = x;
     }
+    /// Makes `op` the root of the set of `v`. If the set has another root already, that is replaced, and the conflict
+    /// is recorded in `error` if it is the first.
     void setRoot(mlir::Value v, mlir::Operation *op) {
         unsigned x = find(of(v));
         if (root[x] && root[x] != op && error.empty()) {
@@ -115,7 +127,8 @@ struct CursorClasses {
     }
 };
 
-// The terminator of a region's single block, or null.
+/// Returns the terminator of the only block of `r`, or null if `r` does not have exactly one block or the block does
+/// not end in a terminator. The op belongs to the block.
 mlir::Operation *terminatorOf(mlir::Region &r) {
     if (r.empty() || !r.hasOneBlock() || r.front().empty()) {
         return nullptr;
@@ -124,7 +137,8 @@ mlir::Operation *terminatorOf(mlir::Region &r) {
     return t.hasTrait<mlir::OpTrait::IsTerminator>() ? &t : nullptr;
 }
 
-// Unites a region-holding op's results with its regions' terminator operands (scf.if, eco.case).
+/// Unites each result of `op`, an `scf.if` or `eco.case`, with the values that its regions yield for it. A region
+/// that is not one block ending in `scf.yield` or `eco.yield` gives the results nothing.
 void uniteYields(CursorClasses &uf, mlir::Operation *op) {
     for (mlir::Region &r : op->getRegions()) {
         mlir::Operation *t = terminatorOf(r);
@@ -148,7 +162,7 @@ bool FunctionConverter::analyseCursors() {
     cursor_class.clear();
     CursorClasses uf;
     bool any = false;
-    std::map<int64_t, mlir::Block *> joinpoint_bodies; // eco.joinpoint id -> body block (CGEN_031: unique)
+    std::map<int64_t, mlir::Block *> joinpoint_bodies; // By id. Ids are taken to be unique in the function.
     fn.op->walk([&](mlir::Operation *op) {
         if (op->getName().getStringRef() == "eco.joinpoint" && op->getNumRegions() >= 1 &&
             op->getRegion(0).hasOneBlock()) {
@@ -183,6 +197,8 @@ bool FunctionConverter::analyseCursors() {
             uf.unite(cp.getDstResult(), cp.getDstCursor());
             uf.unite(cp.getSrcResult(), cp.getSrcCursor());
         } else if (n == "scf.while" && op->getNumRegions() == 2) {
+            // The after region's arguments and the loop's results both receive what the condition passes on, so
+            // they are united with each other.
             mlir::Region &before = op->getRegion(0), &after = op->getRegion(1);
             if (before.hasOneBlock() && after.hasOneBlock()) {
                 for (auto [v, a] : llvm::zip(op->getOperands(), before.front().getArguments())) {
@@ -206,6 +222,7 @@ bool FunctionConverter::analyseCursors() {
             }
         } else if (n == "scf.for" && op->getNumRegions() == 1 && op->getRegion(0).hasOneBlock()) {
             mlir::Block &body = op->getRegion(0).front();
+            // The first three operands are the bounds and the step, and the first argument is the induction variable.
             if (op->getNumOperands() >= 3 && body.getNumArguments() >= 1) {
                 for (auto [v, a] : llvm::zip(op->getOperands().drop_front(3), body.getArguments().drop_front())) {
                     uf.unite(v, a);
@@ -230,10 +247,10 @@ bool FunctionConverter::analyseCursors() {
                 }
             }
         } else if (op->getNumRegions() == 0) {
-            // An op that advances a cursor: its cursor results continue its one cursor operand (the
-            // span ops' AllTypesMatch<cursor, result>, eco.string.utf8_encode/decode,
-            // eco.bytes.encoder_write). An op with several cursor operands (other than copy) relates
-            // none; its results stay without a root.
+            // An op with one cursor operand is taken to advance it, so its cursor results are in the same span. With
+            // several cursor operands it is not known which one a result continues, so nothing is united here. Such a
+            // result has no root, which is an error below, unless another op puts it in a set that has one.
+            // `eco.span.copy` has two and is dealt with above.
             mlir::Value in;
             unsigned ins = 0;
             for (mlir::Value v : op->getOperands()) {
@@ -255,7 +272,8 @@ bool FunctionConverter::analyseCursors() {
     if (!uf.error.empty()) {
         return fail(mlir::func::FuncOp(fn.op).getOperation(), uf.error);
     }
-    // One SpanRoot per root op, in first-seen order of the values (deterministic: the walk order).
+    // The cursors are visited by number, which is the order in which the walk met them. The order of `uf.id` depends
+    // on addresses, so using it could make the first error and the order of `span_roots` differ between runs.
     llvm::DenseMap<mlir::Operation *, unsigned> root_index;
     std::vector<std::pair<mlir::Value, unsigned>> ordered(uf.id.begin(), uf.id.end());
     std::sort(ordered.begin(), ordered.end(), [](auto &a, auto &b) { return a.second < b.second; });
@@ -313,7 +331,8 @@ void FunctionConverter::pushSpanIndex(mlir::Value cursor, const SpanRoot &root) 
 
 bool FunctionConverter::lowerSpanOp(mlir::Operation *op, bool &handled) {
     handled = true;
-    // Binds the locals of the root `op` (its class's hidden array, and base).
+    // Returns the root that `op` is, given the cursor it makes, and creates the root's variables if they do not exist.
+    // Returns null after an error.
     auto bindRoot = [&](mlir::Value cursor) -> SpanRoot * {
         auto it = cursor_class.find(cursor);
         if (it == cursor_class.end()) {
@@ -330,7 +349,7 @@ bool FunctionConverter::lowerSpanOp(mlir::Operation *op, bool &handled) {
         }
         return &r;
     };
-    // The root of a cursor written through: it must be a span being built.
+    // Returns the root of a cursor that `op` writes through, or null after an error. A published span is an error.
     auto builtRoot = [&](mlir::Value cursor) -> SpanRoot * {
         SpanRoot *r = spanRootOf(cursor, op);
         if (r && !r->built) {
@@ -340,7 +359,7 @@ bool FunctionConverter::lowerSpanOp(mlir::Operation *op, bool &handled) {
         }
         return r;
     };
-    // Pushes an i32 or i64 count as an int.
+    // Pushes an i32 or i64 count as an int. Only the low 32 bits of an i64 are kept.
     auto pushCount = [&](mlir::Value count) {
         push(count);
         if (kindOf(count, op) == SsaKind::I64) {
@@ -353,6 +372,8 @@ bool FunctionConverter::lowerSpanOp(mlir::Operation *op, bool &handled) {
         if (!r) {
             return false;
         }
+        // The Bytes value is made before the bytes are written. It shares the array, so it sees the later writes. For
+        // size 0, `wrap` returns `Empty`.
         push(a.getSize());
         cb.invokeStatic(SpanBytes, "alloc", "(I)[B");
         cb.store(r->array);
@@ -380,7 +401,7 @@ bool FunctionConverter::lowerSpanOp(mlir::Operation *op, bool &handled) {
     }
     if (auto l = llvm::dyn_cast<::eco::SpanLengthOp>(op)) {
         if (l.getFamily() != ::eco::SpanFamily::Bytes) {
-            handled = false; // the String family: EcoToJvmHeap.cpp
+            handled = false; // `lowerHeapOp` lowers it for a String and rejects the other families.
             return true;
         }
         push(l.getBuffer());
@@ -399,6 +420,8 @@ bool FunctionConverter::lowerSpanOp(mlir::Operation *op, bool &handled) {
         if (kindOf(w.getValue(), op) != SsaKind::I64) {
             return fail(op, "a u8 span write of " + typeStr(w.getValue().getType()) + " (an i64 is written)");
         }
+        // `putU8` returns the array index after what it wrote. That is also the new cursor, because a span that may be
+        // written starts at index 0. The same holds for the other functions called below to write, except `arraycopy`.
         cb.load(r->array);
         pushSpanIndex(w.getCursor(), *r);
         push(w.getValue());
@@ -462,10 +485,12 @@ bool FunctionConverter::lowerSpanOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (auto f = llvm::dyn_cast<::eco::SpanFinishOp>(op)) {
-        // The publication point (SPAN_003): nothing is written after it, and it has no JVM code.
+        // The op marks the point after which nothing writes to the buffer. The Bytes value already exists, so there is
+        // nothing to emit, and only the cursor is checked.
         return spanRootOf(f.getCursor(), op) != nullptr;
     }
     if (auto w = llvm::dyn_cast<::eco::StringUtf8WidthOp>(op)) {
+        // The op's result is an `i32`, so only the low 32 bits of the width are kept.
         push(w.getString());
         cb.invokeStatic(Utf8, "width", "(Ljava/lang/Object;)J");
         cb.op(Op::L2I);

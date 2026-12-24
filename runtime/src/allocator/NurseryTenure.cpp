@@ -1,35 +1,40 @@
 // The region nursery's tenure job: how it is launched, run, joined and merged.
 //
 // A region minor collection that hands an extent over (the hand-over pause) ends by building one tenure job, in
-// `tenureLaunch`. The job copies into the old generation every object of the Tenuring extent reached from its
-// inputs: the start objects the pause recorded, and the targets of the heal slots, which are slots of other
-// objects that point into the extent. Where each object went is recorded off the object, in the extent's shadow
-// (TenureWork.hpp). The job's results reach the heap only at the merge, `mergeJob`, at the next `tenureJoin`.
+// `tenureLaunch`. The job copies into the old generation every object of the Tenuring extent reached from its inputs:
+// the start objects the pause recorded, and the targets of the heal slots, which are slots of other objects that
+// point into the extent. It also follows the extent's young large objects (YLOS objects) that it is the first to
+// reach; these are not copied. Where each object went is recorded off the object, in the extent's shadow
+// (TenureWork.hpp). No object that Elm code can reach refers to a copy before the merge, `mergeJob`, which the next
+// `tenureJoin` or `tenureTeardown` makes.
 //
 // Three engines run a job, over the same state:
 //   - the exact engine (`runJobExact`): TenureWork's serial engine on one thread, allocating only from the
 //     job's grant, the old-generation space reserved for it at launch. It can be stopped and resumed;
-//   - the pause-only parallel engine (`runJobParallel`): the minor's gang, allocating through the old
-//     generation's promotion context, which is legal only while the mutator is stopped. Any unused grant is
-//     returned first, and copies the exact engine already made stay where they are. Where each copy lands
-//     depends on the schedule; which objects are promoted does not;
+//   - the pause-only parallel engine (`runJobParallel`): the old generation's gang, or this thread alone when it is
+//     given one thread, allocating through its promotion context, which is legal only while the mutator is stopped.
+//     Any unused grant is returned first, and copies the exact engine already made stay where they are. Where each
+//     copy lands depends on the schedule; which objects are promoted does not;
 //   - the concurrent parallel engine (`tenureConcLaunch`, `tenureConcEntry`, `tenureConcFinish`): several
 //     members of the tenure collector sharing the grant while the mutator runs. A stop leaves the unscanned work
-//     in the members' deques, and the join drains it in the pause.
+//     in the members' deques, and it is drained when the job is joined or torn down.
 // The two parallel engines claim objects through the shadow (`claim`, `waitPublished`, `publish`), so two
 // copiers never copy one object.
 //
-// `tenureLaunch` picks the engine. With `tenure_mode` 1 the job finishes in the hand-over pause: in parallel when
-// it has more than one pause thread (`tenure_sync_threads`, or the minor's thread count when that is 0) or the
-// grant fails, and otherwise exactly. With mode 2 it runs on the collector: the exact engine on member 0, or the
-// concurrent engine when the collector has more than one member, the extent holds at least
-// `minor_parallel_min_bytes` of objects and there is no ageing mark. A failed grant runs it in the pause instead,
-// on up to `minorThreads()` threads. `tenureJoin` waits for a running job, or stops it and finishes it in the pause,
-// and then merges it.
+// `tenureLaunch` picks the engine. With `tenure_mode` 1 the job finishes in the hand-over pause: on the pause-only
+// engine when `tenure_sync_threads` (or, when that is 0, the minor's thread count) is more than 1, and otherwise on
+// the exact engine. With mode 2 it runs on the collector: the exact engine on member 0, or the concurrent engine when
+// the collector has more than one member, the extent holds at least `minor_parallel_min_bytes` of objects and there is
+// no ageing mark. In either mode, a job whose grant cannot be made in full runs in the pause instead, on the
+// pause-only engine with up to `minorThreads()` threads. `tenureJoin` waits for a running job, or stops it and
+// finishes it in the pause, and then merges it.
 //
 // When survivors age for more than one minor, the job also marks the ageing extents and sweeps the unmarked
-// memory into zap spans (TenureWork.hpp), which the merge covers with fillers. `finishJobMarkPhases` runs that mark
-// and sweep on the gang.
+// memory into zap spans (TenureWork.hpp), which the merge covers with fillers, dead objects that only take up space.
+// The exact engine does this as part of its run. The pause-only engine does it first, with `finishJobMarkPhases`,
+// which can use the gang.
+//
+// The codes in the failure messages, such as `TV1` and `TVZ`, name the consistency check that failed.
 
 #include "NurserySpace.hpp"
 
@@ -53,7 +58,8 @@ using region::TenureJob;
 
 namespace {
 
-// Prints `what` with two addresses and two numbers that identify the failure to stderr, and aborts.
+/// Prints `what` to stderr, with two addresses and two numbers that identify the failure, and aborts. `what` must not
+/// be null. The addresses may be, and are only printed.
 [[noreturn]] void tenureFatal(const char* what, const void* a = nullptr, const void* b = nullptr,
                               uint64_t x = 0, uint64_t y = 0) {
     std::fprintf(stderr, "[gc] FATAL: tenure: %s (%p %p %llu %llu)\n", what, a, b,
@@ -62,10 +68,13 @@ namespace {
     std::abort();
 }
 
-// Copies the `size`-byte object at `obj` to `dst` while the mutator may be running. Every field is frozen
-// (HEAP_SNAPSHOT_001) except a String's hash slot, which the mutator may fill at any time (HEAP_088): that
-// word is read with a relaxed atomic load, so the copy holds 0 or the final hash, never a torn value, and
-// the race is not a data race. A fill the copy misses only costs a recomputation.
+/// Copies the `size`-byte object at `obj` to `dst`, while the mutator may be running.
+///
+/// `obj` must be in the tenuring extent. The mutator does not write to such an object, apart from its hash slot if it
+/// has one, which it may fill at any time with a relaxed atomic store. A String's slot is read with a relaxed atomic
+/// load, so the copy holds 0 or the final value, never a torn one. The hash slot of a `Custom` or `Record` gets no
+/// such care: it is copied by `memcpy` with the rest of the object. A fill that the copy misses only costs a
+/// recomputation.
 inline void copyObjectForTenure(char* dst, const void* obj, size_t size) {
     const u32* slot = stringHashSlot(const_cast<void*>(obj));
     if (slot == nullptr) {
@@ -80,7 +89,7 @@ inline void copyObjectForTenure(char* dst, const void* obj, size_t size) {
     std::memcpy(dst + at + sizeof v, src + at + sizeof v, size - at - sizeof v);
 }
 
-// Returns the steady clock's time in nanoseconds.
+/// Returns the steady clock's time in nanoseconds.
 inline uint64_t nowNs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -89,49 +98,64 @@ inline uint64_t nowNs() {
 }  // namespace
 
 // TLA-REGION(NT.TenureHeapEnv) begin
-// The heap side of the exact engine: the `Env` that `tenurework::SerialEngine` requires, over the job `J` and the
-// old generation `og`.
-//
-// Each member function is the operation of the same name that `SerialEngine` describes; only what is particular
-// here is commented. The ranges it tests are the job's own copies, taken at launch. It allocates only from the
-// job's grant. Both references must outlive the Env.
+/// The heap side of the exact engine: the `Env` that `tenurework::SerialEngine` requires, over the job `J` and the
+/// old generation `og`.
+///
+/// Each member function but `isMarkedAge` is the operation of the same name that `SerialEngine` describes, and the
+/// comments here say how this one does it. The ranges tested are the job's own copies, taken at launch. It allocates
+/// only from the job's grant. `J` and `og`, and `layout` unless it is null, must outlive the Env.
 struct NurserySpace::TenureHeapEnv {
     TenureJob& J;
     OldGenSpace& og;
-    std::vector<uintptr_t>* layout;   // If not null, receives the address of every copy, for tests.
+    std::vector<uintptr_t>* layout;   ///< If not null, receives the address of every copy, for tests.
 
+    /// Returns the object that the word `w` refers to, or null for a constant or the null word. The pointer is valid as
+    /// long as the object stays where it is.
     void* target(uint64_t w) const {
         HPointer hp;
         std::memcpy(&hp, &w, sizeof(hp));
         if (hp.ptr_ind != 0 || hp.ptr == 0) return nullptr;
         return Allocator::fromPointerRaw(hp);
     }
+    /// Returns the word for `obj` with the constructor index and view bit of `old`.
     uint64_t word(uint64_t old, const void* obj) const {
-        return hpBits(retarget(hpFromBits(old), const_cast<void*>(obj)));   // keeps the tag (HEAP_086)
+        return hpBits(retarget(hpFromBits(old), const_cast<void*>(obj)));
     }
+    /// Returns whether `p` is in the survivor part of the tenuring extent.
     bool inTenuring(const void* p) const {
         const char* q = static_cast<const char*>(p);
         return q >= J.base && q < J.surv_top;
     }
+    /// Returns whether `p` is between the lowest and highest addresses of the hand-over YLOS objects.
     bool ylosMaybe(const void* p) const {
         const char* q = static_cast<const char*>(p);
         return q >= J.ylos_lo && q < J.ylos_hi;
     }
+    /// Returns whether `p` is in the address range of this heap's extents, the tenuring extent included.
     bool youngElsewhere(const void* p) const {
         const char* q = static_cast<const char*>(p);
         return q >= J.slot_lo && q < J.slot_hi;
     }
+    /// Returns the shadow entry of `obj`, which must be in the tenuring extent; that is not checked. The entry stays
+    /// at this address for as long as the nursery's region state lives.
     uint64_t* shadow(const void* obj) const {
         return J.shadow + (static_cast<size_t>(static_cast<const char*>(obj) - J.base) >> J.shadow_shift);
     }
+    /// Returns the extent's shadow generation for this job.
     uint32_t gen() const { return J.gen; }
+    /// Returns the size of `obj` in bytes, from its header.
     size_t sizeOf(const void* obj) const { return getObjectSize(const_cast<void*>(obj)); }
+    /// Copies `obj`, of `size` bytes, into a cell of the job's grant and returns the copy. Only its age, now 0, and its
+    /// colour, now white, are changed.
+    ///
+    /// The copy is an old-generation object, but belongs to the grant until that is returned. The pointer is valid as
+    /// long as the copy is. Builds with statistics count it, and the body of a large String or Bytes header is noted
+    /// for the merge. Aborts if the grant has no cell left.
     void* copy(const void* obj, size_t size) {
         const size_t cls = OldGenSpace::sizeClass(size);
         char* dst = static_cast<char*>(og.grantAllocate(J.grant, cls, size));
         copyObjectForTenure(dst, obj, size);
         Header* h = getHeader(dst);
-        // As in any promotion, only the age and colour of the copy change.
         h->age = 0;
         h->color = static_cast<u32>(Color::White);
         if (h->tag == Tag_LargeStringHeader || h->tag == Tag_LargeByteHeader) {
@@ -147,31 +171,39 @@ struct NurserySpace::TenureHeapEnv {
         if (layout) layout->push_back(reinterpret_cast<uintptr_t>(dst));
         return dst;
     }
+    /// Calls `f` with the address of each child slot of `obj`, as `Elm::forEachChildSlot` defines them.
     template <class F> void forEachChildSlot(void* obj, F&& f) {
         Elm::forEachChildSlot(obj, [&](HPointer& hp) { f(reinterpret_cast<uint64_t*>(&hp)); });
     }
+    /// Returns the tail slot of `obj`, or null if it is not a list cell. It is valid as long as `obj` stays where it
+    /// is.
     uint64_t* consTail(void* obj) const {
         Header* h = getHeader(obj);
         if (h->tag != Tag_Cons) return nullptr;
         return reinterpret_cast<uint64_t*>(&static_cast<Cons*>(obj)->tail);
     }
+    /// Returns the head slot of `obj`, or null if it is not a list cell or its head is a raw Int, Float or Char. It is
+    /// valid as long as `obj` stays where it is.
     uint64_t* consHead(void* obj) const {
         Header* h = getHeader(obj);
         if (h->tag != Tag_Cons || Elm::tupleFieldKind(h->unboxed, 0) != 0) return nullptr;
         return reinterpret_cast<uint64_t*>(&static_cast<Cons*>(obj)->head.p);
     }
+    /// Aborts, in every build, with a message that names `parent` and `child`, a young object that `parent` must not
+    /// refer to.
     [[noreturn]] void abortYoungChild(const void* parent, const void* child) const {
-        // Checked in every build: the child is in a part of the nursery that neither the job nor the ageing mark
-        // covers.
         tenureFatal("TV6: a promoted or live ageing object has a young child outside the tenuring "
                     "and ageing extents (HEAP_005 / HEAP_BUILDER_003)", parent, child);
     }
+    /// Returns the index in `J.age` of the ageing extent whose survivor part holds `p`, or -1 if none does.
     int ageIndex(const void* p) const {
         const char* q = static_cast<const char*>(p);
         for (int i = 0; i < J.n_age; ++i)
             if (q >= J.age[i].base && q < J.age[i].top) return i;
         return -1;
     }
+    /// Sets the mark bit of `obj` in ageing extent `i`, and returns whether it was clear. Not atomic: only one thread
+    /// may mark.
     bool markAge(int i, const void* obj) const {
         const size_t g = static_cast<size_t>(static_cast<const char*>(obj) - J.age[i].base) >> 3;
         uint64_t& w = J.age[i].bits[g >> 6];
@@ -180,30 +212,35 @@ struct NurserySpace::TenureHeapEnv {
         w |= m;
         return true;
     }
+    /// Returns whether the mark bit of `obj` in ageing extent `i` is set. `SerialEngine` does not require it.
     bool isMarkedAge(int i, const void* obj) const {
         const size_t g = static_cast<size_t>(static_cast<const char*>(obj) - J.age[i].base) >> 3;
         return (J.age[i].bits[g >> 6] >> (g & 63)) & 1;
     }
+    /// Returns the start of the survivor part of ageing extent `i`, which describes the extent until the next launch.
     char* ageBase(unsigned i) const { return J.age[i].base; }
+    /// Returns the end of the survivor part of ageing extent `i`, which describes the extent until the next launch.
     char* ageTop(unsigned i) const { return J.age[i].top; }
+    /// Returns whether `p` is between the lowest and highest addresses of the ageing generations' YLOS objects.
     bool ageYlosMaybe(const void* p) const {
         const char* q = static_cast<const char*>(p);
         return q >= J.age_ylos_lo && q < J.age_ylos_hi;
     }
+    /// Returns the mark bitmap of ageing extent `i`, which is valid until the next launch.
     const uint64_t* ageBits(unsigned i) const { return J.age[i].bits; }
 };
 // TLA-REGION(NT.TenureHeapEnv) end
 
 // The ageing mark run in parallel, on the old generation's gang in a pause. Mark bits are set with an atomic OR,
 // and heal slots and reached hand-over YLOS objects go to per-worker lists that are appended in worker order. The
-// marked set and the heal set are those of the exact engine, as sets: the heal list's order may differ.
+// objects marked and the heal slots found are those of the exact engine, but the heal list's order may differ.
 namespace {
-// The entry kind of a marked object whose children are still to be marked.
+/// The entry kind of a marked object whose children are still to be marked.
 constexpr uint32_t kAgeScan = 0;
-// The entry kind of a source recorded by the pause, not yet marked.
+/// The entry kind of a source recorded by the pause, still to be passed to `AgeParEnv::mark`.
 constexpr uint32_t kAgeStart = 1;
-// One worker's results from the parallel ageing mark: the heal slots it found, the indices of the hand-over YLOS
-// objects it reached first, and its counts.
+/// One worker's results from the parallel ageing mark: the heal slots it found, the indices in `SerialState::ylos` of
+/// the hand-over YLOS objects it reached first, and its counts.
 struct AgeOut {
     std::vector<uint64_t*> heal;
     std::vector<uint32_t> ylos;
@@ -212,11 +249,11 @@ struct AgeOut {
 }  // namespace
 
 // TLA-REGION(NT.AgeParEnv) begin
-// The `Env` of `markwork::runMarkerLoop` for the parallel ageing mark, over the worker slots `ws[0, n)`.
-//
-// The functions the marker loop requires are as `runMarkerLoop` describes. `out` holds one `AgeOut` per slot.
-// The nursery, the job, the slots and `out` must outlive the run.
+/// The `Env` of `markwork::runMarkerLoop` for the parallel ageing mark, over the worker slots `ws[0, n)`.
+///
+/// `out` holds one `AgeOut` per slot. The nursery, the job, the slots and `out` must outlive the run.
 struct NurserySpace::AgeParEnv {
+    /// Selects the marker loop with stealing and the termination protocol.
     static constexpr bool kParallel = true;
     NurserySpace& ns;
     TenureJob& J;
@@ -224,8 +261,12 @@ struct NurserySpace::AgeParEnv {
     unsigned n;
     std::vector<AgeOut>* out;
 
+    /// Returns worker slot `i`, valid as long as the slot is.
     MinorWorker& W(unsigned i) { return *ws[i]; }
+    /// Returns the marker counters of slot `i`, valid as long as the slot is.
     mk::MarkerCounters& counters(unsigned i) { return W(i).ctr; }
+    /// Takes the newest private entry of slot `i`, or else the newest in its deque, if there is one. Every 64th private
+    /// entry taken may share half of those left.
     uint64_t takeOwn(unsigned i) {
         MinorWorker& w = W(i);
         if (w.stack.size() != w.head) {
@@ -237,22 +278,28 @@ struct NurserySpace::AgeParEnv {
         }
         return w.deque.take();
     }
+    /// Tries to steal an entry from the deque of slot `v`.
     uint64_t stealFrom(unsigned v) { return W(v).deque.steal(); }
+    /// Returns whether any slot's deque looks non-empty. It does not see private entries, which a worker publishes
+    /// before it goes idle.
     bool anyWork() {
         for (unsigned i = 0; i < n; ++i) if (!W(i).deque.emptyApprox()) return true;
         return false;
     }
+    /// Does nothing: entries are not prefetched.
     void prefetch(uint64_t) {}
+    /// Moves the private entries of slot `self` to its deque.
     void publishAll(unsigned self) { ns.publishAllP(W(self)); }
 
-    // Returns the index of the ageing extent holding `p`, or -1 if none does.
+    /// Returns the index in `J.age` of the ageing extent whose survivor part holds `p`, or -1 if none does.
     int ageIndex(const void* p) const {
         const char* q = static_cast<const char*>(p);
         for (int i = 0; i < J.n_age; ++i)
             if (q >= J.age[i].base && q < J.age[i].top) return i;
         return -1;
     }
-    // Sets the mark bit of `o` in ageing extent `i`, and returns whether this call set it.
+    /// Sets the mark bit of `o` in ageing extent `i`, and returns whether this call set it. Several workers may mark
+    /// the same object at once, and at most one of them gets true.
     bool markBit(int i, const void* o) const {
         const size_t g = static_cast<size_t>(static_cast<const char*>(o) - J.age[i].base) >> 3;
         std::atomic_ref<uint64_t> w(J.age[i].bits[g >> 6]);
@@ -260,12 +307,13 @@ struct NurserySpace::AgeParEnv {
         if (w.load(std::memory_order_relaxed) & m) return false;
         return (w.fetch_or(m, std::memory_order_acq_rel) & m) == 0;
     }
-    // Handles a reference to `t`, from slot `s` of `parent`, or from the pause when `parent` is null.
-    //
-    // An ageing object or ageing-generation YLOS object marked here for the first time is queued for scanning. A
-    // slot into the Tenuring extent becomes a heal slot, and a hand-over YLOS object reached here first from a
-    // parent is recorded in `o`. Aborts for a pause source that is neither in the ageing extents nor an
-    // ageing-generation YLOS object, and for a child elsewhere in the nursery's extent slots.
+    /// Handles a reference to `t`, from slot `s` of `parent`, or from the pause when `parent` is null. `s` is used only
+    /// with a parent, and is recorded in `o` if it is a heal slot, not written.
+    ///
+    /// An ageing object or ageing-generation YLOS object marked here for the first time is queued for scanning. A
+    /// slot into the Tenuring extent becomes a heal slot, and a hand-over YLOS object reached here first from a
+    /// parent is recorded in `o`. Aborts for a pause source that is neither in the ageing extents nor an
+    /// ageing-generation YLOS object, and for a child elsewhere in the nursery's extent slots.
     void mark(MinorWorker& w, AgeOut& o, void* t, void* parent, uint64_t* s) {
         tw::SerialState& st = J.st;
         const char* q = static_cast<const char*>(t);
@@ -311,6 +359,7 @@ struct NurserySpace::AgeParEnv {
             tenureFatal("TV6: a live ageing object has a young child outside the tenuring and ageing extents",
                         parent, t);
     }
+    /// Handles entry `e` for slot `self`: marks from a pause source, or passes each child of a marked object to `mark`.
     void scan(unsigned self, uint64_t e) {
         MinorWorker& w = W(self);
         AgeOut& o = (*out)[self];
@@ -325,6 +374,7 @@ struct NurserySpace::AgeParEnv {
 // TLA-REGION(NT.AgeParEnv) end
 
 void NurserySpace::ageParEntry(void* ctx, unsigned member) {
+    // The same members as the `Args` in `finishJobMarkPhases`, which is what `ctx` points to.
     struct Args { AgeParEnv* env; mk::SliceControl* ctl; };
     Args* a = static_cast<Args*>(ctx);
     mk::runMarkerLoop(*a->env, member, *a->ctl);
@@ -346,7 +396,7 @@ void NurserySpace::finishJobMarkPhases(OldGenSpace& oldgen, unsigned n) {
         J.busy_ns += nowNs() - t0;
         return;
     }
-    // The mark: the serial state's pending work is dealt round-robin into the workers' deques.
+    // The mark: the pending work of the job's serial state is dealt round-robin into the workers' deques.
     if (!st.age_stack.empty() || st.next_age_start < st.age_starts.size()) {
         tenureParSetup(minor_workers_, n);
         size_t rr = 0;
@@ -381,11 +431,15 @@ void NurserySpace::finishJobMarkPhases(OldGenSpace& oldgen, unsigned n) {
     // bitmap words, one per member. A span that crosses a chunk boundary is rebuilt when the chunks are stitched
     // in address order, so the spans are the exact engine's.
     tw::finishSweepExtent(st, env);
+    // One member's part of an extent: the dead spans between its marked objects, the first marked object (null if
+    // it has none), and the end of the last.
     struct Chunk {
         std::vector<tw::Span> spans;
         char* first = nullptr;
         char* last_end = nullptr;
     };
+    // Whether to compare each stitched sweep with a serial one: in validate builds, and when the variable's value
+    // starts with `1`.
     static const bool check_sweep = [] {
         const char* e = std::getenv("ECO_TEST_CHECK_AGE_SWEEP");
         return (e != nullptr && e[0] == '1') || ECO_HEAP_VALIDATE;
@@ -499,7 +553,7 @@ void NurserySpace::tenureLaunch(OldGenSpace& oldgen) {
         R.pend_SA.clear();
         return;
     }
-    if (J.x == t && J.hand_minor == R.minor_seq) return;   // already launched for this minor
+    if (J.x == t && J.hand_minor == R.minor_seq) return;   // this minor's job is already merged
     region::Extent& X = R.x[t];
 #if ECO_HEAP_VALIDATE
     if (oldgen.compact_phase_ != CompactionPhase::Idle) tenureFatal("TV9: compaction in flight at a hand-over");
@@ -550,7 +604,7 @@ void NurserySpace::tenureLaunch(OldGenSpace& oldgen) {
     J.age_ylos_hi = nullptr;
     for (const tw::YlosEntry& e : J.st.age_ylos) if (e.end > J.age_ylos_hi) J.age_ylos_hi = e.end;
     // The job scans only the hand-over YLOS objects it reaches itself; those the pause reached were scanned by
-    // the pause, which put what they point to among the starts.
+    // the pause, which put the tenuring objects they point to among the starts.
     J.ylos_lo = J.st.ylos.empty() ? nullptr : J.st.ylos.front().obj;
     J.ylos_hi = nullptr;
     for (const tw::YlosEntry& e : J.st.ylos) if (e.end > J.ylos_hi) J.ylos_hi = e.end;
@@ -593,15 +647,15 @@ void NurserySpace::tenureLaunch(OldGenSpace& oldgen) {
         ++R.rs.sync_parallel_jobs;
         return;
     }
-    // The concurrent engine is used only for an extent of at least `minor_parallel_min_bytes`; for a smaller one,
-    // waking B threads costs more than the work.
+    // The concurrent engine is used only for an extent of at least `minor_parallel_min_bytes`.
     const unsigned B = config_->tenure_collector_threads;
-    // A job that has an ageing mark runs on the exact engine, never on the concurrent one.
+    // The concurrent engine does no ageing mark, so it is not used when survivors age for more than one minor.
     const bool aged = R.tenure_age > 1;
     if (aged && mode2 && B > 1) ++R.rs.age_forced_exact;
     const bool conc_par = !aged && mode2 && B > 1 && X.obj_bytes >= config_->minor_parallel_min_bytes;
-    // The concurrent engine's grant has slack for one chunk per size class for each participant that may hold a
-    // partly used one: the B members, and the helpers that may finish the job in the pause.
+    // The concurrent engine's grant has slack for one chunk per size class for each worker slot. The helpers that may
+    // finish the job in the pause reuse the members' slots, so slack for the largest count that either may have is
+    // enough.
     const unsigned help_w = std::max<unsigned>(
         B, std::max<unsigned>(oldgen.minorThreads(), config_->tenure_help_threads));
     const bool granted = oldgen.grantTenure(X.class_count, J.grant, conc_par ? help_w : 0);
@@ -610,7 +664,7 @@ void NurserySpace::tenureLaunch(OldGenSpace& oldgen) {
     R.rs.grant_virgin += J.grant.virgin_blocks;
     if (!granted) {
         // The old generation cannot reserve enough for the whole extent, so the job runs now, in the pause, on the
-        // parallel engine, which allocates through the promotion context instead. The partial grant is returned there.
+        // pause-only engine, which allocates through the promotion context and first returns the partial grant.
         ++R.rs.grant_fallbacks;
         ECO_TLA_TRACE_ONLY(tla_launch("fallback");)
         runJobParallel(oldgen, std::max(1u, oldgen.minorThreads()));
@@ -620,7 +674,7 @@ void NurserySpace::tenureLaunch(OldGenSpace& oldgen) {
     if (!mode2) {
         ECO_TLA_TRACE_ONLY(tla_launch("sync");)
         runJobExact(oldgen, nullptr);
-        if (!J.st.done()) runJobExact(oldgen, nullptr);   // a forced test stop: finish it
+        if (!J.st.done()) runJobExact(oldgen, nullptr);   // stopped by a test control: finish it
         J.state = TenureJob::State::Done;
         return;
     }
@@ -639,8 +693,8 @@ void NurserySpace::tenureLaunch(OldGenSpace& oldgen) {
     }
     J.state = TenureJob::State::Running;
     ECO_TLA_TRACE_ONLY(tla_launch("exact");)
-    // The collector refuses the launch while a fork's prepare handler holds it. The job then stays Running with
-    // no member running it, and `tenureJoin` finishes it.
+    // The collector refuses the launch while a fork's prepare handler holds it. The job then stays Running with no
+    // member running it, and `tenureJoin` or `tenureTeardown` finishes it.
     if (!R.collector->launch(&NurserySpace::tenureEntry, this, &J.stop)) ++R.rs.fork_refusals;
 }
 // TLA-REGION(NT.tenureLaunch) end
@@ -687,7 +741,7 @@ void NurserySpace::tenureJoin(OldGenSpace& oldgen, int why, MinorGCRecord* rec) 
         gc::GCBackgroundGang* g = R.collector.get();
         bool finish_here = false;
         if (g == nullptr || !g->running()) {
-            finish_here = !J.st.done();       // the launch was refused, or no member is running: as if stopped
+            finish_here = !J.st.done();       // the launch was refused, or a fork, say, stopped the run
         } else if (config_->tenure_help == 0) {
             const uint64_t t0 = nowNs();
             g->join();
@@ -703,13 +757,13 @@ void NurserySpace::tenureJoin(OldGenSpace& oldgen, int why, MinorGCRecord* rec) 
             if (rec) { rec->rg_late = 1; rec->rg_wait_ns += nowNs() - t0; }
             finish_here = !J.st.done();
         }
-        if (!finish_here && !J.st.done()) finish_here = true;   // stopped by a fork hook
+        if (!finish_here && !J.st.done()) finish_here = true;   // something else stopped it, say a fork
         if (finish_here) {
             const uint64_t t0 = nowNs();
             unsigned hn = config_->tenure_help_threads == 0 ? oldgen.minorThreads()
                                                            : config_->tenure_help_threads;
             // Unless help threads are configured, a tenuring extent below `minor_parallel_min_bytes` is finished by
-            // the exact engine: waking the gang costs more than the work.
+            // the exact engine, so that a small one does not wake the gang.
             if (config_->tenure_help_threads == 0 && J.x >= 0 &&
                 R.x[J.x].obj_bytes < config_->minor_parallel_min_bytes) {
                 hn = 1;
@@ -760,8 +814,8 @@ void NurserySpace::mergeJob(OldGenSpace& oldgen, bool heal, MinorGCRecord* rec) 
     p1::recordPromoted(&oldgen, J.promoted_log);
 #endif
 #if ECO_HEAP_VALIDATE
-    // TV3 / TV4: no BUSY entry of this generation is left, and the objects with an FWD entry match the job's
-    // tenured count and bytes.
+    // No BUSY entry of this generation may be left, and the objects with an FWD entry must match the job's tenured
+    // count and bytes.
     if (heal) {
         uint64_t fwd = 0, bytes = 0;
         for (char* p = J.base; p < J.surv_top;) {
@@ -782,8 +836,8 @@ void NurserySpace::mergeJob(OldGenSpace& oldgen, bool heal, MinorGCRecord* rec) 
         }
     }
 #endif
-    // Each promoted large header takes over its body. Two headers may share a body, so the body-index check is
-    // made only at a body's first appearance.
+    // Each promoted large header takes its body with it into the old generation. Two headers may share a body, and
+    // whether a body is still indexed is checked only the first time it appears.
     std::vector<void*> transferred;
     for (const HPointer& b : J.lb_promoted) {
         void* body = Allocator::fromPointerRaw(b);
@@ -797,8 +851,10 @@ void NurserySpace::mergeJob(OldGenSpace& oldgen, bool heal, MinorGCRecord* rec) 
     }
     R.rs.lb_promoted += J.lb_promoted.size();
     if (rec) rec->rg_lb_promoted = J.lb_promoted.size();
-    // The hand-over YLOS objects the job reached are promoted in place, with their slots into the tenuring extent
-    // rewritten to the copies. Those it did not reach are only counted here.
+    // The hand-over YLOS objects that the pause or the job reached are promoted in place, with their slots into the
+    // tenuring extent rewritten to the copies. The others are only counted here, not freed.
+    //
+    // `resolveT` gives the copy of `t`, a tenuring object, and aborts if the job did not copy it.
     auto resolveT = [&](void* t) -> char* {
         char* d = tw::lookup(J.shadow + (static_cast<size_t>(static_cast<char*>(t) - J.base) >> J.shadow_shift), J.gen);
         if (d == nullptr) tenureFatal("TV1: resolve found no forwarding at the merge", t, nullptr, J.gen);
@@ -831,7 +887,8 @@ void NurserySpace::mergeJob(OldGenSpace& oldgen, bool heal, MinorGCRecord* rec) 
     p1::recordPromoted(&oldgen, ylos_prom_log);
 #endif
     // The heal: every heal slot that still points into the tenuring extent is rewritten to the copy. A slot
-    // pointing elsewhere is skipped (it aborts in validate builds on the serial path).
+    // pointing elsewhere is skipped, except that the serial path aborts for one in validate builds. `healed` counts
+    // the slots rewritten on the serial path, but is the length of the whole list on the parallel one.
     uint64_t healed = 0;
     const unsigned heal_n = std::min<unsigned>(oldgen.minorThreads(), OldGenSpace::kMaxMinorWorkers);
     if (heal && heal_n > 1 && st.heal.size() > config_->heal_parallel_min && !test_heal_skip_one_) {
@@ -878,7 +935,7 @@ void NurserySpace::mergeJob(OldGenSpace& oldgen, bool heal, MinorGCRecord* rec) 
 #endif
                 continue;
             }
-            if (skip_one) { skip_one = false; continue; }   // negative control
+            if (skip_one) { skip_one = false; continue; }   // a test control: leaves one slot unhealed
             hp = retarget(hp, resolveT(c));
             ++healed;
         }
@@ -887,7 +944,7 @@ void NurserySpace::mergeJob(OldGenSpace& oldgen, bool heal, MinorGCRecord* rec) 
         if (rec) { rec->rg_heal_ns = dh; rec->rg_heal_slots = st.heal.size(); }
     }
 #if ECO_HEAP_VALIDATE
-    // TV6 (merge): no promoted object has a young child.
+    // No object the job copied may have a young child.
     if (heal) {
         auto young = [&](void* c) {
             return R.contains(c) || oldgen.isYoungLarge(c);
@@ -902,8 +959,8 @@ void NurserySpace::mergeJob(OldGenSpace& oldgen, bool heal, MinorGCRecord* rec) 
     }
 #endif
     // The zap: memory in the ageing extents that the mark did not reach is dead, and becomes filler objects so
-    // that nothing walking the extents reads slots that may point to freed objects. It runs after the census
-    // check and the heal.
+    // that nothing walking the extents reads slots that may point to freed objects. It must come after the census
+    // check in `tenureJoin`, which reads the survivors, and it comes after the heal.
     if (heal && !st.zap.empty()) {
         const uint64_t tz = nowNs();
         if (!test_skip_zap_) {
@@ -913,9 +970,9 @@ void NurserySpace::mergeJob(OldGenSpace& oldgen, bool heal, MinorGCRecord* rec) 
         R.rs.zap_ns += dz;
         if (rec) rec->rg_zap_ns = dz;
     }
-    // An ageing-generation YLOS object the mark did not reach is dead but stays in the YLOS index, where the
-    // old generation's snapshot of young large objects still walks it. Its slots may name objects freed before
-    // it is, so each pointer slot is set to the Empty constant.
+    // An ageing-generation YLOS object the mark did not reach is dead but stays in the large-object index, from which
+    // the old generation takes its snapshot of young large objects when a mark cycle starts. Its slots may name
+    // objects freed before it is, so each slot that points to an object is set to the Empty constant.
     if (heal && !test_skip_zap_ && !st.age_ylos.empty()) {
         const uint64_t tz = nowNs();
         HPointer nil{};
@@ -936,7 +993,8 @@ void NurserySpace::mergeJob(OldGenSpace& oldgen, bool heal, MinorGCRecord* rec) 
         R.rs.zap_ns += dz;
         if (rec) rec->rg_zap_ns += dz;
     }
-    // Stats. The tenured objects are reported as this minor's promoted ones, one minor after they were handed over.
+    // Statistics, and `last_minor_promoted_`, which paces later work. If `rec` is given, the tenured objects are
+    // entered in it as promoted, though an earlier minor handed them over.
 #if ENABLE_GC_STATS
     stats.mergeCopyCounts(J.copies);
 #endif
@@ -995,6 +1053,7 @@ void NurserySpace::mergeJob(OldGenSpace& oldgen, bool heal, MinorGCRecord* rec) 
 void NurserySpace::syncRegionStats() {
 #if ENABLE_GC_STATS
     RegionState& R = *rg_;
+    // `util_ppm` is kept only in `stats`, so it is carried across the overwrite.
     std::vector<uint32_t> u = std::move(stats.rg.util_ppm);
     stats.rg = R.rs;
     stats.rg.util_ppm = std::move(u);
@@ -1029,35 +1088,39 @@ void NurserySpace::tenureTeardown(OldGenSpace& oldgen) {
 }
 // TLA-REGION(NT.tenureTeardown) end
 
-// The two parallel engines. Both run `markwork::runMarkerLoop` over `TenureParEnv`; they differ only in how a copy
-// is allocated.
+// The two parallel engines. Both run `markwork::runMarkerLoop` over `TenureParEnv`. Its two ways to allocate a copy
+// are what tells them apart there: the promotion context for the pause-only engine, the grant for the concurrent one.
 namespace {
-// The entry kind of a copy whose slots are still to be followed.
+/// The entry kind of a copy whose slots are still to be followed.
 constexpr uint32_t kEntScan = 0;
-// The entry kind of a tenuring object to copy: a start, or the target of a heal slot.
+/// The entry kind of a tenuring object to copy: a start, or the target of a heal slot.
 constexpr uint32_t kEntTenure = 2;
-// The entry kind of a hand-over YLOS object whose slots are to be followed without being written.
+/// The entry kind of a hand-over YLOS object whose slots are to be followed without being written.
 constexpr uint32_t kEntYlos = 3;
 }  // namespace
 
 // TLA-REGION(NT.TenureParEnv) begin
-// The `Env` of `markwork::runMarkerLoop` for the parallel tenure engines, over the worker slots `ws[0, n)`.
-//
-// The functions the marker loop requires are as `runMarkerLoop` describes. Objects are claimed through the
-// shadow, so each is copied once whichever worker reaches it first. Each worker counts its copies in its own slot,
-// for `tenureParCollect`. Everything the Env refers to must outlive the run.
+/// The `Env` of `markwork::runMarkerLoop` for the parallel tenure engines, over the worker slots `ws[0, n)`.
+///
+/// Objects are claimed through the shadow, so each is copied once whichever worker reaches it first. Each worker
+/// counts its copies in its own slot, for `tenureParCollect`. Everything the Env refers to must outlive the run.
 struct NurserySpace::TenureParEnv {
+    /// Selects the marker loop with stealing and the termination protocol.
     static constexpr bool kParallel = true;
     NurserySpace& ns;
     TenureJob& J;
     OldGenSpace& og;
-    OldGenSpace::PromoCtx* ctx;                   // The pause engine's promotion context; else null.
-    OldGenSpace::TenureMemberCursor* mcs;         // The concurrent engine's grant cursors, one per slot.
-    std::unique_ptr<MinorWorker>* ws;             // The worker slots.
-    unsigned n;                                   // The number of slots, all of which may be stolen from.
+    OldGenSpace::PromoCtx* ctx;                   ///< The pause-only engine's promotion context; else null.
+    OldGenSpace::TenureMemberCursor* mcs;         ///< The concurrent engine's grant cursors, one per slot; else null.
+    std::unique_ptr<MinorWorker>* ws;             ///< The worker slots.
+    unsigned n;                                   ///< The number of slots, all of which may be stolen from.
 
+    /// Returns worker slot `i`, valid as long as the slot is.
     MinorWorker& W(unsigned i) { return *ws[i]; }
+    /// Returns the marker counters of slot `i`, valid as long as the slot is.
     mk::MarkerCounters& counters(unsigned i) { return W(i).ctr; }
+    /// Takes the newest private entry of slot `i`, or else the newest in its deque, if there is one. Every 64th private
+    /// entry taken may share half of those left.
     uint64_t takeOwn(unsigned i) {
         MinorWorker& w = W(i);
         if (w.stack.size() != w.head) {
@@ -1069,26 +1132,36 @@ struct NurserySpace::TenureParEnv {
         }
         return w.deque.take();
     }
+    /// Tries to steal an entry from the deque of slot `v`.
     uint64_t stealFrom(unsigned v) { return W(v).deque.steal(); }
+    /// Returns whether any slot's deque looks non-empty. It does not see private entries, which a worker publishes
+    /// before it goes idle.
     bool anyWork() {
         for (unsigned i = 0; i < n; ++i) if (!W(i).deque.emptyApprox()) return true;
         return false;
     }
+    /// Does nothing: entries are not prefetched.
     void prefetch(uint64_t) {}
+    /// Moves the private entries of slot `self` to its deque.
     void publishAll(unsigned self) { ns.publishAllP(W(self)); }
 
-    // Returns whether `p` is in the tenuring extent's survivor part.
+    /// Returns whether `p` is in the tenuring extent's survivor part.
     bool inT(const void* p) const {
         const char* q = static_cast<const char*>(p);
         return q >= J.base && q < J.surv_top;
     }
-    // Returns the shadow entry of `obj`, an object of the tenuring extent.
+    /// Returns the shadow entry of `obj`, which must be in the tenuring extent; that is not checked. The entry stays at
+    /// this address for as long as the nursery's region state lives.
     uint64_t* sw(const void* obj) const {
         return J.shadow + (static_cast<size_t>(static_cast<const char*>(obj) - J.base) >> J.shadow_shift);
     }
-    // Returns the copy of `obj`, a tenuring object, making it if no other worker has: claims the shadow entry,
-    // copies, and publishes the copy's address. Waits while another worker holds the claim. A new copy with
-    // children is queued for scanning if `push`. Aborts if the old generation cannot allocate the copy.
+    /// Returns the copy of `obj`, a tenuring object, making it if there is none yet: claims the shadow entry, copies,
+    /// and publishes the copy's address. Waits while another worker holds the claim. Aborts if the old generation
+    /// cannot allocate the copy. The pointer is valid as long as the copy is.
+    ///
+    /// A new copy that may have children is queued for scanning if `push`. Without `push`, its slots still refer to
+    /// the original's children, and the caller must see to them. If the copy already existed, nothing is queued here:
+    /// its slots are the business of whatever made it.
     char* tenure(MinorWorker& w, void* obj, bool push) {
         uint64_t* s = sw(obj);
         uint64_t e = tw::ref(s).load(std::memory_order_acquire);
@@ -1127,8 +1200,8 @@ struct NurserySpace::TenureParEnv {
         if (push && nurseryTagHasChildren(h->tag)) ns.pushGreyP(w, mk::objEntry(dst, kEntScan));
         return dst;
     }
-    // Marks `t` reached if it is a hand-over YLOS object not reached before, and then queues it for a read-only
-    // scan.
+    /// Marks `t` reached if it is a hand-over YLOS object not reached before, and then queues it for a read-only
+    /// scan. Does nothing for any other address.
     void reachYlos(MinorWorker& w, const void* t) {
         const long k = tw::ylosFind(J.st.ylos, t);
         if (k < 0) return;
@@ -1137,8 +1210,8 @@ struct NurserySpace::TenureParEnv {
         ++w.ylos_scans;
         ns.pushGreyP(w, mk::objEntry(J.st.ylos[static_cast<size_t>(k)].obj, kEntYlos));
     }
-    // Handles slot `hp` of `parent`, a copy: a reference into the tenuring extent is rewritten to the target's
-    // copy, and a hand-over YLOS target is reached. Aborts for a target elsewhere in the nursery's extent slots.
+    /// Handles slot `hp` of `parent`, a copy: a reference into the tenuring extent is rewritten to the target's
+    /// copy, and a hand-over YLOS target is reached. Aborts for a target elsewhere in the nursery's extent slots.
     void childOfCopy(MinorWorker& w, void* parent, HPointer& hp) {
         if (hp.ptr_ind != 0 || hp.ptr == 0) return;
         void* t = Allocator::fromPointerRaw(hp);
@@ -1148,11 +1221,11 @@ struct NurserySpace::TenureParEnv {
         if (q >= J.slot_lo && q < J.slot_hi)
             tenureFatal("TV6: a promoted object has a young child outside the tenuring extent", parent, t);
     }
-    // Copies the tail chain of the copied cons cell `prev`, up to `tw::kSpineRun` cells, rewriting each tail to
-    // its copy, and then handles the heads of the cells copied.
-    //
-    // The run ends at a tail that is not a tenuring cons cell, at a cell already claimed by any worker, or at the
-    // limit. At the limit the last copied cell is queued for scanning, and its head is left to that scan.
+    /// Copies the tail chain of the copied cons cell `prev`, up to `tw::kSpineRun` cells, rewriting each tail to
+    /// its copy, and then handles the heads of the cells copied. The head of `prev` is left to the caller.
+    ///
+    /// The run ends at a tail that is not a tenuring cons cell, at a cell found already copied or being copied, or at
+    /// the limit. At the limit the last copied cell is queued for scanning, and its head is left to that scan.
     void spineRun(MinorWorker& w, Cons* prev) {
         Cons* run[tw::kSpineRun];
         size_t k = 0;
@@ -1168,12 +1241,15 @@ struct NurserySpace::TenureParEnv {
                 truncated = true;
                 break;
             }
-            // A cell someone else already forwarded (or is copying) ends the run.
+            // A cell that is already copied, or that another worker is copying, ends the run. Its slots do not depend
+            // on this run.
             const uint64_t e = tw::ref(sw(t)).load(std::memory_order_acquire);
             if (tw::genOf(e) == (J.gen & tw::kGenMask) && tw::stateOf(e) != 0) {
                 tail = retarget(tail, tenure(w, t, true));
                 break;
             }
+            // If another worker claims `t` after that check, `d` is its copy, and the run goes on through it. Both
+            // may then handle the same slots, and they write the same words.
             Cons* d = reinterpret_cast<Cons*>(tenure(w, t, false));
             tail = retarget(tail, d);
             run[k++] = d;
@@ -1185,12 +1261,14 @@ struct NurserySpace::TenureParEnv {
             if (Elm::tupleFieldKind(c->header.unboxed, 0) == 0) childOfCopy(w, c, c->head.p);
         }
     }
+    /// Handles entry `e` for slot `self`: copies a tenuring object, follows the slots of a hand-over YLOS object
+    /// without writing them, or handles each child slot of a copy. The tail of a list cell is followed as a spine run.
     void scan(unsigned self, uint64_t e) {
         MinorWorker& w = W(self);
         void* obj = mk::entryAddr(e);
         const uint32_t kind = mk::entryField(e);
         if (kind == kEntTenure) { (void)tenure(w, obj, true); return; }
-        if (kind == kEntYlos) {   // read-only
+        if (kind == kEntYlos) {   // the merge rewrites these slots
             forEachChildSlot(obj, [&](HPointer& hp) {
                 if (hp.ptr_ind != 0 || hp.ptr == 0) return;
                 void* t = Allocator::fromPointerRaw(hp);
@@ -1213,6 +1291,8 @@ struct NurserySpace::TenureParEnv {
 // TLA-REGION(NT.TenureParEnv) end
 
 namespace {
+/// What `tenureParEntry` is given: the run's `TenureParEnv`, as an untyped pointer, and its control. It owns neither,
+/// and both must outlive the run.
 struct TenureParArgs {
     void* env;
     mk::SliceControl* ctl;
@@ -1233,8 +1313,8 @@ void NurserySpace::tenureParSetup(std::unique_ptr<MinorWorker>* ws, unsigned n) 
     }
 }
 
-// The deques are filled before any worker runs; starting the run publishes them to the workers. Pending heal slots
-// contribute their targets in the tenuring extent, and pending YLOS objects are queued for a read-only scan.
+// Pending heal slots contribute their targets in the tenuring extent, and pending YLOS objects are queued for a
+// read-only scan. A start that the test control `test_skip_start_every` picks is dropped.
 // TLA-REGION(NT.tenureParDistribute) begin
 void NurserySpace::tenureParDistribute(std::unique_ptr<MinorWorker>* ws, unsigned n) {
     TenureJob& J = rg_->job;
@@ -1339,7 +1419,7 @@ void NurserySpace::runJobParallel(OldGenSpace& oldgen, unsigned n) {
 
 // The concurrent engine. The job's inputs are dealt into the B members' slots in the hand-over pause, and the
 // members run the marker loop over those slots, allocating from the shared grant. A stop leaves the unscanned
-// work in the deques, and `tenureConcFinish` drains it in the next pause.
+// work in the deques, and `tenureConcFinish` drains it when the job is joined or torn down.
 // TLA-REGION(NT.tenureConcEntry) begin
 void NurserySpace::tenureConcEntry(void* ctx, unsigned member) {
     NurserySpace* ns = static_cast<NurserySpace*>(ctx);
@@ -1368,8 +1448,8 @@ void NurserySpace::tenureConcLaunch(OldGenSpace& oldgen, unsigned B) {
     tenure_ctl_ = std::make_unique<mk::SliceControl>(mk::kDrainBudget, B, jitter, B);
     J.state = TenureJob::State::Running;
     J.conc_parallel = true;
-    // If a fork's prepare handler refuses the launch, no member runs and `tenureJoin` finishes the job in the
-    // pause through `tenureConcFinish`.
+    // If a fork's prepare handler refuses the launch, no member runs, and `tenureJoin` or `tenureTeardown` finishes
+    // the job through `tenureConcFinish`.
     if (!R.collector->launch(&NurserySpace::tenureConcEntry, this, &tenure_ctl_->stop)) ++R.rs.fork_refusals;
 }
 // TLA-REGION(NT.tenureConcLaunch) end

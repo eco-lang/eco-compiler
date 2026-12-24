@@ -3,10 +3,8 @@
 
 #include "../TestSuite.hpp"
 
-// elm-explorations/markdown's kernel (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md): the parse to a
-// plain C++ tree (elm-explorations-kernel/src/markdown/MarkdownTree.cpp, md4c), one case per row of the plan's
-// M2 table, marked's smartypants rules, and the heap copy (MarkdownExports.cpp) under collections, printed by
-// HtmlWriter.
+/// Adds the tests of elm-explorations/markdown's native kernel to `suite`: the parse of markdown to a C++ tree, and the
+/// copy of that tree to the Elm heap as virtual-dom nodes.
 void registerMarkdownTreeTests(Testing::TestSuite& suite);
 
 #endif  // MARKDOWN_TREE_TEST_HPP

@@ -1,3 +1,32 @@
+// These tests exist because an old generation could keep every block it ever used, give back so many that it falls
+// below its minimum size, or fail to reuse what it freed, and a program would still compute the right results.
+//
+// The figure they watch is `Allocator::getOldGenCommittedBytes`. Despite its name it is the bytes of blocks in use
+// (acquired and not yet released), not the memory committed. The *floor* is the size below which a major collection
+// does not take the old generation: the larger of `initial_old_gen_size` and `alloc_buffer_size`.
+//
+// Fixture: `capacityHeapConfig` gives a small heap of 64 KiB blocks whose floor is four blocks. Most tests fill it with
+// byte buffers of `LARGE_PAYLOAD` bytes. Each is a large object, placed directly in the old generation, and fills one
+// block that the old generation has set aside for large objects (a large-object block).
+//
+// What the tests establish:
+// - `testCapacityShrinksAfterMajorGC`: once 12 large objects are dead, two major collections lower the bytes in use,
+//   but not below the floor.
+// - `testLargeBlockReuseSameAddress`: a new large object gets the address of a dead one of the same size.
+// - `testEmptyPageConvertedToLarge`: a large byte buffer goes in a large-object block, and allocating it leaves the
+//   bytes in use unchanged if some block was empty.
+// - `testShrinkHysteresisGuard`: the bytes in use do not grow when a quarter of 16 large objects die.
+// - `testShrinkHonorsFloor` and `testUnassignedBlocksShrink`: the bytes in use stay at or above the floor after two
+//   major collections, of dead large objects and of dead small ones. The second also checks that they do not grow.
+// - `testDecommitFlagPathExercised`: the floor holds, and a large object can be allocated afterwards, with
+//   `decommit_on_oldgen_release` off and on.
+// - `testReusedExtentTailIsReleased`: the `Allocator` splits a released extent that is larger than a request, and
+//   counts exactly the bytes handed out.
+//
+// Among what is not tested: which of the old generation's ways of giving blocks back released them, whether a
+// collection holds back near the target utilization, whether the pages of a released block are really discarded, and
+// the contents of any object after a collection.
+
 #include "OldGenCapacityTest.hpp"
 
 #include <cstring>
@@ -13,24 +42,20 @@ using namespace Elm;
 
 namespace {
 
-// HeapConfig tailored to the capacity tests:
-//   - alloc_buffer_size = large_object_threshold = 64 KiB. Pinned-large
-//     allocations of exactly 64 KiB pass the `>= alloc_buffer_size` gate in
-//     `OldGenSpace::allocate`, hitting `allocateLargeBlock` (and thus the
-//     `allocateFromEmptyRegularBlocks` reuse path).
-//   - initial_old_gen_size = 256 KiB (4 pages) so the floor check is
-//     meaningful without the test itself becoming the floor.
-//   - target = 0.50, initiating = 0.75 (defaults).
+/// Builds the configuration of these tests: a 64 MiB heap with 64 KiB blocks, a nursery that cannot grow and whose
+/// `nursery_block_count` is 8, and an old generation that starts with, and does not shrink below, four blocks.
+///
+/// An object of `alloc_buffer_size` bytes also reaches `large_object_threshold`, so a buffer that fills a block is a
+/// large object.
 HeapConfig capacityHeapConfig() {
     HeapConfig cfg;
     cfg.alloc_buffer_size       = 64 * 1024;
-    cfg.nursery_block_count     = 8;                // 512 KiB nursery.
-    // plans/region-nursery-everywhere.md Phase 3: a fixed nursery, so the region
-    // layout's heap slot (extents x the max nursery side) fits this small heap.
-    // HEAP_087: 256 KiB per side is the first block multiple of at least three
-    // of the 65,528-byte reserve a 64 KiB threshold implies.
+    cfg.nursery_block_count     = 8;
+    // Fixed at the initial size: with the default growth limit the extents of one region nursery would not fit in the
+    // half of this small heap that nurseries get. The size itself must leave each side (half the blocks) at least three
+    // times the largest object below `large_object_threshold`, or `validate` throws.
     cfg.nursery_max_block_count = 8;
-    cfg.initial_old_gen_size    = 256 * 1024;       // 4 pages committed at init.
+    cfg.initial_old_gen_size    = 256 * 1024;
     cfg.max_heap_size           = 64ULL * 1024 * 1024;
     cfg.large_object_threshold  = 64 * 1024;
     cfg.major_gc_initiating_occupancy = 0.75f;
@@ -40,31 +65,25 @@ HeapConfig capacityHeapConfig() {
     return cfg;
 }
 
-// Bytes of payload that produce a single allocation whose 8-aligned size
-// exactly matches `alloc_buffer_size`. Picking the boundary value forces the
-// `allocateLargeBlock` path (size >= alloc_buffer_size) and makes the
-// resulting block exactly one page wide so the reuse-from-empty-page path
-// can match a dead size-class page.
+/// The payload, in bytes, of a `ByteBuffer` whose total size is exactly one block of `capacityHeapConfig`. It is the
+/// largest that still shares the large-object blocks' allocator; a bigger object would get a block of its own.
 constexpr size_t LARGE_PAYLOAD = 64 * 1024 - sizeof(Header);
 
-// Allocates a large pinned ByteBuffer of `bytes` payload and returns the
-// HPointer wrap of the resulting object.
-//
-// Note: `Allocator::allocate` invokes `initHeaderForTag` which writes
-// `hdr->size = total_aligned_size` for the default branch (Tag_ByteBuffer
-// falls through). The runtime helpers (`alloc::allocByteBuffer`) re-set
-// `hdr->size = payload_bytes` afterwards so `getObjectSize` returns the
-// right answer; we replicate that here.
+/// Allocates a `ByteBuffer` of `payload_bytes` bytes, each 0xAB, and returns its heap word, which is not rooted.
+///
+/// A large allocation that cannot be served ends the process, so for one the null check cannot fail.
 HPointer allocLargeByteBuffer(Allocator& alloc, size_t payload_bytes) {
     void* obj = alloc.allocate(sizeof(ByteBuffer) + payload_bytes, Tag_ByteBuffer);
     TEST_ASSERT(obj != nullptr);
     ByteBuffer* buf = static_cast<ByteBuffer*>(obj);
+    // `Allocator::allocate` leaves the total size here for this tag, where a `ByteBuffer` keeps its length.
     buf->header.size = static_cast<u32>(payload_bytes);
     std::memset(buf->bytes, 0xAB, payload_bytes);
     return AllocatorTestAccess::toPointer(obj);
 }
 
-// Counts fully-free regular pages in the thread's old-gen.
+/// Returns how many of the old generation's blocks are swept and have no live bytes, leaving out blocks that hold a
+/// single large object of their own. Empty large-object blocks are counted; pages not yet made into blocks are not.
 size_t countFullyFreePages(const OldGenSpace& og) {
     size_t n = 0;
     const auto& meta = OldGenSpaceTestAccess::getBufferMeta(og);
@@ -80,17 +99,14 @@ size_t countFullyFreePages(const OldGenSpace& og) {
 
 }  // namespace
 
-// ----------------------------------------------------------------------------
-// 1. Capacity shrinks after major GC.
-// ----------------------------------------------------------------------------
-
+/// Checks that the bytes in use fall after 12 large objects die, that they stay at or above the floor, and that another
+/// large object can then be allocated.
 Testing::TestCase testCapacityShrinksAfterMajorGC(
     "Old-gen committed shrinks after major GC reclaims most live data", []() {
     auto cfg = capacityHeapConfig();
     auto& alloc = initAllocator(cfg);
 
-    // Allocate enough large pinned objects to push committed well past the
-    // initial size so a shrink has measurable headroom.
+    // Eight blocks more than the heap starts with, so there is something to give back.
     std::vector<HPointer> roots;
     for (int i = 0; i < 12; ++i) {
         roots.push_back(allocLargeByteBuffer(alloc, LARGE_PAYLOAD));
@@ -100,8 +116,6 @@ Testing::TestCase testCapacityShrinksAfterMajorGC(
     const size_t committed_after_alloc = alloc.getOldGenCommittedBytes();
     TEST_ASSERT(committed_after_alloc >= cfg.initial_old_gen_size);
 
-    // Drop every root and run two majorGCs (the first sweeps & shrinks; the
-    // second is a no-op shrink-wise but ensures the state is stable).
     for (auto& r : roots) alloc.getRootSet().removeRoot(&r);
     roots.clear();
 
@@ -111,62 +125,50 @@ Testing::TestCase testCapacityShrinksAfterMajorGC(
     const size_t committed_after_gc = alloc.getOldGenCommittedBytes();
     TEST_ASSERT(committed_after_gc < committed_after_alloc);
 
-    // Floor: must be at least max(initial_old_gen_size, alloc_buffer_size).
     const size_t min_heap = std::max(cfg.initial_old_gen_size, cfg.alloc_buffer_size);
     TEST_ASSERT(committed_after_gc >= min_heap);
 
-    // Allocate one more large object — must succeed without abort.
+    // A large allocation that cannot be served ends the process, so getting past this call is the check. The assertion
+    // below holds for any address.
     HPointer extra = allocLargeByteBuffer(alloc, LARGE_PAYLOAD);
     alloc.getRootSet().addRoot(&extra);
     TEST_ASSERT(extra.ptr_ind == 0 || extra.ptr != 0);
     alloc.getRootSet().removeRoot(&extra);
 });
 
-// ----------------------------------------------------------------------------
-// 2. Large-block reuse — same address.
-// ----------------------------------------------------------------------------
-
+/// Checks that a large object allocated after another of the same size has died gets the dead one's address.
+///
+/// The block is reused inside the old generation. It is not released to the `Allocator` in between.
 Testing::TestCase testLargeBlockReuseSameAddress(
     "Released large block is reused at the same address by the next allocation", []() {
     auto cfg = capacityHeapConfig();
-    // Disable decommit so reuse via free_large_blocks_ is not racing with
-    // any address-space games.
     cfg.decommit_on_oldgen_release = false;
     auto& alloc = initAllocator(cfg);
 
-    // Fill the initial pages so the large block must come from a fresh
-    // acquireOldGenBlock (deterministic address relative to the bump cursor).
+    // `pad` stays live and fills a block of its own, so the block of `first` is the only empty large-object block.
     HPointer pad = allocLargeByteBuffer(alloc, LARGE_PAYLOAD);
     alloc.getRootSet().addRoot(&pad);
 
     HPointer first = allocLargeByteBuffer(alloc, LARGE_PAYLOAD);
     void* first_addr = AllocatorTestAccess::fromPointer(first);
 
-    // Drop only `first` so the large block backing it dies but `pad` stays live
-    // (keeps the heap above min_heap so shrink does not clobber the reuse path).
-    alloc.majorGC();  // No-op: nothing has died yet.
-
-    // Now drop `first` and run a major GC; the dead large block should land
-    // on free_large_blocks_. (`first` was never rooted, so it's already
-    // eligible for collection.)
+    // `first` was never rooted, so the first of these already frees it.
+    alloc.majorGC();
     alloc.majorGC();
 
     HPointer second = allocLargeByteBuffer(alloc, LARGE_PAYLOAD);
     void* second_addr = AllocatorTestAccess::fromPointer(second);
 
-    // The two large blocks share the same backing virtual address.
     TEST_ASSERT(first_addr == second_addr);
 
     alloc.getRootSet().removeRoot(&pad);
 });
 
-// ----------------------------------------------------------------------------
-// 3. Empty-page conversion to large.
-// ----------------------------------------------------------------------------
-
-// plans/large-object-space.md D2: a large allocation takes an LOS block (from
-// the committed bag, else a fresh page); the empty-block flip is left to a
-// huge-tier promotion. Committed must not grow while free pages exist.
+/// Checks that a large byte buffer is placed in a large-object block, and that allocating it leaves the bytes in use
+/// unchanged when `countFullyFreePages` finds an empty block. If it finds none, the bytes in use are not checked.
+///
+/// Despite the test's name, no empty block is converted: a new large-object block is made from a page the old
+/// generation holds but has not made into a block, or from one acquired from the `Allocator` if it holds none.
 Testing::TestCase testEmptyPageConvertedToLarge(
     "Large allocations take an LOS block without growing committed while pages are free", []() {
     auto cfg = capacityHeapConfig();
@@ -175,8 +177,7 @@ Testing::TestCase testEmptyPageConvertedToLarge(
     auto* heap = AllocatorTestAccess::getThreadHeap(alloc);
     auto& og = heap->getOldGen();
 
-    // Use small allocations to materialize regular size-class pages, then
-    // drop the roots so those pages become fully-free after sweep.
+    // Boxed Ints are promoted into ordinary blocks and then dropped, so the major collection finds those empty.
     std::vector<i64> values(64);
     for (size_t i = 0; i < values.size(); ++i) values[i] = static_cast<i64>(i);
     auto rooted = createRootedIntsWithValues(alloc, values);
@@ -186,10 +187,6 @@ Testing::TestCase testEmptyPageConvertedToLarge(
 
     alloc.majorGC();
 
-    // We need at least one fully-free regular page for the reuse path to fire.
-    // (If the initial allocations didn't trigger a small page, the test
-    // falls through and the assertion below verifies no crash; reuse is
-    // optional in that case.)
     const size_t free_pages_before = countFullyFreePages(og);
 
     const size_t committed_before = alloc.getOldGenCommittedBytes();
@@ -199,44 +196,39 @@ Testing::TestCase testEmptyPageConvertedToLarge(
 
     TEST_ASSERT(og.isLosBlock(OldGenSpaceTestAccess::blockIdFor(og, AllocatorTestAccess::fromPointer(big))));
     if (free_pages_before > 0) {
-        // Reuse should have happened: committed counter unchanged.
         TEST_ASSERT(committed_after == committed_before);
     }
 
     alloc.getRootSet().removeRoot(&big);
 });
 
-// ----------------------------------------------------------------------------
-// 4. Hysteresis: shrink does NOT fire when utilization is just under target.
-// ----------------------------------------------------------------------------
-
+/// Checks that the bytes in use do not grow over a major collection that finds a quarter of 16 large objects dead.
+///
+/// It does not check what the test's name says. The assertion accepts any decrease, and the collection may release
+/// empty large-object blocks whatever the utilization.
 Testing::TestCase testShrinkHysteresisGuard(
     "Shrink does not fire inside the hysteresis band (occupancy ~ target)", []() {
     auto cfg = capacityHeapConfig();
     auto& alloc = initAllocator(cfg);
 
-    // Allocate enough pinned objects to push committed well above initial,
-    // then keep them rooted so live remains a substantial fraction.
     std::vector<HPointer> roots;
     for (int i = 0; i < 16; ++i) {
         roots.push_back(allocLargeByteBuffer(alloc, LARGE_PAYLOAD));
     }
     for (auto& r : roots) alloc.getRootSet().addRoot(&r);
 
+    // Everything is live and fills the old generation, so this collection grows it. The figure read below, which the
+    // final assertion uses as its limit, includes that growth.
     alloc.majorGC();
 
     const size_t committed_high_live = alloc.getOldGenCommittedBytes();
 
-    // Drop only 25% of roots — live falls below target (0.5) but stays above
-    // the hysteresis band (target * 0.8 = 0.4) for the bulk allocations.
     for (size_t i = 0; i < roots.size() / 4; ++i) {
         alloc.getRootSet().removeRoot(&roots[i]);
     }
 
     alloc.majorGC();
 
-    // Either no shrink or a very small one (released blocks should be at
-    // most the dropped fraction).
     const size_t committed_after = alloc.getOldGenCommittedBytes();
     TEST_ASSERT(committed_after <= committed_high_live);
 
@@ -245,10 +237,8 @@ Testing::TestCase testShrinkHysteresisGuard(
     }
 });
 
-// ----------------------------------------------------------------------------
-// 5. Floor honored: shrink stops at min_heap.
-// ----------------------------------------------------------------------------
-
+/// Checks that the bytes in use are at or above the floor after 12 large objects die. It does not check that they fell;
+/// `testCapacityShrinksAfterMajorGC` does.
 Testing::TestCase testShrinkHonorsFloor(
     "Shrink never drops committed below max(initial_old_gen_size, alloc_buffer_size)", []() {
     auto cfg = capacityHeapConfig();
@@ -271,17 +261,16 @@ Testing::TestCase testShrinkHonorsFloor(
     TEST_ASSERT(committed >= min_heap);
 });
 
-// ----------------------------------------------------------------------------
-// 6. unassigned_blocks_ shrink.
-// ----------------------------------------------------------------------------
-
+/// Checks that two major collections of a heap holding only a few dead Ints neither raise the bytes in use nor take
+/// them below the floor.
+///
+/// The heap starts at its floor, with its four blocks' worth of pages not yet made into blocks, so there may be nothing
+/// to release, and the test does not check that anything was.
 Testing::TestCase testUnassignedBlocksShrink(
     "Unassigned bag pages stay above the floor across major GCs", []() {
     auto cfg = capacityHeapConfig();
-    // initial_old_gen_size = 128 KiB → 4 pages of 32 KiB sit on the bag.
     auto& alloc = initAllocator(cfg);
 
-    // Modest allocation, then drop. Most of the bag remains unassigned.
     std::vector<i64> values(8);
     for (size_t i = 0; i < values.size(); ++i) values[i] = static_cast<i64>(i);
     auto rooted = createRootedIntsWithValues(alloc, values);
@@ -294,10 +283,6 @@ Testing::TestCase testUnassignedBlocksShrink(
     alloc.majorGC();
     alloc.majorGC();
 
-    // Floor must hold; shrink may or may not have fired (depends on whether
-    // the well-above-desired guard cleared). committed_after must never
-    // exceed committed_before since no new allocations happened, and must
-    // never dip below the floor.
     const size_t committed_after = alloc.getOldGenCommittedBytes();
     TEST_ASSERT(committed_after <= committed_before);
     const size_t min_heap = std::max(cfg.initial_old_gen_size,
@@ -305,10 +290,10 @@ Testing::TestCase testUnassignedBlocksShrink(
     TEST_ASSERT(committed_after >= min_heap);
 });
 
-// ----------------------------------------------------------------------------
-// 7. Decommit flag: code path is exercised both ways without crashing.
-// ----------------------------------------------------------------------------
-
+/// Checks, with `decommit_on_oldgen_release` off and then on, that the bytes in use are at or above the floor after 8
+/// large objects die, and that a large object can be allocated afterwards.
+///
+/// It checks neither that a block was released nor that a released block's pages were discarded.
 Testing::TestCase testDecommitFlagPathExercised(
     "decommit_on_oldgen_release flag exercises both paths cleanly", []() {
     for (bool decommit : {false, true}) {
@@ -327,30 +312,27 @@ Testing::TestCase testDecommitFlagPathExercised(
         alloc.majorGC();
         alloc.majorGC();
 
-        // Both paths should leave committed at or above the floor and below
-        // the post-allocation high-water mark.
         const size_t min_heap = std::max(cfg.initial_old_gen_size,
                                          cfg.alloc_buffer_size);
         TEST_ASSERT(alloc.getOldGenCommittedBytes() >= min_heap);
 
-        // Re-allocate to verify reuse paths still work after decommit.
         HPointer reuse = allocLargeByteBuffer(alloc, LARGE_PAYLOAD);
         alloc.getRootSet().addRoot(&reuse);
         alloc.getRootSet().removeRoot(&reuse);
     }
 });
 
-// ----------------------------------------------------------------------------
-// 8. O7 (plans/large-object-space.md D1): reusing a released extent larger
-//    than the request hands out exactly the request and returns the tail as
-//    its own free extent; in-use bytes match what was handed out.
-// ----------------------------------------------------------------------------
-
+/// Checks that the `Allocator` splits a released extent of four blocks when two are asked for. The request gets the
+/// front of the extent, the other half is listed as a free extent and serves the next request, and the bytes in use
+/// match what is handed out after each acquire and at each point where everything has been released.
+///
+/// It calls the `Allocator` directly, so the old generation does not use these blocks.
 Testing::TestCase testReusedExtentTailIsReleased(
     "O7: a reused larger extent is split; the tail is free and in-use is exact", []() {
     auto cfg = capacityHeapConfig();
     auto& alloc = initAllocator(cfg);
     const size_t page = cfg.alloc_buffer_size;
+    // Returns whether the released extents include one of exactly `n` bytes at `p`.
     auto onList = [&](char* p, size_t n) {
         for (const auto& e : AllocatorTestAccess::freeBlocks(alloc)) {
             if (e.first == p && e.second == n) return true;
@@ -365,13 +347,12 @@ Testing::TestCase testReusedExtentTailIsReleased(
     AllocatorTestAccess::releaseOldGenBlock(alloc, x, 4 * page);
     TEST_ASSERT(alloc.getOldGenCommittedBytes() == u0);
 
-    // Only x's extent is >= 2 pages, so first fit takes it and splits it.
+    // The extent at `x` is the only released one, so the first fit takes it.
     char* y = AllocatorTestAccess::acquireOldGenBlock(alloc, 2 * page);
     TEST_ASSERT(y == x);
     TEST_ASSERT(alloc.getOldGenCommittedBytes() == u0 + 2 * page);
     TEST_ASSERT(onList(x + 2 * page, 2 * page));
 
-    // The tail is reused for the next request of its size.
     char* z = AllocatorTestAccess::acquireOldGenBlock(alloc, 2 * page);
     TEST_ASSERT(z == x + 2 * page);
     TEST_ASSERT(alloc.getOldGenCommittedBytes() == u0 + 4 * page);

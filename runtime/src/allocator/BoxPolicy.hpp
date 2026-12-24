@@ -1,18 +1,23 @@
 //===- BoxPolicy.hpp - The assert that no primitive is ever boxed ----------===//
 //
-// REP_BOX_002 (plans/primitive-boxing-zero.md §7): a program never makes a box of an Int, Float or Char (an
-// `ElmInt`, `ElmFloat` or `ElmChar` heap object). With ECO_FORBID_PRIMITIVE_BOXES at 1, every place that makes one
-// first runs ECO_ASSERT_NO_PRIMITIVE_BOX, which aborts the program with a FATAL naming the type and the stack. At 0
-// the check is compiled out entirely: no load, no branch, no code. The define is independent of NDEBUG, so a release
-// build keeps the check; it is the escape hatch for a case that turns out to need a box (D1, D3).
+// A program must never make a heap object just to hold one Int, Float or Char. This header holds the check that aborts
+// a program that does.
 //
-// The places are the runtime's boxing helpers: `alloc::allocInt`/`allocFloat`/`allocChar` (HeapHelpers.hpp),
-// `eco_alloc_int`/`float`/`char` and their `_fast` and `_slow` forms (RuntimeExports.cpp), and the snapshot store's
-// box (SnapshotStore.cpp). Compiled code reaches the same helpers: a primitive `eco.box` is never allocated inline or
-// in an allocation group (§5).
+// Such an object, an `ElmInt`, `ElmFloat` or `ElmChar`, is called a primitive box. Fields of heap objects and captures
+// of closures can hold these three types as raw bits, with a kind that says how to read them. Bool is not covered: it
+// is an embedded constant and never a heap object.
 //
-// Unit tests create boxes on purpose (a GC test uses an `ElmInt` as a convenient leaf), and link the same runtime,
-// so a test binary sets `eco_primitive_boxes_permitted` before its unit suites run. A program never sets it.
+// The runtime functions that box a raw primitive each run `ECO_ASSERT_NO_PRIMITIVE_BOX`:
+//   - `alloc::allocInt`, `alloc::allocFloat` and `alloc::allocChar`;
+//   - `eco_alloc_int`, `eco_alloc_float` and `eco_alloc_char`, and the `_fast` and `_slow` forms of each;
+//   - `SnapshotStore::box`, for a value of one of the three types.
+// Compiled code calls the `eco_alloc_*` functions for every primitive `eco.box`. It never allocates one inline or in
+// an allocation group, so its boxes are checked too. A new function that boxes a raw primitive must run the
+// check itself. Nothing in the general allocation functions does so.
+//
+// Two switches relax the check. `ECO_FORBID_PRIMITIVE_BOXES` removes it from a build. `eco_primitive_boxes_permitted`
+// turns it off in a running process, for unit tests and hand-written MLIR that box on purpose, for instance to have a
+// simple object without children. The eco driver and the programs it builds leave it false.
 //
 //===----------------------------------------------------------------------===//
 
@@ -21,19 +26,34 @@
 
 #include <cstdint>
 
-// On since 2026-12-08, when every workload boxed nothing (plans/primitive-boxing-zero.md §8). Set 0 to compile the
-// check out, for a case that turns out to need a box.
+/// Whether the check is compiled in: 1 for yes, 0 for no.
+///
+/// It does not depend on `NDEBUG`, so a release build keeps the check. Setting it to 0 is the way out if a program
+/// turns out to need a box. Set it for the whole build: the runtime defines the two symbols below only at 1, and a
+/// box-making function compiled at 0 is not checked.
 #ifndef ECO_FORBID_PRIMITIVE_BOXES
 #define ECO_FORBID_PRIMITIVE_BOXES 1
 #endif
 
 #if ECO_FORBID_PRIMITIVE_BOXES
 extern "C" {
-// Whether boxes may be made: false in a program; a unit-test binary sets it for its unit suites.
+/// Whether this process may make primitive boxes. It starts as false.
+///
+/// Access to it is not synchronised, so change it only while no other thread can make a box, because
+/// making one reads it.
 extern bool eco_primitive_boxes_permitted;
-// Prints a FATAL naming the box's type (`tag`, Tag_Int, Tag_Float or Tag_Char) and the current stack, and aborts.
+/// Reports on stderr that a box of the type `tag` was made, and aborts the process.
+///
+/// `tag` must be `Tag_Int`, `Tag_Float` or `Tag_Char`; any other value is reported as a Char. The report includes the
+/// innermost frames of the current stack, except on Windows.
 [[noreturn]] void eco_primitive_box_forbidden(uint32_t tag);
 }
+/// Aborts through `eco_primitive_box_forbidden(tag)` unless `eco_primitive_boxes_permitted` is set.
+///
+/// A function that makes a primitive box must run this before it returns the box, and pass the box's heap tag. The box
+/// may already be allocated by then. `tag` is evaluated only when the check fails. With
+/// `ECO_FORBID_PRIMITIVE_BOXES` at 0 the macro does nothing and generates no code. Use it as a
+/// statement, not in an expression.
 #define ECO_ASSERT_NO_PRIMITIVE_BOX(tag)                                                       \
     do {                                                                                       \
         if (__builtin_expect(!eco_primitive_boxes_permitted, 0)) eco_primitive_box_forbidden(tag); \

@@ -1,43 +1,53 @@
-// Tier publication under ThreadSanitizer (plans/eco-run-tiering-03-concurrent-publication.md,
-// Step 10, HEAP_105) and hot detection beside it (plans/eco-run-tiering-05-hot-sampler.md,
-// SYS_014). Eleven arms (swap, lazy and profile below), each printing "ok <arm>":
+// The JIT compiles a program in pieces called units, and may compile a busy unit again, at tier 1, while the program is
+// still running its tier-0 code. To do that, several threads share memory: slots, pages of code, stack maps, counters
+// and the words through which a running loop moves to new code. An ordering mistake in the C++ code that handles this
+// memory could stay hidden in ordinary tests. This program runs that code under ThreadSanitizer, which reports data
+// races, and also checks what the threads read.
 //
-// - slots: smoke only. EcoSlot.h compiles and runs here; one writer stores 10^6 values into a
-//   slot while four readers load it, and every value read is one of the two bodies. The
-//   operations are atomic, so this arm can report no ordering mistake.
-// - slab-pages: a protocol check. One thread runs 10,000 FreshPages links with random code and
-//   data sizes while another reads `CodeSlab::pageStates()` and requires that no page holding
-//   finished code ever became writable and no page holding data ever became executable. The
-//   control runs the same links packed, where the first must happen.
-// - coresync: CoreSync's registration state, written by `registerProcess` and read by
-//   `registered` and `beforeRedirect` on four threads.
-// - stackmap: one thread adds 2,000 sections while four threads take a lookup and require the
-//   record of every section added before it (HEAP_100).
-// - index: one thread adds 100,000 records to a `UnitCodeIndex`, as the publication hook does,
-//   while another looks addresses up, as the monitor does; every record the writer has
-//   announced is found by a lookup made afterwards, and the reader's last pass finds them all.
-// - ring: one thread pushes a million entries into a `SampleRing`, standing in for the signal
-//   handler, while another pops them; the entries pushed and not dropped arrive whole, once and
-//   in order.
-// - count: the counting detector's reader (CGEN_108). One thread raises the words of a counter
-//   page (a `CodeSlab` allocation) while a `HotMonitor` thread scans them through a
-//   `CountSource`, a third thread reads the source's and the monitor's counters, and the
-//   mutator's side stops the monitor. Every unit raised to the threshold gets one verdict and
-//   no other unit gets one. The writer stores with a relaxed atomic store: it stands in for
-//   JIT code's plain store, which ThreadSanitizer cannot see (the read beside it is a relaxed
-//   load of an aligned word, and a count is a heuristic), so the arm checks the reader's and
-//   the monitor's own state, not that store.
-// - either: the either detector's shared state (CGEN_108, `EitherSource`). The count arm's
-//   writer and page again, with a second source beside the `CountSource` that stands in for the
-//   sampler: it names every fifth unit once the unit's word passed half the threshold, so the
-//   two sources race to give those units their verdict. A third thread reads which source gave
-//   each verdict, the per-source totals and whether sampling runs, while the monitor polls and
-//   the mutator's side stops it. Every unit either source names gets exactly one verdict and
-//   one source, and the per-source totals add up to the monitor's.
+// The program is a standalone project (see CMakeLists.txt) that compiles the runtime's sources with ThreadSanitizer.
+// Building the target `jit-tier-tsan` does not run it. There is no Elm heap and no JIT code. The thread that runs
+// the Elm program in a real run is called the mutator. Where a test needs it, an ordinary thread stands in for it, and
+// does with atomic operations what tier-0 code does to the shared words with plain loads and stores. ThreadSanitizer
+// cannot see JIT code, so such a test checks the C++ side of the sharing, and not the accesses of the JIT code.
 //
-// ThreadSanitizer sees neither JIT-emitted code nor mprotect nor instruction fetch: see
-// CMakeLists.txt for the cases that cover those. Pass: every arm's line, "ok", exit 0, and no
-// ThreadSanitizer warning.
+// The program is divided into twelve arms, which run one after another. Each prints a line that begins `ok <arm>`:
+//
+// - slots: every value that four threads load from a slot, while one thread stores a million values into it, is one of
+//   the two values stored. The loads and stores are atomic, so ThreadSanitizer can find no ordering mistake here. The
+//   arm is little more than a check that `EcoSlot.h` compiles and runs.
+// - slab-pages: over 10,000 links with `LinkPlacement::FreshPages`, no page that holds finished code is made writable
+//   and no page that holds data is made executable, by the page states that `CodeSlab` records. A second thread reads
+//   the states during the links. As a control, packed links must make a page of finished code writable.
+// - coresync: while four threads call `CoreSync::registerProcess`, `registered` and `beforeRedirect` at once, every
+//   call of `registerProcess` gives the same answer, and `registered` agrees with it afterwards. Where registration is
+//   refused, `beforeRedirect` is not called, and the arm passes with a note.
+// - stackmap: four threads that take lookups of a `StackMap` find the record of each section that they had seen
+//   announced before the lookup, while one thread adds 2,000 sections and announces each.
+// - index: a thread that looks up addresses in a `UnitCodeIndex` finds each record that it tries, picked from those
+//   already announced, while another thread adds 100,000 records. A last pass finds them all.
+// - ring: the entries that one thread pops from a `SampleRing` are whole and in order, while another thread pushes a
+//   million. The entries popped and those counted as dropped add up to the number pushed.
+// - count: a `HotMonitor` that polls a `CountSource`, both while another thread raises the words and after it has
+//   finished, gives one verdict (the finding that a unit is hot) to each counted unit whose word reaches the threshold,
+//   and none to any other unit.
+// - count-lowbar: the same with a lower threshold set for some units while the monitor polls. Of the units that stay
+//   below the full threshold, only the counted ones with the low one get a verdict, and it is marked as such.
+// - either: an `EitherSource` over a stand-in for the sampler and a `CountSource` gives each unit that either finds hot
+//   one verdict from one source, and its totals for each source agree with that.
+// - swap: a thread that sees a unit's swap word armed reads a complete swap table through it, and no transfer that it
+//   counts is lost.
+// - lazy: each loop that is wanted makes its request, and gets either a complete loop entry of its own or a refusal.
+// - profile: two threads copy and evaluate the profile blocks of units while another thread counts in them. Afterwards
+//   each block holds the expected counts and gives the expected feedback.
+//
+// The program passes if it prints a line for each arm and then `ok`, exits with status 0, and ThreadSanitizer prints no
+// warning. A failed check prints `FAILED <arm>` and the reason, and ends the program with status 1.
+//
+// Among what is not tested: the orders that JIT code uses, changes of page protection and instruction fetch as a
+// running core sees them, and whether `beforeRedirect` serialises other cores. ThreadSanitizer sees none of these.
+// `test/jit/JitTierTest.cpp` runs JIT code beside links and redirects. LLVM's support library is not compiled with
+// ThreadSanitizer, so races inside it can be missed. The signal and the timer of the sampler, the removal of stack map
+// sections and an `EitherSource` whose sampling source cannot start are not tested here either.
 
 #include "CodeSlab.h"
 #include "EcoCoreSync.h"
@@ -63,6 +73,8 @@
 
 namespace {
 
+/// Prints `FAILED <arm>: <what>` to standard error and ends the process with status 1, from whichever thread calls it.
+/// `arm` must not be null.
 [[noreturn]] void fail(const char *arm, const std::string &what) {
     std::fprintf(stderr, "FAILED %s: %s\n", arm, what.c_str());
     std::exit(1);
@@ -70,6 +82,8 @@ namespace {
 
 // ---- slots ------------------------------------------------------------------------------------
 
+/// Runs the slots arm: checks that four threads load only the two values that this thread stores in turn into one slot,
+/// and that they made at least one load.
 void armSlots() {
     constexpr uint64_t kBodyA = 0x1000, kBodyB = 0x2000;
     uint64_t slot = kBodyA;
@@ -97,11 +111,17 @@ void armSlots() {
 
 // ---- slab-pages -------------------------------------------------------------------------------
 
+/// Numbers of pages of a `CodeSlab`, counted from one copy of its page states.
 struct Violations {
+    // Pages with the member of `PageState` that has the same name, then pages of code and pages of data.
     uint64_t codeMadeWritable = 0, dataMadeExecutable = 0, codePages = 0, dataPages = 0;
+    /// Pages of finished code that are not readable and executable, and pages of data that are not readable and
+    /// writable. It means something only while no link window is open: inside one, finished code on a page that the
+    /// link also uses may be writable.
     uint64_t wrongProtection = 0;
 };
 
+/// Counts the pages of `slab`, which must be tracking its pages, or else every count is 0.
 Violations violationsOf(const eco::jit::CodeSlab &slab) {
     Violations v;
     for (const eco::jit::CodeSlab::PageState &p : slab.pageStates()) {
@@ -115,8 +135,16 @@ Violations violationsOf(const eco::jit::CodeSlab &slab) {
     return v;
 }
 
-// Runs `links` links with `placement` on a tracked slab, with a second thread reading the page
-// states throughout when `withReader`. Returns the violations at the end.
+/// Runs `links` links with `placement` in a new slab that tracks its pages, and returns the counts after the last one.
+///
+/// Each link writes 1 to 6,000 bytes of code and 0 to 1,999 bytes of data. The sizes are pseudo-random, from a fixed
+/// seed. Every third link does not seal its code, and leaves that to `CodeSlab::endLink`. A step of a link that fails
+/// ends the program.
+///
+/// With `withReader`, a second thread counts the pages in its first round, which may come before any link has
+/// finished, and again whenever it sees that another link has finished. The links do not wait for it, so it can miss
+/// some. The program then also fails if the thread never counted, or if it ever saw a page of finished code that was
+/// made writable or a page of data that was made executable.
 Violations slabLinks(eco::jit::LinkPlacement placement, int links, bool withReader) {
     auto slabOr = eco::jit::CodeSlab::create(256ull << 20);
     if (!slabOr) fail("slab-pages", "cannot reserve the slab: " + llvm::toString(slabOr.takeError()));
@@ -136,7 +164,8 @@ Violations slabLinks(eco::jit::LinkPlacement placement, int links, bool withRead
                     continue;
                 }
                 last = now;
-                // A snapshot at any moment, a window open or not: the two flags are sticky.
+                // The next link's window may be open now. That is no matter, because the two counts used here are of
+                // flags that stay set once they are set.
                 const Violations v = violationsOf(slab);
                 seenWritable.fetch_add(v.codeMadeWritable);
                 seenExecutable.fetch_add(v.dataMadeExecutable);
@@ -170,6 +199,12 @@ Violations slabLinks(eco::jit::LinkPlacement placement, int links, bool withRead
     return v;
 }
 
+/// Runs the slab-pages arm: 10,000 links on fresh pages with a reader, then 2,000 packed links without one.
+///
+/// Checks that the links on fresh pages leave at least as many pages of code as there are links, make no page of
+/// finished code writable and no page of data executable, and leave every page of code or data with its proper
+/// protection. The packed links must have made a page of finished code writable, which shows that the check of the
+/// fresh pages for this can fail, and no page of data executable.
 void armSlabPages() {
     const Violations fresh = slabLinks(eco::jit::LinkPlacement::FreshPages, 10000, true);
     if (fresh.codePages < 10000) fail("slab-pages", "fewer code pages than links");
@@ -177,7 +212,7 @@ void armSlabPages() {
         fail("slab-pages", std::to_string(fresh.codeMadeWritable) + " pages of finished code became writable under FreshPages");
     if (fresh.dataMadeExecutable != 0) fail("slab-pages", "a data page became executable");
     if (fresh.wrongProtection != 0) fail("slab-pages", "a page ended with the wrong protection");
-    // The control: packed links re-open the page that holds the code end.
+    // The control: a packed link makes the page that holds the code end writable again.
     const Violations packed = slabLinks(eco::jit::LinkPlacement::Packed, 2000, false);
     if (packed.codeMadeWritable == 0)
         fail("slab-pages", "the control failed: packed links made no page of finished code writable");
@@ -187,6 +222,11 @@ void armSlabPages() {
 
 // ---- coresync ---------------------------------------------------------------------------------
 
+/// Runs the coresync arm: four threads each register the process 2,000 times and read the registration.
+///
+/// Checks that all the calls of `registerProcess` agree, that `registered` is true after a success and false after a
+/// refusal, and that `beforeRedirect` returns after a success. Also checks that `publicUnwinderLocked` returns true,
+/// which CMakeLists.txt makes it do in this program. Passes where every registration is refused.
 void armCoreSync() {
     std::atomic<int> registeredTrue{0}, registerTrue{0};
     std::vector<std::thread> threads;
@@ -214,21 +254,25 @@ void armCoreSync() {
 
 // ---- stackmap ---------------------------------------------------------------------------------
 
-// A v3 stack map section with one function at `address` and one record, without locations, at
-// offset 0x10 of it: the layout test/allocator/StackMapTest.cpp's SectionBuilder writes.
+/// The bytes of one stack map section, stored so that they are aligned to 8 bytes.
 struct Section {
     std::vector<uint64_t> words;
-    size_t size = 0;
+    size_t size = 0;   ///< In bytes. `words` is longer.
+    /// Returns the first byte of the section. The pointer is valid until `words` is changed or destroyed.
     const uint8_t *data() const { return reinterpret_cast<const uint8_t *>(words.data()); }
 };
 
+/// Builds a stack map section in LLVM's version 3 format, with one function at `address` and one record. The record is
+/// for the return address `address + 0x10` and has no locations.
 Section sectionAt(uint64_t address) {
     std::vector<uint8_t> b;
+    // Appends the bytes of `v`.
     auto put = [&b](auto v) {
         const size_t at = b.size();
         b.resize(at + sizeof v);
         std::memcpy(b.data() + at, &v, sizeof v);
     };
+    // Appends zeros up to a multiple of 8 bytes.
     auto pad8 = [&b] {
         while (b.size() % 8) b.push_back(0);
     };
@@ -256,6 +300,11 @@ Section sectionAt(uint64_t address) {
     return s;
 }
 
+/// Runs the stackmap arm: this thread adds 2,000 sections to a map while four threads take one lookup after another.
+///
+/// Checks that each lookup finds the record of each section counted in `added` when the reading thread loaded that
+/// count, just before it took the lookup. A section added between the two is not tried. The last lookup of each thread
+/// is taken after all the adds. Only the presence of a record is checked, not its contents.
 void armStackMap() {
     constexpr int kSections = 2000;
     constexpr uint64_t kBase = 0x7000000000ull;
@@ -269,7 +318,7 @@ void armStackMap() {
         readers.emplace_back([&] {
             uint64_t bad = 0, n = 0;
             for (;;) {
-                // The count first: a section whose add returned before the lookup is in it.
+                // The count is read before the lookup is taken, so the lookup must have the sections counted.
                 const int have = added.load(std::memory_order_acquire);
                 const Elm::StackMapLookup l = map.lookup();
                 for (int k = 0; k < have; ++k) bad += !l.find(kBase + (uint64_t)k * 0x1000 + 0x10);
@@ -293,20 +342,28 @@ void armStackMap() {
 
 // ---- index ------------------------------------------------------------------------------------
 
+/// Runs the index arm: a thread adds 100,000 records to a `UnitCodeIndex`, as is done when a unit is published, while
+/// this thread looks addresses up, as the monitor thread does.
+///
+/// Record `k` is for unit `k` and tier `k % 2`. It covers 48 bytes, and 16 bytes that belong to no unit follow it.
+/// Each round of this thread that finds records announced picks one of them at random, and checks the unit and
+/// tier found for an address in it, and that the address just past it belongs to no unit. After the last add, the first
+/// address of every record must give its unit, and the index must have counted every record and no overlapping or
+/// dropped one.
 void armIndex() {
     constexpr uint32_t kRecords = 100000;
     constexpr uint64_t kBase = 0x100000, kStep = 64, kSize = 48;
     eco::jit::UnitCodeIndex index;
-    // Records the writer has finished adding: a lookup of any of them must succeed from then on,
-    // as a sample taken in a unit's code is taken after the unit's record was added.
+    // The number of records whose `add` has returned. A lookup made after reading it must find all of them, as a sample
+    // taken in a unit's code must find the unit, whose record was added before the code could run.
     std::atomic<uint32_t> announced{0};
-    std::atomic<uint64_t> rounds{0};   // reader rounds, so the writer can wait for one
+    std::atomic<uint64_t> rounds{0};   // Rounds of the reader, so that the writer can wait for one.
     std::thread writer([&] {
         for (uint32_t k = 0; k < kRecords; ++k) {
             index.add(kBase + kStep * k, kBase + kStep * k + kSize, k, (int)(k & 1));
             announced.store(k + 1, std::memory_order_release);
-            // Every 64 records, let the reader make a round, so adds and lookups interleave
-            // all the way instead of the writer finishing first.
+            // Without this wait the writer could finish before the reader has done much. With it, adds and lookups
+            // alternate to the end.
             if (k % 64 == 63) {
                 const uint64_t seen = rounds.load(std::memory_order_acquire);
                 while (rounds.load(std::memory_order_acquire) == seen)
@@ -342,6 +399,12 @@ void armIndex() {
 
 // ---- ring -------------------------------------------------------------------------------------
 
+/// Runs the ring arm: a thread, in the place of the signal handler, pushes a million entries into a `SampleRing` while
+/// this thread pops them.
+///
+/// An entry's `pc` is its number, and its other two members are computed from that. Checks that the members of each
+/// entry popped belong together, that the numbers only rise, that the entries popped and those the ring dropped add up
+/// to the entries pushed, and that at least one was popped. Whether the ring is ever full depends on the timing.
 void armRing() {
     constexpr uint64_t kPushes = 1000000;
     eco::jit::SampleRing ring(eco::jit::kTierSampleRing);
@@ -380,6 +443,16 @@ void armRing() {
 
 // ---- count ------------------------------------------------------------------------------------
 
+/// Runs the count arm: a thread, in the place of the mutator, raises the words of a `CounterPage` while a `HotMonitor`
+/// polls them through a `CountSource` every millisecond and a third thread reads the counters of both.
+///
+/// The words of the units with even numbers reach the threshold, and those of the others stop one below it. The units
+/// whose number is a multiple of 3 are not counted, although their words are written too. Checks that the listener is
+/// told once of each counted unit that reaches the threshold and of no other, and that the monitor's own total agrees.
+///
+/// The writer uses relaxed atomic stores where JIT code uses plain ones. The arm therefore checks the state that the
+/// source and the monitor keep for themselves, and not the store into a word. In a run a reader may see an old count,
+/// which is harmless because a count is a heuristic.
 void armCount() {
     constexpr uint32_t kUnits = 4096;
     constexpr uint64_t kHot = 1000;
@@ -393,7 +466,7 @@ void armCount() {
     eco::jit::CountSource::Config cc;
     cc.counted.assign(kUnits, 0);
     for (uint32_t u = 0; u < kUnits; ++u)
-        cc.counted[u] = u % 3 != 0;   // every third unit has no counter
+        cc.counted[u] = u % 3 != 0;   // Every third unit is not counted.
     cc.hotCalls = kHot;
     eco::jit::CountSource source(cc);
     source.attach(page->words());
@@ -407,8 +480,6 @@ void armCount() {
     if (!monitor.start(why))
         fail("count", why);
     std::atomic<bool> done{false};
-    // The mutator's stand-in: units u with u % 2 == 0 reach the threshold, the others stay
-    // one below it; uncounted words are written too and must never be read as hot.
     std::thread writer([&] {
         auto *words = reinterpret_cast<std::atomic<uint64_t> *>(page->address(0));
         for (uint64_t round = 1; round <= kHot; ++round)
@@ -425,7 +496,8 @@ void armCount() {
     });
     writer.join();
     reader.join();
-    // A scan after the last store, then the stop (which polls once more).
+    // At the second new scan, the one before it has run from start to end after the last store. The stop then makes the
+    // monitor poll once more.
     const uint64_t scans = source.scans();
     while (source.scans() < scans + 2)
         std::this_thread::yield();
@@ -445,10 +517,14 @@ void armCount() {
 
 // ---- count with the low bar ------------------------------------------------------------------
 
-// The run profile's low bar (plans/jit-runtime-opt-02-cached-profiles.md, JitRunProfile): as
-// `count`, with a third thread calling `setLowBar` on the units u % 4 == 1 (which stay one below
-// the full bar) while the monitor polls. Each such counted unit is over exactly once and at the
-// low bar; the even counted units are over once at the full bar; no other unit is over.
+/// Runs the count-lowbar arm: as `armCount`, with a further thread that calls `CountSource::setLowBar` for the units
+/// with `u % 4 == 1` while the monitor polls. That gives a unit the low bar, a threshold that is a fraction of the
+/// ordinary one, the full bar. The words of these units stop one below the full bar.
+///
+/// Checks that the listener is told once of each counted unit that has an even number or the low bar, and of no other.
+/// Inside the listener, `CountSource::lowBarVerdict` must be true for the units with the low bar and false for the
+/// other units reported. `lowBarVerdicts` must equal the number of counted units with the low bar. The count at which a
+/// unit with the low bar gets its verdict is not checked, so any threshold up to one below the full bar would pass.
 void armCountLowBar() {
     constexpr uint32_t kUnits = 4096;
     constexpr uint64_t kHot = 1000;
@@ -527,17 +603,24 @@ void armCountLowBar() {
 
 // ---- either -----------------------------------------------------------------------------------
 
-// The sampler's stand-in for the either arm: `poll` names each unit u with u % 5 == 0 once its
-// word reached `threshold`. Polled by the monitor thread only; started and stopped elsewhere.
+/// A hot source that stands in for the sampler in the either arm. It finds a unit hot when the unit's number is a
+/// multiple of 5 and its counter word has reached a threshold.
+///
+/// It refers to the counter words, which it does not own and which must outlive its last `poll`. Like the sampler, it
+/// can still report units in a `poll` after `stop`.
 class WordSource final : public eco::jit::HotSource {
 public:
+    /// Creates a source for the `units` words at `words`, which must not be null unless `units` is 0. The source keeps
+    /// the pointer. `threshold` is the count at which a unit is hot.
     WordSource(const uint64_t *words, uint32_t units, uint64_t threshold)
         : words_(words), threshold_(threshold), named_(units, 0) {}
+    /// Always succeeds.
     bool start(std::string &) override {
         started_.store(true);
         return true;
     }
     void stop() override { stopped_.store(true); }
+    /// Reports each unit once. Does nothing before the first `start`.
     void poll(int64_t, std::vector<eco::jit::HotVerdict> &over) override {
         if (!started_.load())
             return;
@@ -550,16 +633,28 @@ public:
         }
     }
     const char *name() const override { return "sample"; }
+    /// Sets only the names of the sampler's columns. It gives no rows.
     void describe(eco::jit::HotLog &log) override { log.columns = {"samples", "cpu_s"}; }
+    /// Always returns 0, so it does not give the measure of a unit that was reported.
     uint64_t score(uint32_t) const override { return 0; }
 
 private:
-    const uint64_t *words_;
+    const uint64_t *words_;   ///< The counter words, by unit. Not owned. They must outlive the last `poll`.
     const uint64_t threshold_;
-    std::atomic<bool> started_{false}, stopped_{false};
-    std::vector<uint8_t> named_;   // `poll` only
+    std::atomic<bool> started_{false}, stopped_{false};   // Nothing reads `stopped_`.
+    std::vector<uint8_t> named_;   ///< For each unit, whether it was reported. Used only by `poll`.
 };
 
+/// Runs the either arm: the writer and the words of `armCount`, with an `EitherSource` over a `WordSource` and a
+/// `CountSource`. A third thread meanwhile reads which source gave the verdicts, the totals and whether sampling runs.
+///
+/// The `WordSource` has half the threshold, which every word passes, so it finds each fifth unit hot. Some of these
+/// units reach the count source's threshold too. Either source may then give the verdict, although one thread polls
+/// both, the `WordSource` first, so it nearly always comes from that one.
+///
+/// Checks that the listener is told once of each unit that either source finds hot and of no other, that
+/// `EitherSource::by` names for each of them a source that finds it hot and `None` for the rest, and that the totals of
+/// the two sources and of the monitor agree with that.
 void armEither() {
     constexpr uint32_t kUnits = 4096;
     constexpr uint64_t kHot = 1000;
@@ -589,7 +684,6 @@ void armEither() {
     if (!monitor.start(why))
         fail("either", why);
     std::atomic<bool> done{false};
-    // As the count arm's writer: even units reach the threshold, odd ones stay one below it.
     std::thread writer([&] {
         auto *words = reinterpret_cast<std::atomic<uint64_t> *>(page->address(0));
         for (uint64_t round = 1; round <= kHot; ++round)
@@ -615,8 +709,6 @@ void armEither() {
     while (source.count().scans() < scans + 2)
         std::this_thread::yield();
     monitor.stop();
-    // A unit has a verdict when the stand-in names it (every fifth: all pass half the
-    // threshold) or its count reaches the threshold (counted and even).
     uint32_t want = 0, wrong = 0, bySample = 0, byCount = 0;
     for (uint32_t u = 0; u < kUnits; ++u) {
         const bool sampled = u % 5 == 0, counted = u % 3 != 0 && u % 2 == 0;
@@ -641,11 +733,18 @@ void armEither() {
 
 // ---- swap -------------------------------------------------------------------------------------
 
-// The swap page (HEAP_107, plans/eco-run-tiering-08x5-loop-swapping.md): a tier thread fills a
-// unit's swap table and then arms the unit's word with one release store, while a stand-in
-// mutator polls the word as a swap site does and, once it is not null, reads every entry of
-// the table and adds to the unit's transfers word; a third thread reads the totals meanwhile.
-// The stand-in's loads and adds are relaxed atomics: JIT code's are single instructions.
+/// Runs the swap arm on a `SwapPage` with the eager layout. This thread, in the place of the thread that compiles
+/// tier 1, fills a swap table for each unit and then arms the unit with it.
+///
+/// A second thread, in the place of the mutator, goes through the units until it has found all of them armed in one
+/// pass. For each unit it finds armed it reads the whole table and adds 1 to the unit's transfers word. A third thread
+/// reads the transfers and the armed state meanwhile, and what it reads is not checked.
+///
+/// Checks that each table read was complete and that the transfers words add up to the number of additions. The tables
+/// are read and written without atomics, so ThreadSanitizer can report a race if `SwapPage::arm` does not order them.
+///
+/// The mutator's stand-in loads a unit's word with an acquire load and adds to the transfers with a relaxed atomic
+/// addition, while JIT code uses plain accesses. The arm says nothing about whether those are enough.
 void armSwap() {
     constexpr uint32_t kUnits = 512, kEntries = 4;
     auto slabOr = eco::jit::CodeSlab::create(1 << 20);
@@ -705,17 +804,27 @@ void armSwap() {
 
 // ---- lazy -------------------------------------------------------------------------------------
 
-// The lazy page (HEAP_108, plans/eco-run-tiering-11-lazy-loop-entries.md): a publisher thread
-// wants each unit's loop words with a countdown (as `publishHot` does) and adds the sites to a
-// `LoopRequestScanner`; a stand-in mutator runs each wanted site's back edges (count down,
-// request at 0, wait while the word is 0 after its request, as the wait mode does); a monitor
-// thread scans and hands each seen site to a tier thread, which fills an "entry" and arms the
-// word with one release store, or stores `never` for every seventh site. The mutator reads a
-// whole entry once its word holds the address, and adds a transfer. The stand-in's stores and
-// adds are relaxed atomics: JIT code's are single instructions.
+/// Runs the lazy arm on a `SwapPage` with the lazy layout and a `LoopRequestScanner`, for 64 units with four loop words
+/// each. Four threads take part:
+///
+/// - a publisher wants each site, with a countdown of 1 to 5, and then puts it on the scanner's list;
+/// - a stand-in for the mutator counts the sites down. At 0 it adds 1 to the requests word, and from the next time it
+///   comes to the site it waits until the word changes. When the word holds an address, it reads the whole entry there
+///   and adds 1 to the unit's transfers word;
+/// - a monitor scans for requests and queues the sites it finds;
+/// - a tier thread takes the sites from the queue. It refuses those whose number is a multiple of 7, with
+///   `SwapPage::neverLoop`, and for each other one it fills an entry and arms the site with its address.
+///
+/// Checks that each entry read was complete and that of its own site, that no site was found at 0 without a request
+/// once all had been published, that the transfers and the refusals have the expected numbers, and that the
+/// scanner's list is empty at the end. A request that is never answered makes the arm hang, not fail.
+///
+/// The mutator's stand-in loads a loop word with an acquire load, stores countdowns with relaxed atomic stores and adds
+/// to the requests word with a release addition. JIT code uses plain accesses for all three, so the arm says nothing
+/// about whether those are enough. The stand-in also waits whatever the wait word says.
 void armLazy() {
     constexpr uint32_t kUnits = 64, kWords = 4, kEntryWords = 4;
-    constexpr uint64_t kNever = 65535;   // eco::kLoopWordNever (EcoObjectLowering.h, not built here)
+    constexpr uint64_t kNever = 65535;   // The value of `eco::kLoopWordNever`, whose header is not included here.
     auto slabOr = eco::jit::CodeSlab::create(1 << 20);
     if (!slabOr)
         fail("lazy", llvm::toString(slabOr.takeError()));
@@ -769,11 +878,11 @@ void armLazy() {
             auto entry = std::make_unique<uint64_t[]>(kEntryWords);
             for (uint32_t i = 0; i < kEntryWords; ++i) entry[i] = uint64_t(site.id) << 8 | (i + 1);
             page->armLoop(site.unit, site.k, reinterpret_cast<uint64_t>(entry.get()));
-            entries[site.id] = std::move(entry);   // only this thread touches the vector's slots
+            entries[site.id] = std::move(entry);   // Only this thread uses `entries` while the threads run.
         }
     });
     std::thread mutator([&] {
-        std::vector<uint8_t> state(kSites, 0);   // 0 running, 1 requested, 2 done
+        std::vector<uint8_t> state(kSites, 0);   // By site: 0 counting down, 1 requested, 2 done.
         uint32_t done = 0;
         while (done < kSites) {
             const bool all = published.load(std::memory_order_acquire);
@@ -782,10 +891,10 @@ void armLazy() {
                 auto *word = reinterpret_cast<uint64_t *>(page->loopWordAddress(id / kWords, id % kWords));
                 const uint64_t w = __atomic_load_n(word, __ATOMIC_ACQUIRE);
                 if (w == 0) {
-                    if (state[id] == 1)   // the wait: spin until the word changes
+                    if (state[id] == 1)   // The wait for an answer.
                         while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == 0) std::this_thread::yield();
                     else if (all)
-                        bad.fetch_add(1, std::memory_order_relaxed);   // wanted, yet idle
+                        bad.fetch_add(1, std::memory_order_relaxed);   // Wanted, but it reads as not wanted.
                     continue;
                 }
                 if (w < kNever) {
@@ -833,16 +942,19 @@ void armLazy() {
 
 // ---- profile ----------------------------------------------------------------------------------
 
-// The tier-0 target profile's reader (CGEN_112, CGEN_113, plans/jit-runtime-opt-01-branch-hints-
-// and-guarded-inlining.md P4): blocks of a `ProfileArena` (from a `CodeSlab`) handed out one by one
-// and published with a release store, as `linkAndPublish` publishes a unit's block; a writer
-// standing in for tier-0 code runs the site probes of each published block for 1,000 calls of two
-// closures (relaxed atomic loads and stores in place of JIT code's plain ones, which
-// ThreadSanitizer cannot see): `reached`, then the first pair holding the descriptor or the first
-// empty one (claimed); two readers standing in for the monitor's snapshot read and quantise every
-// published block while it is written. After the writer, every block holds its exact table and
-// quantises to the expected arms. (Until user ruling U20 the arm wrote branch edges and solved
-// their flow.)
+/// Runs the profile arm. This thread takes a profile block for each of 256 units from a `ProfileArena`, and announces
+/// each with a release store.
+///
+/// A second thread, in the place of tier-0 code, records 1,000 calls of one call site in each block. It uses relaxed
+/// atomic loads and stores where JIT code uses plain ones. Each call adds 1 to the site's first word, which counts the
+/// calls whose target was read. It then counts the call's target in the first pair of words that holds the target's
+/// descriptor or is empty. A quarter of the calls go to the target `dA` and the rest to `dB`. Two more threads, in the
+/// place of the monitor, keep copying the announced blocks with `snapshotProfile` and evaluating the copies with
+/// `quantiseProfile`. Those results are not checked, and nor is it checked that there were any.
+///
+/// Checks at the end that each block holds the exact counts of the site and of its two targets, with the word for the
+/// slow path, the one for further targets and the third pair's descriptor still 0. `quantiseProfile` must then give
+/// both targets as arms, `dB` first because it has more than half of the calls.
 void armProfile() {
     constexpr uint32_t kUnits = 256;
     constexpr uint32_t kCalls = 1000;
@@ -853,7 +965,8 @@ void armProfile() {
     auto arena = eco::jit::ProfileArena::create(**slabOr, 8ull * eco::kTierProfileUnitWordsMax + (64 << 10), error);
     if (!arena)
         fail("profile", error);
-    // One function with one site at word 0 (reached, generic, four pairs, other).
+    // One function with one site, whose words begin at 0: the calls whose target was read, the slow path, four pairs of
+    // a descriptor and its count, and the calls of further targets.
     eco::ProfileLayout layout;
     eco::ProfileFunction f;
     f.hash = "0123456789abcdef";
@@ -869,9 +982,11 @@ void armProfile() {
     std::atomic<uint32_t> published{0};
     std::atomic<bool> done{false};
     std::thread writer([&] {
+        // Returns atomic access to word `w` of `block`.
         auto word = [](uint64_t block, uint32_t w) {
             return std::atomic_ref<uint64_t>(reinterpret_cast<uint64_t *>(block)[w]);
         };
+        // Adds 1 to word `w` of `block` with a load and a store, as tier-0 code does.
         auto bump = [&](uint64_t block, uint32_t w) {
             auto x = word(block, w);
             x.store(x.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -882,8 +997,8 @@ void armProfile() {
             for (; finished < n; ++finished) {
                 const uint64_t b = blocks[finished].load(std::memory_order_acquire);
                 for (uint32_t i = 0; i < kCalls; ++i) {
-                    const uint64_t desc = i % 4 == 0 ? 0x2000 : 0x1000;   // dA 250, dB 750
-                    bump(b, 0);                                            // reached
+                    const uint64_t desc = i % 4 == 0 ? 0x2000 : 0x1000;   // `dA` 250 times and `dB` 750 times.
+                    bump(b, 0);                                            // The calls whose target was read.
                     bool counted = false;
                     for (uint32_t e = 0; e < eco::kProfileSiteEntries && !counted; ++e) {
                         auto d = word(b, 2 + 2 * e);
@@ -898,7 +1013,7 @@ void armProfile() {
                         }
                     }
                     if (!counted)
-                        bump(b, 10);   // other
+                        bump(b, 10);   // The calls of further targets.
                 }
             }
         }
@@ -918,7 +1033,7 @@ void armProfile() {
         }
     };
     std::thread r1(reader), r2(reader);
-    // The linker's stand-in: one block per unit, under no lock but this thread's.
+    // `allocate` takes no lock and needs its calls one at a time. Only this thread makes them.
     for (uint32_t u = 0; u < kUnits; ++u) {
         const uint64_t b = arena->allocate(layout.words);
         if (!b)
@@ -948,6 +1063,7 @@ void armProfile() {
 
 } // namespace
 
+/// Runs the arms one after another and returns 0 if all pass. The first arm that fails ends the process with status 1.
 int main() {
     armSlots();
     armSlabPages();

@@ -1,23 +1,28 @@
 //===- EcoUnitDigest.h - Content digests and facts of cached units --------===//
 //
-// What the eco-run object cache stores besides an object, and what makes its
-// key a function of the unit (plans/eco-run-jit-13-warm-start-cache.md,
-// Design 2):
+// The JIT compiles a program in units. It can keep the object that lowering a unit produced and use it again in a
+// later run, if it can tell that the unit is the same and can recover what it knew about the object. This component
+// supplies both: a digest that identifies a unit's content, and a text that carries the facts about its object.
 //
-// - The *content digest* of a unit is BLAKE3-256 of its unit module printed in
-//   MLIR's generic form, locations included and nothing elided, with every
-//   printing flag set explicitly so that no registered command-line option
-//   changes the text. The module digested is the very module the engine then
-//   lowers, so everything stage 1 puts into it (the members' bodies, the
-//   declarations with their attributes and hidden visibility, import copies,
-//   module attributes and flags) is covered.
-// - The *facts* of a lowered unit are what the engine's link needs besides
-//   the object and cannot read back from it: the body names (for the slot
-//   stores), the GC-leaf report (for the ledger, CGEN_072), the external
-//   names (for the per-unit symbol check, CGEN_102) and the warnings and
-//   remarks its lowering printed (printed again when a hit is published, so a
-//   warm run's stderr is a cold run's). They are stored as text and decoded
-//   with every count and name bounds-checked.
+// The *content digest* is the BLAKE3 digest of the unit's MLIR module, printed as text. Whatever is part of the printed
+// module is covered: function bodies, declarations with their attributes and visibility, copies of functions imported
+// from other units, module attributes and source locations. The options of the lowering are not part of the module, so
+// the digest does not cover them, and a cache key needs them as well. `EcoUnitLoweringKey.h` writes them as text.
+//
+// The *unit facts* are what the engine needs to know about an object and does not read from the object itself:
+//
+// - the names of the function bodies, whose addresses the engine publishes;
+// - which functions the unit itself defines, which of those were marked as unable to collect garbage, and which
+//   functions defined elsewhere it assumes to be so, from which the engine checks that the units agree;
+// - the external names that the lowered module uses, which the engine checks before it links the object;
+// - the warnings and remarks of the lowering, so that a run that finds the object in the cache can print them too;
+// - the loop-swap facts, which describe the loops at which running code can move to a more optimised version;
+// - the profile layout, which gives the meaning of the words in which the object counts the targets of its closure
+//   calls, where it does so.
+//
+// Decoding checks the form of the text and refuses one that is malformed. It does not check that the text is
+// undamaged, which is the task of the cache (see `UnitObjectCache::lookup`), and it cannot detect a well-formed text
+// that belongs to another object.
 //
 //===----------------------------------------------------------------------===//
 
@@ -35,19 +40,25 @@
 
 namespace eco::jit {
 
-// BLAKE3-256 of `module` printed in generic form, locations included, nothing
-// elided, with every printing flag set explicitly (no command-line option
-// changes the text).
+/// Returns the BLAKE3 digest of `module` printed in MLIR's generic form, with source locations and with no large
+/// constant or resource left out.
+///
+/// To identify the input of a lowering, call this before the lowering, which may rewrite the module. The command-line
+/// options that MLIR offers for its printer do not affect the result.
 Digest unitContentDigest(mlir::ModuleOp module);
 
-// The facts of `lowered` other than its object (bodies, gcReport,
-// externalNames, diagnostics) in the text form of Design 2. Deterministic: the same
-// LoweredUnit gives the same bytes.
+/// Returns the facts of `lowered` as text. Equal facts give equal text. `decodeUnitFacts` can read the text back if
+/// the swap facts and the profile layout are consistent, as those that `lowerUnitModule` makes are. This function
+/// does not check them.
+///
+/// The text holds `bodies`, `gcReport`, `externalNames`, `diagnostics`, `swap` and `profile`. The other members are
+/// left out: the objects themselves, `abiStable`, `abiChanged` and `profileApplied`.
 std::string encodeUnitFacts(const eco::LoweredUnit &lowered);
 
-// Fills `lowered.bodies`, `lowered.gcReport`, `lowered.externalNames` and
-// `lowered.diagnostics` from `facts`; leaves `lowered.object` alone. Fails, changing nothing, on any
-// malformed or out-of-bounds field.
+/// Reads `facts`, a text that `encodeUnitFacts` made, and replaces `bodies`, `gcReport`, `externalNames`,
+/// `diagnostics`, `swap` and `profile` of `lowered` with what it holds. The other members are left alone.
+///
+/// Returns an error, and leaves `lowered` unchanged, if the text is malformed or has another version of the format.
 llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered);
 
 } // namespace eco::jit

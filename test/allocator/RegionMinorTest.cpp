@@ -1,8 +1,51 @@
-/**
- * threaded-gc-07 (plans/threaded-gc-07-concurrent-tenuring.md): the region
- * nursery (HEAP_069) and its tenure job (HEAP_070). Every test pins its config
- * programmatically (unit tests ignore ECO_* after the first initialize).
- */
+// Tests of the region nursery. In it a minor collection never promotes an object: survivors are copied into an extent
+// of the nursery, and a separate tenure job promotes them later. A reference that is not moved on to the promoted copy
+// would be left pointing into an extent that is later reused.
+//
+// With the tenure age used here, 1, an ordinary object that stays reachable goes through three minor collections. The
+// first copies it out of eden into a survivor extent, which is then Fresh. The second, the hand-over, makes that extent
+// Tenuring, and a tenure job copies its live objects to the old generation. At the start of the third, the merge
+// rewrites the slots recorded for the job, and the collection then resolves the roots to the promoted copies. Until
+// then a root still names the object in the nursery.
+//
+// Each test that needs a heap makes a new one from `regionConfig`, which sets tenure mode 1, so every job is finished
+// inside the pause that hands its extent over. The heap settings in the environment do not change this config.
+//
+// `minortest::Workload` (MinorWorkload.hpp) is a seeded mutator that keeps replacing the values in a set of rooted
+// slots. Its checksum is a bounded hash: it stops below a fixed depth, reads only some elements of a long array or list
+// of boxed values, and takes a String by its size alone. Many objects here are boxed Ints, which compiled programs do
+// not put in heap slots, so each test opens a `G1SyntheticHeapScope` to turn off the validate checks that reject them.
+//
+// What the tests establish:
+//
+// - Configuration: `applyRegionEnv` sets the fields it is given values for, and rejects one bad value; the automatic
+//   nursery setting becomes the region nursery, or throws with the reason, for five configs that cannot run it;
+//   `validate` rejects two such configs; the extent, stride and slot arithmetic holds for a few configs; and
+//   `placeLargeFor` chooses the nursery for an array of 8 KiB and the young large-object space for one of 16 KiB.
+// - Geometry: the addresses of the survivor extents and of the current eden, in heaps with one eden and with two; the
+//   number of slots; a released slot is the next one acquired, and can grow. With the region nursery off, the slot
+//   table is the semi-space one.
+// - Equivalence: the workload gives the same checksum and object counters as with the semi-space nursery, with 1 and 4
+//   minor workers. A config that asks for the parallel tenure engine gives the same as one that asks for the exact one.
+// - Lists: a list of 100,000 cells keeps its sum through hand-over and merge, and at least 95 % of its neighbouring
+//   cells end up adjacent in the old generation.
+// - References: a root and a slot in a younger object that name one object end up naming the same promoted copy.
+// - Contents: the workload's checksum is unchanged by five more minors, after which no slot refers to the nursery.
+// - Parallel tenure engine: the workload's checksum is unchanged by each of 40 minors, and a list of 50,000 cells keeps
+//   its sum over three.
+// - Builders: an array still being filled stays at age 0 in a builder area until its builder bit is cleared, and is
+//   then promoted like any other object.
+// - Large objects: two large Strings keep their contents. Two arrays above the large-object threshold, one reached from
+//   a root and one only through a tuple, are no longer young large objects after three minors and have their contents.
+//   The elements of the rooted one have left the nursery.
+// - Extent use: over at least 200 minors, no minor ended with more than two survivor extents in use.
+// - Major collections: a stop-the-world major between hand-over and merge keeps a list intact; and an old Int that only
+//   an object in the Tenuring extent refers to still has its value after a mark cycle was asked for (not on Windows).
+//   That the cycle marked the Int is checked only in `ECO_HEAP_VALIDATE` builds.
+//
+// Among what is not tested: tenure jobs on a collector thread (tenure mode 2); collections with a tenure age above 1,
+// for which only the arithmetic is checked; growth of a heap's nursery, which `regionConfig` creates at its largest
+// size; closures; and whether the storage of dead large objects is freed.
 
 #include "RegionMinorTest.hpp"
 
@@ -33,9 +76,14 @@ using namespace Elm::TestHelpers;
 
 namespace {
 
+/// The test access to the nursery's private state.
 using NTA = NurserySpaceTestAccess;
 
-// 1 MiB extents (the phase 6 geometry), a roomy old gen, 4 KiB LABs.
+/// Returns a validated config with `nursery_regions` set to `regions` (0 the semi-space nursery, 1 the region nursery),
+/// `threads` minor workers and tenure mode `mode` (1 in the pause, 2 on a collector thread).
+///
+/// Each nursery extent is 1 MiB and cannot grow. The large-object threshold is 8 KiB. The amount of data below which a
+/// minor runs on one worker is set to 0, so that small collections may use several.
 HeapConfig regionConfig(uint32_t regions, uint32_t threads, uint32_t mode = 1) {
     HeapConfig cfg;
     cfg.alloc_buffer_size          = 32 * 1024;
@@ -44,8 +92,8 @@ HeapConfig regionConfig(uint32_t regions, uint32_t threads, uint32_t mode = 1) {
     cfg.initial_old_gen_size       = 256 * 1024;
     cfg.max_heap_size              = 512ULL * 1024 * 1024;
     cfg.large_object_threshold     = 8 * 1024;
-    // The region cap (P§3.13) is the largest size class (8 KiB here); pin the
-    // legacy arm to it so both place the same objects in the YLOS.
+    // The region nursery takes no object above the largest old-generation size class, 8 KiB here. The semi-space
+    // nursery is given the same limit, so that both keep the same objects out of the nursery.
     cfg.large_ptr_nursery_max_size = 8 * 1024;
     cfg.decommit_on_oldgen_release = false;
     cfg.old_gen_bitmap_alloc       = true;
@@ -60,15 +108,28 @@ HeapConfig regionConfig(uint32_t regions, uint32_t threads, uint32_t mode = 1) {
     return cfg;
 }
 
+/// Returns the calling thread's heap. It is valid until the next `initAllocator`.
 ThreadLocalHeap* heapOf(Allocator& a) { return AllocatorTestAccess::getThreadHeap(a); }
+/// Returns the calling thread's nursery. It is valid until the next `initAllocator`.
 NurserySpace& nurseryOf(Allocator& a) { return heapOf(a)->getNursery(); }
+/// Returns the calling thread's old generation. It is valid until the next `initAllocator`.
 OldGenSpace& oldgenOf(Allocator& a) { return heapOf(a)->getOldGen(); }
 
+/// What one run of the workload produced, for comparing two configs.
+///
+/// Only `checksum` is set without `ENABLE_GC_STATS`; the other members stay 0, and comparing them then shows nothing.
 struct Counts {
     uint64_t checksum = 0, survived = 0, promoted = 0, minors = 0, grow = 0, cap = 0;
+    // `surv_by_tag` and `prom_by_tag` are hashes of the survived and promoted bytes of every tag. `ylos_prom` is not
+    // used.
     uint64_t surv_by_tag = 0, prom_by_tag = 0, ylos_prom = 0;
 };
 
+/// Runs `steps` steps of the workload seeded with `seed` on a new heap made from `cfg`, then one minor, and returns the
+/// checksum and the counters.
+///
+/// In region mode the last tenure job is merged before the counters are read, because its promotions are counted only
+/// at the merge.
 Counts workloadCounts(const HeapConfig& cfg, uint64_t seed, size_t steps) {
     auto& a = initAllocator(cfg);
     Counts c;
@@ -94,6 +155,7 @@ Counts workloadCounts(const HeapConfig& cfg, uint64_t seed, size_t steps) {
     return c;
 }
 
+/// Returns the sum of the list `l`, which must be made of plain cells with boxed Int heads. Neither is checked.
 int64_t sumIntList(HPointer l) {
     int64_t s = 0;
     while (l.ptr_ind == 0 && l.ptr != 0) {
@@ -104,6 +166,8 @@ int64_t sumIntList(HPointer l) {
     return s;
 }
 
+/// Returns whether `hp`, which must name an object, points into the nursery's address range. A young large object is
+/// outside it.
 bool inRegionNursery(Allocator& a, HPointer hp) {
     return NTA::contains(nurseryOf(a), AllocatorTestAccess::fromPointer(hp));
 }
@@ -113,7 +177,7 @@ bool inRegionNursery(Allocator& a, HPointer hp) {
 Testing::TestCase testRegionConfigValidation(
     "threaded-gc-07: region config parses (JSON, env) and validates",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         HeapConfig c = regionConfig(1, 1);
         TEST_ASSERT(c.nursery_regions == 1 && c.tenure_mode == 1);
         applyRegionEnv(c, "0", "2", "1");
@@ -125,15 +189,14 @@ Testing::TestCase testRegionConfigValidation(
         TEST_ASSERT(threw);
         applyRegionEnv(c, "2", nullptr, nullptr);
         TEST_ASSERT(c.nursery_regions == 2);
-        // TG7d: auto (the default) resolves to regions on a compatible config.
-        // plans/region-nursery-everywhere.md Phase 1: on an incompatible one it
-        // THROWS (naming the reason) instead of falling back to the legacy
-        // nursery; the same config runs legacy only when 0 is explicit.
+        // The automatic setting, 2, never falls back to the semi-space nursery: a config that cannot run the region
+        // nursery must ask for the other one with 0.
         TEST_ASSERT(HeapConfig().nursery_regions == 2);
         HeapConfig autoc = regionConfig(1, 1);
         autoc.nursery_regions = 2;
         autoc.resolveNurseryRegions();
         TEST_ASSERT(autoc.nursery_regions == 1);
+        // Whether resolving `c` with the automatic setting throws a message that contains `reason` and the remedy.
         auto autoThrows = [](HeapConfig c, const char* reason) {
             c.nursery_regions = 2;
             try { c.resolveNurseryRegions(); } catch (const std::invalid_argument& e) {
@@ -162,9 +225,8 @@ Testing::TestCase testRegionConfigValidation(
         HeapConfig aged4 = regionConfig(1, 1);
         aged4.promotion_age = 4;
         TEST_ASSERT(autoThrows(aged4, "promotion_age"));
-        // A pressure heap "just big enough" for the region nursery: a pinned
-        // 4-block nursery of 64 KiB buffers has a 128 KiB stride, and
-        // minRegionHeapBytes() is the smallest heap holding one slot.
+        // The smallest heap that holds one slot, and one just too small. A nursery of at most four 64 KiB blocks has a
+        // stride of two blocks.
         HeapConfig tight;
         tight.alloc_buffer_size = 64 * 1024;
         tight.nursery_block_count = tight.nursery_max_block_count = 4;
@@ -177,13 +239,14 @@ Testing::TestCase testRegionConfigValidation(
         tight.max_heap_size = tight.minRegionHeapBytes() - tight.alloc_buffer_size;
         TEST_ASSERT(tight.regionSlots() == 0);
         TEST_ASSERT(autoThrows(tight, "needs max_heap_size >="));
-        // threaded-gc-07b: promotion_age is the region tenure age k (1..3);
-        // a heap slot then holds k + 3 extents (+1 with eden flip).
+        // The promotion age is the tenure age k. A slot holds k + 2 survivor extents and one eden, or two with the eden
+        // flip.
         HeapConfig aged = regionConfig(1, 1);
         aged.promotion_age = 3;
         aged.validate();
         TEST_ASSERT(aged.regionTenureAge() == 3 && aged.regionSurvivorExtents() == 5);
         TEST_ASSERT(aged.regionExtents() == 6u + (aged.regionEdenFlip() ? 1u : 0u));
+        // Incremental marking also needs bitmap allocation, so it is turned off to let the region nursery's rule fail.
         HeapConfig bad = regionConfig(1, 1);
         bad.old_gen_bitmap_alloc = false;
         bad.incremental_mark = false;
@@ -193,14 +256,15 @@ Testing::TestCase testRegionConfigValidation(
         }
         TEST_ASSERT(threw);
         bad = regionConfig(1, 1);
-        bad.max_heap_size = 16ULL * 1024 * 1024;   // region 8 MiB < 4 x 1 MiB x ... still fits
-        bad.nursery_max_block_count = 1024;        // X = 16 MiB: 4 x 16 MiB > 8 MiB
+        bad.max_heap_size = 16ULL * 1024 * 1024;   // The nursery region is half of this, 8 MiB.
+        bad.nursery_max_block_count = 1024;        // The stride is then 16 MiB, so not even one extent fits.
         threw = false;
         try { bad.validate(); } catch (const std::invalid_argument& e) {
             threw = std::string(e.what()).find("smaller than one heap slot") != std::string::npos;
         }
         TEST_ASSERT(threw);
-        // The region cap on large pointer objects: the largest size class.
+        // The config's own limit and the region's cap, the last argument, are both 8 KiB here, so these two checks do
+        // not tell which one decided.
         TEST_ASSERT(ThreadLocalHeap::placeLargeFor(16 * 1024, Tag_Array, 1 << 20, regionConfig(1, 1), 8192) ==
                     ThreadLocalHeap::LargePlacement::Ylos);
         TEST_ASSERT(ThreadLocalHeap::placeLargeFor(8 * 1024, Tag_Array, 1 << 20, regionConfig(1, 1), 8192) ==
@@ -210,7 +274,7 @@ Testing::TestCase testRegionConfigValidation(
 Testing::TestCase testRegionGeometry(
     "threaded-gc-07: region slice sets: n extents at a power-of-two stride; retained commit reused",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         for (int flip : {0, 1}) {
             HeapConfig cfg = regionConfig(1, 1);
             cfg.nursery_region_eden_flip = flip;
@@ -227,7 +291,7 @@ Testing::TestCase testRegionGeometry(
                 TEST_ASSERT(R->x[i].state == region::XState::Free);
             }
             TEST_ASSERT(R->eden_base == R->set.slot_base);
-            // Acquire / release / re-acquire keeps the slot and its commit.
+            // The heap holds the first slot, so this acquires the second, and the released slot is taken again.
             NurserySliceSet s2 = AllocatorTestAccess::acquireSliceSet(a, 64 * 1024);
             TEST_ASSERT(s2.capacity == 64 * 1024 && s2.slot != R->set.slot);
             const size_t slot = s2.slot;
@@ -242,7 +306,7 @@ Testing::TestCase testRegionGeometry(
 Testing::TestCase testRegionLegacyGeometryUnchanged(
     "threaded-gc-07: with regions off the slot table is the legacy table",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         HeapConfig cfg = regionConfig(0, 1);
         auto& a = initAllocator(cfg);
         TEST_ASSERT(!nurseryOf(a).regionMode());
@@ -252,10 +316,12 @@ Testing::TestCase testRegionLegacyGeometryUnchanged(
                     (AllocatorTestAccess::liveNurseryRegionBytes(a) / 2) / cfg.nurserySliceBytes());
     });
 
+/// Compares the region nursery with the semi-space one on the same workload. `grow` and `cap` are compared too, but
+/// `regionConfig` leaves no room for growth, so that part does not test when the two nurseries grow.
 Testing::TestCase testRegionObjectsMatchLegacy(
     "threaded-gc-07: E1 in a unit test: region mode 1 reproduces the legacy object counters (1, 4 workers)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         for (uint64_t seed : {21ull, 22ull}) {
             for (uint32_t n : {1u, 4u}) {
                 const Counts ref = workloadCounts(regionConfig(0, n), seed, 60000);
@@ -287,7 +353,7 @@ Testing::TestCase testRegionObjectsMatchLegacy(
 Testing::TestCase testRegionLongListTenured(
     "threaded-gc-07: a 100,000-cell list is copied, handed over and tenured in spine runs",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         for (uint32_t n : {1u, 4u}) {
             auto& a = initAllocator(regionConfig(1, n));
             HPointer l = alloc::listNil();
@@ -298,15 +364,14 @@ Testing::TestCase testRegionLongListTenured(
                 l = alloc::cons(alloc::boxed(x), l, true);
                 expect += i;
             }
-            a.minorGC();                    // Fresh
+            a.minorGC();                    // The head of the list is now in the Fresh extent.
             TEST_ASSERT(sumIntList(l) == expect);
             TEST_ASSERT(inRegionNursery(a, l));
-            a.minorGC();                    // hand-over: tenured by the job, root still young
+            a.minorGC();                    // Hand-over: the root still names the nursery object.
             TEST_ASSERT(sumIntList(l) == expect);
-            a.minorGC();                    // resolved: the root names the old copy
+            a.minorGC();                    // The root now names the promoted copy.
             TEST_ASSERT(sumIntList(l) == expect);
             TEST_ASSERT(!inRegionNursery(a, l));
-            // Contiguity: consecutive cells' copies are adjacent in >= 95 % of pairs.
             size_t pairs = 0, adjacent = 0;
             HPointer p = l;
             while (p.ptr_ind == 0 && p.ptr != 0) {
@@ -330,22 +395,22 @@ Testing::TestCase testRegionLongListTenured(
 Testing::TestCase testRegionRootResolve(
     "threaded-gc-07: a root holding a hand-over object ends up at its old copy; heals from Fresh",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& a = initAllocator(regionConfig(1, 1));
         HPointer old_obj = alloc::allocInt(4242);
         HPointer holder = alloc::listNil();
         a.getRootSet().addRoot(&old_obj);
         a.getRootSet().addRoot(&holder);
-        a.minorGC();                                     // old_obj: G_1 (Fresh)
+        a.minorGC();                                     // `old_obj` moves to the Fresh extent.
         TEST_ASSERT(inRegionNursery(a, old_obj));
-        // Epoch 1: a new object points at the G_1 object.
+        // A younger object that refers to it.
         holder = alloc::tuple2(alloc::boxed(old_obj), alloc::boxed(alloc::allocInt(7)), 0);
-        a.minorGC();                                     // holder: G_2; its slot -> H; old_obj tenured
-        TEST_ASSERT(inRegionNursery(a, old_obj));        // the root still names the original
-        a.minorGC();                                     // merge: heal; roots into Retire resolved
+        a.minorGC();                                     // `holder` is copied, and `old_obj` is handed over.
+        TEST_ASSERT(inRegionNursery(a, old_obj));        // The root still names the original.
+        a.minorGC();                                     // The merge rewrites `holder`'s slot; the root is resolved.
         TEST_ASSERT(!inRegionNursery(a, old_obj));
         Tuple2* t = static_cast<Tuple2*>(AllocatorTestAccess::fromPointer(holder));
-        TEST_ASSERT(t->a.p.ptr == old_obj.ptr);          // healed to the same copy
+        TEST_ASSERT(t->a.p.ptr == old_obj.ptr);          // The slot and the root name one copy.
         TEST_ASSERT(static_cast<ElmInt*>(AllocatorTestAccess::fromPointer(old_obj))->value == 4242);
         a.minorGC();
         TEST_ASSERT(!inRegionNursery(a, holder));
@@ -353,10 +418,11 @@ Testing::TestCase testRegionRootResolve(
         a.getRootSet().removeRoot(&holder);
     });
 
+/// Covers the shapes the workload makes, which are not every tag: there are no closures, builders or Bytes among them.
 Testing::TestCase testRegionEveryTagTenured(
     "threaded-gc-07: every shape survives fill -> hand-over -> tenured -> old with its contents",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         for (uint32_t n : {1u, 4u}) {
             auto& a = initAllocator(regionConfig(1, n));
             minortest::Workload w(a, 64, 7 + n);
@@ -364,9 +430,9 @@ Testing::TestCase testRegionEveryTagTenured(
             uint64_t sum = w.checksum();
             for (int g = 0; g < 5; ++g) {
                 a.minorGC();
-                TEST_ASSERT(w.checksum() == sum);   // contents read back through the heap
+                TEST_ASSERT(w.checksum() == sum);
             }
-            // Everything is old after the fill, hand-over and merge minors.
+            // Three minors are enough for every value the slots name to leave the nursery.
             size_t young = 0;
             for (const HPointer& s : w.slots)
                 if (s.ptr_ind == 0 && s.ptr != 0 && inRegionNursery(a, s)) ++young;
@@ -377,7 +443,7 @@ Testing::TestCase testRegionEveryTagTenured(
 Testing::TestCase testRegionBuilderStaysInArea(
     "threaded-gc-07: a builder lives in builder areas at age 0, then ages and tenures once cleared",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& a = initAllocator(regionConfig(1, 4));
         HPointer b = alloc::allocArrayBuilder(16);
         a.getRootSet().addRoot(&b);
@@ -393,29 +459,33 @@ Testing::TestCase testRegionBuilderStaysInArea(
             TEST_ASSERT(getHeader(o)->builder == 1 && getHeader(o)->age == 0);
         }
         alloc::clear_builder(getHeader(AllocatorTestAccess::fromPointer(b)));
-        a.minorGC();                       // copied into the fill's survivor part, age 1
+        a.minorGC();                       // Copied as an ordinary survivor, at age 1.
         TEST_ASSERT(inRegionNursery(a, b));
         TEST_ASSERT(getHeader(AllocatorTestAccess::fromPointer(b))->age == 1);
-        a.minorGC();                       // hand-over: tenured by the job
-        a.minorGC();                       // resolved
+        a.minorGC();                       // Hand-over.
+        a.minorGC();                       // The root is resolved to the promoted copy.
         TEST_ASSERT(!inRegionNursery(a, b));
         a.getRootSet().removeRoot(&b);
     });
 
 namespace {
+/// Returns the text of the String `hp`, which must be flat, with its characters in the object or in a separate large
+/// body. Throws if it is neither.
 std::u16string readU16R(HPointer hp) {
     void* o = AllocatorTestAccess::fromPointer(hp);
     Header* h = getHeader(o);
     TEST_ASSERT(h->tag == Tag_String || h->tag == Tag_LargeStringHeader);
-    // flatStringChars reads a split body raw (plans/large-object-space.md D4).
     return std::u16string(reinterpret_cast<const char16_t*>(flatStringChars(o)), h->size);
 }
 }  // namespace
 
+/// Checks the contents of two rooted large Strings after each of six minors. A large String is a small header object in
+/// the nursery and a body stored apart from it. A third String is dropped along the way, but nothing checks that its
+/// body is freed.
 Testing::TestCase testRegionLargeBodies(
     "threaded-gc-07: split-header bodies follow their headers through hand-over and tenure",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         for (uint32_t n : {1u, 4u}) {
             auto& a = initAllocator(regionConfig(1, n));
             std::u16string big(40000, u'x');
@@ -430,7 +500,7 @@ Testing::TestCase testRegionLargeBodies(
             TEST_ASSERT(tag0 == Tag_LargeStringHeader);
             for (int g = 0; g < 6; ++g) {
                 for (int i = 0; i < 20000; ++i) (void)alloc::allocInt(i);
-                if (g == 1) dead = alloc::listNil();   // its header dies in a Fresh / Tenuring extent
+                if (g == 1) dead = alloc::listNil();   // Its header dies after it has survived one minor.
                 a.minorGC();
                 TEST_ASSERT(readU16R(s1) == big);
                 TEST_ASSERT(readU16R(s2) == big + u"y");
@@ -442,12 +512,18 @@ Testing::TestCase testRegionLargeBodies(
         }
     });
 
+/// Uses arrays above the large-object threshold. Such an array is a young large object (YLOS): it is allocated outside
+/// the nursery, and it is promoted where it is instead of being copied.
+///
+/// The array that is no longer reachable is only shown to have stopped being a young large object, which a promoted one
+/// would have done too.
 Testing::TestCase testRegionYlosGenerations(
     "threaded-gc-07: YLOS generations: reached from a root, only through a tenuring object, or not at all",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& a = initAllocator(regionConfig(1, 1));
         OldGenSpace& og = oldgenOf(a);
+        // Makes an array of `len` boxed Ints counting up from `base`. The result is not rooted.
         auto makeArray = [&](size_t len, i64 base) {
             std::vector<HPointer> elems(len, alloc::listNil());
             HPointer arr = alloc::listNil();
@@ -463,32 +539,32 @@ Testing::TestCase testRegionYlosGenerations(
                 TEST_ASSERT(static_cast<ElmInt*>(AllocatorTestAccess::fromPointer(ar->elements[i].p))->value ==
                             base + static_cast<i64>(i));
         };
-        HPointer ra = makeArray(3000, 0);          // (a) from a root
+        HPointer ra = makeArray(3000, 0);          // (a) reached from a root
         a.getRootSet().addRoot(&ra);
         HPointer holder = alloc::listNil();
         a.getRootSet().addRoot(&holder);
         {
-            HPointer rb = makeArray(3000, 100000);  // (b) only through a tuple
+            HPointer rb = makeArray(3000, 100000);  // (b) reached only through a tuple
             holder = alloc::tuple2(alloc::boxed(rb), alloc::boxed(alloc::allocInt(9)), 0);
         }
-        HPointer rc = makeArray(3000, 200000);     // (c) reachable at minor 1 only
+        HPointer rc = makeArray(3000, 200000);     // (c) reachable at the first minor only
         a.getRootSet().addRoot(&rc);
         void* pa = AllocatorTestAccess::fromPointer(ra);
         void* pc = AllocatorTestAccess::fromPointer(rc);
         TEST_ASSERT(og.isYoungLarge(pa) && og.isYoungLarge(pc));
-        a.minorGC();                                // first reach: generation 1
+        a.minorGC();                                // All three join the Fresh extent's generation.
         a.getRootSet().removeRoot(&rc);
         rc = alloc::listNil();
-        a.minorGC();                                // hand-over: (a) by the pause, (b) by the job
+        a.minorGC();                                // Hand-over: the pause reaches (a), the job (b).
         TEST_ASSERT(og.isYoungLarge(pa));
-        a.minorGC();                                // merge: (a), (b) promoted in place; (c) freed
+        a.minorGC();                                // The merge promotes (a) and (b); (c) is freed.
         TEST_ASSERT(!og.isYoungLarge(pa));
         TEST_ASSERT(!og.isYoungLarge(pc));
         checkArray(ra, 3000, 0);
         Tuple2* t = static_cast<Tuple2*>(AllocatorTestAccess::fromPointer(holder));
         TEST_ASSERT(!og.isYoungLarge(AllocatorTestAccess::fromPointer(t->a.p)));
         checkArray(t->a.p, 3000, 100000);
-        // Every element is old now (the merge resolved the promoted arrays' slots).
+        // The merge also moved the promoted array's slots on to the promoted elements.
         ElmArray* ar = static_cast<ElmArray*>(pa);
         for (u32 i = 0; i < ar->length; ++i) TEST_ASSERT(!inRegionNursery(a, ar->elements[i].p));
         for (int g = 0; g < 3; ++g) a.minorGC();
@@ -500,7 +576,7 @@ Testing::TestCase testRegionYlosGenerations(
 Testing::TestCase testRegionRetentionBound(
     "threaded-gc-07: at most two survivor extents are in use between minors (200+ minors)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& a = initAllocator(regionConfig(1, 4));
         {
             minortest::Workload w(a, 256, 99);
@@ -518,7 +594,7 @@ Testing::TestCase testRegionRetentionBound(
 Testing::TestCase testRegionStwMajorBetweenMinors(
     "threaded-gc-07: a STW major between minors merges the job and keeps the tenured copies",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         HeapConfig cfg = regionConfig(1, 1);
         cfg.incremental_mark = false;
         auto& a = initAllocator(cfg);
@@ -530,13 +606,13 @@ Testing::TestCase testRegionStwMajorBetweenMinors(
             l = alloc::cons(alloc::boxed(x), l, true);
             expect += i;
         }
-        a.minorGC();                     // Fresh
-        a.minorGC();                     // hand-over: job built (mode 1: done, unmerged)
+        a.minorGC();
+        a.minorGC();                     // Hand-over: the job has run, but is not merged.
         TEST_ASSERT(inRegionNursery(a, l));
-        a.majorGC();                     // joins + merges; greys the copies of tenured objects
+        a.majorGC();                     // Merges the job, then marks the promoted copies.
         TEST_ASSERT(sumIntList(l) == expect);
         for (int i = 0; i < 20000; ++i) (void)alloc::allocInt(i);
-        a.minorGC();                     // the root resolves to the (marked, kept) copy
+        a.minorGC();                     // The root is resolved to a copy, which the major kept.
         TEST_ASSERT(!inRegionNursery(a, l));
         TEST_ASSERT(sumIntList(l) == expect);
         a.majorGC();
@@ -544,10 +620,16 @@ Testing::TestCase testRegionStwMajorBetweenMinors(
         a.getRootSet().removeRoot(&l);
     });
 
+/// Compares the two engines used in tenure mode 1: the exact one, which uses one thread, and the parallel one, here on
+/// several. The workload runs with a config for each, with two seeds. For one seed the parallel engine is also compared
+/// with the semi-space nursery, by checksum, survivors and promotions.
+///
+/// Which engine ran is not checked. With the config for the exact engine, a job for which the old generation cannot
+/// reserve enough space runs on the parallel one.
 Testing::TestCase testParallelTenureObjectsEqualExact(
     "threaded-gc-07: the parallel tenure engine (sync, 4 threads) matches the exact engine's objects",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         for (uint64_t seed : {23ull, 24ull}) {
             HeapConfig ex = regionConfig(1, 4);
             HeapConfig par = regionConfig(1, 4);
@@ -565,19 +647,21 @@ Testing::TestCase testParallelTenureObjectsEqualExact(
                 TEST_FAIL("parallel tenure engine object counters differ from the exact engine");
             }
         }
-        // And against the legacy nursery.
         const Counts ref = workloadCounts(regionConfig(0, 4), 23, 60000);
         HeapConfig par = regionConfig(1, 4);
-        par.tenure_sync_threads = 0;   // the minor's worker count
+        par.tenure_sync_threads = 0;   // 0 means as many threads as the minor has workers.
         par.validate();
         const Counts c = workloadCounts(par, 23, 60000);
         TEST_ASSERT(c.checksum == ref.checksum && c.promoted == ref.promoted && c.survived == ref.survived);
     });
 
+/// Runs the workload, with a checksum around each of 40 minors, and a list of 50,000 cells on the parallel tenure
+/// engine. It has no root, young-large-object or large-body script of its own. That the parallel engine ran is checked
+/// only with `ENABLE_GC_STATS`.
 Testing::TestCase testRegionParallelSuite(
     "threaded-gc-07: the long-list, root, YLOS and body scripts with the parallel tenure engine",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         for (uint32_t sync : {0u, 4u}) {
             HeapConfig cfg = regionConfig(1, 4);
             cfg.tenure_sync_threads = sync;
@@ -611,9 +695,12 @@ Testing::TestCase testRegionParallelSuite(
     });
 
 namespace {
-// P§3.16 / trap 7: an old object referenced ONLY by a tenuring object at t0
-// must be marked by the cycle (the t0 young walk covers the Tenuring extent).
-// Returns the value read back through the tenured copy after the handoff.
+/// Starts a mark cycle when an old Int, 4242, is referred to only by an object in the Tenuring extent, runs more
+/// minors, and returns the Int as read through that object's promoted copy.
+///
+/// The cycle takes its snapshot (t0) before the tenure job copies the object, so the old Int is marked only if the
+/// snapshot walks the Tenuring extent. `skip_young_walk` leaves out the walk of the nursery, and the Int is then not
+/// marked. That the cycle started and ended is not checked. Throws if the Int is not old when the script needs it.
 [[maybe_unused]] i64 t0CoversTenuringScript(bool skip_young_walk) {
     HeapConfig cfg = regionConfig(1, 1);
     cfg.incremental_mark = true;
@@ -625,16 +712,16 @@ namespace {
     ThreadLocalHeap* h = heapOf(a);
     HPointer o = alloc::allocInt(4242);
     a.getRootSet().addRoot(&o);
-    for (int g = 0; g < 3; ++g) a.minorGC();          // o: old
+    for (int g = 0; g < 3; ++g) a.minorGC();          // `o` is now in the old generation.
     TEST_ASSERT(!inRegionNursery(a, o));
     HPointer y = alloc::tuple2(alloc::boxed(o), alloc::boxed(alloc::allocInt(1)), 0);
     a.getRootSet().addRoot(&y);
     a.getRootSet().removeRoot(&o);
     o = alloc::listNil();
-    a.minorGC();                                       // y: Fresh
+    a.minorGC();                                       // `y` is now in the Fresh extent.
     h->test_snapshot_skip_young_walk_ = skip_young_walk;
     h->test_force_major_trigger_ = true;
-    a.minorGC();                                       // y: Tenuring at this t0
+    a.minorGC();                                       // The cycle starts at the end of this minor, with `y` Tenuring.
     h->test_snapshot_skip_young_walk_ = false;
     for (int g = 0; g < 12 && h->getOldGen().cycleActive(); ++g) {
         for (int i = 0; i < 20000; ++i) (void)alloc::allocInt(i);
@@ -651,14 +738,17 @@ namespace {
 }
 }  // namespace
 
+/// Does nothing on Windows. Without `ECO_HEAP_VALIDATE`, the only check on the Int after the cycle was asked for is
+/// that it still reads 4242, which it may do even if it was freed. With it, the heap aborts at the end of a cycle if an
+/// old object that was reachable at t0 is not marked, and the test also runs the script without the walk, in a forked
+/// child, which must die of SIGABRT.
 Testing::TestCase testRegionT0CoversTenuring(
     "threaded-gc-07: the t0 young walk covers the Tenuring extent (an old object reachable only from it survives)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         TEST_ASSERT(t0CoversTenuringScript(false) == 4242);
 #if ECO_HEAP_VALIDATE
-        // Negative control: without the young walk IM1 must fire.
         const pid_t pid = fork();
         if (pid == 0) {
             (void)t0CoversTenuringScript(true);

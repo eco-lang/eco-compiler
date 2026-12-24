@@ -1,14 +1,38 @@
-//===- SpawnTest.cpp - the spawn primitive (plans/spawn-not-fork.md) -------===//
+//===- SpawnTest.cpp - Tests of starting child processes without fork ------===//
 //
-// platform::spawnChild is the one way the runtime, the kernels and the test
-// harnesses start a child process. These run in the process-isolated
-// PlatformServices suite: S1 registers a pthread_atfork counter and forks,
-// which must not leak into other tests.
+// `spawnChild` (`Spawn.hpp`) starts a child without running the handlers registered with `pthread_atfork`,
+// because the garbage collector's handlers would make every child costly to start. POSIX leaves it to the C
+// library whether `posix_spawn` runs them, so S1 checks the library that the test runs with. Most of the other
+// tests check what a child is given, such as its arguments, environment and streams, or how its end is reported.
 //
-// S1 pins the plan's premise (Phase 0 step 1): posix_spawn runs no
-// pthread_atfork handler (HEAP_075's prepare stops the GC gangs and takes
-// every runtime lock, so a fork-based spawn would pay that on every child),
-// while fork() runs them (the positive control).
+// The children that `spawnChild` starts are real processes: `/bin/sh` on POSIX, and the default shell on
+// Windows. A test that needs a child's output sends it to a file in the temporary directory and then removes the
+// file, which stays behind if a check fails first. The cases are added to an isolated suite, which runs each in
+// a process of its own. They need that because some change their process for good: S1 registers a
+// `pthread_atfork` handler, S6 sets an environment variable, and S10 ignores two signals and reserves one.
+//
+// What each test establishes, by the label in its name (S1 to S9 are compiled on POSIX only):
+//
+// - S1: starting and reaping a child does not run a `pthread_atfork` prepare handler. `fork` runs it once,
+//   which shows that the handler was registered.
+// - S2: the exit codes 0, 1 and 255 are reported unchanged.
+// - S3: starting a program that does not exist gives `ENOENT` and the pid -1.
+// - S4: with `StdioMode::ToFile`, output and error go to one file, in the order written, and a read from
+//   standard input fails.
+// - S5: with `StdioMode::StdinPipe`, the child reads a line as long as the one written to `stdinFd`, and
+//   `stdoutFd` is not set.
+// - S6: `kEnvMerge` adds a variable and keeps one of the parent's. `kEnvReplace` gives the child the variable
+//   in `env` and not that one of the parent's.
+// - S7: a child given a `cwd` runs in that directory.
+// - S8: six arguments that a shell or a quoting step could damage arrive unchanged.
+// - S9: a running child is polled as running, and after `killChild` its outcome is `SIGKILL`.
+// - S10 (Linux only): a reserved signal that the parent ignores is not ignored in the child, while `SIGUSR2`,
+//   ignored in the same way but not reserved, is.
+// - W1 (Windows only): `echo "a b"` run through the default shell prints the quotes as they were written.
+//
+// Among what is not tested here: on POSIX, the default and custom shells; on Windows, everything but W1; the modes
+// `Inherit`, `Pipes` and `RunPipes`; an input file for `ToFile`; a new session; a merged variable that replaces
+// one of the parent's; `pollChild` on a child that has ended; `ChildUsage`; and `killTreeOnRelease`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -41,9 +65,13 @@ namespace {
 
 #if !defined(_WIN32)
 
+/// How many times `countPrepare` has run in this process.
 std::atomic<int> g_prepareCalls{0};
+/// Counts one call. S1 registers it as a `pthread_atfork` prepare handler.
 void countPrepare() { g_prepareCalls.fetch_add(1); }
 
+/// Returns a spec that runs `script` with `/bin/sh -c`. The shell is given as `program`, with `shellKind` set
+/// to `kShellNone`.
 SpawnSpec shell(const std::string& script) {
     SpawnSpec spec;
     spec.program = "/bin/sh";
@@ -52,11 +80,13 @@ SpawnSpec shell(const std::string& script) {
     return spec;
 }
 
+/// Returns a path in the temporary directory that contains this process's pid and `name`. Creates no file.
 std::string tempPath(const std::string& name) {
     return (std::filesystem::temp_directory_path() /
             ("eco-spawn-test-" + std::to_string(::getpid()) + "-" + name)).string();
 }
 
+/// Returns the contents of the file at `path`, or an empty string if it cannot be opened.
 std::string slurp(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     std::ostringstream ss;
@@ -64,6 +94,8 @@ std::string slurp(const std::string& path) {
     return ss.str();
 }
 
+/// Starts the child that `spec` describes, waits for it to end, and returns its exit code. Throws if the child
+/// cannot be started or does not end by exiting. Closes no pipe, so `mode` should be one that makes none.
 int exitOf(const SpawnSpec& spec, StdioMode mode = StdioMode::Null) {
     SpawnedChild c = spawnChild(spec, mode, false);
     TEST_ASSERT(c.err == 0 && c.pid > 0);
@@ -72,13 +104,14 @@ int exitOf(const SpawnSpec& spec, StdioMode mode = StdioMode::Null) {
     return e.code;
 }
 
-// S1: no atfork handler runs for posix_spawn; fork runs it (control).
+/// S1: checks that `spawnChild` does not run a `pthread_atfork` prepare handler, and that `fork` runs it once.
+/// Parent and child handlers are not checked. The result holds for the C library the test runs with.
 void test_spawn_runs_no_atfork_handler() {
     TEST_ASSERT(pthread_atfork(countPrepare, nullptr, nullptr) == 0);
     const int before = g_prepareCalls.load();
     TEST_ASSERT(exitOf(shell("exit 0")) == 0);
     TEST_ASSERT(g_prepareCalls.load() == before);
-    const pid_t pid = ::fork();   // the positive control: fork IS the subject here
+    const pid_t pid = ::fork();   // Not `spawnChild`: this shows that the handler was registered.
     if (pid == 0) ::_exit(0);
     TEST_ASSERT(pid > 0);
     int st = 0;
@@ -86,14 +119,15 @@ void test_spawn_runs_no_atfork_handler() {
     TEST_ASSERT(g_prepareCalls.load() == before + 1);
 }
 
-// S2: exit statuses come back unchanged.
+/// S2: checks that the exit codes 0, 1 and 255 come back unchanged.
 void test_spawn_exit_codes() {
     TEST_ASSERT(exitOf(shell("exit 0")) == 0);
     TEST_ASSERT(exitOf(shell("exit 1")) == 1);
     TEST_ASSERT(exitOf(shell("exit 255")) == 255);
 }
 
-// S3: a program that does not exist fails the spawn itself (ENOENT): no child.
+/// S3: checks that a program found nowhere on `PATH` makes `spawnChild` itself fail, with `ENOENT` and the pid
+/// -1, instead of starting a child that then exits.
 void test_spawn_missing_program_fails() {
     SpawnSpec spec;
     spec.program = "eco-spawn-test-no-such-program";
@@ -103,7 +137,9 @@ void test_spawn_missing_program_fails() {
     TEST_ASSERT(c.pid == -1);
 }
 
-// S4: ToFile sends stdout and stderr to one file; stdin is /dev/null.
+/// S4: checks that `StdioMode::ToFile` sends output and error to one file, neither overwriting the other. With
+/// no `inputPath`, the child's `read` must fail, as it does at the end of the null device. It would fail too if
+/// the child inherited the test's own input, which in the isolated suite is the null device.
 void test_spawn_to_file_captures_both_streams() {
     SpawnSpec spec = shell("echo out; echo err 1>&2; read x || echo eof");
     spec.outputPath = tempPath("tofile");
@@ -113,7 +149,8 @@ void test_spawn_to_file_captures_both_streams() {
     TEST_ASSERT(text == "out\nerr\neof\n");
 }
 
-// S5: StdinPipe gives the parent the child's stdin.
+/// S5: checks that `StdioMode::StdinPipe` gives the parent the write end of the child's input and no `stdoutFd`.
+/// The child exits with the length of the line it reads, which must be that of "hello".
 void test_spawn_stdin_pipe() {
     SpawnSpec spec = shell("read x; exit ${#x}");
     SpawnedChild c = spawnChild(spec, StdioMode::StdinPipe, false);
@@ -124,9 +161,10 @@ void test_spawn_stdin_pipe() {
     TEST_ASSERT(e.exited && e.code == 5);
 }
 
-// S6: environment merge and replace.
+/// S6: checks `kEnvMerge` and `kEnvReplace`. The child exits with the value of `ECO_SPAWN_T`, which comes from
+/// `env`, or with 1 if the parent's `ECO_SPAWN_MARK` is missing after a merge or present after a replace.
 void test_spawn_environment() {
-    ::setenv("ECO_SPAWN_MARK", "1", 1);   // ours: inherited by Merge, absent under Replace
+    ::setenv("ECO_SPAWN_MARK", "1", 1);
     SpawnSpec merged = shell("[ -n \"$ECO_SPAWN_MARK\" ] || exit 1; exit $ECO_SPAWN_T");
     merged.envMode = kEnvMerge;
     merged.env = {{"ECO_SPAWN_T", "7"}};
@@ -137,7 +175,9 @@ void test_spawn_environment() {
     TEST_ASSERT(exitOf(replaced) == 9);
 }
 
-// S7: the working directory.
+/// S7: checks that a child given a `cwd` runs there, by its `pwd -P`. The directory is the temporary one, in
+/// canonical form because `pwd -P` prints a path without symbolic links. If the test itself runs in that
+/// directory, it cannot tell a `cwd` that was ignored.
 void test_spawn_cwd() {
     const auto dir = std::filesystem::canonical(std::filesystem::temp_directory_path());
     SpawnSpec spec = shell("pwd -P");
@@ -150,14 +190,15 @@ void test_spawn_cwd() {
     TEST_ASSERT(text == dir.string() + "\n");
 }
 
-// S8: argv reaches the child unchanged (no shell re-splitting): spaces,
-// quotes, backslashes, an empty argument, non-ASCII.
+/// S8: checks that arguments reach the child unchanged and are not split again: ones with a space, quotes,
+/// backslashes and non-ASCII text, an empty one, and one that looks like an option. The child prints each of
+/// its arguments in brackets.
 void test_spawn_argv_round_trip() {
     const std::vector<std::string> hostile = {"a b", "\"q\"", "back\\slash\\", "", "ünï ✓", "-c"};
     SpawnSpec spec;
     spec.program = "/bin/sh";
     spec.shellKind = kShellNone;
-    spec.args = {"-c", "for a in \"$@\"; do printf '[%s]' \"$a\"; done", "sh"};
+    spec.args = {"-c", "for a in \"$@\"; do printf '[%s]' \"$a\"; done", "sh"};  // "sh" is the script's `$0`.
     spec.args.insert(spec.args.end(), hostile.begin(), hostile.end());
     spec.outputPath = tempPath("argv");
     TEST_ASSERT(exitOf(spec, StdioMode::ToFile) == 0);
@@ -168,7 +209,9 @@ void test_spawn_argv_round_trip() {
     TEST_ASSERT(text == expected);
 }
 
-// S9: poll, kill and the signal outcome (the harnesses' timeout path).
+/// S9: checks that `pollChild` reports a child that has just been started as running, and that after `killChild`
+/// `waitChild` reports that `SIGKILL` ended it. The script uses `exec` so that `sleep` replaces the shell instead
+/// of being its child, and the kill leaves no `sleep` running.
 void test_spawn_poll_and_kill() {
     SpawnedChild c = spawnChild(shell("exec sleep 30"), StdioMode::Null, false);
     TEST_ASSERT(c.err == 0);
@@ -181,10 +224,13 @@ void test_spawn_poll_and_kill() {
 }
 
 #if defined(__linux__)
-// S10: a child never inherits an ignored reserved signal (SYS_013). exec keeps an ignored signal
-// ignored, and the process `eco run` execs starts with the sampler's signal ignored, so spawnChild
-// resets every reserved signal to its default. SIGUSR2, ignored the same way but not reserved,
-// stays ignored: the control that shows the mask is read from the child.
+/// S10: checks that a reserved signal the parent ignores is not ignored in the child.
+///
+/// An ignored signal stays ignored across an `exec`, and a program started through `replaceProcess` begins with
+/// the reserved signals ignored, so without the reset in `spawnChild` its children could ignore them too. The
+/// child's shell runs `grep`, which prints its own `SigIgn` mask from `/proc/self/status`, where bit `n - 1`
+/// stands for signal `n`. `SIGUSR2` is the control: it is ignored in the same way but not reserved, and must
+/// still be set in that mask, which shows that ignored signals do reach the process that is examined.
 void test_spawn_resets_reserved_signals() {
     const int sig = eco::platform::kSampleSignal;
     TEST_ASSERT(eco_signal_reserve(sig) == 0);
@@ -209,10 +255,10 @@ void test_spawn_resets_reserved_signals() {
 #endif  // !_WIN32
 
 #if defined(_WIN32)
-// W1: the default shell (cmd /d /s /c) runs the line as written: quotes inside it reach the command
-// unescaped. Spawn.cpp used to quote the line with CommandLineToArgvW escapes, which cmd does not
-// understand, so `echo "a b"` printed `\"a b\"` (cpp-review-bugs.md "Spawn: Windows shell quoting").
-// Not run in this repository's Linux CI; it needs the win-build preset.
+/// W1: checks that the default shell runs a command line as written, so that `echo "a b"` prints `"a b"`.
+///
+/// It guards against escaping the line by the rules for a program's arguments, which `cmd` does not
+/// understand: the quotes would then be printed as `\"`.
 void test_spawn_shell_line_quotes() {
     SpawnSpec spec;
     spec.program = "echo \"a b\"";
@@ -237,6 +283,7 @@ void test_spawn_shell_line_quotes() {
 
 }  // namespace
 
+// S10 is for Linux alone because it reads `/proc` and needs a real-time signal, which macOS does not have.
 void registerSpawnTests(IsolatedTestRunner::IsolatedTestCaseSuite& suite) {
 #if !defined(_WIN32)
     suite.add(Testing::TestCase("spawn/S1 posix_spawn runs no atfork handler; fork does", test_spawn_runs_no_atfork_handler));

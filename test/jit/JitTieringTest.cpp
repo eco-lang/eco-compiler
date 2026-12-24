@@ -1,17 +1,47 @@
-// Hot detection for eco-run's tiering (plans/eco-run-tiering-05-hot-sampler.md, SYS_014):
-// JitTiering/*. The switch and how it resolves, the sample ring, the address index, the sampler
-// on a real timer and on forged signals, the monitor on a scripted source, and the engine end to
-// end with the unit log's hot.csv.
+// Tiering starts a program at a low optimisation level and lowers its busy parts again at a higher one. If its switch
+// resolved wrongly, or its detector charged time to the wrong part, programs would normally still give the right
+// answers and only run at the wrong speed. These tests look at the switch and at the detector that samples.
 //
-// Every case that installs the sample handler, arms a timer or loads a program runs in a forked
-// child (ForkedChild.hpp): the handler stays installed for the life of a process and one engine
-// runs per process.
+// The parts are units, the pieces that the JIT compiles separately. `EcoHotSampler.h` describes the detector: a timer
+// on the CPU time of the program's thread sends it a signal, the handler puts a sample in a ring, and a monitor thread
+// takes the samples out, looks up their units in an address index, and reports a unit as hot, or over, when its sampled
+// CPU time reaches the threshold, theta. The default detector counts calls and loop iterations instead, so the cases
+// that load a program and tier choose the sampler by name.
 //
-// No case asserts a time or a number of signals. One signal stands for `1 + overrun` sample
-// periods, and the kernel sends at most one per scheduler tick whatever the period, so the cases
-// compare sampled CPU (the sum of weights times the period) with the thread's own CPU clock, and
-// where they must see something happen they wait for it (bounded only so that a broken build
-// fails instead of hanging). The numbers the cases print are for the developer. See JitTests.hpp.
+// The fixtures are scripted answers to the questions the switch asks (`scriptedProbes`), a hot source that reports what
+// the test queues (`ScriptedSource`), signals forged by calling the handler directly (`forgeSample`), and a program
+// that runs until it is told to stop (`kSpinProgram`).
+//
+// A sample stands for one timer period and for each further period that passed before it was delivered, so the number
+// of signals from a real timer says little. The cases with a real timer therefore look at sampled CPU time, which is
+// the sum of the samples' weights times the period. The cases that wait for samples give up after 60 s, so that a build
+// that takes none fails instead of hanging. Two cases compare sampled CPU time with the thread's own CPU clock:
+// `SamplerWeighsCpu` and `SamplerSkipsBlockedThread`.
+//
+// The cases of the sampler and the engine exist only on Linux x86-64. Each runs in a forked child, because the sample
+// handler stays installed for the life of a process, and because some of them change the environment. The unit
+// logs of the engine cases stay behind in directories named `/tmp/eco-jit-tiering-XXXXXX`.
+//
+// What the cases establish, by the name they are registered under after `JitTiering/`:
+// - `PolicyNames`, `HotMs` and `LoadFlags`: which texts the parsers of the switch, of theta and of the load flags take
+//   and refuse, and the names of the policies and of the reasons for tiering being off.
+// - `ResolvePolicy`: what decides whether a run tiers, in most cases the reason given when it does not, and which
+//   questions each detector asks, except whether the sampling one asks about a tracer.
+// - `Ring` and `Index`: the order, the limits and the counts of refusals of `SampleRing` and `UnitCodeIndex`, on
+//   one thread.
+// - `MonitorVerdicts` and `MonitorThread`: that a unit is told once, the text of `hot.csv`, and the start, the stop and
+//   the signal mask of the monitor's thread.
+// - `SamplerWeighsCpu` and `SamplerSkipsBlockedThread`: that sampled time follows the thread's own CPU time.
+// - `SamplerWeights` and `SamplerThetaZero`: on forged signals, the arithmetic of weights and theta.
+// - `SamplerStrays` and `SamplerForeignHandler`: which signals and ring entries are refused, and what a start does if
+//   the signal already has a handler or is ignored.
+// - `EngineHotCsv`, `EngineOff`, `EngineDestroyWithoutFinish` and `EngineSourceFailsAtMain`: an engine with tiering on,
+//   off, destroyed early, and unable to start its sampler.
+// - `LoadEnvironment`: the variables `ECO_RUN_TIER` and `ECO_RUN_TIER_HOT_MS`.
+//
+// Among what is not tested: a ring or an index used by two threads at once, beyond what an engine's run does with them,
+// a ring that fills up while a program is sampled, `HotMonitor::Config::afterPoll`, a timer that the system refuses, an
+// engine with a detector that counts, and the command line of `eco-run`.
 
 #include "JitTests.hpp"
 
@@ -53,6 +83,7 @@
 namespace {
 
 using namespace std::chrono_literals;
+/// The clock of the bounds on waiting. It never goes back.
 using Clock = std::chrono::steady_clock;
 using eco::jit::HotLog;
 using eco::jit::HotMonitor;
@@ -68,9 +99,11 @@ using eco::jit::TierProbes;
 using eco::jit::UnitCodeIndex;
 
 // ---------------------------------------------------------------------------------------------
-// The switch (Step 1)
+// The switch
 // ---------------------------------------------------------------------------------------------
 
+/// Checks the texts that `parseTierPolicy` takes and six that it refuses, and the name of every `TierPolicy` and
+/// `TierOff`. A refusal must leave the output alone. Also checks that `kDefaultTierPolicy` is `Off`.
 void testPolicyNames() {
     TierPolicy p = TierPolicy::Default;
     TEST_ASSERT(eco::jit::parseTierPolicy("on", p) && p == TierPolicy::On);
@@ -78,13 +111,12 @@ void testPolicyNames() {
     p = TierPolicy::On;
     for (const char *bad : {"yes", "", "ON", "1", "default", "on "})
         TEST_ASSERT(!eco::jit::parseTierPolicy(bad, p));
-    TEST_ASSERT(p == TierPolicy::On);   // a refusal leaves the output alone
+    TEST_ASSERT(p == TierPolicy::On);
     TEST_ASSERT(std::string(eco::jit::tierPolicyName(TierPolicy::Default)) == "default");
     TEST_ASSERT(std::string(eco::jit::tierPolicyName(TierPolicy::Off)) == "off");
     TEST_ASSERT(std::string(eco::jit::tierPolicyName(TierPolicy::On)) == "on");
     TEST_ASSERT(eco::jit::kDefaultTierPolicy == TierPolicy::Off);
 
-    // Every reason's spelling in `eco-run --verbose`, those step 06 produces included.
     const std::pair<TierOff, const char *> names[] = {
         {TierOff::None, ""},
         {TierOff::Default, "default"},
@@ -103,11 +135,19 @@ void testPolicyNames() {
         TEST_ASSERT(std::string(eco::jit::tierOffName(why)) == name);
 }
 
-// The probes a resolution asked, and their scripted answers.
+/// How often each question of `scriptedProbes` has been asked since its last call.
 int gReserveCalls = 0, gTimerCalls = 0, gTracerCalls = 0;
+/// Whether the sample signal can be reserved, and whether a sample timer can be made, as `scriptedProbes` answers.
 bool gReserveAnswer = true, gTimerAnswer = true;
+/// The process id of the tracer that `scriptedProbes` answers with, or 0 for none.
 long gTracerAnswer = 0;
 
+/// Returns probes that count each question in `gReserveCalls`, `gTimerCalls` and `gTracerCalls` and answer it from
+/// `gReserveAnswer`, `gTimerAnswer` and `gTracerAnswer`.
+///
+/// `environment` stands for the value of `ECO_RUN_TIER`, or is null for a variable that is not set. It is not copied.
+/// The platform is given as supported. The call sets the counts to 0 and the answers to those that allow tiering, so a
+/// test changes an answer after it.
 TierProbes scriptedProbes(const char *environment) {
     gReserveCalls = gTimerCalls = gTracerCalls = 0;
     gReserveAnswer = gTimerAnswer = true;
@@ -130,18 +170,28 @@ TierProbes scriptedProbes(const char *environment) {
     return p;
 }
 
+/// Checks `resolveTierPolicyWith` on scripted probes: the result, and in most cases the reason, the error text or which
+/// questions were asked. The reason given for a bad `ECO_RUN_TIER` is not checked.
+///
+/// The host's choice comes before `ECO_RUN_TIER`, and without either tiering is off. When it is asked for, each
+/// condition that rules it out is tried and must give the right reason, apart from `CoreSync`, which does not come from
+/// here. Where several conditions hold at once, only these orders are checked: the platform before eager, eager before
+/// the level, and the level before one thread and the census.
+///
+/// The questions that `tierProbesFor` leaves to each detector are checked too, except whether `Sample` asks about a
+/// tracer.
 void testResolvePolicy() {
     using eco::jit::resolveTierPolicyWith;
     std::string error;
     TierOff why = TierOff::None;
 
-    // Nothing decides: off, reason default, and no probe ran.
+    // Neither the host nor the environment decides.
     TierProbes p = scriptedProbes(nullptr);
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::Default, true, 0, 8, p, error, why) == TierPolicy::Off);
     TEST_ASSERT(why == TierOff::Default && error.empty());
     TEST_ASSERT(gReserveCalls + gTimerCalls + gTracerCalls == 0);
 
-    // The flag.
+    // The host decides, against the environment.
     p = scriptedProbes("on");
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::Off, true, 0, 8, p, error, why) == TierPolicy::Off);
     TEST_ASSERT(why == TierOff::Flag && error.empty());
@@ -150,7 +200,7 @@ void testResolvePolicy() {
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 0, 8, p, error, why) == TierPolicy::On);
     TEST_ASSERT(why == TierOff::None && error.empty());
 
-    // The environment, when the flag is not given.
+    // The environment decides.
     p = scriptedProbes("off");
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::Default, true, 0, 8, p, error, why) == TierPolicy::Off);
     TEST_ASSERT(why == TierOff::Environment && error.empty());
@@ -162,7 +212,7 @@ void testResolvePolicy() {
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::Default, true, 0, 8, p, error, why) == TierPolicy::Off);
     TEST_ASSERT(error == "ECO_RUN_TIER: expected off or on, got 'maybe'");
     error.clear();
-    // A flag makes a bad variable irrelevant.
+    // The host's choice makes a bad variable irrelevant.
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 0, 8, p, error, why) == TierPolicy::On);
     TEST_ASSERT(error.empty());
 
@@ -174,7 +224,7 @@ void testResolvePolicy() {
     p = scriptedProbes(nullptr);
     p.platform = false;
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, false, 0, 8, p, error, why) == TierPolicy::Off);
-    TEST_ASSERT(why == TierOff::Platform);   // wins over eager: off Linux x86-64 every run is eager
+    TEST_ASSERT(why == TierOff::Platform);   // and not `Eager`, which holds too
     p = scriptedProbes(nullptr);
     gReserveAnswer = false;
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 0, 8, p, error, why) == TierPolicy::Off);
@@ -183,8 +233,8 @@ void testResolvePolicy() {
     gTimerAnswer = false;
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 0, 8, p, error, why) == TierPolicy::Off);
     TEST_ASSERT(why == TierOff::Timer);
-    // 06: nothing to tier up to at or above the tier-up level; one compile thread; the call
-    // census. None of them runs a probe, and they are tried in this order after eager.
+    // Three more conditions that need no question to be asked: a base level that is not below the tier-up level, one
+    // compile thread, and the call census.
     for (unsigned level : {2u, 3u}) {
         p = scriptedProbes(nullptr);
         TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, level, 8, p, error, why) == TierPolicy::Off);
@@ -207,11 +257,11 @@ void testResolvePolicy() {
     p = scriptedProbes(nullptr);
     p.census = true;
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 2, 1, p, error, why) == TierPolicy::Off);
-    TEST_ASSERT(why == TierOff::Level);   // level, then one thread, then the census
+    TEST_ASSERT(why == TierOff::Level);   // and not `OneThread` or `Census`, which hold too
     p = scriptedProbes(nullptr);
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, false, 2, 1, p, error, why) == TierPolicy::Off);
     TEST_ASSERT(why == TierOff::Eager);
-    // D16: a tracer.
+    // A process that traces this one, such as a debugger.
     p = scriptedProbes(nullptr);
     gTracerAnswer = 1;
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 0, 8, p, error, why) == TierPolicy::Off);
@@ -220,8 +270,8 @@ void testResolvePolicy() {
     gTracerAnswer = 0;
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 0, 8, p, error, why) == TierPolicy::On);
     TEST_ASSERT(why == TierOff::None && error.empty());
-    // The default detector counts (CGEN_108, user ruling U6): it asks none of the sampler's
-    // probes, so no signal, no timer and no tracer turns tiering off. The other conditions stand.
+    // A detector that only counts, as the default one does, asks none of the three questions. A signal or timer that
+    // cannot be had, or a tracer, does not turn tiering off then. The level and the census still do.
     using eco::jit::TierDetect;
     using eco::jit::tierProbesFor;
     TEST_ASSERT(eco::jit::kDefaultTierDetect == TierDetect::CountLoops);
@@ -240,8 +290,8 @@ void testResolvePolicy() {
                     TierPolicy::Off);
         TEST_ASSERT(why == TierOff::Census);
     }
-    // The sampler asks all three; the either detector asks for the signal and the tracer, not
-    // the timer (its sampler may fail to start and leave the run counting).
+    // The sampling detector asks about the timer. One that samples and counts does not, because it can go on counting
+    // if its sampler cannot start. It does ask about the signal and the tracer.
     p = scriptedProbes(nullptr);
     gTimerAnswer = false;
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 0, 8, tierProbesFor(TierDetect::Sample, p), error,
@@ -261,6 +311,9 @@ void testResolvePolicy() {
     }
 }
 
+/// Checks three texts that `parseTierHotMs` takes, the limit of one hour among them, and nine that it refuses, and that
+/// a refusal leaves the output alone. Also checks that `resolveTierHotNs` returns the value a caller gives it. The test
+/// does not set the variable `ECO_RUN_TIER_HOT_MS`.
 void testHotMs() {
     uint64_t ms = 7;
     TEST_ASSERT(eco::jit::parseTierHotMs("0", ms) && ms == 0);
@@ -269,11 +322,12 @@ void testHotMs() {
     for (const char *bad : {"", "x", "-1", "1.5", "3600001", "1000000000", " 5", "5 ", "+5"})
         TEST_ASSERT(!eco::jit::parseTierHotMs(bad, ms));
     TEST_ASSERT(ms == 3600000);
-    // A value the caller gives is theta, whatever the environment says.
     std::string error;
     TEST_ASSERT(eco::jit::resolveTierHotNs(uint64_t(123), error) == 123 && error.empty());
 }
 
+/// Checks `cond` inside a function that returns an `int`, such as a scenario for `inChild`. If it is false, writes
+/// the condition and the line to stderr and makes the enclosing function return 1.
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
         if (!(cond)) {                                                                         \
@@ -283,15 +337,18 @@ void testHotMs() {
     } while (0)
 
 // ---------------------------------------------------------------------------------------------
-// The ring and the index (Step 2)
+// The ring and the index
 // ---------------------------------------------------------------------------------------------
 
+/// Checks a `SampleRing` of eight entries on one thread: that entries come out whole and in order while the ring
+/// wraps around many times, that a full ring keeps its entries and counts the new ones it drops, and that it takes
+/// entries again after `pop` and after `clear`.
 void testRing() {
     SampleRing ring(8);
     TEST_ASSERT(ring.capacity() == 8);
     SampleRing::Entry out[16];
     TEST_ASSERT(ring.pop(out, 16) == 0);
-    // Order, across many wrap-arounds, in batches smaller and larger than what is there.
+    // `max` is sometimes less than what is in the ring and sometimes more.
     uint64_t next = 1, expect = 1;
     for (int round = 0; round < 100; ++round) {
         const int n = 1 + round % 8;
@@ -310,14 +367,12 @@ void testRing() {
     }
     TEST_ASSERT(expect == next);
     TEST_ASSERT(ring.dropped() == 0);
-    // Full: the newest are dropped and counted, the oldest stay.
     for (uint64_t k = 0; k < 8; ++k) TEST_ASSERT(ring.push({100 + k, 1, 1}));
     TEST_ASSERT(!ring.push({200, 1, 1}));
     TEST_ASSERT(!ring.push({201, 1, 1}));
     TEST_ASSERT(ring.dropped() == 2);
     TEST_ASSERT(ring.pop(out, 16) == 8);
     for (uint64_t k = 0; k < 8; ++k) TEST_ASSERT(out[k].pc == 100 + k);
-    // Room again.
     TEST_ASSERT(ring.push({300, 1, 1}));
     TEST_ASSERT(ring.push({301, 1, 1}));
     ring.clear();
@@ -326,14 +381,20 @@ void testRing() {
     TEST_ASSERT(ring.pop(out, 16) == 1 && out[0].pc == 302);
 }
 
+/// Checks which unit and tier a `UnitCodeIndex` gives for addresses at the edges of its ranges, inside them and between
+/// them.
+///
+/// Also checks that an empty range is ignored, that a range overlapping an accepted one is refused and counted, that a
+/// full index drops and counts further records, and that an index can hold more records than one chunk and be read
+/// before all of them are added.
 void testIndex() {
     UnitCodeIndex index;
     TEST_ASSERT(index.find(0x1000).unit == kHostUnit);   // an empty index
-    index.add(0x5000, 0x5100, kEngineUnit, 0);            // the stub block
-    index.add(0x10000, 0x10040, 3, 0);                    // ends inside a page
+    index.add(0x5000, 0x5100, kEngineUnit, 0);            // stands for the stubs
+    index.add(0x10000, 0x10040, 3, 0);                    // ends inside a 4 KiB page
     index.add(0x10040, 0x12000, 4, 0);                    // begins where the last ended
-    index.add(0x20000, 0x21000, 3, 1);                    // unit 3 again, tier 1, on pages of its own
-    index.add(0x30000, 0x30000, 9, 0);                    // empty: ignored
+    index.add(0x20000, 0x21000, 3, 1);                    // unit 3 again, at tier 1
+    index.add(0x30000, 0x30000, 9, 0);                    // empty
     TEST_ASSERT(index.size() == 4);
 
     auto is = [&](uint64_t pc, uint32_t unit, int tier) {
@@ -341,24 +402,23 @@ void testIndex() {
         return h.unit == unit && h.tier == tier;
     };
     TEST_ASSERT(is(0, kHostUnit, 0));
-    TEST_ASSERT(is(0x4fff, kHostUnit, 0));                // below every record
+    TEST_ASSERT(is(0x4fff, kHostUnit, 0));                // below every range
     TEST_ASSERT(is(0x5000, kEngineUnit, 0));
     TEST_ASSERT(is(0x50ff, kEngineUnit, 0));
     TEST_ASSERT(is(0x5100, kHostUnit, 0));                // the end is exclusive
-    TEST_ASSERT(is(0xffff, kHostUnit, 0));                // between records
+    TEST_ASSERT(is(0xffff, kHostUnit, 0));                // between two ranges
     TEST_ASSERT(is(0x10000, 3, 0));
     TEST_ASSERT(is(0x1003f, 3, 0));
-    TEST_ASSERT(is(0x10040, 4, 0));                       // the object boundary
+    TEST_ASSERT(is(0x10040, 4, 0));                       // where two ranges meet
     TEST_ASSERT(is(0x11fff, 4, 0));
     TEST_ASSERT(is(0x12000, kHostUnit, 0));
     TEST_ASSERT(is(0x20000, 3, 1));
     TEST_ASSERT(is(0x20fff, 3, 1));
-    TEST_ASSERT(is(0x21000, kHostUnit, 0));               // above every record
+    TEST_ASSERT(is(0x21000, kHostUnit, 0));               // above every range
     TEST_ASSERT(is(UINT64_MAX, kHostUnit, 0));
     TEST_ASSERT(index.overlaps() == 0 && index.full() == 0);
 
-    // Overlaps are refused when the reader takes them, and counted: the first record keeps its
-    // range.
+    // A range is refused only when `find` takes it in, so the count is read after a `find`.
     index.add(0x11000, 0x13000, 7, 0);    // overlaps the end of unit 4
     index.add(0xf000, 0x10001, 7, 0);     // overlaps the start of unit 3
     index.add(0x10010, 0x10020, 7, 0);    // inside unit 3
@@ -372,7 +432,6 @@ void testIndex() {
     TEST_ASSERT(is(0x12800, kHostUnit, 0));
     TEST_ASSERT(index.overlaps() == 4);
 
-    // A full log drops further records and counts them; their addresses are host.
     UnitCodeIndex small(3);
     small.add(0x1000, 0x2000, 0, 0);
     small.add(0x2000, 0x3000, 1, 0);
@@ -383,7 +442,7 @@ void testIndex() {
     TEST_ASSERT(small.find(0x3800).unit == 2);
     TEST_ASSERT(small.find(0x4800).unit == kHostUnit);
 
-    // More records than one chunk holds, read in two goes.
+    // Three chunks of records. The first half is read before the second is added.
     UnitCodeIndex big;
     const uint32_t n = UnitCodeIndex::kChunkRecords * 2 + 17;
     for (uint32_t k = 0; k < n / 2; ++k) big.add(0x100000 + 64ull * k, 0x100000 + 64ull * k + 48, k, 0);
@@ -398,21 +457,24 @@ void testIndex() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The monitor on a scripted source, and hot.csv's text
+// The monitor on a scripted source, and the text of `hot.csv`
 // ---------------------------------------------------------------------------------------------
 
-/**
- * A hot source that reports what the test queued, and records what was called and where.
- */
+/// A hot source that reports the verdicts a test queues, and records how a monitor drives it.
+///
+/// It measures nothing: `score` is always 0, and `describe` gives fixed text. The test may read the members that are
+/// not atomic only under `mutex`, or while no monitor thread runs.
 struct ScriptedSource : HotSource {
     std::mutex mutex;
-    std::vector<HotVerdict> queued;      // reported by the next poll
-    std::vector<std::string> calls;      // "start", "stop", "poll"
+    std::vector<HotVerdict> queued;      ///< What the next `poll` reports, and then forgets.
+    std::vector<std::string> calls;      ///< "start", "stop" and "poll", in order. Polls in a row are one entry.
     std::atomic<int> polls{0};
     std::atomic<int> pollsAfterStop{0};
     std::atomic<bool> stopped{false};
-    bool startAnswer = true;
-    std::thread::id startThread, pollThread;
+    bool startAnswer = true;             ///< What `start` returns.
+    std::thread::id startThread, pollThread;   ///< The threads of the latest `start` and `poll`.
+    /// Whether the thread of the latest `poll` blocks SIGUSR1, the sample signal, SIGSEGV and SIGABRT. Until a `poll`
+    /// sets them, they hold the opposite of what `testMonitorThread` expects. On Windows they are not set.
     bool pollBlocksUsr1 = false, pollBlocksSample = false, pollBlocksSegv = true, pollBlocksAbrt = true;
 
     bool start(std::string &why) override {
@@ -453,7 +515,7 @@ struct ScriptedSource : HotSource {
     uint64_t score(uint32_t) const override { return 0; }
 };
 
-// Waits until `done` holds; false at the bound.
+/// Calls `done` about once a millisecond until it returns true. Returns false if that takes more than 60 s.
 bool waitFor(const std::function<bool()> &done) {
     const auto bound = Clock::now() + 60s;
     while (!done()) {
@@ -463,6 +525,11 @@ bool waitFor(const std::function<bool()> &done) {
     return true;
 }
 
+/// Checks what a `HotMonitor` without its thread does with verdicts, and the text of `hot.csv`.
+///
+/// Each unit is told to the listener once, with the score of its first verdict, and keeps the time of that poll. A
+/// verdict on a number that is not a unit's is ignored. `formatHotCsv` is compared with a whole expected text, once
+/// with rows and once for an empty log.
 void testMonitorVerdicts() {
     ScriptedSource source;
     HotMonitor::Config c;
@@ -478,7 +545,7 @@ void testMonitorVerdicts() {
     TEST_ASSERT(told.size() == 2 && told[0] == std::make_pair(2u, uint64_t(11)));
     TEST_ASSERT(told[1] == std::make_pair(5u, uint64_t(12)));
     TEST_ASSERT(monitor.overAt(2) == 2000 && monitor.overAt(5) == 2000 && monitor.overAt(3) == 0);
-    // A unit is told once; one out of range is ignored.
+    // Unit 2 was told before, and 8 and `kHostUnit` are not numbers of units.
     source.queued = {{2, 99}, {6, 13}, {8, 1}, {kHostUnit, 1}};
     monitor.pollNow(3000);
     TEST_ASSERT(told.size() == 3 && told[2] == std::make_pair(6u, uint64_t(13)));
@@ -486,7 +553,6 @@ void testMonitorVerdicts() {
     TEST_ASSERT(monitor.unitsOver() == 3);
     TEST_ASSERT(monitor.overAt(8) == 0 && monitor.overAt(kHostUnit) == 0);
 
-    // hot.csv from the source's description, the monitor's times and a state per unit.
     HotLog log;
     source.describe(log);
     const std::string text = eco::jit::formatHotCsv(log, monitor, 1000, [](uint32_t unit) {
@@ -503,8 +569,16 @@ void testMonitorVerdicts() {
                 "# eco-run hot samples v1\nunit,samples,cpu_s,state,over_s\n");
 }
 
+/// Checks a `HotMonitor` with its thread.
+///
+/// If the source refuses to start, `start` fails with the source's reason and the source is never polled. Otherwise the
+/// source starts on the calling thread, and is polled on another one, where the listener is told as well. `stop` stops
+/// the source before a last poll, and a second `stop` polls no more. The hooks for the thread's start and end are each
+/// called once.
+///
+/// Except on Windows, it also checks that the monitor's thread blocks SIGUSR1 and the sample signal but not SIGSEGV or
+/// SIGABRT, and that the calling thread does not block SIGUSR1 afterwards.
 void testMonitorThread() {
-    // A source that cannot start: its reason comes back and no thread runs.
     {
         ScriptedSource source;
         source.startAnswer = false;
@@ -539,7 +613,6 @@ void testMonitorThread() {
         TEST_ASSERT(monitor.start(why));
         TEST_ASSERT(monitor.running() && monitor.startedNs() != 0);
         TEST_ASSERT(!monitor.start(why));   // already running
-        // The thread polls by itself, and tells the listener of a verdict on its own thread.
         TEST_ASSERT(waitFor([&] { return source.polls.load() >= 3; }));
         {
             std::lock_guard<std::mutex> lock(source.mutex);
@@ -549,10 +622,9 @@ void testMonitorThread() {
         TEST_ASSERT(monitor.overAt(1) != 0 && monitor.unitsOver() == 1);
         monitor.stop();
         TEST_ASSERT(!monitor.running());
-        // The source stopped first, and the thread polled once more afterwards.
         TEST_ASSERT(source.pollsAfterStop.load() >= 1);
         const int polls = source.polls.load();
-        monitor.stop();   // idempotent
+        monitor.stop();
         TEST_ASSERT(source.polls.load() == polls);
     }
     TEST_ASSERT(started == 1 && ending == 1);
@@ -562,10 +634,9 @@ void testMonitorThread() {
     TEST_ASSERT(source.startThread == std::this_thread::get_id());
     TEST_ASSERT(source.pollThread != std::this_thread::get_id() && source.pollThread == toldOn);
 #if !defined(_WIN32)
-    // The monitor thread takes no asynchronous signal, and still takes a fault or an abort.
     TEST_ASSERT(source.pollBlocksUsr1 && source.pollBlocksSample);
     TEST_ASSERT(!source.pollBlocksSegv && !source.pollBlocksAbrt);
-    // The thread that started it kept its own mask.
+    // `start` blocks signals on the calling thread while it creates the other one.
     sigset_t mask;
     pthread_sigmask(SIG_SETMASK, nullptr, &mask);
     TEST_ASSERT(sigismember(&mask, SIGUSR1) == 0);
@@ -575,12 +646,17 @@ void testMonitorThread() {
 #if defined(__linux__) && defined(__x86_64__)   // the sampler runs here only
 
 // ---------------------------------------------------------------------------------------------
-// The sampler (Step 3)
+// The sampler
 // ---------------------------------------------------------------------------------------------
 
+/// How long `testSamplerWeighsCpu` and the watcher thread of `runSpinUntil` wait before they give up, which makes the
+/// case fail.
 constexpr auto kWaitBound = 60s;
 
-// Runs `scenario` in a forked child and fails with its stderr when it does not exit 0.
+/// Runs `scenario` in a forked child, where it may leave signal handlers and environment variables changed.
+///
+/// The test fails, with the child's stderr in the message, unless `scenario` returns 0. If it does, what the child
+/// wrote to stderr is printed.
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
@@ -588,17 +664,18 @@ void inChild(const std::function<int()> &scenario) {
     if (!r.stderrText.empty()) std::cout << r.stderrText;
 }
 
-// The calling thread's CPU time in nanoseconds.
+/// Returns the CPU time that the calling thread has used, in nanoseconds.
 uint64_t threadCpuNs() {
     timespec ts;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-// An index in which every address but 0 belongs to unit 0.
+/// Adds a range to `index`, which should be empty, that gives every address except 0 and `UINT64_MAX` to unit 0.
 void everythingIsUnitZero(UnitCodeIndex &index) { index.add(1, UINT64_MAX, 0, 0); }
 
-// A sampler configuration whose timer never expires in a test: only forged signals arrive.
+/// Returns the settings of a sampler for `units` units whose timer has a period of one hour of CPU time. It is not
+/// expected to expire in a test, so the only samples are forged ones.
 HotSampler::Config quietConfig(uint32_t units) {
     HotSampler::Config c;
     c.units = units;
@@ -606,8 +683,8 @@ HotSampler::Config quietConfig(uint32_t units) {
     return c;
 }
 
-// Calls the handler as the kernel would for a timer expiry of `generation` with `overrun`
-// overruns, interrupted at `pc`.
+/// Calls the sampler's handler on this thread, with the arguments of a signal from the timer of `generation` that
+/// interrupted the instruction at `pc`. `overrun` is the timer's overrun count.
 void forgeSample(uint32_t generation, int overrun, uint64_t pc) {
     siginfo_t info;
     std::memset(&info, 0, sizeof info);
@@ -621,7 +698,11 @@ void forgeSample(uint32_t generation, int overrun, uint64_t pc) {
     HotSampler::onSample(eco::jit::kTierSampleSignal, &info, &uc);
 }
 
-// (a), (f): a thread that burns CPU is sampled, and the weights add up to its CPU time.
+/// Checks that a real timer samples a busy thread for the CPU time it uses.
+///
+/// The thread computes until 300 ms of it have been sampled. The sampled time must be within 15 % of the thread's
+/// own CPU clock, all of it in unit 0, with no sample dropped or stray. The unit must be reported once, with a score of
+/// at least theta.
 void testSamplerWeighsCpu() {
     inChild([] {
         UnitCodeIndex index;
@@ -637,7 +718,6 @@ void testSamplerWeighsCpu() {
         }
         CHILD_CHECK(sampler.running() && HotSampler::handlerInstalled());
         const uint64_t cpu0 = threadCpuNs();
-        // Burn CPU until 300 ms of it were sampled, polling as the monitor would.
         const uint64_t want = 300'000'000;
         std::vector<HotVerdict> over;
         const auto bound = Clock::now() + kWaitBound;
@@ -665,25 +745,25 @@ void testSamplerWeighsCpu() {
                      (double)sampler.weight() / (double)t.samples,
                      (double)sampler.weight() / (double)t.samples * (double)c.periodNs / 1e6,
                      (double)c.periodNs / 1e6);
-        // Every sample was this thread's, in unit 0; none was lost or stray.
         CHILD_CHECK(t.samples >= 1 && sampler.unitSamples(0) == t.samples);
         CHILD_CHECK(sampler.weight() >= t.samples);
         CHILD_CHECK(t.sampledNs == sampled && sampled == sampler.weight() * c.periodNs);
         CHILD_CHECK(t.dropped == 0 && sampler.strays() == 0);
-        // The weights stand for the CPU the thread used: within 15 %. (Counting signals instead
-        // would be wrong by the mean weight.)
+        // A count of signals would be too low by a factor of the mean weight.
         const double ratio = (double)sampled / (double)cpu;
         if (ratio < 0.85 || ratio > 1.15) {
             std::fprintf(stderr, "sampled CPU is %.3f of the thread's CPU time\n", ratio);
             return 1;
         }
-        // The unit crossed theta, once.
         CHILD_CHECK(over.size() == 1 && over[0].unit == 0 && over[0].score >= c.hotNs);
         return 0;
     });
 }
 
-// (b): a thread that does not run is not sampled, however long it waits.
+/// Checks that a thread is not sampled for time in which it is blocked.
+///
+/// The sampled thread waits while another uses 100 ms of CPU. It may be sampled for at most the CPU time it used
+/// itself, plus one period, and it must have used less than 50 ms.
 void testSamplerSkipsBlockedThread() {
     inChild([] {
         UnitCodeIndex index;
@@ -716,8 +796,8 @@ void testSamplerSkipsBlockedThread() {
             std::unique_lock<std::mutex> lock(m);
             cv.wait(lock, [&] { return blocked; });
         }
-        // While it is blocked this thread uses 100 ms of CPU, so at least that much time passes:
-        // a timer on wall time, or on the process's CPU, would have sampled the sleeper.
+        // At least 100 ms pass on the wall clock and on the process's CPU clock, so a timer on either would have
+        // sampled the sleeper.
         const uint64_t mine = threadCpuNs();
         volatile uint64_t sink = 1;
         while (threadCpuNs() - mine < 100'000'000)
@@ -732,28 +812,31 @@ void testSamplerSkipsBlockedThread() {
             std::fprintf(stderr, "start: %s\n", why.c_str());
             return 1;
         }
-        // It is sampled for no more than the CPU it used itself (next to nothing), plus one period.
         if (sampledNs > cpuNs + c.periodNs) {
             std::fprintf(stderr, "a blocked thread was sampled for %llu ns; it used %llu ns of CPU\n",
                          (unsigned long long)sampledNs, (unsigned long long)cpuNs);
             return 1;
         }
-        CHILD_CHECK(cpuNs < 50'000'000);   // the sleeper did not spin
+        CHILD_CHECK(cpuNs < 50'000'000);   // else the limit above would show little
         return 0;
     });
 }
 
-// R-B4: the weight of a sample is 1 + its overrun count, and theta is met in sampled CPU, not in
-// signals (forged signals: the kernel's own are not in a test's hands).
+/// Checks, on forged signals, that a sample weighs 1 plus its overrun count, and that a unit is reported once, when its
+/// sampled CPU time reaches theta, however many signals that takes.
+///
+/// Also checks that both tiers' code counts for a unit, that time in the engine's and in host code counts for none,
+/// that a negative overrun count is taken as 0, and the pairs, columns and rows that `describe` gives for `hot.csv`,
+/// apart from unit 0's `cpu_s`. The pairs are looked up by key, and the places of three of them are checked.
 void testSamplerWeights() {
     inChild([] {
         UnitCodeIndex index;
         index.add(0x5000, 0x6000, kEngineUnit, 0);
         index.add(0x10000, 0x11000, 0, 0);
         index.add(0x20000, 0x21000, 1, 0);
-        index.add(0x30000, 0x31000, 1, 1);   // unit 1's tier-1 code
+        index.add(0x30000, 0x31000, 1, 1);
         HotSampler::Config c = quietConfig(3);
-        c.hotNs = 10ull * c.periodNs;          // theta: ten periods
+        c.hotNs = 10ull * c.periodNs;
         HotSampler sampler(index, c);
         std::string why;
         if (!sampler.start(why)) {
@@ -762,7 +845,7 @@ void testSamplerWeights() {
         }
         const uint32_t g = sampler.generation();
         std::vector<HotVerdict> over;
-        // Unit 0: three signals with three overruns each are twelve periods: over at the third.
+        // Each of these signals stands for four periods, so unit 0 passes the ten of theta at the third.
         forgeSample(g, 3, 0x10010);
         forgeSample(g, 3, 0x10020);
         sampler.poll(0, over);
@@ -770,8 +853,7 @@ void testSamplerWeights() {
         forgeSample(g, 3, 0x10030);
         sampler.poll(0, over);
         CHILD_CHECK(over.size() == 1 && over[0].unit == 0 && over[0].score == 12 * c.periodNs);
-        // Unit 1: nine signals without overrun are nine periods: not over, though it got three
-        // times the signals. Both tiers' code counts for the unit.
+        // Unit 1 gets three times as many signals as unit 0, and yet only nine periods.
         for (int k = 0; k < 9; ++k) forgeSample(g, 0, k % 2 ? 0x20040 : 0x30040);
         sampler.poll(0, over);
         CHILD_CHECK(over.size() == 1 && sampler.unitCpuNs(1) == 9 * c.periodNs);
@@ -779,11 +861,10 @@ void testSamplerWeights() {
         forgeSample(g, 0, 0x20040);
         sampler.poll(0, over);
         CHILD_CHECK(over.size() == 2 && over[1].unit == 1 && over[1].score == 10 * c.periodNs);
-        // A unit is reported once.
         forgeSample(g, 100, 0x10010);
         sampler.poll(0, over);
         CHILD_CHECK(over.size() == 2);
-        // Engine and host, and a negative overrun count read as none.
+        // One signal in the engine's code and two in host code.
         forgeSample(g, 1, 0x5010);
         forgeSample(g, 4, 0x7777);
         forgeSample(g, -1, 0x7777);
@@ -794,7 +875,6 @@ void testSamplerWeights() {
         CHILD_CHECK(t.sampledNs == sampler.weight() * c.periodNs && t.dropped == 0);
         CHILD_CHECK(sampler.strays() == 0);
         sampler.stop();
-        // What hot.csv shows of it.
         HotLog log;
         sampler.describe(log);
         auto pair = [&](const char *key) {
@@ -809,7 +889,7 @@ void testSamplerWeights() {
         CHILD_CHECK(pair("overlaps") == "0" && pair("log_full") == "0");
         CHILD_CHECK(pair("engine_s") == "7200.000000" && pair("host_s") == "21600.000000");
         CHILD_CHECK(log.pairs[9].first == "theta_ms" && pair("theta_ms") == "3.6e+07");
-        // five of unit 1's ten signals were in its tier-1 object
+        // Five of unit 1's ten signals were in its tier-1 code.
         CHILD_CHECK(log.pairs[10].first == "tier1_s" && pair("tier1_s") == "18000.000000");
         CHILD_CHECK(log.columns.size() == 2 && log.columns[0] == "samples" && log.columns[1] == "cpu_s");
         CHILD_CHECK(log.rows.size() == 2);   // unit 2 has no sample and no row
@@ -820,7 +900,8 @@ void testSamplerWeights() {
     });
 }
 
-// Theta 0: every sampled unit is over at its first sample.
+/// Checks that with a theta of 0 a unit is reported at its first sample, and that a unit without a sample is not
+/// reported.
 void testSamplerThetaZero() {
     inChild([] {
         UnitCodeIndex index;
@@ -833,7 +914,7 @@ void testSamplerThetaZero() {
         CHILD_CHECK(sampler.start(why));
         std::vector<HotVerdict> over;
         sampler.poll(0, over);
-        CHILD_CHECK(over.empty());   // a unit never sampled is not over
+        CHILD_CHECK(over.empty());
         forgeSample(sampler.generation(), 0, 0x20000);
         sampler.poll(0, over);
         CHILD_CHECK(over.size() == 1 && over[0].unit == 1);
@@ -841,7 +922,14 @@ void testSamplerThetaZero() {
     });
 }
 
-// (c), (d), (g), (h): what is not a sample of this run is a stray and is stored nowhere.
+/// Checks which signals and ring entries a sampler refuses and counts as strays, and that two samplers do not mix.
+///
+/// Strays are a signal sent by `kill` or `sigqueue`, a timer's signal on a thread other than the sampled one, a signal
+/// from the timer of an earlier sampler, and an entry of an earlier generation in the ring. A second sampler cannot
+/// start while the first runs. When it does start, it gets a new generation, and what the first left in the ring is
+/// gone without being counted.
+///
+/// After the last `stop` the handler must still be installed, and a signal must not end the process.
 void testSamplerStrays() {
     inChild([] {
         UnitCodeIndex index;
@@ -853,32 +941,29 @@ void testSamplerStrays() {
             return 1;
         }
         std::vector<HotVerdict> over;
-        // (c) Signals from outside: kill, and sigqueue with a value. One thread, so each is
-        // taken before its call returns.
+        // The second carries the right generation, but neither is from a timer. The process has one thread, so each
+        // signal is handled before the call that sends it returns.
         CHILD_CHECK(kill(getpid(), eco::jit::kTierSampleSignal) == 0);
         sigval v;
         v.sival_int = (int)first.generation();
         CHILD_CHECK(sigqueue(getpid(), eco::jit::kTierSampleSignal, v) == 0);
         first.poll(0, over);
         CHILD_CHECK(first.strays() == 2 && first.totals().samples == 0);
-        // (h) A timer instance that reaches a thread other than the one sampled.
         std::thread other([&] { forgeSample(first.generation(), 0, 0x1234); });
         other.join();
         first.poll(0, over);
         CHILD_CHECK(first.strays() == 3 && first.totals().samples == 0);
-        // The same instance on the sampled thread is a sample.
+        // The same signal on the sampled thread is a sample.
         forgeSample(first.generation(), 0, 0x1234);
         first.poll(0, over);
         CHILD_CHECK(first.strays() == 3 && first.totals().samples == 1);
-        // A second sampler cannot start beside it.
         HotSampler second(index, quietConfig(1));
         CHILD_CHECK(!second.start(why) && why.find("another sampler") != std::string::npos);
-        // What the first run leaves in the ring is not the second run's.
+        // This sample stays in the ring, because `first` is not polled again.
         forgeSample(first.generation(), 0, 0x1234);
         first.stop();
-        first.stop();   // idempotent
+        first.stop();   // does nothing
         CHILD_CHECK(!first.running());
-        // (d) Stop, then a new start with a new generation.
         if (!second.start(why)) {
             std::fprintf(stderr, "second start: %s\n", why.c_str());
             return 1;
@@ -886,30 +971,33 @@ void testSamplerStrays() {
         CHILD_CHECK(second.generation() == first.generation() + 1);
         second.poll(0, over);
         CHILD_CHECK(second.totals().samples == 0 && second.strays() == 0);   // the ring was emptied
-        // An instance of the first run's timer that arrives late.
+        // A signal of the first sampler's timer that arrives late.
         forgeSample(first.generation(), 0, 0x1234);
         second.poll(0, over);
         CHILD_CHECK(second.strays() == 1 && second.totals().samples == 0);
-        // (g) An entry of the earlier generation in the ring itself.
+        // An entry of the earlier generation that got into the ring in spite of the clearing.
         CHILD_CHECK(HotSampler::ring().push({0x1234, 1, first.generation()}));
         CHILD_CHECK(HotSampler::ring().push({0x1234, 2, second.generation()}));
         second.poll(0, over);
         CHILD_CHECK(second.strays() == 2 && second.totals().samples == 1 && second.weight() == 2);
         CHILD_CHECK(over.empty() || over[0].unit == 0);
-        // The first sampler's counts did not move.
         CHILD_CHECK(first.totals().samples == 1);
         second.stop();
-        // The handler stays installed after a stop: a late signal is dropped, not fatal.
+        // The signal's default action would end the process.
         CHILD_CHECK(HotSampler::handlerInstalled());
         CHILD_CHECK(kill(getpid(), eco::jit::kTierSampleSignal) == 0);
         return 0;
     });
 }
 
+/// Does nothing. It is a signal handler that is not the sampler's.
 void foreignHandler(int) {}
 
-// (e): somebody else's handler is left alone, and the sampler says why it did not start. A
-// process that starts with the signal ignored (SYS_013) is not "somebody else".
+/// Checks that a sampler does not start when the signal has another handler, that it says so in `why` and leaves that
+/// handler in place, and that polling it then is harmless.
+///
+/// An ignored signal does not count as having a handler: the sampler starts and installs its own, with the flags
+/// `SA_SIGINFO`, `SA_RESTART` and `SA_ONSTACK`. At the end `probeSampleTimer` must find that a timer can be made.
 void testSamplerForeignHandler() {
     inChild([] {
         UnitCodeIndex index;
@@ -928,9 +1016,9 @@ void testSamplerForeignHandler() {
         CHILD_CHECK(sigaction(eco::jit::kTierSampleSignal, nullptr, &cur) == 0);
         CHILD_CHECK(cur.sa_handler == &foreignHandler);
         std::vector<HotVerdict> over;
-        sampler.poll(0, over);   // harmless on a sampler that never started
+        sampler.poll(0, over);
         CHILD_CHECK(sampler.totals().samples == 0 && sampler.strays() == 0);
-        // Ignored, as after the exec of `eco run`: the sampler installs its handler.
+        // A program image can start this way, because one started by `replaceProcess` inherits the signal ignored.
         CHILD_CHECK(signal(eco::jit::kTierSampleSignal, SIG_IGN) != SIG_ERR);
         if (!sampler.start(why)) {
             std::fprintf(stderr, "start over SIG_IGN: %s\n", why.c_str());
@@ -948,11 +1036,13 @@ void testSamplerForeignHandler() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The engine (Step 4) and the loader's flags (Step 5)
+// The engine and the loader's flags
 // ---------------------------------------------------------------------------------------------
 
-// main calls @spin until @stop is set; @spin runs a loop of its own, so the time goes into
-// @spin's unit (a unit of its own with ECO_JIT_UNIT_MAX_OPS=0). main returns the number of calls.
+/// An MLIR program whose `main` calls `@spin` until `@stop` is no longer 0, and returns the number of calls.
+///
+/// `@spin` runs a loop of 200000 passes, so nearly all the time goes into its unit. With `ECO_JIT_UNIT_MAX_OPS=0`,
+/// which `spinLoadOptions` sets, that is another unit than `main`'s.
 const char *kSpinProgram = R"mlir(
 module {
   llvm.mlir.global external @stop(0 : i64) : i64
@@ -992,13 +1082,15 @@ module {
 }
 )mlir";
 
-// A fresh directory for a child's unit log, and the log prefix inside it.
+/// Creates a new directory for a unit log and returns the log's prefix in it, or an empty string if that fails. Nothing
+/// removes the directory.
 std::string unitLogPrefix() {
     std::string dir = "/tmp/eco-jit-tiering-XXXXXX";
     if (!mkdtemp(dir.data())) return {};
     return dir + "/log";
 }
 
+/// Returns the contents of the file at `path`, or an empty string if it cannot be read.
 std::string readFile(const std::string &path) {
     std::ifstream in(path, std::ios::binary);
     std::stringstream ss;
@@ -1006,10 +1098,14 @@ std::string readFile(const std::string &path) {
     return ss.str();
 }
 
+/// Returns whether there is a file at `path`.
 bool fileExists(const std::string &path) { return access(path.c_str(), F_OK) == 0; }
 
+/// Returns `text` up to its first line break, or all of it if it has none.
 std::string firstLine(const std::string &text) { return text.substr(0, text.find('\n')); }
 
+/// Returns the parts of `text` between the separators `sep`. An empty part at the end is left out, so "a," gives one
+/// part.
 std::vector<std::string> splitOn(const std::string &text, char sep) {
     std::vector<std::string> parts;
     std::stringstream ss(text);
@@ -1018,7 +1114,8 @@ std::vector<std::string> splitOn(const std::string &text, char sep) {
     return parts;
 }
 
-// The value of ` key=` in a unit log's first line, or "<missing>".
+/// Returns the value of `key` in `line`, which holds pairs such as ` key=value` with a space before each, or
+/// "<missing>".
 std::string pairOf(const std::string &line, const std::string &key) {
     const size_t at = line.find(" " + key + "=");
     if (at == std::string::npos) return "<missing>";
@@ -1026,6 +1123,12 @@ std::string pairOf(const std::string &line, const std::string &key) {
     return line.substr(from, line.find(' ', from) - from);
 }
 
+/// Returns the options for loading `kSpinProgram` at level 0 with the policy `tier`, the sampling detector and no
+/// speculative lowering.
+///
+/// It also changes the environment: `ECO_JIT_UNIT_MAX_OPS` becomes 0, which gives `@spin` a unit of its own, and
+/// `ECO_RUN_TIER` and `ECO_RUN_TIER_HOT_MS` are removed. So it is to be called in a child, before a test sets
+/// either of those two.
 eco::jit::LoadOptions spinLoadOptions(TierPolicy tier) {
     setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
     unsetenv("ECO_RUN_TIER");
@@ -1035,18 +1138,21 @@ eco::jit::LoadOptions spinLoadOptions(TierPolicy tier) {
     o.speculate = eco::jit::SpeculatePolicy::Off;
     o.fatalPrefix = "JitTiering: ";
     o.tier = tier;
-    // These cases are the sampler's (SYS_014). The default detector counts (CGEN_108, user
-    // ruling U6), so the sampler is named: it stays covered while it is a test-host choice.
+    // The default detector only counts.
     o.tierDetect = eco::jit::TierDetect::Sample;
     return o;
 }
 
+/// Returns the number of the unit that holds the function `name`, which must be in the plan of `e`.
 uint32_t unitOf(const eco::jit::LazyEngine &e, const std::string &name) {
     return e.plan().index.functions[e.plan().index.byName.lookup(name)].unit;
 }
 
-// Runs the spin program's main on this thread until `enough` holds (checked on another thread),
-// then lets it return. Returns main's value, or -1 when the bound was reached first.
+/// Runs the `main` of `p`, which must be `kSpinProgram`, on this thread until `enough` returns true, and then lets it
+/// return.
+///
+/// `enough` is called about once a millisecond on another thread. Returns the value of `main`, or -1 if `kWaitBound`
+/// passed first or `@stop` was not found. `@stop` stays set, so a second run of the same program would end at once.
 int64_t runSpinUntil(eco::jit::LinkedProgram &p, const std::function<bool()> &enough) {
     auto stopAt = p.engine->jit().lookupAll({"stop"});
     if (!stopAt) {
@@ -1071,8 +1177,15 @@ int64_t runSpinUntil(eco::jit::LinkedProgram &p, const std::function<bool()> &en
     return bounded ? -1 : calls;
 }
 
-// With tiering on, a run samples its mutator, finds the unit the time goes into, and writes
-// hot.csv; the unit log says tier=on.
+/// Checks a run with tiering on, from the load to its unit log.
+///
+/// The load reserves the sample signal, but installs no handler and starts no monitor before `markMainStarted`. The run
+/// goes on until the unit of `@spin` was found hot and has 30 ms of sampled CPU time.
+///
+/// `finishForExit` stops the monitor and writes `hot.csv`, and a second call leaves that file as it is. In the file,
+/// the number and the weight of the samples must agree with the engine's totals, the rows must be in unit order, and a
+/// unit must have a time in `over_s` exactly if its CPU time reached theta. The unit of `@spin` must have the most. The
+/// first line of `events.csv` must hold the tiering keys.
 void testEngineHotCsv() {
     inChild([] {
         const std::string prefix = unitLogPrefix();
@@ -1095,8 +1208,7 @@ void testEngineHotCsv() {
         CHILD_CHECK(e.hotSource() && e.hotMonitor());
         CHILD_CHECK(std::string(e.hotSource()->name()) == "sample");
         CHILD_CHECK(e.tierHotNs() == 10'000'000);
-        CHILD_CHECK(eco_signal_reserved(eco::jit::kTierSampleSignal) == 1);   // the load reserved it
-        // Nothing is armed before main: no handler, no monitor thread, no sample.
+        CHILD_CHECK(eco_signal_reserved(eco::jit::kTierSampleSignal) == 1);
         CHILD_CHECK(!HotSampler::handlerInstalled() && !e.hotMonitor()->running());
         CHILD_CHECK(p->lazyTotals().tierSamples == 0);
         const uint32_t spin = unitOf(e, "spin"), main = unitOf(e, "eco_main");
@@ -1104,7 +1216,7 @@ void testEngineHotCsv() {
         e.markMainStarted();
         CHILD_CHECK(HotSampler::handlerInstalled() && e.hotMonitor()->running());
         CHILD_CHECK(e.tierPolicy() == TierPolicy::On && e.tierOffDetail().empty());
-        // Run until the monitor found @spin's unit hot and three thetas of it were sampled.
+        // 30 ms is three times theta.
         const int64_t calls = runSpinUntil(*p, [&] {
             return e.hotMonitor()->overAt(spin) != 0 && e.hotSource()->score(spin) >= 30'000'000;
         });
@@ -1114,27 +1226,24 @@ void testEngineHotCsv() {
             return 1;
         }
         CHILD_CHECK(calls >= 1);
-        CHILD_CHECK(!fileExists(prefix + ".hot.csv"));   // written at the exit report only
+        CHILD_CHECK(!fileExists(prefix + ".hot.csv"));
         p->finishForExit();
         CHILD_CHECK(!e.hotMonitor()->running());
-        CHILD_CHECK(HotSampler::handlerInstalled());     // never uninstalled
+        CHILD_CHECK(HotSampler::handlerInstalled());
         const eco::jit::LazyTotals t = p->lazyTotals();
         CHILD_CHECK(t.tierSamples > 0 && t.tierSampledNs >= 30'000'000 && t.tierSamplesDropped == 0);
         CHILD_CHECK(e.tierUnitsOver() >= 1);
-        CHILD_CHECK(hooks.load() >= 2);   // a caller's hooks still see every publication
+        CHILD_CHECK(hooks.load() >= 2);   // the caller's hook is called beside the engine's own
 
-        // events.csv's first line.
         const std::string events = firstLine(readFile(prefix + ".events.csv"));
         CHILD_CHECK(pairOf(events, "tier") == "on" && pairOf(events, "tier_hot_ms") == "10");
         CHILD_CHECK(events.find(" spec_threads=") < events.find(" tier=on tier_hot_ms=10 tier_level=2"));
-        // 06's keys come last: the level, k and the eligible units.
         CHILD_CHECK(pairOf(events, "tier_level") == "2");
         CHILD_CHECK(pairOf(events, "tier_threads") == std::to_string(e.tierThreads()));
         CHILD_CHECK(pairOf(events, "tier_eligible") == std::to_string(e.tierEligibleUnits()));
         CHILD_CHECK(events.find(" tier_level=") < events.find(" tier_threads=") &&
                     events.find(" tier_threads=") < events.find(" tier_eligible="));
 
-        // hot.csv.
         const std::vector<std::string> lines = splitOn(readFile(prefix + ".hot.csv"), '\n');
         CHILD_CHECK(lines.size() >= 3);
         const std::string &head = lines[0];
@@ -1148,11 +1257,11 @@ void testEngineHotCsv() {
         CHILD_CHECK(pairOf(head, "theta_ms") == "10");
         CHILD_CHECK(std::stoull(pairOf(head, "weight")) * 1'000'000ull == t.tierSampledNs);
         CHILD_CHECK(lines[1] == "unit,samples,cpu_s,state,over_s");
-        // One row per sampled unit, in unit order; @spin's has the most CPU and is over.
         double best = -1, spinCpu = -1;
         long last = -1;
         std::string spinState, spinOver;
         for (size_t k = 2; k < lines.size(); ++k) {
+            // The added separator keeps the last cell if it is empty.
             const std::vector<std::string> cells = splitOn(lines[k] + ",", ',');
             CHILD_CHECK(cells.size() >= 4);
             const long unit = std::stol(cells[0]);
@@ -1160,8 +1269,7 @@ void testEngineHotCsv() {
             last = unit;
             const double cpu = std::stod(cells[2]);
             best = std::max(best, cpu);
-            // The state is the unit's tier state as the run ended (06); a unit has an over time
-            // exactly when it was sampled for theta, and a unit found hot is never left cold.
+            // `cells[3]` is the unit's tier state when the file was written. A unit found hot is no longer cold.
             const bool over = cells.size() > 4 && !cells[4].empty();
             bool known = false;
             for (const char *s : {"ineligible", "cold", "queued", "lowering", "linking", "hot",
@@ -1181,7 +1289,6 @@ void testEngineHotCsv() {
         std::fprintf(stderr, "  engine: %llu signals, %.1f ms sampled, @spin %.1f ms, over after %s s\n",
                      (unsigned long long)t.tierSamples, (double)t.tierSampledNs / 1e6, spinCpu * 1e3,
                      spinOver.c_str());
-        // A second finishForExit changes nothing.
         const std::string before = readFile(prefix + ".hot.csv");
         p->finishForExit();
         CHILD_CHECK(readFile(prefix + ".hot.csv") == before);
@@ -1189,8 +1296,11 @@ void testEngineHotCsv() {
     });
 }
 
-// With tiering off, nothing of it exists: no hot.csv (a stale one is removed), no handler, no
-// thread, zero totals; the unit log says tier=off.
+/// Checks a run with tiering off, once by the host's choice and once because nobody asked for it.
+///
+/// The engine has no hot source and no monitor, the sample handler is not installed, and the sample totals are 0. A
+/// `hot.csv` left from an earlier run is removed by the load, and none is written. The first line of `events.csv` says
+/// `tier=off`.
 void testEngineOff() {
     inChild([] {
         const std::string prefix = unitLogPrefix();
@@ -1227,8 +1337,11 @@ void testEngineOff() {
     });
 }
 
-// An engine destroyed while it samples, without finishForExit: the destructor deletes the timer
-// and joins the monitor before the index is freed.
+/// Checks that an engine destroyed while it samples, without `finishForExit`, stops its monitor thread and its sampler.
+///
+/// The thread hooks must have been called for as many ends as starts, no `hot.csv` is written, and another sampler can
+/// start. While that one runs, the thread uses 30 ms of CPU, and the new sampler must count no sample and no stray. The
+/// order in which the destructor frees things is not checked.
 void testEngineDestroyWithoutFinish() {
     inChild([] {
         const std::string prefix = unitLogPrefix();
@@ -1250,13 +1363,12 @@ void testEngineDestroyWithoutFinish() {
         HotMonitor *monitor = p->engine->hotMonitor();
         CHILD_CHECK(monitor->running());
         CHILD_CHECK(runSpinUntil(*p, [&] { return monitor->overAt(spin) != 0; }) >= 0);
-        // The monitor registered with the host like a compile thread: two of those, and it; and
-        // the external-name check job (tiering 12, B4), which started and ended before main.
+        // Two compile threads, the monitor, and the thread that checks the program's external names during the load.
         CHILD_CHECK(started.load() == 4);
         p->engine.reset();
         CHILD_CHECK(ending.load() == 4);
-        CHILD_CHECK(!fileExists(prefix + ".hot.csv"));   // the file is the exit report's
-        // The timer is gone and the sampler's slot is free: another sampler starts.
+        CHILD_CHECK(!fileExists(prefix + ".hot.csv"));
+        // Only one sampler can run in a process at a time.
         UnitCodeIndex index;
         everythingIsUnitZero(index);
         HotSampler next(index, quietConfig(1));
@@ -1265,7 +1377,7 @@ void testEngineDestroyWithoutFinish() {
             std::fprintf(stderr, "the destroyed engine left its sampler running: %s\n", why.c_str());
             return 1;
         }
-        // And nothing of the old run reaches it.
+        // A signal of the old timer would be counted as a stray.
         volatile uint64_t sink = 1;
         const uint64_t cpu0 = threadCpuNs();
         while (threadCpuNs() - cpu0 < 30'000'000)
@@ -1278,8 +1390,10 @@ void testEngineDestroyWithoutFinish() {
     });
 }
 
-// A hot source that cannot start at main turns tiering off with the reason `timer` and its own
-// words; the run goes on.
+/// Checks that tiering is turned off if the sampler cannot start when `main` does, and that the program still runs.
+///
+/// Another handler takes the sample signal between the load and `markMainStarted`. The reason must be `TierOff::Timer`,
+/// with the sampler's own words as the detail. No `hot.csv` is written, and the other handler stays installed.
 void testEngineSourceFailsAtMain() {
     inChild([] {
         const std::string prefix = unitLogPrefix();
@@ -1292,7 +1406,6 @@ void testEngineSourceFailsAtMain() {
             return 1;
         }
         CHILD_CHECK(p->tier == TierPolicy::On);
-        // Somebody takes the signal between the load and main (as the signal storm test hook does).
         struct sigaction foreign;
         std::memset(&foreign, 0, sizeof foreign);
         foreign.sa_handler = &foreignHandler;
@@ -1316,9 +1429,14 @@ void testEngineSourceFailsAtMain() {
     });
 }
 
-// The loader reads ECO_RUN_TIER and ECO_RUN_TIER_HOT_MS, and refuses a bad value before any work.
+/// Checks how `loadProgram` takes `ECO_RUN_TIER` and `ECO_RUN_TIER_HOT_MS`.
+///
+/// A bad value of either makes the load fail, and for one of each the message is checked. A policy chosen by the host
+/// makes a bad `ECO_RUN_TIER` irrelevant. Good values set the policy and theta. An eager load does not tier, even with
+/// `ECO_RUN_TIER=on`, and a theta given by the host comes before the variable.
 void testLoadEnvironment() {
     inChild([] {
+        // Loads the program with `o`, or returns null and sets `error` to the message.
         auto load = [](eco::jit::LoadOptions o, std::string &error) -> std::unique_ptr<eco::jit::LinkedProgram> {
             auto p = eco::jit::loadProgram(llvm::MemoryBuffer::getMemBufferCopy(kSpinProgram, "spin"), o);
             if (!p) {
@@ -1328,7 +1446,6 @@ void testLoadEnvironment() {
             return std::make_unique<eco::jit::LinkedProgram>(std::move(*p));
         };
         std::string error;
-        // A bad ECO_RUN_TIER fails the load; a flag makes it irrelevant.
         eco::jit::LoadOptions o = spinLoadOptions(TierPolicy::Default);
         setenv("ECO_RUN_TIER", "maybe", 1);
         CHILD_CHECK(!load(o, error));
@@ -1339,7 +1456,7 @@ void testLoadEnvironment() {
             auto p = load(o, error);
             CHILD_CHECK(p && p->tierOff == TierOff::Flag);
         }
-        // A bad ECO_RUN_TIER_HOT_MS fails it too, whatever the policy.
+        // Theta is checked even in a run that does not tier.
         setenv("ECO_RUN_TIER", "off", 1);
         setenv("ECO_RUN_TIER_HOT_MS", "soon", 1);
         o.tier = TierPolicy::Default;
@@ -1348,7 +1465,6 @@ void testLoadEnvironment() {
                     std::string::npos);
         setenv("ECO_RUN_TIER_HOT_MS", "3600001", 1);
         CHILD_CHECK(!load(o, error));
-        // Good values: the variable decides when no flag does, and theta follows.
         setenv("ECO_RUN_TIER_HOT_MS", "25", 1);
         error.clear();
         {
@@ -1361,14 +1477,12 @@ void testLoadEnvironment() {
             auto p = load(o, error);
             CHILD_CHECK(p && p->tier == TierPolicy::On && p->engine->tierHotNs() == 25'000'000);
         }
-        // An eager run does not tier.
         o.eager = true;
         {
             auto p = load(o, error);
             CHILD_CHECK(p && p->tier == TierPolicy::Off && p->tierOff == TierOff::Eager);
             CHILD_CHECK(!p->engine->hotMonitor());
         }
-        // A caller's theta wins over the variable.
         o.eager = false;
         o.tierHotNs = 7'000'000;
         {
@@ -1381,6 +1495,8 @@ void testLoadEnvironment() {
 
 #endif // Linux x86-64
 
+/// Checks that `applyLoadFlags` takes `--tier=on` alone and `--tier=off` beside other flags, and that the last `--tier`
+/// counts. Also checks its messages for a bad value and for `--tier` without one. A bad value leaves the policy alone.
 void testLoadFlags() {
     eco::jit::LoadOptions o;
     std::string error;

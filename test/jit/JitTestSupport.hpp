@@ -1,7 +1,13 @@
 #pragma once
 
-// Helpers for the lazy JIT's C++ tests (test/jit/): compile LLVM IR text to an object in memory
-// for the pinned eco target, as a unit object would be emitted.
+// The C++ tests of the lazy JIT need object files to link and programs to split into units, without a front end to
+// make them. This header makes both.
+//
+// An object starts as LLVM IR. `compileIR` turns it into the bytes of an object file, for the target machine that
+// `eco::createEcoTargetMachine` makes, and `objectBuffer` wraps such bytes for a function that takes a memory buffer.
+// These objects do not go through `eco::runEcoBackend`: no `__eco_*` marker is expanded and no statepoint is inserted.
+//
+// A program is the text of an MLIR module in the LLVM dialect, which `syntheticProgram` generates at a chosen size.
 
 #include "../allocator/TestHelpers.hpp"
 #include "../../runtime/src/codegen/EcoBackend.h"
@@ -22,7 +28,8 @@
 
 namespace JitTestSupport {
 
-// Initialises LLVM's native target once per process.
+/// Initializes LLVM's native target, with its assembly printer and parser, on the first call in the process. Later
+/// calls do nothing. It may be called from several threads at once.
 inline void initNativeTarget() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -32,8 +39,14 @@ inline void initNativeTarget() {
     });
 }
 
-// Compiles the LLVM IR `ir` to an object for eco's pinned target at `optLevel`, with frame
-// pointers kept, and returns its bytes. Fails the test on a parse or emission error.
+/// Compiles the LLVM IR text `ir` in memory and returns the bytes of the object file.
+///
+/// `optLevel` is only the code generation level: no IR optimization pipeline runs. Every function that `ir` defines
+/// keeps its frame pointer. The target machine has the default `eco::EcoObjectCodegenOptions`, which suit a system
+/// linker, so the object lacks what the unwind and initializer options add for a JIT.
+///
+/// Throws `std::runtime_error` if `ir` does not parse, if there is no target machine, or if the target cannot emit
+/// objects. An LLVM fatal error during emission is not reported as an exception.
 inline std::string compileIR(const std::string &ir, unsigned optLevel = 0) {
     initNativeTarget();
     llvm::LLVMContext ctx;
@@ -59,15 +72,23 @@ inline std::string compileIR(const std::string &ir, unsigned optLevel = 0) {
     return std::string(buffer.begin(), buffer.end());
 }
 
-// Returns a memory buffer holding a copy of `bytes`, named `name`.
+/// Returns a memory buffer that holds its own copy of `bytes` and has `name` as its identifier.
 inline std::unique_ptr<llvm::MemoryBuffer> objectBuffer(const std::string &bytes,
                                                         const std::string &name) {
     return llvm::MemoryBuffer::getMemBufferCopy(bytes, name);
 }
 
-// A program of `n` functions in the LLVM dialect: f<i> calls f<i+1> and f<2i> when they exist,
-// `step$cap` (a `$cap` body, import-copied at -O1 and above) in a loop, and reads global g<i mod 7>,
-// whose initializer takes the address of f<i>. main calls f0.
+/// Returns the text of an MLIR module in the LLVM dialect with functions `f0` to `f<n-1>`, a `main` that calls `f0`,
+/// and what they use. `n` must be at least 1, because `main` calls `f0` whatever `n` is.
+///
+/// Each `f<i>`:
+/// - reads the internal global `g<i mod 7>`, whose initializer is the address of `f<i mod 7>`;
+/// - calls `step$cap` once, a function that adds 1 to its argument. It is small, and has the `$cap` suffix of a
+///   closure's fast entry point, so that above level 0 the split may copy it into units that call it;
+/// - calls `f<i+1>` if there is one, and `f<2i>` if there is one and `i` is not 0.
+///
+/// There are `min(n, 7)` globals. The functions add the addresses they read into their results, so the value `main`
+/// returns depends on where the code is placed.
 inline std::string syntheticProgram(int n) {
     std::string s = "module {\n";
     s += "  llvm.func @step$cap(%x: i64) -> i64 {\n"

@@ -1,29 +1,30 @@
 //===- KernelExports.h - C-linkage exports of the Eco kernel functions ----===//
 //
-// Declarations of the eco kernel exports: the C-linkage functions through which compiled Elm code reaches the
-// native implementations of the `Eco.*` modules (MVar, Crash, GC, Hash and NativeDriver).
+// Elm code compiled to native code cannot call a C++ function by its C++ name. This header declares the functions
+// with C linkage through which it reaches the C++ side of the `eco/kernel` package: the kernel modules Crash, MVar,
+// Hash, GC and NativeDriver. It also has the guard that keeps a C++ exception from leaving such a function.
 //
-// Each export is named `Eco_Kernel_<Module>_<function>`, after the kernel function `Eco.Kernel.<Module>.<function>`
-// that Elm code calls, and is declared `extern "C"` so that the name is not mangled and generated code can be
-// linked against it by that name.
+// An *export* is one of these functions. `Eco_Kernel_<Module>_<function>` is the kernel function that Elm code calls
+// as `Eco.Kernel.<Module>.<function>`. A suffix `_Int`, `_Float` or `_Char` marks a variant of it, which the compiler
+// chooses where a value whose type the kernel leaves open is known to be of that type. The two functions with
+// `register` in their names are not kernel functions, but are for the C++ code that starts a program.
 //
-// Every argument and result is one 64-bit word. An Int travels as an `int64_t` and a Float as a `double`; every
-// other value is an `HPtr`, the encoded `HPointer` of a heap value or of an embedded constant. A Bool is one of the
-// True and False constants, never a C `bool`. One departure from the declared C types recurs: an MVar id arrives
-// as a `uint64_t` holding the Int.
+// An `HPtr` is an Elm value in the form compiled code passes it: a reference to a heap object, or an embedded
+// constant such as Unit, True or the empty String. An Int is passed as an `int64_t`, except that the id of an MVar is
+// declared `uint64_t`, and a Float as a `double`. A Char is a code point, which the variants below return as a
+// `uint32_t` and take as a `uint64_t`.
 //
-// Most exports return a Task, and calling one does none of its work. It captures its arguments and returns a Task
-// whose work is done each time the scheduler runs it, as `Elm::Platform::makeBinding` describes. The comment on
-// each export says what that Task succeeds with and how it fails. An IO failure is the IO error tuple
-// `(tag, path, message)`: an Int classifying the error (derived from `errno` where there is one), the path concerned
-// or an empty string, and a message. A few Tasks fail with a plain String instead, and each such comment says so.
-// The exports that act when called, and return no Task, are `Crash.crash`, the two
-// Hash functions and the GC root hooks.
+// Most exports return a Task, and calling one does none of the Task's work. The work is done each time the Task runs,
+// so a Task that is run twice does it twice. The comment on such an export says what the Task does and how it can
+// fail. The Crash and Hash exports and the `register` functions return no Task, and act when they are called.
 //
-// This header also provides `ECO_KERNEL_GUARD`, which every export's definition wraps around its body so that a C++
-// exception becomes a fatal abort instead of unwinding out of a C-linkage function
-// (test/scripts/check-eco-kernel-guard.sh checks this). For a Task-returning export the guard covers only building the
-// Task; an exception from the Task's body, when it runs, is caught by the binding trampoline (TaskBinding.hpp).
+// An export that returns a Task or a String can allocate on the Elm heap, and so run a garbage collection, which can
+// move or free any object its caller has not rooted. The exports are for the thread that runs Elm code.
+//
+// An exception must not leave a function with C linkage that compiled code calls, so the definitions of the exports
+// wrap their bodies in `ECO_KERNEL_GUARD`; the two `register` functions do not.
+// `test/scripts/check-eco-kernel-guard.sh` looks for an export that lacks the guard. For an export that returns a Task,
+// the guard covers only the making of the Task, not the work done when it runs.
 //
 //===----------------------------------------------------------------------===//
 
@@ -42,12 +43,10 @@ using Elm::HPtr;
 namespace Eco {
 namespace Kernel {
 
-/// Reports an unrecoverable native fault and aborts the process, through the runtime's one fatal path,
-/// `Elm::Platform::reportFatal` (platform/Fatal.hpp).
+/// Reports a native fault that cannot be delivered as a Task failure, with the text `what`, and aborts the process.
 ///
-/// It flushes stdout, runs the runtime's pre-fatal hooks (the terminal-mode restore among them), writes
-/// `[eco-runtime] FATAL: ` followed by `what` (or `(null)` when `what` is null) to stderr, and calls `std::abort`. It
-/// is for faults that cannot be delivered as a Task failure, such as a C++ exception that has reached an export.
+/// This is `Elm::Platform::reportFatal`, which says what is written and what is cleaned up first, under a name in the
+/// kernels' own namespace. `what` may be null.
 [[noreturn]] inline void reportFatal(const char* what) {
     ::Elm::Platform::reportFatal(what);
 }
@@ -55,13 +54,15 @@ namespace Kernel {
 } // namespace Kernel
 } // namespace Eco
 
-/// Runs `BODY` and turns any C++ exception that escapes it into `Eco::Kernel::reportFatal`, so that no exception
-/// unwinds out of an `extern "C"` function, which is undefined behaviour.
+/// Runs the statements `BODY`, and ends the process through `Eco::Kernel::reportFatal` if a C++ exception escapes them.
 ///
-/// A `std::bad_alloc` is reported as running out of memory, any other `std::exception` by its `what()`, and anything
-/// else as an unknown native exception. The macro expands to a `try` statement, so `BODY` must contain its own
-/// `return`: control never leaves the statement normally. `BODY` is a single macro argument, so a comma in it that is
-/// not inside parentheses splits it.
+/// It is for the body of a function with C linkage, which an exception must not leave. A `std::bad_alloc` is reported
+/// as running out of memory, any other `std::exception` by its `what()`, and anything else as an unknown native
+/// exception.
+///
+/// The macro expands to a `try` statement and its handlers, so in a function with a result `BODY` must itself return
+/// one. `BODY` is a single macro argument: a comma in it that is not inside parentheses, such as one between template
+/// arguments or in a braced list, splits it.
 #define ECO_KERNEL_GUARD(BODY)                                                 \
     try {                                                                      \
         BODY                                                                   \
@@ -79,145 +80,165 @@ extern "C" {
 // Crash Module - unrecoverable errors
 //===----------------------------------------------------------------------===//
 
-/// Writes `Eco crash: ` and `message` to stderr, followed by a backtrace where the platform provides one, and exits
-/// the process with status 1. It acts when called and does not return.
+/// Writes the String `message` to stderr, with a native backtrace where the C library can make one, and ends the
+/// process with status 1, as `Eco::Kernel::Crash::crash` describes. Acts when called, and never returns.
 HPtr Eco_Kernel_Crash_crash(HPtr message);
 
-/// `Crash.crash` at a call whose result is an Int (Float, Char): as `Eco_Kernel_Crash_crash`, never returns. The
-/// compiler selects these by the call's result type (Compiler.GenerateMlir.KernelAbi, plans/primitive-boxing-
-/// elimination.md step 2), so the result is never boxed to be unboxed.
+/// Does what `Eco_Kernel_Crash_crash` does, for a call whose result is an Int. The declared result only gives the call
+/// the type that the code around it expects.
 int64_t Eco_Kernel_Crash_crash_Int(HPtr message);
+/// Does what `Eco_Kernel_Crash_crash` does, for a call whose result is a Float.
 double Eco_Kernel_Crash_crash_Float(HPtr message);
+/// Does what `Eco_Kernel_Crash_crash` does, for a call whose result is a Char.
 uint32_t Eco_Kernel_Crash_crash_Char(HPtr message);
 
 //===----------------------------------------------------------------------===//
 // MVar Module - concurrency primitives
 //===----------------------------------------------------------------------===//
 
-// An MVar is a slot that is either empty or holds one value. A Task that must wait for it to become full or empty
-// parks: it is set aside, the scheduler goes on running other Tasks, and it resumes when another MVar Task changes
-// the slot. The read, take and put functions return Tasks that fail with the IO error tuple, message
-// `MVar not found: <id>`, when no MVar has that id when they are run.
+// An MVar is a slot, named by an Int id, that is either empty or holds one value. A Task that has to wait for the slot
+// to become full or empty *parks*: its process is set aside, the scheduler goes on with others, and a later MVar Task
+// that changes the slot resumes it. `Eco::Kernel::MVar` says in which order parked processes are served.
+//
+// If no MVar has the given id when they run, the read, take and put Tasks fail with an IO error tuple
+// `( tag, path, message )`: the Int 0, the empty String, and `MVar not found: <id>`.
 
-/// Returns a Task that creates an empty MVar and succeeds with its id as an Int. Each run creates a new MVar.
+/// Returns a Task that creates an empty MVar and succeeds with its id, an Int. Each run creates another MVar.
 HPtr Eco_Kernel_MVar_new();
 
-/// Returns a Task that succeeds with the value held by MVar `id`, leaving it there, and parks while the MVar is
-/// empty.
+/// Returns a Task that succeeds with the value in MVar `id` and leaves it there. While the MVar is empty, it parks.
 HPtr Eco_Kernel_MVar_read(uint64_t id);
 
-/// Returns a Task that empties MVar `id` and succeeds with the value it held, and parks while the MVar is empty.
+/// Returns a Task that takes the value out of MVar `id` and succeeds with it. While the MVar is empty, it parks.
+///
+/// If processes are parked to put a value, the MVar is offered the first one's value at once, so it can be full again
+/// when this Task succeeds.
 HPtr Eco_Kernel_MVar_take(uint64_t id);
 
-/// Returns a Task that stores `value` in MVar `id` and succeeds with Unit, and parks while the MVar is full.
+/// Returns a Task that puts `value` into MVar `id` and succeeds with Unit. While the MVar is full, it parks.
+///
+/// Processes parked to read get the value, and then the first one parked to take it does. The MVar is left full only if
+/// none was parked to take.
 HPtr Eco_Kernel_MVar_put(uint64_t id, HPtr value);
 
-// Each of these is `Eco_Kernel_MVar_put` for a value passed unboxed. It boxes the Int, Float or Char when called,
-// because the MVar holds a heap value, and returns the Task `Eco_Kernel_MVar_put` returns for the box. `value_raw`
-// holds a Char's code point in its low 32 bits; the upper bits are ignored.
+// The variants of `put` for an Int, a Float or a Char keep the value raw, as its bits: neither the Task nor the MVar
+// makes a heap object for it.
 
-/// Returns the Task of `Eco_Kernel_MVar_put` for the Int `value`, boxed.
+/// Returns the Task that `Eco_Kernel_MVar_put` describes, for the Int `value`.
 HPtr Eco_Kernel_MVar_put_Int  (uint64_t id, int64_t  value);
-/// Returns the Task of `Eco_Kernel_MVar_put` for the Float `value`, boxed.
+/// Returns the Task that `Eco_Kernel_MVar_put` describes, for the Float `value`.
 HPtr Eco_Kernel_MVar_put_Float(uint64_t id, double   value);
-/// Returns the Task of `Eco_Kernel_MVar_put` for the Char whose code point is the low 32 bits of `value_raw`, boxed.
+/// Returns the Task that `Eco_Kernel_MVar_put` describes, for the Char whose code point is the low 32 bits of
+/// `value_raw`. The upper bits are ignored.
 HPtr Eco_Kernel_MVar_put_Char (uint64_t id, uint64_t value_raw);
 
-/// Returns a Task that destroys MVar `id` and succeeds with Unit. Tasks parked on it are abandoned and never resume.
-/// An id with no MVar is not an error.
+/// Returns a Task that destroys MVar `id` and succeeds with Unit, also when there is no such MVar. Processes parked on
+/// it are never resumed.
 HPtr Eco_Kernel_MVar_drop(uint64_t id);
 
 //===----------------------------------------------------------------------===//
 // Hash Module
 //===----------------------------------------------------------------------===//
 
-/// Returns the narrow hash of the String `str` from `seed`, computed when called and without allocating, as
-/// `Eco::Kernel::Hash::stringWithSeed` describes. Note the argument order: `seed` comes first here and last there.
+/// Returns the narrow hash of the String `str` from `seed`, any Int, as `Eco::Kernel::Hash::stringWithSeed` defines it.
+/// The result is in [0, 2^26). That function takes the same arguments in the other order. Does not allocate on the Elm
+/// heap.
 int64_t Eco_Kernel_Hash_stringWithSeed(int64_t seed, HPtr str);
 
-/// Returns the full 64-bit hash of the String `str` from `seed`, computed when called and without allocating, as
-/// `Eco::Kernel::Hash::string64` describes. `seed` comes first here and last there.
+/// Returns the wide hash of the String `str` from `seed`, any Int, as `Eco::Kernel::Hash::string64` defines it. That
+/// function takes the same arguments in the other order. Does not allocate on the Elm heap.
 int64_t Eco_Kernel_Hash_string64(int64_t seed, HPtr str);
 
-/// Returns a new String of 32 lowercase hex digits, the 128-bit hash of the bytes of the Bytes value `bytes`
-/// (`Eco::Kernel::Hash::bytes128Hex`). Allocates the String.
+/// Returns the 128-bit hash of the contents of the Bytes value `bytes`, as a String of 32 lowercase hex digits.
+/// `Eco::Kernel::Hash::bytes128Hex` defines the hash.
 HPtr Eco_Kernel_Hash_bytes128(HPtr bytes);
 
-/// Returns a new String, the 128-bit hash of the running executable's file as 32 hex digits, or the empty String
-/// when it cannot be read (`Eco::Kernel::Hash::executableHashHex`, computed once per process). Allocates the String.
+/// Returns the same hash of the running executable's file, or the empty String if the file cannot be found or read.
+/// `Eco::Kernel::Hash::executableHashHex` says when the file is read.
 HPtr Eco_Kernel_Hash_executableHash();
 
 //===----------------------------------------------------------------------===//
 // GC Module - explicit collections
 //===----------------------------------------------------------------------===//
 
-// The two Tasks collect when they are run, never when these functions are called, and allocate their result only
-// after the collection. The String each succeeds with is a JSON object reporting the collection: its kind
-// (`"minor"` or `"major"`), timings in nanoseconds, memory sizes in bytes before and after, the old generation's
-// high-water mark, collection counters and the result of the trim, or `{"kind":"error"}` if the report could not be
-// formatted.
+// Each Task succeeds with a String that is a JSON object reporting the collection. Its `kind` is `"minor"` or
+// `"major"`, `collected` is always 1, and each other key is a field of `Elm::GCReport`, its name in camel case. If the
+// report cannot be formatted, the object is `{"kind":"error"}`.
 
-/// Returns a Task that runs a minor collection and succeeds with its report.
+/// Returns a Task that runs a minor collection, one of the young objects, and succeeds with its report. Major
+/// collections can follow in the same run, as `Elm::Allocator::collectMinor` says.
 HPtr Eco_Kernel_GC_minorGC();
 
-/// Returns a Task that runs a major collection that also returns freed memory to the operating system
-/// (`Elm::Allocator::collectMajorAndRelease`), and succeeds with its report.
+/// Returns a Task that runs a major collection, one of the old generation, and succeeds with its report. The run also
+/// returns freed memory to the operating system, as `Elm::Allocator::collectMajorAndRelease` describes.
 HPtr Eco_Kernel_GC_majorGC();
 
 //===----------------------------------------------------------------------===//
-// GC root registration hooks. Call each hook, or
-// Eco_Kernel_register_all_gc_roots instead of them, once, after the allocator
-// is initialised.
+// Registration of garbage collection roots
 //===----------------------------------------------------------------------===//
 
-// Each hook adds a root scanner to the allocator's root set, so that the values a module keeps outside the heap's
-// reach survive collections. A hook called twice adds its scanner twice.
+// A value kept in C++ data is lost or left stale by a collection unless the collector is told where it is. The code
+// that starts a program does so by calling `Eco_Kernel_register_all_gc_roots`, on a thread that has an Elm heap.
 
-/// Registers the scanner for the values held in MVars and carried by Tasks parked to put one.
+/// Makes the collector keep and update the values that MVars hold and those that processes are parked to put.
+///
+/// Further calls do nothing until the heap is reset. The first call after a reset, or the first run of an MVar Task if
+/// that comes sooner, drops the MVars of the old heap and registers the new one.
 void Eco_Kernel_MVar_register_gc_roots();
-/// Calls the MVar hook, and also elm-kernel's hook for the Order values when that is linked in.
+/// Calls `Eco_Kernel_MVar_register_gc_roots`, and then the hook of elm-kernel for its Order values if the program
+/// contains it.
 void Eco_Kernel_register_all_gc_roots();
 
 //===----------------------------------------------------------------------===//
-// NativeDriver Module - in-process MLIR lowering + native linking
+// NativeDriver Module - building and running compiled programs
 //===----------------------------------------------------------------------===//
 
-// Lowering and linking are done by `eco_native_lower_and_link` and `eco_native_lower_and_link_bytes`, and the
-// hand-over of `eco run` to eco-run by `eco_native_run_jit` (plans/eco-run-jit-09-cli.md), which are linked into the
-// program from outside this package (`EcoNativeDriverStatic`). A program that does not link the real ones gets the
-// weak stand-ins of `eco_native_stub.cpp` that return -1, so the Tasks below fail with the message for code -1
-// instead of doing any work. The work runs on the thread running the Task, and blocks it until the driver returns.
+// The compiler writes a program as MLIR, an intermediate form. The first four Tasks pass it to a *driver*, a C function
+// of `codegen/EcoNativeAPI.h` that builds a binary or a jar from it, or runs it. A program that contains only the
+// stand-in for a driver gets the result -1 from it, and the Task then fails. A driver runs on the thread that runs the
+// Task and blocks it. A Task here that fails does so with a String, not with an IO error tuple.
 
-/// Returns a Task that lowers the MLIR file at `mlirPath` to a native executable at `outputPath` and succeeds with
-/// Unit. `rootModule` is the name of the program's root module, passed to the driver, and so are the settings
-/// `optLevel`, `splitCodegen` and `parallelOpt` (`EcoNativeAPI.h`). It fails with a plain String,
-/// `lowering/linking failed (rc=<code>)` after a prefix naming the function, when the driver returns non-zero.
+/// Returns a Task that builds a native binary at the path `outputPath` from the MLIR file at the path `mlirPath`, and
+/// succeeds with Unit. The driver is `eco_native_lower_and_link`, which says what the settings and the root module's
+/// name `rootModule` do.
+///
+/// If the driver returns another code than 0, the Task fails with
+/// `Eco.NativeDriver.lowerAndLink: lowering/linking failed (rc=<code>)`.
 HPtr Eco_Kernel_NativeDriver_lowerAndLink(int64_t optLevel, int64_t splitCodegen,
                                           int64_t parallelOpt, HPtr mlirPath,
                                           HPtr outputPath, HPtr rootModule);
 
-/// Returns a Task like `Eco_Kernel_NativeDriver_lowerAndLink`, except that the MLIR is the contents of the Bytes
-/// value `bytes` instead of a file, and no root module name is passed.
+/// Returns a Task that builds a native binary at the path `outputPath` from the MLIR in the Bytes value `bytes`, and
+/// succeeds with Unit. The driver is `eco_native_lower_and_link_bytes`, which uses default settings.
+///
+/// The Task fails as that of `Eco_Kernel_NativeDriver_lowerAndLink` does, with the prefix
+/// `Eco.NativeDriver.lowerAndLinkBytes: `. It also fails if `bytes` is empty, without calling the driver.
 HPtr Eco_Kernel_NativeDriver_lowerAndLinkBytes(HPtr bytes, HPtr outputPath);
 
-/// Returns a Task that lowers the MLIR file at `mlirPath` to a self-contained runnable jar at `jarPath` through
-/// `eco_jvm_lower_to_jar` (linked from outside this package, with a stand-in returning -1 like the native driver's)
-/// and succeeds with Unit; `rootModule` is not used. It fails with a plain String naming the function and carrying the
-/// driver's message.
+/// Returns a Task that builds a runnable jar at the path `jarPath` from the MLIR file at the path `mlirPath`, and
+/// succeeds with Unit. The driver is `eco_jvm_lower_to_jar`. `rootModule` is not used.
+///
+/// The Task fails with `Eco.NativeDriver.lowerToJar: ` and the driver's message, or a message with its code if it gave
+/// none.
 HPtr Eco_Kernel_NativeDriver_lowerToJar(HPtr mlirPath, HPtr jarPath, HPtr rootModule);
 
-/// Returns a Task that replaces the process with eco-run running the MLIR file at `mlirPath` through
-/// `eco_native_run_jit`, with the level `optLevel`, the guest's argv[0] `programName`, the unit cache directory
-/// `cacheDir` ("" for none) and the guest arguments `guestArgs` (a List String). It never succeeds; it fails with a
-/// plain String saying why eco-run could not be started.
+/// Returns a Task that hands this process over to `eco-run`, a separate executable, to run the MLIR file at the path
+/// `mlirPath`. The Task never succeeds: it fails with the reason if `eco-run` cannot be started, and otherwise the
+/// process does not come back to it.
+///
+/// `eco-run` deletes the file at `mlirPath` once it has read it. The driver is `eco_native_run_jit`, which says how the
+/// hand-over is done on each system and which other files are deleted. `optLevel` is a level code as defined there,
+/// `programName` the name the program sees as its own, `cacheDir` the directory for cached compiled code, or the empty
+/// String for no cache, and `guestArgs` a List of Strings, the program's arguments.
 HPtr Eco_Kernel_NativeDriver_runJit(int64_t optLevel, HPtr mlirPath, HPtr programName,
                                     HPtr cacheDir, HPtr guestArgs);
 
-/// Returns a Task that succeeds with the process id as an Int.
+/// Returns a Task that succeeds with the id of this process, an Int. It uses no driver.
 HPtr Eco_Kernel_NativeDriver_processId();
 
-/// Returns a Task that succeeds with Unit where `eco run` is supported, and fails with the String
-/// `eco run is not supported on Windows yet` on Windows when built with `ECO_RUN_WINDOWS=OFF`.
+/// Returns a Task that fails with the reason in a Windows build with the CMake option `ECO_RUN_WINDOWS` off, and
+/// otherwise succeeds with Unit. It uses no driver and does not look for `eco-run`, so the Task of
+/// `Eco_Kernel_NativeDriver_runJit` can still fail after it succeeds.
 HPtr Eco_Kernel_NativeDriver_runSupported();
 
 } // extern "C"

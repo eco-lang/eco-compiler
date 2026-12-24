@@ -1,8 +1,32 @@
-/**
- * Tests for the test-only JSON driver (test/support/EcoJsonDriver.hpp, plans/native-port-values.md step 3.6): its
- * acceptance rules, its refusal texts (which are the payload check's of PORT_009, so the E2E and embed tests that
- * pin them keep passing), the native-only conventions, and rendering back.
- */
+// Test hosts use the JSON driver, test/support/EcoJsonDriver.hpp, to make a program's flags from JSON text, and to turn
+// a value of one port's type into a value of another's. It builds a value of a given type from JSON, or refuses the
+// JSON with a message, and prints a value as JSON. These tests exist because a fault in it would show up as a failure
+// of the program under test, or would hide one. The wording of a refusal matters too: an end-to-end test of a port that
+// is sent a wrong value looks for parts of it.
+//
+// There is no compiled program, so each test registers the hand-made type graph of `Types`, the description of the
+// program's types that the driver reads through the embedding API, for its own length. A value is built as an owned
+// value, outside the Elm heap, and is never given to a program. Most of the JSON is given as if sent to a port named
+// `p`. The rest is given as a program's flags, which changes the first line of a refusal and what type `()` accepts.
+//
+// What the tests establish:
+//
+//   - JSON turned into a value and printed again gives the expected text for an Int, a Float, a String, `()`, a Char, a
+//     `Maybe Int`, a tuple, a record, a JSON value, a custom type, a Dict and a Dynamic. `4.0` is read as the Int 4.
+//     Additional record fields and tuple elements are dropped. A Dict is printed in key order. An unpaired surrogate in
+//     a String survives. Flags of type `()` may be any JSON, here an object.
+//   - Six refusals have exactly the expected text, among them one with a path into the JSON and one for flags. Of the
+//     refusals of invalid JSON and of an unknown constructor, only a part of the text is checked.
+//   - A table of JSON texts is accepted or refused as expected for Int, with both ends of its 64-bit range and numbers
+//     above it, Float, Bool, String, `()`, a JSON value, and Maybes, Lists, tuples and records, some of them nested.
+//
+// Among what is not tested:
+//
+//   - Array, Set and Bytes, printing a List, and printing a Bool that is not part of a record or a JSON value;
+//   - refusals for a Char, a Dict or a Dynamic, and for a constructor with missing arguments;
+//   - Floats that are infinite or NaN, repeated keys, and `Just Nothing`;
+//   - the shortening of long JSON in a refusal;
+//   - record types whose fields are laid out in another order than that of their names.
 
 #include "EcoJsonDriverTest.hpp"
 #include "../../runtime/src/allocator/Allocator.hpp"
@@ -19,10 +43,16 @@ using fixture::ScopedGraph;
 
 namespace {
 
+/// The type graph that the tests build values for, with the id of each type in it.
+///
+/// The members named `t...` are type ids, set by the constructor. A test may add types to `fg` before it calls
+/// `fg.finish()`, which must be called once. The graph that call returns points into `fg`, so a `Types` must outlive
+/// the `ScopedGraph` that registers it.
 struct Types {
     FixtureGraph fg;
     uint32_t tInt, tFloat, tString, tBool, tUnit, tChar, tRecord, tTupleIS, tMaybeInt, tListRecord, tShape, tColour,
         tDictIntInt, tValue, tDyn;
+    /// Adds the types to `fg`, and leaves it unfinished. `tColour` is there only as the type of a Dict node's colour.
     Types() {
         tInt = fg.prim(EcoPrimKind::Int);
         tFloat = fg.prim(EcoPrimKind::Float);
@@ -47,7 +77,11 @@ struct Types {
     }
 };
 
-// Round trip: JSON in, value built, JSON out.
+/// Builds a value of type `t` from `json` and returns it printed as JSON, or returns `ERR:` and the driver's message if
+/// it is refused.
+///
+/// `ctx` says where the value is going: to a port named `p` unless it is given, and to the program's flags if it is
+/// `{}`.
 std::string roundTrip(eco_type t, const char* json, ecojson::Context ctx = {"p"}) {
     std::string err;
     eco_owned_value* o = ecojson::fromJson(t, json, &err, ctx);
@@ -59,6 +93,8 @@ std::string roundTrip(eco_type t, const char* json, ecojson::Context ctx = {"p"}
     return out;
 }
 
+/// Checks the text that comes back for JSON of each of twelve types, including those that only native programs can take
+/// through a port: a Char, a custom type, a Dict and a Dynamic.
 void test_accepts() {
     initAllocator();
     Types t;
@@ -72,7 +108,7 @@ void test_accepts() {
     TEST_ASSERT(roundTrip(t.tMaybeInt, "null") == "null");
     TEST_ASSERT(roundTrip(t.tMaybeInt, "5") == "5");
     TEST_ASSERT(roundTrip(t.tUnit, "null") == "null");
-    TEST_ASSERT(roundTrip(t.tUnit, R"({"any":"thing"})", {}) == "null");   // flags of type ()
+    TEST_ASSERT(roundTrip(t.tUnit, R"({"any":"thing"})", {}) == "null");   // As flags, not for a port.
     TEST_ASSERT(roundTrip(t.tValue, R"({"a":[1,2.5,null,"s",{"b":false}]})") ==
                 R"({"a":[1,2.5,null,"s",{"b":false}]})");
     TEST_ASSERT(roundTrip(t.tChar, R"("é")") == R"("é")");
@@ -80,10 +116,12 @@ void test_accepts() {
     TEST_ASSERT(roundTrip(t.tShape, R"({"$":"Square"})") == R"({"$":"Square"})");
     TEST_ASSERT(roundTrip(t.tDictIntInt, "[[3,30],[1,10]]") == "[[1,10],[3,30]]");
     TEST_ASSERT(roundTrip(t.tDyn, R"({"type":"Int","value":7})") == R"({"type":"Int","value":7})");
-    // A lone surrogate survives both ways.
+    // An unpaired surrogate, which UTF-8 cannot carry, is printed as an escape again.
     TEST_ASSERT(roundTrip(t.tString, R"("a\ud800b")") == R"("a\ud800b")");
 }
 
+/// Checks the messages of eight refusals. The first six are compared whole. For JSON that does not parse, only the
+/// beginning is compared, and for an unknown constructor only the words that name the type.
 void test_refusals() {
     initAllocator();
     Types t;
@@ -115,9 +153,12 @@ void test_refusals() {
                 std::string::npos);
 }
 
-// What the driver accepts is what the native decoders the payload check of PORT_009 mirrored accepted (its K20
-// cases, kept when the check was deleted): Int is an integer or an integral float in the i64 range, a tuple an
-// array of at least its arity, a record an object with every field.
+/// Checks which JSON texts are accepted and which refused, for a table of types and texts.
+///
+/// In the table, an accepted Int is a number with an integral value in the 64-bit range, an accepted tuple an array
+/// with at least as many elements as the type, and an accepted record an object with every field. The value built
+/// from an accepted text is not looked at. The reason for a refusal is checked only for the last two: a wrong type
+/// deep inside a record, whose message must hold the path and `Expecting a FLOAT`, and JSON that does not parse.
 void test_accepts_like_the_decoders() {
     initAllocator();
     Types t;
@@ -135,6 +176,8 @@ void test_accepts_like_the_decoders() {
     const uint32_t tDeep = fg.record({{"deep", fg.list(fg.tuple({t.tBool, t.tFloat}))}});
     const uint32_t tInner = fg.record({{"inner", tDeep}});
     ScopedGraph scope(fg.finish());
+    // Returns whether `json` is accepted for a port of type `ty`. `*why`, if given, is set to the message of a refusal,
+    // or to an empty string.
     auto ok = [](uint32_t ty, const char* json, std::string* why = nullptr) {
         std::string err;
         eco_owned_value* o = ecojson::fromJson(ty, json, &err, {"p"});

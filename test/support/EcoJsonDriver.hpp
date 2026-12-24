@@ -1,40 +1,53 @@
-// A test-only driver from JSON text to the host's value API and back (plans/native-port-values.md step 3.6).
+// Test hosts write a program's flags as JSON text, and the port echo of the end-to-end tests may have to turn a value
+// of one port's type into a value of another's. The embedding API (`eco/eco_embed.h`) takes no JSON: a host builds a
+// value part by part, by its type. This header converts between the two: `ecojson::fromJson` builds an owned value of a
+// given type from JSON text, and `ecojson::toJson` prints a value as compact JSON. It uses no part of the runtime but
+// that C API, so a host that cannot link the runtime's internals can use it too.
 //
-// The runtime takes no JSON from hosts (decision 5). Test hosts still write flags and payloads as JSON text in their
-// own sources (`-- FLAGS:` directives, StressFlags, ECO_AOT_FLAGS_JSON), and the E2E echo bounce must turn a value
-// of one port type into another's when the two differ (test elm-bugs/CoreIssue1043). This header does that over
-// the public C API only (eco/eco_embed.h), so an AOT host that cannot link the runtime's internals can use it.
+// JSON says less than an Elm type does, so the expected type decides how a piece of JSON is read. What each type
+// accepts, with, for most, the words that follow "Expecting" when something else is given:
 //
-// `ecoFromJson` reads JSON by the expected type, with the rules today's JSON ports had (the decoders
-// `Compiler.LocalOpt.Erased.Port` builds and the payload check of PORT_009), and refuses with their texts:
-//
-//   Int           an integer, or an integral number within the i64 range ("an INT")
+//   Int           an integer, or a number with an integral value, in the 64-bit range ("an INT")
 //   Float         any number ("a FLOAT")
-//   Bool, String  themselves ("a BOOL", "a STRING")
-//   ()            null; as the whole of the flags, anything (`succeed ()`)
-//   Maybe         null is Nothing, anything else Just (so Maybe (Maybe a) has no Just Nothing)
+//   Bool, String  a boolean, a string ("a BOOL", "a STRING")
+//   ()            null ("null"); as the whole of the flags, any JSON
+//   Maybe         null is `Nothing`, and anything else is the payload of a `Just`
 //   List, Array   an array ("a LIST", "an ARRAY")
-//   tuple         an array of at least its arity ("an ARRAY", "a LONGER array. Need index ...")
-//   record        an object with every field, others ignored ("an OBJECT with a field named `f`")
+//   tuple         an array with at least as many elements, the rest being ignored ("an ARRAY", "a LONGER array. ...")
+//   record        an object with every field, others being ignored ("an OBJECT with a field named `f`"); a record type
+//                 without fields accepts any JSON
 //   Json.Value    any JSON
-//   Char          a string of one character (native only)
-//   custom type   {"$": "Ctor", "a": [arguments]} (native only; decision 10)
-//   Dict          an array of [key, value] pairs; Set an array (native only)
-//   Dynamic       {"type": "<printed type>", "value": <value>} (native only)
-//   Bytes         refused: JSON cannot carry Bytes
+//   Char          a string of one UTF-16 code unit, or of two if the first is a high surrogate, the second being
+//                 unchecked ("a CHAR (a string of one character)")
+//   custom type   {"$": "Ctor", "a": [arguments]}, where "a" may be left out if there are no arguments
+//   Dict, Set     an array of [key, value] arrays, an array of elements ("an ARRAY ...")
+//   Dynamic       {"type": "<type as eco_type_print gives it>", "value": <value>}
+//   Bytes         nothing: JSON cannot carry Bytes
 //
-// `ecoToJson` renders a value as compact JSON in the same conventions (Elm's own types as the JS backend's ports
-// give them).
+// The ports of a program compiled to JavaScript cannot carry a Char, a custom type other than Maybe, a Dict, a Set or a
+// Dynamic. The forms for those are for native programs only.
+//
+// Printing uses the same forms, so most values survive the way there and back. Among those that do not: `Just Nothing`
+// prints as null, which is read as `Nothing`; a Float that is infinite or NaN prints as null; Bytes print as null; and
+// a custom type with one constructor of one argument, which the program may store as the argument alone, prints with
+// its constructor, which the builder then refuses. The names of fields, constructors and types are printed one byte at
+// a time, and those of fields are looked up so, which is right only for ASCII names.
+//
+// The parser is for text that tests write, and is more lenient than JSON. A number is any run of the characters that
+// numbers are made of, among which a NUL byte counts, a control character may stand unescaped in a string, and UTF-8 is
+// not checked. Parsing, building and printing recurse once or more for each level of nesting, with no limit.
 
 #ifndef ECO_TEST_SUPPORT_ECO_JSON_DRIVER_HPP
 #define ECO_TEST_SUPPORT_ECO_JSON_DRIVER_HPP
 
 #include <eco/eco_embed.h>
 
-// Every C API call below goes through ECOJSON_CALL, so a host that reaches the API through a table (the AOT port
-// host, which dlopens the program) can define it before including this header: ECOJSON_CALL(eco_put_int) names the
-// function to call.
 #ifndef ECOJSON_CALL
+/// Names the C API function `f` for a call. The code below makes each of its C API calls through it.
+///
+/// A host that reaches the API through a table of pointers, because it loads the program with `dlopen`, can define it
+/// before including this header. The functions here are inline, so every source file of one program that includes this
+/// header must define it alike.
 #define ECOJSON_CALL(f) f
 #endif
 
@@ -52,19 +65,33 @@ namespace ecojson {
 
 // ---- A small JSON DOM ----
 
+/// A parsed JSON value, with the values inside it, which it owns.
+///
+/// `kind` says which of the other members holds the value: `b` for `Bool`, `i` for `Int`, `f` for `Float`, `s` for
+/// `Str`, `arr` for `Arr` and `obj` for `Obj`. Nothing enforces that.
 struct Node {
+    /// Which JSON form a value has. A number is an `Int` if its text has no point or exponent and begins with an
+    /// integer, without a plus sign, that fits in 64 bits. Otherwise it is a `Float`.
     enum Kind { Null, Bool, Int, Float, Str, Arr, Obj } kind = Null;
     bool b = false;
     int64_t i = 0;
     double f = 0;
-    std::u16string s;   // UTF-16, so a lone surrogate survives
+    std::u16string s;   ///< In UTF-16, so that an unpaired surrogate survives.
     std::vector<std::unique_ptr<Node>> arr;
+    /// The members in the order written, repeated keys included.
     std::vector<std::pair<std::u16string, std::unique_ptr<Node>>> obj;
 };
 
+/// A parser of one JSON text, to be used for one call of `parse`.
+///
+/// It refers to the text it was made from, which must outlive it. It accepts more than JSON, as the file comment
+/// describes.
 class Parser {
 public:
+    /// Creates a parser of `t`, whose characters are not copied.
     Parser(std::string_view t) : p_(t.data()), end_(t.data() + t.size()) {}
+    /// Returns the value that the text holds, or null if the text cannot be read as one value with nothing but white
+    /// space around it. On failure `*err` is set to the reason, unless `err` is null. On success it is left as it was.
     std::unique_ptr<Node> parse(std::string* err) {
         auto v = value();
         ws();
@@ -77,15 +104,19 @@ public:
     }
 
 private:
+    /// Skips white space.
     void ws() {
         while (p_ < end_ && (*p_ == ' ' || *p_ == '\n' || *p_ == '\r' || *p_ == '\t')) ++p_;
     }
+    /// Skips the word `w` and returns true if the text goes on with it. Otherwise skips nothing and returns false.
     bool lit(const char* w) {
         const size_t n = std::strlen(w);
         if (static_cast<size_t>(end_ - p_) < n || std::strncmp(p_, w, n) != 0) return false;
         p_ += n;
         return true;
     }
+    /// Reads four hexadecimal digits into `out` and returns true. If there are not four, returns false and skips
+    /// nothing.
     bool hex4(uint32_t& out) {
         if (end_ - p_ < 4) return false;
         auto r = std::from_chars(p_, p_ + 4, out, 16);
@@ -93,6 +124,11 @@ private:
         p_ += 4;
         return true;
     }
+    /// Reads the string literal that begins here, at its opening quote, and appends its text to `out`. Returns false if
+    /// the literal does not end or has a bad escape.
+    ///
+    /// An escaped surrogate is taken as it is, paired or not. UTF-8 is decoded without checks: the bytes after a lead
+    /// byte are taken as continuation bytes whatever they are, a closing quote included.
     bool str(std::u16string& out) {
         ++p_;
         while (p_ < end_ && *p_ != '"') {
@@ -120,7 +156,7 @@ private:
                 }
                 continue;
             }
-            // UTF-8 to UTF-16.
+            // The lead byte of a UTF-8 sequence says how many bytes follow it.
             uint32_t cp = c;
             int extra = 0;
             if (c >= 0xF0) {
@@ -146,6 +182,11 @@ private:
         ++p_;
         return true;
     }
+    /// Reads the next value, after any white space, or returns null.
+    ///
+    /// The reason for a null is in `err_`, which is empty if the text ended where a value was expected. Of a run of
+    /// number characters that is not a number, the longest beginning that is one counts, or 0 if there is none: `1-2`
+    /// is 1.
     std::unique_ptr<Node> value() {
         ws();
         if (p_ >= end_) return nullptr;
@@ -235,14 +276,18 @@ private:
         n->f = std::strtod(std::string(s, p_).c_str(), nullptr);
         return n;
     }
+    /// Records `m` as the reason for the failure, unless there is one already.
     void err(std::string m) {
         if (err_.empty()) err_ = std::move(m);
     }
+    /// The next character to read. Together with `end_` it points into the text given to the constructor.
     const char* p_;
     const char* end_;
+    /// The first reason recorded for a failure, or empty.
     std::string err_;
 };
 
+/// Appends the UTF-8 encoding of `cp` to `out`. `cp` is not checked: a surrogate gets the three bytes its number gives.
 inline void putUtf8(std::string& out, uint32_t cp) {
     if (cp < 0x80) {
         out += static_cast<char>(cp);
@@ -261,7 +306,8 @@ inline void putUtf8(std::string& out, uint32_t cp) {
     }
 }
 
-// Appends `s` as a JSON string literal (lone surrogates as \u escapes).
+/// Appends `s` to `out` as a JSON string literal in UTF-8. Control characters below U+0020 and unpaired surrogates are
+/// written as escapes.
 inline void quote(const std::u16string& s, std::string& out) {
     out += '"';
     for (size_t i = 0; i < s.size(); ++i) {
@@ -294,6 +340,10 @@ inline void quote(const std::u16string& s, std::string& out) {
     out += '"';
 }
 
+/// Returns `d` as a JSON number with the fewest significant digits, up to 17, that read back as `d`, or "null" if `d`
+/// is infinite or NaN.
+///
+/// The form is that of `%g`, not JavaScript's: 100 gives `1e+02`, and negative zero gives `-0`.
 inline std::string number(double d) {
     if (!std::isfinite(d)) return "null";
     char buf[40];
@@ -309,8 +359,13 @@ inline std::string number(double d) {
     return buf;
 }
 
-// Prints `n` as JSON.stringify(n, null, indent) does (the payload check's rendering).
+/// Appends `n` to `out` as JSON text, laid out as JavaScript's `JSON.stringify(n, null, indent)` does: with a line for
+/// each element or member if `indent` is above 0, and otherwise on one line without spaces.
+///
+/// `depth` is the number of arrays and objects around `n`, which its lines are indented for. An `Int` is written in
+/// full and a `Float` as `number` writes it, so a number's text can differ from JavaScript's.
 inline void print(const Node& n, int indent, size_t depth, std::string& out) {
+    // Ends the line, and indents the next one for `d` levels.
     auto nl = [&](size_t d) {
         if (indent <= 0) return;
         out += '\n';
@@ -355,6 +410,7 @@ inline void print(const Node& n, int indent, size_t depth, std::string& out) {
     }
 }
 
+/// Returns `s` with each byte made one UTF-16 code unit, which is its text only if it is ASCII.
 inline std::u16string u16(std::string_view s) {
     std::u16string out;
     for (char c : s) out += static_cast<char16_t>(static_cast<unsigned char>(c));
@@ -363,14 +419,29 @@ inline std::u16string u16(std::string_view s) {
 
 // ---- JSON to builder ----
 
+/// One conversion of parsed JSON into the parts of a value, given to a builder of the C API.
+///
+/// It is for one call of `build`. It refers to the builder without owning it, and the builder must stay valid until
+/// `build` returns.
 class FromJson {
 public:
+    /// Creates a conversion that adds to `b`, which must not be null and must have no parts yet.
     explicit FromJson(eco_builder* b) : b_(b) {}
 
+    /// Adds the value of type `t` that `v` describes to the builder, and returns whether it could. `t` must be the
+    /// builder's type. The caller finishes the builder on success, and frees it on failure.
+    ///
+    /// `flagsRoot` says that `v` is the whole of a program's flags, so that any JSON is accepted if `t` is `()`.
     bool build(eco_type t, const Node& v, bool flagsRoot) { return go(t, v, flagsRoot); }
+    /// Returns the reason `build` failed: the path reached in the JSON, if it is not empty, the JSON at fault, and what
+    /// was expected. It is empty if `build` has not failed. The reference is valid while this object lives.
     const std::string& problem() const { return problem_; }
 
 private:
+    /// Records that `v` is not what was wanted, with the current path, and returns false. `expecting` completes the
+    /// sentence "Expecting ...".
+    ///
+    /// The message shows `v` as indented JSON, cut after 500 bytes, possibly in the middle of a character.
     bool fail(const Node& v, const std::string& expecting) {
         std::string shown;
         print(v, 4, 0, shown);
@@ -387,10 +458,14 @@ private:
                    "\n\n" + indented + "\n\nExpecting " + expecting;
         return false;
     }
+    /// Returns whether `rc`, the result of a call on the builder, is success. If it is not, records the builder's own
+    /// reason as the failure, with `v` as the JSON at fault.
     bool ok(int rc, const Node& v) {
         if (rc == 0) return true;
         return fail(v, std::string("a value the program can take: ") + ECOJSON_CALL(eco_builder_error)(b_));
     }
+    /// Returns whether `v` is a number with an integral value in the range of `int64_t`, and if so sets `*out` to it.
+    /// Negative zero counts as 0.
     static bool isInt(const Node& v, int64_t* out) {
         if (v.kind == Node::Int) {
             *out = v.i;
@@ -405,6 +480,9 @@ private:
         *out = static_cast<int64_t>(v.f);
         return true;
     }
+    /// Returns the value of the first member of `v` with the key `name`, or null if there is none, as when `v` is not
+    /// an object. The pointer is valid while `v` is. A key given twice has its last value in JavaScript, and its first
+    /// here.
     const Node* member(const Node& v, const char* name) {
         const std::u16string k = u16(name);
         for (const auto& [key, val] : v.obj)
@@ -412,6 +490,8 @@ private:
         return nullptr;
     }
 
+    /// Adds `v` to the builder where a `Json.Value`, or a part of one, is expected, and returns whether it could. Every
+    /// member of an object is passed on, and the builder deals with repeated keys.
     bool json(const Node& v) {
         switch (v.kind) {
             case Node::Null: return ok(ECOJSON_CALL(eco_json_null)(b_), v);
@@ -436,6 +516,12 @@ private:
         return false;
     }
 
+    /// Adds the value of type `t` that `v` describes to the builder, as the file comment sets out for each type, and
+    /// returns whether it could.
+    ///
+    /// `flagsRoot` is as for `build`, and is not passed on to the parts of `v`. A step added to `path_` is taken off
+    /// again only on success, so after a failure `path_` still holds the steps added on the way to it. A Dict entry
+    /// that is not a [key, value] array fails before its step is added, so `path_` then leads only to the Dict.
     bool go(eco_type t, const Node& v, bool flagsRoot = false) {
         switch (ECOJSON_CALL(eco_type_kind)(t)) {
             case ECO_INT: {
@@ -576,18 +662,29 @@ private:
         }
     }
 
+    /// The builder that the parts are added to. Not owned, and not null.
     eco_builder* b_;
+    /// The steps from the whole JSON to the value being converted, such as `[0]` or `.age`. The key and the value of a
+    /// Dict entry have the same path, and the payload of a Dynamic and the parts of a `Json.Value` add no step.
     std::vector<std::string> path_;
+    /// What `problem` returns.
     std::string problem_;
 };
 
-// Where a value goes, for the refusal's first line.
+/// Where a value is going, which decides the first line of a refusal, and whether any JSON is accepted for a value
+/// whose whole type is `()`.
 struct Context {
-    const char* port = nullptr;   // a port's name, or null for the program's flags
+    /// The name of the port, or null for the program's flags. It is not copied, and is read only while `fromJson` runs.
+    const char* port = nullptr;
 };
 
-// Builds the value of type `t` that the JSON `text` describes, as an owned value, or returns null with the
-// refusal (first line, a blank line where the JS backend has one, the problem) in `*error`.
+/// Returns a new owned value of type `t` made from the JSON `text`, with a reference for the caller to drop with
+/// `eco_value_unref`, or null if the text cannot be parsed, does not describe a value of that type, or the value cannot
+/// be built.
+///
+/// On failure `*error` is set to a message for the user, unless `error` is null: a first line for the port or the flags
+/// that `ctx` names, and then the problem. On success it is left as it was. The program's types must be known, as the C
+/// API's type functions need. A type of kind `ECO_OPAQUE`, and `ECO_TYPE_NONE`, are refused whatever the text is.
 inline eco_owned_value* fromJson(eco_type t, std::string_view text, std::string* error, Context ctx = {}) {
     const std::string head =
         ctx.port ? std::string("Trying to send an unexpected type of value through port `") + ctx.port + "`:\n"
@@ -612,8 +709,14 @@ inline eco_owned_value* fromJson(eco_type t, std::string_view text, std::string*
 
 // ---- Value to JSON ----
 
+/// Appends the value at `v` to `out` as compact JSON, in the forms the file comment sets out.
+///
+/// The cursor `v` must be valid throughout the call. What cannot be printed does not fail: Bytes, and a value of a kind
+/// not described there, are written as null. The fields of a record come in name order. In a Dynamic, a type whose text
+/// is longer than 511 bytes is cut short, and cannot then be read back.
 inline void toJson(const eco_value* v, std::string& out);
 
+/// Appends the String or JSON string at `v` to `out` as a JSON string literal, or an empty one if it cannot be read.
 inline void segmentsToJson(const eco_value* v, std::string& out) {
     std::u16string s;
     ECOJSON_CALL(eco_value_string_segments)(
@@ -646,6 +749,10 @@ inline void segmentsToJson(const eco_value* v, std::string& out) {
     quote(s, out);
 }
 
+/// Appends the elements of the List, Array, Set, Dict or JSON array at `v` to `out` as a JSON array.
+///
+/// `pairs` must be true for a Dict, whose entries are written as [key, value] arrays, and false for the others. A walk
+/// that fails, or cannot start, ends the array there without an error.
 inline void iterJson(const eco_value* v, std::string& out, bool pairs) {
     eco_iter* it = ECOJSON_CALL(eco_iter_new)(v);
     eco_value e, val;
@@ -668,6 +775,7 @@ inline void iterJson(const eco_value* v, std::string& out, bool pairs) {
     out += ']';
 }
 
+/// Appends the `Json.Value` at `v`, or the part of one, to `out` as compact JSON, or null if it cannot be read.
 inline void jsonToJson(const eco_value* v, std::string& out) {
     switch (ECOJSON_CALL(eco_value_json_kind)(v)) {
         case ECO_JSON_NULL: out += "null"; return;
@@ -784,7 +892,7 @@ inline void toJson(const eco_value* v, std::string& out) {
     }
 }
 
-// Renders `v` as compact JSON.
+/// Returns the value at `v` as compact JSON, as the overload that appends to a string writes it.
 inline std::string toJson(const eco_value* v) {
     std::string out;
     toJson(v, out);

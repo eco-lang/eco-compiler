@@ -1,31 +1,33 @@
 //===- EcoEarlyGcFreeCensus.cpp - Early GC-freedom, measured only ----------===//
 //
-// Design: design_docs/span-fusion.md §3.8 ("option A"), plans/eco-span-03 P4.
-// A span template decides the shape of its loop before the module knows which
-// generated functions can never collect: that verdict comes from
-// EcoGcFreePropagation, the last pass (CGEN_072). Option A would decide it
-// early, over eco ops. These two passes measure what A would get right and
-// wrong before anyone builds it; they stamp nothing a later pass reads.
+// EcoSpanTemplate expands operations on arrays, Strings and lists into loops that may call generated functions. It
+// could choose the shape of a loop better if it knew which of those functions can never start a garbage collection,
+// but that is decided much later, by EcoGcFreePropagation, once the module is in the LLVM dialect. The two passes
+// here measure how well the question could be answered before the expansion, by comparing an early answer with the
+// late one. They only measure: the early answer goes to the report and, on request, to a file, and nothing that
+// changes code reads it.
 //
-// `createEcoEarlyGcFreeCensusPass` runs just before EcoSpanTemplate. It
-// classifies each defined `func.func` from its own ops: a call of another
-// defined function is an edge, a call of a kernel declaration poisons unless
-// the declaration is `eco.gc_leaf`, an indirect call poisons ("indirect"), and
-// any other eco op poisons (with its name as the cause) unless it is one of a
-// short list known to read or compute without allocating. Poison then flows from callee to caller
-// (`gcfree::propagatePoison`, shared with EcoGcFreePropagation). The verdicts
-// are kept on the module as `eco.gcfree_census.early` (the GC-free names) and
-// `eco.gcfree_census.reason` (name -> the first cause of a poisoned
-// function's own poison, or "callee").
+// A function that has to be assumed to reach a collection is "poisoned", on its own account or because it calls a
+// poisoned function, as in `EcoGcFreeFixpoint.h`. A function that is not poisoned is GC-free.
 //
-// `createEcoEarlyGcFreeCensusReportPass` runs right after
-// EcoGcFreePropagation and compares: functions both call GC-free; early-only
-// ones, each a soundness bug in the early classification, listed by name; and
-// late-only ones, split by cause: capacity-covered (`eco-cap-covered`), an
-// indirect call, or other. It prints to stderr and removes the module
-// attributes.
+// The first pass gives the early answer. It judges each function from its own operations, by the rules stated at
+// `ownPoison`, and then spreads poison from callee to caller. It leaves its verdicts on the module in two attributes:
+// one lists the GC-free functions, the other gives the cause for each poisoned one.
 //
-// Both run only when ECO_GCFREE_CENSUS is set to anything but "0".
+// The second pass takes the late answer from the attribute `gc-leaf-function`, which EcoGcFreePropagation gives to the
+// functions it finds GC-free. It compares the functions with a body that have an early verdict and are still in the
+// module under the same name, and counts three groups:
+//
+//   - both: GC-free early and late.
+//   - early-only: GC-free early, but not marked late. These are listed by name, because an early verdict of this kind
+//     would be unsafe to act on if the function can in fact collect. The late pass can also be switched off, which puts
+//     functions here whatever their early verdict is worth.
+//   - late-only: poisoned early, but marked late. These are what an early decision would miss. They are counted by
+//     cause: "covered" if the function has the attribute `eco-cap-covered`, which means that its callers make sure
+//     there is room for what it allocates; otherwise "indirect" if the early cause was an indirect call; otherwise
+//     "other", with a count for each early cause.
+//
+// Functions poisoned in both answers appear only in the number of functions compared.
 //
 //===----------------------------------------------------------------------===//
 
@@ -52,18 +54,36 @@ using namespace mlir;
 
 namespace {
 
+/// The module attribute that holds the names of the functions found GC-free early, as an array of strings.
 constexpr const char *kEarlyAttr = "eco.gcfree_census.early";
+/// The module attribute that maps the name of each function found poisoned early to the cause, a string. The cause is
+/// the first one found in the function itself, as `ownPoison` words it, or "callee" if only its callees poison it.
 constexpr const char *kReasonAttr = "eco.gcfree_census.reason";
 
-// Returns whether ECO_GCFREE_CENSUS asks for the census.
+/// Returns whether the environment variable `ECO_GCFREE_CENSUS` is set to anything other than an empty string or `0`.
+/// It is read on every call.
 bool censusEnabled() {
     const char *e = ::getenv("ECO_GCFREE_CENSUS");
     return e && *e && !(e[0] == '0' && e[1] == '\0');
 }
 
-// Returns the reason `op` poisons the function containing it on its own, or an
-// empty string when it does not. `defined` names the defined functions, whose
-// calls are edges recorded in `callees` instead.
+/// Returns the cause for which `op` by itself poisons the function that contains it, or an empty string if it does not.
+///
+/// `defined` maps the name of each function that gets a verdict to its number, and `leafKernels` names the functions
+/// without a verdict that are marked `eco.gc_leaf`, which declares that they never collect. The rules are:
+///
+///   - A direct call, by `eco.call` or `func.call`, of a function in `defined` does not poison. The callee's number is
+///     appended to `callees`, once for each call, so that the callee's own verdict can count later.
+///   - Any other direct call gives "kernel", unless the callee is in `leafKernels`.
+///   - An `eco.call` without a callee, and an `eco.papExtend`, give "indirect".
+///   - An op with regions, and a terminator, do not poison. The ops inside the regions are not looked at here.
+///   - `arith` and `math` ops do not poison. Nor do the `eco` ops that the body lists as harmless, by name or by
+///     prefix, except `eco.project.list_tail`, which matches a prefix but gives its own name.
+///   - Any other op gives its own name.
+///
+/// The rules for regions and prefixes also let through ops that allocate, such as `eco.make.closure` and
+/// `eco.list.filter_map`, which has regions. The callback that `eco.list.filter_map` calls is not counted either: it is
+/// not appended to `callees`, so a poisoned callback does not poison the caller.
 std::string ownPoison(Operation *op, const llvm::StringMap<int> &defined,
                       const llvm::DenseSet<StringRef> &leafKernels, std::vector<int> &callees) {
     if (auto call = dyn_cast<eco::CallOp>(op)) {
@@ -92,9 +112,9 @@ std::string ownPoison(Operation *op, const llvm::StringMap<int> &defined,
     StringRef ns = op->getName().getDialectNamespace();
     if (ns == "arith" || ns == "math")
         return "";
-    // Only eco ops known to read or compute without allocating are GC-free: an
-    // op not listed here may lower to a call or a marker that collects (a
-    // closure, a chunk view for a list tail, a kernel comparison).
+    // The lists below name what is let through, not what poisons, so an op that gets this far and that nobody has
+    // considered counts as poison, unless its name starts with one of the prefixes. The tail of a list is tested before
+    // the prefixes because taking it can allocate, unlike the other projections.
     StringRef n = op->getName().getStringRef();
     if (n == "eco.project.list_tail")
         return n.str();
@@ -115,6 +135,12 @@ std::string ownPoison(Operation *op, const llvm::StringMap<int> &defined,
     return n.str();
 }
 
+/// The pass that gives the early verdicts and records them on the module. It does nothing unless `censusEnabled()`.
+///
+/// If the environment variable `ECO_GCFREE_CENSUS_OPS` is then set, it is the path of a text file to write, for
+/// finding the ops behind an early-only verdict. The file is replaced. It has one line for each function found GC-free:
+/// the function's name, then the name of each kind of op in it once, `func.func` included, in no particular order,
+/// separated by spaces. A file that cannot be opened or written is not reported.
 struct EcoEarlyGcFreeCensusPass
     : public PassWrapper<EcoEarlyGcFreeCensusPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoEarlyGcFreeCensusPass)
@@ -132,8 +158,8 @@ struct EcoEarlyGcFreeCensusPass
         llvm::StringMap<int> defined;
         llvm::DenseSet<StringRef> leafKernels;
         for (auto f : m.getBody()->getOps<func::FuncOp>()) {
-            // A kernel is external in the final module even when it has a body
-            // here: it is a leaf iff its declaration is eco.gc_leaf.
+            // A function with the attribute `is_kernel` may have a body here, but it is a stub that the lowering
+            // discards. So it is judged by its `eco.gc_leaf` attribute, like a declaration.
             if (f.isDeclaration() || f->hasAttr("is_kernel")) {
                 if (f->hasAttr("eco.gc_leaf"))
                     leafKernels.insert(f.getSymName());
@@ -165,8 +191,6 @@ struct EcoEarlyGcFreeCensusPass
             else
                 reasons.push_back(NamedAttribute(name, StringAttr::get(ctx, own[i] ? reason[i] : "callee")));
         }
-        // ECO_GCFREE_CENSUS_OPS=<path>: the distinct ops of each function judged
-        // GC-free, one line per function, to find the ops behind early-only verdicts.
         if (const char *opsPath = ::getenv("ECO_GCFREE_CENSUS_OPS")) {
             if (FILE *f = std::fopen(opsPath, "w")) {
                 for (size_t i = 0; i < funcs.size(); ++i) {
@@ -187,7 +211,8 @@ struct EcoEarlyGcFreeCensusPass
     }
 };
 
-// Returns whether `fn` carries the passthrough entry `key`.
+/// Returns whether `fn` has a `passthrough` entry named `key`, either as a bare string or as the first element of an
+/// array, which is how an attribute with a value is written.
 bool hasPassthrough(LLVM::LLVMFuncOp fn, StringRef key) {
     if (auto pt = fn.getPassthrough())
         for (Attribute a : *pt) {
@@ -200,6 +225,8 @@ bool hasPassthrough(LLVM::LLVMFuncOp fn, StringRef key) {
     return false;
 }
 
+/// The pass that compares the early verdicts with the late ones, prints the counts to stderr, and removes the two
+/// module attributes. It runs whenever both attributes are there, whatever `ECO_GCFREE_CENSUS` says by then.
 struct EcoEarlyGcFreeCensusReportPass
     : public PassWrapper<EcoEarlyGcFreeCensusReportPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoEarlyGcFreeCensusReportPass)
@@ -227,7 +254,7 @@ struct EcoEarlyGcFreeCensusReportPass
             bool wasEarly = earlyFree.contains(name);
             auto reasonAttr = reasons.getAs<StringAttr>(name);
             if (!wasEarly && !reasonAttr)
-                continue; // not a function the early census saw (made later)
+                continue; // It has no early verdict: a later pass made it, for example.
             ++compared;
             bool late = hasPassthrough(fn, "gc-leaf-function");
             if (wasEarly && late) {

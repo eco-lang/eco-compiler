@@ -11,30 +11,33 @@
 #include <string>
 #include <vector>
 
-// Names from `Elm` are qualified in full, because the header also declares `u8` and `u32` at global scope.
+// Outside `namespace Elm`, names from it other than `HPtr` are qualified, because the header also declares `u8` and
+// `u32` at global scope.
 
 // ============================================================================
-// Internal Helper: eco.value ↔ pointer/Elm::HPointer conversion
+// Conversions between words, HPointers and object addresses
 // ============================================================================
 
 namespace {
 
-// Returns the HPointer whose word is `val`.
+/// Returns the HPointer whose word is `val`.
 inline Elm::HPointer u64ToHPointer(uint64_t val) {
     Elm::HPointer hp;
     std::memcpy(&hp, &val, sizeof(hp));
     return hp;
 }
 
-// Returns the word of `hp`.
+/// Returns the word of `hp`.
 inline uint64_t hpointerToU64(Elm::HPointer hp) {
     uint64_t result;
     std::memcpy(&result, &hp, sizeof(result));
     return result;
 }
 
-// Returns the heap object the word `val` refers to, or null when `val` is an embedded constant
-// (`ptr_ind` set). The null word 0 is not a constant and is passed to `resolve`.
+/// Returns the address of the heap object that the word `val` refers to, or null if `val` is an embedded constant. The
+/// address is stale after the next GC point.
+///
+/// `val` must not be 0, which is neither a constant nor a reference and is not caught here.
 inline void* u64ToPtr(uint64_t val) {
     Elm::HPointer hp = u64ToHPointer(val);
     if (hp.ptr_ind != 0) {
@@ -59,7 +62,6 @@ HPtr elm_alloc_bytebuffer(u32 byteCount) {
 u32 elm_bytebuffer_len(HPtr bbVal) {
     void* ptr = u64ToPtr(bbVal.toBits());
     if (!ptr) return 0;
-    // Not `resolveByteBufferBody`, which asserts on a slice.
     return static_cast<u32>(Elm::alloc::byteBufferLength(ptr));
 }
 
@@ -110,7 +112,8 @@ u32 elm_utf8_width(HPtr strVal) {
         return static_cast<u32>(Elm::StringOps::length(ptr));
     }
 
-    // Copied out to C++ memory so that every UTF-16 form (leaf, slice, rope) is read the same way.
+    // Copied out to C++ memory so that every other form (flat, large, slice or rope) is read the same way. The loop
+    // must count what the loop in `elm_utf8_copy` writes, because callers size the destination with it.
     auto buf = Elm::StringOps::toStdU16String(ptr);
     size_t len = buf.size();
     if (len == 0) return 0;
@@ -257,36 +260,30 @@ bool decodeUtf8Bytes(HPointer srcHP, u32 offset, u32 length, HPointer& out) {
     }
     auto& allocator = Allocator::instance();
 
-    // `src` is read through a raw pointer until the first allocation; after it the source is resolved
-    // again through the rooted handle.
+    // `src` is a raw pointer, good until the first allocation.
     auto src_view = alloc::byteBufferView(alloc::resolveBytesOrNull(srcHP));
     const u8* src = src_view.data + offset;
 
-    // Utf8::scan rejects malformed input: a truncated sequence, a stray continuation or 0xF8+ lead
-    // byte, an overlong form, a surrogate, or a code point above 0x10FFFF. Rejected input fails the
-    // read. Because every multi-byte sequence then lies wholly inside [offset, offset + length), the
-    // transcode below reads no byte outside that range, neither past the buffer nor past a slice into
-    // its parent.
+    // The scan is strict, so in input that it accepts every multi-byte sequence lies wholly inside the range. That is
+    // why the transcode below need not check for the end of the range within a sequence.
     Elm::Utf8::ScanResult scan = Elm::Utf8::scan(src, static_cast<size_t>(length));
     if (!scan.valid) {
         return false;
     }
 
-    // When UTF-8 strings are enabled, all-ASCII input becomes a UTF-8 String with no transcode: a view
-    // over the source for at least utf8_view_min_len bytes, otherwise a small UTF-8 leaf. Other input
-    // is transcoded to UTF-16 below.
     const auto& cfg = allocator.getConfig();
     if (cfg.utf8_strings_enabled && scan.ascii) {
         HPointer result;
         if (static_cast<size_t>(length) >= cfg.utf8_view_min_len) {
-            // makeUtf8View takes `offset` relative to the Bytes value, as byteBufferView does, for
-            // a flat, large or slice source alike.
+            // `makeUtf8View` takes an offset into the Bytes value itself, even if that is a slice, and does its own
+            // rooting.
             result = Elm::StringOps::makeUtf8View(
                 srcHP, static_cast<u32>(offset), static_cast<u32>(length));
         } else {
-            // makeUtf8LeafFromBytes copies `src` out of the heap before allocating, so no rooting is needed at
-            // this call site. The leaf has a hash slot (HEAP_088): a short decoded String is most often a
-            // name or key read back from a file, hashed again each time a type or key holding it is.
+            // `srcHP` is not rooted here. `makeUtf8LeafFromBytes` copies bytes inside the heap range before it
+            // allocates. It may read other bytes, such as those of an external body, after it allocates, so they must
+            // stay readable until it returns. The hash slot is asked for because a short decoded String is likely to be
+            // a name or a key, which is hashed again and again.
             result = Elm::StringOps::makeUtf8LeafFromBytes(
                 src, static_cast<u32>(length), /*slot=*/true);
         }
@@ -306,6 +303,8 @@ bool decodeUtf8Bytes(HPointer srcHP, u32 offset, u32 length, HPointer& out) {
     str->header.size = static_cast<u32>(utf16Count);
     initStringHashSlot(str);
 
+    // The source may have moved, so its bytes are found again. `str` is not rooted, so nothing from here on may
+    // allocate on the Elm heap.
     src_view = alloc::byteBufferView(Allocator::resolveFast(srcHP));
     src = src_view.data + offset;
 
@@ -341,7 +340,6 @@ bool decodeUtf8Bytes(HPointer srcHP, u32 offset, u32 length, HPointer& out) {
             str->chars[dstPos++] = static_cast<u16>(0xDC00 + (codepoint & 0x3FF));
         }
     }
-    // The input is valid UTF-8, so the transcode wrote exactly scan.utf16Units units.
     assert(dstPos == utf16Count);
 
     out = allocator.wrap(str);

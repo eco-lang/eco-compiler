@@ -1,56 +1,68 @@
 #ifndef ECO_THREAD_LOCAL_HEAP_H
 #define ECO_THREAD_LOCAL_HEAP_H
 
-// The heap of the thread that runs Elm code: where its objects are allocated, and the code that decides and runs
-// every collection of them.
+// Elm code makes objects all the time and never frees them, so the thread that runs it, the *mutator*, needs a heap
+// that finds room for each object and collects the dead ones when room runs short. `ThreadLocalHeap` is that heap. It
+// decides where each object goes and when each collection runs.
 //
-// A process has one such thread, the mutator, and one `ThreadLocalHeap` for it (HEAP_007; `Allocator` owns the heap
-// and states the rule and its exceptions). The heap has three parts: a young generation, `NurserySpace`, where
-// ordinary objects are bump-allocated; an old generation, `OldGenSpace`, which holds what survives and the objects
-// too large for the nursery; and `StackMapRoots`, the list of stack slots that a walk of the mutator's own stack
-// finds holding heap pointers. Their memory comes from the process's `Allocator`, the parent; the heap holds no
-// address range of its own.
+// A process normally has one mutator, and so one of these heaps. `Allocator` creates and owns it, supplies its
+// memory, and states the exceptions. The heap has a young generation, the *nursery* (`NurserySpace`), where most
+// objects are allocated by moving a pointer, and an old generation (`OldGenSpace`), which holds the objects that have
+// lived for some time and memory for large ones. Those two components do the allocating and collecting. This one
+// decides which of them serves a request, runs their collections in the right order, and walks the mutator's stack to
+// find the heap pointers that compiled code keeps there (`StackMapRoots`).
 //
 // Two facts shape the allocation half.
 //
-// The first is that a pointer-bearing object is never born old (HEAP_062). Nothing records a pointer from an old
-// object to a young one, so an object whose fields may later be filled with young values must itself start young.
-// An allocation of at least the large-object threshold (`HeapConfig::large_object_threshold`) is therefore placed
-// by `placeLargeFor`: an object that cannot hold pointers goes to the old generation directly, pinned; one that can
-// goes to the nursery when it is small enough, and otherwise to the young large-object space (the YLOS): cells in
-// the old generation's memory that the collector treats as young. A large String or Bytes is
-// split instead (HEAP_026): a small header object in the nursery points at a header-less body in the old
-// generation.
+// The first is that nothing records a reference from an old object to a young one. An object whose fields may be
+// given young values after it is allocated must therefore start young itself. Only `allocatePermanent` breaks this
+// rule, and its caller must take care not to store a young reference. The rule matters for a large object, one of at
+// least `HeapConfig::large_object_threshold` bytes, which would be costly to copy out of the nursery. `placeLargeFor`
+// chooses its place. An object for whose tag `tagMayHoldPointers` is false goes to the old generation at once and is
+// *pinned*, which means that it is never moved. Any other goes to the nursery if it is small enough, and otherwise to
+// the young large-object space, the *YLOS*: memory of the old generation in which objects are never moved but are
+// collected as young ones. A large String or Bytes can also be split, by `allocLargeString` and its neighbours, into
+// a small header object in the nursery and a *body* outside it that has no header and is never moved.
 //
-// The second is that bytes allocated straight into the old generation (pinned objects, YLOS objects, split bodies)
-// do not fill the nursery, so they would never by themselves cause a collection. They are counted as a *debt* since
-// the last minor collection, and when the debt reaches `directAllocBudget()` the nursery is made to miss its next
-// allocation, so a minor collection runs (HEAP_079).
+// The second is that bytes allocated outside the nursery do not fill it, so by themselves they would never cause a
+// minor collection, and minor collections are what frees dead bodies and dead YLOS objects early. Those bytes, except
+// the ones from `allocatePermanent`, are counted as a *debt* since the last minor collection. When the debt reaches
+// `directAllocBudget`, unless that is 0, the nursery is made to refuse its next allocation, so that a minor
+// collection can run.
 //
-// Every allocation that misses the nursery runs the same ladder: a minor collection and a retry; then, if the
-// survivors leave less room below the nursery's collection threshold than the object needs, a retry with the
-// threshold ignored (`NurserySpace::failSoftUnclamp`); then, for a large object only, the YLOS. A request that
-// still fails is out of memory.
+// When the nursery has no room for an object, `allocate` goes through a fixed series of attempts. It runs a minor
+// collection and tries again. If the survivors leave too little room below the point at which the next collection
+// becomes due, it tries again with that point ignored. Last, for a large object, it tries the YLOS. If that fails
+// too, it prints a message and aborts the process. The other functions that collect to make room have series of their
+// own, which end in the same way. `allocateFast` and `tryAllocByteBufferNoCollect` never collect, and report the
+// failure to their caller instead.
 //
-// The collection half runs entirely on the mutator. A *pause* is the outermost call of `minorGC`, `majorGC` or
-// `majorGCAndShrink`, including any collection nested inside it; there is no separate stop-the-world step, because
-// there is only one mutator. Helper threads may do collection work inside a pause, and background threads
-// (concurrent markers, the region nursery's tenure collector) between pauses, but they are started and joined by
-// `NurserySpace` and `OldGenSpace`. At the end of each pause the heap reports a sync point to
-// `Allocator::onGCPauseEnd`.
+// The collection half runs on the mutator, in calls that the mutator makes, so no other thread has to be stopped
+// first. A *pause* is the outermost call of `minorGC`, `majorGC` or `majorGCAndShrink`, with any collection nested in
+// it. Helper threads may work inside a pause. Between pauses, markers of the old generation and the nursery's *tenure
+// job*, which copies survivors into the old generation, may run beside the mutator. `NurserySpace` and `OldGenSpace`
+// own those threads. The end of a pause is a *sync point*, which is reported to `Allocator::onGCPauseEnd`.
 //
-// A major collection of the old generation runs in one of two ways. A *stop-the-world major* (`majorGC`) marks
-// from every root and sweeps in one pause. A *mark cycle* (HEAP_063) is a snapshot-at-the-beginning mark spread
-// over several minor collections: its first pause, *t0*, greys the old-generation objects every root and every
-// young object refers to; each later minor end is one step; and the *handoff* pause ends the mark and frees what
-// it did not reach. `OldGenSpace` owns the cycle's states and rules; this heap decides when each step runs.
-// A major triggered at a minor end runs as a cycle when incremental marking is on or more than one mark thread is
-// configured, and as a stop-the-world major otherwise; one that `collectAtSafepoint` triggers without a minor is
-// always stop-the-world. A major requested for an allocation failure, or explicitly, finishes any running cycle
-// first and then runs a stop-the-world major.
+// A major collection takes one of two forms. A *stop-the-world major* marks everything reachable and then begins the
+// sweep, in one pause. A *mark cycle* marks what was reachable when it began. Its first pause is *t0*. Each later
+// minor collection ends with one step of the cycle, until the *handoff* ends the mark and begins the sweep. In a
+// cycle with no steps, as when incremental marking is off, t0 and the handoff are in one pause. `OldGenSpace`
+// describes the cycle, and this component decides when each part of it runs. A trigger found at the end of a minor
+// collection starts a mark cycle if incremental marking is on or there is more than one mark thread, and otherwise
+// runs a stop-the-world major. Every other major is a stop-the-world one: after a failed allocation, on request, or
+// from `collectAtSafepoint`. It first finishes any cycle that is running, because a cycle keeps what died after its
+// t0.
 //
-// The free functions before the class initialise the header of a freshly allocated object; generated code's
-// runtime entry points use them too.
+// A collection finds the references in compiled code's stack frames by a *stack walk*, which looks up each frame's
+// return address in the stack map (`StackMap`). A *host* is code outside the program that the runtime calls back. It
+// may have frames that the walk cannot cross, and the references beyond them would be missed. So code that calls a
+// host can first open a *no-collection region*, inside which a collection aborts the process. Where a collection is
+// allowed all the same, the walk starts at the *host boundary*, a point recorded just before the host was called. The
+// *walk floor* is a point recorded where the program's code was entered, and a walk that stops before it can be
+// recognised as faulty.
+//
+// The free functions before the class are for writing the header of a newly allocated object. The runtime's other
+// allocation code uses them too.
 
 #include <algorithm>
 #include <cstdlib>
@@ -73,35 +85,25 @@ struct Buffer;   // ExternalBody.hpp
 
 class Allocator;
 
-// Writes the header of a fresh object of `size` bytes (its whole aligned size) at `hdr` for `tag`, after zeroing
-// it as `zeroNewObject` does.
-//
-// `header.size` is the element count for a variable-size kind and the byte size `size` otherwise: UTF-16 units for
-// `Tag_String`, bytes for `Tag_StringUtf8Leaf`, value slots for `Tag_DynRecord` and `Tag_Closure`, entries for
-// `Tag_FieldGroup`, and 0 for the string slice, rope and UTF-8 view tags, whose constructors set it. For a Custom
-// or Record the size is split into the field count `header.size` and the extension kind words `header.unboxed`
-// (HEAP_019), and those words are zeroed; a size that cannot be split, or more fields than the kind's limit, calls
-// `ecoFatalWideObject`. The header is written with one 8-byte store, so no reader sees a field count without its
-// extension count. In statistics builds the allocation is counted by kind. A UTF-8 leaf, the kind the runtime's
-// String producers allocate most, is written inline (below); every other kind by `initHeaderForTagSlow`
-// (plans/native-vs-js-gaps-2.md M7).
+/// Writes the header of a new object of `size` bytes at `hdr` for `tag`, as `initHeaderForTag` describes. It handles
+/// every tag, and is the out-of-line part of that function, which code should call instead.
 void initHeaderForTagSlow(Header* hdr, Tag tag, size_t size);
 
-// Prints "[eco] FATAL: <where>: <n> slots exceeds the wide-object limit (HEAP_019)" to stderr and aborts, in every
-// build. Called when a Custom or Record's slot count cannot be split into fields and extension words, or its
-// field count is past `CUSTOM_MAX_FIELDS` or `RECORD_MAX_FIELDS`; `n` is the count the caller reports.
+/// Prints that `n` slots are too many for one object, naming `where`, and aborts the process, in every build.
+///
+/// It is for a Custom or Record that is wider than `CUSTOM_MAX_FIELDS` or `RECORD_MAX_FIELDS`, or whose size matches
+/// no number of fields. `n` is the number of fields, or, where only the size is known, the number of 8-byte words
+/// after the fixed part. `where` must not be null.
 [[noreturn]] void ecoFatalWideObject(const char* where, u32 n);
 
-// Zeroes the header word of a fresh object at `hdr`, and nothing else: the rest of its `size` bytes keep whatever
-// was there before.
-//
-// Leaving the payload is safe because no collector reads a payload word the mutator has not yet written. Every
-// fixed-shape object has all of its fields stored by straight-line code with no safepoint in between (HEAP_034),
-// and a `Closure`, the one kind whose used length varies, is traced only up to `n_values`, below which every slot
-// has been written.
-//
-// In a build with `ECO_HEAP_VALIDATE`, the environment variable `ECO_PERSITE_ZERO=1` (read once) makes it zero
-// all `size` bytes instead, to find a write that was missed.
+/// Zeroes the header word of a new object at `hdr`. The rest of its `size` bytes keep whatever was there before.
+///
+/// So the code that makes the object must store every field that a collector would read before anything can collect.
+/// For a closure, an array and a list backing that is only the part in use, which `n_values`, `length` and `hd` mark
+/// out, so those must be stored as well.
+///
+/// In an `ECO_HEAP_VALIDATE` build, if the environment variable `ECO_PERSITE_ZERO` starts with `1` when this is first
+/// called, all `size` bytes are zeroed instead. Comparing the two behaviours helps to find a store that is missing.
 inline void zeroNewObject(Header* hdr, size_t size) {
 #if ECO_HEAP_VALIDATE
     static const bool full = []{
@@ -114,9 +116,12 @@ inline void zeroNewObject(Header* hdr, size_t size) {
     std::memset(hdr, 0, sizeof(Header));
 }
 
-// Writes the header of a fresh UTF-8 leaf of `size` bytes as `initHeaderForTag` does, but for the count: zeroed as
-// `zeroNewObject` does, one unit per payload byte as an upper bound (with the hash slot, as for `Tag_String`), and
-// the last word zeroed.
+/// Writes the header of a new UTF-8 leaf (`Tag_StringUtf8Leaf`) of `size` bytes at `hdr`, as `initHeaderForTag` does,
+/// but does not count the allocation.
+///
+/// `header.size` becomes an upper bound on the units that `size` bytes can hold, which the caller must replace with
+/// the real length. The last 8 bytes are zeroed if `size` is at least 16, so that the hash slot, if the leaf has one,
+/// starts empty.
 inline void initUtf8LeafHeader(Header* hdr, size_t size) {
     zeroNewObject(hdr, size);
     Header h{};
@@ -128,8 +133,9 @@ inline void initUtf8LeafHeader(Header* hdr, size_t size) {
     std::memcpy(hdr, &h, sizeof(Header));
 }
 
-// Returns whether `initHeaderForTagSlow` sets `header.size` to the byte size for `tag`: its default case, every tag
-// it does not list (a cons cell, chunk and chunk view, a tuple, a box, an array, a Json.Auto view, ...).
+/// Returns whether `initHeaderForTag` sets `header.size` to the size in bytes for `tag`. It does so for every tag not
+/// listed here, such as those of a list cell, a tuple, a chunk or an array. Many of those need another value there,
+/// which the creator must store.
 inline bool headerSizeIsBytes(Tag tag) {
     switch (tag) {
         case Tag_String: case Tag_StringSlice: case Tag_StringRope: case Tag_StringUtf8View:
@@ -141,10 +147,29 @@ inline bool headerSizeIsBytes(Tag tag) {
     }
 }
 
-// Writes the header of a fresh object of `size` bytes for `tag`, as `initHeaderForTagSlow` does. Written inline for
-// a UTF-8 leaf, for every tag whose `header.size` is the byte size, and for a Custom or Record no wider than its
-// header's kind slots (n = W fields, no extension words: `splitPhysicalSlots`); every other case is the slow
-// function's (plans/native-perf-gaps-from-jvm-study.md P7). Each records the allocation for the GC statistics.
+/// Writes the header of a new object at `hdr` for `tag`. `size` is the size of the whole object in bytes, a multiple
+/// of 8.
+///
+/// The payload is left as `zeroNewObject` leaves it, except for the words named below. The tag, `header.size` and,
+/// for a Custom or Record, the number of extension kind words in `header.unboxed` are set, and the other header
+/// fields are 0. What `header.size` holds depends on `tag`:
+///
+/// - a flat String or UTF-8 leaf: an upper bound on the units that fit, which the caller must replace with the real
+///   length. The last 8 bytes are zeroed if `size` is at least 16, so that a hash slot starts empty;
+/// - a string slice, rope or UTF-8 view: 0, which the caller must replace with the length in UTF-16 units;
+/// - a hashed wrapper (`Tag_Hashed`): 0, which is final;
+/// - a tensor: the number of 8-byte words after the fixed part;
+/// - a Custom or Record: the number of fields. The extension kind words are zeroed. If the size fits only an object
+///   with a hash slot, that slot is zeroed too and `kHashSlotFlag` is set;
+/// - a dynamic record or closure: the number of 8-byte words after the fixed part;
+/// - a field group: the number of entries that fit;
+/// - any other tag: `size` itself, as `headerSizeIsBytes` says.
+///
+/// A Custom's or Record's fields are worked out from `size` alone, so an object with a hash slot can come out with
+/// one field too many. Whoever allocates one must write its header again. `ecoFatalWideObject` is called for a size
+/// that fits no number of fields, with or without a hash slot, or that gives too many.
+///
+/// In statistics builds the allocation is counted by tag while the allocation census is on.
 inline void initHeaderForTag(Header* hdr, Tag tag, size_t size) {
     if (tag == Tag_StringUtf8Leaf) {
         initUtf8LeafHeader(hdr, size);
@@ -176,20 +201,20 @@ inline void initHeaderForTag(Header* hdr, Tag tag, size_t size) {
     initHeaderForTagSlow(hdr, tag, size);
 }
 
-// Returns the byte size of a Custom (when `tag` is `Tag_Custom`) or else a Record with `n` fields: the fixed part,
-// then `n` field words and the extension kind words that `extWords` gives for `n` (HEAP_019).
+/// Returns the size in bytes of a Custom, when `tag` is `Tag_Custom`, or otherwise of a Record, with `n` fields: the
+/// fixed part, the fields, and the extension kind words that `n` fields need. A hash slot is not included.
 inline size_t wideByteSize(Tag tag, u32 n) {
     const bool isC = tag == Tag_Custom;
     return (isC ? sizeof(Custom) : sizeof(Record))
          + size_t(n + extWords(n, isC ? CUSTOM_HDR_SLOTS : RECORD_HDR_SLOTS)) * sizeof(Unboxable);
 }
 
-// Writes the header of a fresh Custom (when `tag` is `Tag_Custom`) or else a Record with `n` fields at `hdr`, for
-// a caller that knows `n` rather than the byte size: zeroes it as `zeroNewObject` does, sets `header.size` to `n`
-// and `header.unboxed` to the extension word count in one 8-byte store, and zeroes the extension words (HEAP_077).
-//
-// `wideByteSize(tag, n)` bytes must be reserved at `hdr`. Calls `ecoFatalWideObject` when `n` is past the kind's
-// field limit.
+/// Writes the header of a new Custom, when `tag` is `Tag_Custom`, or otherwise of a Record, with `n` fields at `hdr`.
+/// It is for a caller that knows the number of fields; `initHeaderForTag` works it out from the size.
+///
+/// `header.size` becomes `n` and `header.unboxed` the number of extension kind words, which are zeroed. The rest is
+/// left as `zeroNewObject` leaves it. There must be `wideByteSize(tag, n)` bytes at `hdr`. Calls `ecoFatalWideObject`
+/// if `n` is over the limit for the kind of object. The allocation is not counted.
 inline void initWideHeader(Header* hdr, Tag tag, u32 n) {
     const bool isC = tag == Tag_Custom;
     const u32 cap = isC ? CUSTOM_HDR_SLOTS : RECORD_HDR_SLOTS;
@@ -207,37 +232,42 @@ inline void initWideHeader(Header* hdr, Tag tag, u32 n) {
                     size_t(k) * sizeof(Unboxable));
 }
 
-/**
- * A Bytes value allocated without collecting (`ThreadLocalHeap::tryAllocByteBufferNoCollect`), with the address its
- * bytes are written through. `bytes` is null when the allocation failed; `hp` is then meaningless.
- */
+/// The result of `ThreadLocalHeap::tryAllocByteBufferNoCollect`: a new Bytes value, and the address its bytes are to
+/// be written at.
+///
+/// `bytes` is null when the allocation failed, and `hp` then means nothing. That function says how long `bytes` is
+/// good. `hp` is not a root, so it is stale after a collection.
 struct NoCollectBytes {
     HPointer hp;
     u8* bytes;
 };
 
-/**
- * The heap of the mutator: its nursery, its old generation and its stack-map roots, with the allocation paths into
- * them and the collections of them.
- *
- * It is made by `Allocator::initThread` and must be used only by the thread it was made for. Builds with
- * `ECO_HEAP_VALIDATE` check this in `minorGC`, `majorGC` and `majorGCAndShrink`, and abort on another thread. A
- * heap is neither copied nor moved: its nursery and old generation refer to each other and to it by address.
- * Destroying it first stops the region nursery's tenure collector, finishing and merging any job left, and then
- * drops the heap's P1 census table.
- *
- * The public functions that take an object size round it up to a multiple of 8. Unless a function says otherwise,
- * one that finds no memory fails an assertion, which aborts unless assertions are compiled out (the `release`
- * preset); there it returns null. Any function that may collect can move every nursery object, so a caller must
- * hold its heap pointers in roots across the call.
- */
+/// The heap of one mutator: it allocates the mutator's objects and collects the dead ones.
+///
+/// `Allocator::initThread` makes the heap, for the thread that calls it. That thread is the only one that may use it,
+/// and no lock enforces this. In `ECO_HEAP_VALIDATE` builds the three collection functions abort when another thread
+/// calls them, if the owner has been recorded. A heap can be neither copied nor moved. Destroying it finishes any
+/// tenure job, on this thread if need be, drops its references to external buffers, which may run their release
+/// functions on this thread, and gives its nursery memory back to the `Allocator`. The old-generation memory it still
+/// holds stays counted as in use until `Allocator::reset`. Every address in the heap is then invalid.
+///
+/// The functions that allocate an object of a given size round the size up to a multiple of 8. Unless its comment
+/// says otherwise, a function that cannot get the memory it needs prints a message and aborts the process, in every
+/// build.
+///
+/// A function that may collect can move any object in the nursery, and can free any object that no root leads to. So
+/// the caller must hold its heap pointers in roots across the call, and must take every raw address again afterwards.
+/// Bodies, YLOS objects and old objects are not moved by a collection, but they are freed when nothing leads to them.
 class ThreadLocalHeap {
 public:
-    // Creates a heap that allocates through `parent` with the settings in `config`, both of which must outlive it.
-    // Neither may be null (asserted). The nursery and the old generation take their memory from `parent` when they
-    // first need it.
-    //
-    // `nursery_base`, `nursery_size`, `old_gen_base`, `old_gen_initial_size` and `old_gen_max_size` are not used.
+    /// Creates a heap that gets its memory from `parent` and its settings from `config`. Neither may be null
+    /// (asserted). Both are kept, and must outlive the heap.
+    ///
+    /// The initial nursery and old generation are taken from `parent` at once. The process aborts if `parent` has no
+    /// nursery slot free. A failure to commit the nursery aborts in region mode, and fails an assertion in semi-space
+    /// mode. If the initial old generation cannot be had, the old generation starts empty.
+    ///
+    /// `nursery_base`, `nursery_size`, `old_gen_base`, `old_gen_initial_size` and `old_gen_max_size` are not used.
     ThreadLocalHeap(Allocator* parent,
                     char* nursery_base, size_t nursery_size,
                     char* old_gen_base, size_t old_gen_initial_size, size_t old_gen_max_size,
@@ -252,188 +282,212 @@ public:
 
     // ========== Allocation ==========
 
-    // Allocates an object of `size` bytes for `tag` and writes its header with `initHeaderForTag`.
-    //
-    // A large object is placed as `placeLarge` says. Otherwise, and for a large object placed in the nursery, it
-    // is bump-allocated in the nursery; on a miss this runs the ladder the file comment describes: a minor
-    // collection, then the threshold ignored, then, for a large object, the YLOS. May run a minor collection,
-    // which may run a major one, and a YLOS allocation may run a major one.
+    /// Allocates an object of `size` bytes for `tag` and writes its header with `initHeaderForTag`. May collect.
+    ///
+    /// A large object goes where `placeLarge` says. Any other goes to the nursery. If the nursery has no room, the
+    /// attempts that the file comment describes follow, beginning with a minor collection. A large object placed
+    /// outside the nursery causes no minor collection here, but a major one if the old generation has no room for it.
     void* allocate(size_t size, Tag tag);
 
-    // Bump-allocates `size` bytes in the nursery, or returns null, without collecting and without writing a
-    // header; the caller writes it.
-    //
-    // Returns null when the nursery's limit, normally its collection threshold rather than its end, is reached,
-    // and for a request larger than `NurserySpace::regionLargeCap`. The caller then calls `allocateSlow`. Inline
-    // (plans/native-vs-js-gaps-2.md M7).
+    /// Allocates `size` bytes in the nursery and returns their address, or null if that is not possible. It never
+    /// collects.
+    ///
+    /// It writes no header. The caller must write one before anything can collect. Null means that the bytes do not
+    /// fit below the nursery's limit, which is normally the point at which a minor collection becomes due, or that
+    /// `size` is above `NurserySpace::regionLargeCap`, which no collection changes. The caller should then use
+    /// `allocateSlow`.
     void* allocateFast(size_t size) {
         size = (size + 7) & ~static_cast<size_t>(7);
         if (__builtin_expect(size > nursery_.regionLargeCap(), 0)) return nullptr;
         return nursery_.allocate(size);
     }
 
-    // Allocates an object of `size` bytes for `tag` and writes its header, for a caller whose `allocateFast` just
-    // failed. As `allocate`, except that an object for the nursery is not tried before the minor collection, which
-    // therefore always runs.
+    /// Allocates an object of `size` bytes for `tag` and writes its header, for a caller whose `allocateFast` has
+    /// just returned null.
+    ///
+    /// It differs from `allocate` in one way: it does not try the nursery before the minor collection. So an object
+    /// that is meant for the nursery always causes one.
     void* allocateSlow(size_t size, Tag tag);
 
-    // Allocates `size` bytes in the nursery after a minor collection, without writing a header, for compiled
-    // code's inline nursery allocation (HEAP_034), which writes the whole header word itself before its next
-    // safepoint. Always collects. `size` must be below the large-object threshold (asserted), since only a nursery
-    // placement is safe for the caller's stores.
+    /// Allocates `size` bytes in the nursery after a minor collection, for compiled code whose own attempt at the
+    /// nursery failed. Always collects.
+    ///
+    /// It writes no header. The caller must write the whole header word, and store the fields, before anything can
+    /// collect. `size` must be below the large-object threshold (asserted). The bytes are never outside the nursery,
+    /// so the caller may store young references in them.
     void* allocateSlowRaw(size_t size);
 
-    // Makes room for at least `n` bytes of bump allocation in the nursery without allocating, so that compiled
-    // code can then make several allocations totalling at most `n` bytes without checking each (HEAP_041).
-    //
-    // Collects only when the room is not already there: a minor collection, then the threshold ignored. `n` must
-    // be a multiple of 8 and at most 4096 (asserted). The room stays until `n` bytes have been bump-allocated or a
-    // collection runs.
+    /// Makes sure that at least `n` bytes can be allocated in the nursery, without allocating them, so that compiled
+    /// code can then make several allocations of at most `n` bytes in all without checking each. It collects only if
+    /// the room is not there already.
+    ///
+    /// `n` must be a multiple of 8 and at most 4096 (asserted). The room lasts until it is allocated, a collection
+    /// runs, or an allocation outside the nursery brings the debt to `directAllocBudget`, which
+    /// `tryAllocByteBufferNoCollect` can do too.
     void ensureNursery(size_t n);
 
-    // Allocates `total` contiguous bytes in the nursery after a minor collection, for a group of closures that the
-    // caller then divides and gives headers. Always collects.
-    //
-    // The region cannot go to the YLOS, which holds single objects, so a large one must fit the nursery; if it
-    // does not, this prints a message and aborts in every build.
+    /// Allocates `total` contiguous bytes in the nursery after a minor collection, for a group of objects such as
+    /// closures that refer to each other. Always collects. The caller must divide the bytes into objects that fill
+    /// them, and write every header, before anything can collect. None of the objects may be larger than
+    /// `NurserySpace::regionLargeCap`, which is not checked here.
+    ///
+    /// The YLOS holds single objects, so a group cannot go there. If the bytes do not fit in the nursery, this prints
+    /// a message and aborts, in every build.
     void* allocateRegionSlow(size_t total);
 
-    // Allocates an object of `size` bytes for `tag` straight into the old generation, writing its header, without
-    // collecting.
-    //
-    // The object is ordinary old-generation memory: a major collection frees it unless something roots it. A
-    // large one is a pinned old large object. The bytes are not counted towards the direct-allocation debt.
+    /// Allocates an object of `size` bytes for `tag` in the old generation and writes its header. It never collects.
+    ///
+    /// In spite of the name, a major collection frees the object when nothing leads to it, so the caller must root it
+    /// to keep it. No collection moves it. The caller must not store in it a reference to a young object, because
+    /// nothing would record that reference. The bytes do not count towards the debt. Aborts if the old generation has
+    /// no room, without trying a collection.
     void* allocatePermanent(size_t size, Tag tag);
 
-    // Allocates a String of `length` UTF-16 units copied from `chars`, split in two (HEAP_026): a
-    // `Tag_LargeStringHeader` object in the nursery and a header-less body in the old generation. Returns the
-    // header object. If `chars` is null the body is left uninitialised.
-    //
-    // The header is allocated first, because allocating it may run a minor collection, and a body registered
-    // before that collection with nothing yet pointing at it would be freed by it. If the body cannot be
-    // allocated, the header is abandoned with a null body, and the attempt is repeated after a minor collection
-    // and then after a major one; a third failure prints a message and aborts in every build. The body counts
-    // towards the direct-allocation debt.
+    /// Allocates a String of `length` UTF-16 units copied from `chars`, split into a `Tag_LargeStringHeader` object
+    /// in the nursery and a body outside it, and returns the header object. May collect.
+    ///
+    /// The header object can move, and the body does not. The body lasts for as long as the header object is
+    /// reachable, and a later collection frees it. If `chars` is null the body is left unwritten, for the caller to
+    /// fill. `chars` is read after the last collection that this call can cause, so it must not point into the
+    /// nursery, and if it points anywhere else in the heap, a root must keep that memory alive. `length` must be at
+    /// most `UINT32_MAX`, which is not checked.
+    ///
+    /// If there is no room for the body, it tries again after a minor collection and once more after a major one, and
+    /// then aborts in every build. The body counts towards the debt.
     HPointer allocLargeString(const u16* chars, size_t length);
 
-    // Allocates a byte buffer of `length` bytes copied from `data`, or zeroed if `data` is null, split as
-    // `allocLargeString` splits a String, with a `Tag_LargeByteHeader` header object. Returns the header object.
-    // Ordering, retries and failure are as for `allocLargeString`. With `blank` (and a null `data`) the body is
-    // left for the caller to fill completely, not zeroed (0xD8-poisoned under ECO_HEAP_VALIDATE): a large body
-    // holds no pointers and is never scanned (HEAP_081).
+    /// Allocates a Bytes value of `length` bytes copied from `data`, split into a `Tag_LargeByteHeader` object and a
+    /// body, and returns the header object. May collect. The rules for `data` and `length`, the further attempts and
+    /// the failure are those of `allocLargeString`.
+    ///
+    /// If `data` is null the body is zeroed, unless `blank` is true. Then the caller must write every byte, and in
+    /// `ECO_HEAP_VALIDATE` builds the body is first filled with 0xD8, to show up any byte that was missed. The
+    /// collector never reads a body's contents, so an unwritten one does it no harm.
     HPointer allocLargeByteBuffer(const u8* data, size_t length, bool blank = false);
 
-    // Allocates a large String (`isString`, `length` UTF-16 units) or large Bytes (`length` bytes) whose payload is
-    // the memory at `data`, which `buf` keeps lent (HEAP_097): the header in the nursery with `kLargeExternalFlag`
-    // set, and an `ExternalBodyEntry` in the old generation holding the caller's reference on `buf`. Ordering,
-    // retries and failure are as for `allocLargeString`. The payload's bytes count towards the direct-allocation
-    // debt (HEAP_079), so that dead external values bring a minor collection, and the release, as soon as copied
-    // ones would.
+    /// Allocates a large String of `length` UTF-16 units, if `isString`, or otherwise a large Bytes of `length`
+    /// bytes, whose contents stay where they are, at `data`. Returns the header object, which has
+    /// `kLargeExternalFlag` set. May collect. The limit on `length`, the further attempts and the failure are those
+    /// of `allocLargeString`.
+    ///
+    /// `buf` is what keeps the memory at `data` lent, and must not be null. This call takes over the caller's
+    /// reference on it, and the reference is dropped when the value is freed. Until then `data` must stay valid and
+    /// its contents unchanged. The contents count towards the debt although they are not in the heap, so that dead
+    /// values of this kind cause a minor collection, and are released, as soon as copied ones would be.
     HPointer allocExternalLarge(bool isString, ext::Buffer* buf, const void* data, size_t length);
 
-    // Allocates a Bytes value of `length` bytes (1 to `UINT32_MAX`) without collecting, in the form
-    // `alloc::allocByteBuffer(length)` would give it: a nursery `Tag_ByteBuffer` below the large-object threshold,
-    // otherwise a nursery `Tag_LargeByteHeader` with a pinned body (HEAP_026). The bytes are not written, and the
-    // large body is not zeroed. Returns `{_, nullptr}` when that is impossible without a collection: the nursery
-    // has no room below its limit, or the old generation cannot supply the body. A small object's bytes stay where
-    // they are until the next collection; a large body's stay while the value is reachable. HEAP_083.
+    /// Allocates a Bytes value of `length` bytes, 1 to `UINT32_MAX` (asserted), without collecting. If that is not
+    /// possible, it returns a result whose `bytes` is null.
+    ///
+    /// The value is one nursery object if its size, header included, is below the large-object threshold, and
+    /// otherwise is split as `allocLargeByteBuffer` does it. The bytes are not written. It fails when the nursery has
+    /// no room below its limit or the old generation has none for the body. The address of a small value's bytes is
+    /// good until the next collection. That of a body is good for as long as the value is reachable.
     NoCollectBytes tryAllocByteBufferNoCollect(size_t length);
 
 private:
-    // Allocates a pointer-free object of `size` bytes for `tag` as a pinned old large object, which a major
-    // collection frees when it is unmarked. On failure it runs one major collection and retries. `size` must be
-    // aligned, and `tag` one that cannot hold pointers (asserted).
+    /// Allocates an object of `size` bytes for `tag` in the old generation, pinned, and writes its header. If there
+    /// is no room it runs a major collection and tries once more. `size` must be a multiple of 8.
+    /// `tagMayHoldPointers` must be false for `tag` (asserted).
     void* allocateLargePinned(size_t size, Tag tag);
 
-    // Allocates a pointer-bearing large object of `size` bytes for `tag` in the YLOS, young with the nursery's
-    // current minor colour, so the next minor collection frees it unless it is reached. On failure it runs one
-    // major collection and retries.
-    //
-    // It runs no minor collection, so no object moves. The major collection, when it runs, can still free in region
-    // mode a nursery object it did not reach (HEAP_074), so a pointer the caller will store into the new object
-    // must be rooted across this call.
+    /// Allocates an object of `size` bytes for `tag` in the YLOS and writes its header. If there is no room it runs a
+    /// major collection and tries once more. If the next minor collection does not reach the object, it is dead, and
+    /// is freed then, or at the handoff if a mark cycle is running.
+    ///
+    /// It never runs a minor collection, so the address of a nursery object that a root refers to stays usable. A
+    /// major collection can still free, in region mode, a nursery survivor that no root leads to. So a reference that
+    /// the caller will store in the new object must be rooted across this call.
     void* allocateYoungLarge(size_t size, Tag tag);
 
-    // Prints that a closure-group region of `total` bytes exceeds the nursery, and aborts.
+    /// Prints that a group of objects of `total` bytes does not fit in the nursery, and aborts.
     [[noreturn]] void regionTooLarge(size_t total);
 
-    // Adds `bytes`, just allocated straight into the old generation, to the direct-allocation debt, which starts
-    // again from zero after each minor collection. When the debt reaches `directAllocBudget()`, makes the next
-    // nursery allocation miss so that its caller runs a minor collection (`NurserySpace::requestMinor`).
+    /// Adds `bytes`, just allocated outside the nursery, to the debt, which starts again from 0 after each minor
+    /// collection. If the debt then reaches a `directAllocBudget` that is not 0, lowers the nursery's limit so that
+    /// the next allocation there fails and its caller can collect. It does not collect itself.
     void noteDirectAlloc(size_t bytes);
 
-    // Prints that a large `kind` body of `body_size` bytes could not be allocated after a minor and a major
-    // collection, with the old generation's in-use bytes and cap, and aborts.
+    /// Prints that a body of `body_size` bytes for a value of kind `kind` could not be allocated after a minor and a
+    /// major collection, with the old generation's bytes in use and its cap, and aborts.
     [[noreturn]] void largeBodyExhausted(const char* kind, size_t body_size);
-    // Reports that an allocation of `size` bytes for `what` failed after the collections its path runs, with
-    // the old generation's use and cap, and aborts: "eco: out of memory: ...". Every allocation path ends here
-    // rather than returning null (cpp-review-bugs.md "Release-build OOM paths return or dereference null").
+    /// Prints that `size` bytes for `what` could not be allocated, with the old generation's bytes in use and its
+    /// cap, and aborts.
     [[noreturn]] void heapExhausted(const char* what, size_t size);
 
 public:
 
-    // Returns the direct-allocation debt at which a minor collection is requested, or 0 when
-    // `HeapConfig::direct_alloc_minor_budget` is not positive and debt is not counted. Otherwise it is that
-    // fraction of the nursery's collection threshold, at most a 32nd of the old generation's cap when there is
-    // one, and at least 1.
+    /// Returns the debt, in bytes, at which a minor collection is asked for, or 0 if
+    /// `HeapConfig::direct_alloc_minor_budget` is not positive, which means that debt never asks for one.
+    ///
+    /// Otherwise it is that fraction of `NurserySpace::minorThresholdBytes`, but no more than a 32nd of the old
+    /// generation's cap if there is one, and at least 1. It changes when the nursery grows.
     size_t directAllocBudget() const;
-    // Returns the least threshold of the deferred-bytes finish (HEAP_084): `incremental_mark_deferred_floor`
-    // times directAllocBudget(), or times the nursery's collection threshold when the budget is 0.
+    /// Returns the least number of bytes for which a mark cycle is finished early because of the frees it has put off
+    /// (`OldGenSpace::cycleDeferredFinishDue`). It is `HeapConfig::incremental_mark_deferred_floor` times
+    /// `directAllocBudget`, or times `NurserySpace::minorThresholdBytes` if that is 0.
     uint64_t deferredFinishFloor() const;
 
     // ========== Garbage Collection ==========
 
-    // Runs a minor collection, then whatever major work it makes due.
-    //
-    // It walks the stack for stack-map roots, collects the nursery, and in region mode joins the previous tenure job
-    // before and launches this one's after any cycle work or major in the pause, before its sync point. Then, if a
-    // mark cycle is running, this minor end is one of its steps; otherwise, if an old-generation trigger holds, it
-    // starts a mark cycle or runs a stop-the-world major, as the file comment describes.
+    /// Runs a minor collection, and then whatever work on the old generation it makes due.
+    ///
+    /// If a mark cycle is running, that work is the cycle's next step, which may end it. Otherwise, if a trigger of
+    /// the old generation holds, it starts a mark cycle or runs a stop-the-world major, as the file comment says. In
+    /// region mode the tenure job of an earlier minor is merged first, and the job of this one is started last.
+    ///
+    /// Aborts in a no-collection region.
     void minorGC();
 
-    // Runs a stop-the-world major collection, recording `reason` in the statistics.
-    //
-    // It first joins any tenure job and finishes a running mark cycle, then marks the old generation from every
-    // root and sweeps it. In region mode it then turns the nursery survivors it did not reach into fillers
-    // (HEAP_074).
+    /// Runs a stop-the-world major collection. `reason` is recorded in the statistics and changes nothing else.
+    ///
+    /// It first merges any tenure job and finishes any mark cycle. It then marks from every root, frees what it can
+    /// at once, and leaves the rest of the sweep to be done as the program allocates (`OldGenSpace`). In region mode
+    /// it also turns nursery survivors that it did not reach into fillers, because the old objects they refer to may
+    /// be gone. `NurserySpace::zapDeadAfterMajor` says which ones it leaves alone. The address of a nursery object
+    /// that a root refers to stays usable.
+    ///
+    /// Aborts in a no-collection region.
     void majorGC(GCStats::MajorReason reason = GCStats::MajorReason::Forced);
 
-    /**
-     * The time each phase of `majorGCAndShrink` took, in nanoseconds, and the bytes its shrink released.
-     */
+    /// What one `majorGCAndShrink` did: the time of each of its parts, in nanoseconds, and the memory it gave back.
     struct ReleaseTimings {
         uint64_t gc_ns = 0, sweep_ns = 0, shrink_ns = 0;
-        size_t shrink_released = 0;   // Fall in the old generation's in-use bytes across the shrink.
+        size_t shrink_released = 0;   ///< The fall, in bytes, of the old-generation bytes in use during the shrink.
     };
 
-    // Runs, in one pause with one sync point, a stop-the-world major collection, the lazy sweep to completion, and a
-    // shrink of the old generation to its floor, and returns how long each took (HEAP_076).
-    //
-    // The sync point comes after the shrink, so the memory it releases is pending at the sync point; discarding
-    // it is left to the caller. Aborts if called inside a pause.
+    /// Runs a stop-the-world major collection, finishes its sweep, and gives empty old-generation memory back to the
+    /// `Allocator` down to a floor, all in one pause. Returns what each part took.
+    ///
+    /// Pages given back may still be resident afterwards: the pause's sync point comes after the shrink, and
+    /// discarding the pages is left to the caller. Aborts inside a pause and in a no-collection region.
     ReleaseTimings majorGCAndShrink();
 
     // ========== Accessors ==========
 
-    /**
-     * Where an allocation of at least the large-object threshold goes: the nursery, like a small object; the
-     * young large-object space; or, for a tag that cannot hold pointers, the old generation, pinned. `Region` is a
-     * closure-group region, which goes to the nursery; it is used only for statistics and `placeLargeFor` never
-     * returns it.
-     */
+    /// Where an allocation of at least the large-object threshold goes.
+    ///
+    /// `Nursery` is the nursery, as for a small object. `Ylos` is the young large-object space. `PointerFree` is the
+    /// old generation, pinned, for a tag for which `tagMayHoldPointers` is false. `Region` is a group of objects from
+    /// `allocateRegionSlow`, which goes to the nursery; `placeLargeFor` never returns it. `noteLargeAlloc` indexes a
+    /// table with the values, so their order matters.
     enum class LargePlacement : uint8_t { Nursery, Ylos, Region, PointerFree };
 
-    // Counts one large allocation of `size` bytes with `tag` at `where`, in statistics builds. In builds with
-    // `ECO_HEAP_VALIDATE`, the environment variable `ECO_LARGE_PTR_TRACE` (read once) also logs it: set to 1, as a
-    // line and a backtrace on stderr; set to anything else non-empty, as a line appended to the file it names.
+    /// Records that a large allocation of `size` bytes with `tag` is about to be tried in `where`. One that is then
+    /// tried in a second place is recorded again. In statistics builds it is counted.
+    ///
+    /// In `ECO_HEAP_VALIDATE` builds the environment variable `ECO_LARGE_PTR_TRACE`, read once, can also have it
+    /// logged. With the value `1`, a line and a backtrace go to stderr. Any other value that is not empty names a
+    /// file to which a line is appended.
     void noteLargeAlloc(LargePlacement where, size_t size, uint32_t tag);
 
-    // Returns where a large allocation of `size` bytes with `tag` goes, for a nursery of `nursery_capacity` bytes.
-    //
-    // `PointerFree` when `tag` cannot hold pointers. Otherwise `Nursery` when `size` is at most the nursery cap,
-    // and `Ylos` when it is larger or `cfg.large_ptr_nursery_divisor` is 0. The cap is `nursery_capacity` divided
-    // by that divisor, no more than `cfg.large_ptr_nursery_max_size` when that is not 0, and no more than
-    // `region_cap`. It reads nothing else, so a test can pass any capacity.
+    /// Returns where a large allocation of `size` bytes with `tag` goes, for a nursery whose capacity is
+    /// `nursery_capacity` bytes.
+    ///
+    /// It is `PointerFree` if `tagMayHoldPointers` is false for `tag`. Otherwise it is `Nursery` if `size` is within
+    /// a cap, and `Ylos` if not. The cap is the smallest of `nursery_capacity / cfg.large_ptr_nursery_divisor`,
+    /// `cfg.large_ptr_nursery_max_size` unless that is 0, and `region_cap`. A divisor of 0 means `Ylos` whatever the
+    /// size. The answer depends only on the arguments, not on any heap.
     static LargePlacement placeLargeFor(size_t size, uint32_t tag,
                                         size_t nursery_capacity,
                                         const HeapConfig& cfg,
@@ -446,194 +500,231 @@ public:
         cap = std::min(cap, region_cap);
         return size <= cap ? LargePlacement::Nursery : LargePlacement::Ylos;
     }
-    // Returns `placeLargeFor` for this heap. The cap also excludes anything larger than the old generation's
-    // largest size class, and in region mode anything above `NurserySpace::regionLargeCap`, so that a nursery
-    // object can always be promoted into a size-class cell.
+    /// Returns where this heap puts a large allocation of `size` bytes with `tag`, as `placeLargeFor` decides from
+    /// the nursery's present capacity. An object larger than the old generation's largest size class is kept out of
+    /// the nursery, so that any object placed there can be promoted into a cell of a size class.
     LargePlacement placeLarge(size_t size, uint32_t tag) const {
         return placeLargeFor(size, tag, nursery_.capacityBytes(), *config_,
                              std::min(nursery_.regionLargeCap(),
                                       old_gen_.largestUniformClassBytes()));
     }
 
-    // Returns whether a mark cycle is running (HEAP_063).
+    /// Returns whether a mark cycle is running, from its t0 until its handoff.
     bool markCycleActive() const { return old_gen_.cycleActive(); }
 
-    // Switches for tests only.
+    // Switches for tests. All but `test_force_major_trigger_` leave out something that the collector needs, as
+    // negative controls.
 
-    // When set, t0 does not walk the young objects, as a negative control.
+    /// Whether t0 leaves out the objects in the nursery, and so the old objects that only they refer to.
     bool test_snapshot_skip_young_walk_ = false;
-    // When set, t0 does not run the external root scanners, as a negative control.
+    /// Whether t0 leaves out the roots that external root scanners report.
     bool test_snapshot_skip_external_ = false;
-    // When set, the next minor end acts as if a major trigger held, and clears it.
+    /// Whether the next minor collection that has no running mark cycle to step acts as if a major trigger held. It
+    /// is then cleared.
     bool test_force_major_trigger_ = false;
-    // When set, the stack walk starts at the collector's own frame even inside a host callback, as before HEAP_096:
-    // the negative control of PortDirectBuildNoCfiTest.
+    /// Whether a stack walk ignores the host boundary, and so starts at the collector's own frame even inside a host
+    /// callback.
     bool test_walk_ignores_boundary_ = false;
 
-    // Returns whether a collection of this heap is running: whether the call is inside a pause.
+    /// Returns whether the heap is inside a pause.
     bool inPause() const { return pause_depth_ > 0; }
 
-    // Enters and leaves a region in which no collection may start (HEAP_083), nested. A pause that starts inside
-    // one aborts the process. `NoCollectScope` (Allocator.hpp) is the way to use them.
+    /// Opens a no-collection region, inside which a collection that starts aborts the process. Regions nest. Each
+    /// call must be matched by one of `exitNoCollect`, which `NoCollectScope` (Allocator.hpp) sees to.
     void enterNoCollect() { ++no_collect_depth_; }
+    /// Closes the innermost no-collection region. There must be one open; that is not checked.
     void exitNoCollect() { --no_collect_depth_; }
-    // Returns whether the call is inside a region in which no collection may start.
+    /// Returns whether a no-collection region is open.
     bool inNoCollect() const { return no_collect_depth_ > 0; }
+    /// Returns how many no-collection regions are open.
     int noCollectDepth() const { return no_collect_depth_; }
-    // For AllowCollectScope (Allocator.hpp) only: lifts the open no-collection regions for one direct-builder call.
+    /// Sets the number of open no-collection regions to `depth`. It is for `AllowCollectScope` (Allocator.hpp), which
+    /// sets it to 0 for one call and then puts it back.
     void setNoCollectDepth(int depth) { no_collect_depth_ = depth; }
 
-    // The transition frame of the outermost host callback running on this thread, or null (HEAP_096): the context
-    // `PortRuntime::callHostWithBoundary` captured in its own live frame before it called the host. While it is set,
-    // the stack walk starts there instead of at the collector's frame, and no Elm code runs. Eco thread only.
+    /// Returns the host boundary, or null when there is none: the registers of the function that called the host
+    /// callback now running, or of the outermost one if they are nested.
+    ///
+    /// While it is set, a stack walk starts there and not at the collector's own frame. The host's frames, which the
+    /// walk may be unable to cross, are thereby left out, along with the runtime's own frames between them and the
+    /// collector. So any heap pointer in those must be rooted in another way. The pointer is good until that function
+    /// clears the boundary.
     StackUnwind::Context* hostBoundary() const { return host_boundary_; }
+    /// Sets the host boundary to `ctx`, or clears it if `ctx` is null. `ctx` is kept. The function that captured it
+    /// must not return before the boundary is cleared.
     void setHostBoundary(StackUnwind::Context* ctx) { host_boundary_ = ctx; }
-    // The GC stack walk's floor (HEAP_101): an address in the frame of eco::runProgram's runWithWalkFloor
-    // (around initGlobals and around main), or 0. While it is set, a frame-record walk and the check walks stop
-    // at the first frame whose sp is above it, and a walk that ends below it, at a frame no unwinder can step or
-    // at an outermost frame, is fatal. Mutator only, like
-    // setHostBoundary.
+    /// Sets the walk floor to `floor`, an address in a stack frame that was entered before any compiled code a walk
+    /// must cover, or to 0 for none.
+    ///
+    /// A stack walk that has a floor stops before the first frame whose stack pointer is above it. Only the walks
+    /// that `StackUnwind` makes in Fast mode, and all those of check mode (`checkStackWalkHere`), are given it. If
+    /// such a walk runs out of frames or of unwind information before it reaches the floor, the process aborts,
+    /// because roots may have been missed. The frame that holds the address must have a caller, and the floor must be
+    /// cleared before that frame returns.
     void setStackWalkFloor(uintptr_t floor) { stack_walk_floor_ = floor; }
+    /// Returns the walk floor, or 0 if there is none.
     uintptr_t stackWalkFloor() const { return stack_walk_floor_; }
-    // The resolver's check walk (HEAP_101): unless walk checking is on (ECO_GC_WALK_CHECK=1, or an
-    // ECO_HEAP_VALIDATE build), returns at once; otherwise walks the calling (mutator) thread's stack from here
-    // in Fast and in unwinder mode, reading no slot, and aborts naming `where` if the two walks' record frames
-    // or ends differ or an end is not acceptable. Allocates only with malloc and reaches no safepoint (M33e).
+    /// Checks that the calling thread's stack can be walked correctly from here, when *check mode* is on, and
+    /// otherwise does nothing. The thread must be the mutator.
+    ///
+    /// Check mode is on in `ECO_HEAP_VALIDATE` builds, and otherwise if the environment variable `ECO_GC_WALK_CHECK`
+    /// was neither empty nor `0` when it was first read. The stack is walked twice, once with each value of
+    /// `StackUnwind::Cursor::Walk`, which says where the two are the same. The process aborts, naming `where`, if the
+    /// two find different frames of compiled code or end differently, or if one ends in a way that
+    /// `StackWalkCheck::classifyWalkEnd` does not accept. `where` must not be null.
+    ///
+    /// It reads no heap pointer from the stack, allocates nothing on the Elm heap, and never collects.
     void checkStackWalkHere(const char* where);
-    // The no-collection depth at which the running host callback's direct-builder calls may collect (the depth
-    // its own HostCallbackScope opened), or -1 outside one. A deeper region, a fill's, keeps them refused.
+    /// Returns how many no-collection regions were open when the running host callback began, its own included, or -1
+    /// outside one. `AllowCollectScope` (Allocator.hpp) allows a collection only while exactly that many are open, so
+    /// a region opened later inside the callback still forbids it.
     int allowedDepth() const { return allowed_depth_; }
+    /// Sets the depth that `allowedDepth` returns.
     void setAllowedDepth(int depth) { allowed_depth_ = depth; }
 
-    // Returns the nursery's root set. Valid for the heap's lifetime.
+    /// Returns the roots that collections start from, apart from those a stack walk finds. The reference is good for
+    /// the life of the heap.
     RootSet& getRootSet() { return nursery_.getRootSet(); }
 
-    // Returns the stack-map roots found by the last stack walk. For the collector only.
+    /// Returns the stack slots that the last stack walk kept as roots. The reference is good for the life of the
+    /// heap, but the slots only for the pause in which they were found. For the collector only.
     StackMapRoots& getStackMapRoots() { return stack_map_roots_; }
-    // Returns the stack-map roots found by the last stack walk. For the collector only.
+    /// Returns the stack slots that the last stack walk kept as roots, as the other overload does.
     const StackMapRoots& getStackMapRoots() const { return stack_map_roots_; }
 
-    // Returns the nursery. Valid for the heap's lifetime.
+    /// Returns the nursery. The reference is good for the life of the heap.
     NurserySpace& getNursery() { return nursery_; }
 
-    // Returns the old generation. Valid for the heap's lifetime.
+    /// Returns the old generation. The reference is good for the life of the heap.
     OldGenSpace& getOldGen() { return old_gen_; }
 
-    // Returns the allocator the heap was created with.
+    /// Returns the allocator that the heap was created with, which outlives the heap.
     Allocator* getParent() { return parent_; }
 
-    // Returns the configuration the heap was created with.
+    /// Returns the settings that the heap was created with, which outlive the heap.
     const HeapConfig* getConfig() const { return config_; }
 
     // ========== Diagnostics ==========
 
-    // Returns whether `collectAtSafepoint` would collect: whether the nursery is past
-    // `HeapConfig::nursery_gc_threshold` or an old-generation major trigger holds.
+    /// Returns whether `collectAtSafepoint` would collect.
     bool shouldCollectAtSafepoint() const;
 
-    // Collects at a safepoint: a minor collection if the nursery is past `HeapConfig::nursery_gc_threshold`,
-    // otherwise a stop-the-world major if an old-generation trigger holds, otherwise nothing.
+    /// Collects if a collection is due: a minor one if `isNurseryNearFull` holds for
+    /// `HeapConfig::nursery_gc_threshold`, otherwise a stop-the-world major if a trigger of the old generation holds.
+    /// No trigger holds while a mark cycle runs.
     void collectAtSafepoint();
 
-    // Returns whether the nursery's object bytes have reached the fraction `threshold` of its current capacity
-    // (one extent, which grows over the heap's life).
+    /// Returns whether the objects in the nursery, fillers left out, fill at least the fraction `threshold` of
+    /// `NurserySpace::capacityBytes`. `NurserySpace::objectBytesAllocated` says which objects count in region mode.
     bool isNurseryNearFull(float threshold) const;
 
-    // Returns whether `ptr` is in this heap's nursery.
+    /// Returns whether `ptr` lies in the nursery's address range, whether or not an object, or even usable memory, is
+    /// there. `ptr` may be any address.
     bool isInNursery(void* ptr) const { return nursery_.contains(ptr); }
 
-    // Returns whether `ptr` is in this heap's old generation.
+    /// Returns whether `ptr` lies in the address range of the old generation, which also holds YLOS objects and
+    /// bodies. That does not mean that an object is there. `ptr` may be any address.
     bool isInOldGen(void* ptr) const { return old_gen_.contains(ptr); }
 
-    // Returns the bytes allocated in the old generation.
+    /// Returns the bytes allocated in the old generation, as `OldGenSpace::getAllocatedBytes` counts them.
     size_t getOldGenAllocatedBytes() const { return old_gen_.getAllocatedBytes(); }
 
 #if ECO_HEAP_VALIDATE
-    // The thread the heap belongs to, set by whoever made it. A default id means it is not checked.
+    /// The thread that the heap belongs to, which whoever makes the heap must set. While it is the default id,
+    /// `assertOwner` accepts any thread.
     std::thread::id owner_;
-    // Prints a message naming `where` and aborts when called on a thread other than `owner_`.
+    /// Prints a message that names `where` and aborts, if `owner_` is set and is not the calling thread.
     void assertOwner(const char* where) const;
 
-    // Aborts if `ptr` is in the nursery's address range but not in any part of it that holds objects.
+    /// Aborts if `ptr`, which must be an address in the nursery, is not in a part of it that holds objects.
     void debugAssertValidNurseryPointer(void* ptr) {
         nursery_.debugAssertValidNurseryPointer(ptr);
     }
 #endif
 
 #if ENABLE_GC_STATS
-    // Returns this heap's own statistics, apart from those its nursery and old generation keep.
+    /// Returns the heap's own statistics, for update. The nursery and the old generation keep theirs apart. The
+    /// reference is good for the life of the heap.
     GCStats& getStats() { return stats_; }
-    // Returns this heap's own statistics, apart from those its nursery and old generation keep.
+    /// Returns the heap's own statistics, as the other overload does.
     const GCStats& getStats() const { return stats_; }
 #endif
 
 private:
-    Allocator* parent_;           // Not owned; outlives the heap.
-    const HeapConfig* config_;    // Not owned; outlives the heap.
+    Allocator* parent_;           ///< Not owned. Never null, and must outlive the heap.
+    const HeapConfig* config_;    ///< Not owned. Never null, and must outlive the heap.
     NurserySpace nursery_;
     OldGenSpace old_gen_;
     StackMapRoots stack_map_roots_;
-    bool force_gc_ = false;       // Makes the next safepoint collect.
-    // How many `minorGC`, `majorGC` and `majorGCAndShrink` calls are running, nested. The pause ends when it
-    // returns to 0.
+    bool force_gc_ = false;       ///< Makes `shouldCollectAtSafepoint` return true. Nothing sets it.
+    /// How many calls of `minorGC`, `majorGC` and `majorGCAndShrink` are running, one inside another. The pause ends
+    /// when it returns to 0.
     int pause_depth_ = 0;
-    // How many no-collection regions are open, nested (HEAP_083). The runtime opens one around every host
-    // callback it makes, because the stack walk cannot be trusted across host frames.
+    /// How many no-collection regions are open, or 0 while an `AllowCollectScope` has lifted them.
     int no_collect_depth_ = 0;
-    StackUnwind::Context* host_boundary_ = nullptr;   // See hostBoundary(); plain, eco thread only.
-    uintptr_t stack_walk_floor_ = 0;                  // See setStackWalkFloor(); plain, eco thread only.
-    StackUnwind::StackBounds stack_bounds_;           // This heap's thread's stack, read on the first Fast walk.
+    StackUnwind::Context* host_boundary_ = nullptr;   ///< See `hostBoundary`. Not owned.
+    uintptr_t stack_walk_floor_ = 0;                  ///< See `setStackWalkFloor`.
+    StackUnwind::StackBounds stack_bounds_;           ///< Valid once `stack_bounds_known_` is true.
     bool stack_bounds_known_ = false;
-    // Returns this heap's thread's stack bounds, read once; fatal if they cannot be read (HEAP_101).
+    /// Returns the bounds of the calling thread's stack, which must be the mutator's. They are read once and kept.
+    /// Aborts if they cannot be read. The reference is good for the life of the heap.
     const StackUnwind::StackBounds& stackBoundsForWalk();
-    int allowed_depth_ = -1;                          // See allowedDepth(); plain, eco thread only.
-    bool pause_had_major_ = false;   // Whether the current pause ran a major or a cycle handoff.
+    int allowed_depth_ = -1;                          ///< See `allowedDepth`.
+    bool pause_had_major_ = false;   ///< Whether the current pause ran a stop-the-world major or a handoff.
 
-    // Calls `f(slot, kind)` for every root slot except the long-lived and JIT roots: kind 0 for stack-map slots,
-    // 1 for the shadow-stack range slots their masks select and for single-slot roots, 2 for each word an external
-    // root scanner offers. A kind-2 slot is a copy of the scanner's word, so writing to it changes nothing.
+    /// Calls `f(slot, kind)` on every root apart from the long-lived and the JIT roots of `root_set`. `slot` is an
+    /// `HPointer&`. `kind` is an int: 0 for a slot that the last stack walk found, 1 for one that runtime code
+    /// registered on its shadow stacks, and 2 for a word that an external root scanner reports.
+    ///
+    /// For kind 2, `slot` is a copy that lasts only for the call, so a change to it is lost.
     template <typename F> void forEachMajorRoot(RootSet& root_set, F&& f);
-    // Returns whether a triggered major runs as a mark cycle: when incremental marking is on, or there is more
-    // than one mark thread. With incremental marking off, the cycle has no steps and runs whole in its t0 pause.
+    /// Returns whether a trigger found at the end of a minor collection starts a mark cycle and not a stop-the-world
+    /// major. It does when incremental marking is on. It also does when there is more than one mark thread, because
+    /// only a cycle marks on several threads.
     bool useMarkCycle() const {
         return config_->incremental_mark || old_gen_.markThreads() > 1;
     }
-    // Starts a mark cycle for `reason` with its t0 snapshot. With incremental marking off, finishes the whole
-    // cycle in this pause.
+    /// Starts a mark cycle, recording `reason` in the statistics, and does its t0 work. If the cycle has no steps, as
+    /// when incremental marking is off, also finishes it before returning. It must be called just after a minor
+    /// collection, in the same pause, with no cycle running.
     void startMarkCycle(GCStats::MajorReason reason);
-    // Runs the running cycle's step at a minor end: the handoff when it is due, a finish when the old
-    // generation's pressure or the cycle's deferred large-body bytes (HEAP_084) require one, and otherwise one
-    // step of marking.
+    /// Does the running cycle's part of a minor collection's end. If the mark is done, that is the handoff. If the
+    /// old generation is close to its cap, or the cycle has put off too many frees (`deferredFinishFloor`), it is the
+    /// rest of the mark and the handoff. Otherwise it is one step of marking.
     void stepMarkCycle();
-    // Finishes the running cycle's mark now and runs its handoff, recording `why`.
+    /// Finishes the running cycle in this pause: does the rest of its mark, if there is any, and then the handoff.
+    /// `why` is recorded in the statistics.
     void finishMarkCycleNow(OldGenSpace::CycleFinish why);
-    // Runs the handoff of a cycle whose mark has finished, and records it as one major collection.
+    /// Does the handoff of the running cycle, whose mark must be done, and records the whole cycle in the statistics
+    /// as one major collection that ended because of `why`.
     void completeMarkCycle(OldGenSpace::CycleFinish why);
-    // Records that the current pause carried cycle work: `what` 0 for t0, 1 for a step, 2 for a handoff.
+    /// Records, for the pause log, that this pause did cycle work: t0 if `what` is 0, a step if 1, a handoff
+    /// otherwise. Does nothing in a build without the phase timers.
     void notePauseCycleWork(int what);
-    uint64_t cycle_t0_wall_ns_ = 0;   // Steady-clock time at the running cycle's t0.
-    uint64_t cycle_mark_ns_ = 0;      // Time the running cycle has spent marking in pauses.
-    uint64_t cycle_inpause_ns_ = 0;   // Time the running cycle has spent in pauses.
+    uint64_t cycle_t0_wall_ns_ = 0;   ///< The steady clock's time, in nanoseconds, when the running cycle began.
+    uint64_t cycle_mark_ns_ = 0;      ///< The time charged to the running cycle for t0 and for marking in pauses.
+    uint64_t cycle_inpause_ns_ = 0;   ///< As `cycle_mark_ns_`, with the time of the handoff.
 #if ECO_HEAP_VALIDATE
-    // Returns every old-generation object reachable from the roots, found independently of the mark. Sets
-    // `*complete` to false, and returns what it found so far, if it visits more than five million objects.
+    /// Returns the address of everything in the old generation that the roots lead to, found without the mark bits.
+    /// Sets `*complete` to whether the search was finished. It is given up, with what it has found so far returned,
+    /// once it has seen more than five million objects. `complete` must not be null.
     std::vector<void*> traceOldReachableForValidation(bool* complete);
 #endif
     friend struct PauseEndHook;
 
-    // The number of pauses this heap has entered (nested ones included), plain because only the owning thread
-    // reads or writes it. A host's cursor into the heap records it and is refused once it has moved
-    // (plans/native-port-values.md, "Collections inside callbacks").
+    /// See `gcEpoch`. Only the owning thread uses it, so it is not atomic.
     uint64_t gc_epoch_ = 0;
 
 public:
-    // Returns the number of pauses this heap has entered; see `gc_epoch_`.
+    /// Returns how many collection calls (`minorGC`, `majorGC`, `majorGCAndShrink`) this heap has begun, nested ones
+    /// included. A collection may have moved or freed objects since the number was lower, so code that keeps an
+    /// address into the heap can compare it to learn whether the address may be stale.
     uint64_t gcEpoch() const { return gc_epoch_; }
 
 private:
 
-    // The direct-allocation debt: bytes allocated straight into the old generation since minor collection number
-    // `direct_debt_seq_`. When the nursery's count has moved on, the debt is reset on the next note.
+    /// The debt: the bytes allocated outside the nursery since the minor collection with number `direct_debt_seq_`.
+    /// If the nursery's number has moved on, the figure is out of date, and `noteDirectAlloc` starts again from 0.
     size_t direct_debt_bytes_ = 0;
     uint64_t direct_debt_seq_ = 0;
 
@@ -641,50 +732,56 @@ private:
     GCStats stats_;
 
 #if ENABLE_GC_PHASE_TIMERS
-    // The pause being timed: how many minorGC, majorGC and majorGCAndShrink calls are running, when the
-    // outermost began, and what it has contained so far.
+    // The pause being timed
+    /// How many timed collection calls are running, one inside another.
     int      gc_depth_ = 0;
+    /// When the outermost call began, in nanoseconds since the process started.
     uint64_t pause_start_ns_ = 0;
     bool     pause_saw_minor_ = false;
     bool     pause_saw_major_ = false;
     bool     pause_saw_t0_ = false;
     bool     pause_saw_slice_ = false;
     bool     pause_saw_handoff_ = false;
-    uint64_t pause_cpu_start_ns_ = 0;     // The mutator's CPU time when the pause began.
+    uint64_t pause_cpu_start_ns_ = 0;     ///< The mutator's CPU time when the pause began.
     friend struct GCPauseScope;
 
-    // Records one pause that began at `start_ns` and took `dur_ns`, of `kind`: 0 minor, 1 minor with a major, 2
-    // major, 3 minor with a t0, 4 minor with a cycle step, 5 minor with a handoff.
+    /// Records, in the statistics and in the event log if that is on, a pause that began at `start_ns`, in
+    /// nanoseconds since the process started, and took `dur_ns`. `kind` is 0 for a minor, 1 for a minor with a
+    /// stop-the-world major, 2 for a major alone, 3 for a minor with a t0, 4 for a minor with a cycle step, and 5 for
+    /// a minor with a handoff.
     void recordPause(uint64_t start_ns, uint64_t dur_ns, uint8_t kind);
 
-    // Completes `rec`, one minor collection's phase times, with its pause length, and records it.
+    /// Sets the pause length of `rec`, which holds the phase times of the minor collection just run, to the time
+    /// since its start, and records it in the statistics and in the event log if that is on. Any major work that
+    /// follows in the pause is not included.
     void recordMinorPhases(MinorGCRecord& rec);
 #endif
 #endif
 
-    // Returns the long-lived roots of the root set. The reference is to the root set's own set.
+    /// Returns the long-lived roots. The reference is to the root set's own set, which changes as roots are added and
+    /// removed.
     const std::unordered_set<HPointer*>& collectRoots();
 
-    /**
-     * Counts of one stack walk: frames visited, frames found in the stack map, and root slots kept.
-     */
+    /// What one stack walk saw: the frames visited, those with a stack-map record, and the slots kept as roots.
     struct StackWalkCounts {
         uint64_t frames_walked = 0;
         uint64_t frames_matched = 0;
         uint64_t slots = 0;
     };
-    // Rebuilds the stack-map roots by walking the calling thread's stack and returns the walk's counts.
-    //
-    // Each frame whose return address the stack map records contributes the stack slots it lists, those of its
-    // `Indirect` locations, that hold a pointer into the heap; slots holding null or an embedded constant are
-    // skipped. When the stack map has no records at all, the list is left as it was and the counts are 0. It
-    // writes nothing to the `RootSet` (HEAP_020).
+    /// Finds the references in the calling thread's stack frames, by a stack walk, and makes their slots the heap's
+    /// stack-map roots in place of those of the last walk. Returns the counts of the walk.
+    ///
+    /// A slot is kept only if the stack map lists it for the return address of its frame and it holds an address in
+    /// the heap. Null and embedded constants are left out. The slots are not added to the `RootSet`. If the stack map
+    /// holds no records, nothing is walked, the roots of the last walk are left in place, and the counts are 0.
+    ///
+    /// Aborts if the walk ends in a way that `StackWalkCheck::classifyWalkEnd` does not accept, and in check mode
+    /// (`checkStackWalkHere`) if a second walk differs.
     StackWalkCounts collectStackRootsFromStackMap();
 };
 
-// HEAP_101: the resolver's check walk. A no-op unless walk checking is on, and on a thread that has no heap (a
-// compile thread, or a test thread that never ran initThread). Lets the lazy resolver reach the check without
-// referring to any Allocator symbol.
+/// Calls `ThreadLocalHeap::checkStackWalkHere` on the calling thread's heap. Does nothing when check mode is off or
+/// when the thread has no heap. It is a free function so that JIT code's resolver need not name the `Allocator`.
 void checkStackWalkHereIfMutator(const char* where);
 
 } // namespace Elm

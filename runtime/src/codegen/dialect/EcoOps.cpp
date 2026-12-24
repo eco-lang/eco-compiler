@@ -27,8 +27,8 @@ using namespace eco;
 // SymbolUserOpInterface: verifySymbolUses
 //===----------------------------------------------------------------------===//
 
-// Checks that `sym` names a symbol visible from `op`, and reports an error on `op` naming the symbol as a `desc`
-// if it does not. A null `sym` passes.
+/// Checks that `sym` names a symbol visible from `op`. If it does not, reports an error on `op` that calls the symbol
+/// a `desc`. A null `sym` passes.
 static LogicalResult verifySymRef(Operation *op, FlatSymbolRefAttr sym,
                                   SymbolTableCollection &symbolTable,
                                   StringRef desc) {
@@ -38,10 +38,9 @@ static LogicalResult verifySymRef(Operation *op, FlatSymbolRefAttr sym,
   return success();
 }
 
-// Checks a direct call's callee: it must exist, and when it is a `func.func` the call's operand and result types
-// must equal its signature exactly (CGEN_011). An indirect call passes. A callee already lowered to an `llvm.func`
-// is not compared.
-// `eco.hash.mix`: the field's type must be the one its `kind` names; `marker` needs a `marker`.
+/// Checks that the operand of an `eco.hash.mix` has the type its `kind` names: `i64` for `int`, `f64` for `float`,
+/// `i32` for `char`, `i1` for `bool`, and `!eco.value` for `string`, `boolword` and `hashed`. The kind `marker` needs
+/// a `marker` attribute instead, and its operand's type is not checked. Any other kind is rejected.
 LogicalResult HashMixOp::verify() {
     Type t = getValue().getType();
     llvm::StringRef kind = getKind();
@@ -57,7 +56,8 @@ LogicalResult HashMixOp::verify() {
     return success();
 }
 
-// `eco.hash`: the operand's type must be the one its `kind` names.
+/// Checks that the operand of an `eco.hash` has the type its `kind` names: `i64` for `int`, `f64` for `float`, `i32`
+/// for `char`, `i1` for `bool`, and `!eco.value` for `string`, `value` and `hashed`. Any other kind is rejected.
 LogicalResult HashOp::verify() {
     Type t = getValue().getType();
     llvm::StringRef kind = getKind();
@@ -69,13 +69,15 @@ LogicalResult HashOp::verify() {
     return success();
 }
 
+/// Checks a direct call's callee: it must name an existing symbol, and when that is a `func.func` the call's operand
+/// and result types must equal its signature exactly. Any other symbol, such as an `llvm.func`, passes without a
+/// comparison. An indirect call passes.
 LogicalResult CallOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   auto callee = getCalleeAttr();
   if (!callee)
     return success();
   if (failed(verifySymRef(*this, callee, symbolTable, "function")))
     return failure();
-  // Unchecked, a mismatch would surface only as LLVM's "Calling a function with a bad signature!", or not at all.
   auto fn = symbolTable.lookupNearestSymbolFrom<func::FuncOp>(*this, callee);
   if (!fn)
     return success();
@@ -103,8 +105,8 @@ LogicalResult CallOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   return success();
 }
 
-// Checks that the closure's function exists, and that a function named `Elm_Kernel_*` has a `func.func`
-// declaration in the module (CGEN_057).
+/// Checks that `function` names an existing symbol, and that one named `Elm_Kernel_*` is a `func.func`. The compiler
+/// must emit a declaration for each kernel function that a closure is made of.
 LogicalResult PapCreateOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   if (failed(verifySymRef(*this, getFunctionAttr(), symbolTable, "function")))
     return failure();
@@ -118,39 +120,42 @@ LogicalResult PapCreateOp::verifySymbolUses(SymbolTableCollection &symbolTable) 
 }
 
 namespace {
-/**
- * Where a closure value came from: the `eco.papCreate` that made it, and how many of its evaluator's parameters
- * are already filled. `offset` counts the captures plus the arguments of every partial typed `eco.papExtend` between
- * that creation and the value.
- */
+/// Where a closure value came from: the `eco.papCreate` that made it, and how many of its evaluator's parameters are
+/// already filled.
 struct PapOrigin {
   FlatSymbolRefAttr function;
   int64_t arity = 0;
+  /// The number of parameters filled: the captures, plus the arguments of every partial typed `eco.papExtend`
+  /// between the creation and the value. Typed means that the extend has `remaining_arity`, and partial that it has
+  /// fewer new arguments than that.
   size_t offset = 0;
 };
-/**
- * The outcome of tracing a closure value back to its creation.
- *
- * `Found` means the origin was filled in. `Cycle` means the value reaches only itself, through block arguments that
- * add no arguments on the way, so it neither confirms nor contradicts an origin found by another path. `Unknown`
- * means no single origin could be established.
- */
+/// The outcome of tracing a closure value back to its creation.
+///
+/// - `Unknown`: no single origin could be established.
+/// - `Found`: the origin was filled in.
+/// - `Cycle`: the value leads only to block arguments that the trace has already entered. It neither confirms nor
+///   contradicts an origin found by another path.
 enum class TraceResult { Unknown, Found, Cycle };
 } // namespace
 
-// Traces `clo` back through partial typed `eco.papExtend`s and through block arguments to the `eco.papCreate` that
-// made it, and on `Found` writes that creation and the filled-parameter count to `origin`. A block argument is
-// `Found` only when every incoming value that is not a cycle traces to the same function, arity and offset.
-// `visiting` holds the block arguments already entered, and is how a cycle is recognised.
+/// Traces `clo` back through partial typed `eco.papExtend`s and through block arguments to the `eco.papCreate` that
+/// made it. Writes the creation and the number of filled parameters to `origin`, which is meaningful only when the
+/// result is `Found`.
+///
+/// A block argument is `Found` when at least one incoming value is `Found`, the others are `Found` or `Cycle`, and
+/// all that are found agree on the function, the arity and the offset. `visiting` collects the block arguments
+/// entered so far, and must be empty on the first call.
 static TraceResult traceClosureOrigin(Value clo, PapOrigin &origin,
                                       llvm::SmallPtrSetImpl<Value> &visiting);
 
-// Appends to `in` the values `arg` can receive: the matching operand of each `eco.jump` that targets its joinpoint,
-// when `arg` is a parameter of a joinpoint body, and otherwise the matching operand of each predecessor's branch.
-//
-// Returns false, with `in` possibly part filled, when any incoming value cannot be named or there is none. That
-// includes an argument of an entry block outside a joinpoint, which is a function or region parameter, and any
-// block of a joinpoint other than its body's entry block.
+/// Appends to `in` the values that `arg` can receive. For a parameter of a joinpoint's body they are the matching
+/// operands of the `eco.jump`s that target the joinpoint, and otherwise the matching operands of the predecessors'
+/// branches.
+///
+/// Returns false, with `in` possibly part filled, when there is no incoming value or one cannot be named. That
+/// includes an argument of an entry block outside a joinpoint, which is a parameter of a function or region, and an
+/// argument of any block of a joinpoint other than its body's entry block.
 static bool collectIncoming(BlockArgument arg, SmallVectorImpl<Value> &in) {
   Block *block = arg.getOwner();
   unsigned idx = arg.getArgNumber();
@@ -209,7 +214,7 @@ static TraceResult traceClosureOrigin(Value clo, PapOrigin &origin,
       return TraceResult::Unknown;
     size_t prevReal = prev.getNewargs().size();
     if (static_cast<int64_t>(prevReal) >= prev.getRemainingArityAttr().getInt())
-      return TraceResult::Unknown;  // saturated: whatever the evaluator returned
+      return TraceResult::Unknown;  // not partial: the evaluator has run
     // A cycle through an extend adds newargs per round: unknown, not neutral.
     if (traceClosureOrigin(prev.getClosure(), origin, visiting) != TraceResult::Found)
       return TraceResult::Unknown;
@@ -239,18 +244,23 @@ static TraceResult traceClosureOrigin(Value clo, PapOrigin &origin,
   return found ? TraceResult::Found : TraceResult::Cycle;
 }
 
-// Checks a `eco.papExtend` against the functions it names or reaches.
-//
-// A `_fast_evaluator`, when present, must resolve. For a typed extend (one with `remaining_arity`), when the fast
-// evaluator is a `func.func`:
-// - the `_capture_abi` types must equal its leading parameter types (CGEN_CLOSURE_005);
-// - on a saturated extend, the new arguments must equal the parameters after those, and the result type its result
-//   type when the arguments complete the signature (CGEN_003, CGEN_056).
-//
-// Separately, when the closure traces to one `eco.papCreate` whose function is a `func.func` taking exactly `arity`
-// parameters, the new arguments must equal that function's parameters at the traced offset, and the result type
-// its result type when the extend is saturated and the arguments complete the signature. A generic extend, and a
-// closure whose origin cannot be traced, are not compared.
+/// Checks an `eco.papExtend` against the functions it names or reaches.
+///
+/// A `_fast_evaluator`, when present, must name an existing symbol. Nothing else is checked for a generic extend, one
+/// without `remaining_arity`. In this function a typed extend is saturated when it has exactly `remaining_arity` new
+/// arguments. For a typed extend with both a `_capture_abi` and a fast evaluator that is a `func.func`:
+///
+/// - the `_capture_abi` types must equal the evaluator's leading parameter types;
+/// - on a saturated extend, the new arguments must equal the parameters after those, and the result type must equal
+///   the evaluator's when the arguments complete its signature.
+///
+/// A typed extend is also compared with the function its closure was made of, when the closure traces to a single
+/// origin and that function is a `func.func` with exactly `arity` parameters. The new arguments must equal the
+/// parameters from the traced offset on (in both comparisons, new arguments beyond the last parameter are not
+/// compared), and the result type must equal the function's when the extend is saturated and the arguments complete
+/// the signature. A closure whose origin cannot be traced is not compared.
+///
+/// In both comparisons, the result type is compared only when the function has exactly one result.
 LogicalResult PapExtendOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   if (auto fast = getOperation()->getAttrOfType<FlatSymbolRefAttr>("_fast_evaluator"))
     if (failed(verifySymRef(*this, fast, symbolTable, "fast evaluator")))
@@ -341,8 +351,8 @@ LogicalResult PapExtendOp::verifySymbolUses(SymbolTableCollection &symbolTable) 
                       saturated && origin.offset + newargs.size() == nInputs);
 }
 
-// Checks that every entry of `functions` is a symbol reference to an existing symbol, and that one named
-// `Elm_Kernel_*` has a `func.func` declaration (CGEN_057).
+/// Checks that each entry of `functions` is a flat reference to an existing symbol, and that one named `Elm_Kernel_*`
+/// is a `func.func`.
 LogicalResult PapCreateGroupOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   auto funcs = getFunctions();
   for (Attribute a : funcs) {
@@ -362,13 +372,12 @@ LogicalResult PapCreateGroupOp::verifySymbolUses(SymbolTableCollection &symbolTa
   return success();
 }
 
-// Checks that the closure's function exists.
+/// Checks that `function` names an existing symbol.
 LogicalResult AllocateClosureOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   return verifySymRef(*this, getFunctionAttr(), symbolTable, "function");
 }
 
-// Checks that the closure's function exists, and that a function named `Elm_Kernel_*` has a `func.func`
-// declaration (CGEN_057).
+/// Checks that `function` names an existing symbol, and that one named `Elm_Kernel_*` is a `func.func`.
 LogicalResult MakeClosureOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   if (failed(verifySymRef(*this, getFunctionAttr(), symbolTable, "function")))
     return failure();
@@ -381,19 +390,19 @@ LogicalResult MakeClosureOp::verifySymbolUses(SymbolTableCollection &symbolTable
   return success();
 }
 
-// Checks that the global's initializer, if it names one, exists.
+/// Checks that `initializer`, when present, names an existing symbol.
 LogicalResult GlobalOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   if (auto init = getInitializerAttr())
     return verifySymRef(*this, init, symbolTable, "initializer");
   return success();
 }
 
-// Checks that the global being read exists.
+/// Checks that `global` names an existing symbol, but not that the symbol is an `eco.global`.
 LogicalResult LoadGlobalOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   return verifySymRef(*this, getGlobalAttr(), symbolTable, "global");
 }
 
-// Checks that the global being written exists.
+/// Checks that `global` names an existing symbol, but not that the symbol is an `eco.global`.
 LogicalResult StoreGlobalOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   return verifySymRef(*this, getGlobalAttr(), symbolTable, "global");
 }
@@ -402,16 +411,16 @@ LogicalResult StoreGlobalOp::verifySymbolUses(SymbolTableCollection &symbolTable
 // Operation Verifiers
 //===----------------------------------------------------------------------===//
 
-// Checks an `eco.case`.
-//
-// There is one alternative per tag. `case_kind` is present and agrees with the scrutinee type: `ctor` or `str` for
-// `!eco.value`, `bool` or `ctor` for `i1` (whose tags must be 0 or 1), `int` for `i64`, and `chr` for `i32`; no
-// other scrutinee type is accepted. A `str` case has one string pattern per alternative except the last, which is
-// the default. The case has at least one result (CGEN_010), and each alternative is one block ending in
-// `eco.yield` whose operand types equal the result types (CGEN_028).
-//
-// With the environment variable `ECO_LAX_CASE_VERIFY` set to any value, a yield type mismatch is a warning instead
-// of an error, so that invalid IR can still be printed for diagnosis.
+/// Checks an `eco.case`.
+///
+/// There must be one alternative per tag. `case_kind` must agree with the scrutinee's type: `ctor` or `str` for
+/// `!eco.value`, `bool` or `ctor` for `i1`, whose tags must be 0 or 1, `int` for `i64`, and `chr` for `i32`. No other
+/// scrutinee type is accepted. A `str` case has one string pattern for each alternative except the last, which is the
+/// default. The case must have at least one result, and each alternative must be one block that ends in an
+/// `eco.yield` whose operand types equal the result types.
+///
+/// With the environment variable `ECO_LAX_CASE_VERIFY` set to any value, a yield type mismatch is a warning instead
+/// of an error, so that invalid IR can still be printed for diagnosis.
 LogicalResult CaseOp::verify() {
   if (getTags().size() != getAlternatives().size()) {
     return emitOpError("number of tags (")
@@ -551,8 +560,8 @@ LogicalResult CaseOp::verify() {
   return success();
 }
 
-// Checks that an `eco.yield` is inside an `eco.case` (CGEN_053) and that its operand types equal that case's result
-// types. `ECO_LAX_CASE_VERIFY` turns a type mismatch into a warning, as for `CaseOp::verify`.
+/// Checks that an `eco.yield` is inside an `eco.case` and that its operand types equal that case's result types.
+/// `ECO_LAX_CASE_VERIFY` turns a type mismatch into a warning, as for `CaseOp::verify`.
 LogicalResult YieldOp::verify() {
   // The `HasParent` trait in `Ops.td` already requires the direct parent to be an `eco.case`.
   auto parentCaseOp = (*this)->getParentOfType<CaseOp>();
@@ -588,7 +597,8 @@ LogicalResult YieldOp::verify() {
 }
 
 
-// Checks that a joinpoint's body region is not empty. Uniqueness of joinpoint ids (CGEN_031) is not checked here.
+/// Checks that a joinpoint's body region is not empty. A joinpoint's id must also be unique in its function, which is
+/// not checked here.
 LogicalResult JoinpointOp::verify() {
   if (getBody().empty()) {
     return emitOpError("body region must not be empty");
@@ -596,8 +606,8 @@ LogicalResult JoinpointOp::verify() {
   return success();
 }
 
-// Checks that a null-cons constant's tag fits the 10-bit constructor index of a null-cons word, 0 to
-// `NULL_CONS_MAX` (HEAP_044).
+/// Checks that the constructor index of a null-cons word, a constant that stands for a constructor without fields,
+/// is 0 to `NULL_CONS_MAX`, the values that the word's 10 index bits can hold.
 LogicalResult ConstantNullConsOp::verify() {
   if (getTag() < 0 || getTag() > static_cast<int64_t>(NULL_CONS_MAX)) {
     return emitOpError("null-cons tag ")
@@ -607,7 +617,9 @@ LogicalResult ConstantNullConsOp::verify() {
   return success();
 }
 
-// Checks that a spare word's level is 1 to `NULL_CONS_MAX`: level 0 would be the Empty constant (HEAP_085).
+/// Checks that the level of a spare word is 1 to `NULL_CONS_MAX`. A spare word is the Empty constant with a level in
+/// its index bits, and stands for the constructor without fields of some nullable types. Level 0 would be Empty
+/// itself.
 LogicalResult ConstantSpareOp::verify() {
   if (getLevel() < 1 || getLevel() > static_cast<int64_t>(NULL_CONS_MAX)) {
     return emitOpError("spare level ")
@@ -616,15 +628,16 @@ LogicalResult ConstantSpareOp::verify() {
   return success();
 }
 
-// Checks that `eco.tag_word`'s index fits the 10 bits of `null_cons_idx` (HEAP_086).
+/// Checks that the constructor index `eco.tag_word` puts into a word is 0 to `NULL_CONS_MAX`, the values that the
+/// word's 10 index bits can hold.
 LogicalResult TagWordOp::verify() {
   if (getIndex() < 0 || getIndex() > static_cast<int64_t>(NULL_CONS_MAX))
     return emitOpError("index ") << getIndex() << " outside [0, " << NULL_CONS_MAX << "] (HEAP_086)";
   return success();
 }
 
-// Checks that `eco.is_word` names an embedded constant word: constant code 2 (Empty or a spare word) or 3 (a
-// null-cons word), and an index in the 10 bits of `null_cons_idx` (CGEN_090).
+/// Checks that `eco.is_word` names an embedded constant: constant code 2 (Empty or a spare word) or 3 (a null-cons
+/// word), with an index of 0 to `NULL_CONS_MAX`.
 LogicalResult IsWordOp::verify() {
   if (getConstant() != 2 && getConstant() != 3)
     return emitOpError("constant code ") << getConstant() << " is neither 2 (Empty/spare) nor 3 (null-cons)";
@@ -637,9 +650,10 @@ LogicalResult IsWordOp::verify() {
 // Custom/Record slot kinds
 //===----------------------------------------------------------------------===//
 
-// Rejects `op` if it carries `unboxed_bitmap`, `newargs_unboxed_bitmap` or `unboxed_bitmaps`. It is called only
-// on ops that do not declare these attributes, where MLIR would otherwise keep one as an unregistered attribute
-// that nothing reads; on those ops `slot_kinds` carries the layout instead.
+/// Reports an error if `op` carries `unboxed_bitmap`, `newargs_unboxed_bitmap` or `unboxed_bitmaps`.
+///
+/// It must be called only on an operation that does not declare these attributes. MLIR would keep one there as an
+/// attribute that nothing reads, so a layout written in it would be silently ignored.
 static LogicalResult rejectStaleBitmapAttr(Operation *op) {
   for (StringRef n : {"unboxed_bitmap", "newargs_unboxed_bitmap", "unboxed_bitmaps"})
     if (op->hasAttr(n))
@@ -649,8 +663,8 @@ static LogicalResult rejectStaleBitmapAttr(Operation *op) {
   return success();
 }
 
-// Returns the slot kind of a field of type `t`: 1 for `i64`, 2 for `f64`, 3 for `i32`, and 0 (boxed) for any other
-// type, including `i1`, which callers reject separately.
+/// Returns the slot kind of a field of type `t`: 1 for `i64`, 2 for `f64`, 3 for `i32`, and 0 (boxed) for any other
+/// type, including `i1` and types that cannot be stored.
 static uint8_t fieldKind(Type t) {
   if (t.isInteger(64)) return 1;
   if (t.isF64()) return 2;
@@ -659,11 +673,11 @@ static uint8_t fieldKind(Type t) {
 }
 
 
-// Checks that `kinds` has one entry per type in `slots`, each the slot kind of that type (REP_BOUNDARY_002).
-//
-// A field of type `i1` is rejected: Bool must be boxed first. A boxed field must be `!eco.value` or a value-level
-// aggregate (tuple, record, custom or cons), which the construct lowering boxes. `what` names a field in
-// diagnostics.
+/// Checks that `kinds` has one entry per type in `slots`, each the slot kind of that type. `what` names a field in
+/// diagnostics.
+///
+/// A field of type `i1` is rejected, because a Bool must be boxed first. A field of kind 0 must be `!eco.value` or a
+/// value-level aggregate: a tuple, record, custom or cons.
 static LogicalResult verifySlotKinds(Operation *op, TypeRange slots,
                                      ArrayRef<int8_t> kinds, StringRef what) {
   if (kinds.size() != slots.size())
@@ -690,11 +704,12 @@ static LogicalResult verifySlotKinds(Operation *op, TypeRange slots,
   return success();
 }
 
-// Checks a custom-type construction: no stale bitmap attribute, at least one field (CGEN_079), one operand per
-// field, at most `CUSTOM_MAX_FIELDS` fields (HEAP_019), and slot kinds that match the operand types.
-//
-// A nullary constructor is an embedded null-cons constant, `eco.constant.null_cons`. A zero-field construct would
-// give the same value a second, heap, representation, which comparison by word equality would treat as different.
+/// Checks the construction of a custom type's value: no stale bitmap attribute, 1 to `CUSTOM_MAX_FIELDS` fields, one
+/// operand per field, and slot kinds that match the operand types.
+///
+/// A constructor without fields is an embedded constant, such as the one `eco.constant.null_cons` makes. Building an
+/// object for one would give the same value a second representation, and a comparison by word would find the two
+/// different. `slot_kinds` is only checked: the lowerings take the kinds from the operand types.
 LogicalResult CustomConstructOp::verify() {
   if (failed(rejectStaleBitmapAttr(getOperation())))
     return failure();
@@ -722,9 +737,9 @@ LogicalResult CustomConstructOp::verify() {
                          getSlotKinds(), "field");
 }
 
-// Checks a record construction: no stale bitmap attribute, one operand per field, at most `RECORD_MAX_FIELDS`
-// fields (HEAP_019), and slot kinds that match the operand types. `slot_kinds` is only checked; the lowering takes
-// the kinds from the operand types.
+/// Checks the construction of a record: no stale bitmap attribute, one operand per field, at most `RECORD_MAX_FIELDS`
+/// fields, and slot kinds that match the operand types. `slot_kinds` is only checked: the lowerings take the kinds
+/// from the operand types.
 LogicalResult RecordConstructOp::verify() {
   if (failed(rejectStaleBitmapAttr(getOperation())))
     return failure();
@@ -746,14 +761,12 @@ LogicalResult RecordConstructOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
-// Tuple / Cons header kinds (CGEN_026)
+// Tuple / Cons header kinds
 //===----------------------------------------------------------------------===//
 
-// Returns the slot kind of a tuple field or cons head of type `t`, or reports an error on `op` and fails when `t` is
-// `i1` or a boxed type other than `!eco.value` or a value-level aggregate. `what` names the operand in diagnostics.
-//
-// The tuple and cons lowerings copy `unboxed_bitmap` or `head_kind` into the heap header but store each field by its
-// SSA type, so the two must agree, or the collector would trace a raw number as a pointer or skip a real one.
+/// Returns the slot kind of a tuple field or cons head of type `t`. Reports an error on `op` and fails when `t` is
+/// `i1`, or is neither a primitive, `!eco.value` nor a value-level aggregate. `what` names the operand in
+/// diagnostics.
 static FailureOr<uint8_t> heapOperandKind(Operation *op, Type t,
                                           StringRef what) {
   if (t.isInteger(1)) {
@@ -770,8 +783,11 @@ static FailureOr<uint8_t> heapOperandKind(Operation *op, Type t,
   return k;
 }
 
-// Checks that a tuple's `bitmap` equals the slot kinds of `slots`, slot `i` in bits `2i` and `2i+1`, with no bit set
-// beyond the last slot (CGEN_026).
+/// Checks that a tuple's `bitmap` holds the slot kinds of `slots`, slot `i` in bits `2i` and `2i+1`, and no other
+/// bit.
+///
+/// The native lowering copies the bitmap into the heap header but stores each field by its SSA type. With a wrong
+/// bitmap the collector would trace a raw number as a reference or skip a real one.
 static LogicalResult verifyTupleBitmap(Operation *op, TypeRange slots,
                                        int64_t bitmap) {
   int64_t want = 0;
@@ -789,20 +805,21 @@ static LogicalResult verifyTupleBitmap(Operation *op, TypeRange slots,
   return success();
 }
 
-// Checks that the pair's `unboxed_bitmap` matches its operand types.
+/// Checks that the pair's `unboxed_bitmap` matches its operand types.
 LogicalResult Tuple2ConstructOp::verify() {
   Type slots[2] = {getA().getType(), getB().getType()};
   return verifyTupleBitmap(getOperation(), slots, getUnboxedBitmap());
 }
 
-// Checks that the triple's `unboxed_bitmap` matches its operand types.
+/// Checks that the triple's `unboxed_bitmap` matches its operand types.
 LogicalResult Tuple3ConstructOp::verify() {
   Type slots[3] = {getA().getType(), getB().getType(), getC().getType()};
   return verifyTupleBitmap(getOperation(), slots, getUnboxedBitmap());
 }
 
-// Checks that a cons cell's `head_kind` is the slot kind of its head's type, and that `head_unboxed` is true
-// exactly when that kind is not boxed.
+/// Checks that a cons cell's `head_kind` is the slot kind of its head's type, and that `head_unboxed` is true exactly
+/// when that kind is not 0. The native lowering copies `head_kind` into the heap header but stores the head by its
+/// type.
 LogicalResult ListConstructOp::verify() {
   FailureOr<uint8_t> k =
       heapOperandKind(getOperation(), getHead().getType(), "head");
@@ -822,7 +839,7 @@ LogicalResult ListConstructOp::verify() {
 // Closure slot kinds
 //===----------------------------------------------------------------------===//
 
-// Returns the slot kind of a closure operand of type `t`. The mapping is the same as `fieldKind`'s.
+/// Returns the slot kind of a closure operand of type `t`. The mapping is the same as that of `fieldKind`.
 static uint8_t operandKind(Type t) {
   if (t.isInteger(64)) return 1;
   if (t.isF64()) return 2;
@@ -830,10 +847,10 @@ static uint8_t operandKind(Type t) {
   return 0;
 }
 
-// Checks that every operand stored in a closure is `!eco.value`, `i64`, `f64` or `i32`, and that `kinds` has one
-// entry per operand equal to its slot kind (CGEN_003). An `i1` operand is rejected because Bool must be boxed
-// (REP_CLOSURE_001); aggregates are rejected as boxed but not `!eco.value`. `what` names an operand in
-// diagnostics.
+/// Checks that each of `operands`, to be stored in a closure, is `!eco.value`, `i64`, `f64` or `i32`, and that
+/// `kinds` has one entry per operand, equal to its slot kind. `what` names an operand in diagnostics.
+///
+/// An `i1` operand is rejected because a Bool must be boxed. An aggregate is rejected as well.
 static LogicalResult verifyClosureKinds(Operation *op, ValueRange operands,
                                         ArrayRef<int8_t> kinds, const char *what) {
   for (auto [i, v] : llvm::enumerate(operands)) {
@@ -859,15 +876,15 @@ static LogicalResult verifyClosureKinds(Operation *op, ValueRange operands,
   return success();
 }
 
-// The largest arity a closure may have, set by the width of the closure header's arity field (HEAP_078).
+/// The largest arity a closure may have, which is the most that the arity field of a closure's header can hold.
 static constexpr int64_t kClosureMaxArity = Elm::CLOSURE_MAX_ARITY;
-// The largest number of values a closure may capture: one less than the largest arity, because a partial
-// application always has at least one parameter left.
+/// The largest number of values a closure may capture. It is one less than the largest arity, because a closure must
+/// have at least one parameter left to fill.
 static constexpr int64_t kClosureMaxCaptures = Elm::CLOSURE_MAX_ARITY - 1;
 
-// Checks a closure creation: no stale bitmap attribute, a `_fast_evaluator` equal to `function` when present, one
-// operand per `num_captured`, fewer captures than `arity`, both within the closure limits, and slot kinds that match
-// the captured operands. The kernel declaration check is in `verifySymbolUses`.
+/// Checks a closure creation: no stale bitmap attribute, a `_fast_evaluator` equal to `function` when present, as
+/// many captured operands as `num_captured`, fewer captures than `arity`, both within the closure limits, and slot
+/// kinds that match the captured operands. The function itself is checked in `verifySymbolUses`.
 LogicalResult PapCreateOp::verify() {
   if (failed(rejectStaleBitmapAttr(getOperation())))
     return failure();
@@ -912,13 +929,14 @@ LogicalResult PapCreateOp::verify() {
   return success();
 }
 
-// Checks a closure application on its own, without looking at where the closure came from.
-//
-// There must be no stale bitmap attribute, no more new arguments than the closure arity limit, and slot kinds that
-// match them. Without `remaining_arity` (generic mode), whether the application is saturated is decided at run time
-// from the closure header, so the result may be `!eco.value` or a primitive (`i64`, `f64` or `i32`). With it (typed
-// mode), a partial application must yield `!eco.value`, the new closure, and a saturated one `!eco.value` or a
-// primitive, never `i1`. The comparison with the evaluator's signature is in `verifySymbolUses`.
+/// Checks a closure application on its own, without looking at where the closure came from.
+///
+/// There must be no stale bitmap attribute, no more new arguments than the closure arity limit, and slot kinds that
+/// match the arguments. With `remaining_arity` (typed mode), an application with fewer arguments than that must yield
+/// `!eco.value`, the new closure, and any other must yield `!eco.value` or a primitive (`i64`, `f64` or `i32`).
+/// Without it (generic mode), the closure's header decides at run time whether there are enough arguments to run the
+/// function, and the result may be `!eco.value` or a primitive. The comparison with the evaluator's signature is in
+/// `verifySymbolUses`.
 LogicalResult PapExtendOp::verify() {
   if (failed(rejectStaleBitmapAttr(getOperation())))
     return failure();
@@ -934,7 +952,7 @@ LogicalResult PapExtendOp::verify() {
                                 "newarg")))
     return failure();
 
-  // A primitive result in generic mode is a promise from the compiler that the application is saturated at run time;
+  // A primitive result in generic mode is a promise from the compiler that there are enough arguments at run time;
   // nothing here can check it.
   auto remainingArityAttr = getRemainingArityAttr();
   if (!remainingArityAttr) {
@@ -967,22 +985,29 @@ LogicalResult PapExtendOp::verify() {
   return success();
 }
 
-// Checks a group of sibling closures created together, which may capture one another.
-//
-// A cross edge is a triple (producer, consumer, slot): sibling `consumer` captures sibling `producer` in capture slot
-// `slot`. In each sibling, the captures that are not siblings come first, `capture_counts[i]` of them, and are the
-// op's operands, sibling by sibling in order; the sibling captures fill the slots after them.
-//
-// The checks are: at least two siblings; every per-sibling array of that length; `functions` equal to
-// `fast_evaluators`; each sibling's `slot_kinds` a `DenseI8ArrayAttr` of length `num_captured`; `cross_edges` a
-// multiple of three long, with producer and consumer in range and the slot within the consumer's captures and boxed;
-// `num_captured` equal to `capture_counts` plus the sibling's incoming cross edges; captures and arity within the
-// closure limits and fewer captures than arity; and kinds that match the operand captures, with every sibling slot
-// boxed.
-//
-// The entries of `cross_edges`, `num_captured`, `capture_counts` and `arities` are assumed to be integer attributes
-// and are not checked to be.
+/// Checks a group of sibling closures created together, which may capture one another.
+///
+/// A cross edge is a triple (producer, consumer, slot): sibling `consumer` captures sibling `producer` in its capture
+/// slot `slot`. In each sibling, the captures that are not siblings come first, `capture_counts[i]` of them. They are
+/// the op's operands, sibling by sibling in order. The slots after them hold sibling closures.
+///
+/// The checks are:
+///
+/// - there is no stale bitmap attribute, and there are at least two siblings;
+/// - each per-sibling array has one entry per sibling, and `functions` equals `fast_evaluators`;
+/// - `cross_edges` consists of whole triples, each with a producer and a consumer in range, and a slot within the
+///   consumer's captures whose kind is boxed;
+/// - no entry of `capture_counts` is negative;
+/// - `num_captured` is `capture_counts` plus the number of cross edges into the sibling, is less than the arity, and
+///   both are within the closure limits;
+/// - there are as many operands as `capture_counts` adds up to;
+/// - each sibling's `slot_kinds` is a `DenseI8ArrayAttr` of `num_captured` entries that match the operands, with 0
+///   for each sibling slot.
+///
+/// That cross edges into one sibling name different slots, and only the slots after its operands, is not checked.
 LogicalResult PapCreateGroupOp::verify() {
+  // The integer casts below are safe: `Ops.td` declares those arrays as `I64ArrayAttr`, and the generated checks,
+  // which run before this function, reject any other element.
   if (failed(rejectStaleBitmapAttr(getOperation())))
     return failure();
   const size_t numSiblings = getClosures().size();
@@ -1102,9 +1127,9 @@ LogicalResult PapCreateGroupOp::verify() {
   return success();
 }
 
-// Checks a read of a closure's capture: the index is not negative, and when the operand is a `!eco.closure_env` the
-// index is within its captures and the result type is the capture's type. A `!eco.value` operand's index is not
-// bounds-checked.
+/// Checks a read of a closure's captured value. The index must not be negative. When the operand is a
+/// `!eco.closure_env`, the index must be within its captures and the result type must be the capture's type. A
+/// `!eco.value` operand does not show how many captures it has, so the index is not checked against them.
 LogicalResult ProjectClosureOp::verify() {
   int64_t index = getIndex();
   if (index < 0) {
@@ -1131,12 +1156,12 @@ LogicalResult ProjectClosureOp::verify() {
   return success();
 }
 
-// Checks a call's attributes against its form.
-//
-// `eco.cse_safe` is accepted only on a direct call that is not `musttail`. A direct call (with `callee`) must not
-// have `remaining_arity`; its signature is checked in `verifySymbolUses`. An indirect call applies its first operand,
-// which must be `!eco.value`, to the rest, and its `remaining_arity` must be present, positive and equal to the
-// number of those other operands.
+/// Checks a call's attributes against its form.
+///
+/// `eco.cse_safe` is accepted only on a direct call that is not `musttail`. A direct call, one with `callee`, must
+/// not have `remaining_arity`; its signature is checked in `verifySymbolUses`. An indirect call applies its first
+/// operand, which must be `!eco.value`, to the rest, and its `remaining_arity` must be present, positive and equal to
+/// the number of those other operands.
 LogicalResult CallOp::verify() {
   auto operands = getOperands();
   auto calleeAttr = getCalleeAttr();
@@ -1191,35 +1216,36 @@ LogicalResult CallOp::verify() {
 // MemoryEffectOpInterface: CallOp
 //===----------------------------------------------------------------------===//
 
-// Appends a call's memory effects to `effects`: none when it carries `eco.cse_safe`, and otherwise a read and a
-// write of the default resource.
-//
-// Reporting no effects lets MLIR merge identical calls and erase unused ones. It does not let a call be hoisted or
-// executed speculatively, because `CallOp` does not implement `ConditionallySpeculatable`. A call without the
-// attribute must report effects explicitly: an op that implements this interface and reports nothing is treated as
-// having no effects, so every call would become erasable.
+/// Appends a call's memory effects to `effects`: none when it carries `eco.cse_safe`, and otherwise a read and a
+/// write of the default resource.
+///
+/// The effects of a call without the attribute must be listed: MLIR takes an operation that has this interface and
+/// lists nothing to be free of memory effects, so any unused call could be erased.
 void CallOp::getEffects(
     SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
     if ((*this)->hasAttr(kCseSafeAttrName))
-        return; // no effects
+        return;
 
     effects.emplace_back(MemoryEffects::Read::get());
     effects.emplace_back(MemoryEffects::Write::get());
 }
 
 //===----------------------------------------------------------------------===//
-// Projection layouts (JVM_CGEN_009)
+// Projection layouts
 //===----------------------------------------------------------------------===//
 //
-// Under the JVM profile's `projectionLayouts` switch the compiler states, on every projection from a record,
-// constructor or tuple, the layout of the object read: one slot kind per slot (0 boxed, 1 Int, 2 Float, 3 Char).
-// A construct carries its layout in its operand types; a projection has no operand that does, so the attribute is
-// the only source. Without the attribute (every default-config program) these checks do nothing.
+// With the setting `projectionLayouts`, which the compiler's JVM profile turns on, each projection from a record,
+// constructor or tuple states the layout of the object it reads: one slot kind per slot. A construct's operand types
+// give its layout. A projection from an `!eco.value` has no operand that does, so the attribute is the only source.
+// Without the attribute these checks do nothing.
 
-// Checks a projection's optional `layout`: at most `maxSlots` entries (exactly `maxSlots` when `exact`), each a kind
-// 0..3; `index` within it; and the kind at `index` equal to the result type's (`fieldKind`). An `i1` result is
-// rejected: a Bool field is boxed and read as `!eco.value`, then unboxed. When the operand is defined directly by a
-// construct, `constructKinds` (non-empty) is that construct's layout and `layout` must equal it.
+/// Checks a projection's `layout`, when it has one. The layout must have exactly `maxSlots` entries if `exact`, and
+/// otherwise 1 to `maxSlots`, each a slot kind. `index` must be within it, and the kind there must be the one of
+/// `resultTy`. `indexName` names the index in diagnostics.
+///
+/// An `i1` result is rejected: a Bool field is boxed, so it is read as `!eco.value` and then unboxed.
+/// `constructKinds` holds the slot kinds of the construct that defines the operand, and `layout` must equal it when it
+/// is not empty. It is empty if the operand is not defined directly by a construct, or if that construct has no fields.
 static LogicalResult verifyProjectionLayout(Operation *op, std::optional<ArrayRef<int8_t>> layout, int64_t index,
                                             StringRef indexName, Type resultTy, int64_t maxSlots, bool exact,
                                             ArrayRef<int8_t> constructKinds) {
@@ -1250,7 +1276,7 @@ static LogicalResult verifyProjectionLayout(Operation *op, std::optional<ArrayRe
     return success();
 }
 
-// The slot kinds of a tuple construct's bitmap, slot `i` in bits `2i` and `2i+1`.
+/// Returns the slot kinds in the `bitmap` of a tuple of `arity` fields, slot `i` from bits `2i` and `2i+1`.
 static SmallVector<int8_t, 3> tupleBitmapKinds(int64_t bitmap, unsigned arity) {
     SmallVector<int8_t, 3> kinds;
     for (unsigned i = 0; i < arity; ++i)
@@ -1258,7 +1284,7 @@ static SmallVector<int8_t, 3> tupleBitmapKinds(int64_t bitmap, unsigned arity) {
     return kinds;
 }
 
-// Checks a record projection's `layout` (JVM_CGEN_009).
+/// Checks a record projection's `layout`, if it has one.
 LogicalResult RecordProjectOp::verify() {
     SmallVector<int8_t> ctorKinds;
     if (auto c = getRecord().getDefiningOp<eco::RecordConstructOp>())
@@ -1268,7 +1294,7 @@ LogicalResult RecordProjectOp::verify() {
                                   static_cast<int64_t>(Elm::RECORD_MAX_FIELDS), false, ctorKinds);
 }
 
-// Checks a constructor-field projection's `layout` (JVM_CGEN_009).
+/// Checks the `layout` of a projection from a constructor, if it has one.
 LogicalResult CustomProjectOp::verify() {
     SmallVector<int8_t> ctorKinds;
     if (auto c = getContainer().getDefiningOp<eco::CustomConstructOp>())
@@ -1278,7 +1304,7 @@ LogicalResult CustomProjectOp::verify() {
                                   static_cast<int64_t>(Elm::CUSTOM_MAX_FIELDS), false, ctorKinds);
 }
 
-// Checks a pair projection's `layout` (JVM_CGEN_009).
+/// Checks a pair projection's `layout`, if it has one.
 LogicalResult Tuple2ProjectOp::verify() {
     SmallVector<int8_t, 3> ctorKinds;
     if (auto c = getTuple().getDefiningOp<eco::Tuple2ConstructOp>())
@@ -1287,7 +1313,7 @@ LogicalResult Tuple2ProjectOp::verify() {
                                   getResult().getType(), 2, true, ctorKinds);
 }
 
-// Checks a triple projection's `layout` (JVM_CGEN_009).
+/// Checks a triple projection's `layout`, if it has one.
 LogicalResult Tuple3ProjectOp::verify() {
     SmallVector<int8_t, 3> ctorKinds;
     if (auto c = getTuple().getDefiningOp<eco::Tuple3ConstructOp>())
@@ -1305,15 +1331,16 @@ LogicalResult Tuple3ProjectOp::verify() {
 //   eco.project.X %c[i]  where %c = eco.construct.X(..., f_i, ...)   ==>   f_i
 //   eco.get_tag %c       where %c = eco.construct.custom {tag = N}   ==>   N
 //
+// The folds of `eco.project.list_head` and `eco.project.list_tail` are made only when `listFoldsEnabled` returns true.
+//
 // This relies on the object not being modified between construction and projection. The operand already dominates
 // the projection, because it dominates the construct.
 //
-// The operand is the projected value only when the two have the same type. A boxed slot may hold an aggregate-typed
-// operand that the construct lowering boxes with `eco.to_heap`, and then the projection yields an `!eco.value` that
-// is not the operand, so no fold is made.
+// The operand is the projected value only when the two have the same type. A construct accepts a value-level aggregate
+// in a boxed slot, while the projection may yield that field as an `!eco.value`. Then no fold is made.
 
-// Returns `fields[index]` when `index` is within `declaredCount`, `fields` has at least that many entries, and the
-// field's type is `resultTy`, and otherwise a null value, meaning no fold.
+/// Returns `fields[index]` when `index` is within `declaredCount`, `fields` has at least that many entries, and the
+/// field's type is `resultTy`. Returns a null value otherwise, which means that there is no fold.
 static Value foldConstructedField(ValueRange fields, int64_t declaredCount,
                                   int64_t index, Type resultTy) {
     if (index < 0 || index >= declaredCount)
@@ -1326,7 +1353,7 @@ static Value foldConstructedField(ValueRange fields, int64_t declaredCount,
     return f;
 }
 
-// Folds a projection whose operand is defined directly by an `eco.construct.custom` to the projected field operand.
+/// Folds a projection whose operand is defined directly by an `eco.construct.custom` to the projected field operand.
 OpFoldResult CustomProjectOp::fold(FoldAdaptor) {
     auto ctor = getContainer().getDefiningOp<eco::CustomConstructOp>();
     if (!ctor)
@@ -1338,7 +1365,7 @@ OpFoldResult CustomProjectOp::fold(FoldAdaptor) {
                                 getResult().getType());
 }
 
-// Folds a projection whose operand is defined directly by an `eco.construct.record` to the projected field operand.
+/// Folds a projection whose operand is defined directly by an `eco.construct.record` to the projected field operand.
 OpFoldResult RecordProjectOp::fold(FoldAdaptor) {
     auto ctor = getRecord().getDefiningOp<eco::RecordConstructOp>();
     if (!ctor)
@@ -1349,7 +1376,7 @@ OpFoldResult RecordProjectOp::fold(FoldAdaptor) {
                                 getResult().getType());
 }
 
-// Folds a pair projection whose operand is defined directly by its construct op to the projected field operand.
+/// Folds a pair projection whose operand is defined directly by its construct op to the projected field operand.
 OpFoldResult Tuple2ProjectOp::fold(FoldAdaptor) {
     auto ctor = getTuple().getDefiningOp<eco::Tuple2ConstructOp>();
     if (!ctor)
@@ -1359,7 +1386,7 @@ OpFoldResult Tuple2ProjectOp::fold(FoldAdaptor) {
                                 getResult().getType());
 }
 
-// Folds a triple projection whose operand is defined directly by its construct op to the projected field operand.
+/// Folds a triple projection whose operand is defined directly by its construct op to the projected field operand.
 OpFoldResult Tuple3ProjectOp::fold(FoldAdaptor) {
     auto ctor = getTuple().getDefiningOp<eco::Tuple3ConstructOp>();
     if (!ctor)
@@ -1369,11 +1396,10 @@ OpFoldResult Tuple3ProjectOp::fold(FoldAdaptor) {
                                 getResult().getType());
 }
 
-// Returns whether the list head and tail folds are on: true when `ECO_MLIR_FOLD_LIST` is set to a non-empty value
-// other than `0`. The variable is read once per process.
-//
-// They are off by default because folding a list projection changes the loop shapes that the EcoListCursor pass
-// matches.
+/// Returns whether the list head and tail folds are on: true when `ECO_MLIR_FOLD_LIST` is set to a non-empty value
+/// other than `0`. The variable is read once per process.
+///
+/// They are off by default.
 static bool listFoldsEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_MLIR_FOLD_LIST");
@@ -1382,8 +1408,8 @@ static bool listFoldsEnabled() {
     return on;
 }
 
-// Folds the head of a cons cell defined directly by `eco.construct.list` to its head operand, when list folds
-// are on.
+/// Folds the head of a cons cell defined directly by `eco.construct.list` to its head operand, when list folds
+/// are on.
 OpFoldResult ListHeadOp::fold(FoldAdaptor) {
     if (!listFoldsEnabled())
         return {};
@@ -1395,8 +1421,8 @@ OpFoldResult ListHeadOp::fold(FoldAdaptor) {
     return foldConstructedField(f, 1, 0, getResult().getType());
 }
 
-// Folds the tail of a cons cell defined directly by `eco.construct.list` to its tail operand, when list folds
-// are on.
+/// Folds the tail of a cons cell defined directly by `eco.construct.list` to its tail operand, when list folds
+/// are on.
 OpFoldResult ListTailOp::fold(FoldAdaptor) {
     if (!listFoldsEnabled())
         return {};
@@ -1407,8 +1433,8 @@ OpFoldResult ListTailOp::fold(FoldAdaptor) {
     return foldConstructedField(f, 1, 0, getResult().getType());
 }
 
-// Folds the tag of a custom value defined directly by an `eco.construct.custom` to that construct's `tag`,
-// as an attribute that the fold driver turns into a constant.
+/// Folds the tag of a value defined directly by an `eco.construct.custom` to that construct's `tag`, as an attribute
+/// that the code calling the folder turns into a constant.
 OpFoldResult GetTagOp::fold(FoldAdaptor) {
     auto ctor = getValue().getDefiningOp<eco::CustomConstructOp>();
     if (!ctor)
@@ -1422,11 +1448,11 @@ OpFoldResult GetTagOp::fold(FoldAdaptor) {
 // Value-level Aggregate Op Verifiers
 //===----------------------------------------------------------------------===//
 //
-// A value-level aggregate (`!eco.tuple2`, `!eco.record`, `!eco.closure_env`, ...) is an SSA value whose type lists
-// the types of its elements, not yet an object on the heap.
+// A value-level aggregate (`!eco.tuple2`, `!eco.record`, `!eco.closure_env` and the others) is an SSA value whose
+// type lists the types of its elements, which `!eco.value` hides.
 
-// Checks that `actual` has the same length as `expected` and equal types in order. `label` names an element in
-// diagnostics.
+/// Checks that `actual` has the same length as `expected` and equal types in order. `label` names an element in
+/// diagnostics.
 static LogicalResult verifyAggElements(Operation *op,
                                        ArrayRef<Type> actual,
                                        ArrayRef<Type> expected,
@@ -1446,7 +1472,7 @@ static LogicalResult verifyAggElements(Operation *op,
   return success();
 }
 
-// Checks that the operand types equal the element types of the resulting pair type.
+/// Checks that the operand types equal the element types of the resulting pair type.
 LogicalResult Tuple2MakeOp::verify() {
   auto resTy = cast<eco::Tuple2Type>(getResult().getType());
   Type expected[2] = { resTy.getFirst(), resTy.getSecond() };
@@ -1454,7 +1480,7 @@ LogicalResult Tuple2MakeOp::verify() {
   return verifyAggElements(getOperation(), actual, expected, "operand");
 }
 
-// Checks that the operand types equal the element types of the resulting triple type.
+/// Checks that the operand types equal the element types of the resulting triple type.
 LogicalResult Tuple3MakeOp::verify() {
   auto resTy = cast<eco::Tuple3Type>(getResult().getType());
   Type expected[3] = { resTy.getFirst(), resTy.getSecond(), resTy.getThird() };
@@ -1462,7 +1488,7 @@ LogicalResult Tuple3MakeOp::verify() {
   return verifyAggElements(getOperation(), actual, expected, "operand");
 }
 
-// Checks that the field operand types equal the field types of the resulting record type.
+/// Checks that the field operand types equal the field types of the resulting record type.
 LogicalResult RecordMakeOp::verify() {
   auto resTy = cast<eco::RecordType>(getResult().getType());
   SmallVector<Type, 8> actual;
@@ -1470,8 +1496,8 @@ LogicalResult RecordMakeOp::verify() {
   return verifyAggElements(getOperation(), actual, resTy.getFields(), "field");
 }
 
-// Checks that the field operand types equal the field types of the resulting custom type, and that the tag is in
-// 0 to 65535, the range of the 16-bit tag it will have on the heap.
+/// Checks that the field operand types equal the field types of the resulting custom type, and that the tag is 0 to
+/// 65535, because a heap object has 16 bits for it.
 LogicalResult CustomMakeOp::verify() {
   auto resTy = cast<eco::CustomType>(getResult().getType());
   SmallVector<Type, 8> actual;
@@ -1485,8 +1511,8 @@ LogicalResult CustomMakeOp::verify() {
   return success();
 }
 
-// Checks that the head and tail types equal those of the resulting cons type, and that the tail type is
-// `!eco.value`.
+/// Checks that the head and tail types equal those of the resulting cons type, and that the tail type is
+/// `!eco.value`.
 LogicalResult ConsMakeOp::verify() {
   auto resTy = cast<eco::ConsType>(getResult().getType());
   if (getHead().getType() != resTy.getHead()) {
@@ -1504,7 +1530,7 @@ LogicalResult ConsMakeOp::verify() {
   return success();
 }
 
-// Checks that the capture operand types equal the capture types of the resulting closure environment type.
+/// Checks that the capture operand types equal the capture types of the resulting closure environment type.
 LogicalResult ClosureEnvMakeOp::verify() {
   auto resTy = cast<eco::ClosureEnvType>(getResult().getType());
   SmallVector<Type, 8> actual;
@@ -1512,13 +1538,15 @@ LogicalResult ClosureEnvMakeOp::verify() {
   return verifyAggElements(getOperation(), actual, resTy.getCaptures(), "capture");
 }
 
-// Checks a move of a value-level aggregate to the heap.
-//
-// A closure environment is rejected (CGEN_062): `eco.make.closure` builds closures. The operand must be a tuple,
-// record, custom or cons value, with no stale bitmap attribute. A record or custom value must have no more fields
-// than its heap limit (HEAP_019), and its field types must be storable; `slot_kinds`, if given, must match them, and
-// is only checked, because the lowering takes the kinds from the field types. Other aggregates must not carry
-// `slot_kinds`.
+/// Checks a move of a value-level aggregate to the heap.
+///
+/// The operand must be a tuple, record, custom or cons value, with no stale bitmap attribute. A closure environment
+/// is rejected, because `eco.make.closure` builds closures. A record or custom value must have no more fields than
+/// its heap limit, each of a type that can be stored, and its `slot_kinds`, if given, must match them. They are only
+/// checked: the lowerings take the kinds from the field types. No other aggregate may carry `slot_kinds`. The
+/// `head_kind` and `head_unboxed` of a cons value must agree with its head's type, unless they are left at their
+/// defaults. Whether the elements of a tuple or the head of a cons can be stored is not checked, so an `i1` passes
+/// there.
 LogicalResult ToHeapOp::verify() {
   Type valTy = getValue().getType();
   if (isa<eco::ClosureEnvType>(valTy)) {
@@ -1550,8 +1578,8 @@ LogicalResult ToHeapOp::verify() {
   if (getSlotKinds())
     return emitOpError("slot_kinds is only meaningful on a record/custom aggregate");
   // A cons's head_kind / head_unboxed, when set, must agree with the head type: the lowering writes
-  // head_kind into the header but stores the head by its type, so a disagreement makes the GC skip a
-  // pointer or trace a raw word. Left at their defaults (0 / false) they are derived from the type.
+  // head_kind into the header but stores the head by its type, so a disagreement makes the collector skip
+  // a reference or trace a raw word. Left at their defaults (0 / false) they are derived from the type.
   if (auto cons = dyn_cast<eco::ConsType>(valTy)) {
     const int64_t k = fieldKind(cons.getHead());
     if (getHeadKind() != 0 && getHeadKind() != k)
@@ -1564,8 +1592,8 @@ LogicalResult ToHeapOp::verify() {
   return success();
 }
 
-// Checks that a load of a heap object into a value-level aggregate produces a tuple, record, custom or cons value,
-// and never a closure environment (CGEN_063).
+/// Checks that a load of a heap object into a value-level aggregate produces a tuple, record, custom or cons value. A
+/// closure environment is rejected: it is never read from the heap as a whole.
 LogicalResult FromHeapOp::verify() {
   Type resTy = getResult().getType();
   if (isa<eco::ClosureEnvType>(resTy)) {
@@ -1580,8 +1608,8 @@ LogicalResult FromHeapOp::verify() {
   return success();
 }
 
-// Checks a closure built from a closure environment: fewer captures than `arity`, both within the closure limits,
-// and no `i1` capture (REP_CLOSURE_001).
+/// Checks a closure built from a closure environment: fewer captures than `arity`, both within the closure limits,
+/// and no `i1` capture, because a Bool must be boxed.
 LogicalResult MakeClosureOp::verify() {
   auto envTy = cast<eco::ClosureEnvType>(getEnv().getType());
   int64_t numCaptures = static_cast<int64_t>(envTy.getCaptures().size());
@@ -1613,9 +1641,9 @@ LogicalResult MakeClosureOp::verify() {
 // Custom Assembly Format: CaseOp
 //===----------------------------------------------------------------------===//
 
-// Prints an `eco.case` as
-// `eco.case %scrutinee : type [tag0, tag1, ...] -> (result_type0, ...) {attr-dict} {region0}, {region1}, ...`,
-// with every attribute other than `tags` in the attribute dictionary.
+/// Prints an `eco.case` as
+/// `eco.case %scrutinee : type [tag0, tag1, ...] -> (result_type0, ...) {attr-dict} {region0}, {region1}, ...`,
+/// with every attribute other than `tags` in the attribute dictionary.
 void CaseOp::print(OpAsmPrinter &p) {
   p << " " << getScrutinee() << " : " << getScrutinee().getType() << " [";
   llvm::interleaveComma(getTags(), p);
@@ -1636,8 +1664,8 @@ void CaseOp::print(OpAsmPrinter &p) {
   }
 }
 
-// Parses the form `CaseOp::print` writes. At least one tag is required, and one region is read per tag. An empty
-// result list `-> ()` parses, and is then rejected by the verifier.
+/// Parses the form that `CaseOp::print` writes. At least one tag is required, and one region is read per tag. An
+/// empty result list `-> ()` parses, and the verifier then rejects it.
 ParseResult CaseOp::parse(OpAsmParser &parser, OperationState &result) {
   OpAsmParser::UnresolvedOperand scrutinee;
   Type scrutineeType;
@@ -1713,10 +1741,10 @@ ParseResult CaseOp::parse(OpAsmParser &parser, OperationState &result) {
 // Custom Assembly Format: JoinpointOp
 //===----------------------------------------------------------------------===//
 
-// Prints a joinpoint as
-// `eco.joinpoint id(%arg0: type0, ...) result_types [type0, ...] {body} continuation {cont} {attr-dict}`, where the
-// argument list is the body's entry block arguments and is left out when there are none, and `result_types` is left
-// out when absent. The body region must not be empty.
+/// Prints a joinpoint as
+/// `eco.joinpoint id(%arg0: type0, ...) result_types [type0, ...] {body} continuation {cont} {attr-dict}`.
+/// The argument list is the body's entry block arguments and is left out when there are none, and
+/// `result_types` is left out when absent. The body region must not be empty.
 void JoinpointOp::print(OpAsmPrinter &p) {
   p << " " << getId();
 
@@ -1748,7 +1776,8 @@ void JoinpointOp::print(OpAsmPrinter &p) {
   p.printOptionalAttrDict((*this)->getAttrs(), {"id", "jpResultTypes"});
 }
 
-// Parses the form `JoinpointOp::print` writes. The arguments become the body's entry block arguments.
+/// Parses the form that `JoinpointOp::print` writes, except that `result_types` must list at least one type, while an
+/// empty `jpResultTypes` prints as `result_types []`. The arguments become the body's entry block arguments.
 ParseResult JoinpointOp::parse(OpAsmParser &parser, OperationState &result) {
   int64_t id;
   if (parser.parseInteger(id))
@@ -1811,10 +1840,18 @@ ParseResult JoinpointOp::parse(OpAsmParser &parser, OperationState &result) {
 }
 
 //===----------------------------------------------------------------------===//
-// The JsArray callback ops (eco.array.map, indexed_map, initialize, foldl, foldr)
+// The callback ops of arrays and Strings
+//===----------------------------------------------------------------------===//
+//
+// Each of these ops stands for a call of one kernel function that calls back into Elm, such as `String.map`. The array
+// ops stand for functions of `JsArray`, the flat arrays that an Elm `Array` is built from, and not for those of
+// `Array`. An op takes the callback as a closure. When the function that the closure runs is known, the op also names
+// it as `callee`, with the closure's captured values as `captures`, so that it can be called directly.
+//
 //===----------------------------------------------------------------------===//
 
-// The type a slot of kind `kind` (0 boxed, 1 Int, 2 Float, 3 Char) is carried as.
+/// Returns whether `t` is the SSA type of a value of slot kind `kind`: `!eco.value` for 0, `i64` for 1, `f64` for 2
+/// and `i32` for 3. Returns false for any other kind.
 static bool slotKindTypeMatches(int64_t kind, Type t) {
     switch (kind) {
     case 0: return llvm::isa<ValueType>(t);
@@ -1825,8 +1862,9 @@ static bool slotKindTypeMatches(int64_t kind, Type t) {
     }
 }
 
-// Checks what the JsArray callback ops share (SPAN_008): kinds 0 to 3, no captures without a callee, and an
-// array result for map, indexed_map and initialize; `acc`, for a fold, has the result's type and kind.
+/// Checks what the array callback ops share: `elemKind` and `resultKind` are slot kinds, and there are captures only
+/// with a callee. `acc` is the accumulator of a fold and null for the other ops. A fold's accumulator must have the
+/// result's type and be of `resultKind`; any other op must return `!eco.value`, the new array.
 static LogicalResult verifyArrayCallback(Operation *op, int64_t elemKind, int64_t resultKind, bool hasCallee,
                                          size_t numCaptures, Value acc) {
     if (elemKind < 0 || elemKind > 3 || resultKind < 0 || resultKind > 3)
@@ -1845,30 +1883,35 @@ static LogicalResult verifyArrayCallback(Operation *op, int64_t elemKind, int64_
     return success();
 }
 
+/// Checks an `eco.array.map` as `verifyArrayCallback` describes.
 LogicalResult ArrayMapOp::verify() {
     return verifyArrayCallback(*this, getElemKind(), getResultKind(), getCallee().has_value(),
                                getCaptures().size(), Value());
 }
+/// Checks an `eco.array.indexed_map` as `verifyArrayCallback` describes.
 LogicalResult ArrayIndexedMapOp::verify() {
     return verifyArrayCallback(*this, getElemKind(), getResultKind(), getCallee().has_value(),
                                getCaptures().size(), Value());
 }
+/// Checks an `eco.array.initialize` as `verifyArrayCallback` describes.
 LogicalResult ArrayInitializeOp::verify() {
     return verifyArrayCallback(*this, getElemKind(), getResultKind(), getCallee().has_value(),
                                getCaptures().size(), Value());
 }
+/// Checks an `eco.array.foldl`, with its accumulator, as `verifyArrayCallback` describes.
 LogicalResult ArrayFoldlOp::verify() {
     return verifyArrayCallback(*this, getElemKind(), getResultKind(), getCallee().has_value(),
                                getCaptures().size(), getAcc());
 }
+/// Checks an `eco.array.foldr`, with its accumulator, as `verifyArrayCallback` describes.
 LogicalResult ArrayFoldrOp::verify() {
     return verifyArrayCallback(*this, getElemKind(), getResultKind(), getCallee().has_value(),
                                getCaptures().size(), getAcc());
 }
 
-// Checks what every String callback op shares (plans/eco-span-04 P4): a result_kind
-// of 0 to 3, captures only with a callee, and for a fold an accumulator of the
-// result's type and of result_kind.
+/// Checks what the String callback ops and `eco.parser.is_sub_char` share: `resultKind` is a slot kind, and there are
+/// captures only with a callee. `acc` is the accumulator of a fold and null for the other ops. A fold's accumulator
+/// must have the result's type and be of `resultKind`.
 static LogicalResult verifyStringCallback(Operation *op, int64_t resultKind, bool hasCallee,
                                           size_t numCaptures, Value acc) {
     if (resultKind < 0 || resultKind > 3)
@@ -1884,24 +1927,31 @@ static LogicalResult verifyStringCallback(Operation *op, int64_t resultKind, boo
     return success();
 }
 
+/// Checks an `eco.string.foldl`, with its accumulator, as `verifyStringCallback` describes.
 LogicalResult StringFoldlOp::verify() {
     return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), getAcc());
 }
+/// Checks an `eco.string.foldr`, with its accumulator, as `verifyStringCallback` describes.
 LogicalResult StringFoldrOp::verify() {
     return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), getAcc());
 }
+/// Checks an `eco.string.any` as `verifyStringCallback` describes.
 LogicalResult StringAnyOp::verify() {
     return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
 }
+/// Checks an `eco.string.all` as `verifyStringCallback` describes.
 LogicalResult StringAllOp::verify() {
     return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
 }
+/// Checks an `eco.string.map` as `verifyStringCallback` describes.
 LogicalResult StringMapOp::verify() {
     return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
 }
+/// Checks an `eco.string.filter` as `verifyStringCallback` describes.
 LogicalResult StringFilterOp::verify() {
     return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
 }
+/// Checks an `eco.parser.is_sub_char` as `verifyStringCallback` describes.
 LogicalResult ParserIsSubCharOp::verify() {
     return verifyStringCallback(*this, getResultKind(), getCallee().has_value(), getCaptures().size(), Value());
 }
@@ -1910,30 +1960,29 @@ LogicalResult ParserIsSubCharOp::verify() {
 // eco.span
 //===----------------------------------------------------------------------===//
 //
-// One vocabulary over every family (design_docs/span-fusion.md §3.3a). A
-// cursor type names a family and an element, and the legal pairs are one
-// table (SPAN_001): bytes holds u8, array holds int, float, char or boxed;
-// string and chunk arrive with plans/eco-span-04..05. Each op then accepts the
-// families that have a lowering for it so far.
+// A span is a run of elements inside one heap object, and a cursor is a position in it together with its end. A
+// cursor's type names the family of the object and the element the span holds, and only some pairs are legal
+// (`spanPairLegal`). Not every `eco.span` op is available for every family, so the verifiers of the `eco.span` ops
+// here list the families that they accept.
 
-// Returns whether `elem` is an element of the array family.
+/// Returns whether an object of the array family or of the chunk family can hold elements of `elem`.
 static bool isArraySpanElem(SpanElem elem) {
     return elem == SpanElem::Int || elem == SpanElem::Float || elem == SpanElem::Char ||
            elem == SpanElem::Boxed;
 }
 
-// Returns whether a cursor over `elem` in an object of `family` is legal.
+/// Returns whether a cursor may be over elements of `elem` in an object of `family`: `u8` in bytes, `int`, `float`,
+/// `char` or `boxed` in an array or a chunk backing, and `u8` or `u16` in a String.
 static bool spanPairLegal(SpanFamily family, SpanElem elem) {
     switch (family) {
     case SpanFamily::Bytes: return elem == SpanElem::U8;
     case SpanFamily::Array: return isArraySpanElem(elem);
     case SpanFamily::String: return elem == SpanElem::U8 || elem == SpanElem::U16;
-    case SpanFamily::Chunk: return isArraySpanElem(elem); // plans/eco-span-05
+    case SpanFamily::Chunk: return isArraySpanElem(elem);
     }
 }
 
-// Fails with an error on `op` unless every cursor among its operands and
-// results is a legal (family, elem) pair.
+/// Checks that each cursor among the operands and results of `op` is over a legal pair of family and element.
 static LogicalResult verifySpanCursors(Operation *op) {
     auto check = [&](Type t) -> LogicalResult {
         auto c = llvm::dyn_cast<SpanCursorType>(t);
@@ -1953,8 +2002,8 @@ static LogicalResult verifySpanCursors(Operation *op) {
     return success();
 }
 
-// Fails with an error on `op` unless its cursors are legal and `cursorType`'s
-// family is one of `families`, the families this op is lowered for so far.
+/// Checks that the cursors of `op` are over legal pairs and that the family of `cursorType` is one of `families`,
+/// those the op is available for. `cursorType` must be a cursor type.
 static LogicalResult verifySpanOp(Operation *op, Type cursorType,
                                   std::initializer_list<SpanFamily> families) {
     if (failed(verifySpanCursors(op)))
@@ -1967,8 +2016,8 @@ static LogicalResult verifySpanOp(Operation *op, Type cursorType,
            << stringifySpanFamily(c.getFamily()) << " family yet (design_docs/span-fusion.md §3.3a)";
 }
 
-// The SSA type an element of `elem` is carried as: i64 for u8 and int, f64
-// for float, i32 for char, `!eco.value` for boxed.
+/// Returns whether `t` is the SSA type that carries an element of `elem`: `i64` for `u8`, `u16` and `int`, `f64` for
+/// `float`, `i32` for `char`, and `!eco.value` for `boxed`.
 static bool spanElemTypeMatches(SpanElem elem, Type t) {
     switch (elem) {
     case SpanElem::U8:
@@ -1981,8 +2030,7 @@ static bool spanElemTypeMatches(SpanElem elem, Type t) {
     }
 }
 
-// Fails with an error on `op` unless `valueType` is the SSA type of
-// `cursorType`'s element.
+/// Checks that `valueType` is the SSA type that carries an element of `cursorType`, which must be a cursor type.
 static LogicalResult verifySpanValue(Operation *op, Type cursorType, Type valueType) {
     auto elem = llvm::cast<SpanCursorType>(cursorType).getElem();
     if (spanElemTypeMatches(elem, valueType))
@@ -1992,19 +2040,18 @@ static LogicalResult verifySpanValue(Operation *op, Type cursorType, Type valueT
            << "; it must be i64 (u8, int), f64 (float), i32 (char) or !eco.value (boxed)";
 }
 
-// Returns whether `scalar` is wider than one byte, and so takes a byte order.
+/// Returns whether `scalar` is wider than one byte, and so needs a byte order.
 static bool spanScalarIsMultiByte(SpanScalar scalar) {
     return scalar != SpanScalar::I8;
 }
 
-// Returns whether `scalar` is a float, carried as f64.
+/// Returns whether `scalar` is a floating-point number, which is carried as `f64`.
 static bool spanScalarIsFloat(SpanScalar scalar) {
     return scalar == SpanScalar::F32 || scalar == SpanScalar::F64;
 }
 
-// Checks what read_scalar and write_scalar share: `endian` is present exactly
-// when the scalar is wider than one byte, and `valueType` is f64 for a float
-// scalar and i64 otherwise.
+/// Checks what `eco.span.read_scalar` and `eco.span.write_scalar` share: `endian` is present exactly when the scalar
+/// is wider than one byte, and `valueType` is `f64` for a floating-point scalar and `i64` for an integer.
 static LogicalResult verifySpanScalar(Operation *op, SpanScalar scalar,
                                       std::optional<SpanEndian> endian, Type valueType) {
     if (spanScalarIsMultiByte(scalar) != endian.has_value())
@@ -2020,46 +2067,61 @@ static LogicalResult verifySpanScalar(Operation *op, SpanScalar scalar,
     return success();
 }
 
+/// The family of Bytes objects.
 constexpr SpanFamily kBytes = SpanFamily::Bytes;
+/// The family of `JsArray` arrays, the flat arrays that an Elm `Array` is built from.
 constexpr SpanFamily kArray = SpanFamily::Array;
+/// The family of flat Strings and rope leaves.
 constexpr SpanFamily kString = SpanFamily::String;
+/// The family of chunk backings, the objects that hold the elements of chunked lists.
 constexpr SpanFamily kChunk = SpanFamily::Chunk;
 
+/// Checks that an `eco.span.alloc` makes a cursor over a legal pair. Every family is accepted.
 LogicalResult SpanAllocOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString, kChunk}); }
+/// Checks that an `eco.span.cursor` makes a cursor over a legal pair. Every family is accepted.
 LogicalResult SpanCursorOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString, kChunk}); }
+/// Checks that an `eco.span.length`, which has no cursor, names a family it is available for. All four are.
 LogicalResult SpanLengthOp::verify() {
     if (getFamily() == kBytes || getFamily() == kArray || getFamily() == kString || getFamily() == kChunk)
         return success();
     return emitOpError("is not available for the ")
            << stringifySpanFamily(getFamily()) << " family yet (design_docs/span-fusion.md §3.3a)";
 }
+/// Checks that an `eco.span.advance` moves a cursor over bytes, an array or a String.
 LogicalResult SpanAdvanceOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString}); }
+/// Checks that an `eco.span.require` tests a cursor over bytes, an array or a String.
 LogicalResult SpanRequireOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString}); }
+/// Checks that an `eco.span.read` is on bytes, an array or a String, and that its value has the type of an element.
 LogicalResult SpanReadOp::verify() {
     if (failed(verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString})))
         return failure();
     return verifySpanValue(*this, getCursor().getType(), getValue().getType());
 }
+/// Checks that an `eco.span.write` is on bytes, an array or a String, and that its value has the type of an element.
 LogicalResult SpanWriteOp::verify() {
     if (failed(verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString})))
         return failure();
     return verifySpanValue(*this, getCursor().getType(), getValue().getType());
 }
+/// Checks that an `eco.span.load` is on an array or a chunk backing, and that its value has the type of an element.
 LogicalResult SpanLoadOp::verify() {
     if (failed(verifySpanOp(*this, getCursor().getType(), {kArray, kChunk})))
         return failure();
     return verifySpanValue(*this, getCursor().getType(), getValue().getType());
 }
+/// Checks that an `eco.span.store` is on an array or a chunk backing, and that its value has the type of an element.
 LogicalResult SpanStoreOp::verify() {
     if (failed(verifySpanOp(*this, getCursor().getType(), {kArray, kChunk})))
         return failure();
     return verifySpanValue(*this, getCursor().getType(), getValue().getType());
 }
+/// Checks that an `eco.span.fill` is on an array, and that its value has the type of an element.
 LogicalResult SpanFillOp::verify() {
     if (failed(verifySpanOp(*this, getCursor().getType(), {kArray})))
         return failure();
     return verifySpanValue(*this, getCursor().getType(), getValue().getType());
 }
+/// Checks that an `eco.span.copy` is on bytes, an array or a String, and that both cursors have the same type.
 LogicalResult SpanCopyOp::verify() {
     if (failed(verifySpanOp(*this, getDstCursor().getType(), {kBytes, kArray, kString})))
         return failure();
@@ -2067,24 +2129,38 @@ LogicalResult SpanCopyOp::verify() {
         return emitOpError("copies between cursors of different families or elements");
     return success();
 }
+/// Checks that an `eco.span.extract` is on bytes, an array or a String.
 LogicalResult SpanExtractOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString}); }
+/// Checks that the cursor of an `eco.span.finish` is over a legal pair. Every family is accepted.
 LogicalResult SpanFinishOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kArray, kString, kChunk}); }
+/// Checks that an `eco.span.cursor_offsets` is on bytes or a String.
 LogicalResult SpanCursorOffsetsOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kString}); }
+/// Checks that an `eco.span.cursor_rebase` is on bytes or a String.
 LogicalResult SpanCursorRebaseOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kBytes, kString}); }
+/// Checks that an `eco.span.view` is on a String.
 LogicalResult SpanViewOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kString}); }
+/// Checks that an `eco.span.read_char` is on a String.
 LogicalResult SpanReadCharOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kString}); }
+/// Checks that an `eco.span.read_char_back` is on a String.
 LogicalResult SpanReadCharBackOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kString}); }
+/// Checks that an `eco.span.write_char` is on a String.
 LogicalResult SpanWriteCharOp::verify() { return verifySpanOp(*this, getCursor().getType(), {kString}); }
+/// Checks that the cursors of an `eco.string.utf8_encode` are over legal pairs, but not that they are `u8` cursors.
 LogicalResult StringUtf8EncodeOp::verify() { return verifySpanCursors(*this); }
+/// Checks that the cursors of an `eco.string.utf8_decode` are over legal pairs, but not that they are `u8` cursors.
 LogicalResult StringUtf8DecodeOp::verify() { return verifySpanCursors(*this); }
+/// Checks that the cursors of an `eco.bytes.encoder_write` are over legal pairs, but not that they are `u8` cursors.
 LogicalResult BytesEncoderWriteOp::verify() { return verifySpanCursors(*this); }
 
+/// Checks that an `eco.span.read_scalar` is on bytes, and has a byte order and a value type that fit its scalar.
 LogicalResult SpanReadScalarOp::verify() {
     if (failed(verifySpanOp(*this, getCursor().getType(), {kBytes})))
         return failure();
     return verifySpanScalar(*this, getScalar(), getEndian(), getValue().getType());
 }
 
+/// Checks that an `eco.span.write_scalar` is on bytes, writes a scalar wider than one byte, and has a byte order and
+/// a value type that fit it. A single byte is written by `eco.span.write`.
 LogicalResult SpanWriteScalarOp::verify() {
     if (failed(verifySpanOp(*this, getCursor().getType(), {kBytes})))
         return failure();
@@ -2093,19 +2169,23 @@ LogicalResult SpanWriteScalarOp::verify() {
     return verifySpanScalar(*this, getScalar(), getEndian(), getValue().getType());
 }
 
-// A load, length or cursor of a published (immutable) object has no memory
-// effect, so it CSEs and is erased when unused, as eco.array.get and
-// eco.array.length were (Pure); otherwise it reads memory.
+/// Appends the memory effects of an `eco.span.load` to `effects`: none when it is marked `published`, which says that
+/// the object can no longer change, and otherwise a read. MLIR may merge equal loads without effects and erase unused
+/// ones.
 void SpanLoadOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
     if (!getPublished())
         effects.emplace_back(MemoryEffects::Read::get());
 }
+/// Appends the memory effects of an `eco.span.length` to `effects`: none when it is marked `published`, and otherwise
+/// a read.
 void SpanLengthOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
     if (!getPublished())
         effects.emplace_back(MemoryEffects::Read::get());
 }
+/// Appends the memory effects of an `eco.span.cursor` to `effects`: none when it is marked `published`, and otherwise
+/// a read.
 void SpanCursorOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
     if (!getPublished())
@@ -2116,18 +2196,23 @@ void SpanCursorOp::getEffects(
 // Auto-generated Definitions
 //===----------------------------------------------------------------------===//
 
-// Include enum definitions.
+// The functions of the enumerations that `EcoDialect.h` declares.
 #include "eco/EcoEnums.cpp.inc"
 
 #define GET_OP_CLASSES
 #include "eco/EcoOps.cpp.inc"
 
 //===----------------------------------------------------------------------===//
-// List templates (plans/eco-span-05-list.md)
+// The callback ops of lists
 //===----------------------------------------------------------------------===//
+//
+// These are like the callback ops of arrays and Strings, for the functions of `List`.
 
-// Checks a List template op with a callback: every in-kind and the result kind are slot kinds (0..3), there
-// is one in-kind per list input (`nInputs`), and captures appear only with a callee.
+/// Checks what the list callback ops share: `inKinds` has `nInputs` entries, it and `resultKind` hold slot kinds, and
+/// there are captures only with a callee.
+///
+/// `nInputs` is the number of input lists, except for `eco.list.sort_with`, which has one list and gives the kinds of
+/// its comparator's two parameters. The types of the accumulator and the result are not compared with `resultKind`.
 static LogicalResult verifyListCallback(Operation *op, ArrayRef<int64_t> inKinds, int64_t resultKind,
                                         size_t nInputs, bool hasCallee, size_t nCaptures) {
     if (inKinds.size() != nInputs)
@@ -2142,6 +2227,8 @@ static LogicalResult verifyListCallback(Operation *op, ArrayRef<int64_t> inKinds
     return success();
 }
 
+/// Defines `OpT::verify`, which checks the op as `verifyListCallback` describes, with `N` entries expected in
+/// `in_kinds`.
 #define ECO_LIST_CALLBACK_VERIFY(OpT, N)                                                                      \
     LogicalResult OpT::verify() {                                                                             \
         return verifyListCallback(*this, getInKinds(), getResultKind(), N, getCallee().has_value(),           \
@@ -2161,8 +2248,11 @@ ECO_LIST_CALLBACK_VERIFY(ListAllOp, 1)
 ECO_LIST_CALLBACK_VERIFY(ListSortWithOp, 2)
 #undef ECO_LIST_CALLBACK_VERIFY
 
-// Checks an eco.list.filter_map: as the other callback ops, and each region takes one !eco.value (f's result)
-// and ends in eco.list.unwrap_yield: of an i1 (is_just), and of a value of slot kind `result_kind` (payload).
+/// Checks an `eco.list.filter_map`: what `verifyListCallback` checks for one input list, and its two regions.
+///
+/// Each region must take one `!eco.value`, the callback's result, and end in an `eco.list.unwrap_yield`. `is_just`
+/// must yield an `i1`. `payload` must yield a value whose slot kind is `result_kind`, where any type that is not
+/// `i64`, `f64` or `i32` counts as boxed.
 LogicalResult ListFilterMapOp::verify() {
     if (failed(verifyListCallback(*this, getInKinds(), getResultKind(), 1, getCallee().has_value(),
                                   getCaptures().size())))
@@ -2191,10 +2281,14 @@ LogicalResult ListFilterMapOp::verify() {
 
 
 //===----------------------------------------------------------------------===//
-// Type descriptors (CGEN_114) and the ops that name them
+// Type descriptors and the ops that name them
 //===----------------------------------------------------------------------===//
+//
+// An `eco.type_desc` describes one Elm type of the program. It refers to other types by the symbols of their
+// descriptors.
 
-// Checks that `sym` names an `eco.type_desc`, reporting `what` on `op` if it does not.
+/// Checks that `sym` names an `eco.type_desc`. If it does not, reports an error on `op` in which `what` names the
+/// reference. A null `sym` passes.
 static LogicalResult verifyTypeDescRef(Operation *op, FlatSymbolRefAttr sym, SymbolTableCollection &symbolTable,
                                        StringRef what) {
     if (!sym) return success();
@@ -2205,7 +2299,8 @@ static LogicalResult verifyTypeDescRef(Operation *op, FlatSymbolRefAttr sym, Sym
     return success();
 }
 
-// `verifyTypeDescRef` on every element of `syms`, an array of symbol references.
+/// Checks each element of `syms` as `verifyTypeDescRef` does. A null `syms` passes, and so does an element that is
+/// not a flat symbol reference, which the attribute's declared type must exclude.
 static LogicalResult verifyTypeDescRefs(Operation *op, ArrayAttr syms, SymbolTableCollection &symbolTable,
                                         StringRef what) {
     if (!syms) return success();
@@ -2214,7 +2309,8 @@ static LogicalResult verifyTypeDescRefs(Operation *op, ArrayAttr syms, SymbolTab
     return success();
 }
 
-// The symbol name of the descriptor of key (`a`, `b`): `__eco_type_<13 hex of a>_<13 hex of b>`.
+/// Returns the symbol name of the descriptor whose key is (`a`, `b`): `__eco_type_`, then each number as at least 13
+/// lowercase hex digits, joined by `_`.
 static std::string typeDescSymbol(uint64_t a, uint64_t b) {
     char buf[64];
     std::snprintf(buf, sizeof buf, "__eco_type_%013llx_%013llx", static_cast<unsigned long long>(a),
@@ -2222,7 +2318,8 @@ static std::string typeDescSymbol(uint64_t a, uint64_t b) {
     return buf;
 }
 
-// Checks a `[[name, @type], ...]` list (a record's fields, a constructor's fields); `what` names it.
+/// Checks that `list` is an array of `[name, @type]` pairs, the form of a record's or a constructor's fields. `what`
+/// names the list in diagnostics. That the symbols name descriptors is not checked here.
 static LogicalResult verifyNamedFields(Operation *op, Attribute list, StringRef what) {
     auto arr = dyn_cast<ArrayAttr>(list);
     if (!arr) return op->emitOpError(what) << " must be an array";
@@ -2234,8 +2331,22 @@ static LogicalResult verifyNamedFields(Operation *op, Attribute list, StringRef 
     return success();
 }
 
-// Checks an `eco.type_desc`: its name is its key's, and it has exactly the attributes its kind takes, each
-// well formed. That its symbols name descriptors is checked in `verifySymbolUses`.
+/// Checks an `eco.type_desc`: its key is two numbers below 2^52, its symbol is the one made from the key, and its
+/// kind, builtin number and flags are known ones. It must have each attribute that its kind needs and none that its
+/// kind does not use. Only `type_name` and `type_args` are optional where they are allowed. That its symbols name
+/// descriptors is checked in `verifySymbolUses`.
+///
+/// The contents of some of these attributes are checked too:
+///
+/// - `prim` is at most 5, `constraint` at most 1 and `null_word` at most 2047;
+/// - `elems` has at least two entries, and `args` at least one;
+/// - `fields` is an array of `[name, @type]` pairs, and `name_order` is a permutation of its indices;
+/// - each entry of `ctors` is `[tag, name, bare, fields]`, with `fields` as above. The tags are 32-bit values in
+///   strictly ascending order. `bare` is 0 or 1, and 1 only in a Tagged type, on a constructor of one field. A Wrapper
+///   has exactly one constructor, of exactly one field.
+///
+/// The kinds are the values of `EcoTypeKind`: 0 Primitive, 1 List, 2 Tuple, 3 Record, 4 Custom, 5 Function, 6
+/// Polymorphic, 7 Wrapper, 8 Nullable, 9 Tagged.
 LogicalResult TypeDescOp::verify() {
     ArrayRef<int64_t> key = getKey();
     if (key.size() != 2) return emitOpError("key must have two lanes");
@@ -2340,7 +2451,7 @@ LogicalResult TypeDescOp::verify() {
     return success();
 }
 
-// Checks that every type the descriptor refers to is an `eco.type_desc`.
+/// Checks that every type the descriptor refers to is an `eco.type_desc`.
 LogicalResult TypeDescOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
     Operation *op = *this;
     if (failed(verifyTypeDescRefs(op, getTypeArgsAttr(), symbolTable, "type_args")) ||
@@ -2363,12 +2474,13 @@ LogicalResult TypeDescOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
     return success();
 }
 
-// Checks that `desc` names an `eco.type_desc`.
+/// Checks that `desc` names an `eco.type_desc`.
 LogicalResult TypeIdOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
     return verifyTypeDescRef(*this, getDescAttr(), symbolTable, "desc");
 }
 
-// Checks an `eco.dbg`: at most one of `arg_type_ids` and `arg_types`, and `arg_types` has one entry per operand.
+/// Checks an `eco.dbg`: it gives its operands' types by at most one of `arg_type_ids` and `arg_types`, and
+/// `arg_types` has one entry per operand. The length of `arg_type_ids` is not checked.
 LogicalResult DbgOp::verify() {
     if (getArgTypeIdsAttr() && getArgTypesAttr())
         return emitOpError("carries both arg_type_ids and arg_types");
@@ -2377,12 +2489,12 @@ LogicalResult DbgOp::verify() {
     return success();
 }
 
-// Checks that every `arg_types` entry names an `eco.type_desc` (CGEN_036).
+/// Checks that each entry of `arg_types` names an `eco.type_desc`.
 LogicalResult DbgOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
     return verifyTypeDescRefs(*this, getArgTypesAttr(), symbolTable, "arg_types entry");
 }
 
-// Checks that a discardable `type`, when present, is a symbol naming an `eco.type_desc` (JVM_EQ_002).
+/// Checks that the discardable attribute `type`, when present, is a symbol that names an `eco.type_desc`.
 LogicalResult ValueEqOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
     Attribute a = (*this)->getDiscardableAttr("type");
     if (!a) return success();
@@ -2391,8 +2503,8 @@ LogicalResult ValueEqOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
     return verifyTypeDescRef(*this, sym, symbolTable, "type");
 }
 
-// Checks that the module does not also hold `eco.type_desc` ops (CGEN_035): the backends take one form or the
-// other, never both.
+/// Checks that the module does not also hold `eco.type_desc` ops. A module describes its types either by one table or
+/// by descriptors, never by both.
 LogicalResult TypeTableOp::verify() {
     auto module = (*this)->getParentOfType<ModuleOp>();
     if (module && !module.getOps<TypeDescOp>().empty())

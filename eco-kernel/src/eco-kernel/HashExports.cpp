@@ -22,7 +22,7 @@ HPtr Eco_Kernel_Hash_bytes128(HPtr bytes) {
     ECO_KERNEL_GUARD(
         char out[32];
         {
-            // The view is read before the String is allocated, so no collection moves it.
+            // Allocating the String may run a collection, which can make `v` stale, so `v` is used up first.
             auto v = Elm::alloc::byteBufferView(
                 Elm::alloc::resolveBytesOrNull(Export::decode(bytes.toBits())));
             Hash::bytes128Hex(v.data, v.length, out);

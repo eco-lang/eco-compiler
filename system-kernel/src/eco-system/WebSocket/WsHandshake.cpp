@@ -19,21 +19,21 @@
 #else
 #include <windows.h>
 #include <bcrypt.h>
-#pragma comment(lib, "bcrypt")   // wsRandomBytes; also honoured by clang/lld on COFF
+#pragma comment(lib, "bcrypt")   // for `BCryptGenRandom`; clang with lld honours it too
 #endif
 
 namespace Eco::System {
 
 namespace {
 
-// The GUID RFC 6455 appends to a key before hashing it for the accept value.
+/// The GUID that the WebSocket protocol appends to a key before hashing it for the accept value.
 [[maybe_unused]] constexpr const char* kGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-// Returns the shared reactor.
+/// Returns the shared reactor.
 IoReactor& reactor() { return IoReactor::instance(); }
 
 #ifndef _WIN32
-// Returns the `n` bytes at `data` in standard base64, padded.
+/// Returns the `n` bytes at `data` in standard base64, padded. `n` must fit an `int`.
 std::string base64(const unsigned char* data, size_t n) {
     std::string out(4 * ((n + 2) / 3) + 1, '\0');
     int len = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(out.data()), data,
@@ -43,14 +43,14 @@ std::string base64(const unsigned char* data, size_t n) {
 }
 #endif
 
-// Returns whether `c` may appear in an RFC 9110 token.
+/// Returns whether `c` may appear in an HTTP token: an ASCII letter, a digit or one of the characters listed below.
 bool isTokenChar(unsigned char c) {
     if (c >= '0' && c <= '9') return true;
     if ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') return true;
     return std::strchr("!#$%&'*+-.^_`|~", c) != nullptr && c != 0;
 }
 
-// Returns whether `s` is a non-empty RFC 9110 token.
+/// Returns whether `s` is an HTTP token, which has at least one character.
 bool isToken(std::string_view s) {
     if (s.empty()) return false;
     for (unsigned char c : s) {
@@ -59,14 +59,15 @@ bool isToken(std::string_view s) {
     return true;
 }
 
-// Returns `s` without leading and trailing spaces and tabs.
+/// Returns `s` without leading and trailing spaces and tabs. The view points into the same characters.
 std::string_view trimOws(std::string_view s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
     return s;
 }
 
-// Returns the lines of `head` up to its first blank line, each without its CR LF or LF. The views point into `head`.
+/// Returns the lines of `head` before its first blank line, or all of them if it has none, each without its CR LF or
+/// LF. The views point into the characters of `head`, and none is empty.
 std::vector<std::string_view> headLines(std::string_view head) {
     std::vector<std::string_view> lines;
     size_t at = 0;
@@ -82,7 +83,8 @@ std::vector<std::string_view> headLines(std::string_view head) {
     return lines;
 }
 
-// Reads `v` as `HTTP/d.d` with single digits, and on success writes "d.d" to `out`.
+/// Reads `v` as `HTTP/d.d` with single digits, and returns whether it is that. On success writes "d.d" to `out`, which
+/// is otherwise left alone.
 bool parseVersion(std::string_view v, std::string& out) {
     if (v.size() != 8 || v.substr(0, 5) != "HTTP/" || v[6] != '.') return false;
     if (v[5] < '0' || v[5] > '9' || v[7] < '0' || v[7] > '9') return false;
@@ -90,8 +92,9 @@ bool parseVersion(std::string_view v, std::string& out) {
     return true;
 }
 
-// Appends the header fields in `lines`, skipping the first (the request or status line), to `out`, and returns
-// whether all were valid, with the reason in `err` if not. Fields before the invalid one are already appended.
+/// Appends the header fields in `lines`, skipping the first (the request or status line), to `out`, and returns whether
+/// all were valid. If one is not, writes the reason to `err` and stops, with the fields before it already appended. No
+/// line may be empty.
 bool parseFields(const std::vector<std::string_view>& lines, HeaderList& out, std::string& err) {
     for (size_t i = 1; i < lines.size(); ++i) {
         std::string_view line = lines[i];
@@ -121,7 +124,7 @@ bool parseFields(const std::vector<std::string_view>& lines, HeaderList& out, st
     return true;
 }
 
-// Returns `s` with ASCII capitals made lower case.
+/// Returns `s` with ASCII capitals made lower case.
 std::string lowerAscii(std::string s) {
     for (char& c : s) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
@@ -129,8 +132,9 @@ std::string lowerAscii(std::string s) {
     return s;
 }
 
-// Appends each valid header in `headers` to `out` as a CR LF terminated line. With `skipFraming`, also leaves out
-// `Content-Length`, `Transfer-Encoding` and `Connection`, so the caller can write its own.
+/// Appends each header in `headers` that passes `httpHeaderValid` to `out`, as a line ending in CR LF. With
+/// `skipFraming`, also leaves out `Content-Length`, `Transfer-Encoding` and `Connection`, so that the caller can write
+/// its own.
 void appendHeaders(std::string& out, const HeaderList& headers, bool skipFraming) {
     for (const auto& [name, value] : headers) {
         if (!httpHeaderValid(name, value)) continue;
@@ -145,8 +149,8 @@ void appendHeaders(std::string& out, const HeaderList& headers, bool skipFraming
     }
 }
 
-// Returns the error code in a `ConnProtocol::onError` reason: the part after the first space ("read ECONNRESET"
-// gives "ECONNRESET"), or the whole reason if it has no space.
+/// Returns the error code in a `ConnProtocol::onError` reason: the part after the first space ("read ECONNRESET" gives
+/// "ECONNRESET"), or the whole reason if it has no space.
 std::string codeOfReason(const std::string& reason) {
     size_t sp = reason.find(' ');
     return sp == std::string::npos ? reason : reason.substr(sp + 1);
@@ -169,7 +173,6 @@ std::string wsAcceptFor(const std::string& key) {
 }
 
 void wsRandomBytes(unsigned char* out, size_t n) {
-    // Callers ask for at most a few KiB at a time, so `n` fits the int / ULONG of the system calls.
 #ifndef _WIN32
     if (RAND_bytes(out, static_cast<int>(n)) == 1) return;
     const char* source = "RAND_bytes";
@@ -177,9 +180,9 @@ void wsRandomBytes(unsigned char* out, size_t n) {
     if (BCryptGenRandom(nullptr, out, static_cast<ULONG>(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0) return;
     const char* source = "BCryptGenRandom";
 #endif
-    // A broken system RNG is a fault of the environment, and masking keys and handshake keys must not silently come
-    // from anything weaker. The callers run on the reactor thread, inside write paths, where nothing could catch an
-    // exception, so this is fatal, as in OpenSSL's own policy.
+    // Masking keys and handshake keys must not silently come from anything weaker. An exception would not do either:
+    // masking keys are drawn on the reactor thread, in the middle of a write, and the reactor prints an exception and
+    // carries on, which would leave that write half done.
     std::fprintf(stderr, "eco: fatal: WebSocket: the system random number generator (%s) failed\n", source);
     std::fflush(stderr);
     std::abort();
@@ -328,11 +331,14 @@ const char* httpStatusReason(int status) {
 
 namespace {
 
-// The HTTP/1.1 half of a dial: writes the request and reads the response head under the dial's deadline, then
-// reports to the job and parks the connection. It reports at most one result.
+/// The protocol of a dial's HTTP/1.1 exchange, installed on the open connection.
+///
+/// It writes the request and reads the response head under the dial's deadline, and then reports the head to the job
+/// and parks the connection in a `HoldProtocol`. A failure is reported to the job, and aborts the connection. It
+/// reports at most one result.
 class DialProtocol final : public ConnProtocol {
 public:
-    // Creates the protocol for `job`, which it keeps alive.
+    /// Creates the protocol for `job`, which must not be null.
     explicit DialProtocol(std::shared_ptr<DialJob> job) : job_(std::move(job)) {}
 
     void onOpen(Conn& c) override {
@@ -364,7 +370,9 @@ public:
         buf_.clear();
         job_->headDone(c, std::move(head));
         if (c.phase() == Conn::Phase::Open) {
-            c.setProtocol(std::make_unique<HoldProtocol>(), std::move(leftover));   // retires us
+            // Parking after the report is safe: the eco thread uses the connection only through reactor commands, and
+            // none runs before this callback returns.
+            c.setProtocol(std::make_unique<HoldProtocol>(), std::move(leftover));
         }
     }
 
@@ -390,7 +398,7 @@ public:
     bool wantsRead() const override { return !done_; }
 
 private:
-    // Reports the failure to the job and aborts `c`, unless a result was reported already.
+    /// Reports the failure to the job and aborts `c`, unless a result was reported already.
     void fail(Conn& c, const std::string& code, const std::string& message) {
         if (done_) return;
         done_ = true;
@@ -399,8 +407,8 @@ private:
     }
 
     std::shared_ptr<DialJob> job_;
-    std::string buf_;
-    bool done_ = false;
+    std::string buf_;     ///< The input so far, until a whole head is in it.
+    bool done_ = false;   ///< A result was reported; nothing is read or reported after it.
 };
 
 } // namespace
@@ -416,7 +424,7 @@ void DialJob::start() { tryNext(); }
 
 bool DialJob::cancel() {
     int expected = 0;
-    if (!resolved.compare_exchange_strong(expected, 2)) return false;   // result already posted
+    if (!resolved.compare_exchange_strong(expected, 2)) return false;   // resolved already
     auto self = shared_from_this();
     reactor().submit([self] {
         std::shared_ptr<Conn> c = std::move(self->current_);
@@ -439,7 +447,7 @@ void DialJob::tryNext() {
     if (spec_.deadlineMs > 0) {
         remaining = spec_.deadlineMs - reactor().nowMs();
         if (remaining <= 0) {
-            ++next_;
+            ++next_;   // so that `target` names the address that is not tried
             failed("ETIMEDOUT", "connect ETIMEDOUT " + target());
             return;
         }
@@ -472,8 +480,8 @@ void DialJob::onConnect(Conn& c, bool ok, const std::string& code, const std::st
         return;
     }
     if (spec_.http2) {
-        // When the server did not choose h2, or `makeHttp2ClientProtocol` returns null, the HTTP/1.1 Upgrade is
-        // made on this same connection.
+        // When the server did not choose h2, or `makeHttp2ClientProtocol` returns null, the HTTP/1.1 exchange is made
+        // on this same connection.
         const TlsInfo* ti = c.tlsInfo();
         if (ti && ti->alpn == "h2") {
             if (auto h2 = makeHttp2ClientProtocol(shared_from_this())) {
@@ -488,7 +496,7 @@ void DialJob::onConnect(Conn& c, bool ok, const std::string& code, const std::st
 void DialJob::h2HeadDone(Conn& c, int status, HeaderList headers) {
     current_.reset();
     int expected = 0;
-    if (!resolved.compare_exchange_strong(expected, 1)) {   // killed: nobody waits
+    if (!resolved.compare_exchange_strong(expected, 1)) {   // cancelled: nobody waits
         c.abort(false);
         return;
     }
@@ -515,7 +523,7 @@ void DialJob::redialHttp1() {
 void DialJob::headDone(Conn& c, HttpHead head) {
     current_.reset();
     int expected = 0;
-    if (!resolved.compare_exchange_strong(expected, 1)) {   // killed: nobody waits
+    if (!resolved.compare_exchange_strong(expected, 1)) {   // cancelled: nobody waits
         c.abort(false);
         return;
     }
@@ -525,7 +533,7 @@ void DialJob::headDone(Conn& c, HttpHead head) {
     ev.token = spec_.token;
     ev.conn = std::static_pointer_cast<Conn>(c.shared_from_this());
     ev.status = head.status;
-    ev.isH2 = false;   // HTTP/1.1 (h2: h2HeadDone)
+    ev.isH2 = false;
     ev.headers = std::move(head.headers);
     ev.isTls = spec_.isTls;
     postWsEvent(std::move(ev));
@@ -593,7 +601,8 @@ void UpgradeReadProtocol::onData(Conn& c, std::string_view bytes) {
     ev.remote = se.remote;
     ev.isTls = se.hasTls;
     postWsEvent(std::move(ev));
-    c.setProtocol(std::make_unique<HoldProtocol>(), std::move(leftover));   // retires us
+    // Parking after the post is safe for the reason given in `DialProtocol::onData`.
+    c.setProtocol(std::make_unique<HoldProtocol>(), std::move(leftover));
 }
 
 void UpgradeReadProtocol::onEof(Conn& c) {

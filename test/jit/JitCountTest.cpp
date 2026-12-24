@@ -1,12 +1,52 @@
-// Unit entry counters and the counting hot detector (plans/eco-run-tiering-06x5-counting-detector.md,
-// CGEN_108): JitCount/*. An experiment beside the sampler: no shipped host selects it. The cases
-// cover the counting form of a tier-0 request (the object, its key and its refusals), the counter
-// page, the count source, and the engine end to end (exact counts, a tier-up by count, the rule
-// that a unit names only its own counter). Every case that loads a program runs in a forked child,
-// since an engine reserves process-wide state.
+// Tiered `eco-run` finds the units worth compiling again by counting. The first, quick code of a unit (tier 0) adds 1
+// to an 8-byte word of memory each time one of the unit's functions is entered, and in one form also each time a loop
+// goes round, and a monitor thread compares the words with a threshold. A wrong count would tier the wrong units, and
+// a counter that leaked into other code would change objects that are cached and shared. A program can still
+// compute the right result with either fault, so a test of results alone could miss them.
 //
-// No case asserts how long anything took: a wait is for a state and is bounded by an amount of
-// work (a number of calls).
+// A unit is a group of functions that the JIT lowers and links together. Tier 1 is the second, better code of a unit.
+// `EcoTiering.h` describes the detectors, `EcoUnitCounters.h` the words and the sources that read them.
+//
+// The programs are small LLVM-dialect modules in this file: `kFixture`, whose functions are entered a known number of
+// times, `kPairFixture`, a unit of three functions, and `kTierUpProgram`, which calls a function until its tier-1 code
+// runs. `testGcReportUnchanged` also reads three modules from the repository. `countOptions` gives the settings most
+// loads start from. A threshold of `kNever` is one that no unit reaches. `FakeSampleSource` stands in for the sampler
+// where no signal is wanted.
+//
+// An engine reserves state of the whole process, so every case that loads a program does so in a forked child. The
+// four cases that load none (`CounterPage`, `CountSourcePoll`, `EitherSourcePoll` and `EitherSampleCannotStart`) run in
+// the test process and start no thread.
+//
+// What the tests establish:
+//
+// - `ObjectHasCounter`: a counted object leaves one more symbol undefined than an uncounted one, its unit's counter,
+//   and the words hold the exact number of entries, also for a unit of several functions.
+// - `UncountedObjectUnchanged`: without counting, objects name no counter, the cache key has no line for it, and
+//   lowering twice gives the same bytes.
+// - `GcReportUnchanged`: counting does not change what an object reports about functions that never collect garbage.
+// - `RefusedRequests`: a request for a tier-1 object or for the data unit is refused if it asks for counting.
+// - `CounterPage`: the layout of the words, their pages' protection across links, and the failure in a small slab.
+// - `CountSourcePoll`: which units `CountSource::poll` reports, and what the source logs.
+// - `EngineCounts`: the exact counts in the unit log of a whole run, which uses no signal.
+// - `NoCountersWhenSample`: a run that only samples has no counters, and links the same objects as one without tiering.
+// - `ForeignCounterRefused` and `HotObjectWithCounterRefused`: the engine refuses a tier-0 object that names a counter
+//   other than its unit's own, and a tier-1 object that names its unit's.
+// - `TierUpByCount`: a unit found hot by its count gets tier-1 code while the program runs, with both linkers.
+// - `DrainTakesFinalCount`: counts reached just before the program ends are still acted on.
+// - `LoopCounter`: loop iterations count under `CountLoops` and not under `Count`.
+// - `EitherSourcePoll` and `EitherSampleCannotStart`: how `EitherSource` joins a sampling and a counting source.
+// - `EngineBoth`, `BothSamplerCannotStart`, `BothDrainTakesFinalCount` and `TierUpByEither`: the engine with a
+//   detector that both samples and counts.
+//
+// No case compares how long two things took. The tier-up cases are bounded by a number of calls, and the cases that
+// drain, which means waiting at the exit for the queued tier-1 work, allow 120 s for it. Some cases do rely on a very
+// short program ending before the monitor scans or before a unit reaches tier 1: see `testDrainTakesFinalCount` and
+// `testLoopCounter`.
+//
+// Among what is not tested in this file: a `naked` function, a unit too large to tier, the lower threshold that
+// `CountSource::setLowBar` gives, and counting together with loop swapping or call-target profiling.
+//
+// Tiering exists only on Linux x86-64. Elsewhere no case is registered.
 
 #include "JitTests.hpp"
 
@@ -47,7 +87,10 @@
 
 namespace {
 
-// Fails the child's scenario (which returns its exit status) with the condition's text.
+/// Makes the enclosing function return 1, after printing the condition and its line on stderr, if `cond` is false.
+///
+/// It is for functions that return `int`, where 0 means success: the scenarios of `inChild` and their helpers. It is a
+/// macro because it returns from the function it is used in. A lambda with it returns from the lambda only.
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
         if (!(cond)) {                                                                         \
@@ -56,7 +99,7 @@ namespace {
         }                                                                                      \
     } while (0)
 
-#if defined(__linux__) && defined(__x86_64__)   // tiering, and so counting, is Linux x86-64 only
+#if defined(__linux__) && defined(__x86_64__)   // tiering, and so counting, works only there
 
 using namespace std::chrono_literals;
 using eco::UnitCounting;
@@ -75,17 +118,24 @@ using eco::jit::TierDetect;
 using eco::jit::TierPolicy;
 using eco::jit::TierState;
 
+/// Runs `scenario` in a forked child, and fails the test unless the child exits with 0, which is `scenario`'s result.
+///
+/// The failure message has what the child wrote to stderr. If the child succeeds, that text is dropped.
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
 }
 
-// The fixture. With one function per unit (ECO_JIT_UNIT_MAX_OPS=0): `leaf` is entered 1,000 times,
-// `spin` 5 times and its loop latch runs 100 times per call, `even` and `odd` call each other
-// (`even` is entered 6 times and `odd` 5), `vsum` has a vector parameter (its unit is
-// pinned, so it never counts) and main is entered once. main returns 1000 + 5 * 4950 + 1 + 42.
+/// What `main` of `kFixture` returns: the 1,000 calls of `leaf`, five sums of 0 to 99 from `spin`, 1 from `even` and 42
+/// from `vsum`.
 constexpr int64_t kFixtureResult = 1000 + 5 * 4950 + 1 + 42;
+/// A program whose functions are entered a known number of times in one run of `main`.
+///
+/// `leaf` is entered 1,000 times. `spin` is entered 5 times, and each call goes round its loop 100 times. `even` and
+/// `odd` call each other, and are entered 6 and 5 times. `vsum` has a vector parameter, so its unit is pinned: it
+/// cannot be compiled on a first call, never tiers and never counts. `main` is entered once, and has loops of 1,000 and
+/// 5 iterations. The counts are per function only if each is a unit of its own, as `countOptions` arranges.
 const char *kFixture = R"mlir(
 module {
   llvm.func @leaf(%x: i64) -> i64 {
@@ -173,8 +223,8 @@ module {
 }
 )mlir";
 
-// A unit of three bodies under the default unit size: main calls `a` three times on every path
-// and `a` calls `b`, so the plan puts all three in main's unit, entered 1 + 3 + 3 times.
+/// A program that is one unit of three functions under the default unit size: `main` calls `a` three times, and `a`
+/// calls `b`. The unit is entered 1 + 3 + 3 times, and `main` returns 3.
 const char *kPairFixture = R"mlir(
 module {
   llvm.func @b(%x: i64) -> i64 {
@@ -196,8 +246,12 @@ module {
 }
 )mlir";
 
-// The program of TierUpByCount: main calls `f` until `f`'s probe was called from a tier-1 body
-// (the probe sets @stop) or 3 x 10^8 calls passed, and returns the number of calls.
+/// A program that runs until tier-1 code of its function `f` runs. `main` calls `f` in a loop, and returns the number
+/// of calls.
+///
+/// The loop ends when `@stop` is not 0, or after 3 x 10^8 calls. Each call of `f` calls the function whose address is
+/// in `@probe_ptr`. The test must store that address before `main` runs, and the probe sets `@stop` (see
+/// `ecoCountTestProbe`).
 const char *kTierUpProgram = R"mlir(
 module {
   llvm.mlir.global external @stop(0 : i64) : i64
@@ -233,12 +287,18 @@ module {
 }
 )mlir";
 
-// The largest threshold: nothing ever reaches it, so counted tier-0 code runs for the whole
-// program and nothing tiers.
+/// The largest counting threshold a load accepts. No program here reaches it, so no unit is found hot by its
+/// count.
 constexpr uint64_t kNever = eco::jit::kTierHotCallsMax;
 
-// Tiering on at -O0 with detector `detect`, one function per unit, no speculation, the
-// environment's tiering variables cleared.
+/// Returns options for a load at level 0 that tiers, with the detector `detect` and the counting threshold `hotCalls`,
+/// where 0 stands for the default threshold. Speculation, which lowers units on spare compile threads before anything
+/// calls them, is off.
+///
+/// It changes the environment of the process, so it is called only in a forked child. `ECO_JIT_UNIT_MAX_OPS=0` makes
+/// each function a unit of its own, which a caller can undo by unsetting it before the load. `ECO_RUN_TIER`,
+/// `ECO_RUN_TIER_HOT_MS`, `ECO_CALL_CENSUS` and `ECO_RUN_UNIT_LOG` are removed. `ECO_JIT_EAGER` is not, and a value of
+/// 1 would turn tiering off.
 LoadOptions countOptions(TierDetect detect, uint64_t hotCalls) {
     setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
     for (const char *v : {"ECO_RUN_TIER", "ECO_RUN_TIER_HOT_MS", "ECO_CALL_CENSUS", "ECO_RUN_UNIT_LOG"})
@@ -253,10 +313,13 @@ LoadOptions countOptions(TierDetect detect, uint64_t hotCalls) {
     return o;
 }
 
+/// Loads the MLIR module in `text` with the options `o`, up to the point where its `main` can be entered.
 llvm::Expected<eco::jit::LinkedProgram> load(const std::string &text, const LoadOptions &o) {
     return eco::jit::loadProgram(llvm::MemoryBuffer::getMemBufferCopy(text, "count"), o);
 }
 
+/// Declares `p` as the program loaded from `text` with the options `o`. If the load fails, prints the error on stderr
+/// and makes the enclosing function return 1. It expands to several statements.
 #define LOAD_OR_FAIL(p, text, o)                                                       \
     auto p = load(text, o);                                                            \
     if (!p) {                                                                          \
@@ -264,10 +327,13 @@ llvm::Expected<eco::jit::LinkedProgram> load(const std::string &text, const Load
         return 1;                                                                      \
     }
 
+/// Returns the number of the unit that holds the function `name`. The function must exist: for an unknown name the
+/// result is the unit of the plan's first function. The engine calls the program's `main` `eco_main`.
 uint32_t unitOf(const LazyEngine &e, const std::string &name) {
     return e.plan().index.functions[e.plan().index.byName.lookup(name)].unit;
 }
 
+/// Returns the contents of the file at `path`, or an empty string if it cannot be opened.
 std::string readFile(const std::string &path) {
     std::ifstream in(path, std::ios::binary);
     std::stringstream ss;
@@ -275,6 +341,8 @@ std::string readFile(const std::string &path) {
     return ss.str();
 }
 
+/// Returns the parts of `s` between the characters `c`, empty ones included. The result has at least one part, so its
+/// first element always exists.
 std::vector<std::string> splitOn(const std::string &s, char c) {
     std::vector<std::string> out;
     std::string cur;
@@ -290,12 +358,15 @@ std::vector<std::string> splitOn(const std::string &s, char c) {
     return out;
 }
 
+/// Makes a new directory under `/tmp` and returns a prefix in it for the files of a unit log, or an empty string if
+/// that fails. Nothing removes the directory.
 std::string unitLogPrefix() {
     char dir[] = "/tmp/eco-count-XXXXXX";
     return mkdtemp(dir) ? std::string(dir) + "/u" : std::string();
 }
 
-// The symbol names of `object`: those it defines and those it leaves undefined.
+/// Adds the names of the symbols of `object` to `defined` or `undefined`, whichever applies. Symbols without a name are
+/// left out. Returns false if the object cannot be read, and the sets may then hold some of the names.
 bool symbolsOf(llvm::MemoryBufferRef object, std::set<std::string> &defined,
                std::set<std::string> &undefined) {
     auto obj = llvm::object::ObjectFile::createObjectFile(object);
@@ -317,7 +388,8 @@ bool symbolsOf(llvm::MemoryBufferRef object, std::set<std::string> &defined,
     return true;
 }
 
-// Lowers unit `u` of `e` with the engine's own request changed to `counting`.
+/// Lowers unit `u` of `e` at tier 0, by the engine's own request for it but with the counting form `counting`. Nothing
+/// is linked.
 llvm::Expected<eco::LoweredUnit> lowerWith(LazyEngine &e, uint32_t u, UnitCounting counting) {
     auto m = e.buildUnitModule(u);
     if (!m) return m.takeError();
@@ -326,18 +398,30 @@ llvm::Expected<eco::LoweredUnit> lowerWith(LazyEngine &e, uint32_t u, UnitCounti
     return eco::lowerUnitModule(**m, r);
 }
 
+/// Returns the lines that `r` contributes to the key under which the unit's object is cached.
 std::string keyLines(const eco::UnitRequest &r) {
     std::string out;
     eco::jit::appendUnitRequestKey(r, out);
     return out;
 }
 
+/// Returns whether two reports agree on the functions defined, on those marked as never collecting garbage, and on the
+/// functions declared to be so.
 bool sameReport(const eco::GcLeafPartitionReport &a, const eco::GcLeafPartitionReport &b) {
     return a.allDefs == b.allDefs && a.stampedDefs == b.stampedDefs && a.leafDecls == b.leafDecls;
 }
 
-// ObjectHasCounter: a counted object leaves exactly one more symbol undefined than the uncounted
-// one, its unit's counter; and linked into an engine the word reads the exact number of entries.
+/// Checks the symbols of counted objects, and the counts after a run.
+///
+/// For the units of `leaf`, `even` and `spin`, the engine's request counts entries. The counted object defines the same
+/// symbols as the uncounted one and leaves the same ones undefined, and one more: the counter named after the unit's
+/// head, its first function. `externalNames` has that name once, and the uncounted unit's has it not at all.
+///
+/// The words of the three are 0 before `main`. After it they hold the exact number of entries, as do those of `odd` and
+/// `main`, and after a second run those of the three hold twice that. The pinned `vsum` is not counted. Nothing tiers
+/// and no sample is taken.
+///
+/// A second program shows that a unit of three functions has one word, which is increased by the entries to each.
 void testObjectHasCounter() {
     inChild([] {
         LoadOptions o = countOptions(TierDetect::Count, kNever);
@@ -347,7 +431,6 @@ void testObjectHasCounter() {
         const uint32_t mainU = unitOf(e, "eco_main"), vsum = unitOf(e, "vsum");
         const uint32_t odd = unitOf(e, "odd");
         CHILD_CHECK(even != odd);
-        // The request and the object.
         for (uint32_t u : {leaf, even, spin}) {
             CHILD_CHECK(e.request(u).counting == UnitCounting::Entries);
             auto plain = lowerWith(e, u, UnitCounting::None);
@@ -369,7 +452,6 @@ void testObjectHasCounter() {
             CHILD_CHECK(std::count(plain->externalNames.begin(), plain->externalNames.end(), counter) == 0);
             CHILD_CHECK(counted->abiStable && plain->abiStable && counted->bodies == plain->bodies);
         }
-        // The words: zero before main, exact after it.
         const CounterPage *page = e.counterPage();
         CHILD_CHECK(page && page->units() == e.plan().units.size());
         auto at = e.jit().lookupAll({std::string(eco::kUnitCounterPrefix) + "leaf"});
@@ -381,17 +463,15 @@ void testObjectHasCounter() {
         CHILD_CHECK(page->read(even) == 6 && page->read(odd) == 5);   // even(10), odd(9), ..., even(0)
         CHILD_CHECK(page->read(spin) == 5);
         CHILD_CHECK(page->read(mainU) == 1);
-        // A pinned unit never counts.
         CHILD_CHECK(!e.tierEligible(vsum) && e.unitCounting(vsum) == UnitCounting::None);
         CHILD_CHECK(e.request(vsum).counting == UnitCounting::None && page->read(vsum) == 0);
-        CHILD_CHECK(p->entry() == kFixtureResult);   // again: the counts double
+        CHILD_CHECK(p->entry() == kFixtureResult);
         CHILD_CHECK(page->read(leaf) == 2000 && page->read(even) == 12 && page->read(spin) == 10);
         p->finishForExit();
         const LazyTotals t = p->lazyTotals();
         CHILD_CHECK(t.tierPublished == 0 && t.tierQueued == 0 && t.tierSamples == 0);
         return 0;
     });
-    // A unit of several bodies has one word, and every body's entry adds to it.
     inChild([] {
         LoadOptions o = countOptions(TierDetect::Count, kNever);
         unsetenv("ECO_JIT_UNIT_MAX_OPS");
@@ -416,9 +496,12 @@ void testObjectHasCounter() {
     });
 }
 
-// UncountedObjectUnchanged: with no counting form an object names no counter, its key lines
-// hold no `counting=` line, and two lowerings give equal bytes. (That uncounted objects equal
-// those from before the phase is the gate's hash check.)
+/// Checks that a run without tiering has no trace of counting, for each unit of `kFixture` but the data unit: the
+/// request does not count, its key lines do not mention counting, two lowerings give the same bytes, and no symbol or
+/// external name is a counter.
+///
+/// Also checks that a request that counts has the key line `counting=entries` or `counting=entries+loops`, that the key
+/// lines of the three forms differ, and that two counted lowerings of the unit of `even` give the same bytes.
 void testUncountedObjectUnchanged() {
     inChild([] {
         LoadOptions o = countOptions(TierDetect::Sample, 0);
@@ -439,7 +522,6 @@ void testUncountedObjectUnchanged() {
             for (const std::string &n : a->externalNames)
                 CHILD_CHECK(n.rfind(eco::kUnitCounterPrefix, 0) != 0);
         }
-        // The key line: present exactly when counting, one value per form.
         eco::UnitRequest r = e.request(unitOf(e, "leaf"));
         const std::string none = keyLines(r);
         r.counting = UnitCounting::Entries;
@@ -449,7 +531,6 @@ void testUncountedObjectUnchanged() {
         CHILD_CHECK(entries.find("\ncounting=entries\n") != std::string::npos);
         CHILD_CHECK(loops.find("\ncounting=entries+loops\n") != std::string::npos);
         CHILD_CHECK(none != entries && entries != loops && none != loops);
-        // Counted lowerings are deterministic too.
         auto c1 = lowerWith(e, unitOf(e, "even"), UnitCounting::Entries);
         auto c2 = lowerWith(e, unitOf(e, "even"), UnitCounting::Entries);
         CHILD_CHECK(c1 && c2 && c1->object->getBuffer() == c2->object->getBuffer());
@@ -457,9 +538,12 @@ void testUncountedObjectUnchanged() {
     });
 }
 
-// GcReportUnchanged: the counted and uncounted lowerings of every eligible unit give the same
-// GC-leaf report (definitions, stamps, leaf declarations): the increment adds no call and is
-// inserted after RS4GC.
+/// Checks that counting does not change an object's report about gc-leaf functions, those that never collect garbage.
+///
+/// The report is what the engine relies on when it links code that assumes a callee cannot collect. For each unit that
+/// may tier, in `kFixture` and in three modules from the repository, both counting forms must give the report, the
+/// bodies and the `abiStable` of the uncounted lowering. At least five units of `kFixture` and one of each other module
+/// are compared. The case does not check that the reports have any entries.
 void testGcReportUnchanged() {
     for (const char *path : {"", "test/codegen/closure_higher_order.mlir", "test/eco-run/mlir/init_globals_gc.mlir",
                              "test/codegen/call_indirect_many_captured.mlir"}) {
@@ -467,7 +551,7 @@ void testGcReportUnchanged() {
         inChild([file] {
             LoadOptions o = countOptions(TierDetect::Sample, 0);
             o.tier = TierPolicy::Off;
-            if (!file.empty())   // the files with their own unit plans, the fixture one function per unit
+            if (!file.empty())   // the modules from files use the default unit size
                 unsetenv("ECO_JIT_UNIT_MAX_OPS");
             const std::string text = file.empty() ? std::string(kFixture) : readFile(std::string(REPO_ROOT) + "/" + file);
             CHILD_CHECK(!text.empty());
@@ -492,8 +576,8 @@ void testGcReportUnchanged() {
     }
 }
 
-// RefusedRequests: a tier-1 request and the data unit's request never count: an error naming
-// CGEN_108, before translation.
+/// Checks that `lowerUnitModule` refuses both counting forms for a tier-1 object and for the data unit, with an error
+/// that names the rule, and that `hotUnitRequestFor` and `dataUnitRequest` make requests that do not count.
 void testRefusedRequests() {
     inChild([] {
         LoadOptions o = countOptions(TierDetect::Sample, 0);
@@ -509,7 +593,7 @@ void testRefusedRequests() {
             CHILD_CHECK(!!m);
             eco::ObjectLoweringOptions lowering = e.request(leaf).lowering;
             eco::UnitRequest hot = eco::hotUnitRequestFor(e.plan(), leaf, lowering);
-            CHILD_CHECK(hot.counting == UnitCounting::None);   // a tier-1 request is uncounted as made
+            CHILD_CHECK(hot.counting == UnitCounting::None);
             hot.counting = form;
             const std::string hotError = text(eco::lowerUnitModule(**m, hot));
             CHILD_CHECK(hotError.find("CGEN_108") != std::string::npos);
@@ -525,8 +609,14 @@ void testRefusedRequests() {
     });
 }
 
-// CounterPage: words 8 bytes apart and zero; a packed and a fresh-page link leave the pages
-// read-write and never code; a slab without room gives the slab's exhausted message.
+/// Checks `CounterPage` on a slab of its own, without an engine.
+///
+/// The words are 8 bytes apart from the start of the slab, begin as 0, and can be written directly. Reading a unit that
+/// does not exist gives 0. After each of three links, packed, on fresh pages and packed again, the slab's record shows
+/// the pages still read-write and never used for code, and a word can still be written. The code of the links lies
+/// above the pages. A slab that is too small gives no page and the slab's own error text, and none of it is used.
+///
+/// The case assumes pages of 4,096 bytes.
 void testCounterPage() {
     auto slab = eco::jit::CodeSlab::create(4ull << 20);
     TEST_ASSERT(!!slab);
@@ -543,7 +633,7 @@ void testCounterPage() {
         TEST_ASSERT(page->read(u) == 0);
     }
     TEST_ASSERT(page->read(units) == 0 && page->read(UINT32_MAX) == 0);
-    // A writer, as JIT code: plain stores.
+    // Ordinary stores, as counted code makes them.
     *reinterpret_cast<uint64_t *>(page->address(7)) = 41;
     *reinterpret_cast<uint64_t *>(page->address(units - 1)) += 3;
     TEST_ASSERT(page->read(7) == 41 && page->read(units - 1) == 3 && page->words()[7] == 41);
@@ -567,10 +657,9 @@ void testCounterPage() {
         TEST_ASSERT((*slab)->allocateData(256, 8) != nullptr);
         TEST_ASSERT((*slab)->endLink());
         countersOk("a link");
-        *reinterpret_cast<uint64_t *>(page->address(7)) += 1;   // still writable
+        *reinterpret_cast<uint64_t *>(page->address(7)) += 1;
     }
     TEST_ASSERT(page->read(7) == 44);
-    // No room: the slab's own message.
     auto small = eco::jit::CodeSlab::create(16 * 1024);
     TEST_ASSERT(!!small);
     std::string full;
@@ -579,7 +668,14 @@ void testCounterPage() {
     TEST_ASSERT((*small)->usedBytes() == 0);
 }
 
-// CountSourcePoll: `poll` called directly, no thread.
+/// Checks `CountSource` by calling `poll` directly, on words that the test writes.
+///
+/// A poll reports nothing before `start` or before the words are attached. After that it reports, in the order of their
+/// numbers, the counted units whose word is at least the threshold, each once however far its count goes on. A unit
+/// that is not counted is not reported, and its score is 0. The log has the source's settings and the count of each
+/// counted unit whose word is not 0. The source keeps no sample totals.
+///
+/// A second source, with a threshold of 1 and named for counting loops, reports a unit at its first entry.
 void testCountSourcePoll() {
     constexpr uint32_t kUnits = 8;
     uint64_t words[kUnits] = {};
@@ -590,7 +686,6 @@ void testCountSourcePoll() {
     TEST_ASSERT(std::string(source.name()) == "count" && source.countedUnits() == 6);
     std::vector<HotVerdict> over;
     std::string why;
-    // Before `start` and before the words are attached: nothing.
     words[0] = 1000;
     source.poll(1, over);
     TEST_ASSERT(over.empty() && source.scans() == 0);
@@ -599,16 +694,15 @@ void testCountSourcePoll() {
     TEST_ASSERT(over.empty() && source.scans() == 0 && source.score(0) == 0);
     source.attach(words);
     words[0] = 99;
-    words[2] = 5000;   // not counted: never read
+    words[2] = 5000;   // not a counted unit
     words[3] = 100;    // exactly the threshold
     words[7] = 250;
     words[4] = 7;
     source.poll(3, over);
     TEST_ASSERT(over.size() == 2 && source.scans() == 1);
-    TEST_ASSERT(over[0].unit == 3 && over[0].score == 100);   // unit order
+    TEST_ASSERT(over[0].unit == 3 && over[0].score == 100);
     TEST_ASSERT(over[1].unit == 7 && over[1].score == 250);
     TEST_ASSERT(source.verdicts() == 2);
-    // One verdict per unit, ever.
     words[3] = 100000;
     words[0] = 100;
     over.clear();
@@ -618,7 +712,6 @@ void testCountSourcePoll() {
     source.poll(5, over);
     TEST_ASSERT(over.empty() && source.scans() == 3);
     TEST_ASSERT(source.score(3) == 100000 && source.score(2) == 0 && source.score(99) == 0);
-    // The last poll after `stop`, and what `describe` shows: every counted unit with a count.
     words[1] = 3;
     source.stop();
     source.poll(6, over);
@@ -636,7 +729,6 @@ void testCountSourcePoll() {
     }
     TEST_ASSERT((calls == std::map<uint32_t, std::string>{{0, "100"}, {1, "3"}, {3, "100000"}, {4, "7"}, {7, "250"}}));
     TEST_ASSERT(source.totals().samples == 0 && source.totals().sampledNs == 0);
-    // Threshold 1: the first entry.
     uint64_t one[2] = {0, 1};
     CountSource::Config c1;
     c1.counted = {1, 1};
@@ -650,7 +742,8 @@ void testCountSourcePoll() {
     TEST_ASSERT(over.size() == 1 && over[0].unit == 1 && over[0].score == 1);
 }
 
-// The action installed for the sample signal, as two comparable words.
+/// Returns the process's handler for the sample signal and its flags, to compare with those at another time. The signal
+/// mask of the action is not included.
 std::pair<void *, int> sampleSignalAction() {
     struct sigaction sa;
     std::memset(&sa, 0, sizeof sa);
@@ -658,8 +751,13 @@ std::pair<void *, int> sampleSignalAction() {
     return {reinterpret_cast<void *>(sa.sa_sigaction), sa.sa_flags};
 }
 
-// EngineCounts: tiering on, detector count, nothing reaches the threshold: hot.csv holds the
-// exact counts, the unit log names the detector, and no signal handler or sample was used.
+/// Checks a whole run that counts entries and in which no unit reaches the threshold.
+///
+/// The engine uses a source named "count", and its monitor runs once `main` is marked as started. The run leaves the
+/// handler of the sample signal as it was, takes no sample and tiers nothing. In the unit log, the first line of
+/// `events.csv` names the detector and the threshold, `objects.csv` has one row for the counters, with no code and with
+/// the size of the pages as data, and `hot.csv` has the exact counts of `leaf`, `even`, `spin` and `main`, marks each
+/// listed unit as cold, and has no row for the pinned `vsum`.
 void testEngineCounts() {
     inChild([] {
         LoadOptions o = countOptions(TierDetect::Count, kNever);
@@ -676,15 +774,13 @@ void testEngineCounts() {
         CHILD_CHECK(e.hotMonitor() && e.hotMonitor()->running());
         CHILD_CHECK(p->entry() == kFixtureResult);
         p->finishForExit();
-        CHILD_CHECK(sampleSignalAction() == actionBefore);   // no handler was installed
+        CHILD_CHECK(sampleSignalAction() == actionBefore);
         const LazyTotals t = p->lazyTotals();
         CHILD_CHECK(t.tierPolicy == 1 && t.tierSamples == 0 && t.tierSampledNs == 0 && t.tierPublished == 0);
         CHILD_CHECK(e.tierUnitsOver() == 0);
-        // events.csv: the detector on the first line.
         const std::vector<std::string> events = splitOn(readFile(prefix + ".events.csv"), '\n');
         CHILD_CHECK(events[0].find(" tier=on ") != std::string::npos);
         CHILD_CHECK(events[0].find(" tier_detect=count tier_hot_calls=" + std::to_string(kNever)) != std::string::npos);
-        // objects.csv: one `counters` row, code size 0, the page's bytes as data.
         uint32_t counterRows = 0;
         for (const std::string &line : splitOn(readFile(prefix + ".objects.csv"), '\n')) {
             const std::vector<std::string> c = splitOn(line, ',');
@@ -693,7 +789,6 @@ void testEngineCounts() {
             CHILD_CHECK(c.size() == 8 && c[3] == "0" && c[5] == std::to_string(e.counterPage()->bytes()));
         }
         CHILD_CHECK(counterRows == 1);
-        // hot.csv: the pairs, the header, and the exact counts.
         const std::vector<std::string> hot = splitOn(readFile(prefix + ".hot.csv"), '\n');
         CHILD_CHECK(hot.size() >= 3);
         CHILD_CHECK(hot[0].find(" detect=count hot_calls=" + std::to_string(kNever) + " counted=") != std::string::npos);
@@ -713,7 +808,9 @@ void testEngineCounts() {
     });
 }
 
-// The rows of an objects.csv as "<kind>,<unit>,<sha256>", sorted.
+/// Returns the rows of the unit log's `objects.csv` that describe a code or data unit, each as
+/// `<kind>,<unit>,<sha256>` and sorted. `prefix` is that of the log. Sets `counterRows` to the number of rows for
+/// counters.
 std::vector<std::string> objectHashes(const std::string &prefix, uint32_t &counterRows) {
     std::vector<std::string> out;
     counterRows = 0;
@@ -728,15 +825,19 @@ std::vector<std::string> objectHashes(const std::string &prefix, uint32_t &count
     return out;
 }
 
-// NoCountersWhenSample: under the default detector no counter exists and every tier-0 object is
-// the one a run without tiering links.
+/// Checks that a run that finds hot units by sampling alone has no counters. The default detector counts, so the case
+/// selects `Sample`.
+///
+/// `kFixture` runs once without tiering and once with it. In both, no unit's request counts, there is no counter page,
+/// the counter of `leaf` is not a symbol of the program, and the unit log does not name a detector or list counters.
+/// The two runs log the same units and data objects with the same hashes. The sampling threshold is an hour of
+/// CPU time, which no unit reaches.
 void testNoCountersWhenSample() {
     inChild([] {
         std::vector<std::string> hashes[2];
         for (int tiered = 0; tiered < 2; ++tiered) {
             LoadOptions o = countOptions(TierDetect::Sample, 0);
             o.tier = tiered ? TierPolicy::On : TierPolicy::Off;
-            // Far above anything the fixture runs: the sampler runs and nothing tiers.
             o.tierHotNs = 3'600'000ull * 1'000'000ull;
             const std::string prefix = unitLogPrefix();
             setenv("ECO_RUN_UNIT_LOG", prefix.c_str(), 1);
@@ -772,9 +873,11 @@ void testNoCountersWhenSample() {
     });
 }
 
-// ForeignCounterRefused: a tier-0 object that names a counter other than its own unit's, or any
-// counter when its unit does not count, fails its link with no trace; the unit is then lowered
-// and linked as usual.
+/// Checks that `linkAndPublish` refuses a tier-0 object whose external names hold a counter that is not its unit's own.
+///
+/// The name is added to the list of a correct object. Three are tried: the counter of another unit, one that belongs to
+/// no unit, and that of the pinned `vsum`, which does not count. Each time the error says that nothing stayed linked
+/// and names the rule. The program then runs, and the unit of `leaf`, refused twice, counts exactly.
 void testForeignCounterRefused() {
     inChild([] {
         LoadOptions o = countOptions(TierDetect::Count, kNever);
@@ -793,13 +896,9 @@ void testForeignCounterRefused() {
             CHILD_CHECK(noTrace && text.find("CGEN_108") != std::string::npos);
             return 0;
         };
-        // Another unit's counter, beside its own.
         CHILD_CHECK(refused(leaf, UnitCounting::Entries, std::string(eco::kUnitCounterPrefix) + "spin") == 0);
-        // A name with the prefix that is no unit's.
         CHILD_CHECK(refused(leaf, UnitCounting::None, std::string(eco::kUnitCounterPrefix) + "nobody") == 0);
-        // A unit that does not count (pinned) naming its own.
         CHILD_CHECK(refused(vsum, UnitCounting::None, std::string(eco::kUnitCounterPrefix) + "vsum") == 0);
-        // Nothing stayed linked: the program runs, and counts.
         e.markMainStarted();
         CHILD_CHECK(p->entry() == kFixtureResult);
         CHILD_CHECK(e.counterPage()->read(leaf) == 1000);
@@ -808,8 +907,11 @@ void testForeignCounterRefused() {
     });
 }
 
-// HotObjectWithCounterRefused: `publishHot` refuses a tier-1 lowering whose external names hold a
-// counter, and the unit stays at tier 0.
+/// Checks that `publishHot` refuses a tier-1 object whose external names hold a counter. The name tried is the unit's
+/// own.
+///
+/// The same lowering without the added name names no counter and is published. A second run of `main` then leaves the
+/// count of `leaf` as it was, so its tier-1 code does not count.
 void testHotObjectWithCounterRefused() {
     inChild([] {
         LoadOptions o = countOptions(TierDetect::Count, kNever);
@@ -817,14 +919,15 @@ void testHotObjectWithCounterRefused() {
         LazyEngine &e = *p->engine;
         const uint32_t leaf = unitOf(e, "leaf");
         e.markMainStarted();
-        CHILD_CHECK(p->entry() == kFixtureResult);   // leaf is published
-        // The tier-1 lowering as JitTier's cases make it: the unit module of the base facts.
+        CHILD_CHECK(p->entry() == kFixtureResult);   // so `leaf` is published, as `publishHot` requires
+        // The module is made with the split facts of the run's own level, not with those of tier 1 as in a real
+        // tier-up.
         auto lowerHot = [&]() -> llvm::Expected<eco::LoweredUnit> {
             auto m = e.buildUnitModule(leaf);
             if (!m) return m.takeError();
             return eco::lowerUnitModule(**m, eco::hotUnitRequestFor(e.plan(), leaf, e.request(leaf).lowering));
         };
-        // `publishHot` runs on a thread that is not the mutator.
+        // `publishHot` must not be called on the thread that runs the program.
         auto publish = [&](eco::LoweredUnit lowered) {
             std::string text;
             std::thread t([&] {
@@ -838,7 +941,6 @@ void testHotObjectWithCounterRefused() {
         bad->externalNames.push_back(std::string(eco::kUnitCounterPrefix) + "leaf");
         const std::string text = publish(std::move(*bad));
         CHILD_CHECK(text.find("CGEN_108") != std::string::npos && text.find("counter") != std::string::npos);
-        // The same lowering without the name is published.
         auto good = lowerHot();
         CHILD_CHECK(!!good);
         for (const std::string &n : good->externalNames) CHILD_CHECK(n.rfind(eco::kUnitCounterPrefix, 0) != 0);
@@ -847,7 +949,6 @@ void testHotObjectWithCounterRefused() {
             std::fprintf(stderr, "publishHot: %s\n", ok.c_str());
             return 1;
         }
-        // Tier-1 code does not count: the word stays where tier 0 left it.
         const uint64_t before = e.counterPage()->read(leaf);
         CHILD_CHECK(before == 1000);
         CHILD_CHECK(p->entry() == kFixtureResult);
@@ -857,15 +958,25 @@ void testHotObjectWithCounterRefused() {
     });
 }
 
-// TierUpByCount.
+/// What the probe of `kTierUpProgram` needs to know, and what it has seen.
+///
+/// The test fills it in, the publication hook does so on a compile thread, and the probe reads it on the thread that
+/// runs the program.
 struct TierUp {
-    std::atomic<uint64_t> hotLo{0}, hotHi{0};      // the tier-1 code of f's unit
-    std::atomic<uint32_t> unit{UINT32_MAX};
+    /// The addresses of the tier-1 code of `f`'s unit, from `hotLo` up to but not including `hotHi`. Both are 0 until
+    /// it is published, and `hotHi` is set first.
+    std::atomic<uint64_t> hotLo{0}, hotHi{0};
+    std::atomic<uint32_t> unit{UINT32_MAX};        ///< The unit of `f`, or `UINT32_MAX` before the load.
+    /// The program's `@stop`, or null before the load. Not owned. It is valid as long as the program's engine.
     std::atomic<int64_t *> stop{nullptr};
-    std::atomic<uint64_t> tier1Calls{0};
+    std::atomic<uint64_t> tier1Calls{0};           ///< How many calls of the probe came from the tier-1 code.
 };
+/// The one `TierUp` of the process. Each case that uses it runs in a forked child, and so starts with a fresh one.
 TierUp gTierUp;
 
+/// Ends the loop of `kTierUpProgram` if it was called from the tier-1 code of `f`, and otherwise does nothing.
+///
+/// `f` calls it through `@probe_ptr`. Its return address tells which code of `f` made the call.
 extern "C" void ecoCountTestProbe(int64_t) {
     const uint64_t ret = reinterpret_cast<uint64_t>(__builtin_return_address(0));
     const uint64_t lo = gTierUp.hotLo.load(std::memory_order_acquire);
@@ -876,9 +987,12 @@ extern "C" void ecoCountTestProbe(int64_t) {
     }
 }
 
-// TierUpByCount: with threshold 1,000 the unit of `f` is found hot by its count, lowered again
-// and switched to while main still calls it; the loop ends on the first call that reaches the
-// probe from the tier-1 body.
+/// Runs `kTierUpProgram` with `linker`, the detector `detect`, which must count without sampling, and a threshold of
+/// 1,000. Returns 0 if the checks hold, and otherwise 1. It must run in a forked child.
+///
+/// It checks that tier-1 code of `f` called the probe before the limit of calls, that the unit of `f` was found hot and
+/// is at tier 1, that its count is at least the threshold and no more than the number of calls, and that no sample was
+/// taken and the handler of the sample signal is as it was.
 int tierUpByCount(eco::jit::JITLinkerKind linker, TierDetect detect) {
     constexpr uint64_t kThreshold = 1000;
     LoadOptions o = countOptions(detect, kThreshold);
@@ -905,26 +1019,28 @@ int tierUpByCount(eco::jit::JITLinkerKind linker, TierDetect detect) {
     const LazyTotals t = p->lazyTotals();
     std::fprintf(stderr, "  %s: %lld calls of f before tier-1 code ran, count %llu\n", e.hotSource()->name(),
                  (long long)calls, (unsigned long long)e.counterPage()->read(f));
-    CHILD_CHECK(calls < 300000000);                      // the tier-1 body was reached
+    CHILD_CHECK(calls < 300000000);
     CHILD_CHECK(gTierUp.tier1Calls.load() >= 1);
     CHILD_CHECK(t.tierPublished >= 1 && e.tierState(f) == TierState::Hot);
     CHILD_CHECK(e.hotMonitor()->overAt(f) != 0);
-    // The verdict came from a count at or above the threshold, and tier-1 code does not count.
     const uint64_t counted = e.counterPage()->read(f);
     CHILD_CHECK(counted >= kThreshold && counted <= (uint64_t)calls);
     CHILD_CHECK(t.tierSamples == 0 && sampleSignalAction() == actionBefore);
     return 0;
 }
 
+/// Runs `tierUpByCount` with a detector that counts entries, once with each linker.
 void testTierUpByCount() {
     for (eco::jit::JITLinkerKind linker : {eco::jit::JITLinkerKind::RuntimeDyld, eco::jit::JITLinkerKind::JITLink})
         inChild([linker] { return tierUpByCount(linker, TierDetect::Count); });
 }
 
-// DrainTakesFinalCount: a drain first takes the counts as the program left them, so a program
-// that ends before any periodic scan still tiers every unit at or above the threshold. The scan
-// period is a minute, so the only verdicts are the final round's; with the largest threshold
-// the same run tiers nothing. No wait is for a time: the drain waits for the queues.
+/// Checks that a run that drains looks at the counts once more when the program has ended, before it waits for the
+/// queued tier-1 work.
+///
+/// The time between two scans is a minute, so `kPairFixture` ends before the first, and its one unit has not been found
+/// hot. With a threshold of 1, `finishForExit` then finds it hot and tiers it. With `kNever` it tiers nothing. The
+/// drain waits for at most 120 s.
 void testDrainTakesFinalCount() {
     for (const uint64_t threshold : {uint64_t(1), kNever}) {
         inChild([threshold] {
@@ -937,7 +1053,7 @@ void testDrainTakesFinalCount() {
             const uint32_t u = unitOf(e, "eco_main");
             e.markMainStarted();
             CHILD_CHECK(p->entry() == 3);
-            CHILD_CHECK(e.hotMonitor()->overAt(u) == 0);   // no scan yet
+            CHILD_CHECK(e.hotMonitor()->overAt(u) == 0);   // no scan so far
             p->finishForExit();
             const LazyTotals t = p->lazyTotals();
             CHILD_CHECK(e.counterPage()->read(u) == 7);
@@ -953,11 +1069,17 @@ void testDrainTakesFinalCount() {
     }
 }
 
-// LoopCounter: under count-loops a unit's word also counts loop iterations, so a unit that loops
-// inside few calls reaches a threshold that its entries alone do not.
+/// Checks that `CountLoops` counts loop iterations and `Count` does not.
+///
+/// `kFixture` runs under both with a threshold of 300. `spin` is entered 5 times and goes round its loop 500 times, so
+/// only `CountLoops` finds it hot. The count of `even`, which has no loop, is the number of its entries under both, and
+/// `leaf` is found hot by its entries under both.
+///
+/// Last, `tierUpByCount` runs with `CountLoops` and JITLink. Its function `f` has no loop, so there too `f` becomes hot
+/// by its entries.
 void testLoopCounter() {
     inChild([] {
-        constexpr uint64_t kThreshold = 300;   // spin: 5 entries, 500 latch runs
+        constexpr uint64_t kThreshold = 300;
         for (TierDetect detect : {TierDetect::Count, TierDetect::CountLoops}) {
             const bool loops = detect == TierDetect::CountLoops;
             LoadOptions o = countOptions(detect, kThreshold);
@@ -969,41 +1091,41 @@ void testLoopCounter() {
             CHILD_CHECK(std::string(e.hotSource()->name()) == (loops ? "count-loops" : "count"));
             e.markMainStarted();
             CHILD_CHECK(p->entry() == kFixtureResult);
-            p->finishForExit();   // one last poll, then the drain
+            p->finishForExit();
             const CounterPage *page = e.counterPage();
-            // even and odd have no loop: entries only, under both forms.
             CHILD_CHECK(page->read(even) == 6);
             if (loops) {
-                // k calls of m iterations: at least k + k x (m - 1). (A tier-up during the run
-                // would stop the count early; spin's five calls are over long before.)
+                // The exact count is 5 + 5 * 100. This relies on `spin` not reaching tier 1 before its five calls are
+                // over, because tier-1 code does not count.
                 CHILD_CHECK(page->read(spin) >= 5 + 5 * 99);
                 CHILD_CHECK(e.hotMonitor()->overAt(spin) != 0);
             } else {
                 CHILD_CHECK(page->read(spin) == 5);
                 CHILD_CHECK(e.hotMonitor()->overAt(spin) == 0);
             }
-            // leaf has 1,000 entries: over under both, unless it tiered up before reaching them
-            // all (then its count is at least the threshold).
+            // Not compared with 1,000: `leaf` may reach tier 1 during the run, and then stops counting.
             CHILD_CHECK(page->read(leaf) >= kThreshold && e.hotMonitor()->overAt(leaf) != 0);
         }
         return 0;
     });
-    // Tier-up by a loop count, in a program whose hot unit is entered once per pass.
     for (eco::jit::JITLinkerKind linker : {eco::jit::JITLinkerKind::JITLink})
         inChild([linker] { return tierUpByCount(linker, TierDetect::CountLoops); });
 }
 
 //===----------------------------------------------------------------------===//
-// Either detector (`both`, `both-loops`): the sampler and the counters together.
+// Sampling and counting together: `EitherSource`, and the detectors `Both` and `BothLoops`.
 //===----------------------------------------------------------------------===//
 
-// A sampling source's stand-in: it reports the units it is handed, describes a fixed picture,
-// and can refuse to start as the sampler does when the signal has another handler.
+/// A sampling source for tests, which measures nothing: it reports the units the test hands it, and its log, scores and
+/// totals are fixed.
+///
+/// Its log has the pairs and columns of `HotSampler`, as `EitherSource` expects. Until it has started it reports
+/// nothing and logs no rows. It has no lock, so it is for one thread.
 struct FakeSampleSource final : HotSource {
-    bool canStart = true;
-    bool started = false;
+    bool canStart = true;            ///< If false, `start` fails with the sampler's text for a foreign handler.
+    bool started = false;            ///< Whether a `start` has succeeded. `stop` does not clear it.
     int starts = 0, stops = 0, polls = 0;
-    std::vector<HotVerdict> next;
+    std::vector<HotVerdict> next;    ///< What the next `poll` reports, once started. That poll empties it.
     bool start(std::string &why) override {
         ++starts;
         if (!canStart) {
@@ -1039,9 +1161,16 @@ struct FakeSampleSource final : HotSource {
     eco::jit::HotSourceTotals totals() const override { return {7, 24'000'000, 0}; }
 };
 
-// EitherSourcePoll: either source gives a unit its verdict, once; the file has both sources'
-// columns and names the source of each verdict; `stop` stops both and the last poll takes the
-// final counts.
+/// Checks how `EitherSource` joins the reports of a `FakeSampleSource` and a `CountSource`, through a `HotMonitor`
+/// whose `pollNow` the test calls.
+///
+/// Nothing is reported before `start`. A unit that either source finds hot is reported once, and `by` says which source
+/// was first. If both find it in the same poll, that is the sampling source, whose units also come first. A unit that
+/// does not exist is ignored. `score` and `totals` are those of the sampling source. After `stop`, a poll still scans
+/// the counts, and finds nothing new here.
+///
+/// The text of `hot.csv` is compared whole. It has the pairs and columns of both sources, and a row for each unit that
+/// either measured.
 void testEitherSourcePoll() {
     constexpr uint32_t kUnits = 8;
     uint64_t words[kUnits] = {};
@@ -1057,21 +1186,19 @@ void testEitherSourcePoll() {
     TEST_ASSERT(!either.sampling() && either.sampleOff().empty());
     HotMonitor::Config mc;
     mc.units = kUnits;
-    HotMonitor monitor(either, mc);   // no thread: `pollNow` on this one
+    HotMonitor monitor(either, mc);
     std::vector<uint32_t> told;
     monitor.setOverListener([&](uint32_t unit, uint64_t) { told.push_back(unit); });
-    // Nothing before `start`.
     words[7] = 250;
     monitor.pollNow(500'000'000);
     TEST_ASSERT(told.empty());
     std::string why;
     TEST_ASSERT(either.start(why) && why.empty());
     TEST_ASSERT(either.sampling() && either.sampleOff().empty() && fake->starts == 1);
-    // Round 1: the sampler names 2 and 3, the counts name 3 and 7. Unit 3 gets one verdict, the
-    // sampler's (it is asked first); the sampler's units come first.
+    // The sampling source reports 2 and 3, the counts 3 and 7.
     fake->next = {{2, 12'000'000}, {3, 10'000'000}};
     words[0] = 99;
-    words[2] = 5000;   // not counted: never read
+    words[2] = 5000;   // not a counted unit
     words[3] = 100;
     monitor.pollNow(1'000'000'000);
     TEST_ASSERT((told == std::vector<uint32_t>{2, 3, 7}));
@@ -1080,15 +1207,14 @@ void testEitherSourcePoll() {
     TEST_ASSERT(either.by(kUnits) == EitherSource::By::None && either.by(UINT32_MAX) == EitherSource::By::None);
     TEST_ASSERT(either.verdictsBy(EitherSource::By::Sample) == 2 && either.verdictsBy(EitherSource::By::Count) == 1);
     TEST_ASSERT(monitor.unitsOver() == 3);
-    // Round 2: the sampler names 7 again (it has its verdict by count: nothing) and 0, whose
-    // count reaches the threshold in the same round: one verdict, the sampler's.
+    // The sampling source reports 7, which was found by its count before, 0, whose count reaches the threshold in this
+    // round too, and a unit that does not exist.
     told.clear();
     fake->next = {{7, 11'000'000}, {0, 10'000'000}, {kUnits + 3, 10'000'000}};
     words[0] = 100;
     monitor.pollNow(2'000'000'000);
     TEST_ASSERT((told == std::vector<uint32_t>{0}));
     TEST_ASSERT(either.by(0) == EitherSource::By::Sample && either.by(7) == EitherSource::By::Count);
-    // Round 3: counts alone.
     told.clear();
     words[1] = 150;
     monitor.pollNow(3'000'000'000);
@@ -1096,15 +1222,12 @@ void testEitherSourcePoll() {
     TEST_ASSERT(either.verdictsBy(EitherSource::By::Sample) == 3 && either.verdictsBy(EitherSource::By::Count) == 2);
     TEST_ASSERT(monitor.unitsOver() == 5);
     TEST_ASSERT(either.score(2) == 12'000'000 && either.totals().samples == 7);
-    // `stop` stops both sources; the last poll finds nothing new (unit 4 is below the threshold).
-    words[4] = 7;
+    words[4] = 7;   // below the threshold
     either.stop();
     TEST_ASSERT(fake->stops == 1 && !either.sampling());
     told.clear();
     monitor.pollNow(4'000'000'000);
     TEST_ASSERT(told.empty() && either.count().scans() == 4);
-    // The file: the sampler's pairs, the count source's, this source's; `calls` and `by` after
-    // `over_s`; one row per unit either source measured.
     HotLog log;
     either.describe(log);
     const std::string text = eco::jit::formatHotCsv(log, monitor, 0, [](uint32_t) { return "cold"; });
@@ -1124,8 +1247,11 @@ void testEitherSourcePoll() {
         TEST_FAIL("hot.csv of the either source:\n" + text + "expected:\n" + want);
 }
 
-// EitherSampleCannotStart: a sampling source that refuses to start leaves the source running on
-// counts alone, and says so.
+/// Checks that an `EitherSource` whose sampling source cannot start goes on with counting alone.
+///
+/// `start` succeeds, and `sampling` and `sampleOff` say what is missing. Units are still reported by their counts, also
+/// by a poll after `stop`, which may be called twice. The log says that sampling is off and that both verdicts came
+/// from counts. The count source is one that counts loops, so the name is "both-loops".
 void testEitherSampleCannotStart() {
     constexpr uint32_t kUnits = 4;
     uint64_t words[kUnits] = {};
@@ -1136,25 +1262,25 @@ void testEitherSampleCannotStart() {
     auto fakeOwner = std::make_unique<FakeSampleSource>();
     FakeSampleSource *fake = fakeOwner.get();
     fake->canStart = false;
-    fake->next = {{0, 1}};   // never handed over: the source did not start
+    fake->next = {{0, 1}};   // must not be reported, as the source does not start
     auto countOwner = std::make_unique<CountSource>(c);
     countOwner->attach(words);
     EitherSource either(std::move(fakeOwner), std::move(countOwner), kUnits);
     TEST_ASSERT(std::string(either.name()) == "both-loops");
     std::string why;
-    TEST_ASSERT(either.start(why) && why.empty());   // the run goes on
+    TEST_ASSERT(either.start(why) && why.empty());
     TEST_ASSERT(!either.sampling() && either.sampleOff() == "signal 61 has another handler");
     std::vector<HotVerdict> over;
     words[1] = 10;
-    words[3] = 99;   // not counted
+    words[3] = 99;   // not a counted unit
     either.poll(1, over);
     TEST_ASSERT(over.size() == 1 && over[0].unit == 1 && over[0].score == 10);
     TEST_ASSERT(either.by(1) == EitherSource::By::Count && either.by(0) == EitherSource::By::None);
     TEST_ASSERT(either.verdictsBy(EitherSource::By::Sample) == 0 && either.verdictsBy(EitherSource::By::Count) == 1);
     either.stop();
-    either.stop();   // idempotent for this source; the parts take a second stop
+    either.stop();
     over.clear();
-    words[2] = 10;   // reached after the last periodic scan: the final poll takes it
+    words[2] = 10;   // reached after `stop`
     either.poll(2, over);
     TEST_ASSERT(over.size() == 1 && over[0].unit == 2);
     HotLog log;
@@ -1167,15 +1293,20 @@ void testEitherSampleCannotStart() {
     TEST_ASSERT((log.rows[0].tail == std::vector<std::string>{"10", "count"}));
 }
 
-// A handler of somebody else's on the sample signal.
+/// Does nothing. It is a handler for the sample signal that is not the sampler's.
 void foreignSampleHandler(int) {}
 
-// One hour in nanoseconds: a theta no unit reaches, so the sampler runs and gives no verdict.
+/// A sampling threshold of one hour of CPU time, in nanoseconds. No program here reaches it, so a sampler finds no
+/// unit hot.
 constexpr uint64_t kNeverNs = 3'600'000ull * 1'000'000;
 
-// EngineBoth: tiering on, detector both, neither threshold in reach: the sampler's handler and
-// timer are used and tier-0 code counts, the unit log names the detector, and hot.csv has both
-// sources' columns with the exact counts and no verdict.
+/// Checks a whole run under `Both` and under `BothLoops` in which no unit reaches either threshold.
+///
+/// The sampler starts, and installs its handler, when `main` is marked as started and not before, and it has stopped
+/// after `finishForExit`. Nothing tiers. The first line of `events.csv` names the detector and the counting threshold,
+/// and `objects.csv` has one row for the counters. `hot.csv` has the columns of both sources, no verdict, and the exact
+/// counts of `leaf` and `even`. Those of `spin` and `main` are exact under `Both`, and under `BothLoops` are checked
+/// only for a lower bound. Whether any sample was taken is not checked.
 void testEngineBoth() {
     for (TierDetect detect : {TierDetect::Both, TierDetect::BothLoops}) {
         inChild([detect] {
@@ -1225,7 +1356,7 @@ void testEngineBoth() {
             }
             CHILD_CHECK(calls[unitOf(e, "leaf")] == "1000" && calls[unitOf(e, "even")] == "6");
             if (loops) {
-                // main's own loops count too
+                // The iterations count as well, those of the loops in `main` included.
                 CHILD_CHECK(std::stoull(calls[unitOf(e, "spin")]) >= 5 + 5 * 99);
                 CHILD_CHECK(std::stoull(calls[unitOf(e, "eco_main")]) >= 1);
             } else {
@@ -1236,8 +1367,13 @@ void testEngineBoth() {
     }
 }
 
-// BothSamplerCannotStart: somebody else's handler on the sample signal when main starts. The
-// sampler refuses, the run goes on with counting alone and tiers by count.
+/// Checks that a run under `Both` tiers by counting alone if the sample signal has a foreign handler when `main`
+/// starts.
+///
+/// Tiering stays on and the monitor runs. `tierSamplingOffDetail` has the sampler's reason, and `tierOffDetail` is
+/// empty. The foreign handler is still installed at the end, and no sample was taken. The one unit of `kPairFixture` is
+/// found hot by the scan at the exit, as in `testDrainTakesFinalCount`, and its row in `hot.csv` says that it is hot,
+/// with a count of 7, by its count.
 void testBothSamplerCannotStart() {
     inChild([] {
         LoadOptions o = countOptions(TierDetect::Both, 1);
@@ -1259,14 +1395,13 @@ void testBothSamplerCannotStart() {
         const auto actionBefore = sampleSignalAction();
         const uint32_t u = unitOf(e, "eco_main");
         e.markMainStarted();
-        // Tiering stays on; the monitor runs; only the sampler is off, with its own words.
         CHILD_CHECK(e.tierPolicy() == TierPolicy::On && e.tierOff() == eco::jit::TierOff::None);
         CHILD_CHECK(e.hotMonitor()->running() && !e.eitherSource()->sampling());
         CHILD_CHECK(e.tierSamplingOffDetail() == "signal 61 has another handler");
         CHILD_CHECK(e.tierOffDetail().empty());
         CHILD_CHECK(p->entry() == 3);
         p->finishForExit();
-        CHILD_CHECK(sampleSignalAction() == actionBefore);   // the foreign handler was left alone
+        CHILD_CHECK(sampleSignalAction() == actionBefore);
         const LazyTotals t = p->lazyTotals();
         CHILD_CHECK(t.tierSamples == 0 && t.tierQueued == 1 && t.tierPublished == 1);
         CHILD_CHECK(e.eitherSource()->by(u) == EitherSource::By::Count && e.tierState(u) == TierState::Hot);
@@ -1284,9 +1419,9 @@ void testBothSamplerCannotStart() {
     });
 }
 
-// BothDrainTakesFinalCount: DrainTakesFinalCount with the sampler running beside the counters.
-// The drain stops both sources first: the sample timer is gone before the scheduler closes, and
-// the final round takes the counts before the drain waits.
+/// Checks the same as `testDrainTakesFinalCount` under `Both`, with the sampler running beside the counters.
+///
+/// The sampler has stopped after `finishForExit`, and with a threshold of 1 the unit was found by its count.
 void testBothDrainTakesFinalCount() {
     for (const uint64_t threshold : {uint64_t(1), kNever}) {
         inChild([threshold] {
@@ -1301,7 +1436,7 @@ void testBothDrainTakesFinalCount() {
             e.markMainStarted();
             CHILD_CHECK(e.eitherSource()->sampling() && HotSampler::handlerInstalled());
             CHILD_CHECK(p->entry() == 3);
-            CHILD_CHECK(e.hotMonitor()->overAt(u) == 0);   // no scan yet
+            CHILD_CHECK(e.hotMonitor()->overAt(u) == 0);   // no scan so far
             p->finishForExit();
             CHILD_CHECK(!e.eitherSource()->sampling());
             const LazyTotals t = p->lazyTotals();
@@ -1320,10 +1455,13 @@ void testBothDrainTakesFinalCount() {
     }
 }
 
-// TierUpByEither: the program of TierUpByCount under the either detector, once with only the
-// count in reach (the sampler's theta is an hour) and once with only the sampler's theta in
-// reach (the count threshold is the largest). Each time `f`'s unit tiers up while main calls it,
-// by the source that could see it. Bounded by the program's 3 x 10^8 calls, never by a time.
+/// Runs `kTierUpProgram` under `detect`, which must be `Both` or `BothLoops`, with only one of the two thresholds
+/// within reach. Returns 0 if the checks hold, and otherwise 1. It must run in a forked child.
+///
+/// If `bySample`, a millisecond of sampled CPU time makes a unit hot, and the counting threshold is `kNever`. Otherwise
+/// 1,000 counts do, and the sampling threshold is `kNeverNs`. It checks that tier-1 code of `f` called the probe before
+/// the program's limit of calls, that the unit of `f` is at tier 1, that the source within reach found it, and that the
+/// other source found no unit.
 int tierUpByEither(TierDetect detect, bool bySample) {
     LoadOptions o = countOptions(detect, bySample ? kNever : 1000);
     o.tierHotNs = bySample ? 1'000'000ull : kNeverNs;
@@ -1365,6 +1503,8 @@ int tierUpByEither(TierDetect detect, bool bySample) {
     return 0;
 }
 
+/// Runs `tierUpByEither` under `Both` with each source within reach, and under `BothLoops` with the counts within
+/// reach.
 void testTierUpByEither() {
     inChild([] { return tierUpByEither(TierDetect::Both, /*bySample=*/false); });
     inChild([] { return tierUpByEither(TierDetect::Both, /*bySample=*/true); });

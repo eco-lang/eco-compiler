@@ -1,9 +1,21 @@
-// The C-linkage definitions of elm/file's kernel functions, declared in `KernelExports.h`.
+//===- FileExports.cpp - C-linkage exports for File module -----------------===//
 //
-// Every function here stands for a browser File operation that has no native counterpart, and none of their
-// Tasks can fail. Each one therefore ends the program with "<Elm function> is not supported natively" and exit
-// status 1 (`unsupportedNatively`, decision D9 of plans/kernel-lib-bug-fixes.md). The one exception is
-// `makeBytesSafeForInternetExplorer`, which returns its argument unchanged.
+// elm/file reads files that a user has chosen in a browser, and offers files for download there. A native program has
+// no browser to do either, but one that refers to elm/file must still link, so its kernel functions are defined here.
+// `KernelExports.h` says what each one does.
+//
+// By their Elm types, the Tasks that elm/file uses cannot fail, and `File.name` and the like return plain values, so
+// neither can report an error to the program. All the functions but one therefore end the program, through
+// `unsupportedNatively`, with a message that names the Elm function. `File.decoder` does so too, rather than give a
+// decoder that fails. `File.Download.string` and `File.Download.bytes` share a kernel, so their message names both. The
+// exception is `makeBytesSafeForInternetExplorer`: in JavaScript it works around a browser defect, and here there is
+// nothing to work around.
+//
+// Two signatures differ from what elm/file expects. `lastModified` is declared to return a raw Int, where the Elm
+// function returns a `Time.Posix`, and `downloadUrl` declares two parameters, where elm/file passes only the URL.
+// Neither function reads its arguments or returns, so nothing uses the parts that differ.
+//
+//===----------------------------------------------------------------------===//
 
 #include "../KernelExports.h"
 #include "../ExportHelpers.hpp"

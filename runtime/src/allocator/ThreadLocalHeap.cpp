@@ -19,13 +19,15 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
-// A C library without <execinfo.h>, such as musl, gets no-op stand-ins so that the backtrace calls below compile;
-// they then print no frames.
+// A C library without <execinfo.h>, such as musl, gets the stand-ins below, with which a backtrace has no frames.
 #if defined(__has_include) && __has_include(<execinfo.h>)
 #  include <execinfo.h>
 #else
+/// Stands in for the C library's `backtrace`: writes nothing and returns 0, the number of frames.
 [[maybe_unused]] static inline int backtrace(void**, int) { return 0; }
+/// Stands in for the C library's `backtrace_symbols`: returns null, which there means failure.
 [[maybe_unused]] static inline char** backtrace_symbols(void* const*, int) { return nullptr; }
+/// Stands in for the C library's `backtrace_symbols_fd`: writes nothing.
 [[maybe_unused]] static inline void backtrace_symbols_fd(void* const*, int, int) {}
 #endif
 #if !defined(_WIN32)
@@ -34,8 +36,9 @@
 
 namespace {
 
-// Returns whether ECO_GC_PHASE_PROFILE is set to anything other than empty or "0", read once per process. When it
-// is, each stop-the-world major and each cycle handoff prints a "[gc-profile]" line to stderr.
+/// Returns whether the environment variable `ECO_GC_PHASE_PROFILE` was set to anything but an empty text or `0` when
+/// this was first called. If so, each stop-the-world major and each handoff of a mark cycle prints a line that begins
+/// with `[gc-profile]` to stderr.
 inline bool gcPhaseProfileEnabled() {
     static const bool enabled = []{
         const char* e = std::getenv("ECO_GC_PHASE_PROFILE");
@@ -45,10 +48,9 @@ inline bool gcPhaseProfileEnabled() {
     return enabled;
 }
 
-// Returns whether the GC stack walk runs in differential mode (HEAP_101): always in an ECO_HEAP_VALIDATE build,
-// otherwise when ECO_GC_WALK_CHECK is set to anything other than empty or "0", read once per process. Every
-// collection then walks its stack both in frame-record (Fast) mode and with the unwinder alone and aborts on a
-// difference, and the lazy resolver runs a check walk at every entry.
+/// Returns whether check mode is on, as `ThreadLocalHeap::checkStackWalkHere` defines it. The environment variable is
+/// read at the first call. In check mode a collection that walks its stack also walks it a second time, and aborts if
+/// the two walks differ.
 inline bool walkCheckEnabled() {
 #if ECO_HEAP_VALIDATE
     return true;
@@ -62,7 +64,7 @@ inline bool walkCheckEnabled() {
 #endif
 }
 
-// Returns the nanoseconds from `a` to `b`.
+/// Returns the nanoseconds from `a` to `b`.
 inline uint64_t nsBetween(
         const std::chrono::high_resolution_clock::time_point& a,
         const std::chrono::high_resolution_clock::time_point& b) {
@@ -73,11 +75,11 @@ inline uint64_t nsBetween(
 }  // namespace
 
 namespace Elm {
-ECO_TLA_TRACE_ONLY(namespace gc { extern bool tla_m6; })   // GCHelperPool.cpp: M6 probes log while set
+ECO_TLA_TRACE_ONLY(namespace gc { extern bool tla_m6; })   // Defined in GCHelperPool.cpp; the fork probe tests it.
 
 #if ENABLE_GC_STATS
-// Adds one to the counter in `stats` for the major-collection trigger `reason`. Headroom shares the global-pressure
-// counter, and LiveBudget the garbage counter; None counts nothing.
+/// Adds one to the counter in `stats` for the major-collection trigger `reason`. `Headroom` shares the counter of
+/// `GlobalPressure`, and `LiveBudget` that of `GarbageFraction`. `None` counts nothing.
 static inline void
 recordMajorTriggerReason(GCStats& stats,
                          OldGenSpace::MajorGCTriggerReason reason) {
@@ -99,8 +101,8 @@ recordMajorTriggerReason(GCStats& stats,
 }
 #endif
 
-// Returns the event-log reason for the trigger `reason`, and Unknown for None. The two enumerations are separate
-// because the log also names causes that are not triggers, such as an allocation failure or a forced collection.
+/// Returns the recorded reason that stands for the trigger `reason`, or `Unknown` for `None`. There are two
+/// enumerations because a major can also have causes that are not triggers, such as a failed allocation.
 static inline GCStats::MajorReason
 majorReasonTag(OldGenSpace::MajorGCTriggerReason reason) {
     switch (reason) {
@@ -139,8 +141,8 @@ void initHeaderForTagSlow(Header* hdr, Tag tag, size_t size) {
 
     switch (tag) {
         case Tag_String:
-            // An upper bound on the length (callers set the exact one). A String of at least
-            // kStringHashSlotMinUnits units has a hash slot in its last 4 bytes, zeroed here with the last word.
+            // A String of at least `kStringHashSlotMinUnits` units ends in a 4-byte hash slot, which is not room for
+            // units.
             h.size = (size >= 12 && (size - 12) / sizeof(u16) >= kStringHashSlotMinUnits)
                 ? static_cast<u32>((size - 12) / sizeof(u16))
                 : static_cast<u32>((size - sizeof(ElmString)) / sizeof(u16));
@@ -149,22 +151,20 @@ void initHeaderForTagSlow(Header* hdr, Tag tag, size_t size) {
         case Tag_StringSlice:
         case Tag_StringRope:
         case Tag_StringUtf8View:
-            // The constructors set header.size to the logical UTF-16 length, which the byte size does not give.
+            // The size in bytes does not give the length.
             h.size = 0;
             break;
         case Tag_Hashed:
-            // A fixed-size object (sizeof(ElmHashed)); header.size and header.unboxed stay 0 (HEAP_089).
+            // An object of fixed size, with nothing to count.
             h.size = 0;
             break;
         case Tag_Tensor:
-            // HEAP_099: the 8-byte words after the 16-byte fixed part (size is a multiple of 8), so the
-            // header is final from allocation on; allocTensorBlank writes the rest.
+            // Final, because `size` is a multiple of 8 and a tensor's words fill it.
             h.size = static_cast<u32>((size - sizeof(ElmTensor)) / 8);
             break;
         case Tag_Custom:
         case Tag_Record: {
-            // The byte size covers W = n + K words; split it into the field count n and the extension words K,
-            // and zero those words, which zeroNewObject left.
+            // `W` counts the fields, the extension kind words and the hash slot if there is one.
             const bool isC = tag == Tag_Custom;
             const size_t base = isC ? sizeof(Custom) : sizeof(Record);
             const u32 cap  = isC ? CUSTOM_HDR_SLOTS : RECORD_HDR_SLOTS;
@@ -173,8 +173,8 @@ void initHeaderForTagSlow(Header* hdr, Tag tag, size_t size) {
             u32 n = 0, k = 0;
             bool slot = false;
             if (!splitPhysicalSlots(W, cap, n, k)) {
-                // A W with no split may be n + K + 1 words: an object with a hash slot (HEAP_090). Its
-                // allocator (eco_alloc_custom_hash_slot) sets the header itself, whatever is decided here.
+                // Perhaps the last word is a hash slot. A `W` that does split can also be such an object, which
+                // cannot be told here, so whoever allocates one must write the header again.
                 slot = W > 0 && splitPhysicalSlots(W - 1, cap, n, k);
                 if (!slot) ecoFatalWideObject(isC ? "initHeaderForTag(Custom)" : "initHeaderForTag(Record)", W);
             }
@@ -220,7 +220,7 @@ ThreadLocalHeap::ThreadLocalHeap(Allocator* parent,
     assert(config && "Config must not be null");
     old_gen_.initialize(parent_, config_);
     nursery_.initialize(this, config_);
-    // Marking tells young from old by this heap's nursery, not the calling thread's (HEAP_053).
+    // Marking must tell young objects from old by this heap's nursery, whichever thread it runs on.
     old_gen_.bindNursery(&nursery_);
 }
 
@@ -235,9 +235,9 @@ void ThreadLocalHeap::noteLargeAlloc(LargePlacement where, size_t size, uint32_t
     }
 #endif
 #if ECO_HEAP_VALIDATE
-    // The file is opened for appending so that forked test children, which _exit without printing statistics,
-    // can all write to it, and close-on-exec, so that it does not leak into eco-run when `eco run` replaces the
-    // process (invariant ExecHandOver). A file that cannot be opened turns the trace off.
+    // Opened for appending, so that several processes, such as a test's forked children, can write to one file.
+    // Closed on exec, so that a program that replaces this one does not inherit it. If the file cannot be opened,
+    // nothing is logged.
     static const int trace_fd = [] {
         const char* e = std::getenv("ECO_LARGE_PTR_TRACE");
         if (e == nullptr || e[0] == '\0') return -1;
@@ -263,10 +263,10 @@ void ThreadLocalHeap::noteLargeAlloc(LargePlacement where, size_t size, uint32_t
 
 // TLA-REGION(TLH.destructor) begin
 ThreadLocalHeap::~ThreadLocalHeap() {
-    // Trace builds only: tells the M6 fork model that a forked child's exit reached this destructor (CR-031).
+    // For trace builds: records that the exit of a forked child reached this destructor.
     ECO_TLA_TRACE_ONLY(if (::Elm::gc::tla_m6) ::Elm::tlatrace::probe("m6.tlh.dtor");)
-    // The old generation is destroyed before the nursery, so the tenure job, which writes into it, is finished
-    // while it still exists.
+    // The members are destroyed in reverse order, so the old generation goes before the nursery. The tenure job
+    // writes into it, so the job must be finished here, while both exist.
     nursery_.tenureTeardown(old_gen_);
     p1::forget(old_gen_);
 }
@@ -289,7 +289,7 @@ void* ThreadLocalHeap::allocate(size_t size, Tag tag) {
         }
     }
 
-    // The nursery's limit already accounts for its collection threshold, so one compare checks room and threshold.
+    // The nursery's limit is normally where a collection becomes due, so this one test covers both questions.
     void* obj = nursery_.allocate(size);
     if (obj) {
         initHeaderForTag(getHeader(obj), tag, size);
@@ -303,8 +303,8 @@ void* ThreadLocalHeap::allocate(size_t size, Tag tag) {
         return obj;
     }
 
-    // The survivors left less room below the threshold than this object needs. Collecting again cannot help, as
-    // nothing has been allocated since, so use the rest of the extent.
+    // The survivors left less room below the nursery's limit than this object needs. A second minor collection might
+    // make more room, by promoting some of them, but the rest of the extent is there to be used at no such cost.
     nursery_.failSoftUnclamp();
     obj = nursery_.allocate(size);
     if (obj) {
@@ -312,8 +312,8 @@ void* ThreadLocalHeap::allocate(size_t size, Tag tag) {
         return obj;
     }
 
-    // The nursery is full. An old-generation object is not an option: its fields, filled in afterwards, could
-    // point at young objects (HEAP_062). The YLOS is young, so a large object can still go there.
+    // An ordinary old object will not do, because its fields may be given young references after this returns, and
+    // nothing would record them. A YLOS object is young, so a large object can still go there.
     if (size >= config_->large_object_threshold) {
         return allocateYoungLarge(size, tag);
     }
@@ -389,8 +389,8 @@ void ThreadLocalHeap::ensureNursery(size_t n) {
         return;
     }
 
-    // A threshold below `n`, possible only in a very small nursery, would make every collection leave too little
-    // room, so use the rest of the extent.
+    // In a very small nursery the limit after a collection can be less than `n` bytes away, so use the rest of the
+    // extent.
     nursery_.failSoftUnclamp();
     if (nursery_.ensureHeadroom(n)) {
         return;
@@ -402,7 +402,7 @@ void ThreadLocalHeap::ensureNursery(size_t n) {
 void* ThreadLocalHeap::allocateRegionSlow(size_t total) {
     total = (total + 7) & ~static_cast<size_t>(7);
 
-    // A large region is bounded by the whole nursery, not by the cap placeLarge applies to a single object.
+    // `placeLarge` limits the size of a single object. A group may take the whole nursery.
     const bool large = total >= config_->large_object_threshold;
     if (large) {
         noteLargeAlloc(LargePlacement::Region, total, Tag_Closure);
@@ -433,8 +433,8 @@ size_t ThreadLocalHeap::directAllocBudget() const {
     const double f = config_->direct_alloc_minor_budget;
     if (!(f > 0.0)) return 0;
     size_t b = static_cast<size_t>(f * static_cast<double>(nursery_.minorThresholdBytes()));
-    // The bound by the cap makes a minor, where a running mark cycle takes its next step, come due after about a
-    // 32nd of the cap has been allocated directly, however large the nursery is.
+    // The cap keeps debt collections frequent when the nursery is large. Each step of a running mark cycle waits for
+    // a minor collection, so the old generation could otherwise fill before the cycle ends.
     const size_t cap = parent_->getOldGenMaxBytes();
     if (cap != 0) b = std::min(b, cap / 32);
     return std::max<size_t>(b, 1);
@@ -448,7 +448,7 @@ uint64_t ThreadLocalHeap::deferredFinishFloor() const {
 
 void ThreadLocalHeap::noteDirectAlloc(size_t bytes) {
     const uint64_t seq = nursery_.minorSeq();
-    if (seq != direct_debt_seq_) {   // a minor has run since the last note
+    if (seq != direct_debt_seq_) {   // A minor collection has started since the last call.
         direct_debt_seq_ = seq;
         direct_debt_bytes_ = 0;
     }
@@ -514,10 +514,9 @@ void* ThreadLocalHeap::allocateLargePinned(size_t size, Tag tag) {
 }
 
 HPointer ThreadLocalHeap::allocLargeString(const u16* chars, size_t length) {
-    // A body registered before a minor collection with no header pointing at it would carry the old minor
-    // colour, and the large-body sweep at the end of that collection would free it. So the header comes first, and
-    // nothing between registering the body and storing it in the header can collect. An abandoned header, with
-    // its null body, is unreachable garbage that every collector path skips.
+    // The header comes first. A minor collection, which allocating the header can cause, treats a body that nothing
+    // refers to yet as dead. Nothing between allocating the body and storing it in the header can collect. If there
+    // is no body, the header is garbage, and its null body is safe for a collection to meet.
     const size_t body_size = (length * sizeof(u16) + 7) & ~static_cast<size_t>(7);
     for (int attempt = 0;; ++attempt) {
         const size_t header_size = sizeof(LargeStringHeader);
@@ -525,12 +524,12 @@ HPointer ThreadLocalHeap::allocLargeString(const u16* chars, size_t length) {
         assert(header_obj && "Failed to allocate large string header in nursery");
         LargeStringHeader* h = static_cast<LargeStringHeader*>(header_obj);
         h->header.size = static_cast<u32>(length);
-        h->body = hpFromBits(0);  // null HPointer (all fields zero)
+        h->body = hpFromBits(0);  // The null heap word.
         h->hashSlot = 0;
         h->_padding = 0;
         HPointer header_hp = parent_->wrap(header_obj);
 
-        // This cannot collect, so header_obj stays where it is.
+        // This cannot collect, so `header_obj` stays good.
         void* body =
             old_gen_.allocateLargeBody(body_size, length, Tag_String,
                                        nursery_.minor_color_);
@@ -564,7 +563,7 @@ HPointer ThreadLocalHeap::allocLargeString(const u16* chars, size_t length) {
 }
 
 HPointer ThreadLocalHeap::allocLargeByteBuffer(const u8* data, size_t length, bool blank) {
-    // Ordered as allocLargeString is, for the same reason.
+    // The header comes first, for the reason given in `allocLargeString`.
     const size_t body_size = (length + 7) & ~static_cast<size_t>(7);
     for (int attempt = 0;; ++attempt) {
         const size_t header_size = sizeof(LargeByteHeader);
@@ -572,7 +571,7 @@ HPointer ThreadLocalHeap::allocLargeByteBuffer(const u8* data, size_t length, bo
         assert(header_obj && "Failed to allocate large byte buffer header in nursery");
         LargeByteHeader* h = static_cast<LargeByteHeader*>(header_obj);
         h->header.size = static_cast<u32>(length);
-        h->body = hpFromBits(0);  // null HPointer (all fields zero)
+        h->body = hpFromBits(0);  // The null heap word.
         HPointer header_hp = parent_->wrap(header_obj);
 
         void* body =
@@ -604,8 +603,8 @@ HPointer ThreadLocalHeap::allocLargeByteBuffer(const u8* data, size_t length, bo
         }
 #if ECO_HEAP_VALIDATE
         else if (length > 0) {
-            // A blank body is the caller's to fill completely; poisoned, a byte it leaves is caught as
-            // non-ASCII by finishAsciiOut and stands out in a Bytes value.
+            // The byte 0xD8 is not ASCII, so `finishAsciiOut` finds one that the caller left in what should be ASCII
+            // text.
             std::memset(body, 0xD8, length);
         }
 #endif
@@ -617,8 +616,8 @@ HPointer ThreadLocalHeap::allocLargeByteBuffer(const u8* data, size_t length, bo
 }
 
 HPointer ThreadLocalHeap::allocExternalLarge(bool isString, ext::Buffer* buf, const void* data, size_t length) {
-    // Ordered as allocLargeString is, for the same reason: the header first, then the entry, with nothing between
-    // registering the entry and storing it in the header that can collect.
+    // The header comes first, and nothing between allocating the entry and storing it in the header can collect, for
+    // the reason given in `allocLargeString`.
     const Tag tag = isString ? Tag_LargeStringHeader : Tag_LargeByteHeader;
     const size_t header_size = isString ? sizeof(LargeStringHeader) : sizeof(LargeByteHeader);
     const size_t payload = isString ? length * sizeof(u16) : length;
@@ -639,7 +638,7 @@ HPointer ThreadLocalHeap::allocExternalLarge(bool isString, ext::Buffer* buf, co
         *body_word = hpFromBits(0);
         HPointer header_hp = parent_->wrap(header_obj);
 
-        // This cannot collect, so header_obj stays where it is.
+        // This cannot collect, so `header_obj` stays good.
         void* entry = old_gen_.allocateExternalEntry(const_cast<void*>(data), buf, payload, nursery_.minor_color_);
         if (!entry) {
             if (attempt == 0) {
@@ -671,8 +670,7 @@ NoCollectBytes ThreadLocalHeap::tryAllocByteBufferNoCollect(size_t length) {
         return NoCollectBytes{parent_->wrap(buf), buf->bytes};
     }
 
-    // allocLargeByteBuffer's first attempt, without its collections and its memset: the header first, then the
-    // body. A header left with a null body when the body fails is garbage, as on that function's retry path.
+    // One attempt in the order of `allocLargeByteBuffer`. If there is no body, the header is garbage.
     void* header_obj = allocateFast(sizeof(LargeByteHeader));
     if (!header_obj) return NoCollectBytes{hpFromBits(0), nullptr};
     initHeaderForTag(getHeader(header_obj), Tag_LargeByteHeader, sizeof(LargeByteHeader));
@@ -700,7 +698,7 @@ void* ThreadLocalHeap::allocatePermanent(size_t size, Tag tag) {
         Header* hdr = getHeader(obj);
         u32 saved_color = hdr->color;
         initHeaderForTag(hdr, tag, size);
-        // Restores the colour OldGenSpace::allocate gave the object, which initHeaderForTag cleared.
+        // `OldGenSpace::allocate` gave the cell its mark colour, which `initHeaderForTag` has just cleared.
         Header h = loadHeaderRelaxed(hdr);
         h.color = saved_color;
         storeHeaderRelaxed(hdr, h);
@@ -724,8 +722,7 @@ bool ThreadLocalHeap::shouldCollectAtSafepoint() const {
 
 void ThreadLocalHeap::collectAtSafepoint() {
     force_gc_ = false;
-    // A minor collection evaluates the major triggers itself at its end, so the major is needed here only when
-    // the nursery is not full.
+    // A minor collection looks at the major triggers itself when it ends.
     if (isNurseryNearFull(config_->nursery_gc_threshold)) {
         minorGC();
     } else {
@@ -740,11 +737,14 @@ void ThreadLocalHeap::collectAtSafepoint() {
 }
 
 #if ENABLE_GC_PHASE_TIMERS
-// A scope that times a pause: constructed at the start of every minorGC/majorGC/majorGCAndShrink call, it records
-// one pause when the outermost call ends, so a minor that runs a major is one pause. `h` must outlive it.
+/// A scope that times one collection call and, when the outermost of nested ones ends, records the whole as one
+/// pause. A minor collection that runs a major is thus one pause.
+///
+/// It refers to its heap, which must outlive it. It must not be copied, because each destruction ends one call.
 struct GCPauseScope {
-    ThreadLocalHeap& h;
-    // Starts timing if this is the outermost call, and notes whether this call is a major.
+    ThreadLocalHeap& h;   ///< Not owned.
+    /// Begins a call on `heap`, which is a major if `is_major` and otherwise a minor. Starts the clock if it is the
+    /// outermost.
     GCPauseScope(ThreadLocalHeap& heap, bool is_major) : h(heap) {
         if (h.gc_depth_++ == 0) {
             h.pause_start_ns_ = GCStats::nowSinceProcessStartNs();
@@ -759,14 +759,14 @@ struct GCPauseScope {
         if (--h.gc_depth_ == 0) {
             const uint64_t now = GCStats::nowSinceProcessStartNs();
             uint8_t kind = h.pause_saw_minor_ ? (h.pause_saw_major_ ? 1 : 0) : 2;
-            // A minor pause that carried cycle work takes the kind of that work: handoff, then t0, then step.
+            // A minor pause with cycle work is named after the last part of the cycle in it.
             if (kind == 0) {
                 if (h.pause_saw_handoff_) kind = 5;
                 else if (h.pause_saw_t0_) kind = 3;
                 else if (h.pause_saw_slice_) kind = 4;
             }
             h.recordPause(h.pause_start_ns_, now - h.pause_start_ns_, kind);
-            // The mutator's CPU time, in pauses and in total.
+            // The heap keeps the mutator's CPU time in pauses, and its total up to the end of the last pause.
             const uint64_t cpu = gc::GCHelperPool::threadCpuNs();
             ConcMarkStats& c = h.old_gen_.getStats().cm;
             c.mutator_pause_cpu_ns += cpu - h.pause_cpu_start_ns_;
@@ -792,23 +792,25 @@ void ThreadLocalHeap::recordMinorPhases(MinorGCRecord& rec) {
 }
 #endif
 
-// A scope that ends a pause: constructed in every minorGC/majorGC/majorGCAndShrink call, it reports the sync point
-// (Allocator::onGCPauseEnd) when the outermost call ends. Declared after GCPauseScope in each function, so it is
-// destroyed first and the sync point's own work is timed as part of the pause. `h` and `parent` must outlive it.
+/// A scope for one collection call that ends the pause when the outermost of nested ones ends, by reporting the sync
+/// point to `Allocator::onGCPauseEnd`.
+///
+/// Each collection function declares it after its `GCPauseScope`, so that it is destroyed first and the time of the
+/// sync point's work counts as part of the pause. It refers to the heap and its allocator, which must outlive it. It
+/// must not be copied, because each destruction ends one call.
 struct PauseEndHook {
-    ThreadLocalHeap& h;
-    Allocator* parent;
-    // Enters one level of the pause.
+    ThreadLocalHeap& h;   ///< Not owned.
+    Allocator* parent;    ///< Not owned. Never null.
+    /// Begins a collection call on `heap`, whose allocator is `p`. Aborts if a no-collection region is open.
     PauseEndHook(ThreadLocalHeap& heap, Allocator* p) : h(heap), parent(p) {
-        // The stack walk stops silently at a frame it cannot unwind, so a collection with host code on the stack
-        // could miss every compiled frame below it (HEAP_083).
+        // A stack walk may stop at the first host frame without a sign, and so miss the roots in every frame beyond
+        // it.
         if (__builtin_expect(h.no_collect_depth_ != 0, 0)) {
             std::fprintf(stderr, "[gc] FATAL: a collection started inside a host callback (HEAP_083)\n");
             std::fflush(stderr);
             std::abort();
         }
         ++h.pause_depth_;
-        // Every pause may move or free objects: cursors a host holds into the heap compare this (HEAP_083).
         ++h.gc_epoch_;
     }
     ~PauseEndHook() {
@@ -821,8 +823,8 @@ struct PauseEndHook {
 };
 
 // TLA-REGION(TLH.majorGCAndShrink) begin
-// This function's PauseEndHook is the outermost, so the nested majorGC's is an inner one and the single sync point
-// comes after the sweep and the shrink.
+// The `PauseEndHook` here is the outermost one, and that of the nested `majorGC` an inner one. So there is one sync
+// point, and it comes after the sweep and the shrink.
 ThreadLocalHeap::ReleaseTimings ThreadLocalHeap::majorGCAndShrink() {
 #if ECO_HEAP_VALIDATE
     assertOwner("majorGCAndShrink");
@@ -878,7 +880,7 @@ void ThreadLocalHeap::minorGC() {
     rec.start_ns = GCStats::nowSinceProcessStartNs();
 #endif
     PauseEndHook pause_end(*this, parent_);
-    ECO_TLA_TRACE("minor", "cyc", old_gen_.cycleActive());   // M1 trace: P_Minor
+    ECO_TLA_TRACE("minor", "cyc", old_gen_.cycleActive());   // the pause begins
     if (Allocator::heapTraceEnabled()) {
         parent_->dumpHeapState("minorGC begin");
     }
@@ -888,7 +890,7 @@ void ThreadLocalHeap::minorGC() {
     rec.frames_walked = sw.frames_walked;
     rec.frames_matched = sw.frames_matched;
     rec.stack_slots = sw.slots;
-    // The previous tenure job is joined and merged before the minor touches the heap.
+    // The earlier job's results must be in the heap before the nursery is collected.
     if (nursery_.regionMode()) {
         rec.rg_region = 1;
         nursery_.tenureJoin(old_gen_, 0, &rec);
@@ -900,7 +902,8 @@ void ThreadLocalHeap::minorGC() {
     if (nursery_.regionMode()) nursery_.tenureJoin(old_gen_, 0, nullptr);
     nursery_.minorGC(old_gen_, stack_map_roots_, nullptr);
 #endif
-    // This minor's tenure job is launched on every return path below, after any cycle work or major in this pause.
+    // Launches this minor's tenure job on every way out below. It must come after any work on the old generation,
+    // because from then on the job may be writing there.
     struct TenureLaunchScope {
         ThreadLocalHeap& h;
         ~TenureLaunchScope() {
@@ -910,11 +913,11 @@ void ThreadLocalHeap::minorGC() {
     if (Allocator::heapTraceEnabled()) {
         parent_->dumpHeapState("minorGC end");
     }
-    // Before the cycle step and the triggers, which read the estimate.
+    // This updates the promotion estimate, which the triggers below read.
     old_gen_.notePacingMinorEnd();
 
-    // A minor promotes into the old generation, so this is where its triggers come to hold. While a cycle runs,
-    // the minor end is a step of it instead, and a pause that runs the handoff does not evaluate the triggers.
+    // Work on the old generation is decided here, at the end of every minor. If a cycle is running, its step is that
+    // work, and no trigger is looked at, even if the step ends the cycle.
     if (old_gen_.cycleActive()) {
         stepMarkCycle();
         return;
@@ -948,12 +951,12 @@ void ThreadLocalHeap::majorGC(GCStats::MajorReason reason) {
     GCPauseScope pause_scope(*this, /*is_major=*/true);
 #endif
     PauseEndHook pause_end(*this, parent_);
-    ECO_TLA_TRACE("major", "cyc", old_gen_.cycleActive());   // M1 trace: J_Join
+    ECO_TLA_TRACE("major", "cyc", old_gen_.cycleActive());   // before a running cycle is joined
     pause_had_major_ = true;
-    // The tenure job is joined and merged first, so the mark sees its copies.
+    // The mark must see the copies that the tenure job made.
     if (nursery_.regionMode()) nursery_.tenureJoin(old_gen_, 1, nullptr);
-    // A cycle frees only what was dead at its t0, and a major run for an allocation failure or on request must free
-    // everything dead now, so a running cycle is finished first and the major then runs as well.
+    // A cycle keeps whatever died after its t0. This major was asked for to free what is dead now, so the running
+    // cycle is finished and the major is still done.
     if (old_gen_.cycleActive()) {
         finishMarkCycleNow(OldGenSpace::CycleFinish::Join);
     }
@@ -964,18 +967,18 @@ void ThreadLocalHeap::majorGC(GCStats::MajorReason reason) {
 
 #if ENABLE_GC_STATS
     auto gc_start = GC_STATS_TIMER_START();
-    // The old generation as the major found it.
+    // Recorded before the mark changes them.
     stats_.beginMajorGCEvent(reason,
                              old_gen_.getAllocatedBytes(),
                              old_gen_.getCommittedBytes());
 #endif
 
-    // The clock is read whether or not profiling is on; getrusage only when it is.
+    // The clock is always read. The system is asked for the counts below only when profiling is on.
     auto t_enter = std::chrono::high_resolution_clock::now();
     long pf_enter_minor = 0, pf_enter_major = 0;
     long ctx_enter_vol = 0, ctx_enter_invol = 0;
 #if defined(RUSAGE_THREAD)
-    // Without RUSAGE_THREAD the fault and context-switch counts print as 0.
+    // Where `RUSAGE_THREAD` does not exist, the page-fault and context-switch counts are printed as 0.
     struct rusage ru_enter;
     if (profile_phases && getrusage(RUSAGE_THREAD, &ru_enter) == 0) {
         pf_enter_minor = ru_enter.ru_minflt;
@@ -1017,7 +1020,7 @@ void ThreadLocalHeap::majorGC(GCStats::MajorReason reason) {
 
     Elm::MajorGCPhaseProfile phase_profile;
 #if ENABLE_GC_STATS
-    // Statistics builds always take the phase times, which the per-major event log needs.
+    // Statistics builds always need the phase times, for the record of this major.
     (void)profile_phases;
     old_gen_.finishMarkAndSweep(stats_, phase_profile);
 #else
@@ -1028,8 +1031,9 @@ void ThreadLocalHeap::majorGC(GCStats::MajorReason reason) {
     }
 #endif
 
-    // A survivor this major did not reach is dead, and the old objects it refers to may now be freed, so it is
-    // turned into a filler (HEAP_074, CR-017).
+    // A nursery survivor that this mark did not reach is dead, and old objects that it refers to may have been freed.
+    // Those in Young extents, builders apart, become fillers, so that a later walk of those extents does not follow
+    // their references.
     if (nursery_.regionMode()) nursery_.zapDeadAfterMajor(old_gen_);
 
     auto t_done = std::chrono::high_resolution_clock::now();
@@ -1083,7 +1087,7 @@ void ThreadLocalHeap::majorGC(GCStats::MajorReason reason) {
         const uint64_t total_ns      = nsBetween(t_enter, t_done);
         const uint64_t root_scan_ns  = nsBetween(t_enter, t_after_root_collect);
         const uint64_t root_push_ns  = nsBetween(t_after_root_collect, t_after_root_push);
-        // The wall-clock time of finishMarkAndSweep, printed beside its own mark and sweep figures as a check.
+        // Printed beside the mark and sweep times, which are measured inside this span, as a check on them.
         const uint64_t finish_ns     = nsBetween(t_after_root_push, t_done);
         const uint64_t accounted_ns  = root_scan_ns + root_push_ns
                                      + phase_profile.mark_ns
@@ -1091,7 +1095,7 @@ void ThreadLocalHeap::majorGC(GCStats::MajorReason reason) {
         const int64_t  unaccounted_ns =
             static_cast<int64_t>(total_ns) - static_cast<int64_t>(accounted_ns);
 
-        // The major's sequence number exists only in statistics builds; 0 otherwise.
+        // Only statistics builds number the majors.
 #if ENABLE_GC_STATS
         const unsigned long long major_gc_seq = (unsigned long long)stats_.major_gc_count;
 #else
@@ -1146,14 +1150,12 @@ void ThreadLocalHeap::majorGC(GCStats::MajorReason reason) {
 // TLA-REGION(TLH.majorGC) end
 
 bool ThreadLocalHeap::isNurseryNearFull(float threshold) const {
-    // The current capacity, not the configured one, since the nursery grows. Object bytes exclude fillers
-    // (HEAP_068).
+    // The present capacity, since the nursery grows.
     size_t total_capacity = nursery_.from_capacity_bytes_;
     size_t usage = nursery_.objectBytesAllocated();
     return usage >= static_cast<size_t>(total_capacity * threshold);
 }
 
-// The mark cycle driver (HEAP_063).
 
 template <typename F>
 void ThreadLocalHeap::forEachMajorRoot(RootSet& root_set, F&& f) {
@@ -1166,7 +1168,7 @@ void ThreadLocalHeap::forEachMajorRoot(RootSet& root_set, F&& f) {
         }
     }
     for (HPointer* slot : root_set.getSingleRoots()) f(*slot, 1);
-    // External scanners report words of stores outside the heap (HEAP_SNAPSHOT_002).
+    // A scanner reports 64-bit words of storage outside the heap.
     for (auto& scanner : root_set.getExternalRootScanners()) {
         scanner([&f](uint64_t& ref) {
             HPointer hp;
@@ -1180,7 +1182,7 @@ void ThreadLocalHeap::forEachMajorRoot(RootSet& root_set, F&& f) {
 // The incremental mark cycle.
 // ============================================================================
 
-// Returns the steady clock's time in nanoseconds.
+/// Returns the steady clock's time in nanoseconds. Only the difference of two such times means anything.
 static inline uint64_t cycleNowNs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -1205,21 +1207,21 @@ void ThreadLocalHeap::startMarkCycle(GCStats::MajorReason reason) {
 #else
     (void)reason;
 #endif
-    // The list is rebuilt; the minor that just ran updated the slots in place, so they hold the new addresses.
+    // Finds the same slots as the walk that began this pause. The minor collection has updated what they hold.
     collectStackRootsFromStackMap();
     RootSet& root_set = nursery_.getRootSet();
     p1::verifyOldGen(old_gen_, "cycle-start");
 
-    // With incremental marking off, the cycle exists only to mark on several threads, and has no steps.
+    // With incremental marking off, a cycle is used only to mark on several threads, and it has no steps.
     const uint32_t slices = config_->incremental_mark ? config_->incremental_mark_slices : 0;
     old_gen_.beginMarkCycle(*parent_, slices);
-    ECO_TLA_TRACE("t0", "T", slices);   // M1 trace: P_T0 (the snapshot's greys follow)
+    ECO_TLA_TRACE("t0", "T", slices);   // the greys of the snapshot follow
     cycle_t0_wall_ns_ = t_start;
     cycle_mark_ns_ = 0;
     cycle_inpause_ns_ = 0;
 
-    // The snapshot: the old objects every root refers to are greyed. Young targets are dropped in snapshot mode,
-    // because the old objects every young object refers to are greyed below.
+    // The snapshot greys the old objects that the roots refer to. In snapshot mode a reference to a young object is
+    // dropped, because every young object is visited below and the old objects it refers to are greyed then.
     old_gen_.setSnapshotMode(true);
     for (HPointer* root : root_set.getRoots()) old_gen_.markHPointer(*root);
     for (uint64_t* root : root_set.getJitRoots()) old_gen_.markJitRootRaw(*root, *parent_);
@@ -1231,7 +1233,8 @@ void ThreadLocalHeap::startMarkCycle(GCStats::MajorReason reason) {
     size_t surv_bytes = 0;
     size_t survivors = 0;
     if (!test_snapshot_skip_young_walk_) {
-        // In region mode this includes the Tenuring extent, which is young at t0 and promoted after it.
+        // In region mode this includes the survivors that this pause's tenure job is about to promote. They are still
+        // young.
         survivors = nursery_.forEachYoung(
             [&](void* obj) { old_gen_.markChildren(obj); }, &surv_bytes);
     }
@@ -1243,17 +1246,17 @@ void ThreadLocalHeap::startMarkCycle(GCStats::MajorReason reason) {
     (void)survivors;
 #endif
 #if ECO_HEAP_VALIDATE
-    // IM1: every old object reachable at t0 must be marked at the handoff; record them now, unless there are too
-    // many.
+    // At the handoff, every old object that can be reached now must be marked. The list is dropped if it was cut
+    // short.
     {
         bool complete = false;
         old_gen_.cycle_t0_reach_ = traceOldReachableForValidation(&complete);
         if (!complete) old_gen_.cycle_t0_reach_.clear();
     }
 #endif
-    // Last of the t0 work, because background markers may start here and nothing else in this pause may run
-    // beside them.
-    ECO_TLA_TRACE("t0end", "greys", old_gen_.markStackSize());   // no marker is running yet (IM14)
+    // This must be the last of the t0 work. It may start markers in the background, and nothing else that this pause
+    // does to the mark may run beside them.
+    ECO_TLA_TRACE("t0end", "greys", old_gen_.markStackSize());   // no marker is running yet
     old_gen_.afterSnapshot();
     notePauseCycleWork(0);
     const uint64_t dur = cycleNowNs() - t_start;
@@ -1266,7 +1269,7 @@ void ThreadLocalHeap::startMarkCycle(GCStats::MajorReason reason) {
         if (dur > im.t0_ns_max) im.t0_ns_max = dur;
     }
 #endif
-    // No steps: the whole cycle runs in this pause.
+    // With no steps, no later pause would finish the cycle.
     if (slices == 0) {
         finishMarkCycleNow(OldGenSpace::CycleFinish::Schedule);
     }
@@ -1284,8 +1287,9 @@ void ThreadLocalHeap::stepMarkCycle() {
         finishMarkCycleNow(OldGenSpace::CycleFinish::Pressure);
         return;
     }
-    // HEAP_084: the cycle has deferred more dead large bodies than the heap should carry to its handoff, so it
-    // finishes now, exactly as a pressure finish does. Before the step, which may reap (M1's trace rule).
+    // The cycle has put off freeing too many dead bodies and YLOS objects. It is finished as it is for lack of
+    // memory, and recorded with the same reason. The test comes before the step because the step may join the
+    // background markers.
     if (old_gen_.cycleDeferredFinishDue(deferredFinishFloor())) {
 #if ENABLE_GC_STATS
         old_gen_.getStats().im.finish_deferred++;
@@ -1297,12 +1301,13 @@ void ThreadLocalHeap::stepMarkCycle() {
     const bool conc = old_gen_.concurrentCycle();
     (void)old_gen_.cycleStep();
 #if ECO_HEAP_VALIDATE
-    // IM6 reads every marker's totals, so only while no background marker runs.
+    // The check reads the counts of every marker, so it cannot run beside background markers.
     if (old_gen_.bgEpisode() != OldGenSpace::BgEpisode::Running) {
         old_gen_.validateCycleUniformLive("mark slice", /*exact=*/false);
     }
 #endif
-    // A concurrent step that did no marking in the pause leaves it a plain minor pause, and is not timed.
+    // A pause in which a concurrent step did no marking is logged as a plain minor one, and its time is not charged
+    // to the cycle.
     if (conc && !old_gen_.lastStepHadPauseWork()) return;
     notePauseCycleWork(1);
     const uint64_t dur = cycleNowNs() - t_start;
@@ -1339,8 +1344,7 @@ void ThreadLocalHeap::finishMarkCycleNow(OldGenSpace::CycleFinish why) {
 // TLA-REGION(TLH.completeMarkCycle) begin
 void ThreadLocalHeap::completeMarkCycle(OldGenSpace::CycleFinish why) {
 #if ECO_HEAP_VALIDATE
-    // IM1 and IM2, checked before anything is freed: everything reachable at t0, and everything reachable now,
-    // is marked.
+    // Nothing has been freed yet, so both what could be reached at t0 and what can be reached now must be marked.
     old_gen_.assertAllMarked(old_gen_.cycle_t0_reach_, "IM1 reachable at t0");
     old_gen_.cycle_t0_reach_.clear();
     {
@@ -1361,7 +1365,7 @@ void ThreadLocalHeap::completeMarkCycle(OldGenSpace::CycleFinish why) {
 #endif
     const uint64_t units = old_gen_.cycleUnitsDone();
     const uint32_t span_minors = old_gen_.cycleMinorsSinceT0();
-    const uint64_t deferred = old_gen_.cycleDeferredBytes();   // the handoff frees them
+    const uint64_t deferred = old_gen_.cycleDeferredBytes();   // read before the handoff frees them
 #if ENABLE_GC_STATS
     {
         IncrMarkStats& im = old_gen_.getStats().im;
@@ -1375,11 +1379,11 @@ void ThreadLocalHeap::completeMarkCycle(OldGenSpace::CycleFinish why) {
 #else
     old_gen_.handoffMarkCycle(nullptr, &prof);
 #endif
-    // M1 trace: H_Free (logged after the tail, whose "tail" probe records the marks it frees by)
+    // Logged after the handoff, during which a trace build records the marks that it frees by.
     ECO_TLA_TRACE("handoff", "k", span_minors,
                   "why", why == OldGenSpace::CycleFinish::Pressure ? "pressure"
                          : why == OldGenSpace::CycleFinish::Join ? "join" : "schedule");
-    pause_had_major_ = true;   // the sync point counts a cycle as one major
+    pause_had_major_ = true;   // for the sync point, a cycle is one major, counted at its handoff
     notePauseCycleWork(2);
     const uint64_t dur = cycleNowNs() - t_start;
     if (gcPhaseProfileEnabled()) {
@@ -1424,8 +1428,8 @@ void ThreadLocalHeap::completeMarkCycle(OldGenSpace::CycleFinish why) {
             stats_.major_gc_events[stats_.major_gc_events_used - 1];
         gcEventLogMajor(ev.seq, ev.start_ns, ev.total_ns, ev.mark_ns, ev.sweep_ns,
                         ev.root_scan_ns + ev.root_push_ns, gcMajorReasonName(ev.reason));
-        // The event log's row layout is fixed, so the cycle's progress and pacing go in its reason field as
-        // key=value pairs.
+        // The columns of the event log are fixed, so the cycle's progress and pacing go into its reason column, as
+        // `key=value` pairs.
         const OldGenSpace::CycleProgress cp = old_gen_.cycleProgress();
         char reason[256];
         std::snprintf(reason, sizeof reason,
@@ -1447,8 +1451,10 @@ void ThreadLocalHeap::completeMarkCycle(OldGenSpace::CycleFinish why) {
 // TLA-REGION(TLH.completeMarkCycle) end
 
 #if ECO_HEAP_VALIDATE
-// Independent of the mark: its own visited set, and visitHeapChildren rather than markChildren.
+// Kept independent of the mark that it checks: it has its own visited set, and it finds children with
+// `visitHeapChildren` and not `markChildren`.
 std::vector<void*> ThreadLocalHeap::traceOldReachableForValidation(bool* complete) {
+    // The number of objects visited after which the search is given up.
     constexpr size_t kCap = 5'000'000;
     std::unordered_set<void*> seen;
     std::vector<void*> stack;
@@ -1464,7 +1470,7 @@ std::vector<void*> ThreadLocalHeap::traceOldReachableForValidation(bool* complet
     for (uint64_t* root : root_set.getJitRoots()) {
         const uint64_t val = *root;
         if (isConstantBits(val)) continue;
-        void* o = hpToAddr(hpFromBits(val));   // a tagged word (HEAP_086) decoded to its address
+        void* o = hpToAddr(hpFromBits(val));   // the word may carry a constructor tag above the address
         if (o && parent_->isInHeap(o) && seen.insert(o).second) stack.push_back(o);
     }
     forEachMajorRoot(root_set, [&](HPointer& hp, int) { push(hp); });
@@ -1474,7 +1480,7 @@ std::vector<void*> ThreadLocalHeap::traceOldReachableForValidation(bool* complet
         void* o = stack.back();
         stack.pop_back();
         if (old_gen_.contains(o)) old_out.push_back(o);
-        if (old_gen_.isRawBody(o)) continue;   // HEAP_081: header-less, no children
+        if (old_gen_.isRawBody(o)) continue;   // a body has no header and no children
         visitHeapChildren(o, [&](HPointer& c) { push(c); });
     }
     return old_out;
@@ -1491,8 +1497,11 @@ const std::unordered_set<HPointer*>& ThreadLocalHeap::collectRoots() {
 
 namespace {
 
-// The fatal ends of a GC or check walk (HEAP_101). `c` is the cursor at the frame the walk ended at; `kind` names
-// the walk ("frame-record" or "unwinder"); `where` is null for a GC walk, else the check walk's site.
+/// Prints why the end of a stack walk is not acceptable, and aborts.
+///
+/// `verdict` is the judgement on it. `c` is the walk's cursor, where it stopped, and `o` the walk's options. `kind`
+/// names the sort of walk, "frame-record" or "unwinder". `where` names the place that asked for a check walk, and is
+/// null for the walk of a collection.
 [[noreturn]] void failWalkEnd(StackWalkCheck::EndVerdict verdict, const StackUnwind::Cursor& c,
                               const StackUnwind::WalkOptions& o, const char* kind, const char* where) {
     const char* site = where != nullptr ? where : "a collection";
@@ -1528,7 +1537,8 @@ namespace {
     std::abort();
 }
 
-// Aborts on a difference `diff` between the Fast walk's trace and the unwinder walk's (HEAP_101).
+/// Prints `diff`, the first difference between the two walks of check mode, with a summary of both, and aborts.
+/// `where` is as for `failWalkEnd`.
 [[noreturn]] void failWalkDifference(const std::string& diff, const StackWalkCheck::Trace& fast,
                                      const StackWalkCheck::Trace& unwinder, const char* where) {
     if (where != nullptr)
@@ -1542,7 +1552,9 @@ namespace {
     std::abort();
 }
 
-// Checks one walk's end and aborts when it is not acceptable.
+/// Aborts, through `failWalkEnd`, unless a walk may end as `end`, which `StackWalkCheck::classifyWalkEnd` decides.
+/// `c` and `o` are the walk's cursor and options, `checking` is whether it was made in check mode, and `where` is as
+/// for `failWalkEnd`.
 void checkWalkEnd(StackUnwind::WalkEnd end, const StackUnwind::Cursor& c, const StackUnwind::WalkOptions& o,
                   bool checking, const char* where) {
     const StackWalkCheck::EndVerdict v = StackWalkCheck::classifyWalkEnd(end, o.floor != 0, c.fastMode(), checking);
@@ -1564,16 +1576,14 @@ const StackUnwind::StackBounds& ThreadLocalHeap::stackBoundsForWalk() {
     return stack_bounds_;
 }
 
-// The GC stack walk (HEAP_020, HEAP_101). In a process with JIT code (`JitCode::any()`, Linux x86-64) the walk is a
-// Fast one: it leaves the JIT frames that have a stack-map record by their frame record and steps every other frame
-// with the private libunwind copy, so its cost does not depend on how many JIT FDEs are registered; it stops at the
-// walk floor that eco::runProgram sets around the program's main. Elsewhere it steps every frame with the unwinder,
-// as it always did. In check mode (`walkCheckEnabled`) the other walk runs too, from the same start, and the two
-// are compared.
+// The walk that finds the roots is a Fast one when the process has JIT code and the platform allows it. That is meant
+// to keep its cost from growing with the amount of JIT code whose unwind data is registered. Otherwise it is an
+// unwinder walk. `StackUnwind.hpp` explains the two. In check mode a walk of the other kind follows from the same
+// start, and the two are compared.
 ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap() {
     StackWalkCounts counts;
-    // The one check per walk that the stack map is indexed, and the one snapshot of its sections this
-    // walk pins (HEAP_098, HEAP_100); the frames below query it without repeating either.
+    // Taken once for the whole walk, so that every frame is looked up in the same set of sections and the lookups
+    // need no further check.
     const StackMapLookup sm = globalStackMap().lookup();
     if (sm.empty()) {
 #if ECO_GC_DEBUG
@@ -1589,20 +1599,19 @@ ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap(
     StackMapRoots& sm_roots = stack_map_roots_;
     sm_roots.clear();
 
-    // What to add to a frame's IP to get the key the stack map records it under. For each caller frame the
-    // unwinder gives the return address, which is that key.
+    // What to add to a frame's instruction pointer to get the address that the stack map records it under. For a
+    // caller's frame that pointer is the return address, which is the address recorded.
     static constexpr int kIpToReturnAddressBias = 0;
 
-    // From this frame, which stays live for the whole walk, captured in place (StackUnwindCapture.hpp); or, inside
-    // a host callback, from the transition frame the runtime captured before it called the host (HEAP_096), since
-    // the frames above it are the host's and may have no unwind information. The frames skipped hold no heap
-    // pointers but rooted ones (RootedElems, the direct builders' scanned stacks).
+    // The walk starts from this frame, which stays live throughout. Inside a host callback it starts from the frame
+    // that called the host, because the host's frames may have no unwind information. The frames skipped may hold
+    // heap pointers only if those are also rooted in another way, as the runtime functions that a host can call do.
     using namespace StackUnwind;
     Context local{NoCapture{}};
     captureHere(local);
     Context& start = host_boundary_ != nullptr && !test_walk_ignores_boundary_ ? *host_boundary_ : local;
 
-    // The production walk is a Fast one only in a process with JIT code (M27); check mode also runs the other one.
+    // Without JIT code nothing would be gained by a Fast walk. Check mode makes both kinds.
     const bool jit = ECO_FP_WALK && JitCode::any();
     const bool checking = walkCheckEnabled();
     WalkOptions opts;
@@ -1614,9 +1623,9 @@ ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap(
     Allocator& alloc = Allocator::instance();
     StackWalkCheck::Trace keptTrace;
 
-    // Reads the roots of the frame at `c`: for a frame with a record, the slots of its `Indirect` locations that hold
-    // a heap pointer, pushed to the stack-map roots when `keep` (the production walk) and recorded in `trace` when
-    // it is not null (check mode). Returns whether the frame has a record.
+    // Handles the frame at `c` and returns whether it has a stack-map record. In a frame with one, a slot holding the
+    // address of a heap object is a root. `keep` is true for the walk that finds the roots, which counts and stores
+    // them. `trace`, if not null, receives the frame and its slots for the comparison.
     auto readFrame = [&](Cursor& c, StackWalkCheck::Trace* trace, bool keep) -> bool {
         if (keep) ++counts.frames_walked;
         const uintptr_t ip = c.ip();
@@ -1627,14 +1636,16 @@ ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap(
         if (keep) ++counts.frames_matched;
         if (trace != nullptr) trace->recordFrames.push_back(StackWalkCheck::Frame{ip, c.sp(), c.fp()});
 
-        // Each location is read from the section where it lies (HEAP_098).
+        // An `Indirect` location is a stack slot, given as an offset from a register. No other kind names a slot to
+        // update.
         for (const StackMapLocation loc : rec.locations()) {
             if (loc.kind != StackMapLocation::Indirect) {
                 continue;
             }
             uintptr_t base = 0;
             if (!c.getRegister(loc.dwarfRegNum, base)) {
-                // A Fast cursor knows only sp and fp, which is all eco's statepoint frames use (HEAP_101).
+                // A Fast cursor knows only the stack and frame pointers, and compiled code's records should use no
+                // others. To go on would be to miss a root.
                 if (c.fastMode()) {
                     std::fprintf(stderr,
                                  "[gc] FATAL: stack-map location base register %u at ip %p is neither sp nor fp "
@@ -1649,11 +1660,11 @@ ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap(
             auto* slot = reinterpret_cast<HPointer*>(addr);
 
             HPointer potential = *slot;
-            // An embedded constant is not a heap object, and resolve() asserts it is not given one.
+            // An embedded constant refers to no object, and `resolve` must not be given one.
             if (potential.ptr_ind != 0) {
                 continue;
             }
-            // A slot the stack map lists may hold null, and resolve() must not be given it.
+            // Nor must it be given null, which a listed slot may hold.
             if (potential.ptr == 0) {
                 continue;
             }
@@ -1700,9 +1711,9 @@ ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap(
 #endif
 
     if (checking) {
-        // The other walk, from the same start, with the same floor and slot filter, writing only its own trace
-        // (HEAP_020). In a process without JIT code the Fast walk leaves every record frame by its frame record, so
-        // the native corpus exercises that path.
+        // The other walk writes only to its own trace. Without JIT code the Fast walk is told to leave every frame
+        // that has a record by its frame record, so that programs compiled ahead of time test that way of stepping
+        // too.
         StackWalkCheck::Trace otherTrace;
         WalkOptions otherOpts = opts;
         otherOpts.fpStepAllRecords = !jit;
@@ -1754,7 +1765,7 @@ ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap(
 
 void ThreadLocalHeap::checkStackWalkHere(const char* where) {
     if (!walkCheckEnabled()) return;
-    // The same start and stack map snapshot a collection here would use (HEAP_096, HEAP_100); no slot is read.
+    // The walks start where a collection's would and use the same stack map, but they read no slot.
     const StackMapLookup sm = globalStackMap().lookup();
     using namespace StackUnwind;
     Context local{NoCapture{}};

@@ -1,27 +1,30 @@
 //===- EcoRunner.hpp - In-process execution engine for Eco MLIR -----------===//
 //
-// Runs a program written in Eco dialect MLIR inside the calling process, so that C++ code can run one and inspect
-// what it printed and returned without starting a separate executable.
+// Running a compiled Elm program normally takes an executable of its own. This component runs one inside the calling
+// process instead, so that C++ code, such as a test, can run many programs one after another and look at what each
+// returned and at the output that was captured from it.
 //
-// An `EcoRunner` takes MLIR text and loads it with the lazy JIT's loader (`eco::jit::loadProgram`,
-// plans/eco-run-jit-05-lazy-engine.md): the closed-world Eco-to-LLVM pipeline once, then each unit lowered by the AOT
-// backend on a compile thread the first time one of its functions is called (or every unit before `main` in eager
-// mode). It then calls `main`. The result is a `RunResult`.
+// An `EcoRunner` takes a program as MLIR, loads it with `eco::jit::loadProgram` and calls its `main` through
+// `eco::runProgram`, which has the start sequence. The loader cuts the program into units, groups of functions that are
+// lowered to machine code together. Where the platform allows it, a unit that need not be ready at the start is by
+// default lowered on a compile thread when one of its functions is first called, or possibly earlier, if such a thread
+// is idle. A run is described by a `RunResult`.
 //
-// `ECO_RUNNER_FLAGS` adds engine flags to every run of every runner: blank-separated `-O0`..`-O3`, `--eager` and
-// `--jit-threads=<n>` (0..256), the last occurrence winning. An invalid value makes every run fail with
-// `ECO_RUNNER_FLAGS: <error>`.
+// Each run has its own compiler state, but the runtime under it belongs to the process. The heap is that of the one
+// `Elm::Allocator`, the collector finds roots in compiled code through the one `Elm::globalStackMap`, and the exit code
+// is the one that `eco_set_exit_code` records. Two things follow. Runs must not overlap, whether they come from one
+// runner or from several. And a run starts with whatever state the allocator was left in, unless `EcoRunner::reset` is
+// called first.
 //
-// The compiled program runs on the process's runtime, not on a private copy of it, and is started by the runtime's
-// one start sequence, `eco::runProgram` (runtime/src/platform/ProgramStart.hpp). The heap is the one
-// `Elm::Allocator` instance, the GC's stack map table is the one `Elm::globalStackMap`, and the exit code is the one
-// `eco_set_exit_code` keeps. A run makes the calling thread the mutator for its duration, as
-// `Elm::Allocator::initThread` describes, or with `Options::programThread` a new thread of
-// `eco::kProgramStackSize` bytes. Two runs therefore must not overlap, from one runner or from several, and a run
-// inherits whatever heap state earlier runs left unless `reset` is called between them. Only printed output is kept
-// per thread: the capture functions below redirect the calling thread's print destination, which is set by
-// `eco_set_output_stream`; with `programThread` the calling thread's destination is carried onto the program's
-// thread for the run.
+// The output of the runtime's print functions, in contrast, is directed per thread. Each thread has a print
+// destination, which `eco_set_output_stream` sets, and the capture functions below point the calling thread's at a
+// buffer. Text written directly to stdout or stderr does not go through it.
+//
+// The environment variable `ECO_RUNNER_FLAGS` changes the engine settings of the runners in a process without a change
+// to their code. It holds flags separated by spaces, which take precedence over `EcoRunner::Options`: `-O0` to `-O3`,
+// `--eager`, `--jit-threads=<n>` with n from 0 to 256, `--speculate=off|plan|refs` and `--tier=off|on`. A later flag
+// replaces an earlier one, except that nothing takes back `--eager`. A runner reads the variable when it is
+// constructed. If the value is invalid, its runs fail with the message `ECO_RUNNER_FLAGS: <error>`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -44,46 +47,50 @@ namespace eco {
 // Output Capture API
 //===----------------------------------------------------------------------===//
 
-// Starts collecting, in a buffer of the calling thread's, everything the runtime prints on that thread, instead of
-// writing it to stderr.
-//
-// What counts as printed output is what `eco_set_output_stream` redirects. Any text the buffer already held is
-// discarded, and the thread's previous print destination is replaced, not saved.
+/// Starts collecting what the runtime prints on the calling thread, instead of writing it to stderr.
+///
+/// `eco_set_output_stream` says which output that is. Text already captured on this thread is discarded. The thread's
+/// previous print destination is replaced, not saved.
 void startOutputCapture();
 
-// Returns the calling thread's captured text and empties the buffer, and sends that thread's printed output to stderr
-// again.
-//
-// Returns an empty string if `startOutputCapture` was not called on this thread since the buffer was last emptied.
+/// Returns the text captured on the calling thread, forgets it, and makes stderr the thread's print destination.
+///
+/// Returns an empty string if this thread is not capturing. Its print destination becomes stderr even then.
 std::string stopOutputCapture();
 
-// Returns whether the calling thread is between `startOutputCapture` and `stopOutputCapture`.
-//
-// It reflects only those two functions: a destination set directly with `eco_set_output_stream` is not seen.
+/// Returns whether the calling thread has called `startOutputCapture` and not yet `stopOutputCapture`.
+///
+/// A destination set directly with `eco_set_output_stream` makes no difference to the result.
 bool isCapturingOutput();
 
 //===----------------------------------------------------------------------===//
 // RunResult
 //===----------------------------------------------------------------------===//
 
-/**
- * The outcome of one `EcoRunner::run` or `EcoRunner::runFile`: whether the program ran, and what it returned and
- * printed.
- *
- * `success` is false when the source could not be read, parsed or lowered, the engine could not be built, or the
- * module has no `main` to call; `errorMessage` then says which. A program that calls `eco_crash` ends the
- * process instead of producing a result.
- */
+/// The outcome of one `EcoRunner::run` or `EcoRunner::runFile`.
+///
+/// `success` is false, and `errorMessage` says why, if the program could not be read, loaded or started, if
+/// `ECO_RUNNER_FLAGS` is invalid, or if the load refuses the value of another environment variable. In a build with
+/// `ECO_RUN_TIER_TESTING` it is also false if an `ECO_RUN_TIER_TEST_*` variable is invalid, or if a run that such a
+/// variable asks to be checked did not use tier-1 code as expected. That check comes after `main` has returned, so
+/// `output` is then filled in.
+///
+/// There is no result for a program that ends the process, as `eco_crash` does.
 struct RunResult {
     bool success = false;
-    int64_t returnValue = 0;           // What `main` wrote to the call's 64-bit result slot; 0 unless `success`.
-    int exitCode = 0;                  // The exit code the program recorded, or 0; 0 unless `success`.
-    std::string output;                // What this thread printed in `main` if `Options::captureOutput`; else empty.
-    std::string errorMessage;          // Empty when `success`.
-    bool tierOn = false;               // Tiering (eco-run's tier-up, HEAP_106) was running when `main` started.
-    uint64_t tierPublished = 0;        // Units whose tier-1 object was published during the run.
+    /// What calling `main` as a function that returns an `int64_t` gave; 0 unless `success`. The program's heap is
+    /// gone, so if this is a reference to a heap object it must not be followed.
+    int64_t returnValue = 0;
+    int exitCode = 0;                  ///< The exit code the program recorded, or 0 if none; 0 unless `success`.
+    /// What `main` sent to its thread's print destination, such as the text of `Debug.log`; empty without
+    /// `Options::captureOutput`.
+    std::string output;
+    std::string errorMessage;          ///< Empty when `success`.
+    /// Whether tiering, which lowers busy units again at a higher level, was on when `main` started.
+    bool tierOn = false;
+    uint64_t tierPublished = 0;        ///< Units whose code from that second lowering, tier 1, was put into use.
 
-    // Returns `success`.
+    /// Returns `success`.
     explicit operator bool() const { return success; }
 };
 
@@ -91,58 +98,58 @@ struct RunResult {
 // EcoRunner
 //===----------------------------------------------------------------------===//
 
-/**
- * A reusable driver that compiles Eco dialect MLIR and runs its `main` in this process.
- *
- * Each run is independent at the compiler level: it parses into a fresh MLIR context and builds a fresh engine,
- * which is destroyed when the run returns. At the runtime level it is not, as the file comment says: runs share
- * the process heap, stack map table and exit code, must not overlap, and are isolated from one another only by
- * `reset`.
- *
- * Constructing a runner initializes LLVM's native target, once per process, and outside Windows sets `SIGPIPE`
- * to be ignored for the whole process, so that a write to a closed pipe fails with an error instead of killing it.
- *
- * A runner can be moved but not copied. A moved-from runner may only be assigned to or destroyed; `run` and
- * `runFile` on it dereference a null pointer.
- *
- * @code
- *     EcoRunner runner;
- *     runner.reset();
- *     auto result = runner.runFile("test.mlir");
- *     if (result.success) {
- *         // Check result.output, result.returnValue
- *     }
- * @endcode
- */
+/// A runner of Eco MLIR programs in this process, with the settings it applies to each run.
+///
+/// Each run parses into a fresh MLIR context and makes a fresh engine, which is destroyed before the run returns. The
+/// runtime is shared, as the file comment describes: runs must not overlap, and `reset` discards every heap in the
+/// process.
+///
+/// Except on Windows, constructing a runner sets SIGPIPE to be ignored for the whole process, so that a write to a
+/// closed pipe fails with an error instead of ending the process.
+///
+/// A runner can be moved but not copied. A moved-from runner may only be assigned to or destroyed.
+///
+///     EcoRunner runner;
+///     runner.reset();
+///     auto result = runner.runFile("test.mlir");
+///     if (result.success) {
+///         // Check result.output, result.returnValue
+///     }
 class EcoRunner {
 public:
-    /**
-     * The settings a runner applies to each run.
-     */
+    /// The settings of a run. Flags in `ECO_RUNNER_FLAGS` take precedence over them.
     struct Options {
-        unsigned optLevel = 0;         // The level every unit is lowered at, 0..3.
-        unsigned jitThreads = 0;       // Compile threads, 0..256; 0 automatic.
-        bool eager = false;            // Lowers every unit before `main` instead of on first call.
-        // Which units idle compile threads lower ahead of their first call: Default is ECO_RUN_SPECULATE, else
-        // `plan` (plans/eco-run-jit-06-speculative-lowering.md); off in eager mode and with one compile thread.
+        unsigned optLevel = 0;         ///< The level units are lowered at, 0 to 3; a higher number counts as 3.
+        unsigned jitThreads = 0;       ///< Compile threads, at most 256; 0 lets the engine choose.
+        /// Whether every unit is lowered before `main`. `ECO_JIT_EAGER=1` asks for the same, and it is always done on a
+        /// platform other than Linux x86-64.
+        bool eager = false;
+        /// Which units idle compile threads lower ahead of their first call. For `Default`, `ECO_RUN_SPECULATE`
+        /// decides, or else `eco::jit::kDefaultSpeculatePolicy`. In eager mode, with one compile thread or with one
+        /// available CPU, the policy is `Off`.
         eco::jit::SpeculatePolicy speculate = eco::jit::SpeculatePolicy::Default;
-        // Whether hot units are lowered again at -O2 while the program runs (plans/eco-run-tiering.md): Default is
-        // ECO_RUN_TIER, else off.
+        /// Whether busy units are lowered again at `eco::jit::kTierUpLevel` while the program runs. For `Default`,
+        /// `ECO_RUN_TIER` decides, or else it is off. `eco::jit::resolveTierPolicyWith` lists when `On` is refused, for
+        /// example in eager mode. The program then runs without tiering.
         eco::jit::TierPolicy tier = eco::jit::TierPolicy::Default;
-        bool captureOutput = true;     // Collects what `main` prints into `RunResult::output`.
+        /// Whether `RunResult::output` collects what `main` sends to its thread's print destination.
+        bool captureOutput = true;
 
-        // Runs `main` on a new thread of `eco::kProgramStackSize` bytes, as a native executable does, instead of on
-        // the calling thread. The calling thread's print destination (`eco_set_output_stream`) is carried onto that
-        // thread for the run, and output capture happens there. Off by default.
+        /// Whether the program runs on a new thread with a stack of `eco::kProgramStackSize` bytes, instead of on the
+        /// calling thread. If the thread cannot be created, the calling thread is used after all, and once `main` has
+        /// returned its print destination is stderr.
+        ///
+        /// Without `captureOutput`, the new thread gets the calling thread's print destination for the time that `main`
+        /// runs.
         bool programThread = false;
 
-        // The linker (plans/eco-run-jit-11-jitlink.md); empty: ECO_JIT_LINKER, else the platform default.
+        /// The linker. If it is not set, `ECO_JIT_LINKER` names it, or else it is the platform's default.
         std::optional<eco::jit::JITLinkerKind> linker;
     };
 
-    // Creates a runner with the default `Options`.
+    /// Creates a runner with the default `Options`.
     EcoRunner();
-    // Creates a runner that applies `options` to each run.
+    /// Creates a runner that applies `options` to each run.
     explicit EcoRunner(const Options& options);
     ~EcoRunner();
 
@@ -151,38 +158,46 @@ public:
     EcoRunner(EcoRunner&&) noexcept;
     EcoRunner& operator=(EcoRunner&&) noexcept;
 
-    // Discards the process heap and every thread's heap, and reconfigures the allocator with the configuration the
-    // environment gives: the defaults, overridden by `$ECO_HEAP_CONFIG` and the `ECO_GC_*` and `ECO_NURSERY_*`
-    // variables, as `Elm::Allocator::environmentConfig` describes.
-    //
-    // It affects the whole process, not only this runner, and must not be called while a run is in progress.
-    // Applying the environment's configuration, rather than keeping the current one, means that a run after
-    // `reset` sees the configuration a standalone program would, whatever some other code installed before.
-    // Throws what `Elm::Allocator::environmentConfig` throws for an invalid configuration.
+    /// Discards the heaps of all threads and gives the allocator the configuration that a process started now would
+    /// have.
+    ///
+    /// That is the default one, overridden by the environment as `Elm::Allocator::environmentConfig` describes,
+    /// whatever other code installed before. The helper jitter, a test setting that the function also returns, is not
+    /// applied. Throws what that function throws for an invalid configuration.
+    ///
+    /// The whole process is affected, not only this runner. It must not be called while a program is running. A thread
+    /// other than the caller that had a heap may be left with a pointer to the destroyed one, and must not use the Elm
+    /// heap, or run a program on itself, while it has that pointer. The exit code and the stack maps are left alone.
     void reset();
 
-    // Parses `source` as an MLIR module, loads it into the lazy JIT, and calls its `main` on the calling thread, or
-    // on a new thread of `eco::kProgramStackSize` bytes with `Options::programThread`.
-    //
-    // `main` must take no arguments and return nothing wider than 64 bits; nothing checks this. The module is
-    // loaded first (its data, start-up and pinned units linked, their stack map sections added to
-    // `Elm::globalStackMap`). Then, in the steps of `eco::runProgram`, the run initializes the allocator if nothing
-    // has, makes the running thread the mutator, registers the kernel's GC roots, checks the stack maps, calls
-    // `__eco_init_globals` if the module defines it, registers the effect managers, and sets the exit code to 0 so
-    // that a code recorded by an earlier run does not show through. Once the call to `main` returns, with or without
-    // an error, the running thread's heap is destroyed, then the engine (its sections leave the stack map). A unit
-    // that fails to lower after the program started ends the process with status 125 and one line
-    // `EcoRunner: cannot lower or link <function>: <error>`.
+    /// Loads the program in `source` and runs its `main`, on the thread that `Options::programThread` selects.
+    ///
+    /// `source` holds a program in a form that `eco::jit::loadProgram` accepts. Its `main` must take no arguments and
+    /// return at most 64 bits, which nothing here checks. The call blocks until `main` has returned, the heap of the
+    /// thread that ran it is destroyed, and then the engine with the program's code.
+    ///
+    /// If the program runs on the calling thread, a heap that the thread already has is used and destroyed. With
+    /// `Options::captureOutput` a run that reaches `main` then also ends any capture in progress on the thread, and
+    /// leaves its print destination at stderr.
+    ///
+    /// If the program's thread has no heap when the program starts and another thread has one, the process is aborted,
+    /// unless `Elm::Allocator::allowMultipleMutators` permits a second heap. For a program on a new thread, a
+    /// heap of the calling thread is such a heap.
+    ///
+    /// Once the program has been loaded, a unit that it needs and that cannot be lowered ends the process with status
+    /// 125, after the line `EcoRunner: cannot lower or link <function>: <error>` on stderr. An LLVM fatal error
+    /// normally ends the process with that status too, even during the load. Exceptions, such as the allocator's for an
+    /// invalid configuration, are not caught; `eco::runProgram` says what they leave behind.
     RunResult run(const std::string& source);
 
-    // Reads the file at `filePath` and runs its contents as `run` does. A file that cannot be read gives a
-    // result with `success` false.
+    /// Runs the program in the file at `filePath`, as `run` does. If the file cannot be read, the run fails.
     RunResult runFile(const std::string& filePath);
 
-    // Replaces the options applied to later runs.
+    /// Replaces the options, for later runs.
     void setOptions(const Options& options) { options_ = options; }
 
-    // Returns the options applied to each run. The reference is valid until the runner is destroyed.
+    /// Returns the options applied to each run. The reference is valid until the runner is destroyed, and shows later
+    /// changes to them.
     const Options& getOptions() const { return options_; }
 
 private:

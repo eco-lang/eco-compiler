@@ -1,20 +1,18 @@
 //===- eco_entry.cpp - Entry point wrapper for AOT-compiled binaries ------===//
 //
-// A compiled Elm program is a library of functions with no C `main` of its own,
-// so an executable needs this file: it supplies C `main`, the lookup of the
-// executable's own stack map section, and the declarations of the program's
-// symbols.
+// The C `main` of a native executable compiled from Elm.
 //
-// The code generators rename the Elm module's `main` function to `eco_main`, so
-// that the C `main` defined here can exist beside it. The start sequence itself
-// is `eco::runProgram`'s (runtime/src/platform/ProgramStart.hpp): this `main`
-// sets up the process, then has `runProgram` run the program on a new thread of
-// `eco::kProgramStackSize` bytes, which becomes the process's one mutator. The
-// process exits with the code the program recorded through `eco_set_exit_code`,
-// not with what `eco_main` returns.
+// Compiled Elm code has no C `main` of its own. This file is linked with the program to supply it. In an executable the
+// program's own function `main` is named `eco_main`, so that the two do not clash.
 //
-// Executables only: a shared-library build is started by its host through the
-// embedding API in `eco/eco_embed.h` (runtime/include) instead, and does not link this file.
+// The steps of a program's start, and their order, belong to `eco::runProgram`. This file prepares the process and
+// then gives `runProgram` what is particular to an executable: its stack maps, which are in its own image, and
+// functions that are linked into it. Those are the program's `__eco_init_globals` and `eco_main`, and the kernels'
+// registration functions.
+//
+// The process ends with the code the program recorded with `eco_set_exit_code`, not with what `eco_main` returns.
+//
+// A program built as a library does not use this file. It is started through the API in `eco/eco_embed.h` instead.
 //
 //===----------------------------------------------------------------------===//
 
@@ -26,23 +24,24 @@
 #include <cstdint>
 #include <cstdio>
 
-// Hands `Elm::globalStackMap()` the stack map section of this executable,
-// which the collector needs to find roots in Elm frames.
-//
-// The section is found by `eco::platform::findStackMapSection`. It is borrowed
-// in place (`parseInPlace`): it lies in the executable's image, which lives as
-// long as the process, and nothing reads it until the first stack walk indexes
-// it, so a program that never collects never reads it. Its addresses are
-// already the ones the code runs at, so the load base is 0. A missing section,
-// or one that fails to parse, is not reported except in `ECO_GC_DEBUG` builds;
-// the map is then left as it was or emptied.
+/// Makes the stack map section of this executable the content of `Elm::globalStackMap()`, where the collector looks
+/// up the heap pointers in the frames of compiled code.
+///
+/// The map borrows the section, which is part of the executable's loaded image and so lasts as long as the process.
+/// The addresses in it are taken to be the ones the code runs at, hence the load base of 0. Only the section's size
+/// and first byte are checked here. The rest is not read until something looks up a record, which in an
+/// `ECO_GC_DEBUG` build happens at once.
+///
+/// Failure is reported on stderr in an `ECO_GC_DEBUG` build, and not at all in others. If there is no section the map
+/// is left as it was, and if the section is refused the map is left empty. Neither failure stops the program from
+/// starting, but a collection that finds the map empty scans no stack frames.
 static void initStackMapFromSelf() {
     auto sec = eco::platform::findStackMapSection(/*addr=*/nullptr);
 
     if (sec.data && sec.size > 0) {
         bool ok = Elm::globalStackMap().parseInPlace(sec.data, sec.size, /*loadBase=*/0);
 #if ECO_GC_DEBUG
-        // `hasRecords()` indexes the section, so debug builds index it at startup.
+        // `hasRecords()` indexes the whole section, which other builds put off until the first lookup.
         fprintf(stderr, "[init] stackmap: data=%p size=%zu parsed=%d hasRecords=%d\n",
                 (void*)sec.data, sec.size, (int)ok,
                 (int)Elm::globalStackMap().hasRecords());
@@ -58,42 +57,41 @@ static void initStackMapFromSelf() {
 
 extern "C" {
 
-// Registers the program's module-level globals as GC roots. It is generated
-// code, and a program with no globals and no type graph has none.
-//
-// Outside Windows the declaration is weak, so the address is null when no
-// definition is linked. On Windows it is an ordinary declaration, which the
-// link must resolve.
+/// Registers the program's module-level globals as GC roots, apart from the slots that cache top-level constants and
+/// string literals, and registers its types with the runtime.
+///
+/// It is generated with the program, and a program that has nothing to register has none. The declaration is weak
+/// except on Windows. Where the linker accepts a weak symbol that nothing defines, the address of a missing function is
+/// null. On Windows the link needs a definition.
 #if defined(_WIN32)
 void __eco_init_globals();
 #else
 __attribute__((weak)) void __eco_init_globals();
 #endif
 
-// Runs the Elm program: the generated module's `main` function, renamed
-// `eco_main` by the code generator.
-//
-// It returns the Elm `main` value as an `!eco.value` word, not an exit
-// status. A program that exits through the kernel's process exit calls
-// `exit` and never returns.
+/// Runs the compiled program's `main`, under the name it has in an executable.
+///
+/// Returns the value of the Elm `main` as a 64-bit word, which is not an exit status. It does not return if the
+/// program ends the process itself.
 int64_t eco_main();
 
-// Registers the program's effect managers with the scheduler.
+// Defined by the Elm kernel, which holds the contract in `KernelExports.h`.
 void eco_register_all_effect_managers();
 
-// Registers the Eco kernel's own GC roots.
+// Defined by the Eco kernel, which holds the contract in its own `KernelExports.h`.
 void Eco_Kernel_register_all_gc_roots();
 
 } // extern "C"
 
-// Runs the Elm program through `eco::runProgram` and returns its exit code.
-//
-// Process setup comes first, before the program's thread starts: unbuffered
-// stdio, SIGPIPE ignored, this thread recorded as the main thread, and the GC
-// statistics handlers. The program then runs on a new thread with a stack of
-// `eco::kProgramStackSize`, or on this thread if that thread cannot be
-// created. On Windows the process is ended with `TerminateProcess` instead of
-// by returning.
+/// Runs the Elm program and returns the exit code it recorded, or 0 if it recorded none. The command line is not used
+/// here.
+///
+/// The process is set up first, on the calling thread, as `eco::initProgramProcess` and `eco::installExitStatistics`
+/// describe. The program then runs on a new thread with a stack of `eco::kProgramStackSize` bytes while this one
+/// waits, or on this thread if the new one cannot be created.
+///
+/// It returns only if the program does not end the process itself. On Windows it never returns: it ends the process
+/// with `eco_terminate_process`.
 int main(int, char **) {
     eco::initProgramProcess();
     eco::installExitStatistics();
@@ -104,23 +102,20 @@ int main(int, char **) {
         initStackMapFromSelf();
         return true;
     };
-    hooks.initGlobals = __eco_init_globals;  // null when no definition is linked (weak, POSIX)
+    hooks.initGlobals = __eco_init_globals;  // May be null, and is then skipped.
     hooks.registerEffectManagers = &eco_register_all_effect_managers;
     hooks.callMain = [](void *, int64_t *v) {
         *v = eco_main();
         return true;
     };
-    // newThread and honourExitMajorGc keep their defaults (true).
+    // `newThread` and `honourExitMajorGc` keep their default, true.
 
     const eco::ProgramResult r = eco::runProgram(hooks);
 #if defined(_WIN32)
-    // Windows ends the process here rather than by returning. The scheduler's
-    // service threads are detached and never told to stop. Returning would run
-    // `exit`, whose `ExitProcess` kills those threads, possibly while one holds
-    // a lock, and then runs DLL detach and static destructors that may need the
-    // same lock, so the process can hang. `TerminateProcess` runs neither. It
-    // also skips the `atexit` handlers, so no statistics are printed here.
-    // `eco_terminate_process` flushes the streams first and never returns.
+    // Returning would call `exit`, which can hang on Windows while the scheduler's detached service threads still
+    // run, as the declaration of `eco_terminate_process` explains. That function flushes the output streams, but it
+    // skips the `atexit` handlers, so the statistics of `installExitStatistics` are not printed when a program ends
+    // this way.
     eco_terminate_process(r.exitCode);
 #endif
     return r.exitCode;

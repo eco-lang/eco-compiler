@@ -1,4 +1,4 @@
-//===- WsDeflate.cpp - permessage-deflate engine (RFC 7692) ---------------===//
+//===- WsDeflate.cpp - permessage-deflate compression of messages ---------===//
 //
 //===----------------------------------------------------------------------===//
 
@@ -18,8 +18,7 @@ namespace {
 
 /// The number of bytes of output space `Deflater::chunk` gives zlib per call.
 constexpr size_t kDeflateStep = 64 * 1024;
-/// The four bytes a sync flush ends with, which permessage-deflate removes
-/// from every sent message and the receiver adds back.
+/// The tail: the last four bytes of a sync flush, which the sender of a message leaves out and the receiver adds back.
 constexpr unsigned char kTail[4] = {0x00, 0x00, 0xff, 0xff};
 
 } // namespace
@@ -46,7 +45,7 @@ bool Deflater::chunk(const char* p, size_t n, std::string& out) {
         }
         z.init = true;
     }
-    // The input goes to zlib in slices (ZlibFeed.hpp); only the last one is flushed.
+    // The input goes to zlib in slices (`zlibRefill`); only the last one is flushed.
     const char* rest = p;
     size_t left = n;
     z.s.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(p));
@@ -60,7 +59,7 @@ bool Deflater::chunk(const char* p, size_t n, std::string& out) {
         int r = deflate(&z.s, left == 0 ? Z_SYNC_FLUSH : Z_NO_FLUSH);
         out.resize(old + (kDeflateStep - z.s.avail_out));
         if (r == Z_BUF_ERROR) {
-            if (left == 0) return true;   // no progress possible: a repeated flush with no input
+            if (left == 0) return true;   // nothing to do: no input, and the last call flushed
         } else if (r != Z_OK) {
             return false;
         }
@@ -118,8 +117,7 @@ void Inflater::finish() {
     finished_ = true;
 }
 
-// Carries the window over by reading it out as a dictionary and setting it on
-// the reset stream.
+// `inflateReset` drops the window, so it is read out as a dictionary first and set on the reset stream.
 void Inflater::resetStream(bool keepWindow) {
     if (!z_->init) return;
     if (!keepWindow) {
@@ -152,8 +150,8 @@ Inflater::Step Inflater::step(std::string& out, size_t maxOut) {
             in_.clear();
             inOff_ = 0;
             if (!finished_) return Step::NeedInput;
-            // After a final block the stream was already reset with its window
-            // kept; resetting again with it kept is harmless.
+            // If the message had a final block, the stream was already reset there, but the bytes after that block can
+            // leave the new stream in the middle of a block. The next message must not start there.
             if (noContext_) resetStream(false);
             else if (sawFinal_) resetStream(true);
             finished_ = false;
@@ -175,8 +173,7 @@ Inflater::Step Inflater::step(std::string& out, size_t maxOut) {
         out.resize(old + produced);
         inOff_ += consumed;
         if (r == Z_STREAM_END) {
-            // A final block inside the message: what follows is a new stream
-            // that may refer back into this one.
+            // A final block inside the message: what follows is a new stream that may refer back into this one.
             sawFinal_ = true;
             resetStream(true);
             if (produced > 0) return Step::Output;

@@ -1,17 +1,34 @@
 //===- ecogen.cpp - Eco dialect parse-and-verify tool ---------------------===//
 //
-// A standalone tool for checking an `.mlir` file against the Eco dialect's verifiers,
-// without running any pass or code generation.
+// A command-line tool that checks whether a program is valid MLIR in the `eco`
+// dialect, and shows it as text, without lowering it. Despite its name it
+// generates no code: it runs no pass, and links neither the passes nor a back
+// end.
 //
-// It parses one module, runs MLIR's verifier over it, and prints the module back.
-// Only the eco and func dialects are loaded, besides MLIR's builtin dialect. Unregistered dialects are
-// allowed, so an operation from any other dialect is accepted as an opaque,
-// unverified operation, provided it is written in MLIR's generic form.
+// The input has one of the forms that `eco::loadProgramModule` reads: one MLIR
+// module, as text or bytecode, or a bundle, which holds one program as several
+// bytecode modules. The loader also verifies the module, so an invalid one is
+// reported as a failure to parse, after MLIR's own message saying what is
+// wrong.
+//
+// Only the `eco`, `func` and `builtin` dialects are loaded. An operation of
+// another dialect, such as `arith`, is held only to the rules MLIR has for
+// every operation, not to those of its own dialect. In a text input it must be
+// written in MLIR's generic form, `"arith.addi"(%a, %b) : ...`, because its own
+// syntax is not known here. A bytecode input of version 5 or later that holds
+// such an operation may fail to load, or be read wrongly; the compiler's own
+// files have an earlier version. An unknown operation of a loaded dialect, such
+// as a misspelt `eco` one, is an error.
 //
 // Usage: ecogen <input.mlir> [-o <file>] [--verify-only] [--mlir-print-debuginfo]
 //
-// The exit status is 1 if the input cannot be opened or parsed, the module fails
-// verification, or the output file cannot be opened, and 0 otherwise.
+// On success the line "Verification successful!" goes to standard output, and
+// then, without `--verify-only`, the module is printed. With the default output
+// both are in the same stream, which is therefore not valid MLIR as a whole; use
+// `-o` to get the module alone.
+//
+// The exit status is 0 on success, and 1 if the command line is wrong, the input
+// cannot be read, parsed or verified, or the output cannot be written.
 //
 //===----------------------------------------------------------------------===//
 
@@ -35,26 +52,28 @@
 using namespace mlir;
 
 namespace {
-// The path of the `.mlir` file to read; `-` reads standard input.
+/// The path of the file to read, or `-` for standard input.
 static llvm::cl::opt<std::string> inputFilename(
     llvm::cl::Positional,
     llvm::cl::desc("<input .mlir file>"),
     llvm::cl::Required);
 
-// The path the module is printed to (`-o`); `-`, the default, is standard output.
+/// The path of the file the module is printed to, or `-` for standard output. An
+/// existing file is replaced. Not used with `--verify-only`.
 static llvm::cl::opt<std::string> outputFilename(
     "o",
     llvm::cl::desc("Output filename (default: stdout)"),
     llvm::cl::value_desc("filename"),
     llvm::cl::init("-"));
 
-// Whether to stop after verification without printing the module (`--verify-only`).
+/// Whether to stop once the module is verified, without printing it. The line that
+/// reports success is still written.
 static llvm::cl::opt<bool> verifyOnly(
     "verify-only",
     llvm::cl::desc("Only verify the input, don't print output"),
     llvm::cl::init(false));
 
-// Whether the printed module carries its source locations (`--mlir-print-debuginfo`).
+/// Whether the printed module includes the source locations of its operations.
 static llvm::cl::opt<bool> printDebugInfo(
     "mlir-print-debuginfo",
     llvm::cl::desc("Print debug info in MLIR output"),
@@ -62,9 +81,11 @@ static llvm::cl::opt<bool> printDebugInfo(
 
 } // namespace
 
-// Parses the buffers in `sourceMgr` as a module in `context`, and returns it, or a
-// null `OwningOpRef` after writing an error line to standard error if parsing fails.
-// The module does not outlive `context`.
+/// Loads the program in the main buffer of `sourceMgr` as one module and verifies
+/// it, as `eco::loadProgramModule` does. If that fails, writes an error line to
+/// standard error, after MLIR's own diagnostics, and returns null.
+///
+/// The module must not outlive `context`.
 static OwningOpRef<ModuleOp> loadMLIR(MLIRContext &context,
                                        llvm::SourceMgr &sourceMgr) {
   auto module = eco::loadProgramModule(sourceMgr, &context);
@@ -75,10 +96,8 @@ static OwningOpRef<ModuleOp> loadMLIR(MLIRContext &context,
   return module;
 }
 
-// Reads, verifies and prints the module named on the command line, as the file
-// comment describes. "Verification successful!" is written to standard output
-// before the module is printed, so with the default `-o -` it precedes the module
-// in the same stream.
+/// Loads, verifies and prints the module that the command line names, and returns
+/// the exit status. The file comment gives the options, the output and the status.
 int main(int argc, char **argv) {
   llvm::InitLLVM initLLVM(argc, argv);
 
@@ -91,8 +110,8 @@ int main(int argc, char **argv) {
   context.getOrLoadDialect<eco::EcoDialect>();
   context.getOrLoadDialect<func::FuncDialect>();
 
-  // Operations of any dialect not loaded above parse as unregistered operations,
-  // which the verifier does not check.
+  // Otherwise an operation of a dialect not loaded above would be an error, and
+  // programs also use dialects such as `arith`.
   context.allowUnregisteredDialects();
 
   std::string errorMessage;
@@ -110,6 +129,8 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  // This repeats the module op's own check. The load has already verified the
+  // module and the operations inside it.
   if (failed(module->verify())) {
     llvm::errs() << "Error: Module verification failed\n";
     return 1;

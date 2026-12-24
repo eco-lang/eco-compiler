@@ -1,11 +1,60 @@
-/**
- * Tests for the stack map table (plans/lazy-stackmap-index.md, plans/eco-run-jit-04-multi-section-stackmap.md).
- *
- * `SectionBuilder` writes `__LLVM_StackMaps` sections in the v3 format, and `expectedRecords` applies the
- * rules the table must follow (blob-local function entries, records beyond the entries' counts dropped, the
- * later of two records at one return address kept) to the same input, independently of the parser. Every
- * assertion about a record goes through `locationsAt`.
- */
+// The collector finds the heap pointers in frames of compiled code only through `StackMap`. A record it fails
+// to find, or finds with the wrong locations, can mean that a live object is freed or that a stale pointer stays in
+// use. These tests give the table sections whose records are known, and check what it finds.
+//
+// Fixture. No compiler output and no real stack is involved. `SectionBuilder` writes sections byte by byte in
+// version 3 of the LLVM stack map format, with junk in two of the reserved fields. Function addresses are made-up
+// numbers. `expectedRecords` works out which records a table must hold from the same description of the section,
+// without the parser. `assertHolds` compares a map with that answer, and also asks for the addresses next to each
+// record. For tests with many sections, `fnBlob` and `unitSections` give each record locations computed from
+// its return address (`locsFor`), so that a record found at the wrong address is noticed. `finishesWithin` puts a
+// time limit on work that could hang, and `runDeathChild` runs work that is expected to abort in a child process.
+//
+// What the tests with one section establish:
+// - A map never parsed is empty. So is a map after a parse that was refused, even if an earlier one succeeded.
+// - The records of one blob are found with their locations: none, 1, 3 and 40 of them, with and without live-outs.
+// - The load base is added to the function addresses.
+// - Several blobs are read, and reading stops at a header whose version is not 3.
+// - A function without records does not shift the records of the next one. Records beyond the functions' counts are
+//   dropped. Of two records at one return address the later is kept.
+// - 4,500 records in three blobs are all found.
+// - `parse` copies the bytes. `parseInPlace` reads the caller's. A new parse replaces the old section.
+// - A record of a copied section can be read after the caller's bytes are freed.
+// - Eight threads released together to query a map not yet indexed all find every record.
+// - A property checks random sections of 1 to 4 blobs.
+//
+// What the tests with several sections establish:
+// - Sections added out of address order are found, apart from each other or with interleaved spans. For four
+//   interleaved ones every order is tried.
+// - Two sections with a record for one address are reported by `verifySections`, and a lookup of that address
+//   aborts. This is checked within one level of the map and across its two levels.
+// - Bytes that the map already borrows are refused, as are four kinds of malformed input.
+// - A parsed section is indexed no earlier than the first lookup, an added one during the add, and an added one is
+//   not indexed again by later adds.
+// - A section without records is accepted, and a lookup of a map that holds only that section is empty.
+// - A lookup keeps the set it was taken from. A removal waits for the lookups that see the section, and not for
+//   one that does not. It aborts on a thread that holds a lookup.
+// - A thread that holds a lookup can add a section while a removal waits for that lookup. Whether the two overlap
+//   depends on timing.
+// - An add that runs out of memory adds no section, and works when repeated with the header repaired.
+// - `Ownership::Copy` and `Ownership::Borrow` hold the bytes as they say. A parse replaces added sections, and
+//   sections can be added after a parse.
+// - Adds and removals work while other threads look up, and 20,000 sections can be added from 8 threads.
+// - One call removes sections from both levels.
+// - The time of a lookup stays within a wide bound as the number of sections grows.
+// - A moved-from lookup finds nothing. A lookup destroyed on another thread aborts.
+// - A property checks random sets of 1 to 600 sections.
+//
+// The *levels* are the two groups a map keeps added sections in, base and recent. An add that would leave more than
+// 256 sections in recent moves them all to base. Some tests choose their section counts to have sections in both.
+//
+// Tests that need a child process are absent on Windows, and so is part of the test across the two levels. The
+// out-of-memory test runs only on Linux.
+//
+// Among what is not tested: sections written by LLVM and walks of real stacks; `globalStackMap`; a load base other
+// than 0 for an added section; a section cut short after its first function table; running out of memory while a
+// parsed section is indexed; and data races as such, since the tests with threads check only results. The
+// program `benchmarks/stackmap-bench.cpp` has modes with threads that can be built with ThreadSanitizer.
 
 #include "StackMapTest.hpp"
 
@@ -42,46 +91,60 @@ using namespace Elm;
 namespace {
 
 // ---------------------------------------------------------------------------------------------------------
-// Building sections.
+// Building sections
 // ---------------------------------------------------------------------------------------------------------
 
+/// One location of a record, as it is to be written in a section.
 struct Loc {
-    uint8_t kind;
+    uint8_t kind;  ///< A `StackMapLocation::Kind`, or any other number.
     uint16_t size;
-    uint16_t reg;
+    uint16_t reg;  ///< The DWARF register number.
     int32_t offset;
 };
 
+/// One record, as it is to be written in a section.
 struct Rec {
     uint64_t id;
     uint32_t instOffset;
     std::vector<Loc> locs;
-    uint16_t liveOuts = 0;
+    uint16_t liveOuts = 0;  ///< How many live-out entries follow the locations. Their contents are made up.
 };
 
+/// One entry of a blob's function table.
 struct Fn {
     uint64_t address;
     uint64_t stackSize;
-    uint64_t recordCount;
+    uint64_t recordCount;  ///< How many records the entry claims. The blob may hold more or fewer.
 };
 
+/// The contents of one blob: a header with a function table, a constant pool and records. The records belong to
+/// the functions in order, each function taking as many as its `recordCount`.
 struct Blob {
     std::vector<Fn> fns;
     std::vector<uint64_t> constants;
     std::vector<Rec> recs;
 };
 
-// A section's bytes in 8-byte-aligned storage, as a loaded section is.
+/// A section's bytes, in storage aligned to 8 bytes.
+///
+/// A copy has storage of its own, so to a `StackMap` it is another section. A move keeps the bytes at the same
+/// address. The storage is longer than the section by at least 8 zero bytes, which are not part of it.
 struct Section {
     std::vector<uint64_t> words;
-    size_t size = 0;
+    size_t size = 0;  ///< The section's length in bytes.
+    /// Returns the first byte. The pointer is valid until the section is destroyed or assigned to.
     const uint8_t* data() const { return reinterpret_cast<const uint8_t*>(words.data()); }
+    /// Returns the first byte, for a test that alters the section. It is valid for as long as `data()` is.
     uint8_t* bytes() { return reinterpret_cast<uint8_t*>(words.data()); }
 };
 
+/// The bytes of a section under construction, in version 3 of the LLVM stack map format and host byte order.
+///
+/// Parts are appended in the order of the calls, and nothing checks that together they form a valid section.
 class SectionBuilder {
 public:
-    // Appends one v3 blob. A blob always ends on an 8-byte boundary.
+    /// Appends one version 3 blob, whose header counts are the sizes of the vectors in `b`. If the length so far is
+    /// a multiple of 8, it is one again afterwards, so another blob can follow at once.
     SectionBuilder& blob(const Blob& b) {
         put<uint8_t>(3);
         put<uint8_t>(0);
@@ -103,10 +166,10 @@ public:
             put<uint16_t>(static_cast<uint16_t>(r.locs.size()));
             for (const Loc& l : r.locs) {
                 put<uint8_t>(l.kind);
-                put<uint8_t>(0xA5);   // reserved: must be ignored
+                put<uint8_t>(0xA5);   // reserved: junk that a reader must ignore
                 put<uint16_t>(l.size);
                 put<uint16_t>(l.reg);
-                put<uint16_t>(0x5A5A); // reserved: must be ignored
+                put<uint16_t>(0x5A5A); // reserved: junk that a reader must ignore
                 put<int32_t>(l.offset);
             }
             pad8();
@@ -122,12 +185,13 @@ public:
         return *this;
     }
 
-    // Appends `n` bytes of `value` (trailing padding, or a header the parser must not read).
+    /// Appends `n` bytes of `value`.
     SectionBuilder& raw(size_t n, uint8_t value = 0) {
         bytes_.insert(bytes_.end(), n, value);
         return *this;
     }
 
+    /// Returns a section with the bytes appended so far.
     Section build() const {
         Section s;
         s.size = bytes_.size();
@@ -137,12 +201,14 @@ public:
     }
 
 private:
+    /// Appends the bytes of `v`, which must be an integer.
     template <class T>
     void put(T v) {
         const size_t at = bytes_.size();
         bytes_.resize(at + sizeof v);
         std::memcpy(bytes_.data() + at, &v, sizeof v);
     }
+    /// Appends zeros up to the next multiple of 8 bytes from the start.
     void pad8() {
         while (bytes_.size() % 8)
             bytes_.push_back(0);
@@ -150,6 +216,7 @@ private:
     std::vector<uint8_t> bytes_;
 };
 
+/// Builds a section of `blobs`, one after another.
 Section sectionOf(const std::vector<Blob>& blobs) {
     SectionBuilder b;
     for (const Blob& blob : blobs)
@@ -157,7 +224,11 @@ Section sectionOf(const std::vector<Blob>& blobs) {
     return b.build();
 }
 
-// The records the table must hold for `blobs`, by return address, under the eager parser's rules.
+/// Returns the locations of the records that a table must hold for a section of `blobs`, by return address.
+///
+/// It applies the rules of `StackMap::lookup` without using the parser. In each blob a function takes the next
+/// `recordCount` records. Records left over are dropped, and a later record replaces an earlier one with the same
+/// return address. `loadBase` is added to every address.
 std::map<uint64_t, std::vector<Loc>> expectedRecords(const std::vector<Blob>& blobs, uint64_t loadBase = 0) {
     std::map<uint64_t, std::vector<Loc>> out;
     for (const Blob& b : blobs) {
@@ -177,10 +248,10 @@ std::map<uint64_t, std::vector<Loc>> expectedRecords(const std::vector<Blob>& bl
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Querying the table: the one place that knows how a record is returned.
+// Querying the table
 // ---------------------------------------------------------------------------------------------------------
 
-// The locations of the record at `ra`, or nullopt if there is none.
+/// Returns the locations of the record at `ra`, found with a lookup of its own, or `nullopt` if there is none.
 std::optional<std::vector<StackMapLocation>> locationsAt(const StackMap& m, uint64_t ra) {
     const StackMapRecordRef rec = m.findRecord(ra);
     if (!rec)
@@ -191,6 +262,7 @@ std::optional<std::vector<StackMapLocation>> locationsAt(const StackMap& m, uint
     return out;
 }
 
+/// Returns whether `got` has the locations of `want`, in the same order and alike in every field.
 bool sameLocations(const std::vector<StackMapLocation>& got, const std::vector<Loc>& want) {
     if (got.size() != want.size())
         return false;
@@ -202,8 +274,8 @@ bool sameLocations(const std::vector<StackMapLocation>& got, const std::vector<L
     return true;
 }
 
-// Throws unless `m` holds exactly the records of `want`: each found with its locations, and every
-// neighbouring address that is not a key absent.
+/// Throws unless `m` counts as many records as `want` has, finds each of them with its locations, and finds
+/// nothing one byte before and after each, except where `want` has a record there too.
 void assertHolds(const StackMap& m, const std::map<uint64_t, std::vector<Loc>>& want) {
     TEST_ASSERT(m.numRecords() == want.size());
     TEST_ASSERT(m.hasRecords() == !want.empty());
@@ -221,6 +293,8 @@ void assertHolds(const StackMap& m, const std::map<uint64_t, std::vector<Loc>>& 
     }
 }
 
+/// Returns `n` made-up locations of 8 bytes. They depend on `seed`, and their kinds run through the five that the
+/// format defines.
 std::vector<Loc> someLocs(int n, int seed) {
     std::vector<Loc> v;
     for (int i = 0; i < n; ++i)
@@ -229,7 +303,8 @@ std::vector<Loc> someLocs(int n, int seed) {
     return v;
 }
 
-// One blob, two functions: records with 0, 1 and 40 locations, some with live-outs.
+/// Returns one blob with two functions of two records each. The records are at 0x400010, 0x400024, 0x401008 and
+/// 0x401030, and have 0, 1, 40 and 3 locations. The middle two have live-outs.
 std::vector<Blob> basicBlobs() {
     Blob b;
     b.fns = {Fn{0x400000, 64, 2}, Fn{0x401000, 32, 2}};
@@ -239,7 +314,7 @@ std::vector<Blob> basicBlobs() {
     return {b};
 }
 
-// A section of `blobs` blobs with `perBlob` records each, one function per blob.
+/// Returns `blobs` blobs, each with one function of `perBlob` records, 16 bytes apart and with 0 to 3 locations.
 std::vector<Blob> largeBlobs(int blobs, int perBlob) {
     std::vector<Blob> out;
     for (int bi = 0; bi < blobs; ++bi) {
@@ -253,9 +328,10 @@ std::vector<Blob> largeBlobs(int blobs, int perBlob) {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// The cases.
+// Tests with one section
 // ---------------------------------------------------------------------------------------------------------
 
+/// Checks that a new map has no records and no functions, finds nothing, and gives an empty lookup.
 void testNeverParsed() {
     StackMap m;
     TEST_ASSERT(!m.hasRecords());
@@ -265,6 +341,8 @@ void testNeverParsed() {
     TEST_ASSERT(m.lookup().empty());
 }
 
+/// Checks that `parse` refuses null bytes, 15 bytes and a version 2 header, that `parseInPlace` refuses 15 bytes, and
+/// that the map is still empty then. Also checks that a refused `parseInPlace` empties a map that had records.
 void testFailedParses() {
     Section good = sectionOf(basicBlobs());
     Section v2 = SectionBuilder().raw(16).build();
@@ -276,7 +354,6 @@ void testFailedParses() {
     TEST_ASSERT(!m.parse(v2.data(), v2.size));
     TEST_ASSERT(!m.hasRecords());
 
-    // A failed parse after a good one leaves the map empty.
     TEST_ASSERT(m.parse(good.data(), good.size));
     TEST_ASSERT(m.hasRecords());
     TEST_ASSERT(!m.parseInPlace(v2.data(), v2.size));
@@ -284,6 +361,8 @@ void testFailedParses() {
     TEST_ASSERT(!locationsAt(m, 0x400010).has_value());
 }
 
+/// Checks the records of `basicBlobs` after `parseInPlace`, and the counts of records and functions. The record
+/// without locations is found, with an empty list.
 void testOneBlob() {
     const auto blobs = basicBlobs();
     Section s = sectionOf(blobs);
@@ -296,6 +375,8 @@ void testOneBlob() {
     TEST_ASSERT(locationsAt(m, 0x401008)->size() == 40);
 }
 
+/// Checks that a section parsed with a load base has its records at the return addresses plus that base, and none at
+/// an address without it.
 void testLoadBase() {
     const auto blobs = basicBlobs();
     Section s = sectionOf(blobs);
@@ -305,6 +386,8 @@ void testLoadBase() {
     TEST_ASSERT(!locationsAt(m, 0x400010).has_value());
 }
 
+/// Checks that the records of three blobs are found when 24 zero bytes follow, and that a blob is not read when 16
+/// zero bytes, which are not a version 3 header, come before it.
 void testSeveralBlobsAndTrailingPadding() {
     std::vector<Blob> blobs = basicBlobs();
     Blob second;
@@ -319,14 +402,13 @@ void testSeveralBlobsAndTrailingPadding() {
     SectionBuilder b;
     for (const Blob& blob : blobs)
         b.blob(blob);
-    b.raw(24, 0);  // trailing zeros: not a v3 header, so reading stops
+    b.raw(24, 0);
     Section s = b.build();
     StackMap m;
     TEST_ASSERT(m.parseInPlace(s.data(), s.size));
     assertHolds(m, expectedRecords(blobs));
     TEST_ASSERT(m.numFunctions() == 2 + 3 + 1);
 
-    // A blob after a header whose version is not 3 is never read.
     SectionBuilder b2;
     b2.blob(blobs[0]);
     b2.raw(16, 0);
@@ -337,6 +419,8 @@ void testSeveralBlobsAndTrailingPadding() {
     assertHolds(m2, expectedRecords({blobs[0]}));
 }
 
+/// Checks that a function entry with no records, between two that have some, takes none of its neighbours'
+/// records.
 void testFunctionWithNoRecords() {
     Blob b;
     b.fns = {Fn{0x700000, 16, 1}, Fn{0x710000, 16, 0}, Fn{0x720000, 16, 2}};
@@ -351,6 +435,7 @@ void testFunctionWithNoRecords() {
     TEST_ASSERT(!locationsAt(m, 0x710020).has_value());
 }
 
+/// Checks that the third record of a blob whose one function claims two is neither counted nor found.
 void testExtraRecordsDropped() {
     Blob b;
     b.fns = {Fn{0x800000, 16, 2}};
@@ -363,6 +448,8 @@ void testExtraRecordsDropped() {
     TEST_ASSERT(!locationsAt(m, 0x800030).has_value());
 }
 
+/// Checks that two records of a section at one return address count as one, and that the later one's locations are
+/// found.
 void testDuplicateReturnAddressLaterWins() {
     Blob b;
     b.fns = {Fn{0x900000, 16, 3}};
@@ -374,8 +461,9 @@ void testDuplicateReturnAddressLaterWins() {
     TEST_ASSERT(sameLocations(*locationsAt(m, 0x900010), someLocs(6, 3)));
 }
 
+/// Checks that 4,500 records in three blobs are all found. The index is sized blob by blob, and must grow for the
+/// second blob and again for the third, moving the records it already has.
 void testGrowth() {
-    // Sized per blob: 4,096 slots for the first blob's 1,500 records, then 8,192, then 16,384.
     const auto blobs = largeBlobs(3, 1500);
     Section s = sectionOf(blobs);
     StackMap m;
@@ -384,6 +472,8 @@ void testGrowth() {
     TEST_ASSERT(m.numRecords() == 4500);
 }
 
+/// Checks that every record is found after the caller has overwritten and freed the bytes it gave to `parse`. No
+/// query comes before that, so the index too is built from the copy.
 void testParseCopies() {
     const auto blobs = basicBlobs();
     StackMap m;
@@ -391,32 +481,34 @@ void testParseCopies() {
         Section s = sectionOf(blobs);
         TEST_ASSERT(m.parse(s.data(), s.size));
         std::memset(s.bytes(), 0xFF, s.size);
-    }  // and freed
+    }
     assertHolds(m, expectedRecords(blobs));
 }
 
+/// Checks that a record found after `parseInPlace` lies in the caller's bytes, and that its instruction offset and ID
+/// are right. It then changes a location in those bytes, which `parseInPlace` tells its callers not to do, and checks
+/// that the next query shows the change, so the map has kept no copy.
 void testParseInPlaceBorrows() {
     const auto blobs = basicBlobs();
     Section s = sectionOf(blobs);
     StackMap m;
     TEST_ASSERT(m.parseInPlace(s.data(), s.size));
 
-    // The record is the borrowed bytes themselves: its first byte lies inside the section given.
     const StackMapRecordRef rec = m.findRecord(0x401030);
     TEST_ASSERT(static_cast<bool>(rec));
     TEST_ASSERT(rec.bytes() >= s.data() && rec.bytes() + 16 <= s.data() + s.size);
     TEST_ASSERT(rec.instructionOffset() == 0x30);
     TEST_ASSERT(rec.patchPointID() == 4);
 
-    // So a change to those bytes is seen at the next read.
+    // The `offset` field of location 0: 16 bytes of record header, then 8 bytes into the location.
     const int32_t nv = rec.location(0).offset - 1000;
     std::memcpy(s.bytes() + (rec.bytes() - s.data()) + 16 + 8, &nv, 4);
     TEST_ASSERT(locationsAt(m, 0x401030)->at(0).offset == nv);
 }
 
+/// Checks one record of a map that copied its section, looked up after the caller's bytes are freed. It has 40
+/// locations, and a loop over the locations of a temporary ref visits all 40, with the right offsets.
 void testRefsOfACopyOutliveTheSource() {
-    // A ref from a map that copied its section stays valid after the caller frees its own bytes, and a
-    // range over a temporary ref is safe.
     const auto blobs = basicBlobs();
     StackMap m;
     {
@@ -434,6 +526,7 @@ void testRefsOfACopyOutliveTheSource() {
     TEST_ASSERT(!m.findRecord(0x401009));
 }
 
+/// Checks that `parse` after `parseInPlace` leaves only the new section's records.
 void testReparseReplaces() {
     const auto a = basicBlobs();
     const auto b = largeBlobs(1, 10);
@@ -448,10 +541,11 @@ void testReparseReplaces() {
         TEST_ASSERT(!locationsAt(m, ra).has_value());
 }
 
+/// Checks that eight threads, released together to query a parsed map whose index is not yet built, each find every
+/// record with its locations. It does this for 20 maps.
+///
+/// Only the results are checked. That the index is built once, and that there is no data race, is not.
 void testConcurrentFirstLookup() {
-    // Eight threads make the first query of a freshly parsed map at once: one builds the index, the others
-    // wait for it, and every one then finds every record (HEAP_098). Run under ThreadSanitizer through
-    // benchmarks/stackmap-bench.cpp --threads; here it checks the results.
     const auto blobs = largeBlobs(2, 1000);
     const auto want = expectedRecords(blobs);
     Section s = sectionOf(blobs);
@@ -481,6 +575,13 @@ void testConcurrentFirstLookup() {
     }
 }
 
+/// Checks, for random sections read by `parseInPlace`, that the number of records is right, that each is found with
+/// its locations, and that there is none 2 bytes after a record or at one random 64-bit address.
+///
+/// A section has 1 to 4 blobs. Each has 0 to 50 functions at distinct addresses, which claim 0 to 5 records each, 0
+/// to 3 constants, and 0 to 200 records with 0 to 20 arbitrary locations and 0 to 3 live-outs. The number of records
+/// does not follow from what the functions claim, so some may be left over. Instruction offsets are multiples of 4
+/// below 256, so two records of a function can share an address.
 void propertyRandomSections() {
     Testing::rcCheck("every record kept is found with its locations; absent addresses are not", []() {
         const int nBlobs = *rc::gen::inRange(1, 5);
@@ -500,7 +601,7 @@ void propertyRandomSections() {
             for (int r = 0; r < nr; ++r) {
                 Rec rec;
                 rec.id = *rc::gen::arbitrary<uint64_t>();
-                rec.instOffset = static_cast<uint32_t>(*rc::gen::inRange(0, 0x40)) * 4;  // repeats: duplicates
+                rec.instOffset = static_cast<uint32_t>(*rc::gen::inRange(0, 0x40)) * 4;
                 const int nl = *rc::gen::inRange(0, 21);
                 for (int l = 0; l < nl; ++l)
                     rec.locs.push_back(Loc{*rc::gen::arbitrary<uint8_t>(), *rc::gen::arbitrary<uint16_t>(),
@@ -530,18 +631,18 @@ void propertyRandomSections() {
 
 
 // =========================================================================================================
-// Several sections (plans/eco-run-jit-04-multi-section-stackmap.md, HEAP_100).
+// Tests with several sections
 // =========================================================================================================
 
-// The two locations of the record at return address `ra`: distinct for every address, so a record found
-// with them is the one written for that address.
+/// Returns the two `Indirect` locations given to the record at return address `ra`. Two addresses have the same ones
+/// only if they agree in their low 31 bits, so finding the record of a nearby address instead is noticed.
 std::vector<Loc> locsFor(uint64_t ra) {
     return {Loc{3, 8, 6, static_cast<int32_t>(-static_cast<int64_t>(ra & 0xFFFFFF))},
             Loc{3, 8, 7, static_cast<int32_t>((ra >> 4) & 0x7FFFFFF)}};
 }
 
-// One blob whose function i is at fnAddrs[i], with records at offsets 0x10 * (r + 1), r < recsPerFn, each
-// with two `Indirect` locations. Its span is [min addr + 0x10, max addr + 0x10 * recsPerFn + 1).
+/// Returns a blob with a function at each address of `fnAddrs`, in that order. Each function has `recsPerFn` records,
+/// at 0x10, 0x20 and so on after its start, with the locations that `locsFor` gives.
 Blob fnBlob(const std::vector<uint64_t>& fnAddrs, int recsPerFn) {
     Blob b;
     uint64_t id = 0;
@@ -555,10 +656,13 @@ Blob fnBlob(const std::vector<uint64_t>& fnAddrs, int recsPerFn) {
     return b;
 }
 
+/// The address of the function in unit section 0 (see `unitSections`).
 constexpr uint64_t kUnitBase = 0x7f0000000000ull;
 
-// `n` sections shaped like lazy units: section k holds one function at kUnitBase + (firstIndex + k) * 0x1000
-// with `recsPerFn` records (disjoint spans, one block each).
+/// Returns the `n` unit sections whose indexes begin at `firstIndex`.
+///
+/// Unit section `i` is one blob with one function, at `kUnitBase + i * 0x1000`, made by `fnBlob` with `recsPerFn`
+/// records. Up to 255 records, the spans of different unit sections do not overlap.
 std::vector<Section> unitSections(size_t n, size_t firstIndex, int recsPerFn) {
     std::vector<Section> out;
     out.reserve(n);
@@ -567,16 +671,18 @@ std::vector<Section> unitSections(size_t n, size_t firstIndex, int recsPerFn) {
     return out;
 }
 
-// The first return address of unit section `index` (see `unitSections`).
+/// Returns the return address of record `r`, counted from 0, in unit section `index` (see `unitSections`).
 uint64_t unitAddress(size_t index, int r = 0) { return kUnitBase + index * 0x1000 + 0x10 * (r + 1); }
 
-// `ra` as the FATAL and `verifySections` messages print it.
+/// Returns `ra` as `StackMap` writes an address in its messages about duplicates.
 std::string hexOf(uint64_t ra) {
     char buf[32];
     std::snprintf(buf, sizeof buf, "0x%llx", static_cast<unsigned long long>(ra));
     return buf;
 }
 
+/// Adds `s` to `m` with load base 0, and returns its id. Throws, with the map's reason, if it is refused. The bytes
+/// are borrowed by default, and `s` must then outlive the section's stay in the map.
 StackMap::SectionId add(StackMap& m, const Section& s, StackMap::Ownership o = StackMap::Ownership::Borrow) {
     std::string err;
     const StackMap::SectionId id = m.addSection(s.data(), s.size, o, 0, &err);
@@ -585,7 +691,7 @@ StackMap::SectionId add(StackMap& m, const Section& s, StackMap::Ownership o = S
     return id;
 }
 
-// Whether the record at `ra` is found in `l` with the locations `locsFor(ra)`.
+/// Returns whether `l` finds a record at `ra` with the locations `locsFor(ra)`.
 bool foundIn(const StackMapLookup& l, uint64_t ra) {
     const StackMapRecordRef rec = l.find(ra);
     if (!rec)
@@ -596,9 +702,11 @@ bool foundIn(const StackMapLookup& l, uint64_t ra) {
     return sameLocations(got, locsFor(ra));
 }
 
+/// Returns whether a new lookup of `m` finds a record at `ra` with the locations `locsFor(ra)`.
 bool foundIn(const StackMap& m, uint64_t ra) { return foundIn(m.lookup(), ra); }
 
-// Throws unless every record of `blobs` is found in `m` with its own locations.
+/// Throws unless `m` finds every record of `blobs` with its locations. `blobs` are treated as the blobs of one
+/// section, so a record that shares its address with a later one is not looked for.
 void assertAllFound(const StackMap& m, const std::vector<Blob>& blobs) {
     for (const auto& [ra, locs] : expectedRecords(blobs)) {
         auto got = locationsAt(m, ra);
@@ -607,13 +715,17 @@ void assertAllFound(const StackMap& m, const std::vector<Blob>& blobs) {
     }
 }
 
+/// Throws if `m` finds a record at the return address of any record of `blobs`.
 void assertNoneFound(const StackMap& m, const std::vector<Blob>& blobs) {
     for (const auto& [ra, locs] : expectedRecords(blobs))
         TEST_ASSERT(!locationsAt(m, ra).has_value());
 }
 
-// Runs `f` on a new thread and returns whether it finished within `seconds`; an exception it throws is
-// rethrown here. On a timeout the thread is detached and leaked, so a test that would hang fails instead.
+/// Runs `f` on a new thread and returns whether it was seen to finish within about `seconds`. An exception that `f`
+/// throws is rethrown here.
+///
+/// On a timeout it returns false and leaves the thread running, so that a test that would hang can fail instead.
+/// Whatever `f` refers to must then outlive that thread, or the thread uses it after its end.
 bool finishesWithin(std::function<void()> f, int seconds) {
     struct Shared {
         std::atomic<bool> done{false};
@@ -645,8 +757,11 @@ bool finishesWithin(std::function<void()> f, int seconds) {
 }
 
 #if !defined(_WIN32)
-// Runs `f` in a forked child (no core dump) with stderr captured; returns the wait status. A copy of the
-// helper in test/platform/PlatformServicesTest.cpp.
+/// Runs `f` in a forked child, appends what the child writes to stderr to `err`, and returns the child's status as
+/// `waitpid` gives it, or -1 if no pipe could be made.
+///
+/// The child writes no core dump, and exits with status 0 if `f` returns. `f` must not throw, since the exception
+/// would unwind into the test runner inside the child. A failed `fork` is not detected.
 template <class F>
 int runDeathChild(F f, std::string& err) {
     int fds[2];
@@ -673,26 +788,32 @@ int runDeathChild(F f, std::string& err) {
     return st;
 }
 
+/// Returns whether `status`, from `runDeathChild`, says that SIGABRT killed the child.
 bool diedOfAbort(int status) { return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT; }
+/// Returns whether `status`, from `runDeathChild`, says that the child exited with status 0.
 bool exitedZero(int status) { return WIFEXITED(status) && WEXITSTATUS(status) == 0; }
 #endif
 
-// The sections of the interleaving cases. A: functions at 0x1000 and 0x3000; B: 0x2000 (inside A's span);
-// C: 0x2800 and 0x5000 (overlaps A and extends past it); D: 0x9000 (disjoint).
+/// Returns the contents of four sections with two records in each function, all at different addresses.
+///
+/// A has functions at 0x1000 and 0x3000. B has one at 0x2000, inside A's span. C has them at 0x2800 and 0x5000, so
+/// its span overlaps A's and ends after it. D has one at 0x9000, apart from the rest.
 std::vector<Blob> interleavedBlobs() {
     return {fnBlob({0x1000, 0x3000}, 2), fnBlob({0x2000}, 2), fnBlob({0x2800, 0x5000}, 2), fnBlob({0x9000}, 2)};
 }
 
+/// Throws unless `m`, which holds sections of `blobs` from `interleavedBlobs`, finds every record of them and
+/// finds nothing at twelve addresses that have none.
 void assertInterleavedHold(const StackMap& m, const std::vector<Blob>& blobs) {
     assertAllFound(m, blobs);
     const StackMapLookup l = m.lookup();
-    // Between records, inside and between the clusters, and outside every span.
+    // Between records, in the gap between the spans of C and D, and just outside or far from every span.
     for (uint64_t ra : {0x1018ull, 0x1021ull, 0x2018ull, 0x2818ull, 0x3018ull, 0x4000ull, 0x5018ull, 0x6000ull,
                         0x9018ull, 0x100Full, 0x9021ull, 0x0ull})
         TEST_ASSERT(!l.find(ra));
 }
 
-// 1
+/// Checks the records and the counts of a map after one add.
 void testAddToEmpty() {
     const Blob b = fnBlob({0x10000, 0x10400}, 3);
     Section s = sectionOf({b});
@@ -705,7 +826,8 @@ void testAddToEmpty() {
     TEST_ASSERT(m.numFunctions() == 2);
 }
 
-// 2
+/// Checks that three separate sections, added in neither ascending nor descending order of address, are found, and
+/// that nothing is found between them, outside them, or just before and after each span.
 void testAddOutOfOrder() {
     const std::vector<Blob> blobs = {fnBlob({0x30000}, 2), fnBlob({0x10000}, 2), fnBlob({0x20000}, 2)};
     std::vector<Section> secs;
@@ -719,12 +841,13 @@ void testAddOutOfOrder() {
     for (uint64_t ra : {0x18000ull, 0x28000ull, 0x1000ull, 0x40000ull})
         TEST_ASSERT(!l.find(ra));
     for (uint64_t fn : {0x10000ull, 0x20000ull, 0x30000ull}) {
-        TEST_ASSERT(!l.find(fn + 0x10 - 1));  // lo - 1
-        TEST_ASSERT(!l.find(fn + 0x21));      // hi
+        TEST_ASSERT(!l.find(fn + 0x10 - 1));  // just below the span
+        TEST_ASSERT(!l.find(fn + 0x21));      // just past the span
     }
 }
 
-// 3
+/// Checks 16 and 256 separate sections: the number of sections, that every record is found, and that there is none 2
+/// bytes after each. 256 is the most that the recent level holds, so none has moved to base.
 void testManyDisjoint() {
     for (size_t n : {16u, 256u}) {
         std::vector<Blob> blobs;
@@ -744,7 +867,8 @@ void testManyDisjoint() {
     }
 }
 
-// 4
+/// Checks that the sections of `interleavedBlobs` are found as `assertInterleavedHold` requires, and that
+/// `verifySections` accepts them.
 void testInterleavedSpans() {
     const auto blobs = interleavedBlobs();
     std::vector<Section> secs;
@@ -757,7 +881,7 @@ void testInterleavedSpans() {
     TEST_ASSERT(m.verifySections());
 }
 
-// 5
+/// Repeats `testInterleavedSpans` for each of the 24 orders in which the four sections can be added.
 void testInterleavedEveryOrder() {
     const auto blobs = interleavedBlobs();
     std::vector<Section> secs;
@@ -776,7 +900,9 @@ void testInterleavedEveryOrder() {
     TEST_ASSERT(orders == 24);
 }
 
-// 6
+/// Checks that `verifySections` fails for two sections with a record at 0x1010, with a message that contains the
+/// address and both ids, and that it succeeds once one of them is removed. The check of the first id proves nothing:
+/// that id is 1, a digit that the address contains.
 void testDuplicateReportedByVerify() {
     Section a = sectionOf({fnBlob({0x1000, 0x3000}, 2)});
     Section e = sectionOf({fnBlob({0x1000}, 1)});
@@ -793,7 +919,8 @@ void testDuplicateReportedByVerify() {
 }
 
 #if !defined(_WIN32)
-// 7
+/// Checks that looking up an address with records in two sections aborts with a message that names the address, and
+/// that looking up another address of the same map finds its record.
 void testDuplicateMetByLookupAborts() {
     Section a = sectionOf({fnBlob({0x1000, 0x3000}, 2)});
     Section e = sectionOf({fnBlob({0x1000}, 1)});
@@ -819,7 +946,11 @@ void testDuplicateMetByLookupAborts() {
 }
 #endif
 
-// 8
+/// Checks that bytes the map already borrows are refused, whether they are to be borrowed again or copied, and that
+/// the reason for the first refusal contains the id of their section.
+///
+/// The same contents at another address are accepted, which gives duplicates that `verifySections` reports. The
+/// original bytes are accepted again, under a new id, after their section is removed.
 void testSameBytesTwice() {
     const Blob b = fnBlob({0x40000}, 2);
     Section s = sectionOf({b});
@@ -840,7 +971,9 @@ void testSameBytesTwice() {
     TEST_ASSERT(m.numSections() == 2);
 }
 
-// 9
+/// Checks that `addSection` refuses null bytes, 15 bytes, a version 2 header, and a function table that runs past the
+/// end, each with a reason. For the last the reason must name the function table. The section already in the map
+/// stays.
 void testMalformedRejected() {
     Section good = sectionOf({fnBlob({0x50000}, 2)});
     Section v2 = good;
@@ -865,30 +998,38 @@ void testMalformedRejected() {
     assertAllFound(m, {fnBlob({0x50000}, 2)});
 }
 
-// The byte offset of the first record's instruction offset in a section of one blob with `nf` functions and
-// no constants.
+/// Returns where the first record's instruction offset lies, in bytes from the start of a section whose first blob
+/// has `nf` functions and no constants.
 size_t firstInstOffsetAt(size_t nf) { return 16 + 24 * nf + 8; }
 
+/// Sets the instruction offset of the first record of `s`, whose first blob must have `nf` functions, no constants
+/// and a record.
 void setFirstInstOffset(Section& s, size_t nf, uint32_t v) { std::memcpy(s.bytes() + firstInstOffsetAt(nf), &v, 4); }
 
-// 10
+/// Checks when a section is indexed, by moving its first record in the borrowed bytes. Moved before the first query,
+/// the record of a parsed section is found at the new address only. Moved after `addSection`, the record of an added
+/// section is found at the old address only.
+///
+/// Changing bytes that a map borrows is against its rules. Here it is what makes the time of indexing visible.
 void testParseLazyAddEager() {
     Section p = sectionOf({fnBlob({0x60000}, 2)});
     StackMap m;
     TEST_ASSERT(m.parseInPlace(p.data(), p.size));
-    setFirstInstOffset(p, 1, 0x18);  // before the first lookup: the parse form has not read it
+    setFirstInstOffset(p, 1, 0x18);
     TEST_ASSERT(m.findRecord(0x60018));
     TEST_ASSERT(!m.findRecord(0x60010));
 
     Section s = sectionOf({fnBlob({0x70000}, 2)});
     add(m, s);
-    setFirstInstOffset(s, 1, 0x18);  // after addSection: already indexed
+    setFirstInstOffset(s, 1, 0x18);
     TEST_ASSERT(m.findRecord(0x70010));
     TEST_ASSERT(!m.findRecord(0x70018));
     TEST_ASSERT(m.findRecord(0x60018));
 }
 
-// 11
+/// Checks that later adds do not index an earlier section again. The first record of one section is moved in the
+/// borrowed bytes after its add. Then 300 more sections are added, which moves that section from the recent level to
+/// base, and the record is still found at its old address only. The records of the other 300 are found too.
 void testEachSectionIndexedOnce() {
     Section s1 = sectionOf({fnBlob({kUnitBase - 0x10000}, 2)});
     StackMap m;
@@ -905,7 +1046,8 @@ void testEachSectionIndexedOnce() {
     TEST_ASSERT(!l.find(kUnitBase - 0x10000 + 0x18));
 }
 
-// 12
+/// Checks that a lookup taken before an add finds the first section's records and none of the added one's, and that a
+/// lookup taken afterwards finds records of both.
 void testOlderLookupKeepsSnapshot() {
     Section s1 = sectionOf({fnBlob({0x80000}, 2)});
     Section s2 = sectionOf({fnBlob({0x90000}, 2)});
@@ -919,7 +1061,8 @@ void testOlderLookupKeepsSnapshot() {
     TEST_ASSERT(foundIn(l2, 0x80010) && foundIn(l2, 0x90020));
 }
 
-// 13
+/// Checks that a removed section's records are no longer found and those of the other two are. An id already removed,
+/// 0 and an id never given are not removed. The same bytes can be added again, under a higher id.
 void testRemoveSection() {
     const std::vector<Blob> blobs = {fnBlob({0xA0000}, 2), fnBlob({0xB0000}, 2), fnBlob({0xC0000}, 2)};
     std::vector<Section> secs;
@@ -941,7 +1084,11 @@ void testRemoveSection() {
     assertAllFound(m, blobs);
 }
 
-// 14
+/// Checks that `removeSection` does not return while another thread holds a lookup that sees the section, and does
+/// return within 5 seconds after that lookup is destroyed.
+///
+/// The first part depends on timing. It looks 100 ms after starting the thread that removes, and also passes if
+/// that thread has not yet called `removeSection`.
 void testRemoveWaitsForLookups() {
     Section s1 = sectionOf({fnBlob({0xD0000}, 2)});
     StackMap m;
@@ -973,7 +1120,8 @@ void testRemoveWaitsForLookups() {
     TEST_ASSERT(m.numSections() == 0);
 }
 
-// 15
+/// Checks that `removeSection` returns within 5 seconds while another thread holds a lookup taken before the section
+/// was added. That lookup finds the older section and not the removed one.
 void testRemoveDoesNotWaitForOthers() {
     Section s1 = sectionOf({fnBlob({0xE0000}, 2)});
     Section s2 = sectionOf({fnBlob({0xF0000}, 2)});
@@ -1001,7 +1149,8 @@ void testRemoveDoesNotWaitForOthers() {
 }
 
 #if !defined(_WIN32)
-// 16
+/// Checks that `removeSection` aborts, with a message about the lookup, on a thread that holds one, and succeeds once
+/// the thread has destroyed it.
 void testRemoveWhileHoldingAborts() {
     Section s1 = sectionOf({fnBlob({0x110000}, 2)});
     std::string err;
@@ -1028,8 +1177,11 @@ void testRemoveWhileHoldingAborts() {
 #endif
 
 #if defined(__linux__)
-// Lowers this process's address-space limit to its current size plus 1 GiB, so that a table sized for a
-// header that claims 2^28 records (16 GiB) cannot be allocated whatever the host's overcommit policy.
+/// Sets this process's address-space limit to its present size plus 1 GiB, or to the hard limit if that is lower,
+/// and returns whether it could.
+///
+/// The table for a header that claims 2^28 records takes 8 GiB, so allocating it then fails even on a host that
+/// lets processes reserve more memory than it has.
 bool limitAddressSpace() {
     FILE* f = std::fopen("/proc/self/statm", "r");
     if (!f)
@@ -1047,20 +1199,22 @@ bool limitAddressSpace() {
     return setrlimit(RLIMIT_AS, &rl) == 0;
 }
 
-// The first blob's record count, at byte 12 of the header.
+/// Sets the number of records that the first blob's header claims, at byte 12.
 void setRecordCount(Section& s, uint32_t n) { std::memcpy(s.bytes() + 12, &n, 4); }
 
-// 17. A failed index build is provoked by a header that claims 2^28 records under a lowered address-space
-// limit, in a forked child (the parent's limits stay as they were), then repaired in the borrowed bytes.
-// Only the add form is tested: a parsed section's failed build throws through `std::call_once`, and in this
-// binary, which links LLVM's libunwind beside libgcc_s, unwinding through the C library's pthread_once frame
-// crashes (plans/eco-run-jit-04-multi-section-stackmap.md, "As built").
+/// Checks that an add that runs out of memory while indexing returns 0 with a reason that says so, and adds no
+/// section. Once the header is repaired the section can be added, the second of its two records is found, and it can
+/// be removed within 5 seconds, so the failed add has left nothing that a removal waits for.
+///
+/// The failure comes from a header that claims 2^28 records, under a lowered address-space limit. It runs in a child
+/// process, so the test runner keeps its own limit. A parsed section is not tested this way, because
+/// `StackMap::lookup` may crash instead of throwing when indexing runs out of memory in a process that mixes C++
+/// unwinders.
 void testFailedIndexBuild() {
     std::string err;
     const int st = runDeathChild([] {
         if (!limitAddressSpace())
             _exit(10);
-        // addSection reports it, adds nothing, and leaves no pin behind.
         StackMap m2;
         Section s = sectionOf({fnBlob({0x130000}, 2)});
         setRecordCount(s, 1u << 28);
@@ -1086,7 +1240,8 @@ void testFailedIndexBuild() {
 }
 #endif
 
-// 18
+/// Checks that an added copy is still read after the caller's bytes are overwritten and freed, and that a record of a
+/// borrowed section lies in the caller's bytes.
 void testCopyAndBorrow() {
     StackMap m;
     const Blob bc = fnBlob({0x140000}, 2);
@@ -1094,7 +1249,7 @@ void testCopyAndBorrow() {
         Section s = sectionOf({bc});
         add(m, s, StackMap::Ownership::Copy);
         std::memset(s.bytes(), 0xFF, s.size);
-    }  // and freed
+    }
     assertAllFound(m, {bc});
     Section b = sectionOf({fnBlob({0x150000}, 2)});
     add(m, b, StackMap::Ownership::Borrow);
@@ -1105,7 +1260,8 @@ void testCopyAndBorrow() {
     TEST_ASSERT(copied.numLocations() == 2);
 }
 
-// 19
+/// Checks that a parse removes the sections added before it, so that only the parsed one's records are found and the
+/// old ids can no longer be removed. The same bytes can be added again, beside the parsed section.
 void testParseReplacesAdded() {
     const Blob b1 = fnBlob({0x160000}, 2), b2 = fnBlob({0x170000}, 2), bx = largeBlobs(1, 10)[0];
     Section s1 = sectionOf({b1}), s2 = sectionOf({b2}), x = sectionOf({bx});
@@ -1122,11 +1278,12 @@ void testParseReplacesAdded() {
     assertAllFound(m, {b1, b2, bx});
 }
 
-// 20
+/// Checks that sections can be added after `parseInPlace`, one of them inside the span of the parsed section, and
+/// that the records of all three are found.
 void testParseInPlaceThenAdd() {
     const Blob a = fnBlob({0x200000, 0x204000}, 2);
     const Blob b = fnBlob({0x300000}, 2);
-    const Blob c = fnBlob({0x202000}, 2);  // inside A's span
+    const Blob c = fnBlob({0x202000}, 2);  // inside the span of `a`
     Section sa = sectionOf({a}), sb = sectionOf({b}), sc = sectionOf({c});
     StackMap m;
     TEST_ASSERT(m.parseInPlace(sa.data(), sa.size));
@@ -1139,19 +1296,23 @@ void testParseInPlaceThenAdd() {
     TEST_ASSERT(!m.findRecord(0x202018));
 }
 
-// 21
+/// Checks that lookups stay right while one section is added and removed 200 times beside 32 that stay.
+///
+/// Four threads take lookups in a loop. Each lookup must find all records of the 32 sections, and either all
+/// three records of the changing section or none. In each round the writer waits up to 5 seconds for some reader to
+/// find the section before it removes it. If none has by then, the test fails at the end.
 void testChurnWhileLookingUp() {
     constexpr int kReaders = 4;
     constexpr int kRounds = 200;
     const auto stable = unitSections(32, 0, 3);
-    Section churn = sectionOf({fnBlob({unitAddress(16) + 0x800 - 0x10}, 3)});  // between two stable units
+    Section churn = sectionOf({fnBlob({unitAddress(16) + 0x800 - 0x10}, 3)});  // between two stable sections
     const uint64_t churnFn = unitAddress(16) + 0x800 - 0x10;
     StackMap m;
     for (const Section& s : stable)
         add(m, s);
     std::atomic<bool> writerDone{false};
-    std::atomic<uint64_t> gen{0};       // the round whose churn section is live (0: none yet)
-    std::atomic<uint64_t> seen{0};      // the highest round a reader found the churn section in
+    std::atomic<uint64_t> gen{0};       // the last round whose churn section was added (0: none yet)
+    std::atomic<uint64_t> seen{0};      // the highest round in which a reader found the churn section
     std::atomic<int> mismatches{0}, timeouts{0}, overlapped{0};
     const bool finished = finishesWithin([&] {
         std::vector<std::thread> readers;
@@ -1212,7 +1373,8 @@ void testChurnWhileLookingUp() {
     TEST_ASSERT(m.numSections() == stable.size());
 }
 
-// 22
+/// Checks that a section with two functions and no records is accepted and counted, while a lookup of the map is
+/// empty. Another section's records are found beside it and after it is removed.
 void testSectionWithoutRecords() {
     Blob none;
     none.fns = {Fn{0x400000, 16, 0}, Fn{0x401000, 16, 0}};
@@ -1231,7 +1393,9 @@ void testSectionWithoutRecords() {
     assertAllFound(m, {other});
 }
 
-// 23
+/// Checks that 20,000 sections added from eight threads are all counted, free of duplicates and found, with nothing
+/// found at an address between each and the next, and that one call removes them all. It fails if this takes over 60
+/// seconds.
 void testScaleAddFromEightThreads() {
     constexpr size_t kN = 20000;
     constexpr int kThreads = 8;
@@ -1279,8 +1443,13 @@ void testScaleAddFromEightThreads() {
     TEST_ASSERT(ok);
 }
 
-// 24. Adders pause every kPace adds until every reader has finished one more pass, so the readers' passes
-// overlap the adds (at least kPerAdder / kPace of them each).
+/// Checks that a lookup finds every section whose add had returned before the lookup was taken, while four threads
+/// add 5,000 sections each. Two readers check this in passes, each with one lookup, for the first record of each
+/// section.
+///
+/// To make the passes overlap the adds, an adder stops after every 400 adds until each reader has finished two more
+/// passes, so at least one of them began after the stop. The test fails if that takes 10 seconds, or if a reader made
+/// fewer than 12 passes before the adds ended.
 void testAddsWhileWalksRun() {
     constexpr int kAdders = 4;
     constexpr int kReaders = 2;
@@ -1305,7 +1474,7 @@ void testAddsWhileWalksRun() {
         for (int t = 0; t < kReaders; ++t) {
             readers.emplace_back([&, t] {
                 while (addersLeft.load(std::memory_order_acquire) > 0) {
-                    // The counts first: a section whose add returned before the lookup is in it.
+                    // The counts are read before the lookup is taken, so it must see every section counted.
                     size_t n[kAdders];
                     for (int a = 0; a < kAdders; ++a)
                         n[a] = counts[a].load(std::memory_order_acquire);
@@ -1359,22 +1528,24 @@ void testAddsWhileWalksRun() {
     TEST_ASSERT(m.numSections() == kAdders * kPerAdder);
 }
 
-// 25
+/// Checks that one `removeSections` call removes ten sections from base and ten from the recent level, and returns 20
+/// although the request also holds an unknown id and repeats one of the 20. The other 280 are still found, as is one
+/// added afterwards.
 void testRemoveSectionsBothLevels() {
     const auto secs = unitSections(301, 0, 2);
     StackMap m;
     std::vector<StackMap::SectionId> ids;
     for (size_t k = 0; k < 300; ++k)
         ids.push_back(add(m, secs[k]));
-    // 257 adds made `recent` pass kRecentMax (256) and merged it into the base; the last 43 are recent.
+    // The 257th add moved all the sections so far to base, so the last 43 are in the recent level.
     std::vector<StackMap::SectionId> gone;
     for (size_t k = 0; k < 10; ++k)
         gone.push_back(ids[k]);
     for (size_t k = 290; k < 300; ++k)
         gone.push_back(ids[k]);
     std::vector<StackMap::SectionId> request = gone;
-    request.push_back(ids.back() + 1000);  // unknown
-    request.push_back(ids[3]);             // twice
+    request.push_back(ids.back() + 1000);  // never given
+    request.push_back(ids[3]);             // given twice
     TEST_ASSERT(m.removeSections(request.data(), request.size()) == 20);
     TEST_ASSERT(m.numSections() == 280);
     const StackMapLookup l = m.lookup();
@@ -1389,10 +1560,13 @@ void testRemoveSectionsBothLevels() {
     TEST_ASSERT(m.numSections() == 281);
 }
 
-// 26. `lookup()` builds nothing: its cost does not grow with the number of sections. Each side is the minimum
-// over 20 samples, and the 5,000-section map is compared with a map of one section measured the same way, so a
-// loaded machine or a sanitizer, which slows both alike, does not fail it; rebuilding even a part of a
-// 5,000-section level would make a lookup hundreds of times slower than the bound allows.
+/// Checks that lookups of a map with 5,000 sections or more take at most 100 times as long as those of a small map.
+/// The average is compared with a map of one section, and the first lookup after an add with one that grows from 2 to
+/// 21 sections. The bound is meant to fail if a lookup starts to do work for each section. It is never below 5
+/// microseconds, so a lookup that takes less than that passes, whatever work it does.
+///
+/// It measures time. To keep a busy machine or a sanitizer from failing it, both maps are measured in the same way,
+/// each figure is the least of 20 samples, and times below 50 ns on the small map count as 50 ns.
 void testAddFormLookupBuildsNothing() {
     const auto secs = unitSections(5021, 0, 2);
     StackMap big;
@@ -1433,15 +1607,15 @@ void testAddFormLookupBuildsNothing() {
     const double bigMean = meanLookupNs(big), smallMean = meanLookupNs(small);
     const double bigFirst = firstAfterAddNs(big), smallFirst = firstAfterAddNs(small);
     TEST_ASSERT(big.numSections() == 5020 && small.numSections() == 21);
-    // 50 ns floors keep a clock tick on the small side from making the bound tight.
     if (bigMean > 100 * std::max(smallMean, 50.0) || bigFirst > 100 * std::max(smallFirst, 50.0))
         TEST_FAIL("lookup() cost grows with the section count: mean " + std::to_string(bigMean) + " ns vs " +
                   std::to_string(smallMean) + " ns, first after an add " + std::to_string(bigFirst) + " ns vs " +
                   std::to_string(smallFirst) + " ns");
 }
 
-// 27. The first add of the very bytes a map borrows through `parseInPlace` is refused like any later one:
-// their records would otherwise be in two sections (review finding 1).
+/// Checks that bytes a map borrows through `parseInPlace` cannot be added too, borrowed or copied, since their
+/// records would then be in two sections. After the parsed section is removed they can be added. The test relies on
+/// the first section of a map having the id 1.
 void testParseInPlaceThenSameBytesRefused() {
     const Blob a = fnBlob({0x400000}, 2);
     Section sa = sectionOf({a});
@@ -1456,21 +1630,20 @@ void testParseInPlaceThenSameBytesRefused() {
     TEST_ASSERT(m.numSections() == 1);
     TEST_ASSERT(m.verifySections());
     assertAllFound(m, {a});
-    // Removing the parsed section forgets its bytes, so they can be added again.
     TEST_ASSERT(m.removeSection(1));
     const auto id = add(m, sa);
     TEST_ASSERT(id > 1);
     assertAllFound(m, {a});
 }
 
-// 28. A borrowed add at the address of a live borrowed section is refused whatever its size, so it neither
-// duplicates that section's records nor makes the map forget them (review finding 5).
+/// Checks that an add at the address of a borrowed section is refused when its size is smaller, and that afterwards
+/// one of the full size is still refused. Once the section is removed, its bytes can be added again.
 void testSameAddressOtherSizeRefused() {
     const Blob b = fnBlob({0x410000}, 2);
     SectionBuilder sb;
     sb.blob(b);
     const size_t blobSize = sectionOf({b}).size;
-    sb.raw(16, 0);  // trailing padding: the section without it is a valid section too
+    sb.raw(16, 0);  // padding, without which the bytes are a valid section too
     Section s = sb.build();
     StackMap m;
     const auto id1 = add(m, s);
@@ -1478,7 +1651,6 @@ void testSameAddressOtherSizeRefused() {
     TEST_ASSERT(m.addSection(s.data(), blobSize, StackMap::Ownership::Borrow, 0, &err) == 0);
     TEST_ASSERT(err.find("already stack map section " + std::to_string(id1)) != std::string::npos);
     TEST_ASSERT(m.numSections() == 1);
-    // The first section is still remembered at its own size.
     err.clear();
     TEST_ASSERT(m.addSection(s.data(), s.size, StackMap::Ownership::Borrow, 0, &err) == 0);
     TEST_ASSERT(err.find("already stack map section " + std::to_string(id1)) != std::string::npos);
@@ -1488,8 +1660,9 @@ void testSameAddressOtherSizeRefused() {
     TEST_ASSERT(add(m, s) > id1);
 }
 
-// 29. A moved-from lookup finds nothing, in both of `find`'s forms (one section, two levels), and moves leave
-// the thread's count of held lookups balanced (review finding 2).
+/// Checks that a lookup that was moved from finds nothing, and the one moved to finds the records, for a map with one
+/// section and then with two, which `StackMapLookup::find` searches differently. The removal at the end would abort
+/// if the moves had left this thread counted as holding a lookup.
 void testMovedFromLookupFindsNothing() {
     Section s1 = sectionOf({fnBlob({0x420000}, 2)});
     Section s2 = sectionOf({fnBlob({0x430000}, 2)});
@@ -1511,14 +1684,17 @@ void testMovedFromLookupFindsNothing() {
         TEST_ASSERT(!b.find(0x420010));
         TEST_ASSERT(!a.find(0x420010));
     }
-    // Every lookup is gone, so this thread may remove (it would abort otherwise).
     TEST_ASSERT(m.removeSection(id1));
     TEST_ASSERT(!m.findRecord(0x420010) && foundIn(m, 0x430010));
 }
 
 #if !defined(_WIN32)
-// 30. A thread that holds a lookup can add a section while a removal waits for that very lookup: the removal
-// waits without the writer lock (review finding 3). The child dies of SIGALRM if they deadlock.
+/// Checks that a thread that holds a lookup can add a section while another thread's removal waits for that lookup. A
+/// removal that kept the map's lock while waiting would deadlock here, and SIGALRM would end the child after 20
+/// seconds. Also checks that the held lookup keeps the removed section and does not see the new one.
+///
+/// It depends on timing. The add comes 100 ms after the removing thread announces its call, and if that thread has
+/// not yet begun to wait by then, the test passes without the overlap.
 void testHolderAddsWhileRemovalWaits() {
     Section s1 = sectionOf({fnBlob({0x440000}, 2)});
     Section s2 = sectionOf({fnBlob({0x450000}, 2)});
@@ -1534,7 +1710,7 @@ void testHolderAddsWhileRemovalWaits() {
             holding.store(true);
             while (!removing.load())
                 std::this_thread::yield();
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the removal now waits for l
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));  // time for the removal to begin to wait
             if (m.addSection(s2.data(), s2.size, StackMap::Ownership::Borrow) == 0)
                 code.store(3);
             else if (removed.load())
@@ -1556,8 +1732,9 @@ void testHolderAddsWhileRemovalWaits() {
                   ": " + err);
 }
 
-// 31. A lookup destroyed on a thread other than the one that took it aborts (review finding 4); moved and
-// destroyed on its own thread, it does not.
+/// Checks that destroying a lookup on another thread, while the thread that took it still runs, aborts with a message
+/// about it. A lookup moved to another thread and back, and destroyed where it was taken, does not abort, and the
+/// section can be removed afterwards.
 void testLookupDestroyedOnOtherThreadAborts() {
     Section s1 = sectionOf({fnBlob({0x460000}, 2)});
     std::string err;
@@ -1577,8 +1754,7 @@ void testLookupDestroyedOnOtherThreadAborts() {
     const int st2 = runDeathChild([&] {
         StackMap m;
         const auto id = m.addSection(s1.data(), s1.size, StackMap::Ownership::Borrow);
-        // Moved to another thread and back, destroyed where it was taken; the other thread destroys only
-        // moved-from lookups.
+        // The other thread destroys only moved-from lookups, which are empty.
         std::optional<StackMapLookup> box;
         box.emplace(m.lookup());
         std::thread t([&box] {
@@ -1594,15 +1770,18 @@ void testLookupDestroyedOnOtherThreadAborts() {
 }
 #endif
 
-// 32. A return address with records in the base level and in the recent level: `verifySections` reports it
-// (its cross-level check) and a walk that meets it aborts (`findInLevels`).
+/// Checks a section in base and one in the recent level with records at the same addresses. `verifySections` fails,
+/// with a message that names one of the addresses and both ids, and succeeds once the second section is removed.
+///
+/// Except on Windows, it also checks that a lookup of such an address aborts with a message that names the address
+/// and both ids, and that records of two other sections are still found.
 void testDuplicateAcrossLevels() {
     const auto secs = unitSections(257, 0, 2);
     Section dup = secs[100];  // the same records at another address, so it is not refused
     StackMap m;
     std::vector<StackMap::SectionId> ids;
     for (const Section& s : secs)
-        ids.push_back(add(m, s));  // the 257th add merges recent into the base
+        ids.push_back(add(m, s));  // the 257th add moves them all to base
     const auto idDup = add(m, dup);  // into recent
     std::string err;
     TEST_ASSERT(!m.verifySections(&err));
@@ -1627,16 +1806,23 @@ void testDuplicateAcrossLevels() {
     TEST_ASSERT(m.verifySections());
 }
 
-// An integer drawn uniformly from [lo, hi), whatever the generation size: the shape of a section set must not
-// shrink with the size (at small sizes `inRange` would deal every function to section 0).
+/// Returns a random integer from [`lo`, `hi`), for use inside a property.
+///
+/// Every value of the range is possible at each generation size. `rc::gen::inRange` alone keeps to the low end at
+/// small sizes, and would there put nearly all functions of a section set into the first sections.
 int uniform(int lo, int hi) { return *rc::gen::resize(rc::kNominalSize, rc::gen::inRange(lo, hi)); }
 
-// P2
+/// Checks random sets of sections after random removals: the number of sections left, that each record of those is
+/// found with its locations and none of a removed section is, that 200 random addresses have a record exactly when
+/// they should, and that `verifySections` succeeds.
+///
+/// A set has 1 to 600 sections. Twice as many functions, 0x100 bytes apart, are given to the sections at random, so
+/// spans can interleave but no return address repeats. The functions of a section have 0 to 3 records each. The
+/// sections are added in random order. Each is then chosen for removal with even odds, and the removals are made in
+/// one call or one by one.
 void propertyRandomSectionSets() {
     Testing::rcCheck("random section sets with interleaved spans: live records found, removed ones not", []() {
         const int nSections = uniform(1, 601);
-        // A pool of distinct function addresses 0x100 apart, dealt to the sections at random, so spans
-        // interleave and every return address is distinct.
         const int nFns = nSections * 2;
         std::vector<uint64_t> pool;
         for (int i = 0; i < nFns; ++i)
@@ -1678,7 +1864,7 @@ void propertyRandomSectionSets() {
                 RC_ASSERT(m.removeSection(id));
         }
         RC_ASSERT(m.numSections() == static_cast<size_t>(nSections) - toRemove.size());
-        std::map<uint64_t, bool> model;  // return address -> live
+        std::map<uint64_t, bool> model;  // from return address to whether its section is still in the map
         for (int k = 0; k < nSections; ++k)
             for (const auto& [ra, locs] : expectedRecords({blobs[static_cast<size_t>(k)]}))
                 model[ra] = !removed[static_cast<size_t>(k)];
@@ -1723,7 +1909,7 @@ void registerStackMapTests(Testing::TestSuite& suite) {
     suite.add(Testing::UnitTest("StackMap: eight threads make the first lookup at once", testConcurrentFirstLookup));
     suite.add(Testing::TestCase("StackMap: random sections (property)", propertyRandomSections));
 
-    // Several sections (HEAP_100).
+    // Several sections
     suite.add(Testing::UnitTest("StackMap: addSection to an empty map", testAddToEmpty));
     suite.add(Testing::UnitTest("StackMap: sections added out of address order", testAddOutOfOrder));
     suite.add(Testing::UnitTest("StackMap: 16 and 256 disjoint sections", testManyDisjoint));

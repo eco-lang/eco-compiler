@@ -1,8 +1,41 @@
-// The JIT's object events and object transform (plans/eco-run-jit-11-jitlink.md, step 0.6):
-// JitObjectEvents/*. Each case loads a program through the lazy engine (RuntimeDyld) in a forked
-// child, one engine per process (ForkedChild.hpp), and watches the `JitObjectListener` feed that
-// tooling (perf maps, crash reports) relies on: one event per object, the stub block first, each
-// before any slot points into its object and after its stack map section is in the stack map.
+// Tests of the two places where a host can watch or change the objects that the JIT links: the object events and the
+// object transform. Tools that name code addresses are built on the events. If an object went unreported, or was
+// reported too early, the result of the program would not show it.
+//
+// The engine compiles a program in units, which in most cases here are made to hold one function each. A unit is
+// lowered to an object, normally when one of its functions is first called, and the object is linked into the code
+// slab, the engine's range of memory. The program's global definitions form a further unit, the data unit. Each
+// function has a stub, a fixed address that jumps through a word called its slot. The slot leads to the engine until
+// the unit is published, which stores the address of the function's body there. The stubs and slots are in the stub
+// block, which the engine writes itself. A `JitObjectListener` is told of the stub block and of each linked object. An
+// object transform is given each object before it is linked and may replace it.
+//
+// The programs are `chainModule`, a chain of calls through 300 functions, `kSideUnit`, which has a function that its
+// `main` does not call, and the file `many_units_2000.mlir`, 2,000 functions of which `main` calls 50. Each load runs
+// in a forked child, because a process can have only one started engine at a time. `onEachLinker` runs a case with
+// RuntimeDyld and, on Linux x86-64, again with JITLink. `noListeners` runs with RuntimeDyld only.
+//
+// What the cases check:
+//
+// - `eventsPerObject`: the stub block comes first, no object name comes twice, and there is one event for the data unit
+//   and one for each of the 302 code units. The reported ranges and symbols are inside the slab, the symbol of `main`'s
+//   body has the address that the engine finds for it, and at least one object has an initialiser array.
+// - `eventsPerObjectCached`: a second run that takes its objects from a cache reports the same names and symbols.
+// - `eventsPerObjectSpeculative`: when units are lowered ahead of their first call, a unit has an event if it was
+//   published, and none if it was not.
+// - `beforeLinkReturns`: at a unit's event no slot of the unit holds the body yet, and the stack map records that the
+//   listener looks up are found.
+// - `linkOnOtherThread`: the event of a unit that one thread lowered and another linked comes on the linking thread.
+// - `objectTransform`: the transform is given each linked object once and the stub block never, and its error fails the
+//   load.
+// - `noListeners`: a program runs without listeners and without a transform.
+//
+// Among what is not tested: a transform that changes an object, the events of tier-1 code, a data unit of several
+// objects, the addresses in the cached run, and the product's own cache, for which `FileUnitCache` stands in.
+//
+// No case is registered on Windows, and `test/main.cpp` leaves the suite out on macOS. `eventsPerObject`,
+// `eventsPerObjectSpeculative` and `linkOnOtherThread` need an engine that lowers units on their first call, which is
+// so only on Linux x86-64.
 
 #include "JitTests.hpp"
 
@@ -37,13 +70,15 @@
 
 namespace {
 
+/// The number of functions in the chain of `chainModule`, which is also the value that its `main` returns.
 constexpr int kChainLength = 300;
 
-// main -> f0 -> f1 -> ... -> f299, each adding 1: main returns 300. Every call is certain to run,
-// so with ECO_JIT_UNIT_MAX_OPS=0 each function is a unit of its own, linked on its first call.
-// f299 calls @id through the pointer in @idp (an indirect call, which may collect), so no function
-// of the chain is GC-free and every call is a statepoint: every unit has a stack map record. @idp
-// makes the data unit define a global.
+/// Returns the text of a program in which `main` calls `f0` with 0, and each `f<i>` calls the next and adds 1 to what
+/// it returns, up to `f299`. So `main` returns `kChainLength`, and a run calls every function.
+///
+/// `f299` calls `id`, which returns its argument, through the pointer in the global `idp`. A call through a pointer
+/// counts as one that may collect garbage, so neither `f299` nor any function that leads to it is free of collection,
+/// and their calls have stack map records. `id` makes no call. `idp` also gives the data unit something to define.
 std::string chainModule() {
     std::string m = "module {\n"
                     "  llvm.func @id(%x: i64) -> i64 {\n    llvm.return %x : i64\n  }\n"
@@ -72,9 +107,11 @@ std::string chainModule() {
     return m;
 }
 
-// @g is reached only through @table, so no call to it is certain and main never calls it; the
-// test links g's unit itself and calls g through its stub: g(x) = h(x) * 3 + 1, h(x) = x + 2,
-// where h calls @id through @idp (an indirect call), so g's call of h is a statepoint.
+/// A program with a function `g` that a run does not call, so that a test can link `g`'s unit itself.
+///
+/// `g(x)` is `h(x) * 3 + 1`, and `h(x)` is `x + 2`. `main` only copies the address of `g` from `table` to `sink`, and
+/// returns 0. `h` calls `id` through a pointer, which counts as a call that may collect garbage, so the call of `h` in
+/// `g` has a stack map record.
 const char *kSideUnit = R"mlir(
 module {
   llvm.func @id(%x: i64) -> i64 {
@@ -119,6 +156,8 @@ module {
 }
 )mlir";
 
+/// Checks `cond` in a forked child. If it is false, prints its text and the line on stderr and returns 1 from the
+/// enclosing function, which must return `int`. It is a macro for the sake of that `return` and of `__LINE__`.
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
         if (!(cond)) {                                                                         \
@@ -127,8 +166,10 @@ module {
         }                                                                                      \
     } while (0)
 
-// Runs `scenario` in a forked child and fails with its stderr when it does not exit 0.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Runs `scenario` in a forked child, and fails the test with the child's wait status and stderr unless `scenario`
+/// returns 0. Changes that `scenario` makes to variables or to the environment do not reach the test process, but files
+/// that it writes do.
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
@@ -136,11 +177,10 @@ void inChild(const std::function<int()> &scenario) {
 }
 #endif
 
-// The linker the current case runs on: each case runs once per linker
-// (plans/eco-run-jit-11-jitlink.md, step 1 item 9).
+/// The linker that `loadText` asks for. It is set in the test process before a case forks, and the child inherits it.
 eco::jit::JITLinkerKind gLinker = eco::jit::JITLinkerKind::RuntimeDyld;
 
-// Runs `test` once with RuntimeDyld and, on Linux x86-64, once with JITLink.
+/// Runs `test` once with RuntimeDyld and, on Linux x86-64, once with JITLink.
 void onEachLinker(void (*test)()) {
     gLinker = eco::jit::JITLinkerKind::RuntimeDyld;
     test();
@@ -150,16 +190,24 @@ void onEachLinker(void (*test)()) {
 #endif
 }
 
+/// Loads the program in the MLIR text `mlir` with the settings `o`, except that the linker is `gLinker` and the
+/// engine's messages start with the name of this suite.
 llvm::Expected<eco::jit::LinkedProgram> loadText(const std::string &mlir, eco::jit::LoadOptions o) {
     o.fatalPrefix = "JitObjectEvents: ";
     o.engine.linker = gLinker;
     return eco::jit::loadProgram(llvm::MemoryBuffer::getMemBufferCopy(mlir, "jit-object-events"), o);
 }
 
-// The address of the first stack map record of `data`, if it is a stack map section (version 3)
-// whose first function lies in [codeLo, codeHi); 0 otherwise. Layout: a 16-byte header (version,
-// two reserved fields, then the function, constant and record counts), the function table (24
-// bytes each), the constants (8 bytes each), then the records (id u64, offset u32, ...).
+/// Returns the return address of the first stack map record in the bytes [`lo`, `hi`), or 0 if they do not look like a
+/// stack map section for the code in [`codeLo`, `codeHi`).
+///
+/// They do if they start with version 3, count at least one function and one record, are long enough to hold the first
+/// record's address, and name a first function inside the code. The bytes must be readable. The first record is taken
+/// to belong to the first function.
+///
+/// The section starts with a header of 16 bytes: the version, 3 reserved bytes, and the numbers of functions, of
+/// constants and of records. Then come the functions (24 bytes each, the address first), the constants (8 bytes each)
+/// and the records, each of which starts with an 8-byte id and the 4-byte offset of the return address in its function.
 uint64_t firstRecordAddress(uint64_t lo, uint64_t hi, uint64_t codeLo, uint64_t codeHi) {
     if (hi - lo < 16)
         return 0;
@@ -182,13 +230,11 @@ uint64_t firstRecordAddress(uint64_t lo, uint64_t hi, uint64_t codeLo, uint64_t 
     return fn + offset;
 }
 
-/**
- * Keeps a copy of every event, with the thread it arrived on.
- */
+/// A listener that keeps a copy of each object it is told of, and the thread on which it was told.
 struct RecordingListener : eco::jit::JitObjectListener {
-    std::mutex mu;
+    std::mutex mu;   ///< Guards `events` and `threads`.
     std::vector<eco::jit::JitObject> events;
-    std::vector<std::thread::id> threads;
+    std::vector<std::thread::id> threads;   ///< `threads[k]` is the thread of `events[k]`.
     void objectLinked(const eco::jit::JitObject &o) override {
         std::lock_guard<std::mutex> lock(mu);
         events.push_back(o);
@@ -196,14 +242,21 @@ struct RecordingListener : eco::jit::JitObjectListener {
     }
 };
 
+/// Returns whether [`lo`, `hi`) is a range, possibly empty, that lies in `slab`, a [start, end) pair.
 bool inside(std::pair<uint64_t, uint64_t> slab, uint64_t lo, uint64_t hi) {
     return lo >= slab.first && hi <= slab.second && lo <= hi;
 }
 
-// eventsPerObject: one event for the stub block (first), one for the data unit, one per linked
-// unit, each object name once; main's body address in the events is lookupAll's; every range and
-// symbol lies in the slab; with the call census on, a unit with an initialiser has an initArray.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Runs the chain with a listener and checks its events.
+///
+/// The first is the stub block's, no name comes twice, one is the data unit's, one is each code unit's, and there are
+/// no others. The number of code units is also compared with the engine's count of lowered units. The code and data
+/// ranges and the symbols of all the objects, the stub block included, lie in the slab. An event gives the symbol of
+/// `main`'s body with the address that `lookupAll` returns.
+///
+/// The call census is switched on because it adds an initialiser to the objects whose calls it counts. The check is
+/// only that some object reports an initialiser array, not which ones do.
 void testEventsPerObject() {
     inChild([] {
         setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
@@ -230,7 +283,7 @@ void testEventsPerObject() {
         int data = 0, units = 0, withInit = 0;
         for (const auto &e : ev) {
             CHILD_CHECK(names.insert(e.name).second);
-            // The data unit: "eco-data", or "eco-data.<k>" for its slices under JITLink.
+            // JITLink gets the data unit in numbered slices, here only one. RuntimeDyld gets it whole.
             if (e.name == "eco-data" || e.name.rfind("eco-data.", 0) == 0)
                 ++data;
             else if (e.name.rfind("eco-unit-", 0) == 0)
@@ -264,16 +317,20 @@ void testEventsPerObject() {
 }
 #endif
 
-/**
- * At each unit's event: whether any member's slot already holds the member's body (it must not:
- * events precede the slot stores, M33f), and whether the unit's first stack map record is found
- * in the stack map (it must be: the section is added before the event).
- */
+/// A listener that looks, at the event of each code unit, at whether the engine has done things in the right order.
+///
+/// It counts the functions whose slot already holds the reported body, which must not happen before the event, and the
+/// stack map records that are not in the stack map yet, which must be there by then. It looks up only the first record
+/// of a section. It learns the slots' addresses from the stub block's event, and skips a function whose slot it does
+/// not know.
 struct OrderListener : eco::jit::JitObjectListener {
+    /// The stack map of the engine. It is not owned, must be set before the load, and must outlive the last event.
     Elm::StackMap *map = nullptr;
-    std::map<std::string, uint64_t> slots;   // __eco_slot.n -> slot address
+    std::map<std::string, uint64_t> slots;   ///< The slots' addresses, by symbol name (`__eco_slot.<function>`).
+    /// Counts: bodies already in their slot, stack map sections in which a first record was recognised, and those of
+    /// these records that the stack map did not have.
     int slotsEarly = 0, unitsWithRecords = 0, recordsMissing = 0;
-    std::mutex mu;
+    std::mutex mu;   ///< Guards the counts and `slots`.
     void objectLinked(const eco::jit::JitObject &o) override {
         std::lock_guard<std::mutex> lock(mu);
         if (o.name == eco::jit::kStubObjectName) {
@@ -310,9 +367,11 @@ struct OrderListener : eco::jit::JitObjectListener {
     }
 };
 
-// beforeLinkReturns: two compile threads, lazy: in every unit's event no slot of it holds its
-// body yet, and its stack map record is already found.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Runs the chain on two compile threads with an `OrderListener`, and checks that it knew the slot of each function,
+/// found no body in its slot early, and missed no stack map record.
+///
+/// It must have recognised a record in at least `kChainLength` sections. The unit of `id` has none to recognise.
 void testBeforeLinkReturns() {
     inChild([] {
         setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
@@ -343,10 +402,13 @@ void testBeforeLinkReturns() {
 }
 #endif
 
-// linkOnOtherThread: g's unit is lowered on one thread and linked by linkAndPublish on another,
-// as a speculatively lowered unit is (06); the event arrives on the linking thread, the unit's
-// stack map record is found, and g, called through its stub, returns the right value.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Lowers the unit of `g` on one thread and links it on another, before `main` runs, as happens to a unit that is
+/// lowered ahead of its first call.
+///
+/// Checks that `g`'s slot leads to the engine before and not after, that the event comes on the linking thread, and
+/// that the first stack map record of the object is in the stack map. Then runs `main`, and calls `g` through its stub
+/// to check its result.
 void testLinkOnOtherThread() {
     inChild([] {
         setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
@@ -386,7 +448,7 @@ void testLinkOnOtherThread() {
         bool linked = false;
         std::thread linking([&] {
             linker = std::this_thread::get_id();
-            // The test's thread, the mutator here, waits for this one and runs no JIT code.
+            // The claim holds because the thread that will run the program is waiting in `join`.
             eco::jit::LazyEngine::MutatorParked parked(e);
             llvm::Error err = e.linkAndPublish(u, std::move(*lowered));
             linked = !err;
@@ -429,9 +491,11 @@ void testLinkOnOtherThread() {
 }
 #endif
 
-// objectTransform: a counting pass-through transform sees every linked object once (never the
-// stub block, which is not linked); a transform that fails makes the load fail with its text.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Runs the chain with a transform that records the name of each object and returns the object unchanged. Checks that
+/// it was given each object that the listener was told of once, except the stub block, and nothing else.
+///
+/// Then loads the chain with a transform that returns an error, and checks that the load fails with the error's text.
 void testObjectTransform() {
     inChild([] {
         setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
@@ -483,15 +547,17 @@ void testObjectTransform() {
 }
 #endif
 
-/**
- * A unit cache for the cached variant: one file pair per key under `dir` (the object and its
- * facts), written as soon as the engine reports a linked miss, so the second process sees every
- * entry. The real cache (EcoRunCache) is exercised end to end by run-eco-run-tests.sh.
- */
+/// An object cache that keeps each entry in two files, one for the object and one for its facts.
+///
+/// `linked` writes the files before it returns, so that a later process finds the entries of an earlier one without
+/// anything having to wait for a writer. The key covers only what the engine passes to `key`, and not the build or the
+/// processor, so a directory must not be used again after the program under test has been rebuilt.
 struct FileUnitCache : eco::jit::UnitObjectCache {
-    std::string dir;
+    std::string dir;   ///< The directory of the files. It must exist, and be set before the load.
+    /// Counts of what `lookup` found and did not find, of entries written, and of calls of `loadFailed`.
     std::atomic<int> hits{0}, misses{0}, stored{0}, failed{0};
 
+    /// Mixes a hash of `kind`, `head` and `requestLines` into the first 8 bytes of `content` to make the digest.
     eco::jit::UnitCacheKey key(eco::jit::CachedKind kind, llvm::StringRef head,
                                eco::jit::LowerReason why, const eco::jit::Digest &content,
                                llvm::StringRef requestLines) override {
@@ -508,6 +574,7 @@ struct FileUnitCache : eco::jit::UnitObjectCache {
         k.why = why;
         return k;
     }
+    /// Returns the name of a file of the entry of `k`: the digest in hexadecimal, in `dir`, followed by `ext`.
     std::string path(const eco::jit::UnitCacheKey &k, const char *ext) const {
         std::string hex;
         char b[3];
@@ -517,6 +584,7 @@ struct FileUnitCache : eco::jit::UnitObjectCache {
         }
         return dir + "/" + hex + ext;
     }
+    /// Does not check that the files are undamaged. An entry of which only one file can be read is a miss.
     std::optional<eco::jit::CachedUnit> lookup(const eco::jit::UnitCacheKey &k) override {
         auto object = llvm::MemoryBuffer::getFile(path(k, ".o"));
         auto facts = llvm::MemoryBuffer::getFile(path(k, ".facts"));
@@ -538,6 +606,7 @@ struct FileUnitCache : eco::jit::UnitObjectCache {
         std::ofstream(path(k, ".facts"), std::ios::binary) << toStore->facts;
         ++stored;
     }
+    /// Prints the failure on stderr and deletes the entry's files.
     void loadFailed(const eco::jit::UnitCacheKey &k, llvm::StringRef reason) override {
         std::fprintf(stderr, "cache entry of %s failed: %s\n", k.head.c_str(), reason.str().c_str());
         std::remove(path(k, ".o").c_str());
@@ -547,8 +616,13 @@ struct FileUnitCache : eco::jit::UnitObjectCache {
     std::vector<std::string> lastRunHeads(eco::jit::CachedKind) override { return {}; }
 };
 
-// One run of the cached variant: the chain on the cache in `dir`; writes each event's name and
-// its symbol names (sorted, without addresses) to `summary`, and returns the cache's counts.
+/// Runs the chain with a `FileUnitCache` in the directory `dir`, and returns 0, or 1 after printing what went wrong. It
+/// is for a forked child, and must be called only once in a process, because the listener and the cache are static.
+///
+/// Checks the program's result, that no object name comes twice in the events, and that no cache entry was reported as
+/// bad. Writes one line for each event to the file `summary`: the object's name and its symbols, each marked as code or
+/// data, without addresses. The lines and the symbols are sorted, so the order of the events is not recorded. `hits`
+/// and `misses` receive the cache's counts, and are left alone if the result is 1.
 int cachedRun(const std::string &dir, const std::string &summary, int &hits, int &misses) {
     setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
     static RecordingListener listener;
@@ -570,7 +644,7 @@ int cachedRun(const std::string &dir, const std::string &summary, int &hits, int
     std::set<std::string> names;
     std::vector<std::string> lines;
     for (const auto &e : listener.events) {
-        CHILD_CHECK(names.insert(e.name).second);   // one event per object
+        CHILD_CHECK(names.insert(e.name).second);
         std::vector<std::string> syms;
         for (const auto &s : e.symbols)
             syms.push_back(s.name + (s.code ? " code" : " data"));
@@ -591,10 +665,14 @@ int cachedRun(const std::string &dir, const std::string &summary, int &hits, int
     return 0;
 }
 
-// eventsPerObjectCached: the same program run twice on one cache directory. The second run loads
-// every unit from the cache, and its listener sees the same objects (one event each) with the
-// same symbols as the first run's, which lowered every unit.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Runs the chain twice, in two processes, on one cache directory, and compares the events.
+///
+/// The first run must find nothing in the cache and miss at least `kChainLength` times. The second must hit as often as
+/// the first missed, and miss nothing. Both must write the same summary (`cachedRun`).
+///
+/// The files are in the build directory, in a folder for each linker, which is emptied first. It is removed at the end,
+/// but stays if the test fails.
 void testEventsPerObjectCached() {
     const std::string base = std::string(BUILD_DIR) + "/test/jit-object-events-cache/" +
                              (gLinker == eco::jit::JITLinkerKind::JITLink ? "jitlink" : "rtdyld");
@@ -631,10 +709,17 @@ void testEventsPerObjectCached() {
 }
 #endif
 
-// eventsPerObjectSpeculative: with speculation Plan, units lowered ahead of their first call are
-// held until it; each unit whose functions were published (its slot holds the body) has exactly
-// one event, and no event belongs to a unit that was lowered ahead and never published.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Runs the program of `many_units_2000.mlir` with speculation, in which a spare compile thread lowers units ahead of
+/// their first call and the engine holds each result until that call.
+///
+/// Checks the program's result, that no object name comes twice in the events, and that a code unit has an event if and
+/// only if it was published. A unit counts as published if the slot of its first function no longer leads to the
+/// engine; its other functions are not looked at. At least 50 units must have been published, some unit must not have
+/// been, and some unit must have been lowered ahead and not used.
+///
+/// Before it runs `main` it waits, for some 20 seconds at least if need be, until 200 units have been lowered ahead. It
+/// goes on even if they have not.
 void testEventsPerObjectSpeculative() {
     inChild([] {
         static RecordingListener listener;
@@ -659,7 +744,7 @@ void testEventsPerObjectSpeculative() {
         CHILD_CHECK(p->entry() == 1667225);
         p->finishForExit();
         const eco::jit::LazyTotals t = p->lazyTotals();
-        CHILD_CHECK(t.specLowered > t.specUsed);   // some unit was lowered ahead and never used
+        CHILD_CHECK(t.specLowered > t.specUsed);
         std::lock_guard<std::mutex> lock(listener.mu);
         std::map<std::string, int> events;
         for (const auto &ev : listener.events)
@@ -688,8 +773,8 @@ void testEventsPerObjectSpeculative() {
 }
 #endif
 
-// noListeners: an engine without listeners and without a transform links and runs the program.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Runs the chain without listeners and without a transform, and checks its result.
 void testNoListeners() {
     inChild([] {
         setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
@@ -709,6 +794,7 @@ void testNoListeners() {
 
 }  // namespace
 
+// Each case but `noListeners` runs once for each linker.
 void registerJitObjectEventsTests(Testing::TestSuite& suite) {
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
     suite.add(Testing::TestCase("JitObjectEvents/eventsPerObject",
@@ -724,7 +810,7 @@ void registerJitObjectEventsTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("JitObjectEvents/objectTransform",
                                 [] { onEachLinker(testObjectTransform); }));
     suite.add(Testing::TestCase("JitObjectEvents/noListeners", [] {
-        gLinker = eco::jit::JITLinkerKind::RuntimeDyld;   // 05's path, unchanged
+        gLinker = eco::jit::JITLinkerKind::RuntimeDyld;   // An earlier case may have left JITLink here.
         testNoListeners();
     }));
 #endif

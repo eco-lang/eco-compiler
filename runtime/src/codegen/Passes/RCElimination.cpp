@@ -1,10 +1,11 @@
 //===- RCElimination.cpp - Reject reference counting operations -----------===//
 //
-// The eco dialect has reference-counting ops (`eco.incref`, `eco.decref`,
-// `eco.decref_shallow`, `eco.free`, `eco.reset`, `eco.reset_ref`), but the
-// backend manages memory with a tracing garbage collector and lowers none of
-// them. This pass is the check that none reaches it. Despite its name, it
-// changes nothing in the IR.
+// The `eco` dialect defines reference-counting ops as placeholders. The native
+// runtime manages memory with a tracing garbage collector instead, and the
+// lowering to LLVM has no pattern for any of these ops. This pass is the check
+// that none of them gets that far: it reports each one by name and fails.
+// Despite the file's name and the pass's description string, it changes nothing
+// in the IR.
 //
 //===----------------------------------------------------------------------===//
 
@@ -23,10 +24,7 @@ using namespace ::eco;
 
 namespace {
 
-/**
- * The `eco-rc-elimination` module pass, whose contract is on
- * `eco::createRCEliminationPass` in `Passes.h`.
- */
+/// The module pass that `eco::createRCEliminationPass` creates.
 struct RCEliminationPass
     : public PassWrapper<RCEliminationPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RCEliminationPass)
@@ -41,8 +39,8 @@ struct RCEliminationPass
         ModuleOp module = getOperation();
         bool hasErrors = false;
 
-        // The variadic isa<> rejects the common non-RC op before the per-op
-        // message dispatch.
+        // The first test does not change the result. It lets an op of any other
+        // kind, the common case, return before the chain below.
         module.walk([&](Operation *op) {
             if (!isa<IncrefOp, DecrefOp, DecrefShallowOp, FreeOp, ResetOp,
                      ResetRefOp>(op))

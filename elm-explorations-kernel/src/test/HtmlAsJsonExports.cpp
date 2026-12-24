@@ -1,43 +1,35 @@
 //===- HtmlAsJsonExports.cpp - elm-explorations/test's HtmlAsJson kernel ---===//
 //
-// The C exports of `Elm.Kernel.HtmlAsJson`, the kernel behind elm-explorations/test 2.2.1's
-// `Test.Html.Internal.Inert` (plans/eco-0.3.0-elm-explorations-05-test-kernels.md, Design 2 and 4).
-// `Test.Html` reads an `Html msg` by turning it into a `Json.Value` and decoding that with decoders
-// that hard-code the field names of elm/virtual-dom's JavaScript objects
-// (`Test/Html/Internal/ElmHtml/InternalTypes.elm`, `Constants.elm`, `Test/Internal/KernelConstants.elm`).
-// In JavaScript the kernel hands over the virtual-dom object itself. Native nodes are Customs in the
-// layout of `VirtualDomLayout.hpp`, so `toJson` builds a new Json.Value object tree in the JavaScript
-// shape instead:
+// `Test.Html`, in elm-explorations/test, inspects an `Html msg` by turning it into a `Json.Value` and running JSON
+// decoders on that. The decoders expect the objects that elm/virtual-dom builds in JavaScript, and know the names of
+// their members. A native node is not such an object: it is a `Custom` in the layout of `VirtualDomLayout.hpp`. The
+// kernels `toJson` and `attributeToJson` build a JSON object for those decoders from a native node or attribute.
 //
-//   text      {"$":0, "a":text}
-//   element   {"$":1, "c":tag, "d":facts, "e":[kid...], "f":namespace (only under nodeNS), "b":count}
-//   keyed     {"$":2, ... as element, each kid {"$":"#2", "a":key, "b":node}}
-//   Html.map  {"$":4, "j":tagger, "k":node, "b":1 + node's count}
+// `ExplorationsKernelExports.h` states the shape of the objects and the contract of each kernel. Most of this file
+// builds them, in three layers: event handlers, then the *facts* of an element (its attributes, properties, styles
+// and event handlers), then nodes.
 //
-// where `count` is the number of kids plus the sum of the kids' own counts (a text node counts 0), and
-// `facts` is what JavaScript's `_VirtualDom_organizeFacts` makes of the fact list, in list order: events
-// under "a0" ({name: handler}), styles under "a1", attributes under "a3", namespaced attributes under "a4"
-// ({key: {"f": namespace, "o": value}}), and each property at the top level as `key: value`; a later key
-// replaces an earlier one in its place, and a `class` attribute or a `className` property joins an earlier
-// one with a space. There are no thunk nodes (native `lazy` is eager, VirtualDomExports.cpp) and no custom
-// nodes (a markdown node is an ordinary element natively, ruling M8), so neither "$":5 nor "$":3 is
-// ever written. JavaScript does not count a lazy node's descendants in its parent's count; here they are
-// counted. Nothing in elm-explorations/test reads the count beyond decoding it.
+// Two kinds of node that JavaScript has do not occur here. There is no node of type 3, a custom one: a Markdown node,
+// for example, is an ordinary element. There is no node of type 5, a deferred one, because `Html.Lazy` calls its
+// function at once in a native program. If a lazy function returned one of the nodes below an element, the element's
+// count of the nodes below it therefore includes those below that one, which JavaScript leaves out. `Test.Html` decodes
+// the count and does not use it.
 //
-// Event handlers and taggers go into the object as the raw Elm values (a `VirtualDom.Handler` Custom, a
-// tagger closure): `Json.Decode.value` hands a member that is no JSON back unchanged (JsonValue.hpp,
-// `Kind::Other`), so `eventHandler`, which in JavaScript only strips the dev-mode `Json.Decode.value`
-// wrapper, is the identity here, and `taggerFunction` (which takes the tagger and its argument, MONO_037)
-// applies the tagger as it is. An event's own taggers (`Html.Attributes.map`, kept
-// in the fact's tagger list by `mapAttribute`) are composed into its handler as JavaScript's
-// `_VirtualDom_mapHandler` does: `Json.map f` of a `Normal` decoder, and of the others a decoder mapping
-// the message in the `(msg, Bool)` pair or the `{ message, preventDefault, stopPropagation }` record.
+// An event handler and a *tagger*, which is a function given to `Html.map` or `Html.Attributes.map`, have no JSON
+// form. The functions that `Html.Attributes.map` applied to an event handler are composed into it. The handler, and the
+// function of an `Html.map`, are put into the object as Elm values. That works because `Json.Decode.value` returns such
+// a member unchanged. In JavaScript it can return a value in a wrapper, which the JavaScript versions of `eventHandler`
+// and `taggerFunction` remove. Here there is none to remove.
 //
-// Rooting. Every allocation can move every heap value, so a whole conversion keeps its values in one
-// `RootedSlots` (one record on the range stack however deep the tree is) used as a stack: a step reads
-// what it needs from its slots, pushes its intermediate results, and leaves exactly its result behind.
-// A slot index stays valid across collections; a reference to a slot or a bare address does not.
-// Recursion depth is the depth of the `Html` tree.
+// Rooting. A *GC point* is a call that may run a collection, which may move or free an object. A collection corrects a
+// reference held in a root, such as a slot of a `RootedSlots`, but not one in a C++ variable that is not a root. A
+// conversion therefore keeps its Elm values in one `RootedSlots`, however deep the tree, and uses it as a stack.
+// `mapHandler`, `composeHandler`, `pushFacts`, `pushNode` and `pushAttribute` are given the slot indices of their
+// values, which a collection does not change. Neither the address of an object nor a word copied out of a slot may be
+// used after a GC point, and a reference to a slot does not survive a push. A function named `push...` leaves its
+// results on top of the slots that were there before.
+//
+// The depth of the C++ recursion follows that of the `Html` tree.
 //
 // The behaviour is that of HtmlAsJson.js (BSD-3-Clause, elm-explorations) and of elm/virtual-dom's
 // `_VirtualDom_organizeFacts` and `_VirtualDom_mapHandler` (BSD-3-Clause); the code is new.
@@ -75,40 +67,42 @@ namespace {
 HPointer dec(HPtr h) { return Export::decode(h.toBits()); }
 /// Returns the kernel word for the heap handle `h`.
 HPtr enc(HPointer h) { return HPtr::fromBits(Export::encode(h)); }
-/// Returns the word of `h`.
+/// Returns the bits of the word for `h`.
 uint64_t bitsOf(HPointer h) { return Export::encode(h); }
 
-/// Returns the object `h` refers to, which must be a heap object (not a constant). A bare address,
-/// stale after the next allocation.
+/// Returns the address of the object that `h` refers to, or null if `h` is an embedded constant such as `Nothing`. The
+/// address is stale after the next GC point.
 void* obj(HPointer h) { return Export::toPtr(bitsOf(h)); }
 
-/// Returns a copy, in C++ memory, of the units of the String `h` (R3 of VirtualDomExports.cpp: a String
-/// may be the raw address of an interned literal, which `Export::toPtr` resolves).
+/// Returns a copy, in C++ memory, of the UTF-16 units of the String `h`, which may be a literal outside the collected
+/// heap.
 std::u16string units(HPointer h) { return StringOps::toStdU16String(Export::toPtr(bitsOf(h))); }
 
-/// Returns whether the word `h` is a String (the Empty constant counts as "").
+/// Returns whether the `Json.Value` `h` is a String. The Empty constant is one, the empty String.
 bool isString(HPointer h) { return json::classify(bitsOf(h)) == json::Kind::String; }
 
+/// Prints that `what`, followed by the number `v`, is not a virtual-dom value, and aborts the process.
 [[noreturn]] void corrupt(const char* what, unsigned v) {
     std::fprintf(stderr, "[eco] FATAL: Elm.Kernel.HtmlAsJson: %s %u is not a virtual-dom value\n", what, v);
     std::abort();
 }
 
-/// Pushes a new String of the ASCII text `s`. A GC point.
+/// Pushes a String holding `text`, which must be UTF-8. A GC point.
 void pushStr(RootedSlots& s, const char* text) { s.push(alloc::allocStringFromUTF8(text)); }
 
-/// Pushes the Int Value `v`. A GC point.
+/// Pushes the JSON number `v`. A GC point.
 void pushInt(RootedSlots& s, i64 v) { s.push(json::makeInt(v)); }
 
-/// Returns the object Value of the `m` members whose keys and values alternate in `s` from `from`
-/// (key 0, value 0, key 1, ...), in that order, built as `Json.Encode.object` builds one, so the members
-/// are in JavaScript's order. Leaves `s` as it found it. A GC point.
+/// Returns the JSON object of the `m` members in `s` from slot `from` on, each a key, which must be a String, followed
+/// by its value. A GC point. `s` has the same slots afterwards.
+///
+/// The object is built by the kernels behind `Json.Encode.object`, so the order of the members, and what becomes of a
+/// repeated key, are as `Json.wrap` gives them.
 HPointer objectOf(RootedSlots& s, size_t from, size_t m) {
     const size_t at = s.size();
     s.push(dec(Elm_Kernel_Json_emptyObject()));
     for (size_t i = 0; i < m; ++i) {
-        // The three words are read from their slots just before the call; addField's one allocation
-        // roots them (R1).
+        // Read from their slots each time, because the call before may have collected. `addField` roots them.
         HPointer cell = dec(Elm_Kernel_Json_addField(enc(s[from + 2 * i]), enc(s[from + 2 * i + 1]), enc(s[at])));
         s[at] = cell;
     }
@@ -117,14 +111,14 @@ HPointer objectOf(RootedSlots& s, size_t from, size_t m) {
     return r;
 }
 
-/// Replaces the slots from `from` on with the one slot `r`. Does not allocate.
+/// Replaces the slots from `from` on with one slot holding `r`, which must be current. Not a GC point.
 void collapse(RootedSlots& s, size_t from, HPointer r) {
     s.truncate(from);
     s.push(r);
 }
 
-/// Pushes every element of the list in slot `listAt` (each a boxed value). Returns how many. Does not
-/// allocate.
+/// Pushes the elements of the list in slot `listAt`, in order, and returns how many there are. Each must be a heap
+/// word, not a raw Int, Float or Char. Not a GC point.
 size_t pushList(RootedSlots& s, size_t listAt) {
     size_t n = 0;
     alloc::ListCursor c(s[listAt]);
@@ -140,14 +134,20 @@ size_t pushList(RootedSlots& s, size_t listAt) {
 // Event handlers: _VirtualDom_mapHandler
 //===----------------------------------------------------------------------===//
 
-/// The constructors of elm/virtual-dom's `Handler msg`, in declaration order.
+// Constructor indices of elm/virtual-dom's `Handler msg`. Those between these two are `MayStopPropagation`, 1, and
+// `MayPreventDefault`, 2.
+
+/// The index of `Normal`, the first constructor, whose decoder gives the message itself.
 constexpr u16 HANDLER_NORMAL = 0;
+/// The index of `Custom`, the last constructor, whose decoder gives a record with the message in it.
 constexpr u16 HANDLER_CUSTOM = 3;
 
-/// Evaluates `\pair -> (f (first pair), second pair)` with `f` captured in `args[0]` and the pair, a
-/// `(msg, Bool)`, in `args[1]`: the mapper of a `MayStopPropagation` or `MayPreventDefault` decoder
-/// (JavaScript's `_VirtualDom_mapEventTuple`). The message is passed to `f` in its own kind and the result
-/// is stored in the kind `f` returns, so no primitive is boxed.
+/// Evaluates `\pair -> ( f (first pair), second pair )`, where `args[0]` is the word of `f` and `args[1]` that of
+/// `pair`, a `( msg, Bool )`, and returns the word of the new pair. A GC point.
+///
+/// It is the evaluator of the closure that `mapHandler` maps over the decoder of a `MayStopPropagation` or
+/// `MayPreventDefault` handler, as `_VirtualDom_mapEventTuple` is in JavaScript. An Int, Float or Char message stays
+/// raw if `f` takes it raw, and the result is stored in the kind in which `callClosureK` returns it.
 void* mapEventTupleEval(void* args[]) {
     HPointer f = Export::decode(reinterpret_cast<uint64_t>(args[0]));
     HPointer pair = Export::decode(reinterpret_cast<uint64_t>(args[1]));
@@ -158,16 +158,20 @@ void* mapEventTupleEval(void* args[]) {
     msg = Platform::toKind(msg, Platform::nextParamKind(f));
     KSlot r = Platform::callClosureK(f, &msg, 1);
     Platform::KSlotRoot rr(r);
-    t = static_cast<const Tuple2*>(obj(pair));  // `pair` is current again after the call
+    t = static_cast<const Tuple2*>(obj(pair));  // read again: the call may have moved the pair
     const u32 bKind = Elm::tupleFieldKind(t->header.unboxed, 1);
     HPointer out = alloc::tuple2(Platform::unboxableOf(r), t->b, static_cast<u32>(r.kind) | (bKind << 2));
     return reinterpret_cast<void*>(Export::encode(out));
 }
 
-/// Evaluates `\h -> { h | message = f h.message }` with `f` captured in `args[0]` and the record
-/// `{ message, preventDefault, stopPropagation }` in `args[1]`: the mapper of a `Custom` decoder
-/// (JavaScript's `_VirtualDom_mapEventRecord`). The fields are in layout order, by name, so `message` is
-/// slot 0 whatever its kind; it is passed and stored in its own kinds, as in `mapEventTupleEval`.
+/// Evaluates `\h -> { h | message = f h.message }`, where `args[0]` is the word of `f` and `args[1]` that of `h`, a
+/// `{ message, stopPropagation, preventDefault }`, and returns the word of the new record. A GC point. Aborts if the
+/// record does not have three fields.
+///
+/// It is the evaluator of the closure that `mapHandler` maps over the decoder of a `Custom` handler, as
+/// `_VirtualDom_mapEventRecord` is in JavaScript. A record's raw fields come first and then its boxed ones, each group
+/// ordered by name. The two Bools are always boxed, so `message` is in slot 0 whether it is raw or boxed, both before
+/// and after `f`. Kinds are treated as in `mapEventTupleEval`.
 void* mapEventRecordEval(void* args[]) {
     HPointer f = Export::decode(reinterpret_cast<uint64_t>(args[0]));
     HPointer rec = Export::decode(reinterpret_cast<uint64_t>(args[1]));
@@ -187,10 +191,12 @@ void* mapEventRecordEval(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(out));
 }
 
-/// Returns the handler in slot `hAt` mapped by the tagger in slot `fAt`, as `_VirtualDom_mapHandler`
-/// does: the same constructor around `Json.map f decoder` for `Normal`, and around the decoder mapped by
-/// a closure over `f` (`mapEventTupleEval`, `mapEventRecordEval`) for the others. Leaves `s` as it found
-/// it. A GC point.
+/// Returns a new handler that has the constructor of the one in slot `hAt`, and whose message is the result of applying
+/// the function in slot `fAt` to that handler's message, as `_VirtualDom_mapHandler` does in JavaScript.
+///
+/// Nothing is decoded and the function is not called here: that is left to the new handler's decoder. A GC point. `s`
+/// has the same slots afterwards. Aborts if slot `hAt` does not hold a `Custom` object with one field and a constructor
+/// index of at most `HANDLER_CUSTOM`.
 HPointer mapHandler(RootedSlots& s, size_t fAt, size_t hAt) {
     const size_t base = s.size();
     const void* hp = obj(s[hAt]);
@@ -215,9 +221,9 @@ HPointer mapHandler(RootedSlots& s, size_t fAt, size_t hAt) {
     return alloc::custom(ctor, v, u64{0});
 }
 
-/// Returns the handler in slot `hAt` with the taggers of the list in slot `taggersAt` composed into it,
-/// outermost first in the list, so the last is applied first (`mapAttribute` conses each new, outer,
-/// tagger on). Leaves `s` as it found it. A GC point.
+/// Returns the handler in slot `hAt` with the taggers of the list in slot `taggersAt` composed into it, or the handler
+/// itself if the list is empty. The last tagger in the list is the first to apply to a message, as `EV_TAGGERS`
+/// describes. A GC point unless the list is empty. `s` has the same slots afterwards.
 HPointer composeHandler(RootedSlots& s, size_t hAt, size_t taggersAt) {
     const size_t base = s.size();
     const size_t n = pushList(s, taggersAt);
@@ -236,35 +242,41 @@ HPointer composeHandler(RootedSlots& s, size_t hAt, size_t taggersAt) {
 // Facts: _VirtualDom_organizeFacts
 //===----------------------------------------------------------------------===//
 
-/// One member of an object being organised: its key's units, and the slots of its key and value.
+/// One member of an object that is being put together. Its key and value are in a `RootedSlots`, and those slots must
+/// stay there for as long as the member is used.
 struct Member {
-    std::u16string key;
+    std::u16string key;  ///< A copy of the String in slot `keyAt`, for comparing.
     size_t keyAt;
     size_t valueAt;
 };
 
-/// The groups of facts under a fixed key: events, styles, attributes, namespaced attributes.
+/// The kinds of fact that are gathered in an object of their own: event handlers, styles, attributes, and attributes
+/// with a namespace. Properties are not. The values index `kGroupKey`, and `G_COUNT` is the number of groups.
 enum Group { G_EVENTS = 0, G_STYLES = 1, G_ATTRS = 2, G_NS_ATTRS = 3, G_COUNT = 4 };
+/// The key under which the facts object holds the object of each `Group`, as in elm/virtual-dom.
 constexpr const char* kGroupKey[G_COUNT] = {"a0", "a1", "a3", "a4"};
 
-/// A top-level member: a property, or the place of a group, made when its first fact is met.
+/// A member of the facts object itself: either one property, or the object of one group. A group's is made when the
+/// first fact of the group is met, which fixes its place among the others.
 struct Top {
     bool isGroup;
-    Group group;
-    Member member;  // a property's
+    Group group;    ///< Meaningful only if `isGroup`.
+    Member member;  ///< The property. Empty if `isGroup`.
 };
 
-/// Returns the index of the member keyed `key` in `ms`, or -1.
+/// Returns the index in `ms` of the member whose key is `key`, or -1 if there is none.
 long find(const std::vector<Member>& ms, const std::u16string& key) {
     for (size_t i = 0; i < ms.size(); ++i)
         if (ms[i].key == key) return static_cast<long>(i);
     return -1;
 }
 
-/// Sets `key` to the value in slot `valueAt` in `ms`: replaces the value of an existing member in its
-/// place, or appends one. `joinClass` joins a String value to an earlier non-empty String with a space,
-/// as `_VirtualDom_addClass` does (`classes ? classes + ' ' + newClass : newClass`); then the joined
-/// String is pushed and used. A GC point when it joins.
+/// Gives the member `key` of `ms` the value in slot `valueAt`. A member that is there already keeps its place and its
+/// key slot. Otherwise one is added at the end, and `key` must be the contents of the String in slot `keyAt`.
+///
+/// With `joinClass`, if both the old and the new value are Strings and the old one is not empty, the value is instead
+/// the old one, a space and the new one. That String is pushed onto `s`, where it must stay, and this is then a GC
+/// point. Nothing is pushed otherwise.
 void setMember(RootedSlots& s, std::vector<Member>& ms, std::u16string key, size_t keyAt, size_t valueAt,
                bool joinClass) {
     long at = find(ms, key);
@@ -284,12 +296,15 @@ void setMember(RootedSlots& s, std::vector<Member>& ms, std::u16string key, size
     m.valueAt = valueAt;
 }
 
-/// Pushes the facts object of the fact list in slot `listAt`. A GC point.
+/// Pushes the JSON object for the list of facts in slot `listAt`: the "d" member of an element. It follows
+/// `_VirtualDom_organizeFacts` in JavaScript, but joins two `className` values only if both are Strings. A GC point.
+/// Aborts if an element of the list is not a `Custom` with the constructor index of a fact.
 void pushFacts(RootedSlots& s, size_t listAt) {
     const size_t base = s.size();
     const size_t n = pushList(s, listAt);
     std::vector<Top> top;
     std::vector<Member> groups[G_COUNT];
+    // Gives group `g` its place in `top`, unless it has one.
     auto useGroup = [&](Group g) {
         for (const Top& t : top)
             if (t.isGroup && t.group == g) return;
@@ -360,7 +375,7 @@ void pushFacts(RootedSlots& s, size_t listAt) {
             corrupt("fact constructor", static_cast<unsigned>(f->ctor));
         }
     }
-    // The object: each top-level member in its place, a group as the object of its members.
+    // The pairs of the facts object, with each group made into an object first.
     const size_t pairs = s.size();
     for (const Top& t : top) {
         if (!t.isGroup) {
@@ -385,8 +400,11 @@ void pushFacts(RootedSlots& s, size_t listAt) {
 // Nodes
 //===----------------------------------------------------------------------===//
 
-/// Pushes the Json.Value of the node in slot `at` and returns its descendants count as JavaScript's
-/// parent reads it (`kid.b || 0`): 0 for a text node. A GC point.
+/// Pushes the JSON object for the node in slot `at`, and returns the number of nodes below it, which is 0 for a text
+/// node. A GC point. Aborts if it meets a node or fact that is not a `Custom` with a constructor index from
+/// `VirtualDomLayout.hpp`.
+///
+/// It calls itself for each child, and for the node inside an `Html.map`.
 i64 pushNode(RootedSlots& s, size_t at) {
     const size_t base = s.size();
     const Custom* n = static_cast<const Custom*>(obj(s[at]));
@@ -433,7 +451,7 @@ i64 pushNode(RootedSlots& s, size_t at) {
         const size_t nsAt = base, tagAt = base + 1, factsAt = base + 2, kidsAt = base + 3;
         const size_t kidsFrom = s.size();
         const size_t nKids = pushList(s, kidsAt);
-        // One result slot per kid, filled in order.
+        // `buildArrayForm` needs the kids' objects in adjacent slots, so those are made before any kid is converted.
         const size_t resFrom = s.size();
         for (size_t i = 0; i < nKids; ++i) s.push(alloc::listNil());
         i64 count = static_cast<i64>(nKids);
@@ -444,7 +462,7 @@ i64 pushNode(RootedSlots& s, size_t at) {
                 HPointer kid = s[mark];
                 s[resFrom + i] = kid;
             } else {
-                // A `(key, node)` pair: {"$":"#2", "a":key, "b":node}.
+                // A `( key, node )` pair becomes {"$":"#2", "a":key, "b":node}.
                 const Tuple2* t = static_cast<const Tuple2*>(obj(s[kidsFrom + i]));
                 s.push(t->a.p);
                 s.push(t->b.p);
@@ -476,10 +494,11 @@ i64 pushNode(RootedSlots& s, size_t at) {
         pushStr(s, "e");
         s.push(s[kidsJsonAt]);
         size_t m = 4;
-        // `Just ns`: the namespace under "f" (JavaScript's field is undefined otherwise).
+        // `Nothing` is an embedded constant, for which `obj` returns null. The member is then left out, where
+        // JavaScript's object has one that is undefined.
         if (obj(s[nsAt]) != nullptr) {
             pushStr(s, "f");
-            // Read after the allocation above.
+            // The address is taken after `pushStr`, which is a GC point.
             s.push(static_cast<const Custom*>(obj(s[nsAt]))->values[0].p);
             ++m;
         }
@@ -495,11 +514,11 @@ i64 pushNode(RootedSlots& s, size_t at) {
     }
 }
 
-/// Pushes the attribute Value of the fact in slot `at` (Design 2): {"$":tag, "n":key, "o":value}, with
-/// "a3" attributes, "a1" styles, "a4" namespaced attributes whose "o" is {"f": namespace, "o": value},
-/// "a2" properties whose "o" is the dev-mode wrapper {"$":0, "a": value} the decoder reads with
-/// `at ["o","a"]`, and "a0" events whose "o" is the handler (the decoder rejects those, as in
-/// JavaScript). A GC point.
+/// Pushes the JSON object that `HtmlAsJson.attributeToJson` returns for the fact in slot `at`. A GC point. Aborts if
+/// the slot does not hold a `Custom` with the constructor index of a fact.
+///
+/// The value of a property is wrapped in an object because the package's decoder looks for it there. An event handler
+/// gets an object too, but the decoder has no case for its tag, "a0", and fails.
 void pushAttribute(RootedSlots& s, size_t at) {
     const size_t base = s.size();
     const Custom* f = static_cast<const Custom*>(obj(s[at]));
@@ -575,13 +594,8 @@ HPtr Elm_Kernel_HtmlAsJson_attributeToJson(HPtr attribute) {
     return enc(s[1]);
 }
 
-// The handler and the tagger are stored in the object as themselves, and `Json.Decode.value` hands them
-// back unchanged, so there is no wrapper to strip.
 HPtr Elm_Kernel_HtmlAsJson_eventHandler(HPtr event) { return event; }
 
-// `taggerFunction tagger = Elm.Kernel.HtmlAsJson.taggerFunction tagger` is no alias, so the kernel takes
-// the two arguments of its reference's type `Tagger -> (a -> msg)` (MONO_037): it applies the tagger to
-// the value. Both arrive boxed and the result leaves boxed, as for every polymorphic kernel (REP_ABI_001).
 HPtr Elm_Kernel_HtmlAsJson_taggerFunction(HPtr tagger, HPtr value) {
     uint64_t arg = value.toBits();
     return eco_apply_closure(tagger, &arg, 1);

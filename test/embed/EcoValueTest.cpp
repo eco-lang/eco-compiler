@@ -1,10 +1,34 @@
-/**
- * Tests for the host's value cursor and type introspection (eco_embed.h "Values", runtime embed/EcoValue.cpp;
- * plans/native-port-values.md step 2).
- *
- * Values are built in the heap in compiled code's forms (TypeGraphFixture.hpp gives the types) and read through
- * the C API twice: borrowed, inside a delivery made by the test hook, and owned, after `eco_value_retain`.
- */
+// A host program reads the Elm values it is given through the cursors of eco_embed.h (`eco_value`), and asks about
+// their types with the `eco_type_*` functions. These tests call that C API directly, with no embedded program. A read
+// that misunderstood the heap form of a value, or accepted a cursor that is no longer good, would otherwise give a host
+// wrong data with nothing to say so.
+//
+// A cursor is borrowed or owned. A borrowed one reads the Elm heap, and is good only during one delivery, the call that
+// hands a value to the host, and until the next collection. An owned one reads a copy outside the heap, which
+// `eco_value_retain` makes.
+//
+// The fixture is `Types`, a type graph made by hand, which each test registers in place of a compiled program's. The
+// values are built with the runtime's own helpers. `bothWays` runs the same reads on a borrowed cursor and then on an
+// owned one. Each test starts by resetting the heap.
+//
+// What the tests establish:
+// - `test_scalars_and_records`: the fields of a record are found by name, and one by its index. An unknown name, an
+//   index past the end and a read of the wrong kind give their statuses, and the next good read clears the last status.
+//   Both elements of a tuple are read.
+// - `test_custom_maybe_dynamic`: `Just` and `Nothing`, a constructor with arguments and one without, the `Just` of a
+//   nullable type, and a Dynamic, whose payload is read at its own type.
+// - `test_containers`: a List and a Dict give all their elements in order through an iterator, and an Array gives
+//   chosen ones by index.
+// - `test_strings_bytes_json`: two Strings give their text as UTF-8, and the one with an unpaired surrogate also gives
+//   it as UTF-16 segments. A Bytes gives its bytes. A JSON object gives its members by name and its keys in order, and
+//   an array in it gives its elements by index.
+// - `test_validity`: a cursor used after its delivery is expired, and one with another epoch is stale.
+// - `test_types`: printing a type and looking the text up again, and the kinds, fields, constructors and arguments of
+//   some of the types.
+//
+// Among what is not tested: values of type Set, Char and Unit, `False`, JSON null, the constructor without fields of a
+// nullable type, pins, a part of a JSON value that cannot be retained, reads on a thread other than the eco thread, and
+// a cursor that a real collection has made stale.
 
 #include "EcoValueTest.hpp"
 #include "../../runtime/src/allocator/Allocator.hpp"
@@ -29,8 +53,10 @@ using fixture::ScopedGraph;
 
 namespace {
 
+/// Returns the Elm String with the text `s`, which is UTF-8. It may collect.
 HPointer str(const char* s) { return alloc::allocStringFromUTF8(s); }
 
+/// Returns the text of the String or JSON string at `v` as UTF-8, or an empty string if it cannot be read.
 std::string utf8(const eco_value* v) {
     const size_t n = eco_value_string_utf8(v, nullptr, 0);
     std::string out(n, '\0');
@@ -40,10 +66,15 @@ std::string utf8(const eco_value* v) {
     return out;
 }
 
+/// A type graph for the tests, and the ids of its types.
+///
+/// The members named `t...` are type ids, set by the constructor. `fg` still has to be finished and registered, and
+/// must outlive the registration, because the registered graph points into it.
 struct Types {
     FixtureGraph fg;
     uint32_t tInt, tFloat, tChar, tBool, tString, tUnit, tListInt, tRecord, tMaybeInt, tShape, tTupleIS, tValue,
         tBytes, tDyn, tDictIntInt, tColour, tSetInt, tArrayInt, tNullable;
+    /// Adds the types to `fg`, without finishing it.
     Types() {
         tInt = fg.prim(EcoPrimKind::Int);
         tFloat = fg.prim(EcoPrimKind::Float);
@@ -52,7 +83,8 @@ struct Types {
         tString = fg.prim(EcoPrimKind::String);
         tUnit = fg.prim(EcoPrimKind::Unit);
         tListInt = fg.list(tInt);
-        // { age : Int, name : String, ok : Bool } in layout order: the unboxed Int first.
+        // The fields are given in layout order, which here is also the order of their names. The API numbers fields in
+        // name order, so a read that used the layout order instead would pass these tests.
         tRecord = fg.record({{"age", tInt}, {"name", tString}, {"ok", tBool}});
         tMaybeInt = fg.custom("Maybe.Maybe", {{"Just", 0, {tInt}}, {"Nothing", 1, {}}}, EcoTypeKind::Custom,
                               EcoBuiltin::Maybe, 0, {tInt});
@@ -84,8 +116,13 @@ struct Types {
     }
 };
 
-// Runs `body` twice: with a borrowed cursor at `v` inside a delivery, and with an owned one after retaining it.
+/// Calls `body` twice with a cursor at `v`, a boxed value of type `type`: a borrowed one, inside a delivery, and then
+/// the root of an owned copy. Fails the test if `v` cannot be retained.
+///
+/// The graph that `type` belongs to must be registered. The cursor is good only during the call of `body`, in which a
+/// collection aborts the process the first time. If `body` throws the second time, the owned copy is leaked.
 void bothWays(HPointer v, uint32_t type, const std::function<void(const eco_value*)>& body) {
+    // What the callback below needs, since it is a plain function pointer and can capture nothing.
     struct Ctx {
         const std::function<void(const eco_value*)>* body;
         eco_owned_value* owned = nullptr;
@@ -105,6 +142,7 @@ void bothWays(HPointer v, uint32_t type, const std::function<void(const eco_valu
     eco_value_unref(ctx.owned);
 }
 
+/// Reads a record of an Int, a String and a Bool, and a tuple of an Int and a String.
 void test_scalars_and_records() {
     initAllocator();
     Types t;
@@ -123,10 +161,8 @@ void test_scalars_and_records() {
         TEST_ASSERT(eco_value_string_length(&f) == 6);
         TEST_ASSERT(eco_value_field(v, "ok", &f) == ECO_VALUE_OK && eco_value_bool(&f) == 1);
         TEST_ASSERT(eco_value_field(v, "nope", &f) == ECO_VALUE_NO_SUCH_FIELD);
-        // Fields by index are in name order; eco_type_field_index finds them.
         const uint32_t ni = eco_type_field_index(t.tRecord, "name");
         TEST_ASSERT(ni == 1 && eco_value_at(v, ni, &f) == ECO_VALUE_OK && eco_value_kind(&f) == ECO_STRING);
-        // A wrong-kind read fails with a status, and the next good read clears it.
         TEST_ASSERT(eco_value_int(&f) == 0 && eco_last_value_status() == ECO_VALUE_WRONG_KIND);
         TEST_ASSERT(eco_value_count(v) == 3 && eco_last_value_status() == ECO_VALUE_OK);
         TEST_ASSERT(eco_value_at(v, 3, &f) == ECO_VALUE_OUT_OF_RANGE);
@@ -140,6 +176,7 @@ void test_scalars_and_records() {
              });
 }
 
+/// Reads values of `Maybe Int`, of a custom type, of a nullable type and of type Dynamic.
 void test_custom_maybe_dynamic() {
     initAllocator();
     Types t;
@@ -165,13 +202,14 @@ void test_custom_maybe_dynamic() {
     bothWays(hpFromBits(nullConsWordFor(1)), t.tShape, [&](const eco_value* v) {
         TEST_ASSERT(std::string(eco_value_ctor_name(v)) == "Square" && eco_value_count(v) == 0);
     });
-    // A nullable Maybe String: Just "t" is the String itself.
+    // In a nullable type the value of the constructor with a field is the field itself, so `Just "t"` is the String.
     bothWays(str("t"), t.tNullable, [&](const eco_value* v) {
         TEST_ASSERT(std::string(eco_value_ctor_name(v)) == "Just");
         eco_value a;
         TEST_ASSERT(eco_value_at(v, 0, &a) == 0 && utf8(&a) == "t");
     });
-    // A Dynamic holding a boxed Float, read at its own type.
+    // This payload is a Float in a heap object of its own. Compiled code puts the bits of a Float in the Dynamic
+    // instead, and that form is not tested here.
     HPointer boxed = alloc::allocFloat(2.5);
     bothWays(dyn::makeDynamic(t.tFloat, boxed), t.tDyn, [&](const eco_value* v) {
         TEST_ASSERT(eco_value_kind(v) == ECO_DYNAMIC);
@@ -180,6 +218,11 @@ void test_custom_maybe_dynamic() {
     });
 }
 
+/// Reads a List of 1000 Ints, an Array of 1100 and a Dict of 100 entries.
+///
+/// The Array is long enough for its tree to have two levels above the leaves. The indexes read are on both sides of the
+/// boundary between two leaves and of that between two nodes above them, and one is in the tail, the last elements,
+/// which are kept outside the tree.
 void test_containers() {
     initAllocator();
     Types t;
@@ -228,11 +271,12 @@ void test_containers() {
     });
 }
 
+/// Reads two Strings, a Bytes of 300 bytes and the JSON value `{"a": 1, "b": [true, "x", 2.5]}`.
 void test_strings_bytes_json() {
     initAllocator();
     Types t;
     ScopedGraph scope(t.fg.finish());
-    // A lone surrogate reads as U+FFFD in UTF-8 and as itself in the UTF-16 segments.
+    // An unpaired surrogate reads as U+FFFD in UTF-8 and as itself in the UTF-16 segments.
     std::u16string s16 = u"a\xD800" u"b\U0001F642";
     bothWays(alloc::allocString(s16), t.tString, [&](const eco_value* v) {
         TEST_ASSERT(utf8(v) == "a\xEF\xBF\xBD" "b\xF0\x9F\x99\x82");
@@ -269,7 +313,7 @@ void test_strings_bytes_json() {
         eco_value_bytes(v, &d, &n);
         TEST_ASSERT(n == 300 && std::memcmp(d, b.data(), n) == 0);
     });
-    // JSON: {"a": 1, "b": [true, "x", 2.5]}.
+    // `buildObjectForm` takes the values of the members first and then their keys.
     alloc::RootedSlots s;
     s.push(alloc::elmTrue());
     s.push(str("x"));
@@ -297,13 +341,14 @@ void test_strings_bytes_json() {
         while (eco_iter_next(it, &k, &val) == 1) keys += utf8(&k);
         TEST_ASSERT(keys == "ab");
         eco_iter_free(it);
-        // A synthetic node cannot be retained on its own; a Value word can.
+        // The array inside the object is stored as a value of its own, so it can be retained alone.
         eco_owned_value* o = eco_value_retain(&bb);
         TEST_ASSERT(o != nullptr);
         eco_value_unref(o);
     });
 }
 
+/// Checks that a cursor is refused once its delivery has ended, and when its epoch is not that of the heap.
 void test_validity() {
     initAllocator();
     Types t;
@@ -315,19 +360,22 @@ void test_validity() {
         [](const eco_value* c, void* u) {
             *static_cast<eco_value*>(u) = *c;
             TEST_ASSERT(eco_value_status(c) == ECO_VALUE_OK);
-            // A cursor whose epoch is not the heap's is stale.
+            // Word 6 of a cursor is its epoch. Changing it stands in for a collection, which would change the heap's.
             eco_value stale = *c;
             stale.w[6] ^= 1;
             TEST_ASSERT(eco_value_status(&stale) == ECO_VALUE_STALE);
             TEST_ASSERT(eco_value_kind(&stale) == 0 && eco_last_value_status() == ECO_VALUE_STALE);
         },
         &kept);
-    // After its delivery, the cursor is refused.
     TEST_ASSERT(eco_value_status(&kept) == ECO_VALUE_EXPIRED);
     TEST_ASSERT(eco_value_string_length(&kept) == 0 && eco_last_value_status() == ECO_VALUE_EXPIRED);
     static_assert(sizeof(eco_value) == 64, "eco_value is 64 bytes");
 }
 
+/// Checks that each type of the graph prints as a text that, looked up, gives a type printing the same, and checks what
+/// the other `eco_type_*` functions say about some of the types.
+///
+/// It compares no printed text with an expected one.
 void test_types() {
     initAllocator();
     Types t;
@@ -339,7 +387,7 @@ void test_types() {
         const size_t len = eco_type_print(i, buf, sizeof buf);
         TEST_ASSERT(len < sizeof buf);
         const eco_type back = eco_type_lookup(buf);
-        // Two ids may print alike (the fixture reuses names); the lookup gives one with the same text.
+        // The ids are not compared, because two types of the fixture print the same: the two called `JsArray`.
         char again[256];
         eco_type_print(back, again, sizeof again);
         TEST_ASSERT(std::string(buf) == again);
@@ -354,7 +402,8 @@ void test_types() {
     TEST_ASSERT(eco_type_kind(t.tValue) == ECO_JSON && eco_type_kind(t.tBytes) == ECO_BYTES);
     TEST_ASSERT(eco_type_arg_count(t.tListInt) == 1 && eco_type_arg(t.tListInt, 0) == t.tInt);
     TEST_ASSERT(std::string(eco_type_name(t.tShape)) == "Main.Shape" && eco_type_name(t.tRecord) == nullptr);
-    // A nullable type's two constructors: the value one first for Maybe-shaped types without a null-cons word.
+    // The graph does not list the constructors of a nullable type. When its null word, the value of the constructor
+    // without fields, is not a null-cons word, as here, the constructor with a field is numbered 0.
     TEST_ASSERT(eco_type_ctor_count(t.tNullable) == 2 && std::string(eco_type_ctor_name(t.tNullable, 0)) == "Just");
 }
 

@@ -1,16 +1,42 @@
-//===- EcoToJvmHeap.cpp - Heap objects, boxing, strings, lists, debug ---------===//
+//===- EcoToJvmHeap.cpp - constants and heap objects in JVM code --------------===//
 //
-// Heap objects follow design_docs/jvm-backend/values-and-shapes.md §2 (EcoToJvmShapes.h): a
-// narrow record or constructor is an instance of its layout's generated class
-// (fields typed by slot kind, built with `new` + its constructor, read with
-// `checkcast` + `getfield`); tuples and list cells are the runtime's fixed
-// families; a wide layout (over 125 slots) is built through Rt.record/Rt.custom
-// with boxed slots and read through the base accessors, and so is a projection
-// without a `layout` attribute (hand-written fixtures: the accessor by result
-// type is right for any class). SSA aggregates (eco.make.*, to_heap, from_heap)
-// are the heap objects themselves. Empty is the one singleton for (), {}, [], Nothing and "";
-// nullary constructors are NullCons.of(tag); Bool values are Boolean.TRUE /
-// FALSE.
+// This file defines the parts of `FunctionConverter` that make Elm values and look
+// inside them: constants and String literals, boxing, the construction of objects
+// and the reading of their fields, tags, and debug output. The comparison of two
+// values and a few ops on Strings and lists are here too, most of them as calls of
+// the Java class `eco.runtime.Rt`.
+//
+// EcoToJvmShapes.h says which class an object belongs to. What this file adds is how
+// objects are built and read:
+//
+//   * If the class is known from the op, an object is built with `new` and the
+//     class's constructor, and a field is read by a cast to the class and a
+//     `getfield`. The exception is the tail of a list, which is read with the method
+//     `Cons.tail()`.
+//   * A record or constructor with a wide layout, which has no class of its own, is
+//     built by `Rt.record` or `Rt.custom` from an array of boxed fields. Its fields
+//     are read through the accessors of the base class, such as `getLong`.
+//   * The same accessors serve a projection from a record, constructor or tuple
+//     that has no `layout` attribute. The kind of its result then selects the
+//     accessor. Every subclass has the accessors, so the object's class need not
+//     be known, but a result that is an Int, Float or Char must be read from a
+//     slot that holds a value of that same kind, raw or boxed, or the accessor
+//     throws `ClassCastException`. The compiler's JVM profile writes the
+//     attribute on all of these projections, so only other input, such as
+//     hand-written MLIR, lacks it.
+//
+// The eco dialect also has aggregates that are not on the heap. Natively they are SSA
+// structs. Here such a tuple or constructor is the heap object itself, so
+// `eco.make.tuple2`, `eco.make.tuple3` and `eco.make.custom` are lowered as the
+// `eco.construct` op of the same name, and `eco.to_heap` and `eco.from_heap` only
+// pass the reference on. `eco.make.record` and `eco.make.cons` are not lowered.
+//
+// Some values are shared objects. `Empty.INSTANCE` stands for `()`, `{}`, `[]`,
+// `Nothing` and `""`, and there must be no other object for any of these. A Bool
+// held as an object is `Boolean.TRUE` or `Boolean.FALSE`. One of type `i1` is an
+// int, 0 or 1, and is boxed as one of these two when it is stored in a list cell,
+// tuple, record or constructor. Any other constructor without fields is the
+// object that `NullCons.of` returns for its tag.
 //
 //===----------------------------------------------------------------------===//
 
@@ -30,8 +56,6 @@
 
 namespace eco::jvm {
 
-// Splits UTF-8 text into pieces of at most `max` bytes of modified UTF-8, at code-point
-// boundaries.
 std::vector<std::string> splitUtf8(llvm::StringRef s, size_t max) {
     std::vector<std::string> out;
     std::string cur;
@@ -41,7 +65,7 @@ std::vector<std::string> splitUtf8(llvm::StringRef s, size_t max) {
         unsigned char c = static_cast<unsigned char>(s[i]);
         size_t len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
         len = std::min(len, s.size() - i);
-        // Modified UTF-8: U+0000 takes 2 bytes, a supplementary character 6.
+        // In modified UTF-8, U+0000 takes 2 bytes and a character above U+FFFF takes 6.
         size_t mlen = (len == 1 && c == 0) ? 2 : len == 4 ? 6 : len;
         if (cur_len + mlen > max && !cur.empty()) {
             out.push_back(std::move(cur));
@@ -60,8 +84,10 @@ std::vector<std::string> splitUtf8(llvm::StringRef s, size_t max) {
 
 namespace {
 
-// Pushes the java.lang.String `text`: one ldc, or for a text over the 65,535-byte constant limit the
-// pieces of splitUtf8 joined by String.concat. Returns the instruction bytes it takes.
+/// Pushes a `java.lang.String` with the contents `text`, which must be as `stringLiteralText` returns it. Returns the
+/// size in bytes of the bytecode for it, if each constant is loaded by the 3-byte `ldc_w`.
+///
+/// A text too long for one constant of the class file is pushed in pieces, which the code joins with `String.concat`.
 size_t pushJavaString(MethodBuilder &cb, const std::string &text) {
     std::vector<std::string> pieces = splitUtf8(text, 65535);
     cb.ldcString(pieces[0]);
@@ -72,16 +98,15 @@ size_t pushJavaString(MethodBuilder &cb, const std::string &text) {
     return 3 + 6 * (pieces.size() - 1);
 }
 
+/// The internal name of the Java class whose method `lit` makes the Elm String of a literal from a `java.lang.String`.
 constexpr const char *EStrsC = "eco/runtime/EStrs";
 
 } // namespace
 
 void FunctionConverter::pushStringLiteral(const std::string &text) {
     if (text.empty()) {
-        // D4/H2: no zero-length String exists beside Empty.
         cb.getStatic(rt::Empty, "INSTANCE", "Leco/runtime/Empty;");
     } else {
-        // H6: the class's literal field, an EStr set once by the class initialiser.
         cb.getStatic(lits.cls, lits.fieldOf(text), rt::ObjDesc);
     }
 }
@@ -90,7 +115,8 @@ std::string emitClassLiterals(ClassBuilder &cw, const ClassLiterals &lits, size_
     if (lits.texts.empty()) {
         return "";
     }
-    // Initialiser code per literal: the String (ldc_w, or pieces and concats), EStrs.lit, putstatic.
+    // The size of the code that sets each field: what `pushJavaString` returns, then 3 bytes each for the call of
+    // `EStrs.lit` and the `putstatic`.
     std::vector<size_t> cost;
     size_t total = 0;
     for (const std::string &t : lits.texts) {
@@ -128,7 +154,6 @@ std::string emitClassLiterals(ClassBuilder &cw, const ClassLiterals &lits, size_
         }
         return finishMethod(*cb_owner, "<clinit>");
     }
-    // $lits<j>: consecutive literals up to split_bytes of code each (at least one literal).
     size_t helpers = 0;
     for (size_t k = 0; k < lits.texts.size();) {
         std::string name = "$lits" + std::to_string(helpers++);
@@ -154,10 +179,8 @@ std::optional<std::string> stringLiteralText(llvm::StringRef raw) {
     if (modifiedUtf8Length(raw).has_value()) {
         return raw.str();
     }
-    // Not valid UTF-8: the native lowering stores the literal as the UTF-16 units of
-    // eco::detail::utf8ToUtf16 (Passes/EcoToLLVMRuntime.cpp:1125-1170), a lenient decoder: a lead byte
-    // takes as many following bytes as it announces whatever they are, and a byte that is no lead
-    // (0x80-0xBF, 0xF8-0xFF) becomes U+FFFD. The same units are re-encoded here as UTF-8.
+    // Decode the bytes as `eco::detail::utf8ToUtf16` does, which the native compiler uses. The two must agree, or a
+    // program would have different Strings on the two back ends.
     std::vector<uint32_t> cps;
     const unsigned char *p = reinterpret_cast<const unsigned char *>(raw.data());
     const unsigned char *end = p + raw.size();
@@ -183,8 +206,9 @@ std::optional<std::string> stringLiteralText(llvm::StringRef raw) {
         }
         cps.push_back(cp);
     }
-    // To UTF-16 units as the native code does (a value above 0xFFFF becomes a surrogate pair, even
-    // above 0x10FFFF), then back to code points; an unpaired surrogate cannot be written as UTF-8.
+    // The decoder can give surrogates, and values above 0x10FFFF. The native compiler turns the values into UTF-16
+    // units, where two surrogates from separate values can form a pair. Going through units here gives the same
+    // characters.
     std::vector<uint16_t> units;
     for (uint32_t cp : cps) {
         if (cp <= 0xFFFF) {
@@ -272,21 +296,19 @@ bool FunctionConverter::isProjection(mlir::Operation *op) {
            n == "eco.project.tuple3" || n == "eco.project.list_head" || n == "eco.project.list_tail";
 }
 
-// Pushes the projected field, unboxed to the op's result type (D4).
 bool FunctionConverter::emitProjection(mlir::Operation *op) {
     llvm::StringRef n = op->getName().getStringRef();
     mlir::Value r = op->getResult(0);
-    // A projection used once in its eco block is marked for jvm-stackify to evaluate at that use (an
-    // immutable object's field).
     if (sinkable.contains(op)) {
         cb.mark("jvm.sink");
     }
+    // Every return, those of errors included, must end the mark.
     struct Unmark {
         MethodBuilder &cb;
         ~Unmark() { cb.mark(nullptr); }
     } unmark{cb};
     SsaKind rk = kindOf(r, op);
-    // A slot of letter `l` read (on the stack) and converted to the result's kind.
+    // Converts the slot value on top of the stack, of letter `l`, to the kind of the result.
     auto toResult = [&](char l) {
         if (l == 'O') {
             unbox(rk);
@@ -294,7 +316,8 @@ bool FunctionConverter::emitProjection(mlir::Operation *op) {
             box(shapes::kindOfLetter(l));
         }
     };
-    // The base accessor for a slot read as `l` on a Shape (or Cons) on the stack, index pushed.
+    // Emits a call of the accessor of the base class `owner` that reads a slot as the letter `l`. The object and the
+    // slot's index must be on the stack.
     auto accessor = [&](const char *owner, char l) {
         switch (l) {
         case 'J':
@@ -311,7 +334,7 @@ bool FunctionConverter::emitProjection(mlir::Operation *op) {
             break;
         }
     };
-    // The letter by which a projection without layout reads its slot: the result's kind.
+    // The letter that the kind of the result calls for, used where the op does not give the slot's own.
     char by_result = rk == SsaKind::I1 ? 'O' : shapes::letterOf(rk);
     if (n == "eco.project.custom" || n == "eco.project.record") {
         auto idx = op->getAttrOfType<mlir::IntegerAttr>("field_index");
@@ -331,7 +354,7 @@ bool FunctionConverter::emitProjection(mlir::Operation *op) {
             cb.getField(cls, "f" + std::to_string(i), shapes::descOf(letters[i]));
             toResult(letters[i]);
         } else {
-            // Wide (values-and-shapes.md §2.6), or no layout: the base accessor of the slot's kind.
+            // A wide layout, or none given.
             const char *base = record ? rt::Record : rt::Custom;
             char l = letters.empty() ? by_result : letters[i];
             cb.checkcast(base);
@@ -362,15 +385,15 @@ bool FunctionConverter::emitProjection(mlir::Operation *op) {
             toResult(by_result);
         }
     } else if (n == "eco.project.list_head") {
-        // The cell's class from the result type (values-and-shapes.md §3.1).
+        // The op does not state the head's letter, so the kind of its result has to match how the head is stored.
         std::string cls = shapes::consClass(by_result);
         push(op->getOperand(0));
         cb.checkcast(cls);
         cb.getField(cls, "head", shapes::descOf(by_result));
         toResult(by_result);
     } else {
-        // Cons.tail(), never the field: in a chunk view whose run continues (plan 04, K7) the field
-        // is null and tail() computes the next view (JVM_REP_004).
+        // The field `tail` is null in a chunk view whose run goes on after its head. `tail()` then makes the view of
+        // the rest.
         push(op->getOperand(0));
         cb.checkcast(rt::Cons);
         cb.invokeVirtual(rt::Cons, "tail", "()Ljava/lang/Object;");
@@ -380,9 +403,12 @@ bool FunctionConverter::emitProjection(mlir::Operation *op) {
 
 namespace {
 
-// The kind type `id` of the module's eco.type_table names when it is the Primitive Int, Float or Char
-// (lowering.md §5: `types` row `id kind prim`, kind 0 Primitive, prim 0 Int, 1 Float, 2 Char; a row
-// of fewer than 3 integers reads as Primitive Int, as natively); otherwise none.
+/// Returns the kind of the values of type `id` if that is Int, Float or Char, and otherwise `std::nullopt`. `id` is a
+/// position in `types` of the `eco.type_table` of the module that contains `op`.
+///
+/// A row of `types` is the id, the type's kind (0 for a primitive type) and, for a primitive type, which one it is: 0
+/// for Int, 1 for Float, 2 for Char. A row of fewer than three numbers counts as Int, as the native compiler has it.
+/// There is no kind either if the module has no table or the table has no such row.
 std::optional<SsaKind> primitiveTypeId(mlir::Operation *op, int64_t id) {
     auto module = op->getParentOfType<mlir::ModuleOp>();
     if (!module || id < 0) {
@@ -445,7 +471,7 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
     }
 
     // ----- Construction -----
-    // A slot operand pushed as its letter's field type (an i1 is a boxed Bool).
+    // Pushes `v` as the type of the field it goes into. A Bool is the one raw value that is boxed for that.
     auto pushSlot = [&](mlir::Value v) {
         if (kindOf(v, op) == SsaKind::I1) {
             pushBoxed(v);
@@ -488,7 +514,7 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
         }
         std::string letters = shapes::operandLetters(op);
         if (letters.empty() || letters.size() > shapes::MaxTypedArity) {
-            // Wide (values-and-shapes.md §2.6): boxed slots through the factory, as kernels build.
+            // A wide layout, or the record without fields, for which `Rt.record` returns `Empty`.
             if (!record) {
                 cb.iconst(static_cast<i32>(tag.getInt()));
             }
@@ -509,23 +535,22 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
             pushSlot(v);
             desc += shapes::descOf(letters[i]);
         }
-        // A hash_slot constructor (HEAP_090) is the layout's hash-slotted subclass (EcoToJvmShapes.h),
-        // its slot empty until the first top-level hash (eco.hashed.view fills it at once).
+        // The object can keep its own hash if it is of the slotted class. A wide layout has none, and has been dealt
+        // with above whether or not the op has `hash_slot`.
         bool slotted = !record && op->hasAttr("hash_slot");
         cb.newInit(slotted ? shapes::slottedClass(letters) : shapes::shapeClass(record, letters), desc + ")V");
         pop(result());
         return true;
     }
     if (n == "eco.to_heap" || n == "eco.from_heap") {
-        // D4: an SSA aggregate is the heap object.
         push(op->getOperand(0));
         pop(result());
         return true;
     }
 
     // ----- Projection -----
-    // A list_tail nobody reads (the front end projects both fields of `x :: _`, as in List.head) is
-    // not emitted: on a chunk view whose run continues, Cons.tail() would make a view (plan 04 S5).
+    // An unused tail is not computed, because on a chunk view whose run goes on after its head that would create a
+    // view.
     if (n == "eco.project.list_tail" && result().use_empty()) {
         return true;
     }
@@ -537,8 +562,8 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (n == "eco.span.length") {
-        // The string family here: a String's length in UTF-16 units (Empty is 0). The bytes family is
-        // EcoToJvmSpan.cpp's; no other family is compiler output under the JVM profile.
+        // This is the length of a String in UTF-16 units. `lowerSpanOp`, which `lowerOp` asks before this function,
+        // takes the lengths of Bytes.
         if (llvm::cast<::eco::SpanLengthOp>(op).getFamily() != ::eco::SpanFamily::String) {
             return fail(op, "eco.span.length of a family other than string and bytes is not supported on the JVM "
                             "(JVM profile: spanIntrinsics=false)");
@@ -550,7 +575,7 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
     }
     if (n == "eco.get_tag") {
         if (elided_tags.contains(op)) {
-            // Every use is a tag test lowerTagTest emits without the tag (JVM_CGEN_011).
+            // `lowerTagTest` lowers every use of the tag, without needing it.
             return true;
         }
         push(op->getOperand(0));
@@ -561,8 +586,8 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
 
     // ----- Equality, strings, lists -----
     if (n == "eco.value.eq" && eqs) {
-        // valueEqTypes (H14 stage 2, EcoToJvmEquality.h): a String by Rt.stringEq, a specialised type
-        // by its <pkg>Eq.eq$<id>, anything else (and a site without type_id) by Rt.valueEq below.
+        // An op without a `type_id`, or whose type the plan leaves to the general comparison, is lowered by the table
+        // below.
         if (auto id = op->getAttrOfType<mlir::IntegerAttr>("type_id")) {
             equality::SiteKind k = eqs->site(id.getInt());
             if (k != equality::SiteKind::Generic) {
@@ -579,6 +604,8 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
             }
         }
     }
+    // An op that is lowered as a call of the static method `method` of `eco.runtime.Rt`, with the op's operands as the
+    // arguments.
     struct RtCall {
         const char *name;
         const char *method;
@@ -609,11 +636,9 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
     if (n == "eco.dbg") {
         auto ids = op->getAttrOfType<mlir::DenseI64ArrayAttr>("arg_type_ids");
         if (!ids || ids.size() != op->getNumOperands() || op->getNumOperands() == 0) {
-            // Untyped (EcoToLLVMErrorDebug.cpp DbgOpLowering, also when the ids do not match the
-            // operands): one "[eco.dbg] " line per operand, an i64 / f64 / i32 operand as
-            // eco_dbg_print_int / _float / _char print it, anything else through the untyped printer
-            // (eco_dbg_print, RuntimeExports.cpp:3798-3821). Rt.dbgUntyped prints a boxed Long,
-            // Double or ElmChar the way those print the raw value.
+            // Without exactly one type for each operand, each operand is printed on a line of its own, as the native
+            // lowering does. `Rt.dbgUntyped` prints the box of an Int, Float or Char as the native runtime prints the
+            // raw value.
             for (mlir::Value v : op->getOperands()) {
                 pushBoxed(v);
                 callRt("dbgUntyped", "(Ljava/lang/Object;)V");
@@ -625,13 +650,14 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
                                 std::to_string(ids.size()) + " arg_type_ids");
         }
         if (op->getNumOperands() == 2) {
-            // Debug.log's (label, value): Rt.dbg2 takes the value first (it may stay on the stack); an
-            // Int, Float or Char value goes raw to dbg2J/dbg2D/dbg2C (no box; the same output).
+            // A label and a value, as `Debug.log` has. `Rt.dbg2` and its variants take the value before the label, so
+            // that the value can stay on the JVM's stack from the op that computes it. `dbg2J`, `dbg2D` and `dbg2C`
+            // take an Int, Float or Char raw, and print what `dbg2` would print for its box.
             mlir::Value value = op->getOperand(1);
             std::optional<SsaKind> vk = ssaKind(value.getType());
-            // A boxed value whose type id is the Primitive Int, Float or Char IS one (the type table is
-            // the program's, kinds are canonical: D4): unboxed here, printed raw. A kernel call whose
-            // result feeds it then takes its result twin (jvm-peephole, closures-and-calls.md §14.5).
+            // An object whose type is Int, Float or Char is a box, so it can be unboxed and printed raw. If a kernel
+            // call returned it, the pass `jvm-peephole` may then change that call to a variant that returns the raw
+            // value.
             std::optional<SsaKind> by_id;
             if (vk == SsaKind::Ref) {
                 by_id = primitiveTypeId(op, ids[1]);
@@ -683,6 +709,7 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
         push(op->getOperand(0));
         cb.ifZero(Cond::Ne, ok);
         push(op->getOperand(1));
+        // `Rt.crash` does not return. The `athrow` is there so that the code does not run on into the label.
         callRt("crash", "(Ljava/lang/Object;)Ljava/lang/Error;");
         cb.athrow();
         cb.bind(ok);
@@ -697,31 +724,31 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
     return true;
 }
 
-// ========== List tag peepholes (JVM phase 6 K2, JVM_CGEN_011) ==========
+// ========== Tag tests ==========
 //
-// `eco.get_tag x` goes through Rt.getTag, a chain of up to six instanceof tests, because a
-// `!eco.value` may be any heap form. Two of its uses need no tag:
+// `eco.get_tag x` is a call of `Rt.getTag`, which finds the class of `x` by up to
+// six tests, because an `!eco.value` may be any object. Two common uses of a tag can
+// be answered by one test of `x` itself. In both, the tag is compared with a constant
+// for being equal or not equal.
 //
-//   * `tag == 0xFFFD` (or `!=`), the compiler's test for the empty list, Nothing, (), ...: Rt.getTag
-//     reports 0xFFFD (Structural.CONSTANT_TAG) for Empty.INSTANCE and otherwise only for a Custom or
-//     NullCons whose tag is 0xFFFD, and none has it: the compiler gives declared constructors their
-//     declaration index, capped below CTOR_RESERVED_MIN 0xFFF0 (HeapLimits.maxCtorIndex), nullary ones
-//     at most 1023, and reserved tags 0xFFFF (Dict) and 0xFFFB (SeqDict) only (CtorTag.elm); the JVM
-//     kernels use 0xFFF0-0xFFF9 (elm/json), 0xFFFA (Dynamic) and 0xFFFB, never 0xFFFD (Heap.hpp
-//     CONSTANT_TAG reserves it). A Boolean reports 0 or 1, a Cons 1. So it is `x == Empty.INSTANCE`.
-//   * `tag == 1` (or `!=`) where x is proven a list: a list is a Cons (tag 1, Rt.getTag's last
-//     instanceof: Cons is neither a Custom nor a NullCons nor a Boolean) or Empty (0xFFFD), so it is
-//     `x instanceof Cons`, which also holds for every Cons subclass (plan 04's chunk views are Cons).
-//     The proof is local, since eco.get_tag carries no type: x is the result of eco.project.list_tail,
-//     or some use of x is eco.project.list_head / list_tail (a value of List type; projections are
-//     only emitted on one). Without a proof the compare keeps Rt.getTag.
+//   * A comparison with 0xFFFD, the tag of `Empty`, is `x == Empty.INSTANCE`. That is
+//     right for an `x` of any type, because no other object has this tag. The
+//     compiler rejects a constructor whose declaration index is 0xFFF0 or more, and
+//     the tags from there up are reserved, this one for `Empty` (`CONSTANT_TAG` in
+//     Heap.hpp).
+//   * A comparison with 1, the tag of a list cell, is `x instanceof Cons`, which
+//     also holds for a chunk view. That is right only if `x` is a list, since
+//     other values can have the tag 1 too, such as `True` and most constructors
+//     whose declaration index is 1. `eco.get_tag` does not say what type `x` has,
+//     so `provenList` looks for proof in the ops around it.
 //
-// A get_tag is elided only when every use is such a compare; otherwise it and all its compares stay
-// as they were.
+// An `eco.get_tag` is left out only if all its uses are such comparisons. Otherwise it
+// and all of them are lowered in the ordinary way.
 
 namespace {
 
-// The i32 constant an operand is, if it is one.
+/// Returns the value of `v`, sign-extended, if it is the result of an `arith.constant` of type `i32`, and otherwise
+/// `std::nullopt`.
 std::optional<int64_t> constI32(mlir::Value v) {
     mlir::Operation *d = v.getDefiningOp();
     if (!d || d->getName().getStringRef() != "arith.constant" || !v.getType().isInteger(32)) {
@@ -734,10 +761,14 @@ std::optional<int64_t> constI32(mlir::Value v) {
     return ia.getValue().getSExtValue();
 }
 
-constexpr int64_t EmptyTag = 0xFFFD; // Structural.CONSTANT_TAG, Heap.hpp CONSTANT_TAG
-constexpr int64_t ConsTag = 1;       // Rt.getTag of a Cons
+/// The tag that `Rt.getTag` gives for `Empty`. It must equal `CONSTANT_TAG` of the Java class `eco.runtime.Structural`,
+/// which is not checked here.
+constexpr int64_t EmptyTag = 0xFFFD;
+/// The tag that `Rt.getTag` gives for a list cell. Other values have it too, such as `True`.
+constexpr int64_t ConsTag = 1;
 
-// Whether `x` is proven a list (see above).
+/// Returns whether `x` is certain to be a list, because it is the result of an `eco.project.list_tail` or because some
+/// op reads its head or tail. False means only that there is no such op.
 bool provenList(mlir::Value x) {
     if (mlir::Operation *d = x.getDefiningOp(); d && d->getName().getStringRef() == "eco.project.list_tail") {
         return true;
@@ -751,7 +782,9 @@ bool provenList(mlir::Value x) {
     return false;
 }
 
-// For an `arith.cmpi eq|ne` with get_tag result `tag` as one operand: the tested constant, or nullopt.
+/// Returns the constant that `cmp` compares `tag` with, if `cmp` is an `arith.cmpi` that tests whether the two are
+/// equal or whether they are not. Returns `std::nullopt` for any other op, and if what `tag` is compared with is not a
+/// constant that `constI32` accepts.
 std::optional<int64_t> testedConstant(mlir::Operation *cmp, mlir::Value tag) {
     if (cmp->getName().getStringRef() != "arith.cmpi" || cmp->getNumOperands() != 2) {
         return std::nullopt;
@@ -807,9 +840,8 @@ void FunctionConverter::analyseTagTests() {
             }
         }
         elided_tags.insert(op);
-        // The operand is now read at each compare instead of at the get_tag: a projection marked
-        // jvm.sink for its one use there stays a value of its own unless that is still one use in its
-        // block.
+        // The object is now read by each comparison instead of by the `eco.get_tag`. A projection that gives it can be
+        // evaluated at its use only if there is one comparison, in the projection's own block.
         mlir::Operation *d = op->getOperand(0).getDefiningOp();
         if (d && sinkable.contains(d)) {
             bool one = !tag.getUsers().empty() && std::next(tag.getUsers().begin()) == tag.getUsers().end() &&

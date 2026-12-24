@@ -1,4 +1,4 @@
-//===- SchedulerExports.cpp - C-linkage exports for Scheduler module -------===//
+// Defines the entry points that `KernelExports.h` declares for `Scheduler`. The code is in platform/Scheduler.cpp.
 
 #include "../KernelExports.h"
 #include "../ExportHelpers.hpp"
@@ -27,8 +27,8 @@ HPtr Elm_Kernel_Scheduler_fail(HPtr error) {
     return HPtr::fromBits(encode(t));
 }
 
-// The Int, Float and Char variants (plans/eco-span-02, G3): the payload arrives raw and the Task holds it
-// raw with its slot kind; the stepper hands it to the continuation the same way.
+// The last argument of `taskSucceedKind` and `taskFailKind` is the slot kind of the payload: 1 for Int, 2 for Float, 3
+// for Char. The Task records it with the raw payload, and both are passed on when a callback takes the value.
 HPtr Elm_Kernel_Scheduler_succeed_Int(int64_t value) {
     return HPtr::fromBits(encode(Elm::Platform::Scheduler::instance().taskSucceedKind(alloc::unboxedInt(value), 1)));
 }

@@ -1,28 +1,34 @@
 //===- SocketManager.hpp - The C++ effect manager of Socket ---------------===//
 //
-// Elm code subscribes to the connections a listener accepts with `Socket.onConnection`, and a subscription is
-// carried out by an effect manager. This component is that manager, written in C++ and registered under the key
-// "Socket".
+// An Elm program that wants a listener's connections as messages subscribes with `Socket.onConnection`. On the native
+// backend this component carries those subscriptions out: it is the *effect manager* of the Elm module `Socket`
+// (system-kernel/src/Socket.elm), in the sense that `platform/PlatformRuntime.hpp` gives the term. The manager
+// functions written in that module are then not run.
 //
-// Two Elm effect-manager terms are used throughout. The *router* is the value the runtime passes to `onEffects`,
-// through which a manager sends messages to the application. A *tagger* is the function a subscription carries,
-// which turns what the manager delivers into the application's message.
+// The manager knows which subscriptions exist, and `SocketTables` knows the listeners and their connections. At each
+// dispatch of the program's subscriptions the manager replaces what it holds and has `SocketTables` bring the
+// listeners in line. When a connection is to go to a listener's subscribers, `SocketTables` hands it back through
+// `socketManagerDeliver`, and every subscription to that listener gives the program one message. That function and
+// `socketManagerHasSubscribers` are declared in `SocketTables.hpp` and defined here.
 //
-// The Elm side declares the manager's subscription type in `system-kernel/src/Socket.elm`:
+// The manager reads the subscriptions directly from the Elm heap, so it depends on how the compiler lays out the type
+// they have in `Socket.elm`:
 //
-//     type MySub msg
-//         = OnConnection Int (ConnArg -> msg)
+//     type MySub msg = OnConnection Int (ConnArg -> msg)
 //
-// The `Int` is the listener id, stored unboxed; the tagger is boxed. A tagger receives the connection as a ConnT,
-// the tuple `( connId, ( readableId, writableId ), ( localEp, remoteEp ) )` in which each endpoint is the tuple
-// `( kind, text, port )`. The constants below are that layout as the heap stores it: constructor tags, field
-// indexes, and the unboxed-field masks of each tuple. A mask gives each field two bits, field 0 in the lowest two;
-// `0b01` marks an unboxed Int and `0` a boxed value. Tags are the zero-based declaration indexes of the
-// constructors (`Compiler/Data/CtorTag.elm`), so a change to `MySub` must be made here too; nothing checks it.
+// The `Int` is the listener's id. The function is the *tagger*, which turns a connection into the program's message.
+// It is given a *ConnT*, the tuple `( connId, ( readableId, writableId ), ( local, remote ) )`. `readableId` and
+// `writableId` name the connection's two streams, and `local` and `remote` are endpoints, each a tuple
+// `( kind, text, port )`.
 //
-// The manager keeps, for each listener id, the taggers of the subscriptions naming it, replaced as a whole each
-// time the subscriptions change. The socket tables reach them only through `socketManagerHasSubscribers` and
-// `socketManagerDeliver`, declared in `SocketTables.hpp` and defined here. There are no commands.
+// The constants below describe those values as the heap holds them. A *mask* gives each field two bits, field 0 in the
+// lowest two: `0b01` for an Int held raw, `0b00` for a heap word. Nothing checks that the constants agree with the Elm
+// module, so a change to one must be made to the other.
+//
+// On Windows any `OnConnection` subscription ends the process with a fatal error, because a subscription has no way to
+// report a failure to the program.
+//
+// Everything here runs on the eco thread, the one that runs Elm code, and takes no lock.
 //
 //===----------------------------------------------------------------------===//
 
@@ -35,22 +41,23 @@ namespace Eco::System {
 
 namespace SocketManager {
 
-/// The constructor tag of `OnConnection`, the only constructor of `MySub`.
+/// The constructor index of `OnConnection`: its zero-based position among the constructors of `MySub`, of which it is
+/// the only one.
 constexpr uint16_t CTOR_ON_CONNECTION = 0;
-/// The field index of an `OnConnection`'s listener id, an unboxed Int.
+/// The index of the field of an `OnConnection` that holds the listener's id, a raw Int.
 constexpr int ON_CONNECTION_LISTENER_FIELD = 0;
-/// The field index of an `OnConnection`'s tagger, a boxed closure.
+/// The index of the field of an `OnConnection` that holds the tagger, a function from a ConnT to a message.
 constexpr int ON_CONNECTION_TAGGER_FIELD = 1;
-/// The unboxed-field mask of an `OnConnection`: field 0, the listener id, is an unboxed Int.
+/// The mask of an `OnConnection`: the listener's id is raw, the tagger a heap word.
 constexpr uint64_t ON_CONNECTION_MASK = 0x1;
 
-/// The unboxed-field mask of a ConnT `( Int, ( Int, Int ), ( EpT, EpT ) )`: only the connection id is unboxed.
+/// The mask of a ConnT's outer tuple: the connection's id is raw, the two inner tuples are heap words.
 constexpr uint32_t CONN_T_MASK = 0x1;
-/// The unboxed-field mask of a ConnT's stream id pair `( Int, Int )`: both ids are unboxed.
+/// The mask of a ConnT's `( readableId, writableId )`: both are raw.
 constexpr uint32_t CONN_IDS_MASK = 0x5;
-/// The unboxed-field mask of a ConnT's endpoint pair `( EpT, EpT )`: both endpoints are boxed.
+/// The mask of a ConnT's `( local, remote )`: both are heap words.
 constexpr uint32_t CONN_ENDPOINTS_MASK = 0;
-/// The unboxed-field mask of an endpoint `( Int, String, Int )`: the kind and the port are unboxed Ints.
+/// The mask of an endpoint `( kind, text, port )`: the kind and the port are raw, the text a heap word.
 constexpr uint32_t EP_T_MASK = 0x11;
 
 } // namespace SocketManager
@@ -58,9 +65,11 @@ constexpr uint32_t EP_T_MASK = 0x11;
 } // namespace Eco::System
 
 extern "C" {
-/// Registers the Socket effect manager with the platform runtime under the key "Socket", and returns the encoded
-/// unit value. Generated code calls it from the `@__eco_register_ports` preamble. A C++ exception escaping the
-/// registration is made fatal through `Eco::Kernel::reportFatal`.
+/// Registers the manager with `PlatformRuntime` under the home "Socket", and returns the encoded unit value. May
+/// collect.
+///
+/// The compiler makes this symbol's name from the module's name, and has a program that uses the manager call it before
+/// the program's effect managers are started. A C++ exception inside ends the process with a fatal error.
 uint64_t Eco_System_registerManager_Socket();
 }
 

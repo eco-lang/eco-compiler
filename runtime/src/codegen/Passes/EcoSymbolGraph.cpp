@@ -6,10 +6,10 @@
 //
 // `getAttrDictionary()` builds a `DictionaryAttr` for an op whose inherent
 // attributes are stored as properties, and building it goes through the
-// context's attribute uniquer, which the parallel workers share. The fast path
-// does not build the `DictionaryAttr`, and does not populate the inherent
-// attributes of an `llvm.call`. The dictionary walk is kept as a second
-// mode so that `ECO_SYMREF_VALIDATE` can compare the two.
+// context's attribute uniquer, which the parallel workers share. The workers
+// therefore read attributes in a mode that does not build it, `RefMode::Fast`.
+// The dictionary walk is kept as a second mode, `RefMode::Dictionary`, so that
+// `ECO_SYMREF_VALIDATE` can compare the two.
 //
 //===----------------------------------------------------------------------===//
 #include "EcoSymbolGraph.h"
@@ -29,20 +29,22 @@ namespace eco::symgraph {
 
 namespace {
 
-// The edges of one node or one non-symbol op: pairs of target node index and
-// edge kinds.
+/// The edges of one node or of one operation that is not a symbol: pairs of
+/// target node index and edge kinds.
 using EdgeList = std::vector<std::pair<uint32_t, uint8_t>>;
 
-// Returns whether `a` is of a kind that cannot contain a symbol reference, so
-// that it need not be walked.
+/// Returns whether `a` is of one of the listed kinds, which are taken to hold no
+/// symbol reference, so that it need not be walked. False says nothing: other
+/// kinds may hold none either.
 bool isSymbolFreeLeaf(Attribute a) {
     return isa<IntegerAttr, FloatAttr, StringAttr, TypeAttr, UnitAttr,
                DenseArrayAttr, DenseIntOrFPElementsAttr, LLVM::LinkageAttr,
                LLVM::CConvAttr, LLVM::FastmathFlagsAttr>(a);
 }
 
-// Calls `fn(ref, isCallee)` for every symbol reference in `a`, including `a`
-// itself and any nested inside it. Does nothing for a null `a`.
+/// Calls `fn(ref, isCallee)` with `a` if it is a symbol reference, and otherwise
+/// for each symbol reference that a walk of `a` finds. Does nothing for a null
+/// `a`.
 void visitAttr(Attribute a, bool isCallee,
                llvm::function_ref<void(SymbolRefAttr, bool)> fn) {
     if (!a || isSymbolFreeLeaf(a))
@@ -54,16 +56,15 @@ void visitAttr(Attribute a, bool isCallee,
     a.walk([&](SymbolRefAttr r) { fn(r, isCallee); });
 }
 
-/**
- * How `forEachRef` reads an op's attributes. `Fast` reads them as
- * `forEachSymbolRef` describes. `Dictionary` walks `getAttrDictionary()` and is
- * used only by the `ECO_SYMREF_VALIDATE` check in `build`.
- */
+/// How `forEachRef` reads an op's attributes. `Fast` reads them as
+/// `forEachSymbolRef` describes. `Dictionary` walks all of
+/// `getAttrDictionary()`, and is used only by the `ECO_SYMREF_VALIDATE` check in
+/// `build`.
 enum class RefMode { Fast, Dictionary };
 
-// Calls `fn(ref, isCallee)` for every symbol reference in `op`'s own
-// attributes, read as `mode` says. In both modes `isCallee` is true only for an
-// `llvm.call`'s `callee`.
+/// Calls `fn(ref, isCallee)` for the symbol references in `op`'s own
+/// attributes, read as `mode` says. In both modes `isCallee` is true only for an
+/// `llvm.call`'s `callee`.
 void forEachRef(Operation *op, RefMode mode,
                 llvm::function_ref<void(SymbolRefAttr, bool)> fn) {
     const bool isCall = isa<LLVM::CallOp>(op);
@@ -75,9 +76,11 @@ void forEachRef(Operation *op, RefMode mode,
         return;
     }
     if (auto call = dyn_cast<LLVM::CallOp>(op)) {
-        // `callee` is taken to be llvm.call's only symbol-carrying inherent
-        // attribute (the validate check tests this); populating the rest would
-        // unique e.g. its operandSegmentSizes.
+        // `callee` is taken to be the only inherent attribute of an llvm.call
+        // that holds a symbol. The `ECO_SYMREF_VALIDATE` check in `build` can
+        // catch a case where that is false. Populating the others would create
+        // attributes for them, such as the operand segment sizes, in the shared
+        // uniquer.
         if (auto callee = call.getCalleeAttr())
             fn(callee, true);
         for (NamedAttribute na : op->getRawDictionaryAttrs())
@@ -96,10 +99,11 @@ void forEachRef(Operation *op, RefMode mode,
         visitAttr(na.getValue(), false, fn);
 }
 
-// Appends to `out` the edges from `root` and every op nested in it, classified
-// by the rules in the header's file comment, then sorts all of `out` by target
-// and merges entries with the same target by OR-ing their kinds. References to
-// names `g` has no node for are dropped. Reads `g` and the IR only.
+/// Appends to `out` the edges from `root` and every op nested in it, classified
+/// by the rules in the header's file comment, then sorts all of `out` by target
+/// and merges entries with the same target by OR-ing their kinds. References to
+/// names `g` has no node for are dropped. Of `g` it reads only `nodes` and
+/// `index`, so calls with different `out` lists can run in parallel.
 void collect(Operation *root, const Graph &g, EdgeList &out,
              bool keepUnusedAddressOf, RefMode mode = RefMode::Fast) {
     auto add = [&](StringAttr s, uint8_t kind) {
@@ -148,8 +152,8 @@ void collect(Operation *root, const Graph &g, EdgeList &out,
     out.resize(w);
 }
 
-// Returns whether `ECO_SYMREF_VALIDATE` is set to a value that is not empty and
-// does not start with `0`. The variable is read on the first call only.
+/// Returns whether `ECO_SYMREF_VALIDATE` is set to a value that is not empty and
+/// does not start with `0`. The variable is read on the first call only.
 bool symrefValidate() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_SYMREF_VALIDATE");
@@ -208,7 +212,7 @@ Graph build(ModuleOp module, bool keepUnusedAddressOf, bool serial,
     if (cancel && cancel->load(std::memory_order_relaxed))
         return g;
     if (symrefValidate()) {
-        // Twin: the dictionary walk must find exactly the same edges.
+        // The dictionary walk must find exactly the same edges.
         for (size_t i = 0; i < g.nodes.size(); ++i) {
             EdgeList ref;
             collect(g.nodes[i].op, g, ref, keepUnusedAddressOf,

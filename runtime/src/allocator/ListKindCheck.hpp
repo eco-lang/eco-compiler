@@ -1,19 +1,30 @@
 #pragma once
 
-// G1 check (plans/eco-span-02, HEAP_046): a list cell, list backing or JsArray that holds an Int, Float
-// or Char holds it raw, with that primitive's slot kind. A kind-00 slot of these objects never holds a
-// boxed `ElmInt`, `ElmFloat` or `ElmChar`. The rule needs no static type: under MONO_028 a boxed Int
-// only ever has the static type Int, so such a slot is a violation whatever the element type. A chunk
-// view's kind also equals its backing's. The same holds for a `Hash.Hashed` wrapper's value (HEAP_089) and
-// a Dynamic's payload (HEAP_092), which hold a primitive raw (plans/primitive-boxing-elimination.md).
+// Natively compiled loops over a list of Int, Float or Char load each element as raw bits, without testing whether it
+// is raw or boxed. If the list held a pointer to a boxed number instead, the loop would compute with the pointer.
+// This component stops the program with a message when it finds such a slot, or when other code reports one.
 //
-// Compiled list loops rely on this: the list-cursor expansion (`expandListCursorMarker`) loads a head
-// raw with no kind test.
+// A slot of a heap object has a kind: 0 for an `HPointer`, which refers to a heap object or is an embedded constant, 1
+// for a raw Int, 2 for a raw Float and 3 for a raw Char. A boxed primitive is an `ElmInt`, `ElmFloat` or `ElmChar`, a
+// heap object that holds one such value. A list node is either a cons cell, which holds one element, or a `ConsChunk`,
+// which refers to a run of elements in a block called a list backing (`ListBacking`). Two rules, named G1 and G2 in the
+// messages, keep boxed primitives away from code that expects raw ones:
 //
-// Everything here is compiled only under ECO_HEAP_VALIDATE. The store checks call
-// `validateListSlotKind` where a kernel stores a list element; the collectors call
-// `validateCanonicalKinds` on every object they copy, promote or mark, which also covers compiled
-// code's inline cons allocation.
+//   - G1: a cons cell, list backing or array (`ElmArray`) whose elements are Int, Float or Char holds them raw, with
+//     the kind of that type. The same holds for the value in an `ElmHashed`, the heap object of Elm's
+//     `Hash.Hashed`, and for the payload of a `Dynamic`, a `Custom` with the constructor index `CTOR_DYNAMIC`. The
+//     kind of a `ConsChunk` equals the kind of its backing.
+//   - G2: a closure whose Elm result type is Int, Float or Char returns the result raw.
+//
+// The G1 checks in this component do not know the Elm type of an element. They take it that a boxed Int can only be a
+// value of type Int, and likewise for Float and Char, so they treat a boxed primitive in a kind-0 slot of one of these
+// objects as a defect whatever the type.
+//
+// Two functions here look for some G1 defects in builds with `ECO_HEAP_VALIDATE`. `validateListSlotKind` checks an
+// element that a runtime function is about to store in a list. `validateCanonicalKinds` checks an object already in the
+// heap, and the nursery collectors call it on objects that have survived, which also reaches cells that compiled code
+// allocated inline without a store check. In other builds both do nothing. `canonicalKindDefect` is for code that comes
+// upon a defect by itself, under either rule, and aborts in every build.
 
 #include "Allocator.hpp"
 #include "AllocatorCommon.hpp"
@@ -24,44 +35,49 @@
 
 namespace Elm {
 
-// The source position of a store site, as `std::source_location` gives it, built from the compiler
-// builtins (`<source_location>` is unavailable with this toolchain). Used as a default argument,
-// `SiteLoc::current()` names the caller's call site. Only validate builds take it: in a release build
-// the extra by-value argument kept `ListChainWriter::put` and `alloc::cons` out of line (a call per list
-// element, measured on the benchmark suite), so the store helpers declare the parameter with
-// `ECO_G1_SITE_PARAM` and pass it on with `ECO_G1_SITE`, which are empty there.
+/// A position in the source code, used to name the place that stored a bad element.
+///
+/// As a default argument, `SiteLoc::current()` gives the position of the call that omitted the argument. `file` and
+/// `function` point at string constants of the program.
 struct SiteLoc {
     const char* file;
     unsigned line;
     const char* function;
+    /// Returns the position of the call to `current`, or, where that call is itself a default argument, of the call
+    /// that uses the default. Call it without arguments: the defaults are compiler builtins that supply the position.
     static constexpr SiteLoc current(const char* f = __builtin_FILE(), unsigned l = __builtin_LINE(),
                                      const char* fn = __builtin_FUNCTION()) {
         return SiteLoc{f, l, fn};
     }
 };
 
-// The depth of open `G1SyntheticHeapScope`s on this thread; the checks below do nothing while it is
-// not 0. Thread-local and not shared: every check runs on the mutator thread that opened the scope (the
-// store checks, and the collector walks, which run on the thread that collects, after any workers join).
+/// Returns the number of `G1SyntheticHeapScope`s open on the calling thread. `validateListSlotKind` and
+/// `validateCanonicalKinds` check nothing while it is not 0.
+///
+/// Each thread has its own count, so a scope covers only the checks made on the thread that opened it. The reference is
+/// valid until that thread ends.
 inline int& g1SyntheticDepth() {
     static thread_local int depth = 0;
     return depth;
 }
 
-// Marks the heap built while it is open as synthetic: a GC unit test that builds lists and arrays of
-// arbitrary heap objects (boxed Ints among them) to exercise a collector, not an Elm heap. The G1 checks
-// are skipped for its lifetime. Only tests open one.
+/// A scope in which `validateListSlotKind` and `validateCanonicalKinds` check nothing on the thread that opened it.
+///
+/// It is for code that deliberately puts boxed primitives in the kind-0 slots of the objects those functions check.
+/// The scope lasts from its construction to its destruction. `canonicalKindDefect` still aborts inside it. Scopes may
+/// nest. A scope must be destroyed on the thread that created it.
 struct G1SyntheticHeapScope {
+    /// Opens the scope on the calling thread.
     G1SyntheticHeapScope() { ++g1SyntheticDepth(); }
     ~G1SyntheticHeapScope() { --g1SyntheticDepth(); }
     G1SyntheticHeapScope(const G1SyntheticHeapScope&) = delete;
     G1SyntheticHeapScope& operator=(const G1SyntheticHeapScope&) = delete;
 };
 
-// Reports a value that G1 or G2 rules out reaching a place that used to convert it, and aborts, in every
-// build: a boxed Int, Float or Char where a list or array slot of its primitive kind was read, or a
-// closure whose Elm result type is a primitive returning it boxed (plans/eco-span-02-canonical-kinds.md,
-// P5: the conversions are gone, and no path falls back silently).
+/// Writes a message that a value broke G1 or G2 to stderr, and aborts, in every build.
+///
+/// It is for code that needs a raw Int, Float or Char and finds a boxed one, or finds a primitive of another kind.
+/// `what` says what was found and `where` says which function or module found it. Neither may be null.
 [[noreturn]] inline void canonicalKindDefect(const char* what, const char* where) {
     std::fprintf(stderr, "eco: canonical-kind defect (G1/G2, HEAP_046, REP_CLOSURE_003): %s in %s\n", what, where);
     std::fflush(stderr);
@@ -69,7 +85,15 @@ struct G1SyntheticHeapScope {
 }
 
 #if ECO_HEAP_VALIDATE
+/// The declaration of a last parameter `loc`, a `SiteLoc` that defaults to the caller's position, with the comma before
+/// it.
+///
+/// A function that stores list elements can put it directly after its other parameters, so that a failed check names
+/// the function's caller. It is empty without `ECO_HEAP_VALIDATE`, so that the extra argument does not make small store
+/// functions harder to inline.
 #define ECO_G1_SITE_PARAM , ::Elm::SiteLoc loc = ::Elm::SiteLoc::current()
+/// The argument that passes the `loc` of `ECO_G1_SITE_PARAM` on to another function, with the comma before it. Empty
+/// without `ECO_HEAP_VALIDATE`.
 #define ECO_G1_SITE , loc
 #else
 #define ECO_G1_SITE_PARAM
@@ -78,12 +102,18 @@ struct G1SyntheticHeapScope {
 
 #if ECO_HEAP_VALIDATE
 
+/// The default `judge` of `g1SlotTag` and `validateCanonicalKinds`: a predicate that lets every child, an object that a
+/// slot refers to, be read.
 struct G1AnyChild {
+    /// Returns true for any address.
     bool operator()(const void*) const { return true; }
 };
 
-// Returns the tag of the object the boxed slot `v` points at, or `Tag_Free` for an embedded constant,
-// a null word, a forwarded object or a child `judge` declines, none of which this check judges.
+/// Returns the tag of the object that `v`, a slot of kind 0, refers to, or `Tag_Free` if there is nothing to check: `v`
+/// is an embedded constant or a null word, `judge` returns false for the object's address, or the object has been
+/// forwarded.
+///
+/// The object's header is read only after `judge` has returned true for its address.
 template <typename Judge = G1AnyChild>
 inline u32 g1SlotTag(Unboxable v, const Judge& judge = Judge{}) {
     HPointer hp = v.p;
@@ -94,10 +124,15 @@ inline u32 g1SlotTag(Unboxable v, const Judge& judge = Judge{}) {
     return tag == Tag_Forward ? static_cast<u32>(Tag_Free) : tag;
 }
 
+/// Returns whether `tag` is that of a boxed Int, Float or Char.
 inline bool g1IsBoxedPrimitiveTag(u32 tag) {
     return tag == Tag_Int || tag == Tag_Float || tag == Tag_Char;
 }
 
+/// Writes a message that `obj` has a boxed primitive in a slot of kind 0 to stderr, and aborts.
+///
+/// `what` describes `obj`, `index` is the slot, `childTag` is the boxed primitive's tag, and `where` names the check's
+/// caller. `obj` is printed as an address and not read. `what` and `where` must not be null.
 [[noreturn]] inline void g1Fail(const char* what, const void* obj, u32 index, u32 childTag,
                                 const char* where) {
     std::fprintf(stderr,
@@ -108,7 +143,11 @@ inline bool g1IsBoxedPrimitiveTag(u32 tag) {
     std::abort();
 }
 
-// Checks one list element about to be stored with slot kind `kind`. `loc` names the store site.
+/// Aborts with a message naming `loc` if `v`, about to be stored in a list with slot kind `kind`, is a boxed Int, Float
+/// or Char and the kind is 0. Only the low two bits of `kind` count.
+///
+/// A raw element is not checked, because its bits do not show whether its kind is right. Nothing is checked inside a
+/// `G1SyntheticHeapScope`.
 inline void validateListSlotKind(Unboxable v, u8 kind,
                                  SiteLoc loc = SiteLoc::current()) {
     if ((kind & 0x3) != 0 || g1SyntheticDepth() != 0) return;
@@ -122,10 +161,17 @@ inline void validateListSlotKind(Unboxable v, u8 kind,
     std::abort();
 }
 
-// Checks the heap object `obj` (any tag; only lists and arrays are judged) after a collector copied,
-// promoted or marked it. Its slots must already hold current addresses. `where` names the caller. Only
-// children for which `judge(child)` holds are read (a concurrent marker passes an old-generation test,
-// so it never reads a nursery header).
+/// Aborts with a message naming `where` if the heap object `obj` has one of the G1 defects described next.
+///
+/// In a cons cell, list backing, array, `ElmHashed` or `Dynamic`, no slot of kind 0 may refer to a boxed Int, Float or
+/// Char. Only the slots in use are read, and of a `Dynamic` only the payload. A slot of any other kind is not checked,
+/// so a raw element of the wrong kind passes. A `ConsChunk` must have the kind of its backing; the elements are checked
+/// when the backing itself is passed. Any other object passes. Nothing is checked inside a `G1SyntheticHeapScope`.
+///
+/// `obj` and `where` must not be null, and the slots read must already hold current addresses, so a collector calls
+/// this after it has updated them. `judge` is called with the address of a child, a `const void*`, and returns
+/// whether the child may be read. A child it declines is not checked. A caller passes one when some children must not
+/// be read.
 template <typename Judge = G1AnyChild>
 inline void validateCanonicalKinds(const void* obj, const char* where, const Judge& judge = Judge{}) {
     if (g1SyntheticDepth() != 0) return;
@@ -173,8 +219,6 @@ inline void validateCanonicalKinds(const void* obj, const char* where, const Jud
             return;
         }
         case Tag_Hashed: {
-            // A Hashed Int, Float or Char holds its value raw (HEAP_089, plans/primitive-boxing-elimination.md
-            // step 6f): a boxed one in a kind-0 wrapper is a defect.
             if ((hdr->unboxed & 0x3) != 0) return;
             const ElmHashed* hd = static_cast<const ElmHashed*>(obj);
             u32 t = g1SlotTag(hd->value, judge);
@@ -182,8 +226,6 @@ inline void validateCanonicalKinds(const void* obj, const char* where, const Jud
             return;
         }
         case Tag_Custom: {
-            // A Dynamic holds an Int, Float or Char payload raw (HEAP_092, step 6e): a boxed one in its kind-0
-            // payload slot is a defect.
             const Custom* c = static_cast<const Custom*>(obj);
             if (c->ctor != CTOR_DYNAMIC || hdr->size != 2 || customSlotKind(c, 1) != 0) return;
             u32 t = g1SlotTag(c->values[1], judge);
@@ -197,7 +239,9 @@ inline void validateCanonicalKinds(const void* obj, const char* where, const Jud
 
 #else
 
+/// Does nothing. The version for builds with `ECO_HEAP_VALIDATE` checks the element.
 inline void validateListSlotKind(Unboxable, u8) {}
+/// Does nothing, and never calls the predicate. The version for builds with `ECO_HEAP_VALIDATE` checks the object.
 template <typename Judge = int>
 inline void validateCanonicalKinds(const void*, const char*, const Judge& = Judge{}) {}
 

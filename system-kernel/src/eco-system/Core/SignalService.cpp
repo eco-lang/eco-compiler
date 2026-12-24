@@ -1,12 +1,12 @@
 //===- SignalService.cpp - Process signals as POD events ------------------===//
 //
-// The handler is async-signal-safe: it loads one lock-free atomic int and calls write(2), preserving errno. It runs on
-// whichever thread the kernel picks among those not blocking the signal.
+// The handler can interrupt any thread that does not block the signal, so it must be async-signal-safe: it loads one
+// lock-free atomic int and calls write(2), preserving errno.
 //
-// Why a signal is never lost to the loop going quiescent: the loop's readiness check (`pollReady`) reads the pipe
-// itself instead of relying on the reader thread having run, and the reader holds `pipeMutex_` from each read until
-// its bytes are queued. So, as seen by anyone who takes `pipeMutex_`, a byte the handler wrote is in the pipe or in
-// `ready_` until it is popped.
+// Why a byte the handler wrote before the loop's last readiness check is not lost when the loop goes quiescent: that
+// check (`pollReady`) reads the pipe itself instead of relying on the reader thread having run, and the reader holds
+// `pipeMutex_` from each read until its bytes are queued. So, as seen by anyone who holds `pipeMutex_`, the byte is in
+// the pipe or in `ready_` until it is popped.
 //
 //===----------------------------------------------------------------------===//
 
@@ -33,15 +33,17 @@ namespace Eco::System {
 
 namespace {
 
-// Returns whether the signal drain has work, queuing any signal already received; the drain source's predicate.
+/// Returns whether the signal drain has work, as `SignalService::pollReady` does. This is the ready predicate of the
+/// drain source.
 [[maybe_unused]] bool signalReady() { return SignalService::instance().pollReady(); }
 
 #ifndef _WIN32
-// The write end of the self-pipe, or -1 before it exists. The handler reads it, so it must be a lock-free atomic.
+/// The write end of the self-pipe, or -1 before it exists. The handler reads it, so it must be a lock-free atomic.
 std::atomic<int> g_sigWriteFd{-1};
 static_assert(std::atomic<int>::is_always_lock_free, "handler needs a lock-free fd");
 
-// Writes `signo` as one byte to the self-pipe, if it exists. A byte that finds the pipe full (EAGAIN) is dropped.
+/// Writes `signo` as one byte to the self-pipe, if it exists. A byte that finds the pipe full (EAGAIN) is dropped. This
+/// is the handler `subscribe` installs.
 extern "C" void ecoSystemSignalHandler(int signo) {
     int saved = errno;
     int fd = g_sigWriteFd.load(std::memory_order_relaxed);
@@ -53,9 +55,11 @@ extern "C" void ecoSystemSignalHandler(int signo) {
     errno = saved;
 }
 
-// Runs the reader thread: waits for the read end `rfd` to become readable, moves its bytes into the queue and wakes
-// `sched`, for as long as poll succeeds. The eco thread may have taken the bytes first in `pollReady`; then there is
-// nothing to queue and no wake-up. The thread returns on a poll error other than EINTR, or on POLLERR or POLLNVAL.
+/// Runs the reader thread: waits for the read end `rfd` to become readable, moves its bytes into the queue and wakes
+/// `sched`, for as long as poll succeeds. The eco thread may have taken the bytes first in `pollReady`; then there is
+/// nothing to queue and no wake-up. Returns on a poll error other than EINTR, or on POLLERR or POLLNVAL; from then on
+/// signals are found only when the loop next calls `pollReady`. `sched` must not be null and is used until the thread
+/// ends.
 void readerThread(int rfd, Scheduler* sched) {
     for (;;) {
         struct pollfd p {};
@@ -98,9 +102,8 @@ void SignalService::queue(int signo) {
 bool SignalService::pollReady() {
     if (hasReady()) return true;
     if (!started_) return false;
-    // Dequeue pending signals first: one whose handler runs instead (on
-    // this thread, at the return of a syscall) has written the pipe by the
-    // time we read it.
+    // Pending signals first: one whose handler runs on this thread instead, at the return of a system call, has been
+    // written to the pipe by the time the pipe is read.
     takePending();
     takeFromPipe();
     return hasReady();
@@ -149,11 +152,9 @@ bool SignalService::takeFromPipe() {
 
 void SignalService::takePending() {
 #if defined(__linux__)
-    // A subscribed signal pending for the process (or this thread) whose
-    // handler has not run yet: take it here, as the handler would have.
-    // sigtimedwait dequeues atomically, so the handler and this call never
-    // both see one instance. Elsewhere (no sigtimedwait, e.g. macOS) the
-    // handler's own pipe write is the only path.
+    // This relies on Linux behaviour: sigtimedwait also takes signals that are not blocked, which POSIX leaves
+    // unspecified. It dequeues atomically, so the handler and this call never both see one instance. On other systems
+    // (macOS has no sigtimedwait) the handler's pipe write is the only path.
     sigset_t set;
     sigemptyset(&set);
     bool any = false;
@@ -200,7 +201,7 @@ bool SignalService::ensureStarted() {
 
 bool SignalService::subscribe(int signo) {
     if (sched_->embedMode()) return false;   // the host owns signals
-    if (eco_signal_reserved(signo)) return false;   // the runtime owns it (SYS_013)
+    if (eco_signal_reserved(signo)) return false;   // the runtime keeps it for itself
     if (signo <= 0 || signo >= kMaxSig || signo >= NSIG) return false;
     if (signo == SIGKILL || signo == SIGSTOP) return false;
     if (counts_[signo] > 0) {
@@ -228,7 +229,7 @@ void SignalService::unsubscribe(int signo) {
     if (counts_[signo] == 0) return;   // unmatched (e.g. an embed-mode no-op)
     if (--counts_[signo] > 0) return;
     auto* old = static_cast<struct sigaction*>(saved_[signo]);
-    if (old) ::sigaction(signo, old, nullptr);   // restore the previous disposition
+    if (old) ::sigaction(signo, old, nullptr);   // restore the saved disposition
 }
 
 #endif // _WIN32
@@ -239,8 +240,8 @@ void SignalService::unsubscribe(int signo) {
 
 SignalService::ListenerId SignalService::addListener(int signo, Listener fn, void* ctx) {
     if (!fn) return 0;
-    // Room for the record first, growing geometrically as push_back would: this is the only step that can throw,
-    // so a failure leaves nothing to undo, and the push_back after `subscribe` cannot throw (SYS_003).
+    // Room for the record first, growing geometrically as push_back would. The push_back after `subscribe` then
+    // cannot throw, so a subscription once taken always gets its listener and there is nothing to undo.
     if (listeners_.size() == listeners_.capacity())
         listeners_.reserve(listeners_.capacity() < 4 ? 4 : listeners_.capacity() * 2);
     if (!subscribe(signo)) return 0;
@@ -288,8 +289,8 @@ void SignalService::chainToPrevious(int) {}
 #else
 namespace {
 
-// Returns whether the default action of `signo` is to ignore it (or, for SIGCONT, only to continue a stopped
-// process), so that giving a signal its default effect does nothing.
+/// Returns whether `signo` is SIGCHLD, SIGCONT, SIGURG or SIGWINCH, whose default action does nothing to a running
+/// process. Any other signal gives false, even if the system ignores it by default; raising such a one is harmless.
 bool defaultIgnores(int signo) {
     switch (signo) {
     case SIGCHLD:
@@ -315,10 +316,10 @@ void SignalService::chainToPrevious(int signo) {
     if (!info && old->sa_handler == SIG_DFL) {
         if (defaultIgnores(signo)) return;
         // The default action can only be had by raising the signal under it. An instance that arrives in this
-        // window also gets the default action, which is the effect being asked for anyway.
+        // window also gets the default action, which is the effect being asked for.
         struct sigaction ours {};
         if (::sigaction(signo, old, &ours) != 0) return;
-        ::raise(signo);   // synchronous on this thread; the default action may end or stop the process
+        ::raise(signo);   // delivered before it returns, unless this thread blocks the signal
         ::sigaction(signo, &ours, nullptr);   // survived: listen again
         return;
     }

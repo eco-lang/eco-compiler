@@ -1,14 +1,15 @@
 //===- Conn.cpp - One stream connection on the IoReactor ------------------===//
 //
-// Re-entry. Protocol callbacks may call back into the Conn, so the IO loop marks the Conn busy (`busy_`, set by
-// `BusyScope`) while it runs. A request for IO that arrives while busy only sets `again_` and the directions it wants
-// (`againRead_`, `againWrite_`); `runIo` loops once more for them, and `guarded` runs them after a single callback
-// made outside the loop. Interest is applied only once the Conn is no longer busy (`afterIo`).
+// Re-entry. Protocol callbacks may call back into the Conn, so the Conn is marked busy (`busy_`, set by `BusyScope`)
+// while it calls them. A request for IO that arrives while it is busy only sets `again_` and the directions it wants
+// (`againRead_`, `againWrite_`). `runIo` then loops once more for them, and `guarded` runs them after a single
+// callback made outside that loop. The interest of an open connection is applied only once the Conn is no longer busy
+// (`afterIo`).
 //
-// Read buffers. Data reaches `onData` as a view into a reactor-thread buffer, which is reused by the next read. A
-// callback on one Conn may drive another Conn (a write or `updateInterest` on it reads too), so there is one buffer
-// per nesting depth of `serviceReads` (`g_readDepth`, `readBuffer`) and a view is never overwritten while it is
-// still in use.
+// Read buffers. Data that `serviceReads` has read reaches `onData` as a view into a buffer of the reactor thread, which
+// the next read uses again. A callback on one Conn may make another Conn read, by calling `updateInterest` on it, for
+// example. There is therefore one buffer for each nesting depth of `serviceReads` (`g_readDepth`, `readBuffer`), and a
+// view is not overwritten while a callback is using it.
 //
 //===----------------------------------------------------------------------===//
 
@@ -38,47 +39,50 @@ namespace Eco::System {
 
 namespace {
 
-// The size in bytes of one read, and of each read buffer.
+/// The size in bytes of each read buffer, and the most that one read asks for.
 constexpr size_t kChunk = 64 * 1024;
-// The default face-detached reason, the one face requests fail with once another protocol has the connection.
+/// The initial face-detached reason: what face requests fail with once another protocol has the connection.
 constexpr const char* kSocketClosed = "socket closed";
 
-// Returns the reactor thread's buffer of `kChunk` bytes for input that is read only to be discarded.
+/// Returns the calling thread's buffer of `kChunk` bytes for input that is read only to be discarded. It is valid until
+/// the thread ends.
 char* scratch() {
-    thread_local std::vector<char> buf(kChunk);   // reactor thread
+    thread_local std::vector<char> buf(kChunk);
     return buf.data();
 }
 
-// How many calls of serviceReads are on the reactor thread's stack.
+/// How many calls of `serviceReads`, of any Conn, are on this thread's stack.
 thread_local int g_readDepth = 0;
 
-// Returns the reactor thread's read buffer of `kChunk` bytes for nesting depth `depth`, creating it if needed. The
-// buffer is not freed or moved when deeper ones are created.
+/// Returns the calling thread's read buffer of `kChunk` bytes for nesting depth `depth`, creating it if needed. It is
+/// valid until the thread ends: creating deeper ones does not move it.
 char* readBuffer(int depth) {
-    thread_local std::vector<std::vector<char>> bufs;   // reactor thread
+    thread_local std::vector<std::vector<char>> bufs;
     while (bufs.size() <= static_cast<size_t>(depth)) bufs.emplace_back(kChunk);
     return bufs[static_cast<size_t>(depth)].data();
 }
 
-// Counts one level of serviceReads nesting for the lifetime of the object.
+/// One level of `serviceReads` nesting, counted in `g_readDepth` while the object lives.
 struct ReadDepth {
+    /// Enters the level; the destructor leaves it.
     ReadDepth() { ++g_readDepth; }
     ~ReadDepth() { --g_readDepth; }
     ReadDepth(const ReadDepth&) = delete;
     ReadDepth& operator=(const ReadDepth&) = delete;
 };
 
-// Returns the shared reactor.
+/// Returns the shared reactor.
 IoReactor& reactor() { return IoReactor::instance(); }
 
 #ifndef _WIN32
 
 // --- The plain transport -------------------------------------------------------
 
-// The transport that is the socket itself: recv, send and shutdown, retried on EINTR.
+/// The transport that is the socket itself: `recv` and `send`, retried on EINTR, and `shutdown`. It does not own the
+/// fd.
 class PlainTransport final : public Transport {
 public:
-    // Creates a transport over `fd`, which it uses but does not own.
+    /// Creates a transport over `fd`, which must stay open while the transport is in use.
     explicit PlainTransport(int fd) : fd_(fd) {}
 
     ssize_t read(char* buf, size_t n) override {
@@ -120,7 +124,7 @@ public:
     }
 
 private:
-    // Records errno `e` as the failure and returns -2.
+    /// Records errno `e` as the failure and returns -2.
     ssize_t fail(int e) {
         errNo = e;
         errCode = errnoName(e);
@@ -131,19 +135,20 @@ private:
     int fd_;
 };
 
-#else // _WIN32: never reached (the kernels fail ENOTSUP first)
+#else // _WIN32
 
-// A transport whose reads, writes and shutdowns fail with ENOTSUP; the handshake succeeds at once.
+/// A transport whose reads, writes and shutdowns fail with ENOTSUP. Its handshake still succeeds, so a connection fails
+/// only when it is used.
 class PlainTransport final : public Transport {
 public:
-    // Creates the transport; the fd is ignored.
+    /// Creates the transport. The fd is ignored.
     explicit PlainTransport(int) {}
     ssize_t read(char*, size_t) override { return fail(); }
     ssize_t write(const char*, size_t) override { return fail(); }
     int shutdownWrite() override { return static_cast<int>(fail()); }
 
 private:
-    // Records ENOTSUP as the failure and returns -2.
+    /// Records ENOTSUP as the failure and returns -2.
     ssize_t fail() {
         errNo = ENOTSUP;
         errCode = "ENOTSUP";
@@ -154,7 +159,7 @@ private:
 
 #endif
 
-// Closes `fd` if it is not negative, ignoring failure. Does nothing on Windows.
+/// Closes `fd` if it is not negative, ignoring failure. Does nothing on Windows.
 void closeFd(int fd) {
 #ifndef _WIN32
     if (fd >= 0) (void)::close(fd);
@@ -201,13 +206,15 @@ std::shared_ptr<Conn> Conn::makeAccepted(int fd, bool isUnix, std::unique_ptr<Tr
 }
 
 Conn::~Conn() {
-    // Only reachable with an open fd if the Conn never reached the reactor
-    // table (a registered one is kept alive by its slot).
+    // The fd is still open only if the Conn was never registered: the reactor keeps a registered one alive, and
+    // `closeNow` sets `fd_` to -1.
     if (fd_ >= 0 && key() == 0) closeFd(fd_);
 }
 
-// Marks the Conn busy for the lifetime of the object, and restores the previous state after it.
+/// A period in which the Conn is busy, as the file comment describes. The destructor restores the earlier state, so
+/// periods can nest. The Conn must outlive the object.
 struct Conn::BusyScope {
+    /// Marks `c` busy.
     explicit BusyScope(Conn& c) : c_(c), prev_(c.busy_) { c.busy_ = true; }
     ~BusyScope() { c_.busy_ = prev_; }
     BusyScope(const BusyScope&) = delete;
@@ -242,7 +249,7 @@ std::string Conn::target() const {
 }
 
 void Conn::startConnect() {
-    if (resolved.load(std::memory_order_acquire) != 0) {   // killed before it started
+    if (resolved.load(std::memory_order_acquire) != 0) {   // cancelled before it started
         phase_ = Phase::Closed;
         return;
     }
@@ -276,15 +283,14 @@ void Conn::startConnect() {
         return;
     }
     e = errno;
-    if (e == EINPROGRESS || e == EINTR) {   // EINTR: the connect goes on asynchronously
+    if (e == EINPROGRESS || e == EINTR) {   // after EINTR too, the connect goes on by itself
         phase_ = Phase::Connecting;
         int ie = reactor().setInterest(key(), false, true);
         if (ie != 0) connectFailed(ie);
         return;
     }
-    // Unix: EAGAIN = the listener's backlog is full; reported as is.
-    // ENOTSOCK = the path is a file that is not a socket (macOS); reported as
-    // Linux reports it, ECONNREFUSED: nobody listens there.
+    // A path that names a file other than a socket gives ENOTSOCK on macOS and ECONNREFUSED on Linux. Both are
+    // reported as the latter. EAGAIN, for a Unix listener whose backlog is full, is reported as it is.
     if (isUnix_ && e == ENOTSOCK) e = ECONNREFUSED;
     connectFailed(e);
 #endif
@@ -299,7 +305,7 @@ void Conn::connectFailed(const std::string& code, const std::string& message) {
     bool post = isClient_ && resolved.compare_exchange_strong(expected, 1);
     readDone_ = writeDone_ = true;
     closeNow();
-    if (!post) return;   // killed: the kill handle released the count
+    if (!post) return;   // cancelled, or not a client
     if (connectCb_) {
         auto cb = std::move(connectCb_);
         connectCb_ = nullptr;
@@ -335,7 +341,6 @@ void Conn::runHandshake() {
         transport_->errCode = errnoName(e);
         transport_->errMessage = std::strerror(e);
     }
-    // Failed.
     if (isClient_) {
         std::string code = transport_->errCode.empty() ? "EPROTO" : transport_->errCode;
         std::string msg = transport_->errMessage.empty() ? code : transport_->errMessage;
@@ -344,7 +349,7 @@ void Conn::runHandshake() {
     }
     auto done = std::move(serverDone_);
     serverDone_ = nullptr;
-    if (done) done(*this, false);   // the listener closes it
+    if (done) done(*this, false);   // `done` closes the connection
 }
 
 void Conn::handshakeDone() {
@@ -353,15 +358,14 @@ void Conn::handshakeDone() {
     phase_ = Phase::Open;
     hasTls_ = transport_ && transport_->info(tls_);
     if (!isClient_) {
-        // The listener posts the connection, or installs its protocol
-        // (callback mode: setProtocol calls onOpen).
+        // The protocol's `onOpen` is not called here. If `done` installs another one, `setProtocol` calls it.
         auto done = std::move(serverDone_);
         serverDone_ = nullptr;
         if (done) done(*this, true);
         return;
     }
     int expected = 0;
-    if (!resolved.compare_exchange_strong(expected, 1)) {   // killed meanwhile
+    if (!resolved.compare_exchange_strong(expected, 1)) {   // cancelled meanwhile
         abort(false);
         return;
     }
@@ -390,7 +394,7 @@ void Conn::beginServer(int64_t deadlineMs, std::function<void(Conn&, bool)> done
 
 bool Conn::cancelConnect() {
     int expected = 0;
-    if (!resolved.compare_exchange_strong(expected, 2)) return false;   // result already posted
+    if (!resolved.compare_exchange_strong(expected, 2)) return false;
     auto self = std::static_pointer_cast<Conn>(shared_from_this());
     reactor().submit([self] { self->abort(false); });
     return true;
@@ -399,7 +403,6 @@ bool Conn::cancelConnect() {
 void Conn::describe(SocketEvent& ev, const std::string& listenPath) const {
     ev.isUnix = isUnix_;
     if (isUnix_) {
-        // From the arguments, not getsockname/getpeername.
         ev.local = SockEndpoint{1, isClient_ ? std::string() : listenPath, 0};
         ev.remote = SockEndpoint{1, isClient_ ? spec_.address : std::string(), 0};
 #if defined(__linux__)
@@ -483,7 +486,7 @@ int Conn::setKeepAlive(int64_t seconds) {
 // ---------------------------------------------------------------------------
 
 void Conn::setProtocol(std::unique_ptr<ConnProtocol> p, std::string leftover) {
-    if (protocol_) retired_.push_back(std::move(protocol_));   // its `done`s may still run
+    if (protocol_) retired_.push_back(std::move(protocol_));   // queued `done` functions may refer to it
     protocol_ = std::move(p);
     face_ = dynamic_cast<FaceProtocol*>(protocol_.get());
     if (!protocol_ || phase_ != Phase::Open || closing_) return;
@@ -493,13 +496,13 @@ void Conn::setProtocol(std::unique_ptr<ConnProtocol> p, std::string leftover) {
         if (!leftover.empty() && protocol_.get() == np && phase_ == Phase::Open && !closing_) {
             np->onData(*this, std::string_view(leftover));
         }
-        // Plaintext a TLS transport still holds is read by the IO step that
-        // follows (no fd event would announce it).
+        // Asks for a read in the IO step that follows: no readiness event would announce plaintext that a TLS
+        // transport already holds.
         again_ = againRead_ = true;
     });
 }
 
-// Called only at the start of onReady and onTimer, so no protocol method is on the stack.
+// Called only at the start of `onReady` and `onTimer`, which the reactor does not call from inside a callback.
 void Conn::reapRetired() {
     if (!retired_.empty() && !busy_ && outQ_.empty() && shutDone_.empty()) retired_.clear();
 }
@@ -516,7 +519,7 @@ void Conn::addCloseHook(std::function<void(Conn&)> hook) {
 
 namespace {
 
-// Answers a face request with ECANCELED and `reason`.
+/// Answers the face request `token` of channel `channelId`, of kind `op`, with ECANCELED and `reason`.
 void postDetached(uint64_t channelId, uint64_t token, ChannelResult::Op op,
                   const std::string& reason) {
     ChannelResult r;
@@ -568,7 +571,7 @@ void Conn::write(std::string bytes, std::function<void(int)> done) {
     outBytes_ += bytes.size();
     outQ_.push_back(OutReq{std::move(bytes), 0, std::move(done)});
     if (outBytes_ >= kLowWatermark) aboveLow_ = true;
-    runIo(false, true);   // most writes complete at once
+    runIo(false, true);   // attempted at once: usually there is room
 }
 
 void Conn::shutdownWrite(std::function<void(int)> done) {
@@ -576,7 +579,7 @@ void Conn::shutdownWrite(std::function<void(int)> done) {
         if (done) done(ECANCELED);
         return;
     }
-    if (writeDone_) {   // the FIN is out (0) or writing failed
+    if (writeDone_) {   // `writeErr_` is 0 if the FIN went out
         if (done) done(writeErr_);
         return;
     }
@@ -587,14 +590,14 @@ void Conn::shutdownWrite(std::function<void(int)> done) {
 
 void Conn::cancelWrites(int err) {
     failOutbound(err);
-    runIo(false, true);   // a requested shutdown may proceed now
+    runIo(false, true);   // a requested shutdown has no queued writes left to wait for
 }
 
 void Conn::closeGraceful(int64_t drainMs) {
     if (phase_ != Phase::Open || closing_ || aborting_) return;
     closing_ = true;
     setDeadline(kTimerDrain, reactor().nowMs() + (drainMs > 0 ? drainMs : kFaceDrainMs));
-    if (!writeDone_) shutRequested_ = true;   // SHUT_WR after the queued writes, best effort
+    if (!writeDone_) shutRequested_ = true;   // best effort: the close goes on even if the FIN fails
     runIo(false, true);
 }
 
@@ -636,7 +639,7 @@ void Conn::runIo(bool tryRead, bool tryWrite) {
         bool rd = tryRead, wr = tryWrite;
         for (;;) {
             again_ = againRead_ = againWrite_ = false;
-            if (wr) flushPending();   // first: a TLS read or close may wait on it
+            if (wr) flushPending();   // first, because a TLS read or shutdown may be waiting for it
             if (phase_ == Phase::Open && (readOnWrite_ ? wr : rd)) serviceReads();
             if (phase_ == Phase::Open && (!outQ_.empty() || shutRequested_) &&
                 (writeOnRead_ ? rd : wr)) {
@@ -694,7 +697,7 @@ void Conn::serviceWrites() {
             }
             w.offset += static_cast<size_t>(put);
             outBytes_ -= static_cast<size_t>(put);
-            if (w.offset < w.bytes.size()) continue;   // partial: try again (EAGAIN next)
+            if (w.offset < w.bytes.size()) continue;   // accepted in part: offer the rest
         }
         auto done = std::move(w.done);
         outQ_.pop_front();
@@ -706,7 +709,7 @@ void Conn::serviceWrites() {
     }
     if (shutRequested_ && outQ_.empty() && !writeDone_ && phase_ == Phase::Open) {
         int rc = transport_->shutdownWrite();
-        if (rc == 1) {   // TLS: the close_notify waits for writability
+        if (rc == 1) {   // it waits for the socket: `runIo` calls again
             writeOnRead_ = transport_->wantRead;
             return;
         }
@@ -714,7 +717,7 @@ void Conn::serviceWrites() {
         writeDone_ = true;
         if (rc == 0) {
             finishShutdown(0);
-        } else if (!shutDone_.empty()) {   // best effort (no callback): silent
+        } else if (!shutDone_.empty()) {   // if nobody waits for it, the failure is not recorded
             writeErr_ = transport_->errNo != 0 ? transport_->errNo : EIO;
             writeErrReason_ = "write " + (transport_->errCode.empty()
                                               ? std::string(errnoName(writeErr_))
@@ -763,16 +766,16 @@ void Conn::applyInterest() {
     bool r = false, w = false;
     if (!closing_ && !readDone_ && protocol_ && protocol_->wantsRead()) (readOnWrite_ ? w : r) = true;
     if (!outQ_.empty() || shutRequested_) (writeOnRead_ ? r : w) = true;
-    if (transport_ && transport_->hasPendingWrite()) w = true;   // e.g. a close_notify
+    if (transport_ && transport_->hasPendingWrite()) w = true;   // such as a close_notify
     int e = reactor().setInterest(key(), r, w);
     if (e == 0) return;
-    // The fd cannot be watched: fail what waits and give the socket up.
+    // The fd cannot be watched, so nothing that waits could ever complete.
     std::string code = errnoName(e);
     readErr_ = writeErr_ = e;
     readErrReason_ = "read " + code;
     writeErrReason_ = "write " + code;
     bool readWasDone = readDone_;
-    bool writeWasDone = writeDone_;   // e.g. a write error already reported: not reported a second time
+    bool writeWasDone = writeDone_;   // then no write error is reported, perhaps a second time
     readDone_ = writeDone_ = true;
     shutRequested_ = false;
     {
@@ -784,8 +787,7 @@ void Conn::applyInterest() {
     closeNow();
 }
 
-// Input is discarded only if it has not ended or failed; closing with unread input would reset the connection
-// instead of ending it with the FIN already sent.
+// Input that has ended or failed has nothing left to discard.
 void Conn::enterDraining() {
     discarding_ = !eofSeen_ && readErr_ == 0 && !aborted_;
     bool flushing = !aborted_ && transport_ && transport_->hasPendingWrite();
@@ -798,22 +800,22 @@ void Conn::enterDraining() {
     drainStep();
 }
 
-// The drain deadline (fireTimer) closes the connection if this does not finish first.
+// Input is read from the socket itself, not through the transport: what it says no longer matters.
 void Conn::drainStep() {
     bool wantR = false, wantW = false;
     if (transport_ && transport_->hasPendingWrite()) {
-        if (transport_->flush() == 1) wantW = true;   // < 0: given up (nothing pending)
+        if (transport_->flush() == 1) wantW = true;   // a failure leaves nothing pending
     }
 #ifndef _WIN32
     if (discarding_) {
         char* buf = scratch();
-        wantR = true;   // bounded loop: other handlers get their turn
+        wantR = true;   // the loop is bounded so that other handlers get their turn
         for (int i = 0; i < 16; ++i) {
             ssize_t got = ::recv(fd_, buf, kChunk, 0);
             if (got > 0) continue;
             if (got < 0 && errno == EINTR) continue;
             if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-            discarding_ = false;   // EOF or an error: done
+            discarding_ = false;   // end of input, or an error
             wantR = false;
             break;
         }
@@ -829,7 +831,7 @@ void Conn::drainStep() {
 }
 
 void Conn::closeNow() {
-    if (key() != 0) reactor().remove(key());   // remove before close, as IoHandler requires
+    if (key() != 0) reactor().remove(key());   // before the fd is closed, as `IoHandler` requires
     closeFd(fd_);
     fd_ = -1;
     phase_ = Phase::Closed;
@@ -843,7 +845,7 @@ void Conn::closeNow() {
 }
 
 // ---------------------------------------------------------------------------
-// Timers: several deadlines on the reactor's one timer per handler
+// Timers
 // ---------------------------------------------------------------------------
 
 void Conn::setDeadline(int timerId, int64_t monoMs) {
@@ -902,7 +904,7 @@ void Conn::fireTimer(int id) {
         if (id == kTimerDrain) closeNow();
         return;
     case Phase::Open:
-        if (closing_ && id == kTimerDrain) {   // the writes did not get out in time
+        if (closing_ && id == kTimerDrain) {   // the writes did not finish in time
             closeNow();
             return;
         }
@@ -920,7 +922,7 @@ void Conn::timedOut() {
     }
     auto done = std::move(serverDone_);
     serverDone_ = nullptr;
-    if (done) done(*this, false);   // the listener closes it
+    if (done) done(*this, false);   // `done` closes the connection
 }
 
 // ---------------------------------------------------------------------------
@@ -949,13 +951,13 @@ void Conn::abort(bool reset) {
         aborted_ = true;
         return;
     case Phase::Closed:
-        aborted_ = true;   // later requests: "socket closed"
+        aborted_ = true;   // so that a late write fails with ECANCELED, not an earlier write error
         return;
     case Phase::Open:
     case Phase::Draining:
         break;
     }
-    if (aborting_) return;   // a protocol aborting from its onCloseAll
+    if (aborting_) return;   // called from inside the teardown below
     aborting_ = true;
 #ifndef _WIN32
     if (reset && !isUnix_ && fd_ >= 0) {
@@ -969,7 +971,7 @@ void Conn::abort(bool reset) {
 #endif
     aborted_ = true;
     if (protocol_) {
-        BusyScope b(*this);   // no IO from here on
+        BusyScope b(*this);   // `aborting_` drops any IO asked for meanwhile
         protocol_->onCloseAll(*this);
     }
     shutRequested_ = false;
@@ -1003,8 +1005,7 @@ void Conn::onReady(bool readable, bool writable, bool errorOrHangup) {
         runHandshake();
         return;
     case Phase::Open:
-        // errorOrHangup only arrives while there is interest: treated as both
-        // directions ready (the syscalls report the error).
+        // An error or a hang-up counts as both directions ready, so that the system calls report it.
         runIo(readable || errorOrHangup, writable || errorOrHangup);
         return;
     case Phase::Draining:
@@ -1019,7 +1020,7 @@ void Conn::onReady(bool readable, bool writable, bool errorOrHangup) {
 void Conn::onCloseAll() {
     serverDone_ = nullptr;
     abort(false);
-    if (key() != 0) closeNow();
+    if (key() != 0) closeNow();   // it was Idle, and `abort` left the fd open
 }
 
 } // namespace Eco::System

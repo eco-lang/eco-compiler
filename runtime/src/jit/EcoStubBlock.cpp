@@ -13,7 +13,11 @@
 #include <cstring>
 
 #if !defined(_WIN32)
+/// Registers the FDE at the given address with the unwinder. The FDE must stay in
+/// place until it is deregistered.
 extern "C" void __register_frame(void *);
+/// Ends the registration of the FDE at the given address, which must be the one
+/// passed to `__register_frame`.
 extern "C" void __deregister_frame(void *);
 #endif
 
@@ -21,31 +25,51 @@ namespace eco::jit {
 
 namespace {
 
+/// The size of an x86-64 stub in bytes, two bytes of padding included.
 constexpr uint64_t kX86StubBytes = 8;
+/// The size of an x86-64 lazy entry in bytes, four bytes of padding included.
 constexpr uint64_t kX86LazyBytes = 16;
+/// The size of an arm64 stub in bytes: four instructions.
 constexpr uint64_t kArm64StubBytes = 16;
+/// The size of an arm64 lazy entry in bytes: four instructions.
 constexpr uint64_t kArm64LazyBytes = 16;
-constexpr uint32_t kArm64EntriesPerCell = 4096;   // 64 KiB of entries per resolver cell copy
+/// The number of arm64 lazy entries that share one copy of the resolver cell. They
+/// take 64 KiB, well within the 1 MiB that the 19-bit word offset of their `ldr`
+/// can reach.
+constexpr uint32_t kArm64EntriesPerCell = 4096;
+/// The size of the unwind part in bytes, on either architecture: a CIE and an FDE
+/// of 24 bytes each, and a terminator of 8.
 constexpr uint64_t kUnwindBytes = 56;
 
+/// Returns the smallest multiple of `a` that is at least `n`. `a` must not be 0.
 uint64_t roundUp(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 
+/// Writes `v` to the 4 bytes at `p`, which need not be aligned, in the host's byte
+/// order.
 void put32(uint8_t *p, uint32_t v) { std::memcpy(p, &v, 4); }
+/// Writes `v` to the 8 bytes at `p`, which need not be aligned, in the host's byte
+/// order.
 void put64(uint8_t *p, uint64_t v) { std::memcpy(p, &v, 8); }
 
 #if defined(__x86_64__) || defined(_M_X64)
+/// Whether this file is compiled for x86-64, which selects the x86-64 stub layout.
 constexpr bool kHostX86 = true;
 #else
+/// Whether this file is compiled for x86-64, which selects the x86-64 stub layout.
 constexpr bool kHostX86 = false;
 #endif
 #if defined(__aarch64__) || defined(_M_ARM64)
+/// Whether this file is compiled for arm64, which selects the arm64 stub layout.
 constexpr bool kHostArm64 = true;
 #else
+/// Whether this file is compiled for arm64, which selects the arm64 stub layout.
 constexpr bool kHostArm64 = false;
 #endif
 
-// The address of lazy entry `k` (0-based within the block) on arm64, from
-// the start of the lazy area.
+/// Returns the offset in bytes of the arm64 lazy entry `k` from the first one,
+/// where `k` counts from 0 within the block. Each full group of
+/// `kArm64EntriesPerCell` entries before it is followed by 16 bytes, which hold a
+/// copy of the resolver cell and padding.
 uint64_t arm64LazyOffset(uint32_t k) {
     uint32_t group = k / kArm64EntriesPerCell, inGroup = k % kArm64EntriesPerCell;
     return (uint64_t)group * (kArm64EntriesPerCell * kArm64LazyBytes + 16) +
@@ -79,7 +103,6 @@ void writeX86Code(uint8_t *code, uint64_t codeAddr, uint64_t lazyOffset, uint64_
         put32(e + 8, (uint32_t)(int32_t)((int64_t)slotsAddr - (int64_t)(eAddr + 12)));
         std::memset(e + 12, 0xcc, 4);
     }
-    // Padding between the stubs and the lazy entries traps.
     for (uint64_t p = count * kX86StubBytes; p < lazyOffset; ++p)
         code[p] = 0xcc;
 }
@@ -102,7 +125,7 @@ void writeX86Unwind(uint8_t *u, uint64_t unwindAddr, uint64_t codeAddr, uint64_t
     std::memcpy(u, cie, sizeof cie);
     uint8_t *f = u + 24;
     put32(f + 0, 20);                                            // FDE length
-    put32(f + 4, 28);                                            // CIE pointer
+    put32(f + 4, 28);                                            // CIE pointer: from this field back to `u`
     put32(f + 8, (uint32_t)(int32_t)((int64_t)codeAddr - (int64_t)(unwindAddr + 32)));
     put32(f + 12, (uint32_t)codeBytes);                          // pc_range
     f[16] = 0x00;                                                // augmentation data length
@@ -146,6 +169,7 @@ void writeArm64Code(uint8_t *code, uint64_t codeAddr, uint64_t lazyOffset, uint6
         put32(e + 8, 0x58000000u | (((uint32_t)words & 0x7ffff) << 5) | 16);   // ldr x16, cell
         put32(e + 12, 0xd61f0200u);                                     // br x16
         if (k + 1 == groupEnd) {
+            // The group's cell copy, then two `brk #0` as padding.
             put64(code + cellOff, resolver);
             put32(code + cellOff + 8, 0xd4200000u);
             put32(code + cellOff + 12, 0xd4200000u);
@@ -245,6 +269,8 @@ StubBlock::create(CodeSlab &slab, llvm::ArrayRef<IndexedFunction> functions, uin
         put64(slots + 8 + 8 * (uint64_t)k, b->lazyEntryAddress(first + k));
 
     using llvm::sys::Memory;
+    // `protectMappedMemory` also invalidates the instruction cache when it makes pages executable, so nothing here does
+    // it separately.
     if (std::error_code ec = Memory::protectMappedMemory(llvm::sys::MemoryBlock(base, codePart),
                                                          Memory::MF_READ | Memory::MF_EXEC))
         return llvm::createStringError(ec, "cannot make the stub block executable");
@@ -252,7 +278,7 @@ StubBlock::create(CodeSlab &slab, llvm::ArrayRef<IndexedFunction> functions, uin
             llvm::sys::MemoryBlock(base + codePart, unwindPart), Memory::MF_READ))
         return llvm::createStringError(ec, "cannot make the stub block's unwind data read-only");
 #if !defined(_WIN32)
-    b->fde_ = base + codePart + 24;
+    b->fde_ = base + codePart + 24;   // the FDE follows the 24 bytes of the CIE
     __register_frame(b->fde_);
 #endif
     return std::move(b);

@@ -26,7 +26,7 @@ IoReactor& reactor() { return IoReactor::instance(); }
 /// Returns the deadline `ms` milliseconds from now, or 0, which sets no deadline, when `ms` is 0 or less.
 int64_t after(int64_t ms) { return ms > 0 ? reactor().nowMs() + ms : 0; }
 
-/// Returns whether `a` equals `b` ignoring ASCII case.
+/// Returns whether `a` equals the null-terminated string `b`, ignoring ASCII case.
 bool iequals(const std::string& a, const char* b) {
     size_t n = std::strlen(b);
     if (a.size() != n) return false;
@@ -60,18 +60,19 @@ std::string firstToken(const std::string& v) {
 /// Returns whether `c` is a hexadecimal digit.
 bool isHex(char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; }
 
-/// Returns whether `c` is an RFC 3986 unreserved or sub-delimiter character, which with %-escapes make up a reg-name.
+/// Returns whether `c` may stand unescaped in a reg-name, the host-name form of the URI grammar (RFC 3986): a letter, a
+/// digit, or one of `-._~` (with those, the *unreserved* characters) and `!$&'()*+,;=` (the *sub-delimiters*).
 bool isRegNameChar(char c) {
     if (std::isalnum(static_cast<unsigned char>(c))) return true;
     return std::strchr("-._~!$&'()*+,;=", c) != nullptr && c != '\0';
 }
 
-/// Returns whether `c` is an RFC 3986 unreserved character.
+/// Returns whether `c` is an unreserved character of the URI grammar: a letter, a digit, or one of `-._~`.
 bool isUnreserved(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) || (c != '\0' && std::strchr("-._~", c) != nullptr);
 }
 
-/// Returns whether `s` is an RFC 3986 IPv4address: four dec-octets (0-255, no leading zero) separated by dots.
+/// Returns whether `s` is an IPv4 address: four decimal numbers from 0 to 255, without leading zeros, joined by dots.
 bool validIpv4(const std::string& s) {
     size_t i = 0;
     for (int part = 0; part < 4; ++part) {
@@ -87,8 +88,12 @@ bool validIpv4(const std::string& s) {
     return i == s.size();
 }
 
-/// Adds to `count` the 16-bit pieces of `part`, a `:`-separated run of 1-4 hex digit groups whose last group may be
-/// an IPv4 address (two pieces) when `v4Last`, and returns whether `part` has that form. An empty `part` has none.
+/// Counts the 16-bit pieces of `part`, one side of the `::` of an IPv6 address or the whole of one without it, adding
+/// them to `count`, and returns whether `part` is well formed.
+///
+/// `part` must be groups of one to four hexadecimal digits separated by `:`. When `v4Last` is set the last group may
+/// instead be an IPv4 address, which counts as two pieces. An empty `part` is well formed and adds nothing. When the
+/// result is false, `count` may already include the groups before the bad one.
 bool ipv6Pieces(const std::string& part, bool v4Last, int& count) {
     if (part.empty()) return true;
     size_t b = 0;
@@ -110,7 +115,7 @@ bool ipv6Pieces(const std::string& part, bool v4Last, int& count) {
     }
 }
 
-/// Returns whether `s` is an RFC 3986 IPv6address: eight pieces, or fewer with one `::` standing for the rest.
+/// Returns whether `s` is an IPv6 address: eight 16-bit pieces, or up to seven with one `::` standing for the rest.
 bool validIpv6(const std::string& s) {
     size_t gap = s.find("::");
     int n = 0;
@@ -120,9 +125,11 @@ bool validIpv6(const std::string& s) {
     return ipv6Pieces(s.substr(0, gap), false, n) && ipv6Pieces(s.substr(gap + 2), true, m) && n + m <= 7;
 }
 
-/// Returns whether `s`, the text between the brackets of a Host, is an RFC 3986 IP-literal: an IPvFuture
-/// (`v` 1*HEXDIG `.` 1*( unreserved / sub-delims / `:` )) or an IPv6 address optionally followed by an RFC 6874
-/// zone id (`%25` then 1*( unreserved / pct-encoded )).
+/// Returns whether `s`, the text between the brackets of a Host, is an IP-literal of the URI grammar (RFC 3986).
+///
+/// It is either an IPvFuture (`v` in either case, one or more hexadecimal digits, `.`, then one or more reg-name
+/// characters or `:`), or an IPv6 address optionally followed by a zone id (RFC 6874: `%25`, then one or more
+/// unreserved characters or %-escapes).
 bool validIpLiteral(const std::string& s) {
     if (s.empty()) return false;
     if (s[0] == 'v' || s[0] == 'V') {
@@ -152,10 +159,7 @@ bool validIpLiteral(const std::string& s) {
     return validIpv6(s.substr(0, pct));
 }
 
-/// Returns whether `h` is an acceptable Host value: a host, then optionally `:` and at most five digits.
-///
-/// The host is either an IP-literal in brackets (`validIpLiteral`), or a non-empty run of reg-name characters and
-/// %-escapes, which also covers IPv4 addresses. An empty value is refused.
+/// Answers for `validHostValue`, whose comment gives the rules.
 bool validHost(const std::string& h) {
     if (h.empty()) return false;
     size_t i = 0;
@@ -189,7 +193,7 @@ bool validHost(const std::string& h) {
     return true;
 }
 
-/// Returns the protocol a parser belongs to.
+/// Returns the protocol that owns the parser `p`, which its constructor recorded in `p->data`.
 Http1Protocol* self(llhttp_t* p) { return static_cast<Http1Protocol*>(p->data); }
 
 /// The interim response written to a client that asked to be told to send its body.
@@ -289,10 +293,10 @@ int Http1Protocol::headersComplete() {
     bool hasBody = (parser_.flags & F_CHUNKED) != 0 || parser_.content_length > 0;
     if ((parser_.flags & F_CONTENT_LENGTH) != 0 &&
         parser_.content_length > static_cast<uint64_t>(cfg_.maxBodySize)) {
-        errorStatus_ = 413;   // refused before a 100 Continue could be written
+        errorStatus_ = 413;
         return -1;
     }
-    if (expects > 0 && parser_.http_minor >= 1) {   // HTTP/1.0 knows no Expect (RFC 9110 §10.1.1): ignored
+    if (expects > 0 && parser_.http_minor >= 1) {   // HTTP/1.0 does not define Expect: ignored
         if (expects > 1 || !iequals(trim(*expect, 0, expect->size()), "100-continue")) {
             errorStatus_ = 417;
             return -1;
@@ -308,7 +312,7 @@ int Http1Protocol::headersComplete() {
 int Http1Protocol::cbBody(llhttp_t* p, const char* at, size_t n) {
     Http1Protocol* s = self(p);
     if (static_cast<int64_t>(s->body_.size() + n) > s->cfg_.maxBodySize) {
-        s->errorStatus_ = 413;   // a chunked body, whose size is known only as it arrives
+        s->errorStatus_ = 413;   // a chunked body, or any body when the limit is negative
         return HPE_USER;
     }
     s->body_.append(at, n);
@@ -346,11 +350,12 @@ void Http1Protocol::resetRequest() {
 
 void Http1Protocol::onOpen(Conn& c) {
     state_ = State::Idle;
-    // A fresh connection gets headersMs for its first byte, so an idle client cannot hold it open.
     if (srv_->closing) {
         closeNow(c);
         return;
     }
+    // A fresh connection gets headersMs, if that is above 0, for its first byte, so that an idle client does not hold
+    // it open.
     c.setDeadline(Conn::kTimerIdle, after(cfg_.headersMs));
 }
 
@@ -390,6 +395,7 @@ void Http1Protocol::parse(Conn& c) {
         cur_ = &c;
         llhttp_errno_t err = llhttp_execute(&parser_, in_.data(), in_.size());
         cur_ = nullptr;
+        // Writing a 100 Continue can fail at once, which aborts the connection inside the call.
         if (state_ != State::Reading) return;
         if (err == HPE_OK) {
             in_.clear();   // all consumed; llhttp keeps any partial message in its own state
@@ -413,7 +419,7 @@ void Http1Protocol::parse(Conn& c) {
 
 std::string Http1Protocol::absoluteUrl(const std::string& host) const {
     const std::string& target = url_;
-    // The scheme is case-insensitive (RFC 3986 §3.1); it is delivered lower-cased, as `Url.fromString` needs.
+    // A URL's scheme is case-insensitive, but Elm's `Url.fromString` recognises only the lower-case form.
     for (const char* scheme : {"http://", "https://"}) {
         size_t n = std::strlen(scheme);
         if (target.size() >= n && iequals(target.substr(0, n), scheme)) return scheme + target.substr(n);
@@ -533,7 +539,7 @@ void Http1Protocol::serverClosing(Conn& c) {
     case State::Reading:
     case State::AwaitingElm:
     case State::UpgradePending:
-        // Finishes with Connection: close, or is aborted at the deadline.
+        // Finishes with Connection: close, is taken over after an upgrade, or is aborted at the deadline.
         c.setDeadline(Conn::kTimerIdle, srv_->closeDeadline);
         return;
     default:
@@ -551,7 +557,7 @@ void Http1Protocol::onEof(Conn& c) {
         eofWhileReading(c);
         return;
     default:
-        return;   // a request waits for Elm: answered, then closed
+        return;   // a request waits for Elm: the close comes after its response
     }
 }
 

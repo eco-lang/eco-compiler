@@ -1,21 +1,16 @@
-//===- EcoRunLaunch.cpp - eco_native_run_jit, the hand-over of `eco run` ---===//
+//===- EcoRunLaunch.cpp - The working `eco_native_run_jit` ----------------===//
 //
-// The C ABI body behind the kernel `Eco.NativeDriver.runJit` (plans/eco-run-jit-09-cli.md,
-// invariant ExecHandOver; contract in EcoNativeAPI.h). It finds eco-run, builds its command line,
-// removes stale hand-off files of the same root and replaces this process with eco-run; every
-// decision is a helper of platform/EcoRunLaunch.hpp, where the unit tests reach it.
+// `eco run` compiles a program and then gives its process over to `eco-run`, which runs it. This file is that
+// hand-over. `EcoNativeAPI.h` has the contract of its one public function, `eco_native_run_jit`.
 //
-// Why it is safe to replace the process here: `Terminal.Make.run` calls the kernel after every
-// other step of `eco run` has finished, the background cache writes (BackgroundWriter.withScope
-// waits for them) and the --stats report included, and every Elm write is on its descriptor when
-// the write's task completes. Threads, the heap and every close-on-exec descriptor go with the
-// exec; the environment, working directory, descriptors 0-2 and the pid carry over to eco-run,
-// so signals, the terminal and the exit status are those of one process. The signal mask is
-// emptied and SIGPIPE set to SIG_DFL because those are the pieces of signal state eco changed
-// itself; eco-run's own start-up ignores SIGPIPE again, as a native executable does.
+// Most of the steps, and the rules for where to look for `eco-run`, what to pass to it and which files count as
+// stale, are in `platform/EcoRunLaunch.hpp`, where tests can call them without linking this file. A stale file is an
+// MLIR file, in the same directory as the MLIR file of the program to run, that by its name and age seems to have
+// been left behind by an earlier `eco run` of the same root module. The function here deletes the stale files.
+// Besides the caller's arguments, what it gives to the steps includes the environment variable `ECO_RUN`, the path of
+// this executable, the paths recorded by the build, a test for executable files, and the age limit for stale files.
 //
-// The build-tree path is used only when this executable lies inside that build tree, so an
-// installed eco never starts a path baked in on the build machine (index 3.4).
+// Nothing here waits for the other threads of this process.
 //
 //===----------------------------------------------------------------------===//
 
@@ -39,8 +34,8 @@
 
 namespace {
 
-// Writes `msg` into `buf` (truncated to `len - 1` bytes, NUL-terminated) when there is one, and
-// returns `rc`.
+/// Copies `msg` into the `len` bytes at `buf`, cut short to fit and NUL-terminated, and returns `rc`. Writes nothing
+/// if `buf` is null or `len` is 0.
 int fail(int rc, const std::string &msg, char *buf, size_t len) {
     if (buf && len) {
         size_t n = std::min(msg.size(), len - 1);
@@ -50,7 +45,8 @@ int fail(int rc, const std::string &msg, char *buf, size_t len) {
     return rc;
 }
 
-// A regular file that this process may execute (Windows: any regular file).
+/// Returns whether `p` is a regular file, or a symbolic link to one, that this process has permission to execute. On
+/// Windows the permission is not checked. A file that cannot be examined gives false.
 bool isExecutableFile(const std::string &p) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(p, ec) || ec)
@@ -64,6 +60,8 @@ bool isExecutableFile(const std::string &p) {
 
 } // namespace
 
+// The stale files are deleted only once `eco-run` has been found, so a call that returns -2 deletes nothing. A stale
+// file that cannot be deleted is skipped without a report, because it does not stop the program from running.
 extern "C" int eco_native_run_jit(const char *mlirPath, const char *programName, const char *cacheDir,
                                   int optLevel, const char *const *guestArgs, size_t guestArgCount,
                                   char *errBuf, size_t errBufLen) {

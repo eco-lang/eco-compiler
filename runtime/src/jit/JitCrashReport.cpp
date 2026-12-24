@@ -1,22 +1,32 @@
 //===- JitCrashReport.cpp - eco-run's crash report ------------------------===//
 //
-// plans/eco-run-jit-15-tooling-and-release.md, D6; SYS_011 EcoRunCrashReport.
+// The report is written by a signal handler, on the thread that crashed, while
+// the other threads go on running. Two rules follow from that.
 //
-// The first thread that crashes writes the report, then restores the previous
-// action and raises the signal again, so the process ends by that signal
-// (through 02's GC-statistics handler when the build has one). A thread that
-// crashes while the report is being written waits for it (bounded), so the
-// report is whole and the first crash decides how the process ends. A fault
-// inside the handler, where the signal is blocked, makes the kernel end the
-// process by that signal at once. Everything is async-signal-safe: `write`,
-// `nanosleep`, `syscall(SYS_gettid)` and loads of memory that is never freed
-// (the stack slots, the JIT code map, the runtime index), with a formatting
-// routine of its own. The crashing thread's slot is found by its kernel
-// thread id on Linux (by its stack pointer elsewhere). The backtrace follows
-// frame records, reading only words in [sp, hi) of a stack registered in
-// advance, so it cannot fault; a stub or a function's first byte has no
-// frame, so there the caller comes from the word at sp. It never reads a
-// thread_local: on macOS the first access of one may allocate.
+// The handler may have interrupted any code, such as the memory allocator, so
+// it uses only what is safe in that position: system calls that may be made in
+// a signal handler, formatting code of its own, and loads of memory that must
+// not be freed meanwhile. The thread slots, the runtime index and the JIT code
+// map are never freed, and the stack it reads is that of its own thread if the
+// slot it finds is that thread's. A name given to `noteCrashReporterLowering`
+// belongs to the caller, who must keep it valid. The handler also never reads a
+// `thread_local` variable of the runtime, because the first access to one may
+// allocate memory, as on macOS. So what the handler needs to know about a
+// thread is copied into the thread's slot beforehand. A slot here is a record
+// of a registered thread, not the function slot of `EcoSlot.h`. The handler
+// finds the slot by the kernel's thread id on Linux, and by the stack pointer
+// elsewhere.
+//
+// Several threads may crash at nearly the same time. The first one to enter the
+// handler writes the report, and the others wait for it, so that the report is
+// whole and the first crash normally decides how the process ends. The wait is
+// limited, in case the report never finishes. The crash signals are blocked in the
+// handler, so a fault inside it makes the kernel end the process at once.
+//
+// The backtrace follows frame records: the pairs of words, the caller's frame
+// pointer and the return address, that functions compiled with frame pointers
+// keep on the stack. Any word may be damaged after a crash, so each record is read
+// only if it lies between the stack pointer and the top of the registered stack.
 //
 //===----------------------------------------------------------------------===//
 
@@ -53,36 +63,64 @@ namespace eco::run {
 namespace {
 
 #if defined(__aarch64__) || defined(__arm64__)
+/// The crash signals: those the reporter handles. Only 64-bit Arm includes SIGTRAP.
 constexpr int kSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP};
 #else
+/// The crash signals: those the reporter handles.
 constexpr int kSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
 #endif
 
-constexpr int kMaxStackSlots = 64;     // 0 main, 1 program, 2-63 compile threads
+/// The number of thread slots. Slot 0 is the main thread's, and those from
+/// `kFirstCompileSlot` on are shared out among the threads of kind `Compile`.
+constexpr int kMaxStackSlots = 64;
+/// The index of the program thread's slot.
 constexpr int kProgramSlot = 1;
+/// The index of the first slot for a thread of kind `Compile`.
 constexpr int kFirstCompileSlot = 2;
+/// The size in bytes of each alternate signal stack.
 constexpr size_t kAltStackBytes = 64 * 1024;
+/// The largest number of frames that a backtrace shows, frame 0 included.
 constexpr int kMaxFrames = 128;
-constexpr uintptr_t kOverflowBelow = 1024 * 1024;   // a fault this far below a stack is an overflow
-constexpr uintptr_t kOverflowAbove = 64 * 1024;     // ... or this far above its low end
-constexpr uintptr_t kNearestExportMax = 64 * 1024;  // farther from an export: "??"
+/// How far below the low end of a stack, in bytes, a fault still counts as an
+/// overflow of that stack.
+constexpr uintptr_t kOverflowBelow = 1024 * 1024;
+/// How far above the low end of a stack, in bytes, a fault still counts as an
+/// overflow. For a thread without a slot, it is instead how far from the stack
+/// pointer, on either side, a fault counts as a probable overflow.
+constexpr uintptr_t kOverflowAbove = 64 * 1024;
+/// How far above a runtime symbol, in bytes, an address may lie and still be
+/// shown with that symbol's name.
+constexpr uintptr_t kNearestExportMax = 64 * 1024;
+/// The largest number of bytes shown of a name given to
+/// `noteCrashReporterLowering`.
 constexpr size_t kMaxNameBytes = 200;
-constexpr size_t kMaxSymbolBytes = 300;             // a frame's symbol name is cut here
-constexpr uintptr_t kLowestCode = 64 * 1024;        // a return address below this is not one
-constexpr int kReportWaitMs = 5000;   // a second crashing thread waits this long for the report
-constexpr int kEndWaitMs = 1000;      // ... and then this long for the first signal to end it
+/// The largest number of bytes shown of the symbol name in a frame line.
+constexpr size_t kMaxSymbolBytes = 300;
+/// The lowest value accepted as a return address. The backtrace takes it that no
+/// code lies in the first 64 KiB of the address space.
+constexpr uintptr_t kLowestCode = 64 * 1024;
+/// How many 1 ms sleeps a second crashing thread makes, at most, while it waits
+/// for the report to be finished.
+constexpr int kReportWaitMs = 5000;
+/// How many 1 ms sleeps that thread then makes to let the first crash end the
+/// process, before it raises its own signal.
+constexpr int kEndWaitMs = 1000;
 
-// StackSlot::kind
+/// The value of `StackSlot::kind` for a slot that describes no thread.
 constexpr int kKindNone = 0;
+/// The value of `StackSlot::kind` for the thread that installed the reporter.
 constexpr int kKindMain = 1;
+/// The value of `StackSlot::kind` for a thread of kind `CrashThreadKind::Program`.
 constexpr int kKindProgram = 2;
+/// The value of `StackSlot::kind` for a thread of kind `CrashThreadKind::Compile`.
 constexpr int kKindCompile = 3;
 
-// StackSlot::loweringKind
+/// The value of `StackSlot::loweringKind` while no unit is recorded, and for a
+/// unit that gets no mark.
 constexpr uint8_t kLoweringDemand = static_cast<uint8_t>(CrashLoweringKind::Demand);
 
-// The report's word for a lowering kind, or null for a demand lowering (no
-// mark). Constant strings only: called from the signal handler.
+/// Returns the report's mark for `kind`, a `CrashLoweringKind`, or null if it has
+/// none. The mark is a string literal. Safe in a signal handler.
 const char *loweringMark(uint8_t kind) {
     switch (static_cast<CrashLoweringKind>(kind)) {
     case CrashLoweringKind::Speculative:
@@ -95,6 +133,8 @@ const char *loweringMark(uint8_t kind) {
     return nullptr;
 }
 
+// An atomic with a lock could deadlock in the handler, which may have interrupted
+// the thread that holds the lock.
 static_assert(std::atomic<uintptr_t>::is_always_lock_free);
 static_assert(std::atomic<bool>::is_always_lock_free);
 static_assert(std::atomic<uint8_t>::is_always_lock_free);
@@ -103,64 +143,89 @@ static_assert(std::atomic<size_t>::is_always_lock_free);
 static_assert(std::atomic<const char *>::is_always_lock_free);
 static_assert(std::atomic<long>::is_always_lock_free);
 
-/**
- * One registered thread stack.
- */
+/// What the crash handler knows about one registered thread.
+///
+/// The thread itself fills in the slot, and the handler may read it on any thread.
+/// `kind` is stored last when a thread registers and cleared first when it leaves,
+/// so the bounds and the thread id count only while `kind` is not `kKindNone`.
+/// Slots live as long as the process.
 struct StackSlot {
-    std::atomic<uintptr_t> lo{0}, hi{0};
-    std::atomic<long> tid{0};   // the kernel thread id on Linux; 0 elsewhere
-    std::atomic<int> kind{kKindNone};
-    std::atomic<const char *> lowering{nullptr};   // compile threads: the unit's head, or null
-    // compile threads: a CrashLoweringKind, why `lowering` is being lowered
+    std::atomic<uintptr_t> lo{0}, hi{0};   ///< The stack is [lo, hi).
+    std::atomic<long> tid{0};              ///< The kernel's thread id on Linux, 0 elsewhere.
+    std::atomic<int> kind{kKindNone};      ///< One of the `kKind` constants.
+    /// The name last given to `noteCrashReporterLowering`, or null. Not owned: the
+    /// caller must keep it valid for as long as that function says.
+    std::atomic<const char *> lowering{nullptr};
+    /// A `CrashLoweringKind`: the reason given with that name.
     std::atomic<uint8_t> loweringKind{0};
-    std::atomic<bool> parked{false};
+    std::atomic<bool> parked{false};   ///< Set after `parkedReason` is written, and never cleared.
     char parkedReason[160] = {};
+    /// Whether a thread has taken the slot. It can be true while `kind` is
+    /// `kKindNone`, for example during registration.
     std::atomic<bool> used{false};
-    void *altStack = nullptr;   // mmap'ed; touched only by the slot's own thread
+    /// The alternate signal stack that `prepareCrashReporterThread` mmap'ed, or
+    /// null. The slot owns it until `forgetCrashReporterThread` unmaps it. Only
+    /// the slot's own thread uses this member.
+    void *altStack = nullptr;
 };
 
-/**
- * One exported runtime entry point, for frames outside JIT code.
- */
+/// The address and name of one symbol of the runtime, the kernels or the C
+/// library, for naming addresses outside JIT code. The name is static.
 struct IndexEntry {
     uintptr_t addr;
     const char *name;
 };
 
+/// The action to restore for each crash signal after a report, by signal number.
+/// Not synchronised: the handler may read it while `installHandlers` writes it.
 struct sigaction gPrev[NSIG];
+/// Whether `installCrashReporter` has been called.
 std::atomic<bool> gInstalled{false};
+/// Whether `markGuestStarted` has been called.
 std::atomic<bool> gGuestStarted{false};
+/// Whether a thread has begun a report. Never cleared, so there is one report at most.
 std::atomic<bool> gReporting{false};
+/// Whether that report has been written.
 std::atomic<bool> gReportDone{false};
+/// The program's name as the report shows it.
 char gProgramName[256] = "program";
+/// The slots of the registered threads.
 StackSlot gStacks[kMaxStackSlots];
+/// The alternate signal stack of the thread that installed the reporter.
 alignas(16) char gMainAltStack[kAltStackBytes];
+/// The runtime index: `gIndexCount` entries sorted by address, or null before it
+/// is built. It is never freed.
 std::atomic<const IndexEntry *> gIndex{nullptr};
+/// The number of entries in `gIndex`, stored before it.
 std::atomic<size_t> gIndexCount{0};
 
-// The registered slot of the calling thread; read only by the registering
-// functions, never by the handler.
+/// The index of the slot that `prepareCrashReporterThread` gave the calling
+/// thread, or -1. The crash handler must not read it.
 thread_local int tSlot = -1;
 
-/**
- * One line of the report, formatted without the C library and written with
- * one `write`. Text past the buffer is dropped; the line always ends with its
- * newline (`flush` adds it when the text did not fit).
- */
+/// One line of the report, built without the C library's formatting functions.
+/// It is written with one system call, or more if the system accepts only a
+/// part or a signal interrupts the call.
+///
+/// Text that does not fit is dropped. The line always ends in a newline.
 struct Line {
-    static constexpr size_t kText = 511;   // the last byte is kept for the newline
+    /// The most text a line can hold. The buffer has one byte more, for the newline.
+    static constexpr size_t kText = 511;
     char buf[kText + 1];
-    size_t n = 0;
+    size_t n = 0;   ///< The number of bytes used in `buf`.
 
+    /// Appends the string `s`, which must not be null.
     void str(const char *s) {
         while (*s && n < kText)
             buf[n++] = *s++;
     }
-    // At most `max` bytes of `s`, up to its NUL.
+    /// Appends the string `s`, which must not be null, cut to `max` bytes.
     void strMax(const char *s, size_t max) {
         for (size_t i = 0; i < max && s[i] && n < kText; ++i)
             buf[n++] = s[i];
     }
+    /// Appends `v` in hexadecimal, with leading zeros up to `minDigits` digits, 16
+    /// at most.
     void hex(uint64_t v, int minDigits = 1) {
         char t[16];
         int k = 0;
@@ -173,6 +238,7 @@ struct Line {
         while (k > 0 && n < kText)
             buf[n++] = t[--k];
     }
+    /// Appends `v` in decimal.
     void dec(uint64_t v) {
         char t[20];
         int k = 0;
@@ -183,9 +249,11 @@ struct Line {
         while (k > 0 && n < kText)
             buf[n++] = t[--k];
     }
+    /// Writes the line to standard error, adding the newline if it is missing, and
+    /// empties it. If writing fails, the rest of the line is dropped.
     void flush() {
         if (n == 0 || buf[n - 1] != '\n')
-            buf[n++] = '\n';   // n <= kText here, so it fits
+            buf[n++] = '\n';   // The other members leave n <= kText, so it fits.
         size_t off = 0;
         while (off < n) {
             const ssize_t w = ::write(2, buf + off, n - off);
@@ -199,6 +267,8 @@ struct Line {
     }
 };
 
+/// Returns the name of the signal `sig` if it is one of the six in the switch,
+/// or "SIGNAL" for any other. The name is a string literal.
 const char *signalName(int sig) {
     switch (sig) {
     case SIGSEGV: return "SIGSEGV";
@@ -211,7 +281,9 @@ const char *signalName(int sig) {
     }
 }
 
-// The calling thread's stack bounds [lo, hi), or false. Not in the handler.
+/// Sets `lo` and `hi` to the bounds of the calling thread's stack, [lo, hi), and
+/// returns true, or returns false and leaves them alone if they cannot be found.
+/// Not for use in a signal handler.
 bool currentStackBounds(uintptr_t &lo, uintptr_t &hi) {
 #if defined(__APPLE__)
     pthread_t self = pthread_self();
@@ -238,7 +310,8 @@ bool currentStackBounds(uintptr_t &lo, uintptr_t &hi) {
 #endif
 }
 
-// The calling thread's kernel thread id on Linux, 0 elsewhere. Async-signal-safe.
+/// Returns the kernel's id of the calling thread on Linux, and 0 elsewhere. Safe in
+/// a signal handler.
 long currentThreadId() {
 #if defined(__linux__)
     return static_cast<long>(::syscall(SYS_gettid));
@@ -247,6 +320,8 @@ long currentThreadId() {
 #endif
 }
 
+/// Describes the calling thread in slot `slot`, as one of kind `kind`, a `kKind`
+/// constant. Leaves the slot as it is if the stack's bounds cannot be found.
 void registerStack(int slot, int kind) {
     uintptr_t lo = 0, hi = 0;
     if (!currentStackBounds(lo, hi))
@@ -260,8 +335,8 @@ void registerStack(int slot, int kind) {
     s.kind.store(kind, std::memory_order_release);
 }
 
-// Builds the sorted runtime index from 03's table (kEngineSymbols included:
-// eco_jit_resolve and the resolver __eco_jit_resolver). Not in the handler.
+/// Builds the runtime index from the three arrays of `JitSymbolTable.h`, unless it
+/// exists. Not for use in a signal handler.
 void buildIndex() {
     if (gIndex.load(std::memory_order_acquire))
         return;
@@ -289,13 +364,14 @@ void buildIndex() {
     gIndex.store(index, std::memory_order_release);
 }
 
-// The index entry at or below `pc`, or null.
+/// Returns the entry of the runtime index with the highest address not above `pc`,
+/// or null if there is none. The entry is never freed. Safe in a signal handler.
 const IndexEntry *nearestExport(uintptr_t pc) {
     const IndexEntry *index = gIndex.load(std::memory_order_acquire);
     const size_t count = gIndexCount.load(std::memory_order_acquire);
     if (!index || count == 0)
         return nullptr;
-    size_t a = 0, b = count;   // the first entry with addr > pc
+    size_t a = 0, b = count;   // Searches for the first entry above pc.
     while (a < b) {
         const size_t m = a + (b - a) / 2;
         if (index[m].addr <= pc)
@@ -306,14 +382,22 @@ const IndexEntry *nearestExport(uintptr_t pc) {
     return a > 0 ? &index[a - 1] : nullptr;
 }
 
+/// Handles the crash signal `sig`: writes the report, or waits while another thread
+/// writes it, and then arranges for `sig` to reach the previous action.
+///
+/// `si` and `ucv` are what the system passes to a handler installed with
+/// SA_SIGINFO; `ucv` is the `ucontext_t` with the interrupted registers. `si` may be
+/// null, but `ucv` must not be.
 void crashHandler(int sig, siginfo_t *si, void *ucv);
 
+/// Returns whether `a` is the reporter's own action.
 bool isReporter(const struct sigaction &a) {
     return (a.sa_flags & SA_SIGINFO) && a.sa_sigaction == &crashHandler;
 }
 
-// Installs the reporter for every crash signal, keeping the action found as
-// the previous one unless it is the reporter itself (never chain to itself).
+/// Installs `crashHandler` for every crash signal and keeps the action it replaces in
+/// `gPrev`, unless that is the reporter itself, which must not pass a signal to
+/// itself. A signal whose action cannot be read is left alone.
 void installHandlers() {
     struct sigaction mine;
     std::memset(&mine, 0, sizeof mine);
@@ -323,7 +407,8 @@ void installHandlers() {
     for (int sig : kSignals)
         sigaddset(&mine.sa_mask, sig);
 #if defined(__linux__)
-    // SYS_014: no sample interrupts a crash report.
+    // The signal of tiering's sampler is blocked too, so that it does not
+    // interrupt the handler on the thread that crashed.
     sigaddset(&mine.sa_mask, eco::jit::kTierSampleSignal);
 #endif
     for (int sig : kSignals) {
@@ -337,10 +422,11 @@ void installHandlers() {
 }
 
 #if defined(__linux__)
-// The slot the thread `tid` registered, or -1. Its stack bounds then only
-// choose the overflow wording; a thread that registered nothing (the GC
-// helpers, the service threads, the cache writer) is never given another
-// thread's slot, however close its stack lies to that one's.
+/// Returns the index of the slot that the thread with kernel id `tid` registered, or
+/// -1. Safe in a signal handler.
+///
+/// A thread that ends without `forgetCrashReporterThread` leaves its id in its slot,
+/// and a later thread with the same id can be taken for it.
 int slotForThread(long tid) {
     for (int i = 0; i < kMaxStackSlots; ++i) {
         const StackSlot &s = gStacks[i];
@@ -351,10 +437,12 @@ int slotForThread(long tid) {
     return -1;
 }
 #else
-// The slot whose stack holds `sp`: first exactly, then (an overflow just
-// below a stack) within kOverflowBelow under its low end. -1 when none.
-// Where no thread id is recorded (macOS): an unregistered thread whose stack
-// lies just below a registered one is given that one's slot.
+/// Returns the index of the slot whose stack contains `sp` or, failing that, of one
+/// whose low end is at most `kOverflowBelow` above `sp`, as after an overflow. -1 if
+/// there is none. Safe in a signal handler.
+///
+/// It serves systems where no thread id is recorded. A thread that did not register
+/// can be taken for another one if its stack lies just below that one's.
 int slotForSp(uintptr_t sp) {
     for (int i = 0; i < kMaxStackSlots; ++i) {
         const StackSlot &s = gStacks[i];
@@ -377,23 +465,33 @@ int slotForSp(uintptr_t sp) {
 }
 #endif
 
-// Sleeps `ms` milliseconds; async-signal-safe.
+/// Sleeps for at least `ms` milliseconds, unless `nanosleep` fails for another reason
+/// than a signal. Safe in a signal handler.
 void sleepMs(int ms) {
     timespec t{ms / 1000, static_cast<long>(ms % 1000) * 1000000L};
     while (::nanosleep(&t, &t) != 0 && errno == EINTR) {
     }
 }
 
-// Restores the previous action of `sig` and raises it: it stays pending while
-// the handler blocks it and reaches that action as soon as the handler returns.
+/// Restores the previous action of `sig` and raises `sig` for the calling thread.
+///
+/// Called in the handler, where `sig` is blocked, it returns, and the signal reaches
+/// that action as soon as the handler has returned.
 void endBy(int sig) {
     sigaction(sig, &gPrev[sig], nullptr);
     raise(sig);
 }
 
-// Appends "<name>+0x<off> [where]" for `addr`, looked up at `lookup` (a
-// return address is looked up one byte back, inside the call), and returns
-// the JIT range or export found.
+/// Appends to `l` a description of `addr`: `<name>+0x<offset> [<where>]`, or `??` if
+/// neither a JIT range nor a runtime symbol close enough is found for it.
+///
+/// The symbol is the one found for `lookup`. For a return address `lookup` is one
+/// byte less, which is inside the call, because the call may be the last
+/// instruction of its function.
+///
+/// If `jitOut` is not null, it receives the JIT range found, or null. If `exportOut`
+/// is not null and there is no JIT range, it receives the index entry used, or null;
+/// with a JIT range it is not written. What they point to is never freed.
 void describe(Line &l, uintptr_t addr, uintptr_t lookup, const JitCodeRange **jitOut,
               const IndexEntry **exportOut) {
     const JitCodeRange *r = findJitCode(lookup);
@@ -421,7 +519,8 @@ void describe(Line &l, uintptr_t addr, uintptr_t lookup, const JitCodeRange **ji
     l.str("??");
 }
 
-// One frame line: "eco-run:   #<i> 0x<16 hex> <name>+0x<off> [where]".
+/// Writes the report's line for frame `i`: its number, `addr` in 16 digits, and what
+/// `describe` gives for it. The other parameters are those of `describe`.
 void frameLine(int i, uintptr_t addr, uintptr_t lookup, const JitCodeRange **jitOut = nullptr,
                const IndexEntry **exportOut = nullptr) {
     Line l;
@@ -435,17 +534,15 @@ void frameLine(int i, uintptr_t addr, uintptr_t lookup, const JitCodeRange **jit
     l.flush();
 }
 
-// True when `words` words at `p` lie inside [floor, hi).
+/// Returns whether the `words` words that start at `p` lie inside [floor, hi).
 bool readable(uintptr_t p, uintptr_t floor, uintptr_t hi, uintptr_t words) {
     return p >= floor && p <= hi && hi - p >= words * sizeof(uintptr_t);
 }
 
 void crashHandler(int sig, siginfo_t *si, void *ucv) {
     const int savedErrno = errno;
-    // 1-2. One report per process. A thread that crashes while another one
-    //    reports lets it finish, so the report is whole and the first crash's
-    //    signal ends the process; only if that has not happened in time does
-    //    this one end it, by its own signal.
+    // Not the first crash. Let the first one's report be finished and its signal end
+    // the process; use this thread's signal only if that takes too long.
     if (gReporting.exchange(true)) {
         for (int ms = 0; ms < kReportWaitMs && !gReportDone.load(std::memory_order_acquire); ++ms)
             sleepMs(1);
@@ -456,7 +553,6 @@ void crashHandler(int sig, siginfo_t *si, void *ucv) {
         return;
     }
 
-    // 3. The interrupted registers.
     uintptr_t pc = 0, sp = 0, fp = 0;
     bool haveRegisters = false;
     auto *uc = static_cast<ucontext_t *>(ucv);
@@ -484,7 +580,8 @@ void crashHandler(int sig, siginfo_t *si, void *ucv) {
     (void)uc;
 #endif
     const uintptr_t faultAddr = reinterpret_cast<uintptr_t>(si ? si->si_addr : nullptr);
-    // A fault the kernel raised (not kill or raise) has a meaningful address.
+    // On Linux `si_code` is positive if the kernel raised the signal for a fault, and
+    // not if `kill` or `raise` sent it. Only a fault has a fault address.
     const bool kernelFault = si && si->si_code > 0 &&
                              (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE);
 
@@ -508,7 +605,6 @@ void crashHandler(int sig, siginfo_t *si, void *ucv) {
                 (faultAddr > sp ? faultAddr - sp : sp - faultAddr) <= kOverflowAbove;
     }
 
-    // 4. The first line.
     {
         Line l;
         if (kind == kKindCompile) {
@@ -536,6 +632,7 @@ void crashHandler(int sig, siginfo_t *si, void *ucv) {
             l.dec(static_cast<uint64_t>(sig));
             l.str(" (");
             l.str(signalName(sig));
+            // The size repeats `eco::kProgramStackSize` of `ProgramStart.hpp`.
             l.str(")); the program stack is 64 MiB");
         } else if (guest) {
             l.str("eco-run: ");
@@ -562,7 +659,6 @@ void crashHandler(int sig, siginfo_t *si, void *ucv) {
         l.flush();
     }
 
-    // 5-7. The backtrace.
     {
         Line l;
         l.str("eco-run: backtrace (frame pointers; frames without one are not shown):\n");
@@ -579,9 +675,11 @@ void crashHandler(int sig, siginfo_t *si, void *ucv) {
         } else {
             const uintptr_t floor = std::max(sp, lo);
             int frame = 1;
-            // Frame 0 without a frame of its own (a stub or lazy entry, or the
-            // first byte of a function whose prologue has not run): its caller's
-            // return address is the word at sp, and fp is still the caller's.
+            // A stub, or a function at its first instruction, has no frame record yet:
+            // the frame pointer is still the caller's, so the walk below would leave
+            // the caller out. On x86-64 the word at sp is the return address into it.
+            // The same word is read on arm64, where a call leaves the address in the
+            // link register instead.
             const bool noFrame = (jit0 && ((jit0->flags & kJitCodeNoFrame) || pc == jit0->start)) ||
                                  (!jit0 && export0 && pc == export0->addr);
             if (noFrame && readable(sp, floor, hi, 1)) {
@@ -599,8 +697,8 @@ void crashHandler(int sig, siginfo_t *si, void *ucv) {
                     break;
                 const uintptr_t next = reinterpret_cast<const uintptr_t *>(fp)[0];
                 const uintptr_t ret = reinterpret_cast<const uintptr_t *>(fp)[1];
-                // No code lives in the first 64 KiB: the word is not a return address, so the
-                // register was not a frame pointer (C++ code built without frame pointers).
+                // Not a return address, so there is no usable frame record at `fp`. Code compiled
+                // without frame pointers can cause this.
                 if (ret < kLowestCode)
                     break;
                 frameLine(frame++, ret, ret - 1);
@@ -611,7 +709,7 @@ void crashHandler(int sig, siginfo_t *si, void *ucv) {
         }
     }
 
-    // 7b. Compile threads parked by sub-plan 06 after an LLVM fatal error.
+    // The number shown is the index of the slot, not the engine's number of the thread.
     for (int i = kFirstCompileSlot; i < kMaxStackSlots; ++i) {
         const StackSlot &s = gStacks[i];
         if (!s.parked.load(std::memory_order_acquire))
@@ -633,8 +731,6 @@ void crashHandler(int sig, siginfo_t *si, void *ucv) {
         l.str("\n");
         l.flush();
     }
-    // 8. End by this signal: the previous action (02's statistics handler, or
-    //    the default) gets it as soon as this returns.
     gReportDone.store(true, std::memory_order_release);
     endBy(sig);
     errno = savedErrno;
@@ -685,7 +781,7 @@ void prepareCrashReporterThread(CrashThreadKind kind) {
             }
         }
         if (slot < 0)
-            return;   // unregistered: frame 0 only
+            return;
     }
     StackSlot &s = gStacks[slot];
     void *alt = ::mmap(nullptr, kAltStackBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
@@ -753,7 +849,7 @@ void noteCrashReporterParked(const char *reason) {
 
 } // namespace eco::run
 
-#else // _WIN32: no crash reporter (D11 item 4).
+#else // _WIN32: there is no crash reporter, so these definitions do nothing.
 
 namespace eco::run {
 void installCrashReporter(const char *) {}

@@ -1,45 +1,32 @@
 //===- EcoGCPrepare.cpp - GC preparation pass -----------------------------===//
 //
-// The lowering of eco allocations to the LLVM dialect can allocate several adjacent objects with
-// one request, but it does not choose which objects to combine. This module pass chooses, and
-// marks its choice in attributes the lowering reads. It also removes the purity attribute from
-// calls, so that no later pass treats a call as pure.
+// The lowering to the LLVM dialect can make several adjacent objects with one request to the runtime, but it does not
+// choose which. This pass chooses, and records its choice in attributes. It also ends the part of the pipeline in
+// which a call may be treated as pure. `createEcoGCPreparePass` in Passes.h gives the contract; this comment is about
+// how the groups are formed.
 //
-// An allocation group is a run of allocations in one block that the lowering allocates together:
-// one region for their combined size, then each member initialised in place. Every op
-// `isMayAllocOp` names (the eco ops that allocate a heap object directly) is put in exactly one
-// group, often a group of one. The first member, the leader, gets
-// `eco.gc_group_size`, the number of members as an i64, and every later member gets
-// `eco.gc_group_member`. A group of more than one is a run of fixed-size allocations with nothing
-// else between them, and it ends before:
+// An allocation group is a run of allocations that the lowering may make together: it requests one region of their
+// combined size and then initialises each object in place. The ops of a group are its members, and the first of them is
+// its leader. An allocation that this pass handles and that is made by itself is a group of one; `isMayAllocOp` says
+// which it handles.
 //
-// - any other op, including calls and partial-application ops, which may allocate but are not
-//   grouped;
-// - an allocation whose size is not fixed, which becomes a group of its own;
-// - a member that would bring the group's total to `GroupLargeObjectThreshold` or more;
-// - a member that takes the result of an earlier member as an operand. The lowering initialises the
-//   members in blocks that come before the one where their results are defined, so such a use would
-//   not be dominated by its definition.
+// `processBlock` forms the groups of a block in two steps:
 //
-// A group whose members all have an inline lowering, which allocates with a bump of the nursery
-// pointer and calls the runtime only when the nursery is full, is then split back into groups of
-// one, because the group lowering makes one call for the region and another for each member.
-// `splitInlineGroupsEnabled` says when.
+// 1. It extends the current group with each allocation that directly follows, for as long as it can. Some allocations,
+//    such as an `eco.box`, may not share a group. A group of two or more must stay below `GroupLargeObjectThreshold`,
+//    and no member may use the result of another. The last rule comes from the shape of the lowered code, where the
+//    members are initialised in blocks that come before the one that defines their results, so such a use would not be
+//    dominated by its definition.
+// 2. By default it splits a group back into groups of one if every member could be allocated inline, because a group is
+//    lowered to runtime calls that the inline form does not need. `splitInlineGroupsEnabled` gives the conditions.
 //
-// Each member's size here must agree byte for byte with the size the lowering computes
-// (`computeAllocSize` in EcoToLLVMHeap.cpp); the two are separate copies.
+// A marked group is not always lowered as one: `lowerAllocGroups` in EcoToLLVMInternal.h says which groups it leaves
+// alone or cuts short. That lowering computes the members' sizes with a function of its own, `computeAllocSize` in
+// EcoToLLVMHeap.cpp, and those are the sizes that place the objects. `getFixedAllocSizeForGrouping` here must give the
+// same sizes, or groups are cut in the wrong places.
 //
-// The second job is `eco.cse_safe`, the attribute that marks an `eco.call` as safe to merge with
-// an identical call or to erase when unused. The pass removes it from every `eco.call` in the functions it
-// processes (see `EcoGCPreparePass`), after which `eco::CallOp`'s reported effects are the
-// conservative ones for every later pass.
-//
-// The pass computes no GC roots. Roots, statepoints and stack maps come later, from LLVM's
-// RewriteStatepointsForGC.
-//
-// With `ECO_GCPREPARE_CENSUS` set, the pass also counts, without changing anything, how many
-// allocations could join an earlier group if they were moved up past the ops between, and prints
-// the counts to stderr.
+// Much of the file is the merge census, a measurement that changes no IR. It counts the allocations that could join an
+// earlier run of allocations if they were moved up past the ops in between.
 //
 //===----------------------------------------------------------------------===//
 
@@ -65,8 +52,10 @@ using namespace mlir;
 
 namespace {
 
-// Returns whether `op` is one of the eco ops that allocate a heap object, and so belongs in an
-// allocation group.
+/// Returns whether `op` is an allocation that this pass puts in a group, if only in a group of one.
+///
+/// Not every op that allocates is one: `eco.papCreate`, `eco.papExtend`, `eco.papCreateGroup`, `eco.make.closure` and
+/// `eco.to_heap`, among others, are not. An `eco.box` is, whatever its operand, although a Bool needs no object.
 static bool isMayAllocOp(Operation *op) {
     return isa<eco::AllocateStringOp>(op) ||
            isa<eco::AllocateClosureOp>(op) ||
@@ -79,13 +68,15 @@ static bool isMayAllocOp(Operation *op) {
            isa<eco::AllocateOp>(op);
 }
 
-// Returns whether `op` allocates an object whose size `getFixedAllocSizeForGrouping` knows, which
-// is what a group of more than one requires: a string allocation, a list cell, a tuple, a record or
-// a custom value. Closure allocations, `eco.allocate` and every box are not: a box of an Int, Float or
-// Char is always made by a runtime call, never in a group (REP_BOX_002), so that the box check sees it.
+/// Returns whether `op` may share a group with other allocations: whether it is an `eco.allocate_string`, or an
+/// `eco.construct.*` op that makes a list cell, a tuple, a record, or a custom value without a hash slot.
+///
+/// An `eco.box` may not, although its size is known. The lowering makes a box of an Int, Float or Char only by a call
+/// of a runtime function, and it has no way to initialise one in a region.
 static bool hasFixedAllocSize(Operation *op) {
     if (isa<eco::BoxOp>(op)) return false;
-    // A hash-slotted custom (HEAP_090) is allocated alone: the group initializers do not write its flag.
+    // A custom with a hash slot, a word after its fields that caches its hash, is allocated alone: the lowering of
+    // groups neither counts that word nor sets the header flag that announces it.
     if (auto customOp = dyn_cast<eco::CustomConstructOp>(op))
         return !customOp.getHashSlot();
     return isa<eco::AllocateStringOp>(op) ||
@@ -95,11 +86,12 @@ static bool hasFixedAllocSize(Operation *op) {
            isa<eco::RecordConstructOp>(op);
 }
 
-// Returns the size in bytes, a multiple of 8, of the object `op` allocates, or 0 when `op` is not
-// one `hasFixedAllocSize` accepts.
-//
-// The values must agree with `computeAllocSize` in EcoToLLVMHeap.cpp, which the group lowering
-// uses to size the region.
+/// Returns the size in bytes, a multiple of 8, of the object that `op` allocates as a member of a group. `op` should be
+/// one that `hasFixedAllocSize` accepts. For a custom with a hash slot the result leaves out the slot, and for any
+/// other op it is 0.
+///
+/// For the ops that `hasFixedAllocSize` accepts, the result must equal that of `computeAllocSize` in EcoToLLVMHeap.cpp,
+/// from which the lowering takes the size of the region and the place of each member in it.
 static int64_t getFixedAllocSizeForGrouping(Operation *op) {
     if (auto allocStr = dyn_cast<eco::AllocateStringOp>(op))
         return static_cast<int64_t>(eco::detail::layout::utf16StringByteSize(allocStr.getLength()));
@@ -114,19 +106,17 @@ static int64_t getFixedAllocSizeForGrouping(Operation *op) {
     return 0;
 }
 
-// The combined size in bytes that an allocation group must stay below. A member that would bring
-// the total to this or more starts a new group instead.
-//
-// This is not the runtime's default large-object threshold, `LARGE_OBJECT_THRESHOLD`, which is
-// 8 KiB. EcoToLLVMHeap.cpp and Heap.hpp assert that the widest record and custom are smaller than
-// 32 KiB, each with its own copy of the number.
-static constexpr int64_t GroupLargeObjectThreshold = 32 * 1024; // 32 KiB
+/// The size in bytes that a group of two or more must stay below. An allocation that would bring the group to this size
+/// or more starts a new group. A group of one may be larger, as a long String is.
+///
+/// Despite the name, this is not the runtime's large-object threshold, which is 8 KiB by default. EcoToLLVMHeap.cpp and
+/// Heap.hpp assert that the widest record and custom are smaller than this, each with its own copy of the number.
+static constexpr int64_t GroupLargeObjectThreshold = 32 * 1024;
 
-// Returns whether `op` is a terminator, a partial-application op (`eco.papCreate`,
-// `eco.papExtend`) or a call.
-//
-// Grouping does not depend on the answer: `processBlock` ends a group at every op that
-// `isMayAllocOp` rejects, and these ops are among them.
+/// Returns whether `op` is a terminator, `eco.papCreate`, `eco.papExtend`, `eco.call` or `func.call`.
+///
+/// The answer has no effect on the groups: `processBlock` ends a group at every op that `isMayAllocOp` rejects, and
+/// these are among them.
 static bool isGroupBarrier(Operation *op) {
     if (op->hasTrait<OpTrait::IsTerminator>())
         return true;
@@ -141,25 +131,23 @@ static bool isGroupBarrier(Operation *op) {
 
 //===----------------------------------------------------------------------===//
 // The merge census
-//
-// Counts how many allocations could join an earlier run of allocations if they were moved up past
-// the ops that separate them. It only counts and changes no IR.
 //===----------------------------------------------------------------------===//
 
-// Returns whether the merge census is on, which it is when `ECO_GCPREPARE_CENSUS` is set to any
-// value. The environment is read once.
+/// Returns whether the merge census is on, which it is when `ECO_GCPREPARE_CENSUS` is set to any value, even `0`. The
+/// environment is read once per process.
 static bool censusEnabled() {
     static const bool on = ::getenv("ECO_GCPREPARE_CENSUS") != nullptr;
     return on;
 }
 
-// Returns whether a group whose members all have an inline lowering is split into groups of one.
-// True unless `ECO_GCPREPARE_SPLIT_INLINE_GROUPS` is exactly `0`. The environment is read once.
-//
-// The split is made because a group lowers to a call of `eco_gc_alloc_region_fast` and one
-// `eco_init_*_at` call per member, while each of the same ops lowered alone is allocated inline,
-// with a runtime call only on the nursery-full path, and stored directly. `processBlock` splits
-// only when `eco::detail::inlineAllocEnabled()` is also true, since otherwise there is no inline lowering.
+/// Returns whether a group whose members could all be allocated inline is to be split into groups of one. True unless
+/// `ECO_GCPREPARE_SPLIT_INLINE_GROUPS` is exactly `0`. The environment is read once per process.
+///
+/// A group is lowered to a call for the region, `eco_gc_alloc_region_fast`, followed by `eco_gc_alloc_region_slow` if
+/// that returns null, a call of an `eco_init_*_at` function for each member, and a call to store each field of a record
+/// or custom. An op allocated inline takes its memory by advancing the nursery's allocation pointer, stores its fields
+/// directly, and calls the runtime for memory only when that fails. The split is therefore made only if
+/// `eco::detail::inlineAllocEnabled()` is true as well, which `processBlock` tests.
 static bool splitInlineGroupsEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_GCPREPARE_SPLIT_INLINE_GROUPS");
@@ -168,13 +156,11 @@ static bool splitInlineGroupsEnabled() {
     return on;
 }
 
-// Returns whether `op`, lowered on its own, is allocated inline: a box of an i64, f64 or i16, a
-// list cell, a tuple, or a record or custom of at most 4096 bytes. This must agree with the
-// patterns in EcoToLLVMHeap.cpp that lower each of these ops outside a group.
-//
-// A string allocation can be in a group but is never allocated inline, so it returns false, and
-// a group containing one is kept: splitting it would replace one region call with an allocation
-// call per object. Any op not listed also returns false.
+/// Returns whether `op`, a member of a group of two or more, would be allocated inline if it were lowered by itself
+/// while `eco::detail::inlineAllocEnabled()` is true. That holds for a list cell, a tuple, and a record or custom of at
+/// most 4096 bytes. It does not hold for an `eco.allocate_string`, which is lowered to a call of a runtime function.
+///
+/// The answer must agree with the patterns in EcoToLLVMHeap.cpp that lower these ops outside a group.
 static bool hasInlineSingletonLowering(Operation *op) {
     if (isa<eco::ListConstructOp>(op) || isa<eco::Tuple2ConstructOp>(op) ||
         isa<eco::Tuple3ConstructOp>(op))
@@ -185,21 +171,25 @@ static bool hasInlineSingletonLowering(Operation *op) {
 }
 
 namespace {
-/**
- * The merge census's counts, accumulated over every run of the pass in the process.
- *
- * A run is a sequence of adjacent groupable allocations, cut at the size limit but not at
- * member-result uses, so it may span several groups; `runs2plus` and `runObjects` count the runs
- * of two or more and their members. A window is the non-empty
- * sequence of ops between the last allocation of a run and the next groupable allocation, and
- * `windows` counts them, split into `winNoCall`, `winLeafOnly` (calls, all gc-leaf) and
- * `winHardBarrier`. `winHardBarrier` stays 0, because a hard barrier ends the run before a window
- * containing it is classified. A window with no hard barrier is counted once more: `blockedDeps` when the
- * next allocation uses a result from the window or the run, `blockedSize` when it would bring the
- * run to `GroupLargeObjectThreshold` or more, otherwise `mergeableLeaf` or `mergeableFree`.
- * `splitGroups`/`splitObjects` and `keptGroups`/`keptObjects` count the groups of two or more
- * that were split into groups of one or kept, and their members, while the split is on.
- */
+/// The counts of the merge census, added up over every run of the pass in the process.
+///
+/// The census has its own notion of a run: allocations that `hasFixedAllocSize` accepts, with no other op between them
+/// and, if there are two or more, a total size below `GroupLargeObjectThreshold`. Unlike a group, a run may hold a
+/// member that uses another member's result, so one run can cover several groups. `groupableAllocs` counts the
+/// allocations, and `runs2plus` and `runObjects` count the runs of two or more and their members.
+///
+/// A window is the ops between the end of a run and the next such allocation in the block, if there are any and none of
+/// them satisfies `isHardMotionBarrier`. `windows` counts them. `winLeafOnly` counts those with a call, which can only
+/// be a call marked `eco.callee_gc_leaf`, and `winNoCall` those without. `winHardBarrier` stays 0, because a hard
+/// barrier ends the run and no window is counted. Each window is counted once more by what would happen to the
+/// allocation after it if it were moved up to the run:
+///
+/// - `blockedDeps`: it uses a result of the window or of the run.
+/// - `blockedSize`: it does not, but it would bring the run to `GroupLargeObjectThreshold` or more.
+/// - `mergeableLeaf`, `mergeableFree`: it could join. The window contains a call, or does not.
+///
+/// The last four members count groups of two or more, not runs: those split into groups of one and those kept, with
+/// their members. They count only while both splitting and inline allocation are on.
 struct MergeCensus {
     uint64_t blocks = 0, groupableAllocs = 0, runs2plus = 0, runObjects = 0;
     uint64_t windows = 0, winNoCall = 0, winLeafOnly = 0, winHardBarrier = 0;
@@ -209,20 +199,21 @@ struct MergeCensus {
 };
 } // namespace
 
-// The census counts since the process started; the pass never resets them, so each run prints
-// cumulative totals. It has no lock, and is written only when the census
-// is on, in which case `runOnOperation` processes the functions on one thread.
+/// The census counts since the process started. The pass never resets them, so each run of it prints cumulative totals.
+///
+/// They have no lock. With the census on, `runOnOperation` handles all functions on one thread, and no other thread may
+/// run the pass at the same time.
 static MergeCensus gCensus;
 
-// Returns whether `op` is one that a later allocation could not be moved above to join an earlier
-// run: a terminator, an op with regions, a partial-application op (`eco.papCreate`,
-// `eco.papExtend`, `eco.papCreateGroup`), a `func.call`, or an `eco.call` without
-// `eco.callee_gc_leaf`. An `eco.call` with that attribute calls a function that cannot collect,
-// so it is not a barrier.
+/// Returns whether the census takes `op` as one that no allocation could be moved above: a terminator, an op with
+/// regions, `eco.papCreate`, `eco.papExtend`, `eco.papCreateGroup`, a `func.call`, or an `eco.call` without
+/// `eco.callee_gc_leaf`, the attribute that says that the callee cannot run a collection.
+///
+/// Other ops that may run a collection, such as `eco.box`, are not in the list.
 static bool isHardMotionBarrier(Operation *op) {
     if (op->hasTrait<OpTrait::IsTerminator>())
         return true;
-    // An op's regions may hold anything, so nothing is moved across it.
+    // An op's regions may hold anything, so the census takes every op with regions as a barrier.
     if (op->getNumRegions() > 0)
         return true;
     if (isa<eco::PapCreateOp>(op) || isa<eco::PapExtendOp>(op) ||
@@ -241,8 +232,7 @@ static bool isHardMotionBarrier(Operation *op) {
     return false;
 }
 
-// Returns whether `op` is an `eco.call` or a `func.call`. The census uses it to tell a window with
-// no call from one whose calls are all gc-leaf.
+/// Returns whether `op` is an `eco.call` or a `func.call`.
 static bool isAnyCall(Operation *op) {
     return isa<eco::CallOp>(op) || isa<func::CallOp>(op);
 }
@@ -251,10 +241,8 @@ static bool isAnyCall(Operation *op) {
 // EcoGCPreparePass
 //===----------------------------------------------------------------------===//
 
-/**
- * The pass that forms and marks allocation groups and removes `eco.cse_safe`, as the file comment
- * describes, in every function defined at the top level of a module.
- */
+/// The pass behind `eco::createEcoGCPreparePass`. It handles each `func.func` with a body that is directly in the
+/// module.
 struct EcoGCPreparePass
     : public PassWrapper<EcoGCPreparePass, OperationPass<ModuleOp>> {
 
@@ -265,12 +253,12 @@ struct EcoGCPreparePass
         return "Group adjacent allocations and strip call purity attributes";
     }
 
+    /// Prints the census totals to stderr at the end, if the census is on.
     void runOnOperation() override {
         ModuleOp module = getOperation();
 
-        // Each function's work writes only attributes of that function's own ops, so functions
-        // run in parallel. The census writes the unlocked gCensus, so with it on they run on one
-        // thread.
+        // Handling a function changes only the attributes of its own ops, so functions can be handled in parallel. The
+        // census also writes gCensus, which has no lock, so with it on they are handled on one thread.
         SmallVector<func::FuncOp> funcs;
         for (func::FuncOp f : module.getOps<func::FuncOp>())
             if (!f.isExternal())
@@ -307,8 +295,8 @@ struct EcoGCPreparePass
     }
 
 private:
-    // Processes every block of `func`, including the blocks nested in the regions of its ops.
-    // Does nothing for a declaration.
+    /// Calls `processBlock` for every block of `func`, including those nested in the regions of its ops. Does nothing
+    /// for a declaration.
     void processFunction(func::FuncOp func) {
         if (func.isExternal()) return;
 
@@ -320,22 +308,19 @@ private:
         });
     }
 
-    // Adds the merge census counts for `block` to `gCensus`, as `MergeCensus` defines them. Changes
-    // no IR; `apply` is ignored.
-    //
-    // Runs are cut at the size threshold, at a hard motion barrier, and at any other op between
-    // allocations (the allocation after it is counted as starting a new run), but not, unlike
-    // groups, where one member uses another's result.
+    /// Adds the counts for the runs and windows of `block` to `gCensus`, as `MergeCensus` defines them. `apply` is
+    /// ignored.
     void scanBlockForMerges(Block &block, bool apply) {
         (void)apply;
         ++gCensus.blocks;
 
-        Operation *prevAlloc = nullptr;         // tail of the current run
-        int64_t runSize = 0;                    // bytes already in the run
-        unsigned runMembers = 0;                // members in the current run
+        Operation *prevAlloc = nullptr;         // last member of the current run
+        int64_t runSize = 0;
+        unsigned runMembers = 0;
         SmallVector<Operation *, 8> window;     // ops since prevAlloc
         llvm::SmallPtrSet<Operation *, 8> runSet;
 
+        // Counts the current run if it has two or more members, and empties it.
         auto closeRun = [&]() {
             if (runMembers >= 2) {
                 ++gCensus.runs2plus;
@@ -381,10 +366,7 @@ private:
                         ++gCensus.winNoCall;
 
                     if (!hardBarrier) {
-                        // Would hoisting be legal and useful? The candidate may
-                        // not consume anything defined inside the window or by
-                        // a member of the run it would join, and the merged run
-                        // must stay under `GroupLargeObjectThreshold`.
+                        // Only direct operands are looked at. An allocation has no regions that could use a result.
                         bool dep = false;
                         llvm::SmallPtrSet<Operation *, 8> windowSet(window.begin(),
                                                                     window.end());
@@ -407,8 +389,7 @@ private:
                     }
                 }
 
-                // The census counts the candidate as starting a new run, whether or not it could
-                // have joined the last one.
+                // Nothing is moved, so this allocation starts a new run even if it could have joined the last one.
                 closeRun();
                 runMembers = 1;
                 runSize = opSize;
@@ -420,7 +401,6 @@ private:
 
             if (prevAlloc)
                 window.push_back(&op);
-            // A hard barrier ends the run outright: nothing after it can join.
             if (isHardMotionBarrier(&op)) {
                 closeRun();
                 prevAlloc = nullptr;
@@ -430,9 +410,9 @@ private:
         closeRun();
     }
 
-    // Forms the allocation groups of `block` and marks them, then removes `eco.cse_safe` from each
-    // `eco.call` directly in `block`. The blocks nested in its ops' regions are left to their own
-    // call.
+    /// Forms the allocation groups of `block` and marks them, then removes `eco.cse_safe` from each `eco.call` directly
+    /// in `block`. Ops in blocks nested in `block` are not touched. With the census on, it also adds the block's counts
+    /// to `gCensus`.
     void processBlock(Block &block) {
         if (censusEnabled())
             scanBlockForMerges(block, /*apply=*/false);
@@ -442,9 +422,7 @@ private:
         llvm::SmallPtrSet<Operation *, 8> currentGroupSet;
         int64_t runningSize = 0;
 
-        // Returns whether `op` uses a result of a member of currentGroup. The group lowering
-        // initialises members in blocks that precede the one where their results are defined, so
-        // such a use would not be dominated by its definition.
+        // Returns whether `op` has the result of a member of currentGroup as an operand.
         auto consumesGroupMemberResult = [&](Operation *op) {
             if (currentGroup.empty()) return false;
             for (Value v : op->getOperands()) {
@@ -455,8 +433,7 @@ private:
             return false;
         };
 
-        // Ends the current group, if it has members, and resets currentGroupSet and runningSize
-        // with it, so that they always describe currentGroup.
+        // Ends the current group, if it has members. currentGroupSet and runningSize always describe currentGroup.
         auto flushGroup = [&]() {
             if (currentGroup.empty()) return;
             groups.push_back(std::move(currentGroup));
@@ -484,15 +461,13 @@ private:
             } else {
                 flushGroup();
                 if (isGroupBarrier(&op)) {
-                    // Nothing to do: flushGroup above has already ended the group at every op isMayAllocOp
-                    // rejects.
+                    // Nothing to do: flushGroup has already ended the group.
                 }
             }
         }
         flushGroup();
 
-        // Split each group whose members all have an inline lowering into groups of one. A group
-        // with any other member is kept whole.
+        // A group with a member that would not be allocated inline is kept whole.
         if (splitInlineGroupsEnabled() && eco::detail::inlineAllocEnabled()) {
             SmallVector<SmallVector<Operation *, 4>> rebuilt;
             rebuilt.reserve(groups.size());
@@ -540,8 +515,7 @@ private:
             }
         }
 
-        // Without eco.cse_safe, CallOp::getEffects reports the conservative effects to every later
-        // pass.
+        // Without the attribute, CallOp::getEffects reports a read and a write for the call.
         for (auto &op : block) {
             if (isa<eco::CallOp>(&op))
                 op.removeAttr(eco::kCseSafeAttrName);
@@ -555,7 +529,6 @@ private:
 // Pass Creation
 //===----------------------------------------------------------------------===//
 
-// The contract is on the declaration in Passes.h.
 std::unique_ptr<Pass> eco::createEcoGCPreparePass() {
     return std::make_unique<EcoGCPreparePass>();
 }

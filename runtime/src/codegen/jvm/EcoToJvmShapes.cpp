@@ -1,7 +1,5 @@
 //===- EcoToJvmShapes.cpp - per-layout shape classes ---------------------------===//
 //
-// See EcoToJvmShapes.h and design_docs/jvm-backend/values-and-shapes.md §2.4.
-//
 //===----------------------------------------------------------------------===//
 
 #include "EcoToJvmShapes.h"
@@ -15,10 +13,15 @@ namespace eco::jvm::shapes {
 
 namespace {
 
+/// The internal name of the superclass of the generated record classes.
 constexpr const char *RecordBase = "eco/runtime/Record";
+/// The internal name of the superclass of the generated constructor classes, apart from slotted ones. It holds the tag.
 constexpr const char *CustomBase = "eco/runtime/Custom";
+/// The internal name of the class of a boxed Char.
 constexpr const char *ElmCharC = "eco/runtime/ElmChar";
 
+/// Returns `letters` with each run of two or more equal letters replaced by the letter and the length of the run, so
+/// that `JJDO` gives `J2DO`.
 std::string rle(const std::string &letters) {
     std::string out;
     for (size_t i = 0; i < letters.size();) {
@@ -35,15 +38,15 @@ std::string rle(const std::string &letters) {
     return out;
 }
 
-// Pushes `IndexOutOfBoundsException(i)` built from the int parameter `index` and throws it.
+/// Emits code that throws an `IndexOutOfBoundsException` for the index in the int local `index`.
 void throwIndex(MethodBuilder &cb, Local index) {
     cb.load(index);
     cb.newInit("java/lang/IndexOutOfBoundsException", "(I)V");
     cb.athrow();
 }
 
-// Boxes the slot value on the stack (letter `l`) as the runtime boxes it: Long.valueOf,
-// Double.valueOf, ElmChar.of.
+/// Emits code that replaces the value on top of the stack, read from a slot with letter `l`, by its box: a `Long`, a
+/// `Double` or an `ElmChar`. For `O` it emits nothing, because the value is an object already.
 void boxSlot(MethodBuilder &cb, char l) {
     switch (l) {
     case 'J':
@@ -60,7 +63,8 @@ void boxSlot(MethodBuilder &cb, char l) {
     }
 }
 
-// Unboxes the Object on the stack to slot letter `l` (values-and-shapes.md §2.4 `create`).
+/// Emits code that replaces the object on top of the stack by the value to store in a slot with letter `l`. The code
+/// throws `ClassCastException` if the object is a box of another kind. For `O` it emits nothing.
 void unboxSlot(MethodBuilder &cb, char l) {
     switch (l) {
     case 'J':
@@ -80,6 +84,8 @@ void unboxSlot(MethodBuilder &cb, char l) {
     }
 }
 
+/// Returns the descriptor of the constructor of a class with the slots `letters`. Unless `record` is true, the tag
+/// comes before the slots.
 std::string ctorDesc(bool record, const std::string &letters) {
     std::string d = record ? "(" : "(I";
     for (char l : letters) {
@@ -88,7 +94,8 @@ std::string ctorDesc(bool record, const std::string &letters) {
     return d + ")V";
 }
 
-// Ends a method and adds it to the class; returns "" or an error.
+/// Finishes the method `cb` and adds it to the class `cw`. Returns an empty string, or a message that starts with
+/// `what` if either step fails.
 std::string addMethod(ClassBuilder &cw, MethodBuilder &cb, const std::string &what) {
     Result<MethodInfo> m = cb.finish();
     if (!m) {
@@ -223,10 +230,20 @@ std::vector<std::string> collectLayoutKeys(mlir::ModuleOp module) {
             keys.insert(layoutKey(record, letters));
         }
     };
-    // The layouts the module's eco.type_table names (lowering.md §5): a kernel that builds values
-    // from the table (flags, ports: a Dict's RBNode of an Int value is C:OOJOO) finds their classes even
-    // when no code of the program constructs or projects them. A field's letter is its type's: the
-    // Primitive Int, Float or Char J, D, C; anything else O (Bool included), as the kernels decode them.
+    // The type table is made of rows of numbers:
+    //
+    //   types    [type id, type kind, ...], where the rest depends on the kind. For a record (3) it is the first field
+    //            and the number of fields. For a custom type (4), an erased wrapper (7) and a tagged union (9) it is
+    //            the first constructor and the number of constructors. For a primitive (0) it says which one.
+    //   ctors    [constructor id, name, first field, number of fields]
+    //   fields   [name, type id]
+    //
+    // A name is an index into the table's strings, which are not read here. The first field and the first constructor
+    // are positions of rows in `fields` and `ctors`, and a type id is used as the position of a row in `types`.
+    //
+    // A number that is missing is read as 0. A constructor's number of fields is used as it stands. Bit 31, with which
+    // the table marks a bare constructor of a tagged union, is not masked, so `fieldLetters` would build a string of
+    // more than 2^31 letters for one.
     for (mlir::Operation &top : module.getBody()->getOperations()) {
         if (top.getName().getStringRef() != "eco.type_table") {
             continue;
@@ -255,7 +272,7 @@ std::vector<std::string> collectLayoutKeys(mlir::ModuleOp module) {
             }
             const std::vector<int64_t> &t = types[id];
             if (t.size() < 3) {
-                return 'J'; // Read as Primitive Int (lowering.md §5).
+                return 'J'; // The runtime's reader of the table takes so short a row for the type Int.
             }
             if (t[1] != 0) {
                 return 'O';
@@ -316,9 +333,8 @@ std::string emitShapeClass(ModuleBuilder &builder, const std::string &key, bool 
         }
     }
     std::string desc = ctorDesc(record, letters);
-    size_t first = record ? 0 : 1; // The first slot parameter.
+    size_t first = record ? 0 : 1; // The parameter that is slot 0. A constructor's tag comes before it.
 
-    // <init>(slots) / <init>(tag, slots).
     {
         std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Public, "<init>", desc);
         MethodBuilder &cb = *cb_owner;
@@ -338,7 +354,6 @@ std::string emitShapeClass(ModuleBuilder &builder, const std::string &key, bool 
             return e;
         }
     }
-    // static create([Object) / create(I, [Object): unbox each slot, call the constructor.
     {
         std::unique_ptr<MethodBuilder> cb_owner =
             cw.method(Acc::Public | Acc::Static, "create",
@@ -360,7 +375,6 @@ std::string emitShapeClass(ModuleBuilder &builder, const std::string &key, bool 
             return e;
         }
     }
-    // arity()I.
     {
         std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Public, "arity", "()I");
         MethodBuilder &cb = *cb_owner;
@@ -370,7 +384,6 @@ std::string emitShapeClass(ModuleBuilder &builder, const std::string &key, bool 
             return e;
         }
     }
-    // kind(I)I: one case label per distinct kind.
     {
         std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Public, "kind", "(I)I");
         MethodBuilder &cb = *cb_owner;
@@ -400,7 +413,6 @@ std::string emitShapeClass(ModuleBuilder &builder, const std::string &key, bool 
             return e;
         }
     }
-    // get(I)Object: the slot, boxed when typed.
     {
         std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Public, "get", "(I)Ljava/lang/Object;");
         MethodBuilder &cb = *cb_owner;
@@ -424,7 +436,7 @@ std::string emitShapeClass(ModuleBuilder &builder, const std::string &key, bool 
             return e;
         }
     }
-    // getLong/getDouble/getChar over the slots of their kind; otherwise the base's (which throws).
+    // A getter that reads slots of one kind without boxing.
     struct Typed {
         char letter;
         const char *name;
@@ -484,6 +496,7 @@ std::vector<std::string> collectSlottedLayouts(mlir::ModuleOp module) {
 }
 
 std::string emitSlottedClass(ModuleBuilder &builder, const std::string &letters) {
+    // The interface through which the runtime reads and fills the hash slot.
     constexpr const char *HashSlotI = "eco/runtime/HashSlot";
     std::string cls = slottedClass(letters);
     std::string base = shapeClass(false, letters);
@@ -496,12 +509,12 @@ std::string emitSlottedClass(ModuleBuilder &builder, const std::string &letters)
         return "class " + cls + ": " + s.error().message;
     }
     std::string desc = ctorDesc(false, letters);
-    // <init>(tag, slots): the layout class's constructor; the slot starts at 0.
+    // The constructor stores nothing in `hashSlot`, because the JVM sets a new object's fields to 0.
     {
         std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Public, "<init>", desc);
         MethodBuilder &cb = *cb_owner;
         cb.load(cb.self());
-        for (size_t i = 0; i <= letters.size(); ++i) {
+        for (size_t i = 0; i <= letters.size(); ++i) { // One more than the slots, for the tag.
             cb.load(cb.param(i));
         }
         cb.superInit(base, desc);
@@ -511,7 +524,6 @@ std::string emitSlottedClass(ModuleBuilder &builder, const std::string &letters)
             return e;
         }
     }
-    // getHashSlot()I and setHashSlot(I)V (eco.runtime.HashSlot).
     {
         std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Public, "getHashSlot", "()I");
         MethodBuilder &cb = *cb_owner;

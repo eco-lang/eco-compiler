@@ -646,3 +646,10 @@ region treat it through their existing default arms (the only code changes are o
 is written once, before publication, and never again (HEAP_099), so it adds no mutator write to race with. No
 atomic step, lock, shared location of a modelled protocol or memory order is added, removed or reordered.
 **Verdict: no model change needed.**
+
+## 2026-12-24: comments rewritten — file MinorWork.hpp `ac152b04081d`
+
+Change: only comments in `runtime/src/allocator/MinorWork.hpp` changed. With comments removed, the file is
+identical to the version pinned before, checked by script. The whole file is pinned byte for byte, so its
+hash changes. No atomic step, lock, shared location or memory order is added, removed or reordered.
+**Verdict: no model change needed.**

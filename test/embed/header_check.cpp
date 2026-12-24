@@ -1,8 +1,26 @@
-// Compiles <eco/eco_embed.hpp> alone, as C++20 with warnings as errors, to show it is self-contained and that
-// its templates instantiate (plans/native-bytes-ports-2.md §4 step 9, plans/native-port-values.md). Built by the
-// embed-header-cxx target; never linked or run.
+// A host application includes `eco/eco_embed.hpp` in its own sources, under its own compiler flags. A header that needs
+// another one included first can break such a build, as can one that gives a warning where warnings are errors, and a
+// template can hide an error until something instantiates it. Compiling this file is the test for those faults: the
+// object is never linked, and nothing here runs.
+//
+// The `embed-header-cxx` target compiles it as C++20 with warnings as errors, and the `test` target depends on that.
+// The embedding header must stay the first and only include. The standard library names used below come through it.
+//
+// What compiling it establishes:
+// - The header compiles with nothing included before it, and without the warnings that the target turns on.
+// - The calls in `ecoHeaderCheckCxx` resolve to one overload each, and the templates they use instantiate:
+//   `Port::subscribe`; `Port::emit`, with a fill that returns a `std::size_t` and one that returns an optional;
+//   `Builder::record`; `Builder::field`, with an `int` and a string literal; and the forms of `Builder::putBytesLent`
+//   and `Builder::putStringLent` that take an owner.
+//
+// Among what is not tested: what any of these calls does; the templates `Builder::list`, `Builder::dict` and
+// `Builder::putBytesFill`; `Port::emit` with a fill that takes a `std::span<uint8_t>`; a program made of several
+// sources that include the header; and that the header needs no internal header of the runtime, because the target's
+// include path also holds directories of the runtime's sources.
 #include <eco/eco_embed.hpp>
 
+/// Uses the embedding API so that the compiler checks the calls and instantiates the templates among them. It is never
+/// called, and the calls are not a usage example: `lent`, for one, is given several values where a port takes one.
 int ecoHeaderCheckCxx() {
     const eco::Port out("frameOut");
     const eco::Port in("frameIn");

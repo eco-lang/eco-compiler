@@ -1,7 +1,14 @@
 //===- JarWriter.cpp - Deterministic stored jar writer ----------------------===//
 //
-// ZIP layout (APPNOTE 6.3.x, sections 4.3.7, 4.3.12, 4.3.16), STORED only. See
-// JarWriter.h.
+// A ZIP archive has three parts: each entry's local header followed by its
+// bytes, then the central directory, which describes every entry again and adds
+// the offset of its local header, then an end record that gives the directory's
+// place. All numbers are little-endian, and each header starts with a signature.
+//
+// The writer makes one pass over the entries and builds the first two parts side
+// by side. The reader starts from the end record, because that record gives the
+// place of the central directory, and searches for it backwards from the end of
+// the file. It goes from there to the central directory and on to the entries.
 //
 //===----------------------------------------------------------------------===//
 
@@ -18,12 +25,16 @@ namespace eco::jvm {
 
 namespace {
 
+/// The path of the manifest in a jar.
 constexpr const char *ManifestPath = "META-INF/MANIFEST.MF";
 
-// The fixed DOS timestamp of every entry: 1980-01-01 00:00:00.
+/// The time of day written for every entry, midnight, in the DOS format that ZIP uses.
 constexpr u16 DosTime = 0;
+/// The date written for every entry, 1 January 1980, in the DOS format: years since 1980 from bit 9, the month from
+/// bit 5, then the day. It is the earliest date the format can express.
 constexpr u16 DosDate = (0 << 9) | (1 << 5) | 1;
 
+/// Builds the table that lets `crc32` take a byte at a time: entry `i` is the effect of the byte `i` on the checksum.
 constexpr std::array<u32, 256> makeCrcTable() {
     std::array<u32, 256> t{};
     for (u32 i = 0; i < 256; i++) {
@@ -36,18 +47,24 @@ constexpr std::array<u32, 256> makeCrcTable() {
     return t;
 }
 
+/// The table that `crc32` uses to take in one byte at a time. The index is the byte XORed with the low byte of the
+/// checksum so far.
 constexpr std::array<u32, 256> CrcTable = makeCrcTable();
 
+/// Appends the low 16 bits of `v` to `b`, least significant byte first.
 void le2(std::vector<u8> &b, u32 v) {
     b.push_back(static_cast<u8>(v));
     b.push_back(static_cast<u8>(v >> 8));
 }
 
+/// Appends `v` to `b`, least significant byte first.
 void le4(std::vector<u8> &b, u32 v) {
     le2(b, v);
     le2(b, v >> 16);
 }
 
+/// Returns whether `p` can be the path of an entry: 1 to 65,535 bytes, which is what the 16-bit length field can hold,
+/// with no backslash and no segment that is empty, `.` or `..`.
 bool validPath(std::string_view p) {
     if (p.empty() || p.size() > 65535 || p.front() == '/' || p.find('\\') != std::string_view::npos) {
         return false;
@@ -67,6 +84,7 @@ bool validPath(std::string_view p) {
     return true;
 }
 
+/// Returns whether every byte of `s` is below 0x80.
 bool isAscii(std::string_view s) {
     for (char c : s) {
         if (static_cast<u8>(c) >= 0x80) {
@@ -115,6 +133,7 @@ Status JarWriter::addEntry(std::string_view path, std::vector<u8> data) {
     if (path == ManifestPath) {
         return Error{"jar: META-INF/MANIFEST.MF is written by the jar writer; set manifest attributes instead"};
     }
+    // One less than the 16-bit entry count can hold, because the manifest is an entry too.
     if (entries.size() >= 65534) {
         return Error{"jar: more than 65535 entries (ZIP64 is not supported)"};
     }
@@ -129,9 +148,8 @@ Status JarWriter::addClass(std::string_view internal_name, std::vector<u8> class
 }
 
 std::string JarWriter::manifest() const {
-    // Each line is at most 72 bytes; a longer one continues on lines that start with a space
-    // (JAR File Specification, "Name-Value pairs and Sections"). Splits never cut a UTF-8
-    // sequence.
+    // Ends `text` with CR LF, splitting it if it is too long. The limit of 72 bytes counts the space that starts a
+    // continuation line but not the line ending. A cut moves back to the first byte of a UTF-8 sequence.
     auto line = [](std::string text) {
         std::string out;
         size_t limit = 72;
@@ -166,10 +184,11 @@ Result<std::vector<u8>> JarWriter::build() const {
     }
 
     std::vector<u8> out;
-    std::vector<u8> central;
+    std::vector<u8> central; // Appended to `out` after the last entry.
     for (const auto &[path_ptr, data_ptr] : order) {
         const std::string &path = *path_ptr;
         const std::vector<u8> &data = *data_ptr;
+        // The limit is not 0xFFFFFFFF, because in a size or offset field that value announces ZIP64.
         if (data.size() > 0xFFFFFFFEu || out.size() > 0xFFFFFFFEu) {
             return Error{"jar: archive exceeds 4 GiB (ZIP64 is not supported)"};
         }
@@ -178,7 +197,7 @@ Result<std::vector<u8>> JarWriter::build() const {
         u32 local_offset = static_cast<u32>(out.size());
         u16 flags = isAscii(path) ? 0 : 0x0800; // Bit 11: the name is UTF-8.
 
-        le4(out, 0x04034b50);
+        le4(out, 0x04034b50); // Local header signature.
         le2(out, 10); // Version needed: 1.0 (stored).
         le2(out, flags);
         le2(out, 0); // Method: stored.
@@ -192,7 +211,7 @@ Result<std::vector<u8>> JarWriter::build() const {
         out.insert(out.end(), path.begin(), path.end());
         out.insert(out.end(), data.begin(), data.end());
 
-        le4(central, 0x02014b50);
+        le4(central, 0x02014b50); // Central directory header signature.
         le2(central, 20); // Version made by: MS-DOS, 2.0.
         le2(central, 10);
         le2(central, flags);
@@ -216,7 +235,7 @@ Result<std::vector<u8>> JarWriter::build() const {
     }
     u32 central_offset = static_cast<u32>(out.size());
     out.insert(out.end(), central.begin(), central.end());
-    le4(out, 0x06054b50);
+    le4(out, 0x06054b50); // End record signature.
     le2(out, 0); // This disk.
     le2(out, 0); // Disk with the central directory.
     le2(out, static_cast<u32>(order.size()));
@@ -229,8 +248,11 @@ Result<std::vector<u8>> JarWriter::build() const {
 
 namespace {
 
+/// Reads the 16-bit little-endian number at offset `at` of `b`. Both bytes must be inside `b`, which is not checked.
 u32 rd2(const std::vector<u8> &b, size_t at) { return static_cast<u32>(b[at]) | (static_cast<u32>(b[at + 1]) << 8); }
 
+/// Reads the 32-bit little-endian number at offset `at` of `b`. All four bytes must be inside `b`, which is not
+/// checked.
 u32 rd4(const std::vector<u8> &b, size_t at) { return rd2(b, at) | (rd2(b, at + 2) << 16); }
 
 } // namespace
@@ -248,7 +270,8 @@ Result<std::vector<JarEntry>> readStoredJar(const std::string &path) {
         }
     }
     auto bad = [&](const std::string &why) { return Error{path + ": " + why}; };
-    // End of central directory: 22 bytes plus a comment of at most 65535 bytes, at the end.
+    // The end record is 22 bytes and a comment of at most 65,535 bytes. The comment could contain the signature, so the
+    // record's comment length must also reach exactly to the end of the file.
     if (b.size() < 22) {
         return bad("not a jar (too short)");
     }
@@ -300,6 +323,7 @@ Result<std::vector<JarEntry>> readStoredJar(const std::string &path) {
         if (local + 30 > b.size() || rd4(b, local) != 0x04034b50) {
             return bad("malformed local header of " + name);
         }
+        // The lengths come from the local header, because its extra field may differ in length from the central one.
         size_t data = local + 30 + rd2(b, local + 26) + rd2(b, local + 28);
         if (data + usize > b.size()) {
             return bad("entry " + name + " is truncated");

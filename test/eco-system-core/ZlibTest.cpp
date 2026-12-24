@@ -1,15 +1,25 @@
-// zlib feeding unit tests of eco-system-core-test: the WebSocket Deflater
-// (system-kernel/src/eco-system/WebSocket/WsDeflate.cpp) and the Codec streams.
+// zlib takes the size of its input as a 32-bit number, so a caller that casts the size of a larger buffer to it loses
+// all but the size modulo 2^32, with no error. The compression code of eco/system avoids this by feeding its input to
+// zlib in slices, as ZlibFeed.hpp describes. A fault in how the slices after the first are fed would show only with an
+// input larger than one slice, which ordinary tests do not use. These tests are the "zlib" area of
+// `eco-system-core-test`.
 //
-// ZLIB-01: `ws::Deflater::chunk` (system-kernel/src/eco-system/WebSocket/WsDeflate.cpp) hands
-// zlib the whole input with `avail_in = static_cast<uInt>(n)`, a 32-bit field, so a message of 4 GiB
-// or more is silently truncated to its size modulo 2^32. The guard deflates (2^32 + 4096) zero
-// bytes from an untouched anonymous MAP_NORESERVE mapping (the shared zero page: no RSS), inflates
-// the payload back with raw zlib, counting the bytes it produces into a small reused buffer, and
-// expects every byte back (before the fix only 4096 came back). It deflates and inflates 4 GiB, so it
-// runs only with ECO_CORE_SLOW_TESTS=1. `testZlibSlicedFeeding` covers the same feeding loops in the
-// default run, for the Deflater and for the Codec streams' `deflateRun`/`inflateRun`, by cutting the
-// zlib slice to 7 bytes through the ZlibFeed.hpp test hook.
+// Normally a slice may be as large as 1 GiB. `testZlibSlicedFeeding` therefore uses a test hook to cut slices to 7
+// bytes, so that 200,000 bytes of generated text take the paths for many slices. `testDeflaterOver4GiB` leaves the
+// slice size alone and compresses a buffer of zero bytes that really is larger than 4 GiB.
+//
+// What the tests establish:
+//
+//   * `testZlibSlicedFeeding`: with 7-byte slices, text compressed by a gzip codec and decompressed by another comes
+//     back unchanged; a gzip stream followed by junk is refused; and a message compressed by the WebSocket `Deflater`
+//     inflates back to the same text. It exists only in builds with `ECO_TEST_HOOKS`; in others it is left out without
+//     a message.
+//   * `testDeflaterOver4GiB`: a `Deflater` message of 4 GiB + 4096 zero bytes inflates back to that many zero bytes. It
+//     runs only if the environment variable `ECO_CORE_SLOW_TESTS` is "1", and otherwise prints that it is skipped.
+//
+// Among what is not tested: a codec given more than 4 GiB; the zlib and raw deflate formats of the codecs; the
+// WebSocket `Inflater`; and that the 7-byte setting takes effect. Code that ignored it and cast the size would still
+// pass `testZlibSlicedFeeding`, so only the slow test detects a size cut to 32 bits, and only in the `Deflater`.
 
 #include "EcoSystemCoreTest.hpp"
 
@@ -29,9 +39,11 @@
 
 namespace {
 
-// ZLIB-01: a Deflater message of 4 GiB + 4096 bytes must inflate back to all of its bytes.
-// It deflates and inflates 4 GiB (about 20 s), so it runs only with ECO_CORE_SLOW_TESTS=1; the default run
-// covers the same feeding loops through testZlibSlicedFeeding.
+/// Checks that `Deflater::message` compresses all of a message of 4 GiB + 4096 zero bytes: its output inflates, without
+/// an error from zlib, to that number of bytes, all zero. If the size were cut to 32 bits, only 4096 would come back.
+///
+/// Does nothing but print that it is skipped unless `ECO_CORE_SLOW_TESTS` is "1", because it is slow: it deflates and
+/// inflates the whole 4 GiB. The inflated bytes are checked and counted a buffer at a time, not kept.
 void testDeflaterOver4GiB() {
     std::printf("zlib/deflater-message-over-4-gib\n");
     const char* slow = std::getenv("ECO_CORE_SLOW_TESTS");
@@ -40,6 +52,7 @@ void testDeflaterOver4GiB() {
         return;
     }
     const size_t n = (size_t{1} << 32) + 4096;
+    // Only ever read, so Linux normally backs it with shared pages of zeros and it takes up almost no memory.
     void* mem = mmap(nullptr, n, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     CHECK_MSG(mem != MAP_FAILED, "mmap of 4 GiB + 4096 failed");
     if (mem == MAP_FAILED) return;
@@ -50,12 +63,12 @@ void testDeflaterOver4GiB() {
     munmap(mem, n);
     CHECK_MSG(deflated, "Deflater::message failed");
     if (!deflated) return;
-    out.append("\x00\x00\xff\xff", 4);   // the sync-flush tail RFC 7692 drops
+    out.append("\x00\x00\xff\xff", 4);   // the tail that `message` leaves out
 
     z_stream z{};
     CHECK(inflateInit2(&z, -15) == Z_OK);
     z.next_in = reinterpret_cast<Bytef*>(out.data());
-    z.avail_in = static_cast<uInt>(out.size());   // a few MB at most
+    z.avail_in = static_cast<uInt>(out.size());   // a few MB, so the cast loses nothing
     std::vector<unsigned char> buf(1 << 20);
     uint64_t produced = 0;
     bool allZero = true;
@@ -79,7 +92,8 @@ void testDeflaterOver4GiB() {
 }
 
 #if ECO_TEST_HOOKS
-// Returns `n` bytes of deterministic, moderately compressible text.
+/// Returns `n` bytes of text, the same on every call: words from "word0" to "word96" in a pseudo-random order, each
+/// followed by a space. The text is cut to `n` bytes, which may be in the middle of a word.
 std::string zlib01Text(size_t n) {
     std::string s;
     s.reserve(n);
@@ -92,7 +106,11 @@ std::string zlib01Text(size_t n) {
     return s;
 }
 
-// Inflates the raw deflate data `in` (window 15) and returns what it produced, or "" with `ok` false.
+/// Inflates the raw deflate data `in`, which must be smaller than 4 GiB, and returns the output.
+///
+/// Sets `ok` to false if zlib cannot set up the stream or reports an error, and to true otherwise. After an error the
+/// result is whatever was inflated before it. Data that is cut short is not an error: `ok` is true and the result is
+/// what could be inflated.
 std::string zlib01RawInflate(const std::string& in, bool& ok) {
     z_stream z{};
     ok = inflateInit2(&z, -15) == Z_OK;
@@ -115,15 +133,20 @@ std::string zlib01RawInflate(const std::string& in, bool& ok) {
     return out;
 }
 
-// ZLIB-01, the many-slice paths: with the zlib slice cut to 7 bytes (ZlibFeed.hpp test hook), the Codec
-// compressor and decompressor (`deflateRun`/`inflateRun`) and the WebSocket Deflater must still round-trip.
+/// Checks the paths that feed zlib many slices, with the slice size set to 7 bytes, on 200,000 bytes of text.
+///
+/// A gzip codec compresses the text, fed to it in four chunks, and a second one decompresses the result, fed to it as
+/// one chunk. Neither may report an error, and the text must come back unchanged. A third codec, fed the same gzip data
+/// followed by "junk", must fail with the message for data after the end of the stream. Last, `Deflater::message`
+/// compresses the text as one message, and zlib itself must inflate that back to the same text.
+///
+/// The slice size is shared by the whole process, and is set back to its default at the end.
 void testZlibSlicedFeeding() {
     std::printf("zlib/input-fed-in-7-byte-slices\n");
     using namespace Eco::System;
     const std::string text = zlib01Text(200000);
     zlibSliceForTest().store(7);
 
-    // Codec gzip: compress in 50 000-byte chunks, decompress the whole output in one chunk.
     std::string gz;
     {
         CodecPtr c = newZlibCodec(/*compress=*/true, kCodecGzip);
@@ -146,7 +169,7 @@ void testZlibSlicedFeeding() {
     }
     CHECK_MSG(back == text, "ZLIB-01: Codec round trip in 7-byte slices gave " + std::to_string(back.size()) +
                                 " of " + std::to_string(text.size()) + " bytes");
-    // Trailing data after the gzip member is still rejected when it arrives in a later slice.
+    // Depending on the length of `gz`, the junk starts in the slice that ends the gzip data or in the one after it.
     {
         CodecPtr c = newZlibCodec(/*compress=*/false, kCodecGzip);
         std::vector<std::string> outs;
@@ -155,11 +178,10 @@ void testZlibSlicedFeeding() {
                   "ZLIB-01: trailing junk in a later slice gave \"" + err + "\"");
     }
 
-    // WebSocket Deflater.
     std::string wire;
     ws::Deflater d(15, true);
     CHECK(d.message(text.data(), text.size(), wire));
-    wire.append("\x00\x00\xff\xff", 4);
+    wire.append("\x00\x00\xff\xff", 4);   // the tail that `message` leaves out
     bool ok = false;
     const std::string inflated = zlib01RawInflate(wire, ok);
     CHECK_MSG(ok && inflated == text, "ZLIB-01: Deflater in 7-byte slices round-tripped " +

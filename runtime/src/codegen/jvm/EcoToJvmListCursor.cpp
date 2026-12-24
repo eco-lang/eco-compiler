@@ -1,47 +1,71 @@
 //===- EcoToJvmListCursor.cpp - (node, idx) cursors for scf.while list walks ===//
 //
-// JVM phase 6 plan 04 S3 (plans/jvm-phase6-04-chunked-lists.md, K7): the JVM twin of native's
-// EcoListCursor (Passes/EcoListCursor.cpp), applied while the conversion lowers the loop rather than
-// as a rewrite of the module.
+// Walking a list with `Cons.tail()` can allocate an object for each element. This file recognises `scf.while` loops
+// that walk a list, and lowers them so that their steps allocate nothing.
 //
-// A chunk view is a Cons (eco/runtime/shape/Chunk<x> extends Cons<x>): its head field is the first
-// element of its run a[off, end), and its tail field is null while the run continues, Cons.tail()
-// then allocating the view one element on. A loop that walks a chunk with `list_tail` therefore makes
-// one view per element, and escape analysis cannot remove it (the view is loop-carried; R4 §B.3). This
-// file lowers such loops to carry a cursor instead: the loop's list value is the node, and a hidden
-// int local beside it (list_idx) is the index into the node's run, 0 for a cell and for the first
-// element of a chunk. Positions stay normalised: idx is non-zero only inside a chunk view, before the
-// end of its run, so the node's tag is the position's tag and a node with idx 0 is the list itself.
+// A list is a chain of nodes, and there are two kinds of node besides the empty list. A cell holds one element. A
+// chunk view (`shapes::chunkClass`, the Java interface `ListChunk`) stands for a run of elements in an array,
+// `a[off]` up to but not including `a[end]`, followed by the list `next`. A chunk view is a `Cons` too: its `head`
+// field is the first element of the run, and its `tail` field is null while the run goes on after that element.
+// `Cons.tail()` then makes a view that starts one element on. The design assumes that the JVM does not remove those
+// views by itself when a loop carries them from one iteration to the next.
 //
-// - A `list_head` of a walked position reads the node's head field when idx is 0 (a cell, or a view's
-//   first element), else `a[off + idx]` of the Chunk<x> of the head's letter.
-// - A `list_tail` step reads the node's tail field: not null (a cell, or the last element of a run) is
-//   (tail, 0); null is a chunk whose run continues, giving (node, idx + 1) inside the run and (next, 0)
-//   at its end (the walk's Chunk<x> fields when its element letter is known, else ListChunk.run() /
-//   next()). No view is made.
-// - `get_tag`, and an `eco.case` dispatching on the list, read the node: its tag is the position's.
-// - A used result of the loop at a carried position becomes a list value after the loop: the node when
-//   idx is 0, else ListChunk.viewAt(idx) (one view per loop exit, not per element).
+// The loops lowered here carry a position instead, which the names in the code call a cursor: a node, in the variable
+// of the list value, and an index into the node's run, in a second int variable (`list_idx`). The index counts from
+// the node's own first element, not from the start of the array. It is 0 for a cell, for the empty list and for the
+// first element of a run, and non-zero only inside a run, before its end. Two things follow. A node with index 0 is
+// the list itself, and the tag of the node is the tag of the list at the position, so a test for the empty list needs
+// only the node.
 //
-// The analysis is EcoListCursor's (its file comment has the definitions), on eco ops: a walk is an
-// !eco.value argument of the scf.while that the condition forwards at its own position and that the
-// yield steps along a step tree, whose leaves are the after-region argument itself or a `list_tail` of
-// it with one use, and whose interior nodes are results of eco.case / scf.if with one use, each region
-// yielding a subtree at the same result index (a region ending in a terminator that leaves, such as
-// eco.crash, contributes nothing). Every other use of the argument, in either region, must be the
-// condition operand, a tree leaf, an escape-tree leaf, a get_tag, an eco.case scrutinee (ctor
-// dispatch, Rt.getTag), a list_head, or a look-ahead list_tail whose result is itself only read so
-// (get_tag, ctor eco.case, list_head: the `x :: y :: _` patterns), which is a step kept as a position
-// of its own (an extension of native's analysis). An escape slot is an !eco.value argument that only carries a
-// value out of the loop (its before-region argument used only by the condition at its position, its
-// after-region argument only as a leaf of its escape tree); it carries an index too when an accepted
-// walk is one of its leaves. Non-loop sites (non-tail recursion, one-off destructures) keep the
-// allocating Cons.tail() (EcoToJvmHeap.cpp).
+// The ops on a position are lowered as follows:
 //
-// The index values are ordinary method locals: yields copy them beside the values they carry
-// (storeCursorIndices: a carried value's index, else 0), so eco.case and scf.if on a tree need no
-// rewrite. ECO_JVM_LIST_CURSOR=0 turns the lowering off (A/B); ECO_JVM_LIST_CURSOR_DEBUG prints, per
-// function, the loops seen and rewritten and the reasons for rejected arguments to stderr.
+//   list_head        If the index is 0, the node's `head` field, and otherwise `a[off + idx]`.
+//   list_tail        A step. If the node's `tail` field is not null, the node is a cell or a view of one element, and
+//                    the next position is (tail, 0). Otherwise it is (node, idx + 1) if that is inside the run, and
+//                    (next, 0) if not.
+//   get_tag, and an eco.case on the constructor
+//                    Lowered as for any other value, from the node.
+//
+// If the loop's result for such a list is used, the final position is turned back into a list after the loop. That
+// makes a view if the index is not 0, so a loop makes at most one view for each of these results when it ends.
+//
+// `analyseListCursors` decides which arguments of a loop are held as positions, before the function is lowered. An
+// argument of a loop here means the argument of the before region and the one of the after region at the same
+// position, taken together, so its uses are those of both. The analysis uses these terms:
+//
+//   * A walk is an argument that the condition passes on at its own position and that the loop steps along. The value
+//     yielded for it is described by its step tree. A leaf of the tree is the argument itself, for a path that does
+//     not step, or a `list_tail` of it. The argument is a walk only if at least one leaf is a `list_tail`. An
+//     interior node is a result of an `eco.case` or `scf.if` that has no other use, and each region of that op yields
+//     a subtree.
+//   * An escape slot is an argument that only carries a value out of the loop, such as the rest of the list at which
+//     a search stopped. The condition passes it on at its own position, and it has no other use but to be yielded for
+//     an escape slot again. The value yielded for it is described by its escape tree. The interior nodes are of the
+//     same kind as in a step tree, and any other value is a leaf. The slot is held as a position if a leaf of its
+//     tree is a walk, a `list_tail` step of a walk, or another slot held as a position.
+//
+// Every use of a walk must be one that a position can serve, or the argument is left as it is. Those uses are to be
+// passed on by the condition at its own position, to be a leaf of its step tree or of an escape tree, to have its
+// head or its tag read by the ops in the table above, and to be the operand of a `list_tail` that is a leaf of its
+// step tree or a look-ahead. A look-ahead is a `list_tail` that is not a leaf of the step tree and whose result is
+// itself used only for its head and its tag, as a pattern `x :: y :: _` does. The result of a `list_tail` that is a
+// leaf may be read for its head and its tag too, and may be a leaf of an escape tree, but any other use of it, such
+// as a further `list_tail`, rules the walk out. The results of these leaves and of the look-aheads are themselves
+// held as positions.
+//
+// Where a value moves from one variable to another, its index must move with it. `storeYield` does that, through
+// `storeCursorIndices`, for `scf.while`, `scf.if` and `eco.case`, so an `scf.if` or `eco.case` that is an interior
+// node of a tree needs no special lowering. `storeParallel`, which serves `eco.jump` and `scf.for`, does not. No
+// position reaches it, because an op that passes a list on in that way is not among the uses above.
+//
+// Any other `list_tail` op becomes a call of `Cons.tail()` if its result is used, and nothing if not
+// (EcoToJvmHeap.cpp). The native back end has a pass for the same purpose, Passes/EcoListCursor.cpp, which rewrites
+// the module instead.
+//
+// Two environment variables are read here, each once in a process. `ECO_JVM_LIST_CURSOR=0` turns all of this off.
+// With `ECO_JVM_LIST_CURSOR_DEBUG` set to any value, each function that has an `scf.while` gets a line of counts on
+// standard error, and a line for each entry of `Stats::bad_ops`. The counts are explained at `Stats`. Nothing is
+// printed if the lowering is turned off.
 //
 //===----------------------------------------------------------------------===//
 
@@ -62,6 +86,8 @@ namespace eco::jvm {
 
 namespace {
 
+/// Returns whether list walks are lowered with positions. They are unless `ECO_JVM_LIST_CURSOR` was `0` in the
+/// environment at the first call.
 bool cursorEnabled() {
     static const bool on = [] {
         const char *e = std::getenv("ECO_JVM_LIST_CURSOR");
@@ -70,35 +96,43 @@ bool cursorEnabled() {
     return on;
 }
 
+/// Returns whether the counts of the analysis are printed. They are if `ECO_JVM_LIST_CURSOR_DEBUG` was in the
+/// environment at the first call, with any value.
 bool cursorDebug() {
     static const bool on = std::getenv("ECO_JVM_LIST_CURSOR_DEBUG") != nullptr;
     return on;
 }
 
+/// Returns whether `v` is held as an object reference. Every list is, but so are other values, so true does not prove
+/// that `v` is a list.
 bool isList(mlir::Value v) {
     std::optional<SsaKind> k = ssaKind(v.getType());
     return k && *k == SsaKind::Ref;
 }
 
+/// Returns whether `t` is an `eco.yield` or `scf.yield`.
 bool isYield(mlir::Operation *t) {
     llvm::StringRef n = t->getName().getStringRef();
     return n == "eco.yield" || n == "scf.yield";
 }
 
-// A terminator that leaves its region without yielding to the parent (EcoToJvmFunction.cpp
-// lowerLeavingTerminator): such a region contributes no value to a tree.
+/// Returns whether `t` is a leaving terminator, one of those that `FunctionConverter::lowerLeavingTerminator` lowers.
+///
+/// A region that ends in one gives its parent no value, so it adds nothing to a tree. The verifier of
+/// `eco.case` accepts only an `eco.yield` at the end of a region.
 bool isLeaving(mlir::Operation *t) {
     llvm::StringRef n = t->getName().getStringRef();
     return n == "eco.crash" || n == "eco.jump" || n == "eco.return" || n == "func.return";
 }
 
-// An op whose regions each yield one value per result: a tree's interior node.
+/// Returns whether `op` is an `eco.case` or `scf.if`, whose results can be interior nodes of a tree.
 bool isBranchOp(mlir::Operation *op) {
     llvm::StringRef n = op->getName().getStringRef();
     return n == "eco.case" || n == "scf.if";
 }
 
-// Every region of `op` a single block ending in a yield with more than `idx` operands, or leaving.
+/// Returns whether each region of `op` is a single block that ends in a leaving terminator or in a yield with an
+/// operand number `idx`.
 bool regionsShaped(mlir::Operation *op, unsigned idx) {
     for (mlir::Region &r : op->getRegions()) {
         if (!r.hasOneBlock()) {
@@ -112,32 +146,53 @@ bool regionsShaped(mlir::Operation *op, unsigned idx) {
     return true;
 }
 
-// One accepted walk of a loop.
+/// The findings of the analysis about one argument of a loop that may be a walk. They are kept only if it is accepted.
+///
+/// The pointers refer to ops and operands of the function being converted, which owns them. None is null.
 struct Walk {
-    unsigned pos = 0;
-    llvm::SmallVector<mlir::Operation *, 4> tails;    // The step tree's list_tail leaves.
-    llvm::SmallVector<mlir::Operation *, 4> heads;    // list_head reads of the walked position.
-    llvm::SmallVector<mlir::Operation *, 2> peeks;    // Other list_tails of it, read only as positions.
-    llvm::SmallPtrSet<mlir::OpOperand *, 8> ident;    // Yield operands that are the argument itself.
-    llvm::SmallPtrSet<mlir::OpOperand *, 8> tail_slots; // Yield operands that are one of `tails`.
-    llvm::SmallPtrSet<mlir::Operation *, 8> interior; // eco.case / scf.if on the step tree.
-    llvm::SmallVector<unsigned, 2> escapes;           // Escape candidates (indices) it is a leaf of.
-    bool any_step = false;
+    unsigned pos = 0;                                 ///< The number of the argument.
+    llvm::SmallVector<mlir::Operation *, 4> tails;    ///< The `list_tail` leaves of the step tree, each once.
+    /// The `list_head` ops on the argument, on a leaf in `tails` or on a look-ahead.
+    llvm::SmallVector<mlir::Operation *, 4> heads;
+    llvm::SmallVector<mlir::Operation *, 2> peeks;    ///< The look-aheads.
+    llvm::SmallPtrSet<mlir::OpOperand *, 8> ident;    ///< The yield operands where a leaf is the argument itself.
+    llvm::SmallPtrSet<mlir::OpOperand *, 8> tail_slots; ///< The yield operands where a leaf is one of `tails`.
+    llvm::SmallPtrSet<mlir::Operation *, 8> interior; ///< The ops of the interior nodes of the step tree.
+    /// The escape slots that have the argument or one of `tails` as a leaf, as indices into `cands`, the candidates
+    /// that `analyseListCursors` keeps. An index appears once for each such leaf.
+    llvm::SmallVector<unsigned, 2> escapes;
+    bool any_step = false;                            ///< Whether a leaf of the step tree is a `list_tail`.
 };
 
-// One escape candidate.
+/// An argument of a loop that may be an escape slot, with its escape tree. The pointers are as in `Walk`.
 struct Escape {
-    unsigned pos = 0;
-    llvm::SmallPtrSet<mlir::OpOperand *, 8> leaves;
-    llvm::SmallPtrSet<mlir::Operation *, 8> interior;
+    unsigned pos = 0;                                 ///< The number of the argument.
+    llvm::SmallPtrSet<mlir::OpOperand *, 8> leaves;   ///< The yield operands where the leaves are.
+    llvm::SmallPtrSet<mlir::Operation *, 8> interior; ///< The ops of the interior nodes of the tree.
 };
 
+/// The counts that `ECO_JVM_LIST_CURSOR_DEBUG` prints for one function.
+///
+/// `whiles` counts the loops and `rewritten` those with at least one accepted walk. The others count arguments of the
+/// loops that have the expected form. `list_args` counts those that `isList` accepts, whether or not they are lists.
+/// Of these, an argument that is not accepted as a walk is counted under the first reason found: `cond_fwd` if the
+/// condition does not pass it on at its own position, `tree_fail` if the yielded value is not a step tree or a
+/// `list_tail` leaf of the tree has a use that is not allowed, `no_step` if no leaf is a `list_tail`, and `bad_use`
+/// if the argument itself has a use that is not allowed. `tree_fail_tail` counts the arguments in `tree_fail` that
+/// have no step tree although a `list_tail` in the loop takes the after-region argument. `escapes` counts the escape
+/// slots held as positions.
 struct Stats {
     unsigned whiles = 0, rewritten = 0, list_args = 0, cond_fwd = 0, bad_use = 0, no_step = 0, tree_fail = 0,
              tree_fail_tail = 0, escapes = 0;
+    /// By the name of the op, how many arguments in `bad_use` were rejected for a use by such an op. A use by the
+    /// loop's condition is left out. Filled only if `cursorDebug()` is true.
     std::map<std::string, unsigned> bad_ops;
 };
 
+/// Adds to `w` the part of the step tree of `arg` that has the value `v` at its root. Returns false if `v` is not the
+/// root of such a tree, and `w` may then hold a part of it.
+///
+/// `slot` is the yield operand that passes `v`. The other uses of the `list_tail` leaves are not checked.
 bool walkStep(mlir::Value v, mlir::Value arg, mlir::OpOperand &slot, Walk &w) {
     if (v == arg) {
         w.ident.insert(&slot);
@@ -148,8 +203,7 @@ bool walkStep(mlir::Value v, mlir::Value arg, mlir::OpOperand &slot, Walk &w) {
         return false;
     }
     if (def->getName().getStringRef() == "eco.project.list_tail") {
-        // One tail may be a leaf in several branches (`if p x then go x rest else go acc rest`); its
-        // other uses are checked once the tree is known.
+        // One tail may be a leaf in several branches, as in `if p x then go x rest else go acc rest`.
         if (def->getOperand(0) == arg) {
             if (!llvm::is_contained(w.tails, def)) {
                 w.tails.push_back(def);
@@ -177,6 +231,10 @@ bool walkStep(mlir::Value v, mlir::Value arg, mlir::OpOperand &slot, Walk &w) {
     return false;
 }
 
+/// Adds to `e` the part of an escape tree that has the value `v` at its root.
+///
+/// `slot` is the yield operand that passes `v`. Only a result of an op inside `after`, the after region of the loop,
+/// can be an interior node. This cannot fail: a value that is not an interior node is a leaf, whatever it is.
 void walkEscape(mlir::Value v, mlir::OpOperand &slot, mlir::Region &after, Escape &e) {
     mlir::Operation *def = v.getDefiningOp();
     if (def && isBranchOp(def) && v.hasOneUse() && after.isAncestor(def->getParentRegion())) {
@@ -195,8 +253,8 @@ void walkEscape(mlir::Value v, mlir::OpOperand &slot, mlir::Region &after, Escap
     e.leaves.insert(&slot);
 }
 
-// A use of a position that reads only its node or its element: get_tag, an eco.case dispatching on its
-// constructor (Rt.getTag), list_head (recorded in `heads`).
+/// Returns whether `u` is a use that reads only the tag or the head of a list: an `eco.get_tag`, a `list_head`, or an
+/// `eco.case` on the constructor. Adds the op to `heads` if it is a `list_head`.
 bool positionUse(mlir::OpOperand &u, llvm::SmallVectorImpl<mlir::Operation *> &heads) {
     mlir::Operation *own = u.getOwner();
     llvm::StringRef on = own->getName().getStringRef();
@@ -214,7 +272,11 @@ bool positionUse(mlir::OpOperand &u, llvm::SmallVectorImpl<mlir::Operation *> &h
     return false;
 }
 
-// The slot letter of a list_head's result (EcoToJvmHeap.cpp emitProjection's `by_result`).
+/// Returns the slot letter (EcoToJvmShapes.h) by which the `list_head` op `head` reads its element, which follows from
+/// the type of its result.
+///
+/// It must be the letter that `FunctionConverter::emitProjection` uses, since both read the same objects. A Bool gives
+/// `O`, because it is stored boxed.
 char headLetter(mlir::Operation *head) {
     std::optional<SsaKind> k = ssaKind(head->getResult(0).getType());
     if (!k || *k == SsaKind::I1) {
@@ -258,9 +320,9 @@ void FunctionConverter::analyseListCursors() {
             return p < m && p + 1 < cond->getNumOperands() && cond->getOperand(p + 1) == before.getArgument(p);
         };
 
-        // Escape candidates, and the candidate each of their leaves belongs to. A candidate's after-region
-        // argument may only be a leaf of the candidates' trees (its own, or another's: a slot holding the
-        // best position so far that a result slot then takes), so it only ever carries values out.
+        // The candidates for escape slots. The after-region argument of one may only be a leaf of a candidate's
+        // tree, its own or another's. The latter occurs when one slot holds the best position so far and a result
+        // slot then takes it. Dropping a candidate drops its leaves, which can rule out others, hence the loop.
         llvm::SmallVector<Escape, 2> all;
         for (unsigned q = 0; q < n; ++q) {
             mlir::Value b = before.getArgument(q);
@@ -316,7 +378,6 @@ void FunctionConverter::analyseListCursors() {
             wk.pos = p;
             if (!walkStep(yield->getOperand(p), a, yield->getOpOperand(p), wk)) {
                 st.tree_fail++;
-                // Of those, the arguments some list_tail reads (list walks of another shape).
                 if (llvm::any_of(a.getUsers(), [](mlir::Operation *u) {
                         return u->getName().getStringRef() == "eco.project.list_tail";
                     })) {
@@ -329,8 +390,7 @@ void FunctionConverter::analyseListCursors() {
                 continue;
             }
             bool ok = true;
-            // A tail leaf's every use is a slot of the tree, a leaf of an escape tree, or a read of the
-            // position (`case rest of [] -> ..`: the step's (node, idx) is a position like any other).
+            // The result of a step is a position like any other, so it may also be read, as in `case rest of [] -> ..`.
             for (mlir::Operation *t : wk.tails) {
                 for (mlir::OpOperand &u : t->getResult(0).getUses()) {
                     if (wk.tail_slots.contains(&u) || positionUse(u, wk.heads)) {
@@ -363,7 +423,6 @@ void FunctionConverter::analyseListCursors() {
                     } else if (on == "eco.project.list_tail" && !llvm::is_contained(wk.peeks, own) &&
                                llvm::all_of(own->getResult(0).getUses(),
                                             [&](mlir::OpOperand &pu) { return positionUse(pu, wk.heads); })) {
-                        // A look one element ahead (`x :: y :: _` patterns): the step, kept as a position.
                         wk.peeks.push_back(own);
                     } else {
                         ok = false;
@@ -391,15 +450,15 @@ void FunctionConverter::analyseListCursors() {
         }
         st.rewritten++;
 
-        // The carried positions: the walks, then the escape candidates some walk ends at.
+        // The arguments held as positions: the walks, then the active escape slots.
         llvm::SmallVector<unsigned, 4> carried;
         llvm::SmallPtrSet<mlir::Operation *, 16> interior;
         for (const Walk &wk : walks) {
             carried.push_back(wk.pos);
             interior.insert(wk.interior.begin(), wk.interior.end());
         }
-        // Active: an escape tree with a leaf that is a carried value (a walk's argument or tail, or an
-        // active slot's argument), to a fixed point, so no inactive slot ever receives a position.
+        // A slot is active if a leaf of its tree is a position: a walk's argument or tail, or the argument of an
+        // active slot. This runs to a fixed point, because a slot without an index must never receive a position.
         llvm::SmallVector<bool, 4> active(cands.size(), false);
         for (const Walk &wk : walks) {
             for (unsigned c : wk.escapes) {
@@ -438,7 +497,7 @@ void FunctionConverter::analyseListCursors() {
             newIdx(before.getArgument(pos));
             newIdx(after.getArgument(pos));
         }
-        // The results of interior ops that a tree runs through carry an index beside them.
+        // A position reaches the yield through the results of the interior ops, so those need an index too.
         std::function<void(mlir::Value)> collect = [&](mlir::Value v) {
             mlir::Operation *def = v.getDefiningOp();
             if (!def || !interior.contains(def) || list_idx.count(v)) {
@@ -457,7 +516,7 @@ void FunctionConverter::analyseListCursors() {
             collect(yield->getOperand(pos));
         }
         for (Walk &wk : walks) {
-            // The walk's element letter: its heads' (all one letter), else unknown (ListChunk calls).
+            // The letter is known only if the walk has heads and they agree on it.
             char letter = 0;
             bool mixed = false;
             for (mlir::Operation *h : wk.heads) {
@@ -518,7 +577,7 @@ void FunctionConverter::materialiseCursorResults(mlir::Operation *op) {
         if (it == list_idx.end() || r.use_empty()) {
             continue;
         }
-        // (node, idx) -> the list value: the node at idx 0, else the view from element idx of its run.
+        // `r` and `a` share a variable (`lowerWhile`), so this replaces the node by the list in `r` too.
         Label done = cb.newLabel();
         cb.load(it->second);
         cb.ifZero(Cond::Eq, done);
@@ -553,7 +612,7 @@ bool FunctionConverter::lowerListCursorOp(mlir::Operation *op, bool &handled) {
         Label chunk = cb.newLabel(), done = cb.newLabel();
         cb.load(idx);
         cb.ifZero(Cond::Ne, chunk);
-        // idx 0: a cell, or a view's first element (its head field).
+        // The index is 0: a cell, or the first element of a view.
         std::string cell = shapes::consClass(l);
         push(list);
         cb.checkcast(cell);
@@ -561,7 +620,7 @@ bool FunctionConverter::lowerListCursorOp(mlir::Operation *op, bool &handled) {
         toResult();
         pop(r);
         cb.goTo(done);
-        // Inside a run: a[off + idx].
+        // Inside a run.
         cb.bind(chunk);
         std::string ch = shapes::chunkClass(l);
         push(list);
@@ -587,7 +646,8 @@ bool FunctionConverter::lowerListCursorOp(mlir::Operation *op, bool &handled) {
         char l = walk_letter.lookup(list);
         Local t = cb.newLocal(JType::Ref);
         Label slow = cb.newLabel(), last = cb.newLabel(), done = cb.newLabel();
-        // The tail field: not null for a cell or a run's last element, so the step is (tail, 0).
+        // This reads the field and not `Cons.tail()`, which could make a view. A view whose field is not null has one
+        // element, so the index is 0 there.
         push(list);
         cb.checkcast(rt::Cons);
         cb.getField(rt::Cons, "tail", rt::ObjDesc);
@@ -599,7 +659,9 @@ bool FunctionConverter::lowerListCursorOp(mlir::Operation *op, bool &handled) {
         cb.iconst(0);
         cb.store(ridx);
         cb.goTo(done);
-        // Null: a chunk view whose run continues past idx. (node, idx + 1) while off + idx + 1 < end.
+        // The node is a view of more than one element. Its fields can be read directly only if the letter is known.
+        // It is not if the walk has no heads, if they disagree, or for a look-ahead in the before region, since
+        // `walk_letter` has only after-region arguments.
         cb.bind(slow);
         std::string ch = l ? shapes::chunkClass(l) : std::string();
         cb.load(idx);
@@ -626,7 +688,7 @@ bool FunctionConverter::lowerListCursorOp(mlir::Operation *op, bool &handled) {
         cb.op(Op::IAdd);
         cb.store(ridx);
         cb.goTo(done);
-        // The run's end: (next, 0).
+        // The run has ended.
         cb.bind(last);
         push(list);
         if (l) {

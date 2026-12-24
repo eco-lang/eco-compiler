@@ -1,13 +1,25 @@
-//===- ElmKernelTimeTest.cpp - Unit tests for elm-kernel's time code ---===//
+// If elm-kernel's time effect manager uses the address an Elm value had before a garbage collection moved it, the fault
+// can go unnoticed in an Elm program, because a collection need not fall at an allocation that exposes it. Two tests in
+// this binary, `elm-kernel-time-test`, each force a collection at one such allocation, from C++. This file holds the
+// binary's `main`, the default runtime set-up, and a test of the harness.
 //
-// The `test` binary does not link elm-kernel, so the time effect manager's unit tests live in
-// this binary, set up like eco-system-core-test. The tests are in TimeKernelTest.cpp.
+// The tests of the time effect manager itself are in TimeKernelTest.cpp. They run as child scenarios: named functions
+// that this same executable, started again as `--child <scenario>`, runs in a process of their own (ChildScenario.hpp).
+// A failed check is counted and printed, and the run goes on (CoreCheck.hpp).
+//
+// What the test in this file establishes:
+//
+//   * `testHarness`: a scenario started in a child process receives an environment variable set for it, its standard
+//     output is captured, and it exits with status 0.
+//
+// Among what is not tested here: how a child that crashes, times out or exits with another status is reported.
 //
 // Build: cmake --build <dir> --target elm-kernel-time-test
-// Run:   <dir>/elm-kernel/elm-kernel-time-test
-//        <dir>/elm-kernel/elm-kernel-time-test --child <scenario>
+// Run:   <dir>/elm-kernel/elm-kernel-time-test                      all tests; exits 1 if a check failed, else 0
+//        <dir>/elm-kernel/elm-kernel-time-test --child <scenario>   one scenario, with its result as the exit status
+//        <dir>/elm-kernel/elm-kernel-time-test --list-scenarios     the names of the scenarios
 //
-//===----------------------------------------------------------------------===//
+// The target does not exist on Windows, or in a build without the native backend.
 
 #include "TimeKernelTest.hpp"
 
@@ -22,7 +34,9 @@
 #include "allocator/BoxPolicy.hpp"
 
 #if ECO_FORBID_PRIMITIVE_BOXES
-// A unit test, which boxes Ints on purpose: the box assert (REP_BOX_002) is for programs, so it is permitted here.
+/// The value `true`, there only so that its initializer runs before `main` and lets this process make primitive boxes,
+/// heap objects that hold one Int, Float or Char. Otherwise the runtime functions that box a raw value of these types
+/// abort, as BoxPolicy.hpp describes.
 static const bool g_unitTestPermitsBoxes = (eco_primitive_boxes_permitted = true);
 #endif
 
@@ -38,6 +52,8 @@ void initTimeRuntime() {
 
 namespace {
 
+/// Sets up the runtime, prints the value of the environment variable `ECO_TIME_SELFTEST_VALUE`, or "(unset)", and
+/// returns 0. `testHarness` runs it as the scenario "selftest/time".
 int scenarioSelfTest() {
     initTimeRuntime();
     const char* v = std::getenv("ECO_TIME_SELFTEST_VALUE");
@@ -45,9 +61,11 @@ int scenarioSelfTest() {
     return 0;
 }
 
-// The harness itself: the time kernel is linked, and a child scenario runs.
+/// Checks that the scenario "selftest/time", run in a child process, exits with status 0 and prints the value of the
+/// environment variable set for it.
 void testHarness() {
     std::printf("testHarness\n");
+    // Taking the two addresses makes the build fail if either function is not linked. The check on them cannot fail.
     void (*volatile reg)() = &eco_register_time_effect_manager;
     HPtr (*volatile leaf)(HPtr, HPtr) = &Elm_Kernel_Platform_leaf;
     CHECK(reg != nullptr && leaf != nullptr);
@@ -58,6 +76,9 @@ void testHarness() {
 
 }  // namespace
 
+/// Runs every test and returns 0 if all checks passed, or 1 if one failed. With `--child <scenario>` or
+/// `--list-scenarios` it does what `ChildScenario::dispatch` describes and does not return. Any other argument prints
+/// the usage and returns 2.
 int main(int argc, char** argv) {
     ChildScenario::add("selftest/time", scenarioSelfTest);
     registerTimeKernelScenarios();

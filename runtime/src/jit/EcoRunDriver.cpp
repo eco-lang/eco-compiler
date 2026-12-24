@@ -1,42 +1,60 @@
 //===- EcoRunDriver.cpp - The eco-run host ----------------------------------===//
 //
-// eco-run prepares a whole-program eco MLIR file on sub-plan 05's lazy engine and runs it
-// (plans/eco-run-jit-07-host-binary.md). This file holds only what eco-run has and the shared
-// loader must not: the command line, the version text, the heap configuration check, the mode
-// and platform rule, the program hooks, the ready file, the lowering report at exit, the
-// mapping of every failure to status 125 (SYS_009 EcoRunHostContract), and the tooling switches
-// and crash reporter of plans/eco-run-jit-15-tooling-and-release.md (SYS_011 EcoRunCrashReport).
+// Most of what is unusual here follows from how the process ends.
+//
+// The engine's compile threads exist until the process ends, and they may use the
+// engine, the program's module, the statistics and the object cache. The crash
+// handler and the exit handler may run just as late. So once a program has been
+// prepared, these things are never freed, and neither is the state kept in this file.
+//
+// Apart from a crash, a run normally ends in one of three ways, and each has its own
+// path:
+//
+// - The guest returns from its `main`, or calls `exit`. `finishRun` then stops the
+//   engine's work and prints the report. It runs once, either after
+//   `eco::runProgram` has returned or from an exit handler.
+// - The run ends because a unit cannot be lowered or linked once the program has been
+//   loaded, or because of a fatal error in LLVM. This happens on whichever thread was
+//   at work, while others go on. That thread reports the failure and ends the process
+//   with `std::_Exit`, which runs no exit handler. One thread may do this, and any other
+//   that fails is held for ever.
+// - Another failure ends the run before the guest's `main`, such as a unit that cannot
+//   be lowered while the program is loaded. It is reported and becomes the result of
+//   `runTool`.
+//
+// The file is compiled a second time with `ECO_RUN_TIER_TESTING`, for a host that is
+// used only in tests. That build also reads the variables of `EcoTierTesting.h`.
 //
 //===----------------------------------------------------------------------===//
 #include "EcoRunDriver.h"
 
-#include "EcoBackend.h"          // eco::ecoTargetIdentity (13)
-#include "EcoRunBuildId.h"       // eco::run::buildId (13)
-#include "EcoRunCache.h"         // eco::run::cache (13)
-#include "EcoUnitLoweringKey.h"  // eco::jit::appendObjectLoweringKey (13)
+#include "EcoBackend.h"          // eco::ecoTargetIdentity
+#include "EcoRunBuildId.h"       // eco::run::buildId
+#include "EcoRunCache.h"         // eco::run::cache
+#include "EcoUnitLoweringKey.h"  // eco::jit::appendObjectLoweringKey
 
-#include "EcoJITLink.h"          // eco::jit::jitLinkerName (11)
-#include "EcoJitTls.h"           // eco::jit::decideHostTls (12)
-#include "EcoJITTypes.h"         // eco::jit::SpeculatePolicy, parseSpeculatePolicy (06)
-#include "EcoJitResolver.h"      // eco::jit::onCompileThread (05)
+#include "EcoJITLink.h"          // eco::jit::jitLinkerName
+#include "EcoJitTls.h"           // eco::jit::decideHostTls
+#include "EcoJITTypes.h"         // eco::jit::SpeculatePolicy, parseSpeculatePolicy
+#include "EcoJitResolver.h"      // eco::jit::onCompileThread
 #include "EcoLazyEngine.h"       // eco::jit::currentLoweringFunction, absorbSpeculativeFatal
 #include "EcoNativeDriver.h"     // eco::initializeLLVMNativeTarget
-#include "EcoObjectLowering.h"   // eco::LoweringError, eco::LoweringStage (05)
-#include "EcoProgramLoader.h"    // eco::jit::loadProgram, LoadOptions, LinkedProgram (05)
-#include "EcoSpeculation.h"      // eco::jit::kDefaultSpeculatePolicy (06)
-#include "EcoTiering.h"          // eco::jit::TierPolicy, resolveTierHotNs (tiering 05)
+#include "EcoObjectLowering.h"   // eco::LoweringError, eco::LoweringStage
+#include "EcoProgramLoader.h"    // eco::jit::loadProgram, LoadOptions, LinkedProgram
+#include "EcoSpeculation.h"      // eco::jit::kDefaultSpeculatePolicy
+#include "EcoTiering.h"          // eco::jit::TierPolicy, resolveTierHotNs
 #ifdef ECO_RUN_TIER_TESTING
-#include "EcoTierTesting.h"      // the test host's switches and checks (tiering 06)
+#include "EcoTierTesting.h"      // the test host's switches and checks
 #endif
-#include "EcoUnitLowering.h"     // eco::unitCodegenOptions (05)
-#include "EcoUnitScheduler.h"    // eco::jit::LazyTotals, kDefaultJitThreadsCap (05)
-#include "JitCrashReport.h"      // eco::run::installCrashReporter, ... (15)
-#include "JitTooling.h"          // eco::run::ToolingOptions, makeCodeMapListener (15)
+#include "EcoUnitLowering.h"     // eco::unitCodegenOptions
+#include "EcoUnitScheduler.h"    // eco::jit::LazyTotals, kDefaultJitThreadsCap
+#include "JitCrashReport.h"      // eco::run::installCrashReporter, ...
+#include "JitTooling.h"          // eco::run::ToolingOptions, makeCodeMapListener
 #include "LoweringStats.h"
 #include "allocator/Allocator.hpp"
 #include "allocator/RuntimeExports.h"
 #include "platform/ProgramStart.hpp"
-#include "platform/SignalReserve.hpp"   // eco_signal_reserve (SYS_013)
+#include "platform/SignalReserve.hpp"   // eco_signal_reserve
 
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Support/BLAKE3.h"
@@ -66,58 +84,67 @@
 #endif
 
 extern "C" {
-void eco_register_all_effect_managers();   // elm-kernel/src/KernelExports.h
-void Eco_Kernel_register_all_gc_roots();   // eco-kernel/src/eco-kernel/MVarExports.cpp
+/// Registers the effect managers of the kernels with the runtime. Defined in elm-kernel.
+void eco_register_all_effect_managers();
+/// Registers the locations in the kernels that hold Elm values, so that the garbage
+/// collector finds them. Defined in eco-kernel.
+void Eco_Kernel_register_all_gc_roots();
 }
 
 namespace eco::run {
 namespace {
+/// The clock of the lowering statistics, which every time in this file is taken on.
 using Clock = LoweringStats::Clock;
 
-// The ECO_RUN_* tooling switches (plans/eco-run-jit-15-tooling-and-release.md, D1), read once in
-// runTool after the command line.
+/// The switches for profilers, debuggers and the crash report. `runTool` reads them from the
+/// environment, before it prepares the program. Until then they have their defaults.
 ToolingOptions gTooling;
-// The code-map listener every object of the run passes (D2). Never deleted: the crash handler may
-// read the map until the process ends.
+/// The listener that keeps the map from code addresses to function names. The engine announces
+/// each object to it as the object is linked. Null until `prepareProgram` makes it. It is never deleted, because the
+/// crash handler may read the map until the process ends.
 jit::JitObjectListener *gCodeMap = nullptr;
-// The status runTool returned, which the process then exits with; -1 until it returned.
+/// The status that `runTool` is about to return, or -1 until then.
 std::atomic<int> gReturnedStatus{-1};
 
-// Returns `d` in whole milliseconds.
+/// Returns `d` in milliseconds, without the fraction.
 long long millis(Clock::duration d) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
 }
 
-/**
- * What the hooks, the exit report and the failure paths share. eco-run runs one program per
- * process. Allocated once and never freed, so that a compile thread or an atexit handler can use
- * it while the process exits.
- */
+/// What the program hooks, the exit handler and the failure paths share. There is one for the
+/// process, which `host` returns. It is never freed, because a compile thread or an exit handler
+/// may use it while the process exits.
+///
+/// The atomic members may be used by any thread. The others are set before `eco::runProgram` is
+/// called, except `atMain`, `error` and `tierRan`.
 struct HostState {
+    /// The program being run, or null until `runPreparedProgram` is called. Not owned.
     PreparedProgram *program = nullptr;
-    LoweringStats *stats = nullptr;          // null without a report
-    std::string readyFile;                   // empty without --ready-file
+    LoweringStats *stats = nullptr;          ///< Null if no report was asked for. Not owned.
+    std::string readyFile;                   ///< As `Options::readyFile`.
     bool verbose = false;
-    std::atomic<bool> readyWritten{false};   // beforeMain wrote the ready file, not yet marked failed
-    std::atomic<bool> mainEntered{false};    // callMain called the guest's main
-    std::atomic<bool> finished{false};       // finishRun ran
-    std::atomic<bool> failing{false};        // a failure is being reported (one reporter)
-    bool tierRan = false;                    // finishRun: tiering was running at main
-    bool skipFinish = false;                 // test host only: leave the engine running at exit
-    bool cacheSettle = false;                // test host only: wait for the cache's stores at exit
-    bool runProfFlush = false;               // test host only: a last run-profile snapshot, written
-    bool runProfileGiven = false;            // ECO_RUN_KEEP_PROFILE was set (the verbose reason)
-    jit::LazyTotals atMain{};                // the engine's totals when main was reached
-    std::string error;                       // the reason a hook failed
+    /// Whether the ready file holds "ready". False again once `markReadyFileFailed` has begun.
+    std::atomic<bool> readyWritten{false};
+    std::atomic<bool> mainEntered{false};    ///< Whether the guest's `main` was called.
+    std::atomic<bool> finished{false};       ///< Whether `finishRun` has begun its work.
+    std::atomic<bool> failing{false};        ///< Whether a thread has claimed the reporting of a failure.
+    bool tierRan = false;                    ///< Whether tiering was on as `main` started. Set by `finishRun`.
+    // Only a test host sets these three.
+    bool skipFinish = false;                 ///< Leave the engine running at exit, and print no report.
+    bool cacheSettle = false;                ///< Wait at exit until the cache has stored what is waiting.
+    bool runProfFlush = false;               ///< Write a last snapshot of the run profile at exit.
+    bool runProfileGiven = false;            ///< Whether `ECO_RUN_KEEP_PROFILE` is set.
+    jit::LazyTotals atMain{};                ///< The engine's totals just before the guest's `main`.
+    std::string error;                       ///< Why a program hook failed, or empty.
 };
 
-// Returns the process's one HostState.
+/// Returns the process's one `HostState`. The reference is always valid.
 HostState &host() {
     static HostState *state = new HostState;
     return *state;
 }
 
-// Returns `text` on one line: newlines become "; ", trailing ones are dropped.
+/// Returns `text` as one line. Line ends at its end are dropped, and other newlines become "; ".
 std::string oneLine(llvm::StringRef text) {
     std::string out;
     for (char c : text.rtrim("\r\n")) {
@@ -129,9 +156,11 @@ std::string oneLine(llvm::StringRef text) {
     return out;
 }
 
-// Rewrites the ready file to "failed\n" if beforeMain wrote it, so that a 125 after the guest
-// started looks like every other failure eco-run detects: status 125 and no "ready\n" file
-// (M33g, M35c). Only if the rewrite fails is the file deleted.
+/// Replaces the content of the ready file by "failed" if `beforeMain` has written "ready" to it.
+/// Otherwise, and in later calls, does nothing.
+///
+/// Whoever reads the file can then tell that the run failed, although the guest had started. If the
+/// file cannot be rewritten, it is deleted.
 void markReadyFileFailed() {
     HostState &h = host();
     if (!h.readyWritten.exchange(false))
@@ -145,17 +174,20 @@ void markReadyFileFailed() {
         std::remove(h.readyFile.c_str());
 }
 
-// Ends the process with 125 without atexit handlers, after flushing every stdio stream (sub-plan
-// 05 Design 14: _Exit does not flush, and guest output must not be lost).
+/// Ends the process with `kHostFailureStatus`, without running exit handlers or destructors.
+///
+/// The output streams of C++ and C are flushed first, because `std::_Exit` does not do it and the
+/// guest's output must not be lost.
 [[noreturn]] void exitHostFailure() {
     std::cout.flush();
     std::fflush(nullptr);
     std::_Exit(kHostFailureStatus);
 }
 
-// Lets only the first failing thread report: any later one (a second compile thread failing at
-// the same time) waits here until the first ends the process. A thread that fails again while it
-// reports ends the process at once.
+/// Makes the calling thread the one that reports a failure. The caller must then end the process.
+///
+/// If another thread has been first, the call never returns, and that thread ends the process. If this
+/// thread is already reporting, so that it has failed again while doing so, the process ends at once.
 void claimReporter() {
     thread_local bool reporting = false;
     if (reporting)
@@ -166,26 +198,33 @@ void claimReporter() {
     reporting = true;
 }
 
-// A unit failed to lower or link after prepareProgram returned, or LLVM reported a fatal error
-// while one was being lowered on demand, at start-up or eagerly (M33g). Runs on the compile
-// thread, the mutator parked. Speculative jobs never get here (06 Design 8).
+/// Reports that the unit of `function` cannot be lowered or linked, for the reason `error`, and ends
+/// the process with `kHostFailureStatus`.
+///
+/// `function` is normally the function whose first call asked for the unit. This is for failures
+/// that end the run. A failed attempt to lower a unit ahead of its first call, or to lower it again,
+/// normally does not.
 [[noreturn]] void failUnit(llvm::StringRef function, llvm::StringRef error) {
     claimReporter();
     markReadyFileFailed();
-    // One string, one write on the unbuffered stderr.
+    // One string, so that it is written in one piece: `errs` has no buffer.
     llvm::errs() << ("eco-run: cannot lower or link " + function.str() + ": " + oneLine(error) +
                      "\n");
     exitHostFailure();
 }
 
-// LLVM's fatal-error and bad-alloc handler for the whole run. Never returns.
+/// Handles a fatal error or a failed allocation that LLVM reports, for the reason `reason`. It is
+/// installed for the rest of the process, and may be called on any thread. It never returns.
+///
+/// A thread that was lowering a unit ahead of its first call, or lowering one again, is normally parked,
+/// that is, stopped for ever, and the run goes on. The same holds for the background threads that load the
+/// program's module from the object cache and that write the program's items for it. Otherwise the error is
+/// reported and the process ends with `kHostFailureStatus`. The exception is a write error on an LLVM output
+/// stream after the guest has finished, which is only a warning and leaves the exit status alone.
 void fatalLlvmError(void *, const char *reason, bool) {
-    // An LLVM output stream with a write error left pending reports it when it is destroyed. The
-    // jitdump writer's stream is a static of LLVM's, destroyed at exit, so a jitdump file that hit
-    // RLIMIT_FSIZE or a full disk would end the process with 125 after the guest finished (review
-    // round 2026-12-17, R7). Once the run finished that is a warning, and the process keeps the
-    // status it is exiting with (SYS_009): runTool's, or the code the guest exited with. Written
-    // with stdio: llvm::errs() may already be destroyed here.
+    // An LLVM file stream that has met a write error, such as a full disk, reports it when it is
+    // destroyed. The stream of the jitdump file is taken to be destroyed only during the exit. The
+    // warning is written with stdio, because `llvm::errs()` may be destroyed by now.
     if (host().finished.load() && llvm::StringRef(reason).starts_with("IO failure on output stream")) {
         const std::string line = std::string("eco-run: warning: ") +
                                  (gTooling.jitdump ? "ECO_RUN_JITDUMP: " : "") + oneLine(reason) +
@@ -195,10 +234,7 @@ void fatalLlvmError(void *, const char *reason, bool) {
         std::fflush(nullptr);
         std::_Exit(returned >= 0 ? returned : eco_get_exit_code());
     }
-    // Sub-plan 06 Design 8: on a compile thread running a speculative job this marks the unit,
-    // parks the thread for ever and never returns; the unit is lowered again on its first call.
-    // Sub-plan 15 D6 step 7b: a crash report then lists the parked thread. It returns on any
-    // other thread.
+    // Does not return if the thread is parked.
     parkSpeculativeFatal(gTooling, reason);
     const llvm::StringRef function = jit::currentLoweringFunction();
     if (!function.empty())
@@ -209,7 +245,8 @@ void fatalLlvmError(void *, const char *reason, bool) {
     exitHostFailure();
 }
 
-// Parses a whole decimal string in [0, max] into `out`; false otherwise.
+/// Parses `s`, which must be a decimal number of at most `max` and nothing else, into `out`. For any
+/// other text, returns false and leaves `out` alone.
 bool parseUnsigned(std::string_view s, unsigned max, unsigned &out) {
     if (s.empty())
         return false;
@@ -221,28 +258,32 @@ bool parseUnsigned(std::string_view s, unsigned max, unsigned &out) {
     return true;
 }
 
-// ========== Program hooks (02's eco::ProgramHooks) ==========
+// The hooks that `eco::runProgram` calls. They run on the guest's thread.
 
+/// Checks that the engine is ready to run code, and prepares the calling thread for the crash
+/// report. Returns false, with the reason in `HostState::error`, if the stack maps are not valid.
+///
+/// A stack map tells the garbage collector where compiled code keeps Elm values. There is nothing to
+/// install, because the engine adds the maps of each unit before the unit's code can run. The check
+/// also makes sure that this thread sees the code that compile threads have written.
 bool installStackMap(void *) {
-    // The program thread's stack and alternate signal stack (D6), before __eco_init_globals runs
-    // the program's first code: a crash or a stack overflow there is reported in full (review
-    // round 2026-12-17, R2). 02 calls this hook on the program thread right before initGlobals.
+    // Here and not in `beforeMain`, because the guest's first code, which sets up its globals, runs
+    // before that. A crash in it should be reported in full too.
     if (gTooling.crashReport)
         prepareCrashReporterThread(CrashThreadKind::Program);
     HostState &h = host();
-    // Every unit linked so far added its stack-map section before prepareProgram returned
-    // (M33f); later units add theirs before any of their code can run. Nothing to install: ask
-    // the engine whether every section verifies (it runs a serialising instruction too).
     if (h.program->linked->stackMapsComplete())
         return true;
     h.error = "invalid stack map";
     return false;
 }
 
+/// Does what is left to do just before the guest's `main`: notes the time and the engine's totals,
+/// writes the ready file, and tells the engine that `main` starts, which starts speculation and
+/// tiering. Returns false, with the reason in `HostState::error`, if the ready file cannot be written.
 bool beforeMain(void *) {
     HostState &h = host();
     PreparedProgram &p = *h.program;
-    // No echoSessionErrors: 05's failure texts carry the session errors (03 open question 3).
     const Clock::time_point now = Clock::now();
     h.atMain = p.linked->lazyTotals();
     if (h.stats) {
@@ -267,11 +308,11 @@ bool beforeMain(void *) {
         }
         h.readyWritten.store(true);
     }
-    // Last: 05's split of the totals at main; 06 starts speculation here, and the engine starts
-    // its hot source on this thread (SYS_014).
+    // Last, so that the engine counts everything until here as work done before `main`, and on this thread,
+    // because a detector that samples measures the thread that makes this call.
     p.linked->engine->markMainStarted();
-    // The load resolved tiering on, and the hot source could not start after all: the run goes
-    // on without it.
+    // Tiering was on when the program was loaded, but the engine could not start looking for hot units.
+    // The run goes on without it.
     if (h.verbose && p.linked->tier == jit::TierPolicy::On &&
         p.linked->engine->tierPolicy() != jit::TierPolicy::On) {
         llvm::errs() << "eco-run: tier: off (" << jit::tierOffName(p.linked->engine->tierOff())
@@ -283,6 +324,7 @@ bool beforeMain(void *) {
     return true;
 }
 
+/// Calls the guest's `main` and stores its result in `*mainValue`. Always returns true.
 bool callMain(void *, int64_t *mainValue) {
     HostState &h = host();
     h.mainEntered.store(true);
@@ -290,20 +332,20 @@ bool callMain(void *, int64_t *mainValue) {
     return true;
 }
 
-// Runs on the program thread after the guest's main returned (02 calls it after callMain).
+/// Ends the crash report's use of the calling thread, once the guest's `main` has returned.
 void afterMain(void *) {
     if (gTooling.crashReport)
         forgetCrashReporterThread();
 }
 
-// The lazy engine's compile-thread hooks (05 calls them, CompileThreadHooks): register each
-// compile thread's stack with the crash reporter and name the unit it lowers (D6).
+/// Returns the hooks through which the crash report learns of the engine's background threads and of
+/// what each is working on.
 jit::CompileThreadHooks crashReporterHooks() {
     jit::CompileThreadHooks hooks;
     hooks.threadStarted = [] { prepareCrashReporterThread(CrashThreadKind::Compile); };
     hooks.threadEnding = [] { forgetCrashReporterThread(); };
-    // 06 sets currentLoweringReason() before it calls unitBegins; the crash handler never reads a
-    // thread_local, so the kind is copied into the thread's slot here.
+    // The engine has set the reason by now. It is handed over because the engine keeps it in a
+    // thread-local variable, which the crash handler does not read.
     hooks.unitBegins = [](const char *rootFunction) {
         noteCrashReporterLowering(rootFunction, crashLoweringKindFor(jit::currentLoweringReason()));
     };
@@ -311,8 +353,8 @@ jit::CompileThreadHooks crashReporterHooks() {
     return hooks;
 }
 
-// Prints D1's warning for a tooling switch this engine cannot honour: jitdump and debugger
-// registration need the JITLink linker on Linux. Printed once per switch, always.
+/// Prints a warning for each switch in `t` that was asked for and cannot be honoured: writing a jitdump
+/// file and registering code with a debugger both need Linux and the linker JITLink.
 void printLinkerWarnings(const ToolingOptions &t) {
 #if defined(__linux__)
     const char *needs = "needs the JITLink linker; this eco-run links with RuntimeDyld";
@@ -325,12 +367,20 @@ void printLinkerWarnings(const ToolingOptions &t) {
         llvm::errs() << "eco-run: warning: ECO_RUN_DEBUGGER " << needs << "; ignored\n";
 }
 
-// Every exit path after runProgram started: quiets the engine, then prints the report once if
-// the guest's main was entered. Called after runProgram returns and from atExit.
+/// Stops the engine's work, and prints the lowering report and the closing progress lines, as far as
+/// they were asked for. Only the first call does anything.
+///
+/// It runs after `eco::runProgram` has returned, or in the exit handler if the guest called `exit`. It
+/// does not print the report if the guest's `main` was never called, and of the progress lines then only the
+/// one about the code slab, the memory that holds the machine code. It waits for work in progress on the compile
+/// threads, so it must not run on one of them. If it does, the process ends with
+/// `kHostFailureStatus`.
+///
+/// It does not wait for the object cache's writer, so what is not stored when the process ends is lost. But it
+/// does wait while the program's module is being written for the cache, or loaded from it. A test host can ask
+/// for more waiting.
 void finishRun() {
     HostState &h = host();
-    // finishForExit waits for the compile threads' work, so it must never run on one (06 review
-    // S4): the late-failure and fatal-error paths end by _Exit, and no compile thread calls exit.
     if (jit::onCompileThread()) {
         llvm::errs() << "eco-run: internal error: the exit path ran on a compile thread\n";
         exitHostFailure();
@@ -339,17 +389,13 @@ void finishRun() {
         return;
     jit::LinkedProgram &linked = *h.program->linked;
 #ifdef ECO_RUN_TIER_TESTING
-    // ECO_RUN_TIER_TEST_HOLD=lower-no-finish: the control of the exit tests. The engine is not
-    // quieted, so the held tier job is in flight when the exit checker runs.
+    // For the test that a tier job in progress at exit is noticed.
     if (h.skipFinish)
         return;
 #endif
 #ifdef ECO_RUN_TIER_TESTING
-    // ECO_RUN_TIER_TEST_CACHE_SETTLE=1 (tiering 12): the program-item serialiser and the cache's
-    // writer finish their stores before the exit stops them, so a later run of a test finds them.
-    // Shipped hosts never wait for the cache (JITC_003).
-    // ECO_RUN_TIER_TEST_RUNPROF_FLUSH=1 (JitRunProfile, Design 5): a last snapshot (settle 0),
-    // written before the exit; at most 2 s.
+    // Lets a later run of the test find what this one stored. The snapshot is waited for at most 2 s, and
+    // the cache's writer at most 10 minutes. The wait for the program store has no limit.
     if (h.runProfFlush && h.mainEntered.load() && h.program->cache) {
         linked.engine->runProfileFlush();
         (void)h.program->cache->flushProfileForTest(2000);
@@ -361,10 +407,10 @@ void finishRun() {
             (void)h.program->cache->waitIdleForTest(600000);
     }
 #endif
-    linked.finishForExit();   // 05 (N5): nothing in flight, speculation and tier work stopped
-    h.tierRan = linked.lazyTotals().tierPolicy != 0;   // tiering was running at main
+    linked.finishForExit();
+    h.tierRan = linked.lazyTotals().tierPolicy != 0;
 #ifdef ECO_RUN_TIER_TESTING
-    // The per-program check of the forced legs: tier-1 code really ran.
+    // Whether tier-1 code really ran, if the test asked for it.
     if (h.mainEntered.load()) {
         bool exempt = false;
         const std::string failed = jit::tierTestCheck(&exempt);
@@ -376,15 +422,14 @@ void finishRun() {
         }
     }
 #endif
-    if (h.verbose) {   // sub-plan 15 (index 3.2): how much of the code slab the run used
+    if (h.verbose) {
         EcoJIT &j = linked.engine->jit();
         const auto [lo, hi] = j.codeSlabRange();
         llvm::errs() << "eco-run: JIT code slab: " << (hi - lo) - j.codeSlab().freeBytes() << " of "
                      << (hi - lo) << " bytes, " << j.stackMapSectionCount()
                      << " stack map sections\n";
     }
-    // Sub-plan 13: the cache's writer and prefetch stop at their next check; pending writes are
-    // dropped, never awaited (JITC_003). Nothing here waits for them.
+    // The number of jobs that were still waiting in the queue of the cache's writer. They are dropped.
     const uint64_t cachePending = cache::Cache::processExiting();
     if (!h.mainEntered.load())
         return;
@@ -397,7 +442,9 @@ void finishRun() {
         auto ns = [](uint64_t n) {
             return std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(n));
         };
-        // 01 "The lowering report" item 4 (all 16 rows are required) and 06 Design 13 (five).
+        // Tools find these rows by their names. All but those of the run profile and the cache are in every
+        // report, even if they are 0. A row's count need not be a number of events: some hold a number
+        // of threads or a policy.
         s.recordTotal("eco-run: process start to exit report",
                       Clock::now() - LoweringStats::processEpoch(), 1);
         s.recordTotal("eco-run: functions", zero, t.functions);
@@ -423,14 +470,11 @@ void finishRun() {
         s.recordTotal("eco-run: speculative units unused", ns(t.specUnusedNs),
                       t.specLowered - t.specUsed);
         s.recordTotal("eco-run: speculation exit wait", ns(t.exitWaitNs), t.exitWaitNs ? 1 : 0);
-        // Tiering 05: whether hot detection ran, and what it sampled.
         s.recordTotal("eco-run: tiering", zero, h.tierRan ? 1 : 0);
         s.recordTotal("eco-run: tier samples", ns(t.tierSampledNs), t.tierSamples);
-        // Tiering 06: the units lowered again and published, those left at tier 0, the exit.
         s.recordTotal("eco-run: tier-up units", ns(t.tierNs), t.tierPublished);
         s.recordTotal("eco-run: tier-up units abandoned", zero, t.tierAbandoned);
         s.recordTotal("eco-run: tier exit wait", ns(t.tierExitWaitNs), t.tierExitWaitNs ? 1 : 0);
-        // The run profile (JitRunProfile, Design 11): rows only when the run has one.
         if (linked.engine->runProfileMode() != cache::RunProfileMode::Off) {
             s.recordTotal("eco-run: run profile", ns(t.runProfJoinNs), t.runProfRecords);
             s.recordTotal("eco-run: run profile predicted units", zero, t.runProfPredicted);
@@ -446,11 +490,11 @@ void finishRun() {
         llvm::errs() << "eco-run: lowered " << t.unitsLowered << " of " << t.units << " units ("
                      << t.functionsLowered << " of " << t.functions << " functions), "
                      << t.pauses << " lazy pauses, longest " << millis(t.pauseMax) << " ms\n";
-        if (const uint64_t k = uint64_t(t.specFailed) + t.specFatal; k > 0)   // sub-plan 06
+        if (const uint64_t k = uint64_t(t.specFailed) + t.specFatal; k > 0)
             llvm::errs() << "eco-run: speculative lowering failed for " << k
                          << " units (lowered on first call)\n";
-        if (h.tierRan) {   // tiering 05 and 06
-            if (const jit::EitherSource *either = linked.engine->eitherSource())   // CGEN_108
+        if (h.tierRan) {
+            if (const jit::EitherSource *either = linked.engine->eitherSource())   // samples and counts
                 llvm::errs() << "eco-run: tier: " << jit::tierDetectName(linked.engine->tierDetect())
                              << ": " << linked.engine->tierUnitsOver() << " units over ("
                              << either->verdictsBy(jit::EitherSource::By::Sample) << " by "
@@ -480,25 +524,25 @@ void finishRun() {
                          << jit::tierFactsSourceName(linked.engine->tierFactsSource()) << " in "
                          << llvm::format("%.3f", (double)linked.engine->tierFactsWorkNs() / 1e9) << " s), "
                          << t.tierEntries << " first calls into tier-1 code\n";
-            if (t.tierLookups || t.tierParked)   // U21: before the tier facts were prepared
+            if (t.tierLookups || t.tierParked)   // jobs that came before the facts were ready
                 llvm::errs() << "eco-run: tier: before the facts: " << t.tierLookups << " lookups, "
                              << t.tierLookupHits << " found, " << t.tierParked << " parked ("
                              << llvm::format("%.3f", (double)t.tierParkedMaxNs / 1e9) << " s longest, "
                              << llvm::format("%.3f", (double)t.tierParkedNs / 1e9) << " s in all)\n";
-            if (linked.engine->tierSwap() != jit::TierSwap::Off)   // CGEN_109, CGEN_110
+            if (linked.engine->tierSwap() != jit::TierSwap::Off)
                 llvm::errs() << "eco-run: tier: swap " << jit::tierSwapName(linked.engine->tierSwap())
                              << ": " << t.tierSwapSites << " sites in " << t.tierSwapUnits
                              << " units, " << t.tierSwapArmed << " units armed, "
                              << t.tierSwapRefused << " not armed, " << t.tierSwaps
                              << " transfers\n";
-            if (jit::tierSwapLazy(linked.engine->tierSwap()))   // CGEN_110, HEAP_108
+            if (jit::tierSwapLazy(linked.engine->tierSwap()))
                 llvm::errs() << "eco-run: tier: loop entries: " << t.tierLoopWanted << " wanted, "
                              << t.tierLoopRequested << " requested, " << t.tierLoopLowered << " lowered, "
                              << t.tierLoopArmed << " armed, " << t.tierLoopRefused << " refused, "
                              << t.tierLoopFailed << " failed, " << t.tierLoopCancelled + t.tierLoopAbandoned
                              << " dropped, " << llvm::format("%.3f", (double)t.tierLoopNs / 1e9)
                              << " s lowering and linking, " << t.tierLoopTextBytes << " bytes of code\n";
-            if (linked.engine->profileArena()) {   // CGEN_112, CGEN_113: only with a profile
+            if (linked.engine->profileArena()) {
                 const jit::ProfileSummary ps = linked.engine->profileSummary();
                 llvm::errs() << "eco-run: tier: profile "
                              << eco::unitProfilingName(linked.engine->tierProfile()) << ": "
@@ -509,36 +553,35 @@ void finishRun() {
                              << " units with feedback (" << ps.tierHits << " tier-1 cache hits), "
                              << ps.matched << " functions matched, " << ps.mismatch << " mismatched, "
                              << ps.armsEmitted << " arms emitted, " << ps.armsInlined << " inlined\n";
-                // U21 (JITC_001): tier-1 objects found through the manifest's recorded feedback.
+                // Tier-1 objects found in the cache under the call targets that an earlier run recorded.
                 llvm::errs() << "eco-run: tier: feedback fallback "
                              << (linked.engine->tierFeedbackFallback() ? "on" : "off") << ": "
                              << ps.fallbackHits << " hits of " << ps.fallbackLookups << " lookups\n";
             }
         }
-        if (unitCache) {   // sub-plan 13, Design 11
+        if (unitCache) {
             const cache::Counters c = unitCache->counters();
             llvm::errs() << "eco-run: cache: " << c.hits << " hits (" << c.speculativeHits
                          << " speculative, " << c.tierHits << " tier), " << c.misses << " misses, " << c.stored << " stored, "
                          << c.storeFailed << " store failures, " << cachePending
                          << " not stored at exit, " << c.loadFailed << " load failures\n";
-            if (linked.manifest)   // tiering 12, A4
+            if (linked.manifest)
                 llvm::errs() << "eco-run: cache: manifest: " << linked.manifest->hits() << " hits, "
                              << linked.manifest->misses() << " misses ("
                              << linked.manifest->reused.load() << " keys reused, "
                              << linked.manifest->keysChecked.load() << " checked, "
                              << linked.manifest->keysDiffer.load() << " differ), "
                              << linked.manifest->size() << " entries\n";
-            if (const jit::ProgramModuleLoad *ml = linked.engine->moduleLoad())   // tiering 12, A5
+            if (const jit::ProgramModuleLoad *ml = linked.engine->moduleLoad())
                 llvm::errs() << "eco-run: cache: program module: " << ml->stateName() << " in the background ("
                              << llvm::format("%.3f", std::chrono::duration<double>(ml->loadTime()).count())
                              << " s), " << ml->waits() << " waits, "
                              << llvm::format("%.3f", std::chrono::duration<double>(ml->waitTime()).count())
                              << " s waiting\n";
-            if (linked.programStore)   // tiering 12: what the serialiser had not handed over
+            if (linked.programStore)
                 llvm::errs() << "eco-run: cache: program: " << linked.programItemsNotStored << " of "
                              << linked.programStore->wanted() << " items not stored at exit"
                              << (linked.programStore->parked() ? " (serialiser parked)" : "") << "\n";
-            // The run profile (JitRunProfile, Design 11).
             {
                 const cache::RunProfileMode m = linked.engine->runProfileMode();
                 if (m == cache::RunProfileMode::Off) {
@@ -575,11 +618,10 @@ void finishRun() {
     }
 }
 
-// The atexit handler: a guest that calls exit ends here (registered after the GC statistics'
-// handler, so it runs before it).
+/// The exit handler: calls `finishRun`, for a guest that ends by calling `exit`.
 void atExit() { finishRun(); }
 
-// Returns the name of a ProgramStatus.
+/// Returns the name of `s`. The text is static.
 const char *statusName(ProgramStatus s) {
     switch (s) {
     case ProgramStatus::Ran: return "Ran";
@@ -591,21 +633,23 @@ const char *statusName(ProgramStatus s) {
     return "unknown";
 }
 
-// Prints the "eco-run: " line for an error of loadProgram (plan, "Exit status").
+/// Prints the error `err` of loading the program as one line, worded by the stage that failed. For an error
+/// in the MLIR itself the line only says that the file cannot be loaded, because MLIR has printed the
+/// details.
 void reportPrepareError(const Options &o, llvm::Error err) {
     llvm::handleAllErrors(
         std::move(err),
         [&](const LoweringError &e) {
             switch (e.stage()) {
-            case LoweringStage::Parse:   // MLIR's diagnostics are already on stderr
+            case LoweringStage::Parse:
                 llvm::errs() << ("eco-run: cannot load " + o.inputPath + "\n");
                 break;
-            case LoweringStage::Pipeline:   // pass diagnostics are already on stderr
+            case LoweringStage::Pipeline:   // without a text, the passes have printed the details
                 llvm::errs() << (e.text().empty()
                                      ? std::string("eco-run: lowering failed\n")
                                      : "eco-run: lowering failed: " + oneLine(e.text()) + "\n");
                 break;
-            case LoweringStage::Plan:   // for example a malformed ECO_JIT_UNIT_MAX_OPS (05)
+            case LoweringStage::Plan:   // for example a bad `ECO_JIT_UNIT_MAX_OPS`
                 llvm::errs() << ("eco-run: " + oneLine(e.text()) + "\n");
                 break;
             case LoweringStage::Symbols:
@@ -623,7 +667,8 @@ void reportPrepareError(const Options &o, llvm::Error err) {
         });
 }
 
-// Prints the --verbose line of sub-plan 06's speculation policy as the engine resolved it.
+/// Prints the progress line about speculation, which is lowering units ahead of their first call: the policy
+/// of the run, or that it is off and, where that follows from `eager` or the number of threads, why.
 void printSpeculateLine(EagerReason eager, const PreparedProgram &p) {
     if (eager == EagerReason::Platform)
         llvm::errs() << "eco-run: speculate: off (platform)\n";
@@ -638,11 +683,12 @@ void printSpeculateLine(EagerReason eager, const PreparedProgram &p) {
                      << "\n";
 }
 
-// Prints the --verbose line of tiering as the load resolved it: hot units are lowered again at
-// kTierUpLevel on <k> threads (HEAP_106), or the reason tiering is off.
+/// Prints the progress line about tiering: how the loaded program will tier, or why it will not. If the run
+/// tiers and finds hot units by counting alone, a second line says that a value of `ECO_RUN_TIER_HOT_MS` other
+/// than 0 is ignored.
 void printTierLine(const PreparedProgram &p) {
     if (p.linked->tier == jit::TierPolicy::On && p.linked->engine->eitherSource())
-        // A test host's either detector (CGEN_108).
+        // Only in a test host: samples and counts.
         llvm::errs() << "eco-run: tier: on (to -O" << jit::kTierUpLevel << ", "
                      << p.linked->tierThreads << " threads, "
                      << jit::tierDetectName(p.linked->engine->tierDetect()) << ", hot "
@@ -651,21 +697,19 @@ void printTierLine(const PreparedProgram &p) {
                      << ", swap " << jit::tierSwapName(p.linked->engine->tierSwap()) << ")\n";
     else if (p.linked->tier == jit::TierPolicy::On &&
              p.linked->engine->tierDetect() != jit::TierDetect::Sample) {
-        // A counting detector (CGEN_108): count-loops is the default of every host. Theta
-        // (ECO_RUN_TIER_HOT_MS) plays no part unless it is 0, which forces every unit.
+        // It counts, as in every run of `eco-run`. The time in `ECO_RUN_TIER_HOT_MS` means nothing here,
+        // except that 0 makes every unit that may tier hot.
         llvm::errs() << "eco-run: tier: on (to -O" << jit::kTierUpLevel << ", "
                      << p.linked->tierThreads << " threads, "
                      << jit::tierDetectName(p.linked->engine->tierDetect()) << ", hot "
                      << p.linked->engine->tierHotCalls() << " calls"
                      << (p.linked->engine->tierHotNs() == 0 ? ", forced" : "")
                      << ", swap " << jit::tierSwapName(p.linked->engine->tierSwap()) << ")\n";
-        // There is no threshold option under counting (plans/eco-run-tiering-10-switch-on.md):
-        // say so rather than let a value pass silently.
         if (const char *v = std::getenv("ECO_RUN_TIER_HOT_MS"); v && p.linked->engine->tierHotNs() != 0)
             llvm::errs() << "eco-run: tier: ECO_RUN_TIER_HOT_MS=" << v
                          << " ignored (units are hot by count; only 0 has a meaning)\n";
     } else if (p.linked->tier == jit::TierPolicy::On)
-        // A test host's sampler alone (SYS_014).
+        // Only in a test host: samples.
         llvm::errs() << "eco-run: tier: on (to -O" << jit::kTierUpLevel << ", "
                      << p.linked->tierThreads << " threads, hot "
                      << llvm::format("%g", (double)p.linked->engine->tierHotNs() / 1e6)
@@ -679,9 +723,8 @@ PreparedProgram::PreparedProgram() = default;
 PreparedProgram::~PreparedProgram() = default;
 
 bool lazyVerifiedHere() {
-    // 05's platform rule (M33c): empty on Linux x86-64; "platform" on macOS arm64 until 05's Mac
-    // step passes, on Windows in this series, and on any other CPU. 05's loader applies the same
-    // rule by itself; eco-run asks only to name the reason in --verbose.
+    // The loader applies the same rule by itself. `eco-run` asks in order to name the reason, and to choose the
+    // base level.
     return jit::lazyUnsupportedReason().empty();
 }
 
@@ -720,9 +763,8 @@ bool parseCommandLine(int argc, const char *const *argv, Options &o, Command &co
             o.optimize = false;
             continue;
         }
-        // `eco`'s --optimize; the later of it and -O<n> wins. eco-run cannot change the
-        // front-end mode (its input is built) and cannot see Debug uses, so it refuses nothing.
-        // The level it gives is chosen by `chooseRunLevel`: -O0 with tiering, else -O2.
+        // Unlike `eco make --optimize`, this cannot refuse a program that uses `Debug`: the MLIR does not
+        // show it.
         if (a == "--optimize") {
             o.optLevel = 2;
             o.levelGiven = false;
@@ -771,7 +813,7 @@ bool parseCommandLine(int argc, const char *const *argv, Options &o, Command &co
                 }
                 continue;
             }
-            if (name == "--speculate") {   // sub-plan 06's policies
+            if (name == "--speculate") {
                 jit::SpeculatePolicy p;
                 if (!jit::parseSpeculatePolicy(v, p)) {
                     error = "--speculate expects off, plan or refs, not '" + v + "'";
@@ -780,7 +822,7 @@ bool parseCommandLine(int argc, const char *const *argv, Options &o, Command &co
                 o.speculate = v;
                 continue;
             }
-            if (name == "--tier") {   // tiering 05; the later occurrence wins
+            if (name == "--tier") {
                 jit::TierPolicy p;
                 if (!jit::parseTierPolicy(v, p)) {
                     error = "--tier expects off or on, not '" + v + "'";
@@ -828,7 +870,8 @@ bool parseCommandLine(int argc, const char *const *argv, Options &o, Command &co
         o.reportLowering = true;
     if (const char *v = std::getenv("ECO_JIT_EAGER"); v && std::strcmp(v, "1") == 0)
         o.eagerFromEnvironment = true;
-    // Applied by 05's loader (06 Design 11); checked here so the message reaches the user as is.
+    // Most of the variables below are read again when the program is prepared. They are checked here so that a bad
+    // value fails before any work, with this message.
     if (const char *v = std::getenv("ECO_RUN_SPECULATE")) {
         jit::SpeculatePolicy p;
         if (!jit::parseSpeculatePolicy(v, p)) {
@@ -836,8 +879,6 @@ bool parseCommandLine(int argc, const char *const *argv, Options &o, Command &co
             return false;
         }
     }
-    // Tiering 05: the same for ECO_RUN_TIER and ECO_RUN_TIER_HOT_MS, through the functions the
-    // loader resolves them with.
     if (const char *v = std::getenv("ECO_RUN_TIER")) {
         jit::TierPolicy p;
         if (!jit::parseTierPolicy(v, p)) {
@@ -851,21 +892,16 @@ bool parseCommandLine(int argc, const char *const *argv, Options &o, Command &co
             return false;
         o.tierHotMs = hotNs / 1'000'000;
     }
-    // Loop swapping (user ruling U13): ECO_RUN_TIER_SWAP=off|lazy, checked before any work.
     {
         jit::TierSwap swap;
         if (!jit::resolveProductTierSwap(swap, error))
             return false;
     }
-    // The tier-0 target profile and its arms (user ruling U20): ECO_RUN_TIER_PROFILE=off|on,
-    // checked before any work.
     {
         bool profile;
         if (!jit::resolveProductTierProfile(profile, error))
             return false;
     }
-    // The run profile (JitRunProfile): ECO_RUN_KEEP_PROFILE=off|record|on, default on; a bad
-    // value fails before any work.
     if (const char *v = std::getenv("ECO_RUN_KEEP_PROFILE")) {
         cache::RunProfileMode m;
         if (!cache::parseRunProfileMode(v, m)) {
@@ -962,18 +998,23 @@ std::string versionText() {
 
 namespace {
 
-// Opens the object cache the command line asks for (plans/eco-run-jit-13-warm-start-cache.md,
-// Design 6), or returns null: with --no-cache, ECO_RUN_CACHE=0 or no --cache-dir, and whenever
-// the cache cannot be used safely (no build ID, a diagnostic variable, a directory that is not
-// private or is on a network file system, ...). Never fails the run.
+/// Opens the object cache that `o` asks for, or returns null if the run has none. A problem met here does
+/// not itself fail the run.
+///
+/// The cache is off if it was not asked for or was turned off, and also if it cannot be used safely, for
+/// example because `eco-run` has no build ID or the directory's mode lets its group or others write to it.
+/// With `Options::verbose` the reason is printed.
+///
+/// Objects are found again only by runs with the same engine key. It is made here from what holds for the
+/// whole run, such as the build of `eco-run`, the processor and the settings for lowering and linking. `lo`
+/// must therefore already hold the settings that the program will be loaded with, the base level included.
 std::unique_ptr<cache::Cache> openUnitCache(const Options &o, const jit::LoadOptions &lo) {
     cache::Config cfg = cache::resolveConfig(o.cacheDir, o.noCache);
     cfg.verbose = o.verbose;
-    // JitRunProfile: unset means the default mode (`on`, OD2).
     (void)cache::parseRunProfileMode(o.runProfile.empty() ? cache::kRunProfileDefaultMode : o.runProfile,
                                      cfg.profileMode);
-    // The profile id's input path (Design 3): not under `eco run`, whose input is a per-process
-    // file (eco-run-<Root>-<pid>.mlir, deleted once read): its id is the record's (02.0 Notes).
+    // The path helps to name the program's run profile. An input that is deleted after reading is taken to be a
+    // temporary file with a new name in each run, so its path would only prevent runs from being matched.
     cfg.inputPath = o.deleteInput ? std::string() : o.inputPath;
     if (o.verbose) {
         const std::string &id = buildId();
@@ -991,8 +1032,8 @@ std::unique_ptr<cache::Cache> openUnitCache(const Options &o, const jit::LoadOpt
         off("eco-run has no build ID");
     std::string lowering, codegen;
     if (cfg.enabled) {
-        // The function loadProgram calls; an error here is loadProgram's error too, which it
-        // reports itself, so the cache only turns off.
+        // An error here is met again when the program is loaded, and is reported then. For the cache it is only
+        // a reason to be off.
         llvm::Expected<ObjectLoweringOptions> olo = jit::objectLoweringOptionsFor(lo);
         if (!olo)
             off("lowering options: " + llvm::toString(olo.takeError()));
@@ -1054,14 +1095,12 @@ RunLevel chooseRunLevel(const Options &o, const TierInputs &in) {
     RunLevel r;
     jit::TierPolicy requested = jit::TierPolicy::Default;
     if (!o.tier.empty())
-        (void)jit::parseTierPolicy(o.tier, requested);   // validated by the parser
+        (void)jit::parseTierPolicy(o.tier, requested);   // the parser has checked it
     const bool undecided = requested == jit::TierPolicy::Default && !in.probes.environment;
-    // A run with no -O<n> is in one of eco's two modes (dev, or optimized under --optimize), and
-    // both tier by default (user ruling U8); a run at an explicit level has this host's default.
     const bool modeLevel = o.optimize || !o.levelGiven;
     if (undecided && (modeLevel || jit::kDefaultTierPolicy == jit::TierPolicy::On))
         requested = jit::TierPolicy::On;
-    // In a mode the question is asked for base level 0: the level follows the answer.
+    // In a mode, the question is whether the run would tier from level 0. The level follows the answer.
     const unsigned asked = modeLevel ? 0 : o.optLevel;
     r.tier = jit::resolveTierPolicyWith(requested, in.lazy, asked, in.threads, in.probes, r.error,
                                         r.why);
@@ -1073,13 +1112,12 @@ RunLevel chooseRunLevel(const Options &o, const TierInputs &in) {
         }
     }
     if (modeLevel) {
-        // Untiered, dev mode is -O0 throughout and optimized mode -O2 throughout.
         r.baseLevel = o.optimize && r.tier != jit::TierPolicy::On ? 2 : 0;
         r.loaderTier = r.tier;
     } else {
         r.baseLevel = o.optLevel;
-        // The loader resolves the same request again and names the same reason; a pre-flight
-        // refusal is the one answer it cannot find by itself.
+        // The loader decides again from what was requested, and gives the same reason. The one answer it
+        // does not find is that of the pre-flight question.
         r.loaderTier = r.tier == jit::TierPolicy::Off && requested == jit::TierPolicy::On &&
                                r.why == jit::TierOff::CoreSync
                            ? jit::TierPolicy::Off
@@ -1089,8 +1127,7 @@ RunLevel chooseRunLevel(const Options &o, const TierInputs &in) {
 }
 
 namespace {
-// The first two --verbose lines of a run: the input and the base level `chooseRunLevel` gave
-// it, then whether units are lowered lazily.
+/// Prints the first two progress lines of a run: the input with its base level, and whether the run is lazy.
 void printPreparingLines(const Options &o, unsigned baseLevel) {
     llvm::errs() << "eco-run: preparing " << o.inputPath << " at -O" << baseLevel << "\n";
     switch (eagerReason(o)) {
@@ -1103,18 +1140,18 @@ void printPreparingLines(const Options &o, unsigned baseLevel) {
 } // namespace
 
 std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats *stats) {
-    eco::initializeLLVMNativeTarget();   // idempotent
+    eco::initializeLLVMNativeTarget();   // may be called again by the loader
     std::unique_ptr<llvm::MemoryBuffer> input;
     {
         std::optional<LoweringStats::Scope> scope, read;
         if (stats) {
-            // Start-up rows (tiering 12, S0): everything before the input is read, as one span.
+            // One row for everything from the start of the process until here.
             stats->record("start: before parse", Clock::now() - LoweringStats::processEpoch());
             scope.emplace(*stats, "MLIR parse + verify");
             read.emplace(*stats, "  start: read input");
         }
-        // IsVolatile: read into private memory, never mapped, so the bytes stay valid after the
-        // file is deleted or changed (M5).
+        // `IsVolatile` tells LLVM that the file may change while the bytes are in use. It may be deleted
+        // below, or be written again by somebody else.
         auto file = llvm::MemoryBuffer::getFile(o.inputPath, /*IsText=*/false,
                                                 /*RequiresNullTerminator=*/true,
                                                 /*IsVolatile=*/true);
@@ -1138,45 +1175,39 @@ std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats 
     lo.jitThreads = o.jitThreads;
     lo.eager = eagerReason(o) != EagerReason::None;
     lo.closedWorld = true;
-    lo.verbose = o.verbose;   // 05 prints "eco-run: pinned units: <k>" with it
+    lo.verbose = o.verbose;
     lo.stats = stats;
     lo.lateFailure = [](llvm::StringRef function, llvm::StringRef error) {
         failUnit(function, error);
     };
-    lo.epochMonotonicNs = static_cast<uint64_t>(   // the unit log's epoch (05 Design 18)
+    lo.epochMonotonicNs = static_cast<uint64_t>(   // the unit log's times start with the process
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             LoweringStats::processEpoch().time_since_epoch())
             .count());
     if (!o.speculate.empty())
-        (void)jit::parseSpeculatePolicy(o.speculate, lo.speculate);   // validated by the parser
+        (void)jit::parseSpeculatePolicy(o.speculate, lo.speculate);   // the parser has checked it
     if (o.tierHotMs)
         lo.tierHotNs = *o.tierHotMs * 1'000'000ull;
-    // Loop swapping (user ruling U13, CGEN_110, HEAP_108): lazy loop entries in every tiered run
-    // unless ECO_RUN_TIER_SWAP=off (validated by the parser). It does nothing when the run does
-    // not tier or its base level is not 0. A test host's ECO_RUN_TIER_TEST_SWAP overrides it below.
+    // Whether running loops may move to tier-1 code, and whether tier-0 code records the targets of calls
+    // through closures. The parser has checked both variables. Neither has an effect unless the run tiers from
+    // level 0. A test host can choose other values below.
     {
         std::string error;
         (void)jit::resolveProductTierSwap(lo.tierSwap, error);
     }
-    // The tier-0 target profile and the guarded arms of tier 1 (user ruling U20, CGEN_112,
-    // CGEN_113): in every tiered run at base level 0 unless ECO_RUN_TIER_PROFILE=off (validated
-    // by the parser). It does nothing when the run does not tier or its base level is not 0. A
-    // test host's ECO_RUN_TIER_TEST_PROFILE overrides it below.
     {
         std::string error;
         bool profile = false;
         (void)jit::resolveProductTierProfile(profile, error);
         lo.tierProfile = profile ? eco::UnitProfiling::Targets : eco::UnitProfiling::None;
     }
-    // The run profile (JitRunProfile): the mode (unset: `on`, OD2), and the techniques the product
-    // keeps (LB and SD; a test host's ECO_RUN_TIER_TEST_RUNPROF chooses below).
     (void)cache::parseRunProfileMode(o.runProfile.empty() ? cache::kRunProfileDefaultMode : o.runProfile,
-                                     lo.runProfile);   // checked by the parser
+                                     lo.runProfile);   // the parser has checked it
     lo.runProfileUse = cache::kRunProfileKeptUse;
     host().runProfileGiven = !o.runProfile.empty();
 #ifdef ECO_RUN_TIER_TESTING
-    // This driver is the test host's (eco-run-tiertest): the test variables, and the check at
-    // exit that no tier work is in flight, registered before the program is loaded.
+    // The exit check is registered before the program is loaded, so that it runs after the exit handlers that
+    // are registered later.
     {
         std::string error;
         jit::TierTestEnvironment env;
@@ -1190,10 +1221,7 @@ std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats 
         jit::installTierExitChecker("eco-run: ");
     }
 #endif
-    // The base level and the tier policy, before the load (tiering 10, user ruling U8): a run
-    // with no -O<n> tiers from -O0; when it cannot, dev mode stays at -O0 and --optimize is -O2
-    // throughout. The probes are those of the run's detector (a test host may have chosen
-    // another above).
+    // The probes are those of the run's detector, which a test host may have chosen above.
     TierInputs inputs;
     inputs.lazy = eagerReason(o) == EagerReason::None;
     inputs.threads = jit::effectiveJitThreads(o.jitThreads, jit::availableCpuCount());
@@ -1216,7 +1244,7 @@ std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats 
         unitCache = openUnitCache(o, lo);
     }
     lo.unitCache = unitCache.get();
-    // Tiering 12, A1: the program key of this input, when the cache and its program level are on.
+    // The program key names the results of preparing this input, so that a later run can skip the work.
     if (unitCache && unitCache->programEnabled()) {
         std::optional<LoweringStats::Scope> scope;
         if (stats)
@@ -1227,10 +1255,8 @@ std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats 
         lo.programKey = cache::computeProgramKey(unitCache->engineKey(), digest, bytes.size());
         lo.programCache = unitCache.get();
     }
-    // Sub-plan 15: every object of the run passes the code map (D2), before the stub block and
-    // the data unit exist: the stub object (announceObject), the data unit, each unit lowered
-    // fresh, ahead (06) or loaded from the cache (13), as it links. Neither the listener nor the
-    // plugins below change an object or how it links, so the cache key does not see them.
+    // Set before the load, which links the first objects. Neither the listener nor the plugins below change an
+    // object or how it is linked, so the cache's keys need not know of them.
     if (!gCodeMap)
         gCodeMap = makeCodeMapListener(gTooling).release();
     lo.engine.objectListeners.push_back(gCodeMap);
@@ -1251,7 +1277,7 @@ std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats 
         printLinkerWarnings(gTooling);
 #endif
     }
-    // Before loadProgram starts the compile threads (D6).
+    // The loader starts the compile threads, so the hooks must be set before it is called.
     if (gTooling.crashReport)
         lo.compileThreadHooks = crashReporterHooks();
     llvm::Expected<jit::LinkedProgram> linked = jit::loadProgram(std::move(input), lo);
@@ -1261,15 +1287,15 @@ std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats 
     }
     auto p = std::make_unique<PreparedProgram>();
     p->linked = std::make_unique<jit::LinkedProgram>(std::move(*linked));
-    // The reason this driver found before the load (in either mode the loader was told "off"
-    // and would name the flag).
+    // In a mode the loader was only told "off", so it takes that to be the host's wish. The reason found before
+    // the load is the true one.
     if (level.tier == jit::TierPolicy::Off && p->linked->tier == jit::TierPolicy::Off)
         p->linked->tierOff = level.why;
     p->entry = p->linked->entry;
     p->initGlobals = p->linked->initGlobals;
     p->lazy = p->linked->lazy;
     p->compileThreads = p->linked->compileThreads;
-    p->cache = unitCache.release();   // like the engine, it lives until the process ends
+    p->cache = unitCache.release();   // never freed: the engine and its threads use it
     p->preparedAt = Clock::now();
     return p;
 }
@@ -1279,7 +1305,7 @@ int runPreparedProgram(PreparedProgram &program, const Options &o, LoweringStats
     argv.push_back(o.programName.c_str());
     for (const std::string &a : o.guestArgs)
         argv.push_back(a.c_str());
-    eco_set_guest_argv(static_cast<int>(argv.size()), argv.data());   // 02 copies it
+    eco_set_guest_argv(static_cast<int>(argv.size()), argv.data());   // copies the strings
 
     HostState &h = host();
     h.program = &program;
@@ -1295,15 +1321,14 @@ int runPreparedProgram(PreparedProgram &program, const Options &o, LoweringStats
     hooks.beforeMain = &beforeMain;
     hooks.callMain = &callMain;
     hooks.afterMain = &afterMain;
-    // newThread and honourExitMajorGc keep their defaults (true): 02 item 5.
 
     eco::installExitStatistics();
-    // Sub-plan 15 D6 stage 2: installExitStatistics replaced the crash reporter's handlers with
-    // the GC-statistics handler where the build has one; reinstall the reporter, chaining to it.
+    // In a build with GC statistics, the call above has replaced the crash reporter's signal handlers. The
+    // reporter now takes the signals first and passes them on to those handlers.
     if (gTooling.crashReport)
         rearmCrashReporter();
     markGuestStarted();
-    std::atexit(&atExit);   // after the statistics handler, so it runs before it
+    std::atexit(&atExit);   // registered after the GC statistics' handler, so it runs before it
     const eco::ProgramResult r = eco::runProgram(hooks);
     finishRun();
     if (r.status == eco::ProgramStatus::Ran)
@@ -1316,10 +1341,10 @@ int runPreparedProgram(PreparedProgram &program, const Options &o, LoweringStats
 }
 
 int runTool(int argc, char **argv) {
-    eco::initProgramProcess();   // first, before any output (02 item 1)
-    // SYS_013, SYS_014: eco-run keeps the sample signal for itself whether this run tiers or
-    // not, so what a guest can subscribe never depends on a switch. A failure (somebody handles
-    // the signal already) shows when tiering is resolved: off, reason timer.
+    eco::initProgramProcess();   // before any output
+    // The signal is reserved whether or not this run needs it, so that which signals a guest can subscribe to does
+    // not depend on an option. A failure is not an error here: a detector that needs the signal finds out by
+    // itself.
     (void)eco_signal_reserve(jit::kTierSampleSignal);
     Options o;
     Command cmd = Command::Run;
@@ -1339,12 +1364,11 @@ int runTool(int argc, char **argv) {
         return 0;
     }
 
-    // Sub-plan 15: the tooling switches, and the crash reporter's first stage (D6).
     gTooling = ToolingOptions::fromEnvironment();
     if (gTooling.crashReport)
         installCrashReporter(o.programName.c_str());
 
-    try {   // 02 item 7: the same throw Allocator::initialize would make on the program thread
+    try {   // on the guest's thread the same exception would call `std::terminate`
         uint32_t jitter = 0;
         (void)Elm::Allocator::environmentConfig(Elm::HeapConfig(), jitter);
     } catch (const std::exception &e) {
@@ -1352,8 +1376,7 @@ int runTool(int argc, char **argv) {
         return kHostFailureStatus;
     }
 
-    // Units are lowered until the process ends, so LLVM's fatal errors are eco-run's for the
-    // whole run (plan, "Exit status"). Never removed.
+    // Installed for the rest of the process, because units may be lowered until it ends.
     llvm::install_fatal_error_handler(&fatalLlvmError);
     llvm::install_bad_alloc_error_handler(&fatalLlvmError);
 
@@ -1364,7 +1387,7 @@ int runTool(int argc, char **argv) {
     const auto t0 = Clock::now();
     std::unique_ptr<PreparedProgram> program = prepareProgram(o, stats.get());
     if (!program) {
-        (void)stats.release();   // compile threads that ran may still hold it
+        (void)stats.release();   // a compile thread may still hold it
         return kHostFailureStatus;
     }
     if (o.verbose) {
@@ -1372,12 +1395,10 @@ int runTool(int argc, char **argv) {
                      << " ms, " << program->compileThreads << " compile threads\n";
         printSpeculateLine(eager, *program);
         printTierLine(*program);
-        // Sub-plan 11: the linker the engine links with (ECO_JIT_LINKER, or the default).
         llvm::errs() << "eco-run: JIT linker: "
                      << jit::jitLinkerName(program->linked->engine->jit().linker()) << "\n";
-        // Sub-plan 12: whether the units read the TLS words inline (CGEN_104).
-        // decideHostTls is deterministic within a process, so this is the
-        // answer loadProgram acted on.
+        // Whether units reach the runtime's thread-local variables directly. The function gives the same answer
+        // each time in one process, so this is what the loader went by.
         EcoJITOptions used;
         used.linker = program->linked->engine->jit().linker();
         std::string reason;
@@ -1388,11 +1409,11 @@ int runTool(int argc, char **argv) {
     }
 
     const int status = runPreparedProgram(*program, o, stats.get());
-    (void)program.release();   // JIT code, module and input stay valid until the process ends
-    (void)stats.release();     // compile threads may hold it until the process ends
+    (void)program.release();   // never destroyed: compile threads and exit handlers use it
+    (void)stats.release();     // the same
     gReturnedStatus.store(status);
 #if defined(_WIN32)
-    eco_terminate_process(status);   // as eco_entry.cpp does; 02 item 6
+    eco_terminate_process(status);   // returning could hang in `exit`, as `eco_terminate_process` explains
 #endif
     return status;
 }
@@ -1401,8 +1422,8 @@ int runTool(int argc, char **argv) {
 
 namespace eco::run::cache {
 
-// Declared in EcoRunCache.h; defined here, where the lowering statistics are linked, so the cache
-// library stays free of codegen. The writer itself never records (Design 11).
+// Defined here and not with the rest of the class, so that the cache's library need not link the lowering
+// statistics.
 void Cache::recordInto(LoweringStats &stats) const {
     const Counters c = counters();
     stats.recordTotal("  cache store (background)", std::chrono::microseconds(c.storeMicros),

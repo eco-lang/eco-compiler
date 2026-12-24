@@ -1,16 +1,20 @@
 //===- UrlExports.cpp - C-linkage exports for Url module -------------------===//
 //
-// The kernels elm/url's `Url.percentEncode` and `Url.percentDecode` call, declared in `KernelExports.h`.
+// The C++ kernels behind elm/url's `Url.percentEncode` and `Url.percentDecode`. `KernelExports.h` says what each
+// returns.
 //
-// Percent-encoding writes a byte as `%` followed by two hexadecimal digits. Both kernels work on a UTF-8 copy of
-// the argument, made by `StringOps::toStdString`, and behave as JavaScript's `encodeURIComponent` and
-// `decodeURIComponent`, which elm/url calls:
+// Percent-encoding writes a byte as `%` and two hexadecimal digits. It is defined on bytes, and an Elm String is a
+// sequence of UTF-16 units, so both kernels first copy the argument to UTF-8 with `StringOps::toStdString`. The copy
+// is outside the Elm heap and the argument is not read again, so neither needs a root.
 //
-// - The encoder leaves the unreserved bytes `A-Za-z0-9-_.!~*'()` as they are and escapes every other byte.
-// - The decoder keeps a `+` (it is not a space here).
-// - The decoder returns `Nothing` for a `%` followed by fewer than two characters or by a byte that is not a
-//   hexadecimal digit, and for decoded bytes that are not valid UTF-8 (`decodeURIComponent` throws a URIError
-//   there, which elm/url turns into `Nothing`).
+// The decoder checks the decoded bytes with a UTF-8 decoder of its own, `utf8ToUtf16`, because
+// `alloc::allocStringFromUTF8` accepts malformed input without reporting it.
+//
+// The results match those of JavaScript's `encodeURIComponent` and `decodeURIComponent`, which elm/url's own
+// JavaScript kernels call, except for a lone surrogate: a UTF-16 surrogate that is not half of a pair. `toStdString`
+// writes one as three bytes that are not valid UTF-8. The encoder escapes those bytes, where `encodeURIComponent`
+// throws. The decoder rejects them and returns `Nothing`, although `decodeURIComponent` does not reject a lone
+// surrogate.
 
 #include "../KernelExports.h"
 #include "../ExportHelpers.hpp"
@@ -27,13 +31,13 @@ using namespace Elm::Kernel;
 
 namespace {
 
-/// Returns the text of the String at `ptr` as UTF-8, as `StringOps::toStdString` does.
+/// Returns the text of the String at `ptr` as UTF-8, as `StringOps::toStdString` does. A null `ptr` is the empty
+/// String.
 std::string elmStringToStd(void* ptr) {
     return Elm::StringOps::toStdString(ptr);
 }
 
-/// Returns whether byte `c` is escaped by the encoder: whether it is outside `A-Za-z0-9-_.!~*'()`, the set
-/// `encodeURIComponent` leaves as it is.
+/// Returns whether the byte `c` must be escaped, which is whether it is outside `A-Za-z0-9-_.!~*'()`.
 inline bool shouldEncode(char c) {
     if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
         return false;
@@ -47,7 +51,7 @@ inline bool shouldEncode(char c) {
     return true;
 }
 
-/// Returns the value of hexadecimal digit `c`, in either case, or -1 if `c` is not one.
+/// Returns the value of the hexadecimal digit `c`, in either case, or -1 if `c` is not one.
 inline int hexToInt(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
@@ -57,9 +61,9 @@ inline int hexToInt(char c) {
 
 /// Decodes the UTF-8 `bytes` into UTF-16 units in `result`, and returns whether they were valid UTF-8.
 ///
-/// Overlong forms, encoded surrogates, values above U+10FFFF, bad lead or continuation bytes and a sequence cut
-/// off by the end are invalid, as they are for `decodeURIComponent`. `result` is cleared first; when the function
-/// returns false it holds the units decoded before the invalid sequence.
+/// Overlong forms (more bytes than the value needs), encoded surrogates, values above U+10FFFF, bad lead or
+/// continuation bytes and a sequence cut off by the end are invalid. `result` is cleared first. When the function
+/// returns false, `result` holds the units decoded before the invalid sequence.
 bool utf8ToUtf16(const std::string& bytes, std::vector<u16>& result) {
     result.clear();
     size_t i = 0;
@@ -166,10 +170,11 @@ HPtr Elm_Kernel_Url_percentDecode(HPtr str) {
         return HPtr::fromBits(Export::encode(alloc::nothing()));
     }
 
+    // `decodedStr` needs no root here: `alloc::just` roots its argument while it allocates.
     HPointer decodedStr = alloc::allocString(units.data(), units.size());
     Unboxable val;
     val.p = decodedStr;
-    HPointer result = alloc::just(val, true);  // true = boxed pointer
+    HPointer result = alloc::just(val, true);  // true: the value is a heap word
     return HPtr::fromBits(Export::encode(result));
 }
 

@@ -1,23 +1,69 @@
 //===- jvm-dialect-tool.cpp - parse, verify, print and emit `jvm` MLIR ------===//
 //
-// The test driver of the `jvm` dialect (test/jvm/dialect/, target
-// jvm-dialect-test). It links only MLIR core, the dialect and the emitter.
+// The `jvm` dialect describes JVM class files as MLIR. This tool runs the
+// dialect's parser, verifiers, passes and emitter on `jvm` modules written by
+// hand, so that they can be tested without the `eco` dialect and the lowering
+// from it. The target `jvm-dialect-test` uses it for some of the tests in
+// test/jvm/dialect/. The compiler driver is eco-jvmc, not this tool.
 //
-//   jvm-dialect-tool FILE [-o OUT] [--emit=mlir|classes|jar|none]
-//       Parses and verifies FILE (`-` for stdin), then prints it (mlir, the
-//       default), writes each class to OUT/<name>.class (classes), writes a jar
-//       to OUT with Main-Class from the `jvm.main_class` module attribute (jar),
-//       or only verifies (none). Exit status 1 on any error.
-//   --split-input-file    process each `// -----` chunk on its own
-//   --verify-diagnostics  check `expected-error` (etc.) annotations instead of
-//                         printing diagnostics (the verifier-negative fixtures)
-//   --peephole            run jvm-peephole (SSA form) first
-//   --stackify            run jvm-stackify (SSA form -> stack form) first (after --peephole)
-//   --check-insn-table    check every table-generated op against CodeBuilder
-//   --list-ops            print the name of every jvm op (the coverage fixture)
-//   --bench=N             build N stack-form methods of ~5,000 ops, verify, print
-//                         and reparse, emit; report times and peak memory
-//   plus MLIR's printer options (--mlir-print-op-generic, ...).
+//   jvm-dialect-tool [FILE] [-o OUT] [--emit=mlir|classes|jar|none]
+//
+// It parses and verifies FILE, runs the passes asked for, and then does what
+// `--emit` says. FILE is standard input if it is `-` or missing.
+//
+//   mlir      Prints the module to OUT, or to standard output if OUT is `-` or
+//             missing. This is the default. If FILE is read but processing it
+//             fails, the file OUT is deleted, even if it existed before.
+//   classes   Writes each class to OUT/<name>.class. A name with slashes gives
+//             a file in a subdirectory of OUT.
+//   jar       Writes the classes to the jar OUT. If the module has a string
+//             attribute `jvm.main_class`, it becomes the jar's Main-Class.
+//   none      Writes no module and no class.
+//
+// A method body can be written to a class file only in stack form, where the
+// operands of an op are the top of the JVM's operand stack. The passes work on
+// SSA form, the ordinary form of MLIR:
+//
+//   --peephole            Runs jvm-peephole, which removes needless boxes and
+//                         some unused ops. It is given no `KernelTwinTable`
+//                         here, so it replaces no kernel call with a variant
+//                         that takes or returns raw values.
+//   --stackify            Runs jvm-stackify, which turns SSA form into stack
+//                         form. With both options, jvm-peephole runs first.
+//
+// Two options change how FILE is read:
+//
+//   --split-input-file    Processes each chunk between `// -----` lines as a
+//                         module of its own. A chunk that fails does not stop
+//                         the others. A `// -----` line is written between the
+//                         results, to OUT with `--emit=mlir` and otherwise to
+//                         standard output. All chunks have the same OUT, so
+//                         with `--emit=jar` a later jar replaces an earlier one.
+//   --verify-diagnostics  Compares the diagnostics of parsing and verifying with
+//                         annotations such as `expected-error` in FILE, and
+//                         prints the mismatches. No pass runs, and no module is
+//                         printed or emitted. With `--emit=mlir` a file OUT
+//                         still loses its old contents.
+//
+// Three options do something else and do not read FILE. If several are given, the
+// first in this list counts:
+//
+//   --check-insn-table    Compares the dialect's instruction table with
+//                         `CodeBuilder`, which encodes the instructions.
+//   --list-ops            Prints the name of every op of the dialect.
+//   --bench=N             If N is more than 0, builds N methods of about 5,000
+//                         ops, verifies, prints, parses and emits them. With
+//                         any other N the option is ignored. Counts and the
+//                         result of the round trip go to standard output, times
+//                         and peak memory to standard error.
+//
+// MLIR's own options for its printer, context and pass manager are accepted too,
+// such as --mlir-print-op-generic.
+//
+// The exit status is 2 if `--emit` has another value than those above, or is
+// `classes` or `jar` while `-o` is missing or `-`. It is 1 after any other error
+// that the tool reports, and also if a comparison fails: of the annotations, of
+// the instruction table, or of the text in the round trip of `--bench`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -57,6 +103,7 @@ namespace ir = eco::jvm::ir;
 
 namespace {
 
+// The options of the command line. The file comment says how they work together.
 llvm::cl::opt<std::string> input_file(llvm::cl::Positional, llvm::cl::desc("<input .mlir>"), llvm::cl::init("-"));
 llvm::cl::opt<std::string> output_file("o", llvm::cl::desc("output file or directory"), llvm::cl::init("-"));
 llvm::cl::opt<std::string> emit("emit", llvm::cl::desc("mlir | classes | jar | none"), llvm::cl::init("mlir"));
@@ -68,17 +115,25 @@ llvm::cl::opt<bool> stackify("stackify", llvm::cl::desc("run jvm-stackify before
 llvm::cl::opt<bool> list_ops("list-ops", llvm::cl::desc("print the name of every jvm op"));
 llvm::cl::opt<int> bench("bench", llvm::cl::desc("scale test: N methods of ~5,000 stack-form ops"), llvm::cl::init(0));
 
+/// Returns the time from `t` until now, in seconds.
 double secondsSince(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
 }
 
+/// Returns the largest resident memory this process has had so far, in MiB. It takes `ru_maxrss` to be in KiB, the unit
+/// Linux uses.
 long peakRssMb() {
     struct rusage u {};
     getrusage(RUSAGE_SELF, &u);
     return u.ru_maxrss / 1024;
 }
 
-// Writes the module's classes (`classes`: a directory; `jar`: a jar file).
+/// Emits the classes of `module` and writes them to the place that `-o` names. `--emit` must be `classes` or `jar`. The
+/// classes must be verified. A class that has a method in SSA form fails.
+///
+/// A class that fails does not stop the others. All errors are printed to standard error at the end, and the function
+/// then returns failure. By that time the good classes have been written with `--emit=classes`, while a jar is written
+/// only if there was no error.
 LogicalResult emitOutputs(ModuleOp module) {
     std::vector<std::string> errors;
     ej::JarWriter jar;
@@ -110,7 +165,11 @@ LogicalResult emitOutputs(ModuleOp module) {
     return success(ok && errors.empty());
 }
 
-// Parses, verifies and prints or emits one buffer.
+/// Parses and verifies the module in `buffer`, runs the passes asked for, and prints it to `os` or emits it, as the
+/// options say. `os` is used only with `--emit=mlir`.
+///
+/// Returns failure if any step fails. With `--verify-diagnostics` the result is instead whether the diagnostics of
+/// parsing and verifying are those that the annotations in `buffer` expect, and nothing is done after that.
 LogicalResult processBuffer(std::unique_ptr<llvm::MemoryBuffer> buffer, llvm::raw_ostream &os, MLIRContext &ctx) {
     auto sm = std::make_shared<llvm::SourceMgr>();
     sm->AddNewSourceBuffer(std::move(buffer), llvm::SMLoc());
@@ -126,7 +185,7 @@ LogicalResult processBuffer(std::unique_ptr<llvm::MemoryBuffer> buffer, llvm::ra
     ParserConfig config(&ctx, /*verifyAfterParse=*/true);
     OwningOpRef<ModuleOp> module = parseSourceFile<ModuleOp>(sm, config);
     if (verify_diagnostics) {
-        // Only the annotations decide.
+        // A module that does not parse is not a failure here if the annotations expect its errors.
         return verifier->verify();
     }
     if (!module) {
@@ -160,9 +219,20 @@ LogicalResult processBuffer(std::unique_ptr<llvm::MemoryBuffer> buffer, llvm::ra
 
 // ========== --check-insn-table ==========
 
-// Checks every op with the SimpleInsn interface: CodeBuilder accepts its CodeBuilder Op with
-// operands of the table row's kinds, leaves results of the row's kinds, and writes the row's
-// opcode; and every CodeBuilder Op has exactly one table op.
+/// Compares the instruction table, the rows of JvmOps.td that define the ops with the `SimpleInsn` interface, with
+/// `CodeBuilder`. Prints the differences it finds to standard error and a summary to standard output, and returns the
+/// exit status: 0 if they agree and 1 if not. The dialect must be loaded in `ctx`.
+///
+/// For each of these ops it builds a method that pushes operands of the kinds in the row, emits the row's `ej::Op`, and
+/// pops the results. It checks that
+///
+/// - `CodeBuilder` accepts the operands. It tells int, long, float, double and reference apart, but not one type of
+///   reference from another.
+/// - The results take as many stack slots in all as the row says. A result of another kind with the same number of
+///   slots, such as a float for an int, is not noticed.
+/// - The opcode written is the one in the row. This is not checked if `CodeBuilder` reported an error.
+///
+/// It also checks that each `ej::Op` belongs to exactly one op of the dialect.
 int checkInsnTable(MLIRContext &ctx) {
     std::set<unsigned> seen;
     unsigned count = 0;
@@ -198,7 +268,7 @@ int checkInsnTable(MLIRContext &ctx) {
                 cb.dconst(0.0);
                 break;
             case '[':
-                ++i; // The array's element letter; CodeBuilder tracks only "reference".
+                ++i; // Skips the letter of the element type. CodeBuilder tracks only that a value is a reference.
                 [[fallthrough]];
             default:
                 cb.aconstNull();
@@ -235,8 +305,9 @@ int checkInsnTable(MLIRContext &ctx) {
             continue;
         }
         (void)depth_before;
-        // Code attribute: name(2) length(4) max_stack(2) max_locals(2) code_length(4), then code; every
-        // sample push above is one byte, so the instruction is at offset `pushes`.
+        // `attributes` starts with the Code attribute: name (2 bytes), length (4), max_stack (2), max_locals (2),
+        // code_length (4), then the code. There are no locals and so no prologue, and each push above is one byte
+        // long, so the instruction is at offset `pushes` of the code.
         ej::u8 written = m->attributes[14 + pushes];
         if (written != iface->opcode()) {
             llvm::errs() << name.getStringRef() << ": opcode 0x" << llvm::utohexstr(iface->opcode())
@@ -244,6 +315,7 @@ int checkInsnTable(MLIRContext &ctx) {
             ok = false;
         }
     }
+    // ArrayLength is the last enumerator.
     unsigned n_ops = static_cast<unsigned>(ej::Op::ArrayLength) + 1;
     for (unsigned i = 0; i < n_ops; ++i) {
         if (!seen.count(i)) {
@@ -258,9 +330,15 @@ int checkInsnTable(MLIRContext &ctx) {
 
 // ========== --bench ==========
 
-// Builds `n` stack-form methods in classes of 500. Each is a counted loop whose body does, 250
-// times: load, lconst, ladd, store; getstatic, checkcast, invokestatic of an in-module method,
-// pop; iinc - about 5,000 ops per method in 6 blocks.
+/// Builds a module for `--bench` with `n` methods in stack form, at most 500 to a class, and sets `ops` to the number
+/// of ops in their bodies.
+///
+/// Each body has 5,005 ops in six blocks. It is a loop that counts to 3. The loop has a block that tests the counter
+/// and three blocks that each repeat a sequence of nine ops 185 times: load, lconst, ladd and store; getstatic,
+/// checkcast, invokestatic and pop; iinc. The field read and the method called, `f` and `id`, are members of the same
+/// class, so the verifier looks them up. `ops` does not count the body of `id`.
+///
+/// The dialect must be loaded in `ctx`, which must outlive the module.
 OwningOpRef<ModuleOp> buildBenchModule(MLIRContext &ctx, int n, size_t &ops) {
     OpBuilder b(&ctx);
     Location loc = b.getUnknownLoc();
@@ -283,7 +361,6 @@ OwningOpRef<ModuleOp> buildBenchModule(MLIRContext &ctx, int n, size_t &ops) {
             b.setInsertionPointToEnd(&cls.getMembers());
             ir::FieldOp::create(b, loc, b.getStringAttr("f"), StringAttr(), b.getStringAttr("Ljava/lang/Object;"),
                                 ir::FieldAccessAttr::get(&ctx, ir::FieldAccess::Static));
-            // id(String)String, the callee.
             auto id = ir::MethodOp::create(b, loc, b.getStringAttr("id"), StringAttr(),
                                            b.getStringAttr("(Ljava/lang/String;)Ljava/lang/String;"),
                                            access(ir::MethodAccess::Public | ir::MethodAccess::Static), b.getUnitAttr(),
@@ -347,6 +424,15 @@ OwningOpRef<ModuleOp> buildBenchModule(MLIRContext &ctx, int n, size_t &ops) {
     return module;
 }
 
+/// Runs `--bench` with `n` methods, which must be more than 0, and returns the exit status. The dialect must be loaded
+/// in `ctx`.
+///
+/// Builds the module, verifies it, prints it, parses the text and prints the result again, and emits the classes, which
+/// are not written to a file. The status is 1 if the module does not verify, the text does not parse, the two texts
+/// differ or a class cannot be emitted. The first two end the run at once.
+///
+/// Counts, the outcome of the round trip and the size of the printed text go to standard output. Times, peak
+/// memory and the total size of the class files go to standard error. The parsing time includes verification.
 int runBench(MLIRContext &ctx, int n) {
     auto t0 = std::chrono::steady_clock::now();
     size_t ops = 0;
@@ -416,6 +502,7 @@ int runBench(MLIRContext &ctx, int n) {
 
 } // namespace
 
+/// Runs the tool. The file comment describes the options and the exit status.
 int main(int argc, char **argv) {
     llvm::InitLLVM init(argc, argv);
     registerAsmPrinterCLOptions();
@@ -435,7 +522,8 @@ int main(int argc, char **argv) {
     registry.insert<ir::JvmDialect>();
     MLIRContext ctx(registry);
     ctx.loadAllAvailableDialects();
-    // As mlir-opt: an expected diagnostic must not carry the op dump as a note.
+    // When this is on, MLIR attaches the op, as a note, to a diagnostic reported on it. The annotations would then have
+    // to expect that note as well.
     ctx.printOpOnDiagnostic(!verify_diagnostics);
 
     if (check_insn_table) {

@@ -1,4 +1,4 @@
-//===- Hash.cpp - Native string hashing ----------------------------------===//
+//===- Hash.cpp - Hashes of Strings, of bytes and of the executable -------===//
 
 #include "Hash.hpp"
 
@@ -21,15 +21,14 @@ namespace Hash {
 
 namespace {
 
-/// The modulus of the narrow hash, 2^26. It must equal the Elm side's
-/// `Monomorphized.hashBase`.
+/// The modulus of the narrow hash, 2^26: two numbers below it pack into 52 bits, which a JS double holds exactly. The
+/// JavaScript and JVM twins of this file have the same number written out, and must keep it equal.
 constexpr int64_t kBase = 67108864;
 
-/// Returns one step of the narrow hash: `(h * 33 + (x mod 2^26) + 7) mod 2^26`.
+/// Returns the narrow hash's state after the code unit `x`, given the state `h` before it.
 ///
-/// With 0 <= h < 2^26 (and `x`, a code unit, non-negative) every
-/// intermediate is below 2^32, far inside i64, and the result stays in
-/// [0, 2^26).
+/// `h` must be in [0, 2^26) and `x` must not be negative. The result is then in [0, 2^26) too, and no intermediate
+/// value overflows.
 inline int64_t mix(int64_t h, int64_t x) {
     return (h * 33 + (x % kBase) + 7) % kBase;
 }
@@ -37,15 +36,15 @@ inline int64_t mix(int64_t h, int64_t x) {
 } // namespace
 
 int64_t stringWithSeed(void* str, int64_t seed) {
-    // Reduced like Elm's `modBy`, never negative: C++ `%` keeps the sign of a
-    // negative seed, which would start (and keep) the hash below zero.
+    // Reduced as Elm's `modBy` does, because C++ `%` keeps the sign of a negative seed, and the hash could then be
+    // negative.
     int64_t h = ((seed % kBase) + kBase) % kBase;
     if (!str) {
         return h;
     }
 
     if (Elm::StringOps::isUtf8(str)) {
-        // A UTF-8 form holds only ASCII, so each byte is one code unit.
+        // A String kept as UTF-8 holds only ASCII, so each byte is one code unit.
         auto pr = Elm::StringOps::utf8Bytes(str);
         const Elm::u8* p = pr.first;
         for (Elm::u32 i = 0; i < pr.second; ++i) {
@@ -54,8 +53,8 @@ int64_t stringWithSeed(void* str, int64_t seed) {
         return h;
     }
 
-    // Every other form is read a unit at a time through charAt, which does
-    // not allocate; on a rope each call descends from the root.
+    // `charAt` does not allocate, unlike flattening the String first. On a rope, which is a String held as a tree of
+    // pieces, each call goes down from the root again.
     const Elm::i64 n = Elm::StringOps::length(str);
     for (Elm::i64 i = 0; i < n; ++i) {
         h = mix(h, static_cast<int64_t>(Elm::StringOps::charAt(str, i)));
@@ -64,8 +63,7 @@ int64_t stringWithSeed(void* str, int64_t seed) {
 }
 
 int64_t string64(void* str, int64_t seed) {
-    // Unsigned throughout because signed overflow is undefined; the final
-    // conversion to int64_t keeps the bit pattern.
+    // Unsigned because the multiplication is meant to wrap, and signed overflow is undefined.
     uint64_t h = 1469598103934665603ULL ^ static_cast<uint64_t>(seed);
 
     auto step = [&h](uint64_t c) {
@@ -95,10 +93,12 @@ int64_t string64(void* str, int64_t seed) {
 
 namespace {
 
+/// Returns `x` rotated left by `r` bits. `r` must be from 1 to 31, since 0 or 32 would shift by 32, which is undefined.
 inline uint32_t rotl32(uint32_t x, int r) {
     return (x << r) | (x >> (32 - r));
 }
 
+/// Returns `h` after MurmurHash3's 32-bit finalizer.
 inline uint32_t fmix32(uint32_t h) {
     h ^= h >> 16;
     h *= 0x85ebca6bU;
@@ -108,12 +108,17 @@ inline uint32_t fmix32(uint32_t h) {
     return h;
 }
 
+/// Returns the 4 bytes at `p` as a little-endian number, on a host of either byte order. `p` need not be aligned.
 inline uint32_t load32(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
-// The path of the running executable, or "" when the platform cannot say.
+/// Returns the path of the running executable, or the empty string if the system does not give one or this platform is
+/// not Linux, macOS or Windows.
+///
+/// On Linux at most 4095 bytes are returned, so a longer path does not come back whole. If the file has been deleted,
+/// the path is one that normally names no file.
 std::string executablePath() {
 #if defined(__linux__)
     std::vector<char> buf(4096);
@@ -160,6 +165,8 @@ void bytes128Hex(const uint8_t* data, uint64_t len, char out[32]) {
         k4 *= c4; k4 = rotl32(k4, 18); k4 *= c1; h4 ^= k4;
         h4 = rotl32(h4, 13); h4 += h1; h4 = h4 * 5 + 0x32ac3b17U;
     }
+    // The last 1 to 15 bytes, if any. The cases fall through from the last byte to the first, and each lane is mixed in
+    // at its own lowest byte.
     const uint8_t* tail = data + nblocks * 16;
     uint32_t k1 = 0, k2 = 0, k3 = 0, k4 = 0;
     switch (len & 15) {
@@ -183,6 +190,7 @@ void bytes128Hex(const uint8_t* data, uint64_t len, char out[32]) {
     case 1: k1 ^= static_cast<uint32_t>(tail[0]);
         k1 *= c1; k1 = rotl32(k1, 15); k1 *= c2; h1 ^= k1;
     }
+    // Only the low 32 bits of the length are mixed in, as in the JavaScript twin.
     const uint32_t l = static_cast<uint32_t>(len);
     h1 ^= l; h2 ^= l; h3 ^= l; h4 ^= l;
     h1 += h2; h1 += h3; h1 += h4;

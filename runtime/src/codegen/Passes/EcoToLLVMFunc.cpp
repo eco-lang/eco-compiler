@@ -1,16 +1,23 @@
 //===- EcoToLLVMFunc.cpp - Function lowering patterns ---------------------===//
 //
-// The two `func.func` shapes that the standard function conversion would lower
-// wrongly, and the shadow root frames declared in `EcoToLLVMInternal.h`.
+// The standard conversion of `func.func` to `llvm.func` is wrong for two kinds of
+// function that eco modules contain. This file holds a pattern for each. It also
+// implements the shadow root frames that `EcoToLLVMInternal.h` declares.
 //
-// A kernel function is one the compiler marks `is_kernel`: a declaration of a
-// function implemented in C++, which must become an external `llvm.func`
-// declaration with `!eco.value` passed as `ptr addrspace(1)`. A non-kernel
-// function with two or more results is an sret worker: instead of returning an
-// LLVM struct, it takes a leading pointer to a caller-provided slot and returns
-// `void`. An LLVM struct return could hold `ptr addrspace(1)` values, which
-// RS4GC cannot relocate (REP_AGG_001). Both patterns are added with benefit 10
-// so that they are tried before the standard function conversion.
+// A kernel function carries the attribute `is_kernel`. It is implemented in C++,
+// and its `func.func` is there to give its type and attributes; a body, if there
+// is one, is a stub. It must become an external declaration.
+//
+// A function that is not a kernel function and has two or more results is called
+// an sret function here, for "struct return". The standard conversion would make
+// it return an LLVM struct. If the struct held a `ptr addrspace(1)`, a collection
+// while the struct was live could leave that pointer stale, because LLVM's
+// statepoint rewriting (RS4GC) does not relocate a pointer inside a struct. So
+// the function returns `void` instead, and writes its results to a *result
+// slot*, memory that the caller provides and passes a pointer to.
+//
+// Both patterns have a higher benefit than the default of 1, so that they are
+// tried before the standard conversion, which is left with every other function.
 //
 //===----------------------------------------------------------------------===//
 
@@ -30,25 +37,27 @@ namespace {
 // Kernel func.func -> llvm.func external declaration
 //===----------------------------------------------------------------------===//
 
-/**
- * A conversion of a kernel `func.func` into an external `llvm.func`
- * declaration of the same name.
- *
- * `!eco.value` parameters and results become `ptr addrspace(1)`; every other
- * type is kept as it is, without the type converter. No result gives `void`,
- * one gives that type, and several give a literal LLVM struct. The declaration
- * is marked gc-leaf when the function carries `eco.gc_leaf` and
- * `kernelGcLeafEnabled()` is true. If `runtime`'s symbol cache already has an
- * `llvm.func` of the same name, the `func.func` is erased instead, and that
- * function is marked gc-leaf under the same condition; its type is not
- * compared. A new declaration is added to the cache.
- */
+/// The pattern that replaces a kernel `func.func` with an external `llvm.func`
+/// declaration of the same name.
+///
+/// `!eco.value` parameters and results become `ptr addrspace(1)`. Every other
+/// type is kept as it is; the type converter is not used. No result gives
+/// `void`, one gives that type, and several give a literal LLVM struct. A stub
+/// body is dropped, and so are the attributes, except that the declaration is
+/// marked gc-leaf (see `EcoRuntime`) when the function carries `eco.gc_leaf` and
+/// `kernelGcLeafEnabled()` is true.
+///
+/// If the symbol cache of the `EcoRuntime` already has an `llvm.func` of that
+/// name, no declaration is made. The existing function is kept, marked gc-leaf
+/// under the same condition, and its type is not compared. A new declaration is
+/// added to the cache. Because the pattern reads and changes the cache, it must
+/// run on one thread, before the `EcoRuntime` is frozen.
 struct KernelFuncOpLowering : public OpConversionPattern<func::FuncOp> {
-    // The declaration cache that duplicates are looked up in and new
-    // declarations added to. It must outlive the pattern.
+    /// The owner of the symbol cache. It must outlive the pattern.
     const EcoRuntime &runtime;
 
-    // Creates the pattern with `benefit`, keeping a reference to `runtime`.
+    /// Creates the pattern with `benefit`. It keeps references to `typeConverter`
+    /// and `runtime`, which must both outlive it.
     KernelFuncOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                          const EcoRuntime &runtime, PatternBenefit benefit)
         : OpConversionPattern(typeConverter, ctx, benefit), runtime(runtime) {}
@@ -62,8 +71,8 @@ struct KernelFuncOpLowering : public OpConversionPattern<func::FuncOp> {
         // The cache lookup avoids a scan of the module for every declaration.
         if (auto existing =
                 runtime.lookupSymbol<LLVM::LLVMFuncOp>(funcOp.getName())) {
-            // The stub being erased is what carries `eco.gc_leaf`, so the
-            // surviving declaration is marked first.
+            // `eco.gc_leaf` would be lost with the `func.func` that is erased, so
+            // the function that stays is marked.
             if (kernelGcLeafEnabled() && funcOp->hasAttr("eco.gc_leaf"))
                 attachGcLeafPassthrough(rewriter, existing);
             rewriter.eraseOp(funcOp);
@@ -110,8 +119,8 @@ struct KernelFuncOpLowering : public OpConversionPattern<func::FuncOp> {
         if (kernelGcLeafEnabled() && funcOp->hasAttr("eco.gc_leaf"))
             attachGcLeafPassthrough(rewriter, llvmFunc);
 
-        // Cached so that a later declaration of the same name is erased by
-        // the lookup above.
+        // The cache may hold the `func.func` under this name, from the lookup
+        // above; this replaces that entry before the operation is erased.
         runtime.cacheSymbol(llvmFunc);
 
         rewriter.eraseOp(funcOp);
@@ -120,24 +129,30 @@ struct KernelFuncOpLowering : public OpConversionPattern<func::FuncOp> {
 };
 
 //===----------------------------------------------------------------------===//
-// sret workers: multi-result func.func -> (slot ptr, args...) -> void
+// sret functions: multi-result func.func -> (slot ptr, args...) -> void
 //===----------------------------------------------------------------------===//
 
-/**
- * A conversion of a non-kernel `func.func` with two or more results into an
- * `llvm.func` that returns `void` and takes, ahead of its converted
- * parameters, a pointer in address space 0 to the slot its results go to.
- *
- * The body is moved into the new function and its block argument types are
- * converted, the slot becoming a new leading entry-block argument. The
- * results are not written here: the lowerings of `eco.return` and `eco.call`
- * store them into the slot and load them back. Linkage is External for a
- * public function and Internal otherwise. Every attribute except the symbol
- * name, the function type and `sym_visibility` is copied unchanged. The
- * pattern fails if a parameter type does not convert.
- */
+/// The pattern that replaces a non-kernel `func.func` with two or more results
+/// by an `llvm.func` that returns `void` and takes a pointer to the result slot,
+/// in address space 0, ahead of its converted parameters.
+///
+/// The body is moved into the new function and its block argument types are
+/// converted; the pointer becomes a new first argument of the entry block.
+/// Nothing here writes or reads the slot: the lowering of `eco.return` stores the
+/// results into it, and the lowering of `eco.call` allocates it and loads them.
+/// The pattern does not give the pointer LLVM's `sret` attribute.
+///
+/// Linkage is External for a public function and Internal otherwise. Every
+/// attribute except the symbol name, the function type and `sym_visibility` is
+/// copied unchanged. The pattern fails if a parameter or block argument type
+/// does not convert.
+///
+/// It looks at nothing in the module outside the function, so parts of a module
+/// that have been detached from it can be converted in parallel, each with its
+/// own type converter and patterns.
 struct SretFuncOpLowering : public OpConversionPattern<func::FuncOp> {
-    // Creates the pattern with `benefit`.
+    /// Creates the pattern with `benefit`. It keeps a reference to
+    /// `typeConverter`, which must outlive it.
     SretFuncOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                        PatternBenefit benefit)
         : OpConversionPattern(typeConverter, ctx, benefit) {}
@@ -156,7 +171,7 @@ struct SretFuncOpLowering : public OpConversionPattern<func::FuncOp> {
         auto funcType = funcOp.getFunctionType();
         SmallVector<Type> argTypes{ptrTy};
         TypeConverter::SignatureConversion sig(funcType.getNumInputs());
-        sig.addInputs(ptrTy); // The slot: a new argument, mapped from no old one.
+        sig.addInputs(ptrTy); // The slot pointer, which replaces no old argument.
         for (auto [i, t] : llvm::enumerate(funcType.getInputs())) {
             Type ct = getTypeConverter()->convertType(t);
             if (!ct)
@@ -235,7 +250,7 @@ ShadowRootFrame eco::detail::installShadowRootPrologue(
     LLVM::MemsetOp::create(builder, loc, frame.basePtr, zeroVal, bytesLen,
                                    /*isVolatile=*/false);
 
-    // The root-range restore point, taken before the pushes below.
+    // Taken before the pushes below, so that restoring it pops them.
     auto rangePointFunc = runtime.getOrCreateGcStackRangePoint(builder);
     frame.savedPoint =
         LLVM::CallOp::create(builder, loc, rangePointFunc, ValueRange{})
@@ -245,12 +260,15 @@ ShadowRootFrame eco::detail::installShadowRootPrologue(
         auto idx = LLVM::ConstantOp::create(builder, loc, i64Ty, i);
         auto slot = LLVM::GEPOp::create(builder, loc, ptrTy, i64Ty,
                                                  frame.basePtr, ValueRange{idx});
+        // A bare `ptrtoint`, not a call to the slot-crossing barrier
+        // `__eco_hptr_to_slot`: `rewriteUsesViaShadowSlot` recognises this use
+        // of the parameter by its form and leaves it alone.
         auto hp = LLVM::PtrToIntOp::create(builder, loc, i64Ty, gcArgs[i]);
         LLVM::StoreOp::create(builder, loc, hp, slot);
         frame.slotForArg[gcArgs[i]] = slot;
     }
 
-    // Every slot holds an HPointer.
+    // Every slot holds a heap word, so every slot is a root.
     SmallVector<bool> allBoxed(static_cast<size_t>(N), true);
     emitChunkedRootPush(builder, loc, runtime, frame.basePtr, allBoxed);
 
@@ -280,7 +298,7 @@ void eco::detail::rewriteUsesViaShadowSlot(
     BlockArgument arg,
     OpBuilder &builder) {
 
-    // Collected first: setting a use invalidates the use iterator.
+    // Collected first, because setting a use takes it off the list being walked.
     SmallVector<OpOperand*> uses;
     for (auto &use : arg.getUses())
         uses.push_back(&use);
@@ -293,8 +311,8 @@ void eco::detail::rewriteUsesViaShadowSlot(
             if (storeOp.getValue() == arg) {
             }
         }
-        // Meant to keep the prologue's `ptrtoint`, but any single-use
-        // `ptrtoint` feeding a store matches; the store's address is not checked.
+        // The prologue's own `ptrtoint` must keep using the parameter, because
+        // the slot is not filled until the store it feeds.
         if (auto ptiOp = dyn_cast<LLVM::PtrToIntOp>(user)) {
             if (ptiOp.getResult().hasOneUse()) {
                 auto &singleUse = *ptiOp.getResult().getUses().begin();

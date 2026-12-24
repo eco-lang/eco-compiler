@@ -1,8 +1,19 @@
 //===- WatchService.cpp - File system watcher thread for FileSystem -----===//
 //
-// The watcher threads never touch the watch tables that `drain` uses: the inotify thread queues raw records under
-// `qMutex`, and the poll thread works on its own snapshots under `pMutex`. Each queued record wakes the scheduler
-// loop with `notifyWorkAvailableFromAsync`, called after `qMutex` is released.
+// Each mode has one detached thread, which `add` starts when it is first needed. One queue, guarded by
+// `qMutex`, carries what the thread finds to `drain`.
+//
+// The inotify thread only reads. It queues three parts of each record, uninterpreted, as a *raw record*: a watch
+// descriptor (*wd*, the kernel's number for one inotify watch), a mask of what happened, and a name. `drain` turns raw
+// records into events and adds and removes inotify watches as directories come and go, so the tables that map wds to
+// watches are used on the eco thread alone and need no lock.
+//
+// The poll thread builds finished events. It shares the table of poll watches, `pwatches`, with `add` and `remove`
+// under `pMutex`. It walks the file system with no lock held, and takes `pMutex` to list the watches and again to
+// compare and store each new snapshot.
+//
+// Queueing a record wakes the scheduler loop, after `qMutex` is released, so the scheduler's lock is never taken
+// under it. `qMutex` is not taken under `pMutex` either.
 //
 //===----------------------------------------------------------------------===//
 
@@ -40,8 +51,8 @@ namespace {
 
 using ::Elm::Platform::Scheduler;
 
-// A queued record. In inotify mode it is the raw (wd, mask, name) record, turned into events by `drain`; in poll
-// mode (`mapped`) it is an event already built, in `ev`.
+/// One item of the queue. When `mapped` is false it is a raw inotify record, in `wd`, `mask` and `name`. When
+/// `mapped` is true it is a finished event from poll mode, in `ev`, and the other members are unused.
 struct Raw {
     bool mapped = false;
     int wd = -1;
@@ -51,22 +62,25 @@ struct Raw {
 };
 
 #if !defined(_WIN32)
-// What poll mode compares of one entry between two snapshots.
+/// What poll mode compares of one entry between two snapshots.
 struct Sig {
     uint64_t ino = 0;
-    uint32_t type = 0;
+    uint32_t type = 0;   ///< The file type bits of `st_mode`, such as `S_IFDIR`.
     int64_t mtimeNs = 0;
     int64_t ctimeNs = 0;
     int64_t size = 0;
+    /// Returns whether nothing that is compared differs.
     bool operator==(const Sig& o) const {
         return ino == o.ino && type == o.type && mtimeNs == o.mtimeNs && ctimeNs == o.ctimeNs &&
                size == o.size;
     }
 };
-using Snapshot = std::map<std::string, Sig>;   // relative path ("" = the root itself)
+/// The state of a watched tree at one moment: each entry's `Sig` by its path relative to the watched path, which is
+/// itself under "".
+using Snapshot = std::map<std::string, Sig>;
 
-// Fills `s` from `lstat` of `p`, so a symbolic link is described rather than followed, or from `stat` when
-// `follow`. Returns false, leaving `s` unchanged, when `p` cannot be read.
+/// Fills `s` with the state of `p`. A symbolic link is described itself, or followed when `follow` is true. Returns
+/// false, leaving `s` unchanged, when the `stat` or `lstat` call fails.
 bool sigOf(const std::string& p, Sig& s, bool follow = false) {
     struct stat sb;
     if ((follow ? ::stat(p.c_str(), &sb) : ::lstat(p.c_str(), &sb)) != 0) return false;
@@ -83,10 +97,14 @@ bool sigOf(const std::string& p, Sig& s, bool follow = false) {
     return true;
 }
 
-// Replaces `out` with the entry of `root` itself, under "", plus its entries (the whole tree when `recursive`).
-// `root` itself is followed if it is a symbolic link, as inotify follows it; symbolic links below it are recorded,
-// not followed. Returns false, with `out` empty, when `root` cannot be read. Entries that cannot be read, and any
-// after an iteration error, are left out.
+/// Replaces `out` with a snapshot of `root` and, if it is a directory, its direct entries, or the whole tree below it
+/// when `recursive` is true. `root` is followed if it is a symbolic link, as inotify follows it. Returns false, with
+/// `out` empty, when `stat` fails on `root`. Entries whose path or state cannot be determined, the entries of a
+/// directory that may not be read, and any after an iteration error are left out.
+///
+/// A symbolic link below `root` is not followed: its own state is recorded. `fs::relative` resolves links, however,
+/// so the state of a link whose target can be resolved is filed under the target's relative path, where it can take
+/// the place of the target's own entry or be replaced by it.
 bool takeSnapshot(const std::string& root, bool recursive, Snapshot& out) {
     out.clear();
     Sig rootSig;
@@ -116,52 +134,55 @@ bool takeSnapshot(const std::string& root, bool recursive, Snapshot& out) {
 } // namespace
 
 struct WatchService::Impl {
-    // The process-lifetime `Scheduler::instance()`; set by the constructor and non-null from then on.
+    /// `Scheduler::instance()`, which is never destroyed. `WatchService`'s constructor sets it, and it is not null
+    /// after that.
     Scheduler* sched = nullptr;
 
-    // --- The queue: `queue` under `qMutex`; `queued` read without it ---
+    // --- The queue ---
     std::mutex qMutex;
-    std::deque<Raw> queue;
-    std::atomic<size_t> queued{0};
+    std::deque<Raw> queue;           ///< Guarded by `qMutex`.
+    std::atomic<size_t> queued{0};   ///< The length of `queue`. Changed under `qMutex`, and read without it.
 
-    // Queues `r` and wakes the scheduler loop. Called from the watcher threads.
+    /// Queues `r` and wakes the scheduler loop. Any thread that holds neither `qMutex` nor the scheduler's lock may
+    /// call it.
     void push(Raw r) {
         {
             std::lock_guard<std::mutex> lk(qMutex);
             queue.push_back(std::move(r));
             queued.fetch_add(1, std::memory_order_acq_rel);
         }
-        sched->notifyWorkAvailableFromAsync();   // outside qMutex
+        sched->notifyWorkAvailableFromAsync();
     }
 
-    // Used by the scheduler thread only.
+    // Used on the eco thread only.
     int64_t nextId = 1;
-    bool pollMode = false;
+    bool pollMode = false;   ///< Not changed once the service is constructed.
 
 #if defined(__linux__)
-    // --- inotify mode (used by the thread running the Elm scheduler only) ---
-    int inotifyFd = -1;
-    // One watch's use of an inotify watch descriptor, at relative path `rel` within the watch.
+    // --- inotify mode: all of it used on the eco thread only, except `inotifyThread` ---
+    int inotifyFd = -1;   ///< -1 until `startInotify` succeeds, and never closed after that.
+    /// One watch's use of a wd, for the directory or file at relative path `rel` within the watch.
     struct WdUse {
         int64_t watchId;
-        std::string rel;   // "" for the watched path itself
+        std::string rel;   ///< Empty for the watched path itself.
     };
-    // One inotify-mode watch: its root path, whether it is recursive, and the wds it uses.
+    /// One watch in inotify mode, with the wds it uses.
     struct InotifyWatch {
-        std::string root;
+        std::string root;   ///< The path given to `add`. It does not change when what it names is renamed.
         bool recursive = false;
         std::vector<int> wds;
     };
-    // One inotify watch descriptor may serve several watches (two watches of one directory, or nested trees), so
-    // each wd maps to every use of it.
+    /// Every use of each wd. The kernel gives one wd per file or directory, so one may serve several watches: two
+    /// of the same directory, or two whose trees overlap. A watch uses a wd at most once.
     std::unordered_map<int, std::vector<WdUse>> wdUses;
-    std::unordered_map<int64_t, InotifyWatch> iwatches;
+    std::unordered_map<int64_t, InotifyWatch> iwatches;   ///< By watch id.
 
-    // The inotify events asked for on every watched directory or file.
+    /// The inotify events asked for on every watched directory or file.
     static constexpr uint32_t kMask = IN_ATTRIB | IN_CREATE | IN_MODIFY | IN_DELETE | IN_DELETE_SELF |
                                       IN_MOVE_SELF | IN_MOVED_FROM | IN_MOVED_TO;
 
-    // Creates the inotify instance and its reader thread, once. Returns false if either cannot be created.
+    /// Makes sure that the inotify instance and its reader thread exist. Returns false if either cannot be created,
+    /// in which case neither is kept and a later call tries again.
     bool startInotify() {
         if (inotifyFd >= 0) return true;
         int fd = ::inotify_init1(IN_CLOEXEC);
@@ -177,48 +198,60 @@ struct WatchService::Impl {
         return true;
     }
 
-    // Reads `fd` until a read fails with anything but EINTR, queueing each record unchanged.
+    /// Queues the wd, mask and name of every record read from `fd`, until a read fails with anything but `EINTR`. Such
+    /// a failure is not reported: the existing watches go silent, and later ones are accepted but report nothing.
+    ///
+    /// It runs on the reader thread and touches no watch table.
     void inotifyThread(int fd) {
         alignas(struct inotify_event) char buf[64 * 1024];
         for (;;) {
             ssize_t n = ::read(fd, buf, sizeof buf);
             if (n < 0) {
                 if (errno == EINTR) continue;
-                return;   // the fd is never closed; a real error ends the thread
+                return;
             }
             for (char* p = buf; p < buf + n;) {
                 auto* e = reinterpret_cast<struct inotify_event*>(p);
                 Raw r;
                 r.wd = e->wd;
                 r.mask = e->mask;
-                if (e->len) r.name = std::string(e->name);   // NUL-padded
+                if (e->len) r.name = std::string(e->name);   // `len` counts padding NULs, so it is not the length
                 push(std::move(r));
                 p += sizeof(struct inotify_event) + e->len;
             }
         }
     }
 
-    // Adds an inotify watch on `abs` for watch `id`, whose events are reported under relative path `rel`. Returns
-    // false if the kernel refuses it. A wd this watch already uses keeps its first `rel`: the root, a directory
-    // reached twice in one tree walk, or one a nested watch root shares. A renamed directory does not keep its
-    // old `rel` this way, because `dropSubtree` drops its wds first.
+    /// Adds an inotify watch on the directory or file `abs` for watch `id`, whose events are then reported under
+    /// relative path `rel`. `id` must be in `iwatches`. Returns false if the kernel refuses it.
+    ///
+    /// If watch `id` already uses the wd, the use keeps its first `rel`. That can happen when a directory is found
+    /// both by its own record and by a walk of its parent. A renamed directory loses its old `rel` when `dropSubtree`
+    /// handles its `IN_MOVED_FROM` record. If a walk finds it in its new place before that, the use keeps the old
+    /// `rel`, and the record then drops that use.
     bool addDir(int64_t id, const std::string& abs, const std::string& rel) {
         int wd = ::inotify_add_watch(inotifyFd, abs.c_str(), kMask);
         if (wd < 0) return false;
         auto& uses = wdUses[wd];
         for (auto& u : uses)
-            if (u.watchId == id) return true;   // already watched by this watch
+            if (u.watchId == id) return true;
         uses.push_back(WdUse{id, rel});
         iwatches[id].wds.push_back(wd);
         return true;
     }
 
-    // Adds inotify watches, for watch `id`, on every directory below `abs` that is not a symbolic link; `rel` is
-    // the relative path of `abs` within the watch. A directory that cannot be watched is skipped. When `found` is
-    // not null, the relative path within the watch of every entry seen below `abs` (files, directories and
-    // symbolic links, in walk order; symbolic links to directories are not descended) is appended to it. Since
-    // each directory's watch is added before its entries are listed, an entry created after the listing is
-    // reported by that watch, so none is missed in between.
+    /// Adds inotify watches, for watch `id`, on every directory below `abs`, whose relative path within the watch is
+    /// `rel`. Symbolic links are neither watched nor descended into. A directory that the kernel refuses to watch is
+    /// passed over, but the walk still goes into it if it can be read. An error in the walk itself ends it, leaving the
+    /// rest unwatched.
+    ///
+    /// Unless `found` is null, the relative path within the watch of each entry seen below `abs`, of any type, is
+    /// appended to it in walk order. A symbolic link whose target can be resolved appears there under the path of its
+    /// target, because `fs::relative` resolves links. An entry for which `fs::relative` fails is left out.
+    ///
+    /// The caller must have added the watch on `abs` itself first. Each directory that the kernel agrees to watch is
+    /// then watched before its entries are listed, so an entry created too late for the listing is reported by the
+    /// watch instead.
     void addTree(int64_t id, const std::string& abs, const std::string& rel, std::vector<std::string>* found) {
         namespace fs = std::filesystem;
         std::error_code ec;
@@ -235,10 +268,12 @@ struct WatchService::Impl {
         }
     }
 
-    // Drops watch `id`'s uses of the wds it has at relative path `rel` and below, removing each wd from the
-    // kernel once no watch uses it. Never drops the watch's own root (`rel` must not be empty). Called when the
-    // directory at `rel` is renamed or moved away, so it stops being reported under its old path; if it moved
-    // within the watch, its new path is added again from the IN_MOVED_TO record.
+    /// Stops watch `id` watching the directory at relative path `rel` and everything below it. Does nothing when
+    /// `rel` is empty, so it never drops the watched path itself.
+    ///
+    /// It is for a directory that was renamed or moved away, which the kernel goes on reporting wherever it now is.
+    /// If an `IN_MOVED_TO` record reports its new place, and comes on a wd that watch `id` still uses when `mapInotify`
+    /// handles it, `mapInotify` then tries to add it again under its new path.
     void dropSubtree(int64_t id, const std::string& rel) {
         if (rel.empty()) return;
         auto w = iwatches.find(id);
@@ -263,8 +298,8 @@ struct WatchService::Impl {
         w->second.wds = std::move(keep);
     }
 
-    // Removes watch `id`'s use of `wd`. When no use is left the wd is forgotten and, if `rmWatch`, removed from
-    // the kernel.
+    /// Removes watch `id`'s use of `wd` from `wdUses`. When no use is left the wd is forgotten and, if `rmWatch`,
+    /// removed from the kernel. The watch's own list, `InotifyWatch::wds`, is left for the caller to update.
     void dropWd(int64_t id, int wd, bool rmWatch) {
         auto it = wdUses.find(wd);
         if (it == wdUses.end()) return;
@@ -279,14 +314,20 @@ struct WatchService::Impl {
         }
     }
 
-    // Appends to `out` the events of one raw inotify record, one per watch that uses its wd. A record about a
-    // sub-directory itself is skipped, because its parent reports the same change by name. An IN_IGNORED record
-    // forgets the wd and yields no event. A queue overflow yields one path-less Moved for every watch, meaning
-    // "rescan". In a recursive watch, a directory that appears (created or moved in) is watched with its whole
-    // tree, and a Moved event follows its own for every entry found in it; a directory that is moved away (or
-    // renamed) has its tree's watches dropped first, so nothing below it is reported under its old path.
+    /// Appends to `out` the events that the raw record `r` stands for, and updates the watches to match it.
+    ///
+    /// Most records give one event for each watch that uses the wd. A queue overflow gives one Moved with no path for
+    /// every watch. These give none: a record whose wd no watch uses any more; an `IN_IGNORED` record, which says
+    /// that the kernel has dropped the wd, so it is forgotten here too; any other record with no bit of `kMask`; and,
+    /// for a watch that uses the wd below its root, a record with no name, which is about that directory itself and
+    /// which the parent directory's wd reports by name.
+    ///
+    /// In a recursive watch, a directory that was created or moved in is watched with its whole tree, unless the
+    /// kernel refuses it or it has gone, and except in the case of a renamed directory that `addDir` describes. A
+    /// Moved for every entry found in it follows its own event. A directory that was moved away or renamed is dropped
+    /// with its whole tree.
     void mapInotify(const Raw& r, std::vector<WatchEvent>& out) {
-        if (r.mask & IN_Q_OVERFLOW) {   // wd -1: belongs to no watch
+        if (r.mask & IN_Q_OVERFLOW) {   // tested before the wd is looked up, because its wd is -1
             std::vector<int64_t> ids;
             for (auto& [id, w] : iwatches) ids.push_back(id);
             std::sort(ids.begin(), ids.end());
@@ -295,8 +336,8 @@ struct WatchService::Impl {
         }
         auto it = wdUses.find(r.wd);
         if (it == wdUses.end()) return;
-        std::vector<WdUse> uses = it->second;   // copy: the tables change below
-        if (r.mask & IN_IGNORED) {              // the kernel dropped the watch
+        std::vector<WdUse> uses = it->second;   // a copy, because the tables change below
+        if (r.mask & IN_IGNORED) {
             for (auto& u : uses) {
                 auto w = iwatches.find(u.watchId);
                 if (w != iwatches.end()) {
@@ -318,7 +359,7 @@ struct WatchService::Impl {
         for (auto& u : uses) {
             auto w = iwatches.find(u.watchId);
             if (w == iwatches.end()) continue;
-            if (self && !u.rel.empty()) continue;   // a sub-directory's own event: its parent reports it
+            if (self && !u.rel.empty()) continue;
             WatchEvent ev;
             ev.watchId = u.watchId;
             ev.kind = rename ? 1 : 0;
@@ -342,18 +383,19 @@ struct WatchService::Impl {
 
 #if !defined(_WIN32)
     // --- Poll mode ---
-    // One poll-mode watch: its root path, whether it is recursive, and the snapshot taken at the last poll.
+    /// One watch in poll mode.
     struct PollWatch {
         std::string root;
         bool recursive = false;
-        Snapshot snap;
-        bool gone = false;   // the watched path disappeared: the watch is finished and no longer polled
+        Snapshot snap;       ///< Taken by `add`, and replaced at each poll.
+        bool gone = false;   ///< `stat` failed on the watched path at some poll. The watch is no longer polled.
     };
-    std::mutex pMutex;                          // guards `pwatches` between add/remove and the poll thread
-    std::map<int64_t, PollWatch> pwatches;
-    bool pollThreadStarted = false;
+    std::mutex pMutex;
+    std::map<int64_t, PollWatch> pwatches;   ///< By watch id. Guarded by `pMutex`.
+    bool pollThreadStarted = false;          ///< Used on the eco thread only.
 
-    // Starts the poll thread, once. Returns false if it cannot be started.
+    /// Makes sure that the poll thread is running. Returns false if it cannot be started, and a later call then
+    /// tries again.
     bool startPollThread() {
         if (pollThreadStarted) return true;
         try {
@@ -365,8 +407,11 @@ struct WatchService::Impl {
         return true;
     }
 
-    // Once a second, snapshots every poll watch and queues the differences from its previous snapshot. The
-    // snapshot is taken outside `pMutex`; a watch removed meanwhile is skipped.
+    /// Polls for ever: sleeps for a second, then takes a new snapshot of every watch that is not finished and queues
+    /// the differences from its last one. It runs on the poll thread.
+    ///
+    /// A snapshot is taken with `pMutex` released, so a slow walk does not hold up `add` or `remove`. A watch removed
+    /// during the walk gives no events, but one removed after the comparison may still have its events queued.
     void pollThread() {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -386,8 +431,7 @@ struct WatchService::Impl {
                     if (it == pwatches.end()) continue;
                     Snapshot& old = it->second.snap;
                     if (!exists) {
-                        // The watched path itself went away: one path-less Moved, then the watch is finished, as
-                        // in inotify mode. It stays in the table so that `remove` is still a harmless no-op.
+                        // The watch is finished. Its entry stays in the table until `remove` erases it.
                         WatchEvent ev;
                         ev.watchId = id;
                         ev.kind = 1;
@@ -397,9 +441,10 @@ struct WatchService::Impl {
                         for (auto& [rel, sig] : now) {
                             auto o = old.find(rel);
                             if (o == old.end() || o->second.ino != sig.ino || o->second.type != sig.type) {
-                                evs.push_back(WatchEvent{id, 1, !rel.empty(), rel});   // added / replaced
+                                evs.push_back(WatchEvent{id, 1, !rel.empty(), rel});   // added or replaced
                             } else if (!(o->second == sig) && sig.type != S_IFDIR) {
-                                // Directories change when their entries do; those are reported.
+                                // A directory's times change when an entry is added or removed, so its own differences
+                                // are not reported.
                                 evs.push_back(WatchEvent{id, 0, !rel.empty(), rel});
                             }
                         }
@@ -421,7 +466,7 @@ struct WatchService::Impl {
 };
 
 WatchService& WatchService::instance() {
-    static WatchService* s = new WatchService();   // never destroyed: the detached threads use it
+    static WatchService* s = new WatchService();   // never destroyed, because the detached threads use it
     return *s;
 }
 

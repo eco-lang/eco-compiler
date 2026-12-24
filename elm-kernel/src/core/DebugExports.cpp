@@ -1,8 +1,13 @@
 //===- DebugExports.cpp - C-linkage exports for Debug module ---------------===//
 //
-// Defines the elm/core `Debug` kernel functions declared in `KernelExports.h`. `Debug.log` output goes to the
-// calling thread's print destination, which `eco_set_output_stream` in `RuntimeExports.h` sets. The
-// `Debug.todo` message goes to stderr, since the process exits before a capture stream is ever read.
+// Defines the elm/core `Debug` kernel functions declared in `KernelExports.h`. Values are turned into text by the
+// printers of `RuntimeExports.h`.
+//
+// A heap value does not record the names of its constructors or record fields. They are in the program's type graph,
+// so a caller that knows the type of a value passes its id in that graph, and a caller that does not gets the untyped
+// printer, which works from the heap representation alone. `Debug.log` here has no type id and always prints untyped.
+//
+// `Debug.log` writes to the calling thread's print destination, which `eco_set_output_stream` sets.
 
 #include "../KernelExports.h"
 #include "../ExportHelpers.hpp"
@@ -20,7 +25,8 @@ using namespace Elm::Kernel;
 
 namespace {
 
-// Returns the String at address `ptr` as UTF-8, as `StringOps::toStdString` converts it.
+/// Returns a copy of the String at address `ptr` in UTF-8, as `StringOps::toStdString` converts it. A null `ptr`, which
+/// is what the empty String constant resolves to, gives an empty string.
 std::string elmStringToStd(void* ptr) {
     return Elm::StringOps::toStdString(ptr);
 }
@@ -44,29 +50,29 @@ HPtr Elm_Kernel_Debug_log(HPtr tag, HPtr value) {
 HPtr Elm_Kernel_Debug_todo(HPtr message) {
     uint64_t message_bits = message.toBits();
     std::string msgStr = elmStringToStd(Elm::Kernel::Export::toPtr(message_bits));
-    // Straight to stderr, not eco_output_text: under output capture (the JIT runner) the thread's print
-    // destination is a stream nobody reads once the process has exited (DEBUG-01).
+    // Not `eco_output_text`, which `Debug.log` uses: text in a capture stream may be lost when the process ends.
     std::fprintf(stderr, "Debug.todo: %s\n", msgStr.c_str());
     std::fflush(stderr);
-    // exit, not abort: a SIGABRT handler, such as the one LLVM installs, would add its own report. Through
-    // eco_terminate_process, which on Windows avoids ExitProcess's teardown hang (CRASH-01).
+    // Not `abort`: a SIGABRT handler, such as the one LLVM installs, would add its own report. Not `std::exit`
+    // either: on Windows its teardown can hang, which `eco_terminate_process` avoids.
     eco_terminate_process(1);
 }
 
-// The symbol used when Debug.toString is a function value (a kernel closure). Its MLIR declaration has one
-// parameter, so it takes exactly one, and it prints with the untyped printer.
+// Takes the value alone, as `Debug.toString` does in Elm, so that a closure over this symbol can be applied to one
+// argument. The negative type id selects the untyped printer.
 HPtr Elm_Kernel_Debug_toString(HPtr value) {
     return eco_value_to_string_typed(value, -1);
 }
 
-// A separate symbol from Elm_Kernel_Debug_toString, so the closure path never reads a type id it was not
-// given, as a one-argument call into a two-parameter function would.
+// A separate symbol from `Elm_Kernel_Debug_toString`, because a one-argument call into this function would read a
+// type id that was never passed.
 HPtr Elm_Kernel_Debug_toString_typed(HPtr value, int64_t type_id) {
     return eco_value_to_string_typed(value, type_id);
 }
 
-// `Debug.toString` of an Int (Float, Char) the compiler passes raw with its type id
-// (plans/primitive-boxing-elimination.md step 7b): printed from its slot, without a box.
+// The three variants below print a primitive from its raw bits, so that no box is made for it. The second argument of
+// `eco_value_to_string_typed_slot` is the slot kind that says how to read the bits: 1 for an Int, 2 for a Float and 3
+// for a Char.
 HPtr Elm_Kernel_Debug_toString_typed_Int(int64_t v, int64_t type_id) {
     return eco_value_to_string_typed_slot(static_cast<uint64_t>(v), 1, type_id);
 }
@@ -77,14 +83,14 @@ HPtr Elm_Kernel_Debug_toString_typed_Float(double v, int64_t type_id) {
     return eco_value_to_string_typed_slot(bits, 2, type_id);
 }
 
-// The Char (a code point) arrives as uint64_t, and only its low 32 bits are used.
+// The mask drops the upper half of `c_raw`, which the caller may leave unspecified.
 HPtr Elm_Kernel_Debug_toString_typed_Char(uint64_t c_raw, int64_t type_id) {
     return eco_value_to_string_typed_slot(c_raw & 0xFFFFFFFFull, 3, type_id);
 }
 
-// `Debug.todo` at a call whose result is an Int (Float, Char), selected by the call's result type
-// (plans/primitive-boxing-elimination.md step 7b): the same crash, declared with that primitive result, so that
-// each result type has its own symbol (F4) and the result is never boxed.
+// The three variants below differ from `Elm_Kernel_Debug_todo` only in the C result type. Each is a symbol of its own
+// because a symbol has one signature, and the call expects a raw Int, Float or Char. None has a `return`, because
+// `Elm_Kernel_Debug_todo` does not return.
 int64_t Elm_Kernel_Debug_todo_Int(HPtr message) { Elm_Kernel_Debug_todo(message); }
 
 double Elm_Kernel_Debug_todo_Float(HPtr message) { Elm_Kernel_Debug_todo(message); }

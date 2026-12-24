@@ -1,29 +1,23 @@
 //===- BenchmarkExports.cpp - elm-explorations/benchmark's kernel ----------===//
 //
-// The C exports of `Elm.Kernel.Benchmark`, the two kernels behind elm-explorations/benchmark 1.0.2's
-// `Benchmark.LowLevel.operation` and `sample` (plans/eco-0.3.0-elm-explorations-06-benchmark-kernel.md).
+// elm-explorations/benchmark measures the speed of Elm functions by timing many calls of each. This file does the
+// timing for native code, as the module `Elm.Kernel.Benchmark`. `ExplorationsKernelExports.h` states what its two
+// functions do.
 //
-// - `operation thunk` returns `thunk` (B1): an `Operation` is the `() -> a` closure itself, as in
-//   Benchmark.js. `Operation` is declared `type Operation = Operation`, a dummy, so the compiler keeps it
-//   kernel-owned and opaque (Visibility.elm).
-// - `sample n op` returns a Binding Task (B2, KERNEL_TASK_IO_001): nothing runs when it is called. Each
-//   time the scheduler steps the Task, `sampleBody` reads `std::chrono::steady_clock`, applies `op` to
-//   `()` n times (none when n <= 0, as the JS `for` loop), reads the clock again and succeeds with the
-//   elapsed time in milliseconds as an unboxed Float (`taskSucceedKind(unboxedFloat, 2)`, as
-//   `Elm_Kernel_Scheduler_succeed_Float` does; primitive boxes are forbidden, REP_BOX_002). Each
-//   application's result is discarded in the closure's own result kind (`callClosureK`), so an `op`
-//   returning an Int or a Float boxes nothing.
-// - Nothing is caught (B3). Benchmark.js turns a thrown `RangeError` into `StackOverflow` and any other
-//   exception into `UnknownError message`. Natively a crash in the thunk (`Debug.todo`, a failed `case`)
-//   ends the process with the crash's own message; on the JVM it halts the same way (the JVM's
-//   `ElmCrash` is thrown only inside `Test.runThunk`, ruling M1, and a Task body never runs there). eco
-//   never builds `StackOverflow` or `UnknownError` (design_docs/elm-divergence.md,
-//   test/eco-divergence BenchmarkCrashInThunkTest).
+// What is measured is an `Operation`, which is the function `() -> a` itself. The package declares the type as a dummy
+// with one constructor, which does not describe its values, so the compiler is told to treat the type as opaque.
 //
-// The payload of the Task is the pair `(n, op)`, `n` in an unboxed Int slot (kind mask 0b01).
+// The time reported is that of the whole loop of calls. It includes the cost of calling a closure from C++ and any
+// garbage collection that runs meanwhile. An Int, Float or Char that the function returns is discarded raw, so
+// the loop makes no heap object to hold it. The loop runs on the eco thread, the one that runs Elm code, and no other
+// Elm process is stepped until it ends.
 //
-// The behaviour is that of Benchmark.js (BSD-3-Clause, elm-explorations); the code is new. The JVM twin
-// is elm-explorations-kernel/jvm/src/eco/kernel/explorations/benchmark/Benchmark.java.
+// Nothing is caught. Benchmark.js catches what the function throws and fails the Task, with `StackOverflow` for a
+// `RangeError` and `UnknownError` for anything else. Here a crash in the function, such as `Debug.todo` or a stack
+// overflow, ends the process, so the Task never fails with either error. The JVM kernel does not catch a crash either.
+//
+// Apart from how a crash is handled, the behaviour is modelled on Benchmark.js (BSD-3-Clause, elm-explorations); the
+// code is new. The JVM twin is elm-explorations-kernel/jvm/src/eco/kernel/explorations/benchmark/Benchmark.java.
 //
 //===----------------------------------------------------------------------===//
 
@@ -45,17 +39,18 @@ using namespace Elm::Kernel;
 
 namespace {
 
-// The binding body of `sample`: applies the captured closure to `()` n times between two clock reads and
-// returns a Task succeeding with the elapsed milliseconds as an unboxed Float. A GC point (every
-// application may allocate).
+/// Runs one sample, as the body of the Task that `sample` makes: calls the function in `captured` with `()` the number
+/// of times given there, and returns a Task that succeeds with the elapsed milliseconds, a raw Float.
+///
+/// `captured` is the pair `(n, op)`, with `n` a raw Int. A count of 0 or less makes no call. May collect.
 HPointer sampleBody(HPointer captured) {
-    // Unpack before the first allocation: `captured` is an unrooted copy (TaskBinding.hpp).
+    // `captured` is not rooted, so the pair is read in full before anything can allocate.
     auto* pair = static_cast<Tuple2*>(Allocator::instance().resolve(captured));
     const int64_t n = (tupleFieldKind(pair->header.unboxed, 0) == 1) ? pair->a.i : 0;
     HPointer closure = pair->b.p;
 
-    // B4: the closure is rooted across the loop, since each application may allocate and move it; every
-    // call reads the rooted, current pointer. Nothing else is held.
+    // Each call may collect and move the closure; the guard keeps `closure` current for the next one. `unit` needs no
+    // root, because `()` is an embedded constant.
     StackRootGuard guard(&closure);
     const Platform::KSlot unit = Platform::boxedSlot(alloc::unit());
 
@@ -79,8 +74,7 @@ HPtr Elm_Kernel_Benchmark_operation(HPtr thunk) {
 }
 
 HPtr Elm_Kernel_Benchmark_sample(int64_t n, HPtr operation) {
-    // `(n, op)` with `n` raw (kind 1) and `op` boxed; `tuple2` roots the boxed field across its allocation,
-    // and `makeBinding` roots the payload across its own.
+    // No guard is needed here: `tuple2` roots `op` while it allocates, and `makeBinding` roots `payload`.
     Unboxable count = alloc::unboxedInt(n);
     Unboxable op;
     op.p = Export::decode(operation.toBits());

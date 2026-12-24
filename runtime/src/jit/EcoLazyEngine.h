@@ -1,48 +1,59 @@
-//===- EcoLazyEngine.h - The lazy JIT engine ------------------------------===//
+//===- EcoLazyEngine.h - The engine that lowers a program as it runs ------===//
 //
-// The lazy engine (plans/eco-run-jit-05-lazy-engine.md) runs a program whose
-// whole-program MLIR pipeline has already run: it keeps the frozen
-// LLVM-dialect module for the whole run, writes a stub for every function,
-// links the data unit and the start-up units before `main`, and lowers and
-// links every other unit on a compile thread the first time one of its
-// functions is called, while the mutator waits in the resolver. In eager mode
-// every unit is lowered before `main`, with the same objects.
+// `LazyEngine` runs a program from its LLVM-dialect MLIR module, lowering most of it to machine code
+// only when it is needed.
 //
-// A unit is made in three stages (13's R2): `buildUnitModule` (clone it out
-// of the frozen module), `lowerUnitModule` (EcoUnitLowering.h) and
-// `linkAndPublish` (link it into the code slab and publish it in the order of
-// HEAP_102: stack map section, unwind data and instruction cache, listeners,
-// initialisers, then one release store per slot, then the mutator released).
-// Units are never freed until the engine is destroyed.
+// The module comes with the whole-program MLIR pipeline and `prepareSplitSource` already done. It does
+// not change after that, and is called the frozen module. A plan (`UnitPlan`) divides its functions
+// into units. A unit is what is lowered and linked at once: one or more functions, its members, of
+// which the first is its head. One more unit, the data unit, has no functions. It defines the program's
+// global data, and can be several objects.
 //
-// There are two publication paths. `linkAndPublish` is the first publication
-// of a unit (tier 0): it links packed, so it runs only before `main` or while
-// the mutator is parked in the resolver. `publishHot` publishes a second
-// object of an already published unit (tier 1, CGEN_107) while the mutator
-// runs and may be walking its stack: it links on fresh pages and redirects
-// the unit's slots after a process-wide barrier (HEAP_105). Both call the
-// publication hooks just before their slot stores.
+// Every function has a stub, whose address is the function's address for the whole run
+// (EcoStubBlock.h). A stub jumps through a slot, which holds the function's body once the unit is
+// published. Before that it leads to the resolver, which calls `LazyEngine::resolve`. That waits, on
+// the program's own thread, while a compile thread makes the unit.
 //
-// Hot detection (plans/eco-run-tiering-05-hot-sampler.md, SYS_014): with
-// tiering on, a hot source (`HotSampler`) measures the mutator from
-// `markMainStarted` on and a monitor thread (`HotMonitor`) notes which units
-// cross the threshold; `finishForExit` stops both and writes the unit log's
-// `hot.csv`.
+// `start` links the data unit, the start-up units (those of `__eco_init_globals` and `eco_main`) and
+// the pinned units, which cannot wait for a first call. In eager mode it links every unit, so no call
+// of the program's main needs the resolver.
 //
-// Tier-up (plans/eco-run-tiering-06-tier-scheduler.md, HEAP_106): the monitor
-// tells the scheduler of each hot unit (`UnitScheduler::requestTierUp`). A
-// tier thread builds the split facts of `kTierUpLevel` once (`prepareTier`),
-// then lowers each queued unit again at that level (`lowerHot`: stages 1-2
-// with `hotUnitRequestFor`, no cache, no statistics), and compile thread 0
-// links it and redirects the unit's slots (`publishHotUnit`, which calls
-// `publishHot`). A tier job that fails leaves the unit at tier 0.
+// A unit is made in three stages:
 //
-// Speculation (plans/eco-run-jit-06-speculative-lowering.md, HEAP_103): after
-// `main` starts, idle compile threads run stages 1-2 of units nobody has
-// called yet (`produceHeld`) and keep each result as a `HeldUnit`; stage 3 of
-// a held unit (`publishHeld`) runs only on its first call, on compile thread
-// 0, while the mutator waits for it. A speculative failure is never
-// reported: the unit is lowered again on its first call.
+// 1. `buildUnitModule` clones it from the frozen module.
+// 2. `lowerUnitModule` (EcoUnitLowering.h) turns the clone into an object.
+// 3. `linkAndPublish` links the object into the code slab and stores the addresses of its bodies in the
+//    slots.
+//
+// With a unit cache, an object found there takes the place of stage 2, and often of stage 1. Linked
+// code stays until the engine is destroyed.
+//
+// Speculation: once the program's main has started, compile threads with nothing else to do run stages
+// 1 and 2 for units that nobody has called yet. Each result is kept as a `HeldUnit`, and stage 3
+// follows when the unit is first called. An ordinary lowering error is not reported, because the unit
+// is then lowered again on its first call.
+//
+// Tiering: a run can start with quickly made code (tier 0) and replace the code of hot units by better
+// code (tier 1), lowered at `kTierUpLevel`. This takes these parts:
+//
+// - A `HotSource` measures how hot units are. By default it reads counters that tier-0 code increments.
+//   Test hosts can have it sample the program's thread instead.
+// - The thread of a `HotMonitor` reads the source and asks the scheduler to lower each unit found hot
+//   again.
+// - `prepareTier` provides the split facts of `kTierUpLevel`, once. `lowerHot` makes the tier-1 object
+//   or takes it from the cache, and `publishHotUnit` publishes it.
+// - A tier-0 loop that is still running in a hot unit can move into tier-1 code through a loop entry, a
+//   function lowered for that purpose. This is called loop swapping.
+//
+// If a unit's tier job returns an error, the unit stays at tier 0. Some failures end the run instead:
+// see `publishHot` and `absorbSpeculativeFatal`.
+//
+// So units are published in two ways. `linkAndPublish` publishes a unit for the first time. It may make
+// pages of published code writable for a moment, so it runs only before main or while the program's
+// thread is not running JIT code. `publishHot` publishes a tier-1 object while the program runs. It
+// links on fresh pages, and changes the slots after a barrier that reaches every core (`CoreSync`).
+//
+// The thread that runs the program's compiled code is called the mutator below.
 //
 //===----------------------------------------------------------------------===//
 
@@ -96,910 +107,1126 @@ namespace eco::jit {
 
 class UnitLog;
 
-/**
- * `linkAndPublish` failed before anything of the unit stayed linked (Design 9
- * step 6), so the unit may be linked again (13's R1). `message()` is the
- * inner error's text.
- */
+/// The error of a `linkAndPublish` that failed before anything of the unit stayed linked.
+///
+/// The unit may therefore be linked again, from another object. `message` returns the text that the
+/// error was created with.
 class LinkLeftNoTrace : public llvm::ErrorInfo<LinkLeftNoTrace> {
 public:
-    static char ID;
+    static char ID;   ///< Identifies the class to LLVM's error handling, by its address.
+    /// Creates an error with the message `text`.
     explicit LinkLeftNoTrace(std::string text) : text_(std::move(text)) {}
     void log(llvm::raw_ostream &os) const override { os << text_; }
     std::error_code convertToErrorCode() const override { return llvm::inconvertibleErrorCode(); }
 
 private:
-    std::string text_;
+    std::string text_;   // the message
 };
 
-// What the host does with a unit that fails after the guest started (M33g):
-// `function` is the public name of the function whose call requested the
-// unit. It must not return (07 flushes and `_Exit`s 125).
+/// A function a host supplies to end the run when a unit fails and `start` cannot return the error.
+///
+/// That is so once `start` has succeeded, and at any time for an initialiser that calls an unpublished
+/// function.
+///
+/// `function` is the public name of the function that the unit was made for: the one whose call
+/// requested it, or the unit's head. `error` is a one-line message. Both are valid only during the
+/// call.
+///
+/// It is called at most once in a process, on the thread that found the failure, normally a compile
+/// thread. It must not return. If it does, the engine ends the process with status 125.
 using LateFailure = std::function<void(llvm::StringRef function, llvm::StringRef error)>;
 
-// Called for every code-unit object an engine publishes, after the object is
-// linked and before any slot points at it (HEAP_105): `unit` is the unit,
-// `tier` 0 for its first publication (`linkAndPublish`) and 1 for a tier-up
-// (`publishHot`), and [codeLo, codeHi) the lowest start and highest end of
-// the object's code ranges (one object's code: links are serialised and code
-// is handed out in address order). Never called for the data unit or the
-// stub block.
-//
-// It runs under the engine's link lock, on a compile thread or, for a test,
-// the thread that calls a publication function. It must not take the link,
-// slab or stack map lock, wait for the mutator or for a compile thread,
-// allocate on the Elm heap or throw; it may take a leaf lock of its own.
-// Hooks of one engine never run at the same time.
+/// A function called for every object with code of the program's units that an engine publishes, once
+/// the object is linked and before a slot or a loop's word leads to its code.
+///
+/// `tier` is 0 for the first object of `unit`, and 1 for its tier-1 object and for each of its loop
+/// entries. The object's code lies in [codeLo, codeHi), from the lowest start to the highest end of its
+/// code ranges, and no code of another object lies between them. It is not called for the data unit or
+/// for the stub block.
+///
+/// It runs under the engine's link lock, so the hooks of one engine never run at the same time. The
+/// thread is the one that publishes, normally a compile thread. The hook must not take the lock of the
+/// link, the code slab or the stack map, wait for the mutator or a compile thread, allocate on the Elm
+/// heap, or throw. It may take a lock of its own if nothing else is locked while that one is held.
 using PublishHook =
     std::function<void(uint32_t unit, int tier, uint64_t codeLo, uint64_t codeHi)>;
 
-// Whether an engine can publish tier-1 objects (`LazyEngine::publishHot`),
-// and if not, why.
+/// Whether an engine can publish tier-1 objects with `LazyEngine::publishHot`, and if not, why.
 enum class HotPublication {
-    Off,                // not asked for (`LazyEngineOptions::coreSync` unset); `publishHot` registers late
-    Ready,              // the cross-core barrier is registered
-    NoMembarrier,       // the kernel or a seccomp filter has no membarrier SYNC_CORE
-    UnwinderUnlocked,   // the public libunwind has no FDE-cache lock (ECO_PUBLIC_UNWIND_LOCKED)
-    Platform,           // not Linux x86-64
+    /// `LazyEngineOptions::coreSync` was not set, or `start` has not run. In the first case a later
+    /// publication tries to register the barrier.
+    Off,
+    Ready,              ///< The process is registered for the barrier.
+    NoMembarrier,       ///< The kernel, or a seccomp filter, does not provide the barrier.
+    /// The unwinder does not lock its cache of unwind data, so code cannot be registered while another
+    /// thread walks a stack.
+    UnwinderUnlocked,
+    Platform,           ///< The host is not x86-64 Linux.
 };
 
-/**
- * Where `LazyEngineOptions::tierSeam` is called, for tests that inject a
- * fault. The seam's result matters only where said.
- */
+/// The points at which the engine calls `LazyEngineOptions::tierSeam`, with which tests inject faults.
+///
+/// The seam is given a unit, and at some points a lowered object that it may change. Its result is
+/// ignored except where stated.
 enum class TierSeam {
-    TierZeroLowered,   // a fresh tier-0 lowering of `unit`: `lowered` may be changed (abiStable)
-    HotBeforeLink,     // in `publishHot` after its refusals, before the link begins; may throw
-    HotAfterLink,      // in `publishHot` once the object is linked; may throw
-    HotBeforeStores,   // in `publishHot` before the slot stores; true skips the stores
-    // Lazy loop entries (HEAP_108): in `lowerLoopEntry` after a lowering
-    // (`lowered` may be changed; true fails the entry), and in
-    // `publishLoopEntry` before its facts check (`lowered` may be changed).
+    /// After the scheduler's job for a code unit lowered its tier-0 object, not taken from the cache.
+    /// It may be changed.
+    TierZeroLowered,
+    HotBeforeLink,     ///< In `publishHot`, after its refusals and before the link. It may throw.
+    HotAfterLink,      ///< In `publishHot`, once the object is linked. It may throw.
+    /// In `publishHot`, before the slots change. If the seam returns true, `publishHot` returns success
+    /// there and changes no slot.
+    HotBeforeStores,
+    /// In `lowerLoopEntry`, after the entry was lowered. The object may be changed. If the seam returns
+    /// true, the entry has failed.
     EntryLowered,
+    /// In `publishLoopEntry`, before the entry is compared with the unit's tier-0 code. The object may
+    /// be changed.
     EntryBeforeLink,
 };
 
-/**
- * The settings of one engine (13's name).
- */
+/// The settings of one engine.
+///
+/// They must already be resolved: the engine reads no environment variable for them. `loadProgram`
+/// fills them from its `LoadOptions`. The settings for test hosts are left at their defaults by the
+/// shipped hosts.
 struct LazyEngineOptions {
-    unsigned threads = 0;                    // --jit-threads; 0 automatic
-    bool eager = false;
-    bool verbose = false;                    // `<fatalPrefix>...` progress lines on stderr
-    std::string fatalPrefix = "eco-run: ";
-    LateFailure lateFailure;                 // 07; null: the default (Design 14)
-    CompileThreadHooks compileThreadHooks;   // 15
-    UnitObjectCache *unitCache = nullptr;    // 13; null: no cache
+    /// The number of compile threads. 0 chooses one from the number of CPUs (`effectiveJitThreads`).
+    unsigned threads = 0;
+    bool eager = false;                      ///< Whether `start` lowers and links every unit.
+    bool verbose = false;                    ///< Whether to print progress lines on stderr.
+    std::string fatalPrefix = "eco-run: ";   ///< What the engine's lines on stderr begin with.
+    LateFailure lateFailure;                 ///< If null, the engine prints a line and exits with 125.
+    CompileThreadHooks compileThreadHooks;   ///< Called on the engine's background threads.
+    /// The object cache, or null for none. Not owned; it must outlive the engine.
+    UnitObjectCache *unitCache = nullptr;
+    /// Where to record the times of start-up and lowering, or null. Not owned; it must outlive the
+    /// engine.
     LoweringStats *stats = nullptr;
-    uint64_t epochMonotonicNs = 0;           // unit log epoch (07 passes processEpoch); 0: now
-    // 06: the resolved speculation policy (Off or Plan; `loadProgram`
-    // resolves it), and the held-object budget (0: kDefaultSpeculationHeldBytes).
+    /// The time that the unit log's times count from, on the clock of `hotMonotonicNs`. 0 stands for
+    /// the time `create` runs.
+    uint64_t epochMonotonicNs = 0;
+    /// Which units are lowered ahead of their first call. Must not be `Default`. `create` changes it to
+    /// `Off` in eager mode, if no thread is left for speculation, or if `tier` is `On` and `tierSync`
+    /// is set.
     SpeculatePolicy speculate = SpeculatePolicy::Off;
+    /// No speculative job begins while the lowered but unlinked objects take this many bytes or more. 0
+    /// stands for `kDefaultSpeculationHeldBytes`.
     uint64_t speculationHeldBytes = 0;
-    // Tiering (HEAP_105): `start` registers the process for the cross-core
-    // barrier (`CoreSync`), and `hotPublication()` says whether it worked.
-    // Unset, `start` registers nothing and the first `publishHot` does.
+    /// Whether `start` registers the process for the barrier that `publishHot` needs. If it is not set,
+    /// the first `publishHot` or `publishLoopEntry` does so, where `hotPublication` is `Off`. Tiering
+    /// sets it.
     bool coreSync = false;
-    // Publication hooks, registered by `create` in this order (after the
-    // engine's own), so they see every publication `start` makes.
+    /// Hooks that `create` adds after the engine's own, in this order. Unlike those added between
+    /// `create` and `start` by `addPublishHook`, they can be given to `loadProgram`.
     std::vector<PublishHook> publishHooks;
-    // Tiering, resolved (`resolveTierPolicy`; `loadProgram` does it): `Off`
-    // with its reason, or `On` (`tierOff` is then ignored). `tierHotNs` is
-    // theta, the sampled CPU of one unit that makes it hot.
+    /// Whether the run tiers. Must not be `Default`. `create` can still turn tiering off; see
+    /// `LazyEngine::tierPolicy`.
     TierPolicy tier = TierPolicy::Off;
-    TierOff tierOff = TierOff::Default;
-    // 0 is forced mode: every eligible unit is hot at its publication, units
-    // published before main at `markMainStarted`.
+    TierOff tierOff = TierOff::Default;   ///< Why `tier` is `Off`. Ignored if it is `On`.
+    /// The CPU time, in nanoseconds, that a sampling detector must find in a unit to call it hot.
+    ///
+    /// 0 is forced mode, whatever the detector: units that may tier and that `tierSelect` includes are
+    /// queued for tier 1 without being found hot, when they are published, or when main starts if they
+    /// were published before.
     uint64_t tierHotNs = (uint64_t)kTierHotCpu.count();
-    // Plain fields no shipped host sets (the test hosts do, EcoTierTesting.h).
-    // `tierSelect`: which eligible units forced mode tiers. `tierDrainLimit`:
-    // `finishForExit` first waits this long at most for the tier queues to
-    // empty (0: no wait). `tierSync`: forced mode in which each unit is at
-    // tier 1 before its first call returns (speculation is then off).
-    // `tierHoldLower`: a tier job waits for its cancel flag before it lowers
-    // (a job held in flight for the exit tests). `tierSeam`: fault injection.
+    /// Which of the units that may tier do so in forced mode. In any other mode, a selection other than
+    /// `All` keeps every unit at tier 0. For test hosts.
     TierSelection tierSelect;
+    /// How long `finishForExit` waits, at most, for the tier work to finish before it stops it. 0 is no
+    /// wait. For test hosts.
     std::chrono::milliseconds tierDrainLimit{0};
+    /// Forced mode in which a first call waits while its unit is brought to tier 1, if the unit may
+    /// tier and `tierSelect` includes it. If the tier job returns an error, the call goes on at tier 0.
+    /// In a run that tiers it turns speculation off. For test hosts.
     bool tierSync = false;
+    /// Whether a tier job waits to be cancelled before it lowers, so that one is in flight at exit. For
+    /// test hosts.
     bool tierHoldLower = false;
-    // Called at the points of `TierSeam`; see there. Null: nothing.
+    /// Called at the points of `TierSeam`, if not null. `lowered` is null at the points that give no
+    /// object. For test hosts.
     std::function<bool(TierSeam point, uint32_t unit, LoweredUnit *lowered)> tierSeam;
-    // The hot detector (CGEN_108). The default, `CountLoops`, is what every
-    // host uses; the others are chosen by a test host. With `Count` or `CountLoops` and
-    // tiering on, every unit that may tier is lowered at tier 0 with a
-    // counting form (`UnitRequest::counting`), no sample signal or timer is
-    // used, and the monitor reads the counter page instead: a unit is hot
-    // when its count reaches `tierHotCalls` (at least 1; 0 means
-    // `kTierHotCalls`). `tierCountScanNs` is the period of that scan (0:
-    // `kTierMonitorPeriod`). With `Both` or `BothLoops` the sampler runs as
-    // well and a unit is hot when either finds it so (`EitherSource`). With
-    // tiering off they change nothing.
+    /// How hot units are found. A value other than the default is for test hosts.
+    ///
+    /// With a detector that counts, units that may tier get counters in their tier-0 code, and a unit
+    /// is hot at the latest when a reading finds its count at `tierHotCalls`. It has no effect if the
+    /// run does not tier.
     TierDetect tierDetect = kDefaultTierDetect;
+    /// The count that makes a unit hot. A lower one does for a unit that the run profile predicts to be
+    /// hot, if `kRunProfileLB` is in use. 0 stands for `kTierHotCalls`.
     uint64_t tierHotCalls = 0;
+    /// The time between two readings of the counters, in nanoseconds. 0 stands for
+    /// `kTierMonitorPeriod`. Used only with a detector that counts.
     uint64_t tierCountScanNs = 0;
-    // Hot loop swapping (CGEN_109, HEAP_107; `TierSwap` says what each value
-    // does). `Off` in every shipped host. With tiering off, or at a base
-    // level other than 0, it changes nothing.
+    /// The loop-swapping mode. It has no effect unless the run tiers and starts at optimisation level
+    /// 0. eco-run sets it with `resolveProductTierSwap`, which gives `kDefaultTierSwap` if the user
+    /// does not say otherwise.
     TierSwap tierSwap = TierSwap::Off;
-    // The lazy modes' countdown `N` (HEAP_108): 0 is `kTierLoopRequestAfter`
-    // (1 under `LazyOnly`); otherwise at most `kTierLoopRequestAfterMax`.
+    /// In the lazy modes, the number of back edges after which a loop asks for its entry. 0 stands for
+    /// `kTierLoopRequestAfter`, or for 1 under `LazyOnly`. A value above `kTierLoopRequestAfterMax`
+    /// counts as that.
     uint64_t tierLoopRequestAfter = 0;
-    // The tier-0 profile (CGEN_112; `UnitProfiling` says what each value
-    // records). `Targets` in eco-run's tiered runs unless
-    // ECO_RUN_TIER_PROFILE=off (user ruling U20), `None` in every other host
-    // unless set; a test host's ECO_RUN_TIER_TEST_PROFILE overrides it. Only
-    // with tiering on at base level 0, and only units that may tier.
-    // `tierProfileMin`: the least samples a site's table needs for arms; -1
-    // is `kTierSiteSamplesMin`, 0 arms every named target with a count.
+    /// What tier-0 code records about the targets of its calls, to guide the unit's tier-1 lowering.
+    ///
+    /// It has no effect unless the run tiers and starts at optimisation level 0, and only units that
+    /// may tier record. eco-run sets it with `resolveProductTierProfile`. This profile is of the
+    /// present run only, unlike the run profile below.
     UnitProfiling tierProfile = UnitProfiling::None;
+    /// The fewest calls a call site must have counted for its targets to be used. A negative value
+    /// stands for `kTierSiteSamplesMin`. 0 uses every counted target whose name is known, up to
+    /// `kTierArmsMax` of a site.
     int64_t tierProfileMin = -1;
-    // U21 (JITC_001's lookup fallback): when a tier job's lookup with this run's feedback misses,
-    // look up the tier-1 entry the program manifest recorded for the unit with the feedback of
-    // the request that recorded it. Only with a manifest and `tierProfile` not `None`. True in
-    // every host; a test host's ECO_RUN_TIER_TEST_FALLBACK=off clears it (for measurement).
+    /// Whether a tier job that finds no object for this run's call targets looks for the one that the
+    /// manifest recorded for the unit, made with the targets of an earlier run.
+    ///
+    /// It applies only with `manifest` and `tierProfile`. Test hosts can turn it off, to measure its
+    /// effect.
     bool tierFeedbackFallback = true;
-    // The run profile (JitRunProfile, JITC_007; plans/jit-runtime-opt-02-cached-profiles.md):
-    // `runProfile` is ECO_RUN_KEEP_PROFILE (the cache's mode; nothing without `unitCache` or with
-    // tiering off); `runProfileUse` the techniques `On` uses (kRunProfileLB, SD, PT bits;
-    // kRunProfileKeptUse in shipped hosts, ECO_RUN_TIER_TEST_RUNPROF in test hosts). LB runs
-    // beside the tier-0 profile (OD11, 2026-12-21). `runProfileTrust` (test hosts,
-    // ECO_RUN_TIER_TEST_RUNPROF_TRUST=1): every record of the own section is predicted.
+    /// How the run uses the run profile, the cache's record of which units earlier runs of the program
+    /// found hot. It has no effect without `unitCache` or tiering.
     eco::run::cache::RunProfileMode runProfile = eco::run::cache::RunProfileMode::Off;
+    /// What the run profile is used for in mode `On`: a set of the bits `kRunProfileLB`,
+    /// `kRunProfileSD` and `kRunProfilePT`. `create` drops `kRunProfileLB` if the detector does not
+    /// count, and always drops `kRunProfilePT`, which is not built.
     uint8_t runProfileUse = 0;
+    /// Whether every unit in the program's own record is predicted to be hot, however weak the
+    /// evidence, up to `kProfilePredictMax` of them. For test hosts.
     bool runProfileTrust = false;
-    // Today's start-up before tiering 12 (`ECO_RUN_TIER_TEST_STARTUP=eager`,
-    // test hosts only): the data unit's slices cloned from the whole data
-    // unit and lowered one after another, the engine's symbols defined at
-    // start. The objects are the same either way (the object-identity gate).
+    /// Whether `start` works in a simpler and slower order: the data unit's slices are cloned from a
+    /// clone of the whole data unit and lowered one after another, and the symbols of the stubs, slots,
+    /// counters and swap words are defined at once. The objects are meant to be the same. For test
+    /// hosts.
     bool startupEager = false;
-    // Tiering 12, B4: called once, before `create` returns an error and so
-    // before the module and the JIT it was given are destroyed; the loader
-    // joins its background external-name check there (that job reads both).
+    /// Called once before `create` returns an error, if not null. The module, its context and the
+    /// `EcoJIT` still exist then, so a caller can wait here for a thread of its own that uses them.
     std::function<void()> beforeCreateFails;
-    // Tiering 12, A2/A3: the base split facts loaded from the program cache
-    // (decoded against the frozen module); null: `create` builds them.
+    /// The split facts of the frozen module, bound to it, or null if `create` is to compute them. With
+    /// `moduleLoad` they must be given, and that load binds them.
     std::unique_ptr<SplitFacts> prebuiltFacts;
-    // Tiering 12, A4: the unit manifest of the run's program set, or null.
-    // Read by every lookup with a cache; filled by every key computed.
+    /// The cache keys that earlier runs of the program recorded for its units, or null. The engine
+    /// reads it, and records the keys it computes, only with `unitCache`.
     std::shared_ptr<ProgramManifest> manifest;
-    // R-B37, test hosts only (ECO_RUN_TIER_TEST_MANIFEST_VERIFY=1): a reused manifest key is
-    // recomputed and compared (the manifest's keysChecked and keysDiffer), and the computed key
-    // is the one used.
+    /// Whether a key from the manifest under which the cache had no object is also computed, and the
+    /// two compared. The computed key is then the one used. For test hosts.
     bool manifestVerifyKeys = false;
-    // Tiering 12, A5: the module loaded in the background (EcoProgramModuleLoad.h), when
-    // `create` is given no module; the base facts (`prebuiltFacts`) are then decoded unbound and
-    // the loader binds them. Every reader of the module waits on its latch (`sourceModule`).
+    /// The load of the frozen module on another thread, if `create` is given no module, or null. See
+    /// `LazyEngine::sourceModule`.
     std::shared_ptr<ProgramModuleLoad> moduleLoad;
-    // Tiering 12, A5 (S9): the program set's `tierfacts` item, decoded and bound by `prepareTier`
-    // (after the module latch) instead of a build; a bad item is reported with `tierFactsBad` and
-    // the facts are built as without it. `storeTierFacts`: facts that `prepareTier` builds are
-    // encoded and handed to the sink (`setTierFactsSink`).
+    /// The encoded split facts of `kTierUpLevel` from the program cache, or null. `prepareTier` decodes
+    /// them. If they are bad it calls `tierFactsBad` and computes them.
     std::unique_ptr<llvm::MemoryBuffer> cachedTierFacts;
+    /// Called with the reason when `cachedTierFacts` are bad, if not null, on the thread that runs
+    /// `prepareTier`.
     std::function<void(const std::string &why)> tierFactsBad;
+    /// Whether split facts that `prepareTier` computes are to be encoded for the sink of
+    /// `LazyEngine::setTierFactsSink`.
     bool storeTierFacts = false;
 };
 
-/**
- * The object cache's view of one object of a held unit
- * (plans/eco-run-jit-13-warm-start-cache.md, Design 1): the key computed when
- * it was looked up, and whether it came from the cache.
- */
+/// What the unit cache knows about one object of a unit that is not linked yet.
 struct HeldCacheEntry {
-    UnitCacheKey key;
-    bool hit = false;
-    // The facts to store with a missed object, when they were encoded at
-    // production (a data unit's slices, whose facts are merged afterwards);
-    // empty: encoded from the unit's LoweredUnit at the link.
+    UnitCacheKey key;    ///< The key the object is stored under, or is to be stored under.
+    bool hit = false;    ///< Whether the object came from the cache.
+    /// The facts to store with the object, already encoded, if they were encoded when the object was
+    /// made. That is so for the slices of the data unit, whose facts are merged into one `LoweredUnit`
+    /// afterwards. Otherwise empty.
     std::string facts;
 };
 
-/**
- * A lowered unit kept until its first call links it (Design 4).
- */
+/// A lowered unit that waits to be linked.
 struct HeldUnit {
-    LoweredUnit lowered;      // its diagnostics are printed when it is published
-    uint64_t bytes = 0;       // object + body names + external names + diagnostics
-    // With a cache: one entry per object (`lowered.object`, then
-    // `lowered.moreObjects`); empty without one.
+    LoweredUnit lowered;      ///< The objects. Their diagnostics are printed when the unit is published.
+    /// The size of the objects, their diagnostics, and the names of their bodies and external symbols,
+    /// in bytes.
+    uint64_t bytes = 0;
+    /// One entry for each object, first `lowered.object` and then those of `lowered.moreObjects`, or
+    /// empty if there is no cache.
     std::vector<HeldCacheEntry> cached;
 };
 
-// On a compile thread inside a unit's work: why the unit is being made. Set
-// before `unitBegins` is called and reset after `unitEnds`; Start otherwise.
+/// Returns why the calling thread is making a unit. It is `TierUp` also while the thread prepares the
+/// split facts for tier 1, and normally `LowerReason::Start` while it does no such work.
+///
+/// `Start` is also the reason for the units that `start` makes outside eager mode. The value is set
+/// before `CompileThreadHooks::unitBegins` is called, so that hook may ask.
 LowerReason currentLoweringReason();
 
-// For a host's LLVM fatal-error and bad-alloc handlers (Design 8): on a
-// compile thread running a speculative job inside the backend stage
-// (`inUnitBackendStage`), marks the unit (it is lowered again on its first
-// call), calls `beforePark(reason)` (when given) on this thread once the
-// thread is certain to park, parks it for ever and never returns. Returns at
-// once anywhere else, also on a speculative job before the backend stage,
-// whose fatal error then ends the run as a demand job's does; `beforePark` is
-// then not called (sub-plan 15's crash report lists only parked threads).
+/// Parks the calling thread for ever if the LLVM fatal error it is in need not end the run. Returns if
+/// it must.
+///
+/// A host calls it from its handlers of LLVM's fatal errors and failed allocations. LLVM ends the
+/// process when such a handler returns, so a thread that must not end the run can only stop.
+///
+/// A thread that has set a `ThreadFatalPark` calls that function, which does not return. Otherwise the
+/// thread is parked if all of this holds: it is a compile thread, an engine is running, the thread is
+/// at work for a reason that `absorbableLowerReason` accepts, it is inside the backend stage
+/// (`inUnitBackendStage`), and the scheduler counts the work as such a job. The backend stage is
+/// required because before it the thread may hold a lock of the shared MLIR context, which would then
+/// never be released.
+///
+/// The unit's speculative job is taken as failed, so a first call lowers it again; a tier job leaves
+/// its unit at tier 0, and a loop entry that was being lowered is given up. `beforePark` may be null.
+/// Otherwise it is called with `reason` on this thread, once it is certain that the thread will be
+/// parked. It must not call the engine, whose scheduler may be locked then.
 void absorbSpeculativeFatal(const char *reason, void (*beforePark)(const char *reason) = nullptr);
 
-// Tiering 12, A3 (1): a thread that is no compile thread and whose LLVM fatal
-// error must not end the run (the program-item serialiser, EcoProgramStore.h)
-// sets `park` for itself; `absorbSpeculativeFatal` then calls it on that thread
-// first, and it never returns. Null clears it.
+/// A function that `absorbSpeculativeFatal` calls first on the thread that set it. It is passed the
+/// arguments of that call, must do with `beforePark` as described there, and must not return.
 using ThreadFatalPark = void (*)(const char *reason, void (*beforePark)(const char *reason));
+/// Sets the `ThreadFatalPark` of the calling thread, or clears it if `park` is null.
+///
+/// It is for a thread that is not a compile thread but whose LLVM fatal errors must not end the run.
 void setThreadFatalPark(ThreadFatalPark park);
 
-// Whether an LLVM fatal error of a job made for `reason` may be absorbed
-// (inside the backend stage): a speculative job and a tier job, which hold no
-// link, slab or stack map lock while they lower. Never a first call's.
+/// Returns whether an LLVM fatal error in work done for `reason` may be absorbed, which is so for
+/// speculative and tier jobs. They hold no lock of the link, the code slab or the stack map while they
+/// lower, and the run can go on without their result. A first call cannot.
 constexpr bool absorbableLowerReason(LowerReason reason) {
     return reason == LowerReason::Speculative || reason == LowerReason::TierUp;
 }
 
-// Installs, once per process, LLVM fatal-error and bad-alloc handlers that call
-// `absorbSpeculativeFatal`, then print "<prefix>cannot lower or link
-// <function>: LLVM error: <reason>" (on a compile thread) or "<prefix>LLVM
-// error: <reason>", flush stdio and `_Exit(125)`. No compile thread then ever
-// calls `exit`. For EcoRunner and `ecoc`; eco-run installs its own (07). The
-// prefix of the first call stays.
+/// Installs handlers for LLVM's fatal errors and failed allocations, for a host that has none.
+///
+/// They call `absorbSpeculativeFatal`. If that returns, they print a line and end the process with
+/// status 125, without `exit`, so that no compile thread runs exit handlers. The line is
+/// "<prefix>cannot lower or link <function>: LLVM error: <reason>" on a compile thread that is making a
+/// unit, and "<prefix>LLVM error: <reason>" otherwise.
+///
+/// Only the first call in a process has an effect, so its `prefix` stays.
 void installDefaultFatalHandlers(llvm::StringRef prefix);
 
-// On a compile thread lowering or linking a unit: the public name of the
-// function whose call requested it (the head for start-up, pinned and eager
-// units); empty otherwise. For the host's LLVM fatal-error handler (07); the
-// engine installs no such handler itself.
+/// Returns the public name of the function that the calling thread is making a unit for, "<data unit>"
+/// while it makes the data unit, or an empty string if it is making none.
+///
+/// In work on tier-0 code that was begun for a first call, it is the function that was called. In
+/// other work on a code unit it is the unit's head, except that while a loop entry is lowered it is
+/// the function with the loop. It is meant for a host's handler of LLVM's fatal errors. The name is
+/// valid until the work ends.
 llvm::StringRef currentLoweringFunction();
 
-// Tiering 12, A5 (S9): where the tier split facts came from.
+/// Where the split facts of `kTierUpLevel` came from.
 enum class TierFactsSource : uint8_t {
-    None,     // not prepared (tiering off, or not yet hot)
-    Base,     // the base facts (same parameters)
-    Built,    // built on the tier thread
-    Loaded,   // the program set's `tierfacts` item
+    None,     ///< There are none: `prepareTier` has not run or has failed.
+    Base,     ///< They are the facts of the base level, which has the same parameters.
+    Built,    ///< `prepareTier` computed them.
+    Loaded,   ///< They were decoded from the program cache.
 };
+/// Returns "none", "base", "built" or "loaded". The text is static.
 const char *tierFactsSourceName(TierFactsSource s);
 
-/**
- * One lazily lowered program. Created by `create`, started by `start`; at most
- * one engine runs (is the resolve target) per process.
- */
+/// A program that is lowered while it runs.
+///
+/// `create` makes an engine and `start` gets it ready. The host then runs the program:
+///
+/// 1. It calls `stackMapsComplete` on the mutator, the thread that will run the program.
+/// 2. It calls `markMainStarted` on the mutator, and enters `address("eco_main")`. The program's calls
+///    then reach `resolve` when they need a unit that is not published.
+/// 3. It calls `finishForExit` before the process exits, on every path.
+///
+/// Destroying the engine frees the program's code, so nothing of the program may run after that. The
+/// destructor waits for the compile threads to end, except those that `absorbSpeculativeFatal` has
+/// parked.
+///
+/// At most one engine per process is started at a time. It is registered as the target of the resolver
+/// from `start` until it is destroyed.
 class LazyEngine final : public ResolveTarget {
 public:
-    // Takes the context and the frozen module (after the closed-world
-    // pipeline and `prepareSplitSource`), the unit plan, the lowering options
-    // and an object-mode `EcoJIT` with the runtime symbols registered. Builds
-    // the split facts and starts the compile threads. Returns an error if
-    // another engine is running.
+    /// Creates an engine for a program, with its compile threads, and lowers nothing yet.
+    ///
+    /// `frozen` is the program's module after the closed-world pipeline and `prepareSplitSource`, in
+    /// `context`, with multithreading enabled. It may be null if `options` have both `moduleLoad` and
+    /// `prebuiltFacts`. `plan` is the module's unit plan. `jit` must have the runtime's symbols
+    /// registered, and must not be used by another engine.
+    ///
+    /// The split facts are computed here unless `options` have them. Settings that cannot work together
+    /// are resolved here too: speculation and tiering may be turned off, as `speculatePolicy` and
+    /// `tierPolicy` then show.
+    ///
+    /// Returns an error if a started engine exists, if the context has multithreading off or no LLVM
+    /// dialect, if there is neither a module nor both of what may replace it, if the split facts cannot
+    /// be computed, if the unit log that `ECO_RUN_UNIT_LOG` asks for cannot be opened, or, in a run
+    /// that tiers, if `options.tierSelect` names a function that is not the head of a unit.
+    /// `options.beforeCreateFails` runs before that.
     static llvm::Expected<std::unique_ptr<LazyEngine>>
     create(std::unique_ptr<mlir::MLIRContext> context, mlir::OwningOpRef<mlir::ModuleOp> frozen,
            UnitPlan plan, ObjectLoweringOptions lowering, std::unique_ptr<EcoJIT> jit,
            LazyEngineOptions options);
 
-    // Design 2 steps 6-8: writes the stub block, makes this the resolve
-    // target, links the data unit, then lowers and links the start-up units
-    // (those of `__eco_init_globals` and `eco_main`) and the pinned units in
-    // parallel on the compile threads (in eager mode every unit). Returns a
-    // `LoweringError` naming the first failure. 08 registers its JitCode
-    // ranges here.
+    /// Gets the program ready to run. Must be called once.
+    ///
+    /// It writes the stubs, registers this engine as the target of the resolver, and links the data
+    /// unit. It then has the compile threads lower and link the start-up units and the pinned units, or
+    /// every unit in eager mode, and waits for them.
+    ///
+    /// Returns a `LoweringError` with the first failure, or one if another engine is already
+    /// registered. The engine is then of no further use, but may stay registered until it is destroyed.
     llvm::Error start();
 
-    // The three stages (13's R2). Stage 1 for a unit, and for the data unit.
+    /// Returns a module with the members of `unit` and what they need, cloned from the frozen module:
+    /// stage 1 for a code unit. It waits as `sourceModule` does, and fails when that fails.
     llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>> buildUnitModule(uint32_t unit);
-    // `maxGlobalsPerObject` and `part` slice the data unit
-    // (buildDataUnitModuleFor; eco-jit-link-bench only); 0 is the whole unit.
+    /// Returns a module with the program's global data, cloned from the frozen module.
+    ///
+    /// If `maxGlobalsPerObject` is not 0, the data are divided into slices of about that many
+    /// definitions, and the module is slice `part`. `definitions`, if not null, then receives the
+    /// number of definitions in all slices. See `buildDataUnitModuleFor`. It waits as `sourceModule`
+    /// does.
     llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>
     buildDataUnitModule(unsigned maxGlobalsPerObject = 0, unsigned part = 0,
                         uint64_t *definitions = nullptr);
-    // Stage 3 (Design 9 steps 6-8): the per-unit symbol check, the GC-leaf
-    // check, the link (`EcoJIT::linkObject`), the ledger commit, the unit's
-    // initialisers, the unit log's code rows and the slot stores. A failure
-    // before the link took is a `LinkLeftNoTrace`. Serialised (`linkMutex_`).
-    // `unit` is the data unit for `dataUnitId()`.
+    /// Links `lowered`, the tier-0 objects of `unit`, and publishes the unit: stage 3.
+    ///
+    /// `unit` is a code unit that is not published yet, or `dataUnitId()`. Once `start` has returned, a
+    /// `MutatorParked` must exist during the call, held by any thread, or the process is aborted, since
+    /// the link may make pages with published code writable. Calls wait for each other and for the
+    /// other functions that link.
+    ///
+    /// It checks the symbols that the objects use, links them, runs the initialisers in the first
+    /// object, calls the publication hooks, and stores the address of each body in its slot. The
+    /// mutator runs the new code once it has made its own instruction stream coherent, as `resolve`
+    /// does.
+    ///
+    /// The error is a `LinkLeftNoTrace` if nothing of the unit stayed linked. After any other error the
+    /// unit must not be linked again.
     llvm::Error linkAndPublish(uint32_t unit, LoweredUnit lowered);
-    // Publishes `lowered`, a tier-1 object of the already published code unit
-    // `unit` (a `hotUnitRequestFor` lowering: bodies `__eco_hot.<n>` of the
-    // unit's members), while the mutator runs JIT code and may be walking its
-    // stack (HEAP_105). Call it on any thread but the mutator, after `start`
-    // returned; it needs no `MutatorParked` scope. Serialised with every
-    // other link (`linkMutex_`).
-    //
-    // It first refuses, with a plain error and no slot changed: a call before
-    // `start` returned; an engine that cannot publish hot (`hotPublication`);
-    // the data unit, an unknown unit or a pinned unit; a unit whose slots are
-    // not all published, or that was published hot before; a lowering that is
-    // not `abiStable`, has further objects, or whose bodies are not
-    // `__eco_hot.<n>` of the members in order; an object that names a body it
-    // does not define, fails the symbol check or the GC-leaf ledger (also: a
-    // tier-1 body that lost a stamp, `GcLeafLedger::checkRelower`); and an
-    // object whose link would leave less than `kTierSlabReserve` of the slab
-    // free.
-    //
-    // Then, in this order: the link on fresh pages (`LinkPlacement::
-    // FreshPages`; inside it the unwind registration, the stack map section
-    // and the object listeners), the ledger commit, the members' tier-1 body
-    // addresses, the publication hooks with tier 1, the cross-core barrier
-    // (`CoreSync::beforeRedirect`), then one release store per member slot
-    // (`StubBlock::redirect`). Nothing after the first store can fail. An
-    // error is never a `LinkLeftNoTrace` and never ends the run; after a
-    // failed link nothing of the object is defined, and after a failure
-    // between the link and the stores the object stays linked and
-    // unreachable. Running out of memory once the link has started is not an
-    // error: it ends the run (the late-failure report, exit 125), because the
-    // slab's link window is closed only by the link's own return paths.
-    //
-    // It writes no statistics row, runs no initialiser (the link refuses an
-    // object that has one) and changes no other unit's slot; while a unit log
-    // is open it writes the object's `code.csv` rows (tier 1) and its
-    // `objects.csv` row (kind `hot`) before the slot stores. The tier-0
-    // object stays linked and described for ever.
+    /// Links `lowered`, a tier-1 object of the published code unit `unit`, and points the unit's slots
+    /// at it, while the mutator may be running JIT code or walking its stack.
+    ///
+    /// `lowered` must come from a request of `hotUnitRequestFor`. It may be called on any thread but
+    /// the mutator, once `start` has returned. Calls wait for each other and for the other functions
+    /// that link. No `MutatorParked` is needed.
+    ///
+    /// It returns an error, before it links anything, if:
+    ///
+    /// - `start` has not returned, or the engine cannot publish tier-1 objects (`hotPublication`);
+    /// - `unit` is the data unit, unknown, pinned, not wholly published, or has a tier-1 object;
+    /// - `lowered` did not keep the ABI of its members (`abiStable`), has more than one object or none,
+    ///   or its bodies are not `__eco_hot.<n>` for the members `n` in order;
+    /// - the object refers to a body that it does not define, or to the unit's counters, profile block
+    ///   or swap words, apart from the parts of the swap page that its loop entries use;
+    /// - the object uses an unknown symbol, or its record of which functions cannot collect garbage
+    ///   contradicts what earlier units relied on;
+    /// - the link, by an estimate that can be too high, would leave less than `kTierSlabReserve` of the
+    ///   code slab free.
+    ///
+    /// The object is linked on pages that hold no other code, and described to the unwinder, the stack
+    /// map and the object listeners. The publication hooks are called with tier 1. Then comes the
+    /// barrier of `CoreSync`, after which every core sees the new code, and then one store for each
+    /// member's slot, which cannot fail. Under a mode of `TierSwap` that keeps the slots at tier 0
+    /// there are no such stores. Loops of the unit may then ask for their entries or move, as the mode
+    /// says.
+    ///
+    /// An error here never ends the run, and the unit keeps running its tier-0 code. If the link
+    /// failed, nothing of the object is defined. If a later step failed, the object stays linked but
+    /// cannot be reached. If the link or a later step throws `std::bad_alloc`, the run does end.
+    ///
+    /// It writes rows to the unit log but none to the lowering statistics. It runs no initialiser: the
+    /// link refuses an object that has one. The tier-0 object stays linked, since frames of it can be
+    /// on the stack.
     llvm::Error publishHot(uint32_t unit, LoweredUnit lowered);
-    // Whether `publishHot` can work on this engine, and if not why. `Off`
-    // before `start`, and after it when `LazyEngineOptions::coreSync` is
-    // unset (the first `publishHot` then registers and turns it into `Ready`
-    // or `NoMembarrier`). Safe on any thread.
+    /// Returns whether `publishHot` can work, and if not why.
+    ///
+    /// The value is `Off` until `start` runs. If `start` leaves it `Off`, the first `publishHot` or
+    /// `publishLoopEntry` after it has succeeded changes it to `Ready` or `NoMembarrier`. May be called
+    /// on any thread.
     HotPublication hotPublication() const { return hotPublication_.load(); }
-    // The type of a publication hook (see `eco::jit::PublishHook`).
+    /// The type of a publication hook, `eco::jit::PublishHook`.
     using PublishHook = eco::jit::PublishHook;
-    // Adds `hook` after the hooks registered so far. Only before `start`
-    // begins: the list is read without a lock afterwards, so a later call
-    // prints a message naming HEAP_105 and aborts. Callers of `loadProgram`
-    // pass their hooks in `LoadOptions::publishHooks` instead.
+    /// Adds `hook`, to be called after the hooks added before it.
+    ///
+    /// It must be called before `start`, on the thread that will call that. A later call prints a
+    /// message and aborts the process, because the hooks are read without a lock. Callers of
+    /// `loadProgram` pass hooks in `LoadOptions::publishHooks`.
     void addPublishHook(PublishHook hook);
-    // The request stage 2 gets for `unit` (or the data unit): the one place a
-    // tier-0 request is made, with the unit's counting form (CGEN_108).
+    /// Returns the request with which stage 2 lowers the tier-0 object of `unit`, which may be
+    /// `dataUnitId()`.
+    ///
+    /// It is the same at every call once `start` has begun to lower units, even after tiering has
+    /// stopped, so the unit's cache key is too.
     UnitRequest request(uint32_t unit) const;
-    // Stages 1-2 of `unit` (or the data unit) into a `HeldUnit`:
-    // `buildUnitModule`, then, with a cache, the content digest, the lookup
-    // and the pre-link check of a hit (13), then on a miss `lowerUnitModule`
-    // with `cancel` (null outside speculative jobs). A cancelled job returns
-    // `LoweringCancelled`.
+    /// Makes the tier-0 objects of `unit`, which may be `dataUnitId()`: stages 1 and 2.
+    ///
+    /// With a unit cache the objects are looked up there first. A cached object is used only if it
+    /// defines what the unit must define. If `cancel` is not null and becomes true, the work may stop,
+    /// with a `LoweringCancelled` error. Several threads may call this at once.
     llvm::Expected<HeldUnit> produceHeld(uint32_t unit, const std::atomic<bool> *cancel);
-    // Stage 3 of a held unit, on the publishing compile thread: prints its
-    // held diagnostics on stderr, then `linkAndPublish`. With a cache: a
-    // missed object is queued for storing only after the link succeeded; a
-    // cached object whose link failed without trace is deleted from the cache
-    // and the unit lowered afresh and linked (13 Design 8, M33g).
+    /// Prints the diagnostics of `held` on stderr and publishes the unit: stage 3 for a unit from
+    /// `produceHeld`.
+    ///
+    /// The rules of `linkAndPublish` apply. If the link of a cached object failed and left no trace,
+    /// the unit is lowered again and linked once more, and the entries that may be at fault are removed
+    /// from the cache, unless the new objects fail with the same message. New objects are handed to the
+    /// cache only after the unit is published.
     llvm::Error publishHeld(uint32_t unit, HeldUnit held);
-    // Puts `units` first in the speculative order (13's seeding).
+    /// Puts `units` first in the order of speculative lowering. See `UnitScheduler::seedSpeculation`.
     void seedSpeculation(std::span<const uint32_t> units);
-    // The resolved speculation policy, and the number of speculative threads.
+    /// Returns which units are lowered ahead of their first call. Does not change after `create`.
     SpeculatePolicy speculatePolicy() const { return options_.speculate; }
+    /// Returns the number of compile threads that may lower ahead.
     unsigned speculativeThreads() const;
 
-    // Returns the address of function `n` (its stub), or 0 for an unknown name.
+    /// Returns the address of the stub of the function with the public name `n`, or 0 if the program
+    /// has no such function or `start` has not written the stubs yet.
     uint64_t address(llvm::StringRef n) const;
-    // Design 8: on the mutator, waits until function `i`'s unit is published
-    // and returns its body.
+    /// Returns the address of the present body of function `i`, after waiting until its unit is
+    /// published.
+    ///
+    /// It is called by the resolver, on the mutator. If the unit cannot be made, the run ends and this
+    /// does not return.
     void *resolve(uint32_t i) override;
 
-    /**
-     * Declares, for its lifetime, that the mutator runs no JIT code: it is
-     * parked in the resolver (`resolve` holds one) or is the calling thread,
-     * which publishes a unit itself. `linkAndPublish` after `start` returned
-     * requires one (review finding F2): a link may make pages holding
-     * published code writable (CodeSlab.h, HEAP_102).
-     */
+    /// Declares, for as long as it lives, that the mutator runs no JIT code.
+    ///
+    /// Either the mutator waits in the resolver, or it is the thread that publishes a unit itself.
+    /// `linkAndPublish` needs one once `start` has returned, since a link may make pages with published
+    /// code writable, and such a page may not be executable meanwhile. The engine only counts these
+    /// objects and does not check that the claim is true. The engine must outlive them.
     class MutatorParked {
     public:
+        /// Declares that the mutator is parked, for the engine `e`.
         explicit MutatorParked(LazyEngine &e) : e_(e) { e_.parked_.fetch_add(1); }
         ~MutatorParked() { e_.parked_.fetch_sub(1); }
         MutatorParked(const MutatorParked &) = delete;
         MutatorParked &operator=(const MutatorParked &) = delete;
 
     private:
-        LazyEngine &e_;
+        LazyEngine &e_;   // the engine whose `parked_` counts this object
     };
+    /// Ends the run because an initialiser of a unit called function `i` through its stub while the
+    /// function was not published.
+    ///
+    /// The initialiser runs under the link lock, so waiting for the unit would never end.
     [[noreturn]] void failFromInitialiser(uint32_t i) override;
-    // From now on units count as lowered after main; writes the unit log's
-    // `main` row. Call it last before the guest's main.
+    /// Tells the engine that the program's main is about to start.
+    ///
+    /// It must be called once, on the mutator, as the last thing before main. It starts the search for
+    /// hot units if the run tiers, and speculation if the policy has any. If a sampling detector cannot
+    /// start, tiering is turned off (`tierOff`), unless the run is in forced mode or also counts. With
+    /// `tierSync`, it waits before it returns for the tier jobs of the units published so far that may
+    /// tier and are selected.
     void markMainStarted();
-    // The ready check (02's installStackMap hook, on the mutator): true once
-    // every unit linked so far has added its stack map section and the
-    // sections verify. Also makes the calling thread's instruction stream
-    // coherent with what compile threads wrote (Design 9).
+    /// Checks that the program's code can run on the calling thread, which must be the mutator, and
+    /// gets the thread ready for it.
+    ///
+    /// Call it after `start` and before any code of the program runs. It makes the thread's instruction
+    /// stream coherent with what the compile threads wrote. It returns whether the stack maps of the
+    /// units linked so far are consistent, and prints a message on stderr if they are not. If the code
+    /// uses thread-local offsets that are wrong for this thread, it ends the process with status 125.
     bool stackMapsComplete();
-    // The run's totals; safe on any thread.
+    /// Returns the run's counts so far. May be called on any thread. Those of a running program are not
+    /// from a single moment.
     LazyTotals totals() const;
-    // Whether hot detection is on for this run: `On` from `create` when the
-    // options asked for it, `Off` from the moment the hot source failed to
-    // start in `markMainStarted`. Safe on any thread.
+    /// Returns whether the run tiers: `On`, or `Off` if it was not asked for, cannot work in this run,
+    /// or `stopTiering` was called. It stays `On` if tiering ends because `prepareTier` failed. May be
+    /// called on any thread.
     TierPolicy tierPolicy() const { return tierOn_.load() ? TierPolicy::On : TierPolicy::Off; }
-    // Why tiering is off (`None` while it is on). Safe on any thread.
+    /// Returns why tiering is off, or `None` while `tierPolicy` is `On`. May be called on any thread.
     TierOff tierOff() const { return tierOff_.load(); }
-    // The hot source's own words for a failed start (after `tierOff()`
-    // turned `Timer` in `markMainStarted`); empty otherwise. Read it on the
-    // thread that called `markMainStarted`.
+    /// Returns the reason a detector gave for not starting in `markMainStarted`, or an empty string.
+    ///
+    /// It can be set while tiering goes on, in forced mode. Read it on the thread that called
+    /// `markMainStarted`. The reference is valid as long as the engine.
     const std::string &tierOffDetail() const { return tierOffDetail_; }
-    // Theta in nanoseconds (0: forced mode).
+    /// Returns `LazyEngineOptions::tierHotNs`: the sampled CPU time, in nanoseconds, that makes a unit
+    /// hot, or 0.
     uint64_t tierHotNs() const { return options_.tierHotNs; }
-    // The detector of this run (CGEN_108): the options' (`kDefaultTierDetect`
-    // unless a test host chose another) when it counts and tiering was on in
-    // `create`, else `Sample`.
+    /// Returns how the run finds hot units. It is `Sample` also when `create` turned tiering off.
     TierDetect tierDetect() const { return counting_.empty() ? TierDetect::Sample : options_.tierDetect; }
-    // The count that makes a unit hot under a counting detector.
+    /// Returns the count that makes a unit hot when the detector counts. A unit that the run profile
+    /// predicts to be hot needs fewer, if `kRunProfileLB` is in use.
     uint64_t tierHotCalls() const { return options_.tierHotCalls; }
-    // Under either detector (`Both`, `BothLoops`): the source over the two,
-    // else null; and the sampler's own words when it could not start in
-    // `markMainStarted` and the run went on with counting alone (empty
-    // otherwise; read it on the thread that called `markMainStarted`).
+    /// Returns the hot source if it both samples and counts, or null. It lives as long as the engine.
     const EitherSource *eitherSource() const { return eitherSource_; }
+    /// Returns why sampling could not start in a run that then went on with counting alone, or an empty
+    /// string.
+    ///
+    /// Read it on the thread that called `markMainStarted`. The reference is valid as long as the
+    /// engine.
     const std::string &tierSamplingOffDetail() const { return tierSamplingOffDetail_; }
-    // What `unit`'s tier-0 object counts: `None` under the sampler, with
-    // tiering off, and for a unit that may not tier or the data unit. Fixed
-    // in `create` for the run.
+    /// Returns what the tier-0 code of `unit` counts. It is `None` for a unit that may not tier, for
+    /// the data unit and for an unknown unit. Does not change after `create`.
     UnitCounting unitCounting(uint32_t unit) const {
         return unit < counting_.size() ? (UnitCounting)counting_[unit] : UnitCounting::None;
     }
-    // Loop swapping (CGEN_109): the mode of this run (`Off` unless a test
-    // host chose another and tiering was on at base level 0 in `create`),
-    // whether `unit`'s tier-0 request has swap sites, and the swap page (null
-    // with the mode `Off`, and before `start`).
+    /// Returns the run's loop-swapping mode.
+    ///
+    /// It is `Off` if `create` found that the run does not tier or does not start at optimisation level
+    /// 0. It does not change when tiering stops later.
     TierSwap tierSwap() const { return swapSites_.empty() ? TierSwap::Off : options_.tierSwap; }
-    // The profiling form asked for (CGEN_112; `Targets` by default in eco-run, U20).
+    /// Returns the kind of call-target profile that was asked for. Whether a unit has one is for
+    /// `unitProfiling`.
     UnitProfiling tierProfile() const { return options_.tierProfile; }
-    // The run profile (JitRunProfile): the mode in effect (`Off` when the run has none: no cache,
-    // tiering off, or the switch), the reason it is off (empty when on), the techniques in use
-    // (after Design 13's rule) and why some were dropped ("" when none).
+    /// Returns how the run uses the run profile, the record of earlier runs. It is `Off` if that was
+    /// asked for, if there is no unit cache, or if `create` found that the run does not tier.
     eco::run::cache::RunProfileMode runProfileMode() const;
+    /// Returns why the run uses no run profile, or an empty string if it uses one.
     std::string runProfileOffReason() const;
+    /// Returns the techniques that the run profile is used for, a set of the `kRunProfile...` bits. It
+    /// is 0 unless `runProfileMode` is `On`.
     uint8_t runProfileUse() const;
+    /// Returns which of the techniques asked for were dropped and why, or an empty string.
     std::string runProfileUseDropped() const;
-    // Test hosts (ECO_RUN_TIER_TEST_RUNPROF_FLUSH=1): builds the run's last snapshot now, with
-    // the settle time 0, and notes it with the cache. Any thread but the monitor's.
+    /// Adds the present state of the run to the run profile now, as if the units had been observed for
+    /// long enough. For test hosts. It does nothing without a run profile, before main has started,
+    /// or if the monitor of hot units was never started. It must not be called on the monitor's thread.
     void runProfileFlush();
+    /// Returns whether the tier-0 code of `unit` is lowered with points at which its loops, if it has
+    /// any that qualify, can move to tier 1. Does not change after `create`.
     bool unitSwapSites(uint32_t unit) const { return unit < swapSites_.size() && swapSites_[unit]; }
+    /// Returns the page with the words that loop swapping uses, or null if there is none: before
+    /// `start`, and when the mode is `Off`. It lives as long as the engine.
     const SwapPage *swapPage() const { return swapPage_.get(); }
-    // Lazy loop entries (CGEN_110, HEAP_108; the lazy modes only). The site
-    // id of site `k` of `unit` (UINT32_MAX when it has none). `scanLoopRequests`
-    // reads the loop words of the sites wanted and not yet seen (the
-    // monitor's `afterPoll` does, after each round) and returns the site ids
-    // seen requested; with `forward` it hands each to the scheduler
-    // (`requestLoopEntry`), and a site the scheduler does not take ends
-    // there. `lowerLoopEntry` lowers a site's entry object (a tier thread;
-    // the scheduler's `lowerEntry`); `publishLoopEntry` links it and arms its
-    // loop word (compile thread 0, or any thread but the mutator in tests;
-    // the scheduler's `publishEntry`).
+    /// Returns the site id of loop site `k` of `unit`, or UINT32_MAX if it has none.
+    ///
+    /// In the lazy modes each unit that may tier owns a range of site ids, enough for every site it can
+    /// have. An id therefore does not mean that the site exists.
     uint32_t loopSiteId(uint32_t unit, uint32_t k) const;
+    /// Looks for loops that have asked for an entry, and returns the site ids of those that were not
+    /// seen before.
+    ///
+    /// The monitor thread calls it after each of its rounds. If `forward` is true, each request is
+    /// passed to the scheduler. A loop whose request it does not accept gets no entry.
     std::vector<uint32_t> scanLoopRequests(bool forward);
-    // The scheduler's state of site id `site`'s entry job (None: never queued).
+    /// Returns what the scheduler did about the loop entry of site id `site`: `None` if it was never
+    /// asked for it.
     EntryState loopEntryState(uint32_t site) const;
+    /// Lowers the entry for the loop of site id `site` of `unit`, as an object of its own, and keeps it
+    /// for `publishLoopEntry`. The unit cache is not used.
+    ///
+    /// The scheduler calls it on a compile thread. `queuedAt` is when the request reached the
+    /// scheduler. If `cancel` is not null and becomes true, the work may stop.
     TierLowerResult lowerLoopEntry(uint32_t unit, uint32_t site,
                                    std::chrono::steady_clock::time_point queuedAt,
                                    const std::atomic<bool> *cancel);
+    /// Links the loop entry that `lowerLoopEntry` kept and lets the loop use it. Returns `Armed`, or
+    /// another state if there will be no entry.
+    ///
+    /// The unit must be published at tier 1. It must not be called on the mutator, which may be running
+    /// JIT code. The rules on running out of memory are those of `publishHot`.
     EntryState publishLoopEntry(uint32_t unit, uint32_t site);
-    // The counter words of a run whose detector counts (null otherwise, and
-    // before `start`).
+    /// Returns the words that tier-0 code counts in, or null if the detector does not count or `start`
+    /// has not taken them yet. They live as long as the engine.
     const CounterPage *counterPage() const { return counterPage_.get(); }
-    // The tier-0 profile (CGEN_112): what `unit`'s tier-0 object records
-    // (fixed in `create`; `None` after `start` found no room for the arena),
-    // the arena (null without profiling, and before `start`), why profiling is
-    // off for the run although asked for (empty otherwise), `unit`'s block (0
-    // before its first tier-0 object linked) and its layout, and the feedback
-    // its tier job made from its snapshot (null before, or when no site got
-    // arms).
+    /// Returns what the tier-0 code of `unit` records about its call targets. It is `None` for a unit
+    /// that may not tier and for the data unit. `start` changes it to `None` for all units if the code
+    /// slab has no room for the profile.
     UnitProfiling unitProfiling(uint32_t unit) const {
         return unit < profiling_.size() ? (UnitProfiling)profiling_[unit] : UnitProfiling::None;
     }
+    /// Returns the memory of the call-target profile, or null if there is none: before `start`, and
+    /// without profiling. It lives as long as the engine.
     const ProfileArena *profileArena() const { return profileArena_.get(); }
+    /// Returns a text if `start` turned the call-target profile off because the code slab has no room
+    /// for it, and otherwise an empty string. The reference is valid as long as the engine.
     const std::string &profileOff() const { return profileOff_; }
+    /// Returns the address that the tier-0 code of `unit` counts its call targets at, or 0 if there is
+    /// none yet or it does not count them. It is the unit's profile block, or the arena's shared sink
+    /// if there was no room for one. May be called on any thread.
     uint64_t profileBlock(uint32_t unit) const;
+    /// Returns what the words of `unit`'s profile block mean, or an empty layout if it has none. May be
+    /// called on any thread.
     ProfileLayout profileLayout(uint32_t unit) const;
+    /// Returns the feedback made from the call-target profile of `unit`, or null if there is none, for
+    /// example because the profile was not read yet or no call site qualified. May be called on any
+    /// thread.
     std::shared_ptr<const UnitFeedback> profileFeedback(uint32_t unit) const;
-    // The run's totals of the above (the `--verbose` profile line, CGEN_112).
+    /// Returns the totals of the call-target profile over all units. May be called on any thread.
     ProfileSummary profileSummary() const;
-    // The descriptors by address (P4), null until the data unit linked with
-    // target profiling on.
+    /// Returns the evaluator descriptors of the program by address, or null if there is no call-target
+    /// profile or the data unit is not linked yet. The table does not change once it is returned, and
+    /// lives as long as the engine.
     const DescriptorNames *descriptorNames() const {
         return descNamesReady_.load(std::memory_order_acquire) ? &descNames_ : nullptr;
     }
-    // k: how many tier jobs are lowered at once (1 under the fallback; 0 with
-    // tiering off).
+    /// Returns how many tier jobs may be lowered at once. It is 0 if `create` found that the run does
+    /// not tier, and 1 if a speculative thread does the work for want of a tier thread.
     unsigned tierThreads() const { return tierThreads_; }
-    // Whether `unit` may ever be lowered again (the plan-time rule,
-    // `eco::jit::tierEligible`); known from `create` on. The data unit is not.
+    /// Returns whether `unit` may be lowered at tier 1, by the rule of `eco::jit::tierEligible`. The
+    /// data unit may not. Does not change after `create`, and does not depend on whether the run tiers.
     bool tierEligible(uint32_t unit) const {
         return unit < tierEligible_.size() && tierEligible_[unit] != 0;
     }
-    // The number of eligible units (the unit log's `tier_eligible`).
+    /// Returns the number of units for which `tierEligible` is true.
     uint32_t tierEligibleUnits() const { return tierEligibleCount_; }
-    // `unit`'s tier state; safe on any thread.
+    /// Returns how far `unit` has come towards tier 1. May be called on any thread.
     TierState tierState(uint32_t unit) const;
-    // Stops tiering for the run with reason `why` (`tierOff()` returns it):
-    // queued and not yet linked tier work is abandoned and nothing is tiered
-    // again. Units already hot stay hot.
+    /// Stops tiering for the rest of the run, with the reason `why`, which `tierOff` returns from then
+    /// on.
+    ///
+    /// Tier work that is queued or not linked yet is dropped. Units already at tier 1 stay there. If
+    /// tiering is off already, only the reason changes. May be called on any thread.
     void stopTiering(TierOff why);
-    // The scheduler's tier callbacks (HEAP_106), public for tests. `prepareTier`
-    // builds the split facts of `kTierUpLevel` serially on the calling thread
-    // (or reuses the base facts when the levels' parameters agree); false
-    // when it failed or `cancel` was set. `lowerHot` runs stages 1-2 of
-    // `unit`'s tier-1 object and keeps it; `publishHotUnit` links and
-    // publishes the kept object (`publishHot`) and writes the unit log's
-    // `tier` row; false leaves the unit at tier 0.
+    /// Gets the split facts of `kTierUpLevel` ready for the tier jobs. Returns false if it failed or
+    /// was cancelled. A `cancel` that is set may be noticed late or not at all.
+    ///
+    /// They are the base facts if the two levels have the same parameters. Otherwise they are decoded
+    /// from the program cache or computed on the calling thread, once the frozen module is there. The
+    /// scheduler calls it at most once, on a compile thread, before it calls `lowerHot`.
     bool prepareTier(const std::atomic<bool> &cancel);
+    /// Makes the tier-1 object of `unit`, or finds it in the unit cache, and keeps it for
+    /// `publishHotUnit`.
+    ///
+    /// The scheduler calls it, on a compile thread, after `prepareTier` returned true. `queuedAt` is
+    /// when the unit was queued. If `cancel` is not null and becomes true, the work may stop. The
+    /// result says whether an object was kept.
     TierLowerResult lowerHot(uint32_t unit, std::chrono::steady_clock::time_point queuedAt,
                              const std::atomic<bool> *cancel);
-    // U21: the scheduler's `lookup`, a tier job taken before the tier facts are prepared: the
-    // manifest lookups of `lowerHot` (this run's feedback, then the fallback) without the module
-    // or the facts. Lowered keeps a hit for `publishHotUnit`; Deferred keeps nothing, and the
-    // unit's later `lowerHot` does not repeat these lookups.
+    /// Looks for the tier-1 object of `unit` in the unit cache through the program's manifest. This
+    /// needs neither the frozen module nor the facts of `prepareTier`.
+    ///
+    /// Returns `Lowered` if it found the object, which is kept for `publishHotUnit`. Otherwise returns
+    /// `Deferred` or, if cancelled, `Cancelled`, or `Abandoned` if memory ran out. A later `lowerHot`
+    /// of the unit, if there is one, does not repeat a lookup made here. The scheduler calls it as it
+    /// does `lowerHot`, but before the facts are ready.
     TierLowerResult lookupHot(uint32_t unit, std::chrono::steady_clock::time_point queuedAt,
                               const std::atomic<bool> *cancel);
+    /// Publishes the object that `lowerHot` or `lookupHot` kept for `unit`, with `publishHot`. Returns
+    /// whether that worked. If not, the unit stays at tier 0.
+    ///
+    /// The scheduler calls it. An object that was not in the unit cache is handed to it afterwards.
     bool publishHotUnit(uint32_t unit);
-    // U21: whether a tier job's lookup falls back to the manifest's recorded feedback.
+    /// Returns whether `LazyEngineOptions::tierFeedbackFallback` is set.
     bool tierFeedbackFallback() const { return options_.tierFeedbackFallback; }
-    // The hot source and its monitor; null unless the engine was created
-    // with tiering on. They live as long as the engine.
+    /// Returns the source that says how hot units are, or null if `create` found that the run does not
+    /// tier. It lives as long as the engine.
     HotSource *hotSource() const { return hotSource_.get(); }
+    /// Returns the monitor that reads the hot source, or null in the same case. It lives as long as the
+    /// engine.
     HotMonitor *hotMonitor() const { return hotMonitor_.get(); }
-    // How many units the monitor found hot so far.
+    /// Returns how many units the monitor has found hot so far.
     uint32_t tierUnitsOver() const { return hotMonitor_ ? hotMonitor_->unitsOver() : 0; }
-    // What speculation did for `unit` (the unit log's `spec` column of its
-    // first call: held, joined, failed or none); safe on any thread.
+    /// Returns what speculation did for `unit` before its first call. May be called on any thread.
     SpeculationNote speculationNote(uint32_t unit) const;
-    // Stops lowering for exit (UnitScheduler::finishForExit): queued work is
-    // dropped, speculative and tier jobs stop at a cancellation point, and the
-    // unit log gets its `exit` row. With `tierDrainLimit` it first waits for
-    // the tier queues to empty. Then the hot source and its monitor stop, the
-    // unit log gets `hot.csv` and its `tier-check` row, and the process-wide
-    // `TierTestSnapshot` is filled. Idempotent. The before-exit hook
-    // (eco_run_before_exit_hook) calls it on `System.exit` and
-    // `eco_terminate_process`.
+    /// Stops the engine's background work, for the exit of the process.
+    ///
+    /// Queued speculative and tier work is dropped. Speculative jobs that no first call waits for, and
+    /// tier jobs that are being lowered, are told to stop, and then work in progress is waited for.
+    /// Units published so far can still run. A first call of another unit is in general not served any
+    /// more, and then does not return. With `tierDrainLimit` it waits for the tier work, up to that
+    /// limit, before it drops or stops any. At the end the search for hot units is over, the last lines
+    /// of the unit log are written, and the values for `tierTestCheck` are recorded.
+    ///
+    /// A later call does nothing more. It must not be called on a compile thread. The engine also calls
+    /// it through `eco_set_before_exit_hook`, when the runtime exits.
     void finishForExit();
-    // The number of compile threads.
+    /// Returns the number of compile threads.
     unsigned compileThreads() const;
-    // The number of pinned units (Design 8).
+    /// Returns the number of units that `start` had to link because one of their members cannot wait
+    /// for a first call.
     unsigned pinnedUnits() const { return pinnedUnits_; }
-    // Whether units are lowered on first call (false in eager mode).
+    /// Returns whether units are lowered when first called, which is so except in eager mode.
     bool lazy() const { return !options_.eager; }
-    // The object engine.
+    /// Returns the object that links and holds the code. It lives as long as the engine.
     EcoJIT &jit() { return *jit_; }
-    // The frozen module and the base split facts (read-only, for the
-    // program-item serialiser, EcoProgramStore.h).
-    // Null while the module is loaded in the background (A5); the serialiser reads it only to
-    // store a module this run parsed itself.
+    /// Returns the frozen module, or null if it is loaded by `moduleLoad`, even once that is done. It
+    /// belongs to the engine and must only be read.
     mlir::ModuleOp frozenModule() const { return module_ ? *module_ : mlir::ModuleOp(); }
-    // The program's module (A5): at once, or after the background load's latch opened (the
-    // caller holding no lock); an error when that load failed or the run is exiting.
+    /// Returns the frozen module, waiting for `moduleLoad` if it loads it.
+    ///
+    /// The caller must hold no lock. Returns an error if the load failed or was stopped for the exit.
+    /// The module must only be read, and lives as long as the engine.
     llvm::Expected<mlir::ModuleOp> sourceModule();
-    // The background load, or null.
+    /// Returns the load of the module on another thread, or null. It is valid as long as the engine.
     ProgramModuleLoad *moduleLoad() const { return options_.moduleLoad.get(); }
-    // A5 (S9): how the tier facts came; and where built ones go (the program-item serialiser).
-    // Facts built before the sink is set are handed to it when it is. Any thread.
+    /// Returns where the split facts of `kTierUpLevel` came from. May be called on any thread.
     TierFactsSource tierFactsSource() const { return tierFactsSource_.load(std::memory_order_acquire); }
-    // The time of the decode or build itself (the scheduler's `tierFactsNs` includes the wait on
-    // the module latch).
+    /// Returns how long `prepareTier` took to decode or compute the facts, in nanoseconds, without the
+    /// wait for the module. It is 0 unless that gave the facts.
     uint64_t tierFactsWorkNs() const { return tierFactsWorkNs_.load(std::memory_order_relaxed); }
+    /// Sets the function that receives, encoded, the facts that `prepareTier` computed, if
+    /// `storeTierFacts` is set.
+    ///
+    /// Encoded facts that wait for a sink are passed to it at once, or dropped if `sink` is null. The
+    /// sink is called under a lock, on the thread of `prepareTier` or of this call, so it must not call
+    /// this function. May be called on any thread.
     void setTierFactsSink(std::function<void(std::string)> sink);
+    /// Returns the split facts of the level the run starts with. They live as long as the engine.
     const SplitFacts &baseFacts() const { return *facts_; }
-    // The unit plan.
+    /// Returns the unit plan. It lives as long as the engine.
     const UnitPlan &plan() const { return plan_; }
-    // The stub block (null before `start`).
+    /// Returns the stubs, or null before `start` has written them. They live as long as the engine.
     const StubBlock *stubs() const { return stubs_.get(); }
-    // The id the data unit has in the scheduler (one past the plan's units).
+    /// Returns the id of the data unit, which is one more than the last id in the plan.
     uint32_t dataUnitId() const { return (uint32_t)plan_.units.size(); }
-    // The engine that is the resolve target, or null.
+    /// Returns the engine that is the target of the resolver, or null. The pointer is valid until that
+    /// engine is destroyed.
     static LazyEngine *running();
 
-    // Stops lowering, clears the resolve target, joins the compile threads,
-    // then destroys the stubs and the object engine (which takes its stack map
-    // sections out first).
     ~LazyEngine() override;
 
 private:
+    /// Creates an engine that has nothing, for `create` to fill in.
     LazyEngine() = default;
     friend void absorbSpeculativeFatal(const char *reason, void (*beforePark)(const char *reason));
 
-    // The scheduler's `Lower` for `unit`: stages 1-2 into `held_`, the hooks,
-    // the unit log's `spec` row. A failure of a non-speculative reason is
-    // reported (`reportFailure`); a speculative one is not.
+    /// Does the `Lower` step of the scheduler for `unit`: makes its objects and keeps them in `held_`.
+    ///
+    /// `requester` is the function whose call asked for the unit, or `kNoRequester`. A failure is
+    /// reported with `reportFailure`, except that of a speculative job.
     LowerOutcome lowerUnit(uint32_t unit, uint32_t requester, LowerReason reason,
                            const std::atomic<bool> *cancel);
-    // How `produce` uses the cache: look up and use hits, or only compute
-    // the keys (the fresh lowering after a failed load), or neither.
+    /// What `produce` uses the unit cache for: to look the objects up, only to compute the keys that
+    /// new objects are stored under, or nothing.
     enum class CacheUse { Lookup, KeyOnly, None };
-    // Stages 1-2 of `unit` (`produceHeld`), with the cache used as `use` says.
+    /// Does the work of `produceHeld`, using the cache as `use` says.
     llvm::Expected<HeldUnit> produce(uint32_t unit, const std::atomic<bool> *cancel, CacheUse use);
-    // Stages 1-2 of the data unit in slices (ObjectLoweringOptions::dataSliceGlobals).
+    /// Makes the objects of the data unit when it is divided into slices, several at once if the
+    /// scheduler can run them so.
     llvm::Expected<HeldUnit> produceDataSlices(const std::atomic<bool> *cancel, CacheUse use);
-    // The same as before tiering 12 (`startupEager`): each slice cloned from
-    // the whole data unit, one after another on the calling thread.
+    /// Makes the same objects as `produceDataSlices` in the way of `startupEager`: one after another,
+    /// each cloned from a module with the whole data unit.
     llvm::Expected<HeldUnit> produceDataSlicesSerial(const std::atomic<bool> *cancel, CacheUse use);
-    // The key of `module` lowered by `request` as an object of `unit`; with
-    // `lookup`, a verified entry that passes the pre-link check goes into
-    // `out` and true is returned (13 Design 1, 8).
-    // `kind` is the entry's: `CodeUnit` or `DataUnit` for a tier-0 object,
-    // `HotUnit` for a tier-1 one, whose pre-link check also runs
-    // `hotObjectRefusal` (JITC_001). With `recordStats` false nothing goes
-    // into the lowering statistics (a tier job records none).
-    // `manifestId` (tiering 12, A4): the id the key is recorded under in the
-    // program manifest (the unit, or the data slice), or UINT32_MAX for none.
-    // `known` (R-B37): the manifest's key for this request, whose entry was absent; used as
-    // the key with no digest (and no second lookup), or, with `manifestVerifyKeys`, checked
-    // against the digest computed as before.
+    /// Computes the cache key of the object that `request` makes from `module`, an object of `unit`,
+    /// and puts it in `entry.key`. If `lookup` is true, also looks the object up.
+    ///
+    /// Returns true, with the object in `out` and `entry.hit` set, if an object was found and may be
+    /// used. An object of kind `HotUnit` must also be one that `hotObjectRefusal` accepts, as a tier-1
+    /// object made in this run must. An entry that fails the checks is reported to the cache, which
+    /// removes it.
+    ///
+    /// The key is recorded in the manifest under `manifestId`, which is the unit's id or the slice's
+    /// number, unless that is UINT32_MAX. `known`, if not null, is the key that the manifest had for
+    /// this request and under which the cache had no object. It is then used as the key, with no digest
+    /// of `module` and no lookup, unless `manifestVerifyKeys` is set. If `recordStats` is false, the
+    /// lowering statistics get nothing.
     bool cacheLookup(uint32_t unit, CachedKind kind, mlir::ModuleOp module,
                      const UnitRequest &request, bool lookup, bool recordStats,
                      HeldCacheEntry &entry, LoweredUnit &out, uint32_t manifestId,
                      const UnitCacheKey *known = nullptr);
-    // Tiering 12, A4: the lookup through the program manifest, with no unit
-    // module built: true with `entry` and `out` on a verified hit. A data
-    // slice's pre-link check takes `dataNames`. On anything else (no manifest,
-    // no entry, another request, a miss, a failed check: the entry is then
-    // reported and deleted) false, and the caller takes the usual path.
+    /// Looks an object up under the key that the program's manifest has for `request`, without its
+    /// module.
+    ///
+    /// Returns true, with the object in `out` and its key in `entry`, if one was found and may be used.
+    /// Otherwise the caller must do it the usual way. That includes the case that there is no manifest.
+    /// An entry that fails the checks is reported to the cache, which removes it.
+    ///
+    /// `manifestId` is as in `cacheLookup`. `dataNames` is needed for the data unit only: the names
+    /// that the object must define. If the manifest has a key but the cache has no object for it,
+    /// `*absent` receives the key, if `absent` is not null. `count` is whether the lookup counts in the
+    /// statistics of the manifest.
     bool manifestLookup(uint32_t unit, uint32_t manifestId, CachedKind kind,
                         const UnitRequest &request, const std::vector<std::string> *dataNames,
                         HeldCacheEntry &entry, LoweredUnit &out,
                         std::optional<UnitCacheKey> *absent = nullptr, bool count = true);
-    // U21 (JITC_001's lookup fallback): after the manifest lookup of tier-1 unit `unit` with
-    // `request` (this run's feedback) missed, the lookup of the request the manifest recorded for
-    // the unit: `request` with the recorded feedback, used only when its key lines give the
-    // recorded request digest. True on a verified hit, as `manifestLookup`.
+    /// Looks up the tier-1 object of `unit` that the manifest recorded, which was made with the
+    /// feedback of an earlier run.
+    ///
+    /// `request` is the present request, whose own object was not found. The recorded feedback takes
+    /// the place of its feedback, and the result is used only if that gives exactly the recorded
+    /// request. Returns true under the same conditions as `manifestLookup`.
     bool fallbackLookup(uint32_t unit, const UnitRequest &request, HeldCacheEntry &entry,
                         LoweredUnit &out);
-    // The body of `lowerHot` and `lookupHot`.
+    /// Does the work of `lowerHot`, and of `lookupHot` if `lookupOnly` is true.
     TierLowerResult tierJob(uint32_t unit, std::chrono::steady_clock::time_point queuedAt,
                             const std::atomic<bool> *cancel, bool lookupOnly);
-    // The scheduler's `Publish` for `unit`: stage 3 of `held_[unit]`, the
-    // totals, the unit log's `call:` or start row, the hooks. Returns false
-    // after reporting a failure.
+    /// Does the `Publish` step of the scheduler for `unit`: publishes what `lowerUnit` kept, and writes
+    /// the row of a published code unit in the unit log. Returns false if the unit was not published,
+    /// after passing the error to `reportFailure`.
     bool publishUnit(uint32_t unit, uint32_t requester);
-    // The head's public name of `unit`, or "<data unit>".
+    /// Returns the public name of the head of `unit`, or "<data unit>". Valid as long as the engine.
     const char *headName(uint32_t unit) const;
-    // The unit log's `spec` row of a speculative job of `unit` that ended with
-    // `outcome` ("held", "failed", "fatal" or "cancelled").
+    /// Writes the unit log's `spec` row for a speculative job of `unit` that ended with `outcome`:
+    /// "held", "failed" or "cancelled". The row of a fatal error is written by
+    /// `absorbSpeculativeFatal`.
     void logSpecRow(uint32_t unit, const char *outcome, uint64_t objectBytes);
-    // Reports a unit's failure: before `start` returned, keeps the first text
-    // for `start`; afterwards (M33g) the host's `lateFailure` or the default
-    // line and `_Exit(125)`. One reporter: a later failing thread blocks.
+    /// Reports that `unit` could not be made.
+    ///
+    /// Until `start` has succeeded it only keeps the first failure, for `start` to return. After that
+    /// the program is running and may be waiting for the unit, so it ends the run with `reportFatal`.
     void reportFailure(uint32_t unit, uint32_t requester, LoweringStage stage,
                        const std::string &text);
-    // The failure after the guest started (M33g): the host's `lateFailure`,
-    // or `<fatalPrefix>cannot lower or link <function>: <line>`; then stdio
-    // flushed and `_Exit(125)`. One reporter: a later caller blocks for ever.
+    /// Ends the run because the unit asked for by `function` failed, with the message `line`.
+    ///
+    /// Calls the host's `lateFailure`, or prints the message if there is none. If `lateFailure` returns
+    /// or there is none, exits with status 125 without running exit handlers. Only one thread in the
+    /// process does this. Any later caller blocks for ever, so that the first report is the only one.
     [[noreturn]] void reportFatal(const std::string &function, const std::string &line);
-    // The public name of the function that requested `unit`.
+    /// Returns the public name of the function `requester`. If there is no requester, returns that of
+    /// the head of `unit`, or "<data unit>" for the data unit. The reference is valid as long as the
+    /// engine.
     const std::string &requesterName(uint32_t unit, uint32_t requester) const;
-    // What a tier-0 publication was lowered with, for the tier-0 ABI rule.
+    /// Whether the tier-0 code of a unit kept the calling convention of its functions, so that tier-1
+    /// code can take its place.
     struct TierZeroAbi {
-        bool stable = true;
-        std::vector<std::string> changed;
+        bool stable = true;                  ///< `LoweredUnit::abiStable` of the published object.
+        std::vector<std::string> changed;    ///< The functions that did not keep it.
     };
-    // `publishHeld`, also reporting the published object's ABI facts.
+    /// Does the work of `publishHeld`, and sets `abi` for the object that was published.
     llvm::Error publishHeldWith(uint32_t unit, HeldUnit held, TierZeroAbi &abi);
-    // The unit log's `tier` row of `unit`'s tier job, which ended with
-    // `outcome` ("hot", "abandoned", "cancelled" or "fatal").
+    /// Writes the unit log's `tier` row for the tier job of `unit`, which ended with `outcome`: "hot",
+    /// "abandoned", "cancelled" or "fatal".
     void logTierRow(uint32_t unit, const char *outcome);
-    // Under --verbose: "<prefix>tier: abandoned <head>: <reason>".
+    /// Prints that the tier job of `unit` was given up for `reason`, if the engine is verbose.
     void noteTierAbandoned(uint32_t unit, const std::string &reason);
-    // Stops the hot source and joins the monitor (SYS_014's order), once;
-    // with `writeLog`, the unit log's `hot.csv` is then written if hot
-    // detection ran. Any thread but the monitor's.
+    /// Stops the hot source and its monitor and waits for the monitor's thread. May be called
+    /// repeatedly, but not on that thread.
+    ///
+    /// If `writeLog` is true, there is a unit log and the monitor ran, it also writes `hot.csv` and the
+    /// other files of the log's end, once.
     void stopHotDetection(bool writeLog);
 
-    // Destroyed last to first: the module needs the context.
+    // Members are destroyed from the last to the first. The module and the facts need the context.
     std::unique_ptr<mlir::MLIRContext> context_;
     mlir::OwningOpRef<mlir::ModuleOp> module_;
+    // The split facts of the level the run starts with. Set in `create`; bound later if `moduleLoad`
+    // does it.
     std::unique_ptr<SplitFacts> facts_;
-    // The split facts of `kTierUpLevel`, built by `prepareTier` when they
-    // differ from `facts_`; `tierFactsUsed_` is the set tier jobs clone with
-    // (written by `prepareTier` before it returns true, read by tier jobs
-    // afterwards: ordered through the scheduler's mutex).
+    // The split facts of `kTierUpLevel` if they are not `facts_`, and the set that tier jobs use. Both
+    // are written by `prepareTier`. Tier jobs read them afterwards; the scheduler's mutex orders the
+    // two.
     std::unique_ptr<SplitFacts> tierFacts_;
+    // Null until `prepareTier` has succeeded. Points to `*tierFacts_` or `*facts_`.
     const SplitFacts *tierFactsUsed_ = nullptr;
-    // A5 (S9): how the tier facts came (set by `prepareTier` before it returns true).
+    // Set by `prepareTier` before it returns true.
     std::atomic<TierFactsSource> tierFactsSource_{TierFactsSource::None};
-    std::atomic<uint64_t> tierFactsWorkNs_{0};   // the decode or build, after the module latch
-    // The sink of built tier facts, and facts built before it was set.
+    std::atomic<uint64_t> tierFactsWorkNs_{0};   // time to decode or compute them, without the wait for the module
+    // Guards the sink and the encoded facts that wait for one.
     std::mutex tierFactsSinkMutex_;
     std::function<void(std::string)> tierFactsSink_;
     std::string tierFactsPending_;
     UnitPlan plan_;
+    // How the run's units are lowered at the level it starts with.
     ObjectLoweringOptions lowering_;
+    // As given, except for what `create` resolves. Not changed once `create` has returned, except that
+    // `prepareTier` takes `cachedTierFacts` out.
     LazyEngineOptions options_;
     std::unique_ptr<EcoJIT> jit_;
+    // Null until `start` writes the stubs.
     std::unique_ptr<StubBlock> stubs_;
+    // Null unless `ECO_RUN_UNIT_LOG` asks for a unit log.
     std::unique_ptr<UnitLog> log_;
-    // Hot detection (SYS_014), all null with tiering off. Declared before
-    // the scheduler and stopped by `stopHotDetection` before anything is
-    // freed: the monitor reads the index through the source.
+    // The search for hot units. All three are null if `create` found that the run does not tier.
+    // `codeIndex_` is also null if the detector only counts. The monitor's thread reads the index
+    // through the source, so `stopHotDetection` must run before they are destroyed.
     std::unique_ptr<UnitCodeIndex> codeIndex_;
     std::unique_ptr<HotSource> hotSource_;
     std::unique_ptr<HotMonitor> hotMonitor_;
-    // The counting detector (CGEN_108), all empty under the sampler. Per unit
-    // (and the data unit): its `UnitCounting`, fixed in `create`; the words,
-    // taken from the slab in `start` before any unit is linked; and
-    // `hotSource_` again when it is the count source, to attach the words.
+    // For each unit and the data unit, its `UnitCounting`. Set in `create`. Empty if the detector does
+    // not count.
     std::vector<uint8_t> counting_;
+    // The counters. Taken from the code slab in `start`, before any unit is linked.
     std::unique_ptr<CounterPage> counterPage_;
-    // The tier-0 profile (CGEN_112), all empty without it. Per unit: its
-    // `UnitProfiling`, fixed in `create`; its block's address (set under the
-    // link lock before its first tier-0 object links, read by the symbol
-    // generator and the tier job); and, under `profileMutex_`, its layout,
-    // whether its block is the sink, and the feedback and statistics of its
-    // tier job's snapshot (profile.csv).
+    // What is known about the call-target profile of one unit. Guarded by `profileMutex_`.
     struct ProfileRecord {
-        ProfileLayout layout;
+        ProfileLayout layout;   // what the words of the block mean
+        // Whether the unit has a layout, uses the arena's shared sink for want of room, and has been
+        // read.
         bool linked = false, isVoid = false, read = false;
-        bool byTier = false;   // read for tier-up (verdict, tier job or loop entry), not at exit
-        std::shared_ptr<const UnitFeedback> feedback;
-        ProfileStats stats;
-        // The tier job's lowering with that feedback: whether it was a cache
-        // hit, and what `applyUnitFeedback` did when it was not.
-        bool tierHit = false;
-        // U21: whether the tier job looked up the manifest's recorded feedback, and found its
-        // object that way (profile.csv's `fallback`).
+        bool byTier = false;   // whether it was read for tier 1 and not for the unit log at exit
+        std::shared_ptr<const UnitFeedback> feedback;   // null if there is none
+        ProfileStats stats;   // what the reading found
+        bool tierHit = false;   // whether the tier-1 object for this feedback was in the unit cache
+        // Whether the tier-1 object of an earlier run's feedback was looked up, and was found.
         bool fallbackLooked = false, fallbackHit = false;
-        ProfileApplied applied;
-        // With the unit log on (P3.5's diagnosis, Design 5a):
-        // the snapshot's words, the unit's counter word and the time when
-        // the block was read (`feedback.txt`).
+        ProfileApplied applied;   // what the tier-1 lowering did with the feedback
+        // Kept only for the unit log's `feedback.txt`: the words that were read, the unit's counter
+        // then, and the time.
         std::vector<uint64_t> snapWords;
         uint64_t snapCount = 0;
         int64_t snapNs = 0;
     };
+    // For each unit, its `UnitProfiling`. Set in `create`, and cleared by `start` if the slab has no
+    // room. Empty without profiling.
     std::vector<uint8_t> profiling_;
-    // Target feedback (P4): the descriptors by address, filled when the data
-    // unit links (thread 0, before main) and immutable once ready.
+    // The evaluator descriptors by address. Filled when the data unit is linked, and not changed once
+    // `descNamesReady_` is set.
     DescriptorNames descNames_;
     std::atomic<bool> descNamesReady_{false};
+    // Taken from the code slab in `start`, before any unit is linked. Blocks are allocated under
+    // `linkMutex_`.
     std::unique_ptr<ProfileArena> profileArena_;
+    // For each unit, the address of its profile block or of the shared sink, or 0. Set under
+    // `linkMutex_` before the unit's first object is linked, which may use it. Read on any thread.
     std::unique_ptr<std::atomic<uint64_t>[]> profileBlocks_;
+    // Guards `profileRecords_`.
     mutable std::mutex profileMutex_;
+    // One record for each unit.
     std::vector<ProfileRecord> profileRecords_;
+    // Why `start` turned the profile off, or empty.
     std::string profileOff_;
-    // Reads `unit`'s block once and keeps its feedback: the monitor thread in
-    // the poll that finds the unit hot (P3.5, Design 5a (e)), else the tier
-    // job before stage 1 or a loop entry's job, whichever comes first (all
-    // `byTier`), or the unit log at exit for a unit that never tiered. Never
-    // fails: a unit without a usable block gets none.
+    /// Reads the call-target profile of `unit`, once, and keeps the feedback made from it. A later call
+    /// does nothing, as does one for a unit that has no profile.
+    ///
+    /// The moment decides what tier 1 sees. The monitor's thread reads it as soon as it finds the unit
+    /// hot, so that this depends on the count and not on how long the tier job is queued. A tier job,
+    /// or the job of a loop entry, reads it if that has not happened. In these cases `byTier` is true.
+    /// It is false for a unit that is read at exit for the unit log.
     void readProfile(uint32_t unit, bool byTier);
-    // The unit log's `feedback.txt` (P3.5, Design 5a; sites only since U20).
+    /// Returns the text of the unit log's `feedback.txt`: the profile of each unit that was read.
     std::string feedbackDump() const;
-    // Loop swapping (CGEN_109, HEAP_107), all empty with the mode `Off`. Per
-    // unit: whether its tier-0 request has swap sites, fixed in `create`; the
-    // swap facts of its tier-0 object, kept at its publication; and its swap
-    // table once armed (the entries' addresses by site number), which tier-0
-    // code may read for the rest of the run. Written under the link lock.
+    // Loop swapping. All of it is empty or null if the mode is `Off`. For each unit, whether its tier-0
+    // code is lowered with swap sites for the loops that qualify. Set in `create`.
     std::vector<uint8_t> swapSites_;
+    // The words that tier-0 loops test. Taken from the code slab in `start`, before any unit is linked.
     std::unique_ptr<SwapPage> swapPage_;
+    // For each unit, the loops of its tier-0 object. Set under `linkMutex_` when that is published.
     std::vector<LoopSwapFacts> swapFacts_;
+    // For each unit that was given one, the addresses of its loop entries by site number. Tier-0 code
+    // can read a table for the rest of the run, so it is never freed before the engine.
     std::vector<std::unique_ptr<uint64_t[]>> swapTables_;
+    // Counts for `totals`.
     std::atomic<uint64_t> swapSitesLinked_{0};
     std::atomic<uint32_t> swapUnitsLinked_{0}, swapArmed_{0}, swapRefused_{0};
-    // Lazy loop entries (HEAP_108), all empty unless a lazy mode runs: each
-    // unit's first site id (`siteBase_[u] + k`, the bound kSwapMaxLoops x
-    // members per unit), the countdown, the wait mode, the request scanner;
-    // per site with an entry job, what the unit log and the publication need
-    // (under `entryMutex_`); and the totals the engine keeps.
+    // The entry job of one loop, from its request to its end. Guarded by `entryMutex_`.
     struct LoopEntryJob {
-        std::optional<LoweredUnit> lowered;   // between lowerLoopEntry and publishLoopEntry
+        std::optional<LoweredUnit> lowered;   // the entry's object, from `lowerLoopEntry` until `publishLoopEntry`
+        // When the request was seen, lowering began and ended, and the entry was armed. 0 is not yet.
         int64_t seenNs = 0, startNs = 0, loweredNs = 0, armedNs = 0;
-        int thread = -1;
+        int thread = -1;   // the compile thread that lowered it
         uint64_t objectBytes = 0;
-        bool logged = false;   // its tier-loop row is written
+        bool logged = false;   // whether its row in the unit log is written
     };
+    // The lazy modes. All of it is empty, null or 0 in another mode. For each unit, the site id of its
+    // first loop site. A unit that may tier has `kSwapMaxLoops` ids for each member, and any other unit
+    // none.
     std::vector<uint32_t> siteBase_;
+    // How many site ids there are.
     uint32_t loopSites_ = 0;
+    // How many back edges a loop takes before it asks for its entry.
     uint64_t loopRequestAfter_ = 0;
+    // Whether a loop that has asked is to wait for its entry (`LazyOnly`).
     bool loopWait_ = false;
+    // Finds the loops that have asked.
     std::unique_ptr<LoopRequestScanner> loopScanner_;
+    // Guards `entryJobs_`, whose keys are site ids.
     std::mutex entryMutex_;
     std::unordered_map<uint32_t, LoopEntryJob> entryJobs_;
+    // Counts for `totals`.
     std::atomic<uint64_t> loopWanted_{0}, loopRequested_{0}, loopTextBytes_{0};
-    bool loopWaitOn_ = false;   // the wait word was set (markMainStarted)
-    // Whether tier-1 publications keep the slots at tier 0 (`Only`,
-    // `LazyOnly`): tier-1 code is then reached through transfers alone.
+    bool loopWaitOn_ = false;   // whether waiting was switched on in `markMainStarted`
+    /// Returns whether tier-1 code is published without changing the slots, so that only a loop can
+    /// move to it (`Only` and `LazyOnly`).
     bool slotsKept() const {
         return (options_.tierSwap == TierSwap::Only || options_.tierSwap == TierSwap::LazyOnly) &&
                !swapSites_.empty();
     }
-    // The unit and site number of a site id.
+    /// Returns the unit and the number within the unit of the site id `site`. Both are UINT32_MAX if
+    /// there is no such id.
     std::pair<uint32_t, uint32_t> siteOf(uint32_t site) const;
-    // The tier-loop row of site `site` (once), with `outcome`; and the end
-    // of a wait-mode request that was not armed (the `never` store).
+    /// Writes the unit log's `tier-loop` row for the loop of site id `site`, with `outcome`, unless it
+    /// has been written.
     void logLoopRow(uint32_t site, const char *outcome);
+    /// Lets the loop of site id `site` go on in tier 0 if it waits for an entry that will not come.
+    /// Does nothing outside the mode in which loops wait.
     void endLoopWait(uint32_t site);
-    // The run profile (JitRunProfile; null when the run has none). Defined in EcoLazyEngine.cpp.
+    /// The state of the run profile, the record of which units earlier runs found hot.
     struct RunProf;
+    // Null if the run uses no run profile.
     std::unique_ptr<RunProf> runProf_;
     std::string runProfOff_;   // why the run has none (set in `create`)
-    // The monitor's round (afterPoll): the join, then a snapshot when one is due.
+    /// Does the run profile's part of one round of the monitor: reads the record once the cache has
+    /// loaded it, and makes a snapshot of the run if one is due.
+    ///
+    /// `nowNs` is the time on the clock of `hotMonotonicNs`. `last` is true in the monitor's last
+    /// round, in which no snapshot is made.
     void runProfileTick(int64_t nowNs, bool last);
+    /// Takes the record that the cache has loaded, once, if it is there. In mode `On` it keeps which
+    /// units the record predicts to be hot, up to `kProfilePredictMax` of them, marks those already
+    /// published and, with `kRunProfileSD` in use, seeds speculation from the cache's list of what the
+    /// last run linked.
     void runProfileJoin(int64_t nowNs);
+    /// Returns what this run knows so far for the run profile. A unit that is not hot counts as
+    /// observed only if it was published at least `settleNs` before `nowNs`.
     eco::run::cache::ProfileSnapshot runProfileSnapshot(int64_t nowNs, int64_t settleNs);
-    // A code unit's tier-0 publication with its key (publishHeldWith).
+    /// Notes for the run profile that `unit` was published, if it may tier. `key` is the cache key of
+    /// its tier-0 object.
     void runProfilePublished(uint32_t unit, const UnitCacheKey &key);
+    // The counting source within `hotSource_`, or null if the detector does not count. Not owned.
     CountSource *countSource_ = nullptr;
-    // `hotSource_` again when it is the source over the sampler and the count
-    // source (either detector); `countSource_` is then its count source.
+    // `hotSource_` if the detector both samples and counts, or null. Not owned.
     EitherSource *eitherSource_ = nullptr;
-    std::string tierSamplingOffDetail_;   // written by `markMainStarted` only
+    std::string tierSamplingOffDetail_;   // written in `markMainStarted` only
+    // Whether the run tiers, and why not. `stopTiering` changes both, on any thread.
     std::atomic<bool> tierOn_{false};
     std::atomic<TierOff> tierOff_{TierOff::Default};
-    std::string tierOffDetail_;          // written by `markMainStarted` only
-    std::atomic<int64_t> mainNs_{0};     // when the monitor started
-    std::mutex hotStopMutex_;            // one `stopHotDetection` at a time
-    bool hotLogWritten_ = false;         // guarded by hotStopMutex_
+    std::string tierOffDetail_;          // written in `markMainStarted` only
+    std::atomic<int64_t> mainNs_{0};     // when the monitor started, or 0
+    std::mutex hotStopMutex_;            // lets one `stopHotDetection` run at a time
+    bool hotLogWritten_ = false;         // guarded by `hotStopMutex_`
+    // The compile threads and their queues. They call back into the engine, so the destructor ends them
+    // before it frees what they use.
     std::unique_ptr<UnitScheduler> scheduler_;
-    // HEAP_101: the JitCode ids of the slab, the stub block's code and the resolver; removed by ~LazyEngine.
+    // What `JitCode::add` returned for the code slab, the stubs and the resolver. Removed by the
+    // destructor.
     std::vector<uint64_t> jitCodeIds_;
 
-    // Names the program defines (functions and globals), which a unit's
-    // external names may use without the table.
+    // The functions and globals that the program defines. A unit may refer to them although the symbol
+    // table lacks them.
     llvm::StringSet<> programNames_;
-    std::mutex linkMutex_;            // one link at a time (Design 9)
-    GcLeafLedger ledger_;             // guarded by linkMutex_
-    std::atomic<bool> loaded_{false}; // start() returned: failures are late
-    std::atomic<bool> started_{false};   // start() began: the hook list is fixed
-    // The publication hooks, in registration order; immutable once `started_`.
+    std::mutex linkMutex_;            // lets one link run at a time, with its publication
+    GcLeafLedger ledger_;             // which functions cannot collect garbage; guarded by `linkMutex_`
+    std::atomic<bool> loaded_{false}; // whether `start` succeeded, after which a failure ends the run
+    std::atomic<bool> started_{false};   // whether `start` has begun, after which hooks are fixed
+    // The publication hooks, in the order they are called. Not changed once `started_` is set.
     std::vector<PublishHook> publishHooks_;
     std::atomic<HotPublication> hotPublication_{HotPublication::Off};
-    // Per code unit: its tier-1 object was published. Guarded by linkMutex_.
+    // For each unit, whether it has been published at tier 1. Guarded by `linkMutex_`.
     std::vector<uint8_t> hot_;
-    std::atomic<int> parked_{0};      // live MutatorParked scopes
+    std::atomic<int> parked_{0};      // how many `MutatorParked` objects exist
+    // Guards `startError_` and `startErrorStage_`.
     std::mutex startErrorMutex_;
-    std::string startError_;          // the first failure before start() returned
-    LoweringStage startErrorStage_ = LoweringStage::Backend;   // guarded by startErrorMutex_
+    std::string startError_;          // the first failure before `start` succeeded, or empty
+    LoweringStage startErrorStage_ = LoweringStage::Backend;   // the stage of that failure
     unsigned pinnedUnits_ = 0;
-    // Per unit: why it was made (for the unit log): trigger, request time,
-    // tid; and when its lowering started and ended (a held unit keeps its
-    // speculative job's times), with its object's size.
+    // How a unit was made, for the unit log. Times are on the clock of `hotMonotonicNs`.
     struct Request {
-        std::atomic<int64_t> requestNs{0};
-        std::atomic<int64_t> tid{0};
-        std::atomic<int64_t> startNs{0};
-        std::atomic<int64_t> loweredNs{0};
-        std::atomic<uint64_t> objectBytes{0};
-        std::atomic<uint8_t> cache{0};   // the unit log's cache column: 0 none, 1 hit, 2 miss
+        std::atomic<int64_t> requestNs{0};     // when a call, or `start`, asked for it
+        std::atomic<int64_t> tid{0};           // the thread that asked
+        std::atomic<int64_t> startNs{0};       // when its lowering started, maybe long before the call
+        std::atomic<int64_t> loweredNs{0};     // when its lowering ended
+        std::atomic<uint64_t> objectBytes{0};  // the size of its objects
+        std::atomic<uint8_t> cache{0};   // 0 no cache, 1 found there, 2 not found
     };
+    // One for each unit and the data unit.
     std::unique_ptr<Request[]> requests_;
-    // Per unit: the lowered object between `Lower` and `Publish`. Written only
-    // by the thread that lowers it, before it reports to the scheduler; read
-    // only by the thread the scheduler then gives the unit's `Publish`.
+    // For each unit and the data unit, its objects between `lowerUnit` and `publishUnit`. One thread
+    // writes an entry and reports to the scheduler, and the thread that the scheduler then has publish
+    // the unit reads it.
     std::vector<std::optional<HeldUnit>> held_;
 
-    // Tier-up (HEAP_106). Per unit: whether it is eligible and (when a
-    // selection was given) selected; whether its tier-0 publication came from
-    // a lowering that kept every member's ABI (written before the unit is
-    // Published); and the lowered tier-1 object between `lowerHot` and
-    // `publishHotUnit` (the same single-writer, single-reader rule as
-    // `held_`; the scheduler's `dropped` callback frees one nobody links).
+    // For each unit and the data unit: whether it may tier; whether the host selected it, empty for no
+    // selection; and whether its tier-0 code kept the ABI of its functions, written before the unit
+    // counts as published.
     std::vector<uint8_t> tierEligible_, tierSelected_, tierZeroAbiStable_;
-    // What `lowerHot` hands to `publishHotUnit` for one unit: the whole
-    // lowered unit (from the backend or from the cache), and the cache's
-    // view of it (plans/eco-run-tiering-07-cache.md): the key and whether it
-    // was a hit, the copy to store after a miss once the unit is published
-    // (JITC_003), and the unit log's cache column (0 none, 1 hit, 2 miss).
+    // A tier-1 object between the job that made it and `publishHotUnit`.
     struct TierJob {
         LoweredUnit lowered;
-        HeldCacheEntry entry;
-        std::optional<CachedUnit> copy;
-        uint8_t cache = 0;
+        HeldCacheEntry entry;             // what the unit cache knows about it
+        std::optional<CachedUnit> copy;   // what to store in the unit cache once it is published; empty for nothing
+        uint8_t cache = 0;                // the code for the unit log, as in `TierRecord`
     };
+    // For each unit. As for `held_`, one thread writes an entry and another then reads it. The
+    // scheduler's `dropped` callback frees one that nobody will publish.
     std::vector<std::optional<TierJob>> tierLowered_;
     uint32_t tierEligibleCount_ = 0;
     unsigned tierThreads_ = 0;
-    // Per unit: the times of its tier job for the unit log (monotonic ns; 0:
-    // not reached), its thread and its object's size.
+    // The course of a unit's tier job, for the unit log. A time of 0 is not reached.
     struct TierRecord {
+        // When it was queued as hot, began and ended lowering, and was published.
         std::atomic<int64_t> hotNs{0}, startNs{0}, loweredNs{0}, publishedNs{0};
-        std::atomic<int> thread{-1};
-        std::atomic<uint64_t> objectBytes{0};
-        std::atomic<uint8_t> cache{0};   // the `tier` row's cache column: 0 none, 1 hit, 2 miss, 3 fallback
+        std::atomic<int> thread{-1};           // the compile thread that lowered it
+        std::atomic<uint64_t> objectBytes{0};  // the size of its object
+        std::atomic<uint8_t> cache{0};   // 0 no cache, 1 found, 2 not found, 3 found with an earlier run's feedback
     };
+    // One for each unit.
     std::unique_ptr<TierRecord[]> tierRecords_;
-    // U21: per unit, what its `lookupHot` found before it was parked (its manifest lookups were
-    // made, and R-B37's key when the manifest's object was absent), read by its later `lowerHot`.
-    // Written and read only by the thread running the unit's tier job; the scheduler's mutex
-    // orders the two jobs.
+    // What `lookupHot` leaves for a later `lowerHot` of the unit. The scheduler's mutex orders the two.
     struct TierLookupNote {
-        bool done = false;
-        std::optional<UnitCacheKey> absent;
+        bool done = false;                    // whether the manifest lookups were made
+        std::optional<UnitCacheKey> absent;   // the manifest's key, if the cache had no object under it
     };
     std::vector<TierLookupNote> tierLookupNotes_;
-    // Per function: its tier-1 body once its unit was published hot (0 before).
+    // For each function, the address of its tier-1 body, or 0 before its unit is published at tier 1.
     std::unique_ptr<std::atomic<uint64_t>[]> hotBody_;
+    // Whether `markMainStarted` has told the scheduler.
     std::atomic<bool> mainStartedFlag_{false};
-    // Set by `markMainStarted` before the scheduler is told: from then on a
-    // tier job may look its unit up in the cache, never before (JITC_001).
+    // Whether tier jobs may use the unit cache. Set in `markMainStarted`, before the scheduler is told,
+    // since sync mode tiers units inside that call.
     std::atomic<bool> tierLookupsOpen_{false};
+    // First calls after main that entered tier-1 code, and those in sync mode that entered tier 0
+    // although their unit was to tier.
     std::atomic<uint64_t> tierEntries_{0}, tierFirstCallsTier0_{0};
-    std::atomic<bool> exitNoted_{false};   // the first `finishForExit` began
+    std::atomic<bool> exitNoted_{false};   // whether `finishForExit` has been called
 };
 
 } // namespace eco::jit

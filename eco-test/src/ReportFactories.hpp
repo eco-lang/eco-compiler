@@ -1,7 +1,12 @@
 //===- ReportFactories.hpp - The constructors of the five reporters ----------===//
 //
-// One function per reporter file (ReportConsole.cpp, ReportConsoleDebug.cpp, ReportJson.cpp, ReportJunit.cpp,
-// ReportExercism.cpp); `makeReporter` (Report.cpp) picks one.
+// The class of each reporter is private to its own source file, so something has to let `makeReporter` create one
+// without seeing the class. That is what the functions here are for: each creates one kind of reporter and is defined
+// in that reporter's file. Other code calls `makeReporter`, declared in Report.hpp, which chooses among them.
+//
+// The header also declares `Spool`, defined in Report.cpp, which the JUnit and Exercism reporters share. Both formats
+// put something before the tests that is known only when the run ends: the number of failures, or whether the run
+// passed. So the tests wait in a file until then.
 //
 //===----------------------------------------------------------------------===//
 
@@ -18,46 +23,63 @@
 
 namespace Elm::EcoTest {
 
-/**
- * A spool file: text appended during the run, copied to the output at the end in 1 MiB blocks (JUnit's test cases,
- * Exercism's test objects). Opened lazily on the first append.
- */
+/// A file that collects the body of a report until the part before it can be written.
+///
+/// A spool is used in three steps: `setPath` names the file, `append` adds text to it, and `copyTo` closes it and
+/// copies the text to the output, a block at a time, so that a long body is not held in memory as a whole. The file is
+/// created by the first `append` of text that is not empty, and replaces a file already at that path. It is left on
+/// disk.
+///
+/// The destructor closes the file if it is still open, and ignores an error in doing so. A spool must not be copied,
+/// although the compiler allows it, nor moved, which would copy it: if the file is open, both objects would close it.
 class Spool {
 public:
     ~Spool();
 
-    // Sets the file; nothing is created until the first `append`.
+    /// Sets the path of the file, without creating it. This must be called before the first `append`.
     void setPath(const std::filesystem::path& path) { path_ = path; }
 
-    // Appends `text`. A failure to write is remembered and reported by `copyTo`.
+    /// Adds `text` at the end. After a failure to open or write the file, further text is ignored, and `copyTo` reports
+    /// the failure. This must not be called after `copyTo`, because it would start the file afresh.
     void append(std::string_view text);
 
-    // Tells whether anything has been appended.
+    /// Returns whether the spool has taken no text. This is also true when text was appended but the file could not be
+    /// opened, a failure that only `copyTo` reports.
     bool empty() const { return bytes_ == 0; }
 
-    // Closes the file and copies it to `out`. Returns false with `error` set when it cannot be written or read.
+    /// Closes the file and copies its text to `out`. If no text was appended, this succeeds and writes nothing.
+    ///
+    /// Returns false, with a message in `error`, if the file could not be written or cannot be opened for reading.
+    /// Nothing has then been written to `out`. If it returns true, `error` is unchanged. Two failures are not reported
+    /// here: an error while reading, which cuts the text short, and a failure of `out`, which only `OutputSink::failed`
+    /// tells.
     bool copyTo(OutputSink& out, std::string& error);
 
 private:
-    std::filesystem::path path_;  // The spool file.
-    std::FILE* file_ = nullptr;   // Open while appending.
-    unsigned long long bytes_ = 0;  // Bytes appended.
-    bool failed_ = false;         // Opening or writing failed.
+    std::filesystem::path path_;
+    std::FILE* file_ = nullptr;     ///< Owned. Null before the file is opened and after `copyTo` has closed it.
+    unsigned long long bytes_ = 0;  ///< The bytes given to the file, those of a failed write included.
+    bool failed_ = false;           ///< Opening, writing or closing the file has failed, but not reading it back.
 };
 
-// elm-test-runner's ConsoleColor reporter, with colour or monochrome.
+/// Creates the reporter for the `console` format, which styles parts of its own text, such as the summary, with ANSI
+/// escape sequences if `color` is true. The text of a result is passed on as it is. The reporter keeps a reference to
+/// `out`, which must outlive it.
 std::unique_ptr<Reporter> makeConsoleReporter(OutputSink& out, bool color);
 
-// elm-test-runner's ConsoleDebug reporter.
+/// Creates the reporter for the `consoleDebug` format. The reporter keeps a reference to `out`, which must outlive it.
 std::unique_ptr<Reporter> makeConsoleDebugReporter(OutputSink& out);
 
-// elm-test-runner's Json reporter (NDJSON).
+/// Creates the reporter for the `json` format, which is one JSON object on each line. The reporter keeps a reference to
+/// `out`, which must outlive it.
 std::unique_ptr<Reporter> makeJsonReporter(OutputSink& out);
 
-// elm-test-runner's Junit reporter, test cases spooled to `junit.body`.
+/// Creates the reporter for the `junit` format, which is XML. It spools the test cases to `junit.body` in the results
+/// directory. The reporter keeps a reference to `out`, which must outlive it.
 std::unique_ptr<Reporter> makeJunitReporter(OutputSink& out);
 
-// elm-test-runner's Exercism reporter, test objects spooled to `exercism.body`.
+/// Creates the reporter for the `exercism` format, which is one JSON object. It spools the objects of the tests to
+/// `exercism.body` in the results directory. The reporter keeps a reference to `out`, which must outlive it.
 std::unique_ptr<Reporter> makeExercismReporter(OutputSink& out);
 
 } // namespace Elm::EcoTest

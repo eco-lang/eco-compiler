@@ -1,39 +1,54 @@
-//===- EcoToJvmList.cpp - The eco.list.* templates and eco.project.closure ----===//
+//===- EcoToJvmList.cpp - list templates as loops ------------------------------===//
 //
-// The JVM profile turns list.chunks on, so elm/core's List functions arrive as
-// eco.list.* template ops (EcoListOps.td; plans/eco-span-05-list.md) and List.map
-// calls its callback first element first (SPAN_014/SPAN_015). Lists are Cons/Empty
-// (the family cells, values-and-shapes.md §2) on the JVM.
+// Many of elm/core's list functions that take a callback reach the back end as
+// templates, ops such as `eco.list.map`. There are two ways to lower one:
 //
-// A template that names its `callee` (the compiler proved the closure is that
-// function over the op's `captures`) is expanded inline, as natively
-// (Passes/EcoSpanTemplate.cpp): a loop over the cells that reads each head at its
-// slot kind (`in_kinds`: checkcast Cons<x>, getfield head), calls the callee
-// directly (invokestatic, captures first, every value at its JVM type) and, for
-// a list result, adds the callee's results at `result_kind` to an
-// eco.runtime.ListBuilder that links the typed cells first to last (foldr: a FoldrBuilder array): no closure
-// application, no argument array, no boxing. map, indexed_map, map2..map5,
-// filter, foldl, foldr, any, all and filter_map are expanded so; the callback
-// order, short-circuiting and results are ListOps's (first to last; foldr last
-// to first over the collected heads; any/all stop at the first True/False;
-// mapN stops at the shortest list). sort_with keeps ListOps.sortWith (the
-// native merge sort's exact comparator sequence), and a template without a
-// callee, or with a wide or multi-result callee, is one call of
-// eco.runtime.ListOps, which applies the closure (D5). eco.list.filter_map is
-// always emitted inline, since its regions decide which results are kept.
+//   * As a loop in place of the op, if the callback's function can be called
+//     directly (`directCallee`). Each element is read as its slot kind says, so an
+//     Int, Float or Char can go from the list to the function and from its result
+//     to the new list without a box, and no closure is applied.
+//   * As one call of a method of the Java class `eco.runtime.ListOps`, which
+//     applies the closure to the elements.
 //
-// Chunk views (JVM phase 6 plan 04 S3, K7): a list may hold eco/runtime/shape/Chunk<x> views, each a
-// Cons<x> over a run a[off, end) of a typed backing. The inline loops read such a run straight from
-// its backing instead of walking it view by view through Cons.tail(): a single-list template tests
-// each node for the Chunk<x> of its element letter and runs its body in a counted loop over the run
-// (the body emitted twice, once per arm; then cur = next); mapN and filter_map fetch each element
-// through a ListReader (the run's backing and indices kept in locals), so filter_map's regions are
-// emitted once. The callee sees the same elements in the same order either way. A view of another
-// letter (a boxed-element template over a typed view) takes the cell path, through Cons.tail().
-// ECO_JVM_LIST_CHUNK_ARMS=0 turns the arms off (A/B).
+// Two templates have only one way. `eco.list.sort_with` is always a call.
+// `ListOps.sortWith` follows the same algorithm as the native expansion of this
+// op, so a comparator that gives the same answers is called with the same pairs
+// in the same order. `eco.list.filter_map` is always a loop, because it has
+// regions, code of the function being converted, that decide what is kept. Its
+// loop applies the closure if there is no function to call.
 //
-// eco.project.closure reads flat slot `index` of a template's callback (captures
-// first, then held arguments, as natively): EcoToJvmCall.cpp, closures-and-calls.md §10.
+// A program can observe the calls of a callback, for example through `Debug.log`,
+// so the two ways must make the same calls in the same order. The callback is
+// called on the elements first to last, except by `foldr`, which calls it last to
+// first, and by `sort_with`, which calls it on the pairs that its sort compares.
+// `any` stops at the first True, `all` at the first False, and `map2` to `map5`
+// at the end of the shortest list.
+//
+// A loop that makes a list adds the elements to a `ListBuilder`, a Java object that
+// links the cells from first to last.
+//
+// A list can contain chunk views, nodes whose first elements are a run of an array.
+// The loops read a run from its array, because taking the tail of a view inside its
+// run creates another view. This is done in two ways:
+//
+//   * A loop over one list has two arms, for a plain cell and for a chunk view. The
+//     second is a counted loop over the run. The code for an element is emitted
+//     once in each.
+//   * A loop over several lists, and that of `filter_map`, fetches each element
+//     through a `ListReader`, which keeps its place in a run in variables. The code
+//     for an element is then emitted once, which for `filter_map` includes the
+//     regions.
+//
+// Either way a view is recognised only if its class is the one for the slot
+// letter that the loop reads: `J` for an Int, `D` for a Float, `C` for a Char and
+// `O` for an object. A view of raw elements that are read as objects is walked
+// like cells, which gives the same elements but creates views. So is every view
+// if `chunkArmsEnabled` is false.
+//
+// The templates without a callback that `lowerListOp` takes, such as
+// `eco.list.reverse`, are calls of `ListOps` too. Two more parts are at the end of
+// the file: outlining, which moves loops into helper methods, and the lowering of
+// `List.range`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -53,24 +68,32 @@ namespace eco::jvm {
 
 namespace {
 
+/// The internal name of the Java class whose methods do the work of the list templates that are lowered as calls.
 constexpr const char *ListOpsC = "eco/runtime/ListOps";
 
-// A template with a callback that is one ListOps call over (callback, list).
+/// A template that takes a callback and one list, with the method of `ListOps` that takes the same two. The op's
+/// other operands, the callback's captures, are not passed, because the closure holds them.
 struct CallbackOp {
     const char *name;
     const char *method;
 };
+/// The templates that can be lowered as a call of `ListOps` with the callback and the list, both and the result as
+/// objects. The folds and `map2` to `map5` have other parameters and are not here.
 constexpr CallbackOp CallbackOps[] = {
     {"eco.list.map", "map"},       {"eco.list.indexed_map", "indexedMap"}, {"eco.list.filter", "filter"},
     {"eco.list.any", "any"},       {"eco.list.all", "all"},                {"eco.list.sort_with", "sortWith"},
 };
 
-
+/// The internal name of the Java class that builds a list from elements added first to last.
 constexpr const char *ListBuilderC = "eco/runtime/ListBuilder";
-// foldr's head buffer: a ListBuilder subclass that keeps an array (ListBuilder itself builds cells
-// forward; plans/jvm-phase6-03-forward-lists.md). Called through ListBuilder's methods.
+/// The internal name of the Java class in which `foldr` collects the elements, to read them back last to first.
+///
+/// It is a subclass of `ListBuilder` that keeps an array in place of cells. The code calls it through the methods of
+/// `ListBuilder`.
 constexpr const char *FoldrBuilderC = "eco/runtime/FoldrBuilder";
 
+/// Returns the type of a local that holds an element with the slot letter `l`: `Ref` for `O` and any other character
+/// that is not `J`, `D` or `C`.
 JType jtypeOfLetter(char l) {
     switch (l) {
     case 'J':
@@ -84,15 +107,22 @@ JType jtypeOfLetter(char l) {
     }
 }
 
-// ListBuilder.add<l>, get<l> and build<l>.
+/// Returns the name of the method of `ListBuilder` that adds an element with the slot letter `l`.
 std::string builderAdd(char l) { return std::string("add") + l; }
+/// Returns the descriptor of the method `builderAdd(l)`.
 std::string builderAddDesc(char l) { return std::string("(") + shapes::descOf(l) + ")V"; }
+/// Returns the name of the method of `ListBuilder` that returns the element at an index, for the slot letter `l`.
 std::string builderGet(char l) { return std::string("get") + l; }
+/// Returns the descriptor of the method `builderGet(l)`.
 std::string builderGetDesc(char l) { return std::string("(I)") + shapes::descOf(l); }
+/// Returns the name of the method of `ListBuilder` that returns the list of the elements added, for the slot letter
+/// `l`.
 std::string builderBuild(char l) { return std::string("build") + l; }
 
-// Kernel operands (after the callback, before the captures) and callee arguments of a template op
-// that lowerListDirect expands, or {0, 0}.
+/// Returns the shape of the list template named `n` if it can call its callback's function directly, or two zeros.
+///
+/// The first number is how many operands the op has between its callback and the callback's captures. The second is how
+/// many arguments the op gives the callback, after the captures. `eco.list.sort_with` gives two zeros.
 std::pair<size_t, size_t> directShape(llvm::StringRef n) {
     if (n == "eco.list.map" || n == "eco.list.filter" || n == "eco.list.any" || n == "eco.list.all" ||
         n == "eco.list.filter_map") {
@@ -155,7 +185,8 @@ bool FunctionConverter::lowerListOp(mlir::Operation *op, bool &handled) {
         if (op->getNumOperands() < 3) {
             return fail(op, "fold without callback, accumulator and list");
         }
-        // An Int, Float or Char accumulator (and result) goes raw to ListOps.foldl{J,D,C}/foldr{J,D,C}.
+        // The folds of ListOps have variants that take and return a raw Int, Float or Char. They are used if the
+        // accumulator and the result have the same such kind. Otherwise the accumulator is passed as an object.
         SsaKind ak = kindOf(op->getOperand(1), op);
         SsaKind rk = kindOf(op->getResult(0), op);
         const char *suffix = ak != rk ? nullptr : ak == SsaKind::I64 ? "J" : ak == SsaKind::F64 ? "D"
@@ -215,7 +246,7 @@ bool FunctionConverter::lowerListOp(mlir::Operation *op, bool &handled) {
     return true;
 }
 
-// ========== Direct expansion ==========
+// ========== Templates as loops ==========
 
 const FuncSym *FunctionConverter::directCallee(mlir::Operation *op, size_t kernel_operands, size_t nargs) {
     auto callee = op->getAttrOfType<mlir::FlatSymbolRefAttr>("callee");
@@ -231,14 +262,14 @@ const FuncSym *FunctionConverter::directCallee(mlir::Operation *op, size_t kerne
 }
 
 bool FunctionConverter::directCallbackUse(mlir::OpOperand &u) {
+    // If the answer is true the closure may never be built, so it must imply that the op's lowering calls the function
+    // directly.
     mlir::Operation *op = u.getOwner();
     if (auto [ank, anargs] = arrayDirectShape(op->getName().getStringRef()); ank != 0) {
-        // eco.array.* (EcoToJvmArray.cpp): expanded with a direct call when the callee qualifies.
         return u.getOperandNumber() == 0 && op->getNumOperands() >= 1 + ank && op->getAttr("elem_kind") &&
                op->getAttr("result_kind") && op->getNumResults() == 1 && directCallee(op, ank, anargs);
     }
     if (auto [snk, snargs] = stringDirectShape(op->getName().getStringRef()); snk != 0) {
-        // The String templates (EcoToJvmString.cpp): the same rule.
         return u.getOperandNumber() == 0 && op->getNumOperands() >= 1 + snk && op->getAttr("result_kind") &&
                op->getNumResults() == 1 && directCallee(op, snk, snargs);
     }
@@ -299,7 +330,7 @@ FunctionConverter::ListReader FunctionConverter::newListReader(mlir::Value list,
         r.arr = cb.newLocal(JType::Ref, shapes::chunkArrayDesc(l));
         r.i = cb.newLocal(JType::Int);
         r.end = cb.newLocal(JType::Int);
-        // Not in a run (the template may itself be inside a loop: reset, not just the entry zero).
+        // Not in a run. A new local starts as zero, but only once in the method, and the template may be in a loop.
         cb.iconst(0);
         cb.store(r.i);
         cb.iconst(0);
@@ -313,7 +344,7 @@ void FunctionConverter::fetchElement(ListReader &r, Label end) {
     Label top = cb.newLabel(), cell = cb.newLabel();
     bool arms = chunkArmsEnabled();
     if (arms) {
-        // Inside a Chunk<l>'s run: x = arr[i++].
+        // Inside a run: x = arr[i++].
         cb.bind(top);
         cb.load(r.i);
         cb.load(r.end);
@@ -333,7 +364,7 @@ void FunctionConverter::fetchElement(ListReader &r, Label end) {
     cb.instanceOf(rt::Cons);
     cb.ifZero(Cond::Eq, end);
     if (arms) {
-        // A Chunk<l>: take its run [off, end) and continue at its next.
+        // A chunk view: enter its run. `cur` moves on to the list after the run at once.
         Label plain = cb.newLabel();
         std::string ch = shapes::chunkClass(r.letter);
         cb.load(r.cur);
@@ -358,7 +389,7 @@ void FunctionConverter::fetchElement(ListReader &r, Label end) {
         cb.goTo(top);
         cb.bind(plain);
     }
-    // A cell (or a view of another class: Cons.tail() then makes the next view).
+    // A cell, a view that is not of the class for this letter, or any view if the arms are off.
     pushHead(r.cur, r.letter);
     cb.store(r.x);
     advanceCell(r.cur);
@@ -414,11 +445,10 @@ bool FunctionConverter::lowerListDirect(mlir::Operation *op, bool &done) {
         cb.store(b);
         return b;
     };
-    // While `cur` is a cell: body(push the head as `l`, next, end), then cur = cur.tail(). `next` is
-    // where the body continues the loop, `end` where it leaves it. With the chunk arms (plan 04 S3), a
-    // Chunk<l> is read as a counted loop over its run a[off, end), the body emitted a second time with
-    // the element pushed from the array, then cur = its next: no view per element. The callee sees
-    // the same elements in the same order either way.
+    // Emits a loop over the list in `cur`, whose elements are read as the letter `l`. `body(pushElement, next, end)`
+    // emits the code for one element: `pushElement` pushes the element, a branch to `next` goes on to the next element
+    // and one to `end` leaves the loop. With chunk arms `body` is called twice, for a cell and for an element of a run,
+    // so it must not depend on being called once.
     auto loop = [&](Local cur, char l, auto body) {
         Label head = cb.newLabel(), next = cb.newLabel(), end = cb.newLabel(), chunk = cb.newLabel();
         bool arms = chunkArmsEnabled();
@@ -517,8 +547,7 @@ bool FunctionConverter::lowerListDirect(mlir::Operation *op, bool &done) {
         return true;
     }
     if (n == "eco.list.map2" || n == "eco.list.map3" || n == "eco.list.map4" || n == "eco.list.map5") {
-        // One reader per list (chunk runs read from their backings); the elements are fetched before
-        // the call, which stops at the shortest list.
+        // An element of every list is fetched before the call, so the callback is not called once any list has ended.
         std::vector<ListReader> rs;
         for (size_t k = 0; k < nk; ++k) {
             rs.push_back(newListReader(op->getOperand(static_cast<unsigned>(1 + k)), letterIn(k)));
@@ -571,7 +600,7 @@ bool FunctionConverter::lowerListDirect(mlir::Operation *op, bool &done) {
         loop(cur, l, [&](std::function<void()> h, Label next, Label end) {
             SsaKind rk = callDirect(*f, captures, {{h, shapes::kindOfLetter(l)}}, op);
             convertTop(rk, SsaKind::I1, op);
-            // any: continue while False; all: continue while True.
+            // `any` goes on after a False, `all` after a True.
             cb.ifZero(any ? Cond::Eq : Cond::Ne, next);
             cb.iconst(any ? 1 : 0);
             cb.store(res);
@@ -599,8 +628,7 @@ bool FunctionConverter::lowerListDirect(mlir::Operation *op, bool &done) {
                 cb.store(acc);
             });
         } else {
-            // The heads first to last into a FoldrBuilder (an array: ListBuilder links cells forward),
-            // then f over them last to first (ListOps.foldr).
+            // A list can only be walked forwards, so the elements are collected first and then read back from the end.
             Local b = cb.newLocal(JType::Ref, ListBuilderC);
             cb.newInit(FoldrBuilderC, "()V");
             cb.store(b);
@@ -645,11 +673,6 @@ bool FunctionConverter::lowerListDirect(mlir::Operation *op, bool &done) {
     return true;
 }
 
-// eco.list.filter_map (EcoSpanTemplate.cpp filterMap): for each element first to last, r = f x; the
-// is_just region (argument r) yields an i1; where it holds, the payload region (argument r) yields the
-// value to keep, of slot kind `result_kind`, added at that kind to a ListBuilder. Both regions run once
-// per element. With a direct callee, f is called with the head at its slot kind; otherwise the closure
-// is applied to the boxed head.
 bool FunctionConverter::lowerFilterMap(mlir::Operation *op) {
     if (op->getNumRegions() != 2 || op->getNumOperands() < 2) {
         return fail(op, "eco.list.filter_map without two regions, a callback and a list");
@@ -673,13 +696,13 @@ bool FunctionConverter::lowerFilterMap(mlir::Operation *op) {
     Local builder = cb.newLocal(JType::Ref, ListBuilderC);
     cb.newInit(ListBuilderC, "()V");
     cb.store(builder);
-    // The elements first to last (a chunk's run from its backing, plan 04 S3), at the callee's letter,
-    // boxed for a closure.
+    // The closure is applied through `call1`, which takes an object, so without a direct callee the elements are read
+    // as objects.
     ListReader rd = newListReader(op->getOperand(1), f ? in : 'O');
     Label head = cb.newLabel(), skip = cb.newLabel(), done = cb.newLabel();
     cb.bind(head);
     fetchElement(rd, done);
-    // r = f x, into both regions' arguments.
+    // Call the callback. Its result is the argument of both regions.
     Local x = rd.x;
     if (f) {
         SsaKind rk = callDirect(*f, op->getOperands().drop_front(2),
@@ -729,19 +752,22 @@ bool FunctionConverter::lowerFilterMap(mlir::Operation *op) {
     return true;
 }
 
-
-// ========== Template outlining (P6-06, JVM_CGEN_014) ==========
+// ========== Template outlining ==========
 //
-// A function whose method would be over the outlining budget with its list templates expanded inline
-// (EcoToJvmModule.cpp measures it) is converted again with its templates as calls of private static
-// synthetic helper methods of its class: each helper is the same inline expansion (chunk arms and the
-// specialised direct callee included) over its parameters, the template's live-in values. A direct
-// template (lowerListDirect: map, indexed_map, map2..map5, filter, foldl, foldr, any, all) takes its
-// lists, accumulator and captures, and its expansion depends only on the op's name and attributes and
-// the kinds of those values, so instances with the same key share one helper in the class (SExpr_eval's
-// 15 map2 copies). An eco.list.filter_map is outlined when its regions use no value from outside the op
-// (they are then lowered inside the helper), one helper per instance. Helpers are named
-// <method>~lt<n>, n counting the class's helpers in conversion order (deterministic).
+// A helper method contains the loop that would otherwise stand in the function's method. A second converter makes it,
+// with `runTemplateHelper`. It makes none of the analyses that `run` makes before it lowers a body, so the regions of
+// an `eco.list.filter_map` can get different instructions in a helper. The parameters are the live-ins, the values
+// from outside the op that the loop reads.
+//
+// For a template that `lowerListDirect` expands, the loop depends only on the op's name and attributes and on the kinds
+// of the live-ins and the result. These make the key by which equal instances in a class share a helper. The loop of an
+// `eco.list.filter_map` depends on its regions too, which are not compared, so each instance gets its own helper. It is
+// moved only if the regions use no value from outside the op.
+//
+// A helper is named `<method>~lt<n>`, where `<method>` is the method for which it was first made and `n` counts the
+// helpers of the class in the order they are made, so that converting a program again with the same settings gives
+// the same names. The method of an Elm function cannot have such a name, because in one a `~` is followed by two
+// hexadecimal digits or by `empty` (`sanitizeMethodName`).
 
 bool FunctionConverter::outlineTemplate(mlir::Operation *op, bool &done) {
     done = false;
@@ -773,11 +799,13 @@ bool FunctionConverter::outlineTemplate(mlir::Operation *op, bool &done) {
         if (!closed) {
             return true;
         }
+        // The callback, operand 0, is read only if there is no function to call directly.
         bool direct = directCallee(op, 1, 1) != nullptr;
         for (unsigned i = direct ? 1 : 0; i < op->getNumOperands(); ++i) {
             live_ins.push_back(op->getOperand(i));
         }
-        key = "#filter_map " + std::to_string(outline_state->next); // Never shared.
+        // The number of the helper makes the key unique.
+        key = "#filter_map " + std::to_string(outline_state->next);
     } else {
         auto [nk, nargs] = directShape(n);
         if (nk == 0 || op->getNumOperands() < 1 + nk || !op->getAttrOfType<mlir::DenseI64ArrayAttr>("in_kinds") ||
@@ -791,7 +819,7 @@ bool FunctionConverter::outlineTemplate(mlir::Operation *op, bool &done) {
         os << n << ' ';
         op->getAttrDictionary().print(os);
     }
-    // The helper's signature: the live-ins' kinds, the result's kind.
+    // Counted because a JVM method takes at most 255 slots of parameters, of which a long or a double takes two.
     std::vector<SsaKind> params;
     std::string desc = "(";
     size_t slots = 0;
@@ -863,20 +891,12 @@ std::string FunctionConverter::runTemplateHelper(mlir::Operation *op, llvm::Arra
     return "";
 }
 
-// ----- elm/core List.range (JVM phase 6 plan 04 S5, JVM_CGEN_013) -----
-//
-// elm/core's `range lo hi = rangeHelp lo hi []`, with rangeHelp a cons accumulator, builds [lo .. hi] as
-// cells. It is lowered as one call of eco.runtime.ChunkBuilder.range, which makes the same cells up to
-// 32 elements and chunk views over filled long[] runs above (what native's EcoListTemplate Phase 1 makes
-// of rangeHelp). The match is exact: the symbol List_range_$_<digits>, the signature
-// (i64, i64) -> !eco.value, and a body of exactly `eco.constant Empty`, an eco.call of a defined
-// List_rangeHelp_$_<digits> of signature (i64, i64, !eco.value) -> !eco.value on (the first parameter,
-// the second, that constant), and a return of its result. Any other function, or ECO_JVM_LIST_RANGE=0
-// (A/B), is lowered as written. (A generic rewrite of every scf.while cons accumulator, Phase 1's, was
-// measured slower on the JVM: its per-iteration budget cost nqueens 7% without making a chunk, and
-// element-wise building cost list-map 30% against allocating cells.)
+// ========== List.range ==========
+
 namespace {
 
+/// Returns whether `List.range` gets a lowering of its own. It does unless `ECO_JVM_LIST_RANGE` was `0` in the
+/// environment at the first call.
 bool listRangeEnabled() {
     static const bool on = [] {
         const char *e = std::getenv("ECO_JVM_LIST_RANGE");
@@ -885,7 +905,11 @@ bool listRangeEnabled() {
     return on;
 }
 
-// `prefix` followed by one or more decimal digits and nothing else.
+/// Returns whether `name` is `prefix` followed by one or more decimal digits and nothing else.
+///
+/// The symbol of an Elm function specialised to some types has this form. The prefix is then the module's name with
+/// `_` for each `.`, another `_`, the function's name and `_$_`, and the number tells the specialisations apart. The
+/// package is not part of the symbol.
 bool monoSymbol(llvm::StringRef name, llvm::StringRef prefix) {
     if (!name.consume_front(prefix) || name.empty()) {
         return false;
@@ -893,12 +917,18 @@ bool monoSymbol(llvm::StringRef name, llvm::StringRef prefix) {
     return llvm::all_of(name, [](char c) { return c >= '0' && c <= '9'; });
 }
 
+/// Returns whether `t` is an integer type of 64 bits.
 bool isI64(mlir::Type t) { return t.isInteger(64); }
 
+/// Returns whether `t` is `!eco.value`.
 bool isEcoValue(mlir::Type t) { return llvm::isa<::eco::ValueType>(t); }
 
 } // namespace
 
+// elm/core defines `range lo hi` as `rangeHelp lo hi []`, where `rangeHelp` puts one number after another in front of
+// its third argument. The function must be exactly that: the empty list, a call with the two parameters and that
+// list, and the return of the result. Of `rangeHelp` only the symbol, the signature and that it is not a kernel
+// function are checked, not the body. So the lowering relies on `rangeHelp` being the one of elm/core.
 bool FunctionConverter::lowerListRangeBody() {
     if (!listRangeEnabled() || fn.kernel || fn.wide || fn.caf || !monoSymbol(fn.name, "List_range_$_")) {
         return false;

@@ -1,5 +1,3 @@
-// See RuntimeSymbolMapTest.hpp.
-
 #include "RuntimeSymbolMapTest.hpp"
 
 #include "../allocator/TestHelpers.hpp"
@@ -34,10 +32,8 @@
 
 namespace {
 
-// Compiles `text` (an MLIR module in the LLVM dialect) to an object for eco's pinned target at
-// codegen level `level`, as the lazy JIT's units are compiled, and returns its bytes. Fails the
-// test if a step fails.
-// Initialises LLVM's native target once.
+/// Initialises LLVM's native target and its assembly printer, which emitting an object needs. Only the first call in
+/// the process does the work.
 void initNativeTarget() {
     static std::once_flag nativeTarget;
     std::call_once(nativeTarget, [] {
@@ -46,6 +42,11 @@ void initNativeTarget() {
     });
 }
 
+/// Compiles `text`, an MLIR module in the LLVM dialect, to an object file and returns its bytes. Fails the test if a
+/// step fails.
+///
+/// The target machine is the one `eco::createEcoTargetMachine` makes for code generation level `level`. LLVM's
+/// separate IR optimisation pipeline is not run, so `level` affects only the passes that emit the object.
 std::string compileProbe(const char *text, unsigned level = 0) {
     initNativeTarget();
     mlir::MLIRContext ctx;
@@ -68,7 +69,8 @@ std::string compileProbe(const char *text, unsigned level = 0) {
     return std::string(buffer.begin(), buffer.end());
 }
 
-// Returns the names the probe module `text` declares and uses (externalDeclarationNames).
+/// Returns what `eco::externalDeclarationNames` gives for `text`, an MLIR module in the LLVM dialect. Fails the test if
+/// `text` does not parse.
 std::vector<std::string> probeDeclarations(const char *text) {
     mlir::MLIRContext ctx;
     ctx.loadDialect<mlir::LLVM::LLVMDialect>();
@@ -77,7 +79,10 @@ std::vector<std::string> probeDeclarations(const char *text) {
     return eco::externalDeclarationNames(module->getOperation());
 }
 
-// Builds an EcoJIT with a private stack map and the JIT symbol table registered.
+/// Builds an `EcoJIT` with a code slab of 64 MiB in which the names of the JIT symbol table are defined. Fails the test
+/// if it cannot.
+///
+/// The engine adds its stack maps to `map` instead of the process-wide one. `map` must outlive the engine.
 std::unique_ptr<eco::EcoJIT> makeEngine(Elm::StackMap &map) {
     initNativeTarget();
     eco::EcoJITOptions options;
@@ -90,20 +95,26 @@ std::unique_ptr<eco::EcoJIT> makeEngine(Elm::StackMap &map) {
     return std::move(*engine);
 }
 
-// Links the object of probe `text` into `e`, anchored at `anchor`.
+/// Compiles `text` as `compileProbe` does at `level`, links the object into `e`, and returns the result of the link.
+/// `anchor` must name a symbol that `text` defines.
+///
+/// A failure to compile fails the test, but a failure to link is returned.
 llvm::Expected<eco::jit::JitObject> linkProbe(eco::EcoJIT &e, const char *text, const char *anchor,
                                               unsigned level = 0) {
     return e.linkObject(llvm::MemoryBuffer::getMemBufferCopy(compileProbe(text, level), "probe"),
                         {anchor});
 }
 
-// The generated table holds the archive symbols the hand table never had, the lowering's by-name
-// helpers, the data symbols JIT code reads, the libcalls, and no thread-local variable.
+/// Checks the names in the JIT symbol table: that none occurs twice, that there are more than 900, that each name of a
+/// fixed sample is there, and that none starts with `eco_tl_`, a prefix of thread-local variables of the runtime.
+///
+/// The sample has functions and two variables from the runtime and kernel archives, the lazy engine's two functions,
+/// and some of the libcalls. It has no archive symbol with the prefix `elm_` or `Eco_Runtime_`, although the table
+/// takes in both.
 void testTableCoversEveryJitPrefixGroup() {
     std::set<std::string> names;
     const std::vector<std::string> all = eco::runtimeSymbolNames();
     for (const std::string &n : all) names.insert(n);
-    // No name is in two groups (archive, libcall, engine), or twice in one.
     TEST_ASSERT(names.size() == all.size());
     TEST_ASSERT(names.size() > 900);
     for (const char *n : {
@@ -124,8 +135,11 @@ void testTableCoversEveryJitPrefixGroup() {
         if (n.rfind("eco_tl_", 0) == 0) TEST_FAIL("thread-local variable in the JIT symbol table: " + n);
 }
 
-// LLVM's own libcalls (plans/eco-run-jit-03-symbol-table.md, "Libcalls") resolve with no process
-// search, at codegen O0 and O3, on the host CPU.
+/// A module whose three functions use LLVM intrinsics for sine and cosine, for power, logarithm, floor and ceiling, and
+/// for copying, moving and setting memory.
+///
+/// LLVM chooses how to carry out each intrinsic: by calling a library function, or with instructions of the target.
+/// The length in `eco_jit_probe_mem` is an argument, so its value is not known when the module is compiled.
 const char *kLibcallProbe = R"mlir(
 module {
   llvm.func @eco_jit_probe_trig(%x: f64) -> f64 {
@@ -152,6 +166,12 @@ module {
 }
 )mlir";
 
+/// Checks that the object of `kLibcallProbe` links in an engine that was given no names but those of the JIT
+/// symbol table, and that its functions give the expected results, at code generation levels 0 and 3.
+///
+/// It does not check which library functions the object calls. For x86-64, LLVM uses instructions for floor and
+/// ceiling, so this test does not use the table's entries `floor` and `ceil`. The memory function ends by setting all
+/// of `dst` to zero, so the check of `dst` does not show that the copy and the move before it worked.
 void testLibcallsResolveFromTable() {
     for (unsigned level : {0u, 3u}) {
         Elm::StackMap map;
@@ -175,7 +195,8 @@ void testLibcallsResolveFromTable() {
     }
 }
 
-// A module that calls a function no one defines.
+/// A module whose function `eco_jit_probe_caller` calls `eco_jit_probe_missing`, which neither the module nor the JIT
+/// symbol table defines.
 const char *kMissingProbe = R"mlir(
 module {
   llvm.func @eco_jit_probe_missing(i64) -> i64
@@ -186,7 +207,8 @@ module {
 }
 )mlir";
 
-// The up-front check names the missing function before anything is linked.
+/// Checks that `EcoJIT::expectExternalNames`, given the external names of `kMissingProbe`, returns an error that
+/// contains the missing function's name. Nothing is linked.
 void testUnresolvedNameNamedByExpect() {
     Elm::StackMap map;
     std::unique_ptr<eco::EcoJIT> e = makeEngine(map);
@@ -197,8 +219,8 @@ void testUnresolvedNameNamedByExpect() {
         TEST_FAIL("the check does not name the missing symbol: " + text);
 }
 
-// Without the check, the link of the object names the missing function and leaves nothing of it
-// defined.
+/// Checks that linking `kMissingProbe`, with no check of its names beforehand, fails with an error that contains the
+/// missing function's name, and that looking up the object's own function fails afterwards.
 void testUnresolvedNameNamedByLink() {
     Elm::StackMap map;
     std::unique_ptr<eco::EcoJIT> e = makeEngine(map);
@@ -212,7 +234,8 @@ void testUnresolvedNameNamedByLink() {
     llvm::consumeError(after.takeError());
 }
 
-// The per-unit check names a unit's missing name, and only that one.
+/// Checks that `EcoJIT::checkUnitSymbols`, given one name that is in the table and one that is not, returns an error
+/// that contains the second and not the first.
 void testUnresolvedNameNamedByUnitCheck() {
     Elm::StackMap map;
     std::unique_ptr<eco::EcoJIT> e = makeEngine(map);
@@ -224,10 +247,11 @@ void testUnresolvedNameNamedByUnitCheck() {
         TEST_FAIL("the unit check names the wrong symbols: " + text);
 }
 
-// echoSessionErrors writes each session error as it happens, with the prefix.
+/// Checks that after `EcoJIT::echoSessionErrors` a failed link writes to the given stream. The text must start with the
+/// given prefix and `JIT session error: `, and contain the missing function's name.
 void testSessionErrorEcho() {
     std::string echoed;
-    llvm::raw_string_ostream os(echoed);   // declared before the engine, so it outlives it
+    llvm::raw_string_ostream os(echoed);   // Declared before the engine, which must not outlive it.
     Elm::StackMap map;
     std::unique_ptr<eco::EcoJIT> e = makeEngine(map);
     e->echoSessionErrors("probe: ", os);
@@ -240,8 +264,10 @@ void testSessionErrorEcho() {
         TEST_FAIL("the echo does not name the missing symbol: " + echoed);
 }
 
-// externalDeclarationNames: used declarations only, without extern_weak ones, markers,
-// thread-locals and definitions; and expectExternalNames names those the table lacks.
+/// A module for testing some of the kinds of symbol that `eco::externalDeclarationNames` leaves out. It declares an
+/// ordinary function and variable, an unused function, an `extern_weak` function, a marker (a function whose calls the
+/// back end replaces with code) and a thread-local variable, and defines one function, which uses all of these but the
+/// unused one.
 const char *kDeclarationsProbe = R"mlir(
 module {
   llvm.func @eco_jit_probe_used(i64) -> i64
@@ -262,6 +288,9 @@ module {
 }
 )mlir";
 
+/// Checks that `eco::externalDeclarationNames` returns exactly the ordinary variable and the ordinary used function of
+/// `kDeclarationsProbe`, in name order, and that `EcoJIT::expectExternalNames`, given those two, returns an error
+/// that contains both.
 void testExternalDeclarationNames() {
     const std::vector<std::string> names = probeDeclarations(kDeclarationsProbe);
     std::string got;
@@ -278,9 +307,11 @@ void testExternalDeclarationNames() {
         TEST_FAIL("the check does not name both missing symbols: " + text);
 }
 
-// Every function EcoRuntime declares, other than the `__eco_*` markers the backend expands before code
-// runs and the `llvm.*` intrinsics, must be in the JIT's symbol map. The markers include
-// `__eco_alloc_inline`, which RuntimeSymbols.h leaves unmapped on purpose.
+/// Checks that the JIT symbol table has the name of each function that `EcoRuntime::materializeAllRuntimeDecls`
+/// declares. If more than 100 names were checked and some are missing, the failure lists all of those.
+///
+/// Two kinds of name are skipped, because no address is needed for them. Those that start with `__eco_` are markers,
+/// which the back end replaces with code, and those that start with `llvm.` are intrinsics.
 void testEveryRuntimeDeclIsMapped() {
     mlir::MLIRContext ctx;
     eco::loadRequiredDialects(ctx);
@@ -304,7 +335,7 @@ void testEveryRuntimeDeclIsMapped() {
         if (!mapped.count(name)) missing += (missing.empty() ? "" : ", ") + name;
     }
     module.erase();
-    TEST_ASSERT(declared > 100);   // the declarations were really materialized
+    TEST_ASSERT(declared > 100);   // With too few declarations, the loop above would check little.
     if (!missing.empty()) TEST_FAIL("runtime declarations missing from the JIT symbol map: " + missing);
 }
 

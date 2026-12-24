@@ -1,6 +1,6 @@
 //===- HttpServerService.cpp - Listening and wire format of Http.Server ---===//
 //
-// The POSIX implementation (Linux, macOS) of HttpServerService.hpp.
+// The POSIX implementation of HttpServerService.hpp. Windows builds use HttpServerServiceWin32.cpp instead.
 //
 //===----------------------------------------------------------------------===//
 
@@ -26,7 +26,8 @@ namespace Eco::System::HttpSrv {
 
 namespace {
 
-/// Closes `fd` if it is not negative, retrying on EINTR.
+/// Closes `fd`, calling close again for as long as it fails with EINTR. Does nothing if `fd` is negative. Other
+/// errors are ignored.
 void closeFd(int fd) {
     if (fd >= 0) {
         while (::close(fd) < 0 && errno == EINTR) {
@@ -34,15 +35,15 @@ void closeFd(int fd) {
     }
 }
 
-/// Returns "host:port" as Node writes a listen address in its errors: an empty
-/// host is "localhost" and an unbracketed IPv6 literal is bracketed.
+/// Returns `host:port` as it appears in a listen error message. An empty `host` becomes "localhost", and one that
+/// contains a ':' is put in brackets, as an IPv6 address, unless it already starts with one.
 std::string authorityOf(const std::string& host, int64_t port) {
     std::string h = host.empty() ? std::string("localhost") : host;
     if (h.find(':') != std::string::npos && h.front() != '[') h = "[" + h + "]";
     return h + ":" + std::to_string(port);
 }
 
-/// Returns true when `a` equals `b` ignoring ASCII case.
+/// Returns whether `a` equals `b` when the case of letters is ignored. `b` must not be null.
 bool iequals(const std::string& a, const char* b) {
     size_t n = std::strlen(b);
     if (a.size() != n) return false;
@@ -54,7 +55,7 @@ bool iequals(const std::string& a, const char* b) {
     return true;
 }
 
-/// Returns true when `s` contains CR, LF or NUL, which would break a header line.
+/// Returns whether `s` contains a CR, LF or NUL, none of which may appear in a header line.
 bool hasBadChar(const std::string& s) {
     for (char c : s) {
         if (c == '\r' || c == '\n' || c == '\0') return true;
@@ -62,8 +63,7 @@ bool hasBadChar(const std::string& s) {
     return false;
 }
 
-/// Returns the current time as an RFC 9110 IMF-fixdate, e.g.
-/// "Wed, 07 Oct 2026 18:50:00 GMT".
+/// Returns the current time in the form a Date header takes, such as "Wed, 07 Oct 2026 18:50:00 GMT".
 std::string httpDate() {
     std::time_t t = std::time(nullptr);
     struct tm g;
@@ -144,12 +144,11 @@ const char* statusReason(int64_t status) {
         case 509: return "Bandwidth Limit Exceeded";
         case 510: return "Not Extended";
         case 511: return "Network Authentication Required";
-        default: return "unknown";   // node's fallback
+        default: return "unknown";
     }
 }
 
 std::string serializeH1(const ResponseData& r, const H1Options& o) {
-    // A 1xx cannot be a final response.
     int64_t status = (r.status < 200 || r.status > 999) ? 500 : r.status;
     bool noBody = status == 204 || status == 304;
     std::string out;
@@ -189,7 +188,6 @@ std::string serializeH1(const ResponseData& r, const H1Options& o) {
 bool headersAskClose(const std::vector<std::pair<std::string, std::string>>& headers) {
     for (const auto& h : headers) {
         if (!iequals(h.first, "connection")) continue;
-        // A comma-separated token list.
         size_t i = 0;
         const std::string& v = h.second;
         while (i <= v.size()) {
@@ -211,7 +209,8 @@ bool headersAskClose(const std::vector<std::pair<std::string, std::string>>& hea
 
 #if ECO_TEST_HOOKS
 namespace {
-// The resolver listenOn calls; replaced by setListenResolverForTest.
+/// The resolver that `listenOn` calls, never null. It is atomic because `listenOn` may run on a worker thread while a
+/// test replaces it.
 std::atomic<GetaddrinfoFn> gListenResolver{&::getaddrinfo};
 } // namespace
 
@@ -240,14 +239,14 @@ ListenResult listenOn(const std::string& host, int64_t port) {
 #else
     int gai = ::getaddrinfo(host.empty() ? nullptr : host.c_str(), service.c_str(), &hints, &list);
 #endif
-    int gaiErrno = errno;   // read at once: gaiCode needs it for EAI_SYSTEM
+    int gaiErrno = errno;   // saved before another call can change it; gaiCode reads it for EAI_SYSTEM
     if (gai != 0) {
         res.code = ::Eco::System::gaiCode(gai, gaiErrno);
         res.message = "getaddrinfo " + res.code + " " + host;
         return res;
     }
-    // IPv4 first: "localhost" then serves clients that try 127.0.0.1, and an
-    // empty host binds 0.0.0.0 (node binds :: dual-stack; both accept IPv4).
+    // Only one address is bound, and the resolver may list IPv6 first. IPv4 goes first so that "localhost" serves
+    // clients that try 127.0.0.1, and an empty host serves IPv4 clients whatever the system's dual-stack setting.
     std::vector<struct addrinfo*> addrs;
     for (struct addrinfo* a = list; a; a = a->ai_next) addrs.push_back(a);
     std::stable_sort(addrs.begin(), addrs.end(), [](struct addrinfo* a, struct addrinfo* b) {
@@ -269,7 +268,7 @@ ListenResult listenOn(const std::string& host, int64_t port) {
         (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
         if (::bind(fd, a->ai_addr, a->ai_addrlen) < 0) {
             lastErr = errno;
-            lastSyscall = "listen";   // node reports bind failures as "listen"
+            lastSyscall = "listen";   // not "bind": the message follows Node's
             closeFd(fd);
             continue;
         }
@@ -296,7 +295,7 @@ ListenResult listenOn(const std::string& host, int64_t port) {
     ::freeaddrinfo(list);
     if (lastErr == 0) lastErr = EADDRNOTAVAIL;
     res.code = ::Eco::System::errnoName(lastErr);
-    res.sysErr = lastErr;   // the eco thread adds the strerror text (listenFailureMessage)
+    res.sysErr = lastErr;   // no strerror text here: this may be a worker thread
     res.syscall = lastSyscall;
     res.where = where;
     return res;

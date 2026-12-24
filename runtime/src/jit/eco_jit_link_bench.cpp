@@ -1,25 +1,44 @@
 //===- eco_jit_link_bench.cpp - JITLink against RuntimeDyld, per unit -----===//
 //
-// eco-jit-link-bench: lowers a program's objects as the lazy engine does and
-// links them one by one under one linker, printing time, memory and stack per
-// link (plans/eco-run-jit-11-jitlink.md, step 0). A measuring tool; not
-// shipped.
+// The JIT can link the object files of a program's units with either of two LLVM linkers, RuntimeDyld or JITLink
+// (EcoJITLink.h). `eco-jit-link-bench` measures what linking costs with each, apart from the cost of lowering. It is a
+// measuring tool that the build makes only on request. Nothing that it links is ever run.
 //
-//   eco-jit-link-bench emit -O<0..3> [--unit-max-ops=<n>] [--split-data=<n>]
+// So that every measurement works on the same input, the tool has two subcommands. `emit` lowers a program once and
+// writes its objects to a directory. `link` links the objects of such a directory with one linker in a new process,
+// and prints the time, memory and stack that this took:
+//
+//   eco-jit-link-bench emit [-O<0..3>] [--unit-max-ops=<n>] [--split-data=<n>]
 //                           [--function-sections=0|1] [--threads=<n>] <in.mlir> <out-dir>
 //   eco-jit-link-bench link --linker=rtdyld|jitlink [--memory=packed|pages] [--via=bench|ecojit]
 //                           [--stack-kib=<n>] [--one-lookup] [--tag=<text>]
 //                           [--per-object=<file>] <dir>
 //
-// `emit` writes `<out-dir>/NNNNNN-<kind>.o` (kind data, init, main, pinned or
-// unit) in the lazy engine's link order, `functions.txt` (the program's
-// functions in stub order) and `manifest.tsv`. `link` writes the stub block
-// into a fresh code slab, defines its symbols and the JIT symbol table, then
-// links every object in that order on a thread of its own: `rtdyld` through
-// the shipped `EcoJIT::linkObject`, `jitlink` through the tool's own engine
-// built from EcoJITLink.h (the packed or the page-granular slab layout), or,
-// with --via=ecojit, through the shipped `EcoJIT` on JITLink. All add each
-// object's stack map section to a private stack map, as the engine does.
+// `emit` writes three things:
+//
+// - `NNNNNN-<kind>.o`, the objects, numbered in the order in which `link` links them. The kind is `data` for the
+//   program's globals, `init` for the unit of `__eco_init_globals`, `main` for the unit of `eco_main` if that is
+//   another one, `pinned` for the other units that the lazy engine compiles before `main` starts, and `unit` for the
+//   rest. A unit is a group of functions that are lowered together (EcoUnitPlan.h).
+// - `functions.txt`, the names of the program's functions, in the order of their stubs. A stub is the fixed address
+//   through which a function is called (EcoStubBlock.h).
+// - `manifest.tsv`, a heading and then one line of facts about each object, in the order of the numbers.
+//
+// `link` writes the stub block into a new code slab, the reserved address range from which a JIT engine takes its
+// memory for code and data (CodeSlab.h), and defines the symbols of the stubs and of the JIT symbol table. Then it
+// links the objects one after another, on one thread whose stack it can measure. There are three arrangements:
+//
+// - `--linker=rtdyld` uses the JIT's own engine, `eco::EcoJIT`, with RuntimeDyld. `--via` has no effect.
+// - `--linker=jitlink --via=ecojit` uses `eco::EcoJIT` with JITLink.
+// - `--linker=jitlink` alone uses `JitlinkEngine` below, an engine of the tool's own. It can also use the
+//   page-granular layout (`--memory=pages`, `eco::jit::SlabLayout::Pages`), which `eco::EcoJIT` never does. With that
+//   option `--via=ecojit` has no effect.
+//
+// Two options change how many objects a link takes in. `emit --split-data` can divide the globals among several
+// objects, which `link` then links together. `eco::EcoJIT` refuses that with RuntimeDyld. `link --one-lookup` asks the
+// linker for all objects in one request, which can fail (`JitlinkEngine::linkAllInOneLookup`). Except with
+// `--one-lookup`, the stack map section of each code object goes to a stack map of the tool's own, because the JIT does
+// that work in every link too.
 //
 //===----------------------------------------------------------------------===//
 
@@ -71,6 +90,8 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+/// Whether LLVM was built with assertions, which the result line reports: "ON" or "OFF" as the build defines it, and
+/// "unknown" if it does not.
 #ifndef ECO_LLVM_ASSERTIONS
 #define ECO_LLVM_ASSERTIONS "unknown"
 #endif
@@ -80,20 +101,28 @@ using namespace llvm::orc;
 
 namespace {
 
+/// Prints `text` on stderr, after the name of the tool, and exits with status 1.
 [[noreturn]] void die(const std::string &text) {
     std::fprintf(stderr, "eco-jit-link-bench: %s\n", text.c_str());
     std::exit(1);
 }
 
+/// One line of `manifest.tsv`: an object and what `emit` knew of it.
+///
+/// `members` and `ops` are the numbers of functions and of operations in the unit, and are 0 for a `data` object.
+/// `defined`, `undefined` and `stackMapBytes` are those of `ObjectFacts`.
 struct ManifestRow {
     std::string file, kind;
     unsigned members = 0;
     uint64_t ops = 0;
     unsigned defined = 0, undefined = 0;
     uint64_t stackMapBytes = 0;
+    /// The names of the function bodies that the object defines, which are looked up to link it. If there are none, all
+    /// its global symbols are looked up.
     std::vector<std::string> anchors;
 };
 
+/// Returns the parts of `s` between the separators `sep`, empty ones included. There is always at least one part.
 std::vector<std::string> split(const std::string &s, char sep) {
     std::vector<std::string> out;
     std::string cur;
@@ -109,14 +138,15 @@ std::vector<std::string> split(const std::string &s, char sep) {
     return out;
 }
 
-// Counts of an object file: defined non-local symbols, undefined symbols, the
-// stack map section's size, and the defined global names.
+/// What an object file defines and needs. Only symbols with a name count.
 struct ObjectFacts {
-    unsigned defined = 0, undefined = 0;
+    unsigned defined = 0, undefined = 0;  ///< Numbers of symbols. `defined` leaves out local ones.
     uint64_t stackMapBytes = 0;
-    std::vector<std::string> globals;
+    std::vector<std::string> globals;     ///< The names of the symbols that `defined` counts.
 };
 
+/// Returns the facts of the object file in `buffer`. Symbols and sections that cannot be read are left out. Ends the
+/// process if `buffer` is not an object file.
 ObjectFacts objectFacts(MemoryBufferRef buffer) {
     ObjectFacts f;
     auto obj = object::ObjectFile::createObjectFile(buffer);
@@ -155,6 +185,16 @@ ObjectFacts objectFacts(MemoryBufferRef buffer) {
 // emit
 //===----------------------------------------------------------------------===//
 
+/// Runs the subcommand `emit` with the `argc` arguments at `argv`, which start after the subcommand's name. Returns 0.
+/// Ends the process with status 1 if an argument is wrong, if the program cannot be read or lowered, or if an object
+/// file cannot be opened.
+///
+/// Without options the optimisation level is 2, 8 threads lower the units, each function gets a section of its own,
+/// and the globals form one object. A failure to write `manifest.tsv` or `functions.txt` is not noticed, nor is one
+/// that happens only when the file of an object is closed, which writes what is still in its buffer. `--unit-max-ops`
+/// sets `ECO_JIT_UNIT_MAX_OPS` for this process, so an existing value of that variable counts if the option is not
+/// given. `--split-data=<n>` puts <n> globals in a data object at most on average (`eco::dataSliceCount`), and 0 does
+/// not divide them.
 int emit(int argc, char **argv) {
     unsigned level = 2, threads = 8, splitData = 0;
     bool functionSections = true;
@@ -197,12 +237,12 @@ int emit(int argc, char **argv) {
         die(toString(prepared.takeError()));
     const eco::UnitPlan planCopy = prepared->plan;
     prepared->lowering.functionSections = functionSections;
-    prepared->lowering.dataSliceGlobals = 0;   // --split-data slices here, for every linker
-    // The call form for every linker: the engines below link without the
-    // host's TLS offsets (CGEN_104 is measured by eco-run, not here).
+    prepared->lowering.dataSliceGlobals = 0;   // This function divides the data itself.
+    // The code calls functions to reach thread-local variables. To reach them inline, it would have to be linked with
+    // the host's thread-pointer offsets, which the engines of `link` do not have.
     prepared->lowering.jitInlineTls = false;
 
-    // An engine that never starts: it only builds and lowers unit modules.
+    // This engine is never started. It only builds and lowers the modules of units.
     eco::EcoJITOptions jo;
     jo.codeSlabBytes = 64ull << 20;
     jo.linker = eco::jit::JITLinkerKind::RuntimeDyld;
@@ -222,8 +262,9 @@ int emit(int argc, char **argv) {
     const eco::UnitPlan &plan = planCopy;
     const uint32_t units = (uint32_t)plan.units.size();
 
-    // The lazy engine's link order: data, init, main, pinned, then the rest.
-    // With --split-data the data unit is several objects (`part` >= 0).
+    // The objects to make, in link order. The data comes first, then the code that the lazy engine compiles before
+    // `main` starts, then the rest. `first` is the number of the unit and `second` the kind. `part` is the number of
+    // the data slice, or -1 for a whole unit.
     struct Item {
         uint32_t first;
         std::string second;
@@ -264,6 +305,7 @@ int emit(int argc, char **argv) {
         if (!placed[u])
             order.push_back({u, "unit", -1});
 
+    // Each thread takes the next object that nobody has taken, until none is left or one has failed.
     std::vector<std::unique_ptr<eco::jit::HeldUnit>> held(order.size());
     std::atomic<size_t> next{0};
     std::atomic<bool> failed{false};
@@ -338,29 +380,41 @@ int emit(int argc, char **argv) {
 // link
 //===----------------------------------------------------------------------===//
 
-/**
- * One linker behind the same three calls.
- */
+/// An engine that `link` measures: a linker together with the code slab it links into.
+///
+/// The caller must make one call at a time, and must define the stubs before it links an object that refers to them.
 struct BenchEngine {
     virtual ~BenchEngine() = default;
+    /// Returns the code slab, which must stay valid as long as the engine.
     virtual eco::jit::CodeSlab &slab() = 0;
-    // Defines the stub block's symbols.
+    /// Defines each name of `stubs` as a function and each name of `slots` as a variable, at the address beside it, for
+    /// later links to refer to. Returns an error if a name is already defined.
     virtual Error defineStubs(ArrayRef<std::pair<std::string, uint64_t>> stubs,
                               ArrayRef<std::pair<std::string, uint64_t>> slots) = 0;
-    // Links one object (one lookup of `anchors`, or of every defined global).
+    /// Links `object`, by looking up `anchors`, or every global symbol it defines if `anchors` is empty. Adds its stack
+    /// map section, if it has one, to the stack map that the engine was made with.
     virtual Error link(std::unique_ptr<MemoryBuffer> object, ArrayRef<std::string> anchors) = 0;
-    // Links the data unit's slices (configurations B-D): all added, then one
-    // lookup of every global they define, since slices refer to each other.
+    /// Links the objects that the program's globals are divided among, with one lookup of every global symbol they
+    /// define. They are linked together because they can refer to each other. An engine that cannot do that returns an
+    /// error.
     virtual Error linkDataSlices(std::vector<std::unique_ptr<MemoryBuffer>> slices) = 0;
-    // Adds every object first, then looks up every anchor once (information only).
+    /// Links `objects` with one lookup of `anchors`. An object of which `anchors` names no symbol may be left out
+    /// without an error. Adds no stack map section. An engine that cannot do that returns an error.
     virtual Error linkAllInOneLookup(std::vector<std::unique_ptr<MemoryBuffer>> objects,
                                      std::vector<std::string> anchors) = 0;
+    /// Returns how many stack map sections the engine has added to the stack map.
     virtual unsigned stackMapSections() const = 0;
 };
 
-// The shipped engine, EcoJIT, on either linker.
+/// The JIT's own engine, `eco::EcoJIT`, with either linker.
+///
+/// It keeps a pointer to the stack map, which must outlive it. Its destructor takes the sections it added out of the
+/// map. `linkAllInOneLookup` always returns an error, and `linkDataSlices` does under RuntimeDyld. If `link` gets no
+/// anchors and the object defines no global symbol, it does not link the object, and does not treat that as an error.
 class EcoJITEngine final : public BenchEngine {
 public:
+    /// Creates an engine that links with `kind`, and defines the JIT symbol table in it. Ends the process if that
+    /// fails.
     EcoJITEngine(Elm::StackMap &map, eco::jit::JITLinkerKind kind) {
         eco::EcoJITOptions o;
         o.codeSlabBytes = eco::jit::kDefaultCodeSlabBytes;
@@ -399,8 +453,11 @@ private:
     std::unique_ptr<eco::EcoJIT> jit_;
 };
 
-// A bound of the slab bytes linking `obj` takes: every loaded section at its
-// alignment, a stub and a GOT entry per relocation, three pages.
+/// Returns an estimate, meant to be high, of the bytes of slab that linking `obj` takes.
+///
+/// Every section counts with its size and the padding for its alignment, even one that is not loaded. Each relocation
+/// adds 32 bytes, for a stub (a jump to a target out of reach) and for an entry in a table of addresses. Three pages
+/// are added for the unused ends of pages.
 uint64_t linkBound(const object::ObjectFile &obj) {
     uint64_t bytes = 3 * sys::Process::getPageSizeEstimate();
     for (const object::SectionRef &sec : obj.sections()) {
@@ -410,8 +467,24 @@ uint64_t linkBound(const object::ObjectFile &obj) {
     return bytes;
 }
 
+/// An engine of the tool's own that links with JITLink into a slab with either `eco::jit::SlabLayout`.
+///
+/// `link` repeats by hand the main steps of `eco::EcoJIT::linkObject`, so that the page-granular layout can be measured
+/// too. When that function changes, this class must follow, or it measures something else. It leaves out the checks of
+/// initialisers, thread-local references and unwind data, and tells no listeners. It also finds room with `linkBound`
+/// instead of `eco::EcoJIT::slabNeed`.
+///
+/// `link` and `linkDataSlices` open a link window of the slab under either layout. When the window closes, all pages of
+/// the link become executable and read-only under `Pages`, those of its data too. The code could not write to its
+/// data then, but nothing linked here is run.
+///
+/// The engine keeps a reference to the stack map, which must outlive it. Its destructor takes the sections it added out
+/// of the map and then frees the slab.
 class JitlinkEngine final : public BenchEngine {
 public:
+    /// Creates an engine that places objects as `layout` says, and defines the JIT symbol table in it. A name that is
+    /// neither there nor defined by the stubs or a linked object stays unresolved, because the process is not searched.
+    /// LLVM's native target must have been initialised. Ends the process if anything fails.
     JitlinkEngine(Elm::StackMap &map, eco::jit::SlabLayout layout) : map_(map) {
         auto s = eco::jit::CodeSlab::create(eco::jit::kDefaultCodeSlabBytes);
         if (!s)
@@ -464,6 +537,7 @@ public:
             die(toString(std::move(err)));
     }
     ~JitlinkEngine() override {
+        // The map reads the sections in the slab, so they leave it first.
         if (!sections_.empty())
             map_.removeSections(sections_.data(), sections_.size());
         jit_.reset();
@@ -482,8 +556,8 @@ public:
         return jit_->getMainJITDylib().define(absoluteSymbols(std::move(map)));
     }
 
-    // The plan's Design 2 `linkObject` on JITLink: the capacity check, one
-    // tracker, one lookup, the record, the stack map section.
+    /// Fails if `object` defines no global symbol and `anchors` is empty. If it fails once the object has been added to
+    /// the linker, it removes the object again, and the error includes what LLVM reported since the last such failure.
     Error link(std::unique_ptr<MemoryBuffer> object, ArrayRef<std::string> anchors) override {
         const std::string name = object->getBufferIdentifier().str();
         auto parsed = object::ObjectFile::createObjectFile(object->getMemBufferRef());
@@ -548,6 +622,8 @@ public:
         return Error::success();
     }
 
+    /// Fails if one of the slices defines no global symbol. Adds no stack map section, and does not include the errors
+    /// that LLVM reported in its own.
     Error linkDataSlices(std::vector<std::unique_ptr<MemoryBuffer>> slices) override {
         uint64_t need = 0;
         std::vector<std::string> names;
@@ -596,6 +672,8 @@ public:
         return Error::success();
     }
 
+    /// Opens no link window and does not check beforehand that the objects fit. Fails if the linker starts an object
+    /// with code while another one with code is not finished, whatever the layout.
     Error linkAllInOneLookup(std::vector<std::unique_ptr<MemoryBuffer>> objects,
                              std::vector<std::string> anchors) override {
         auto &jd = jit_->getMainJITDylib();
@@ -614,15 +692,17 @@ public:
     unsigned stackMapSections() const override { return (unsigned)sections_.size(); }
 
 private:
-    Elm::StackMap &map_;
+    Elm::StackMap &map_;   ///< Receives the objects' stack map sections. Not owned; must outlive the engine.
     std::unique_ptr<eco::jit::CodeSlab> slab_;
-    eco::jit::LinkRecord record_;
+    eco::jit::LinkRecord record_;   ///< The link in progress or the last one. `jit_` writes to it.
     std::unique_ptr<LLJIT> jit_;
-    std::vector<uint64_t> sections_;
+    std::vector<uint64_t> sections_;   ///< The ids of the sections added to `map_`.
+    /// Guards `errors_`, the errors that LLVM has reported and `link` has not yet put in an error of its own.
     std::mutex errorsMutex_;
     std::vector<std::string> errors_;
 };
 
+/// Returns how much of this process's memory is resident now, in KiB, or 0 on a system without `/proc/self/statm`.
 uint64_t residentKiB() {
     std::ifstream statm("/proc/self/statm");
     uint64_t size = 0, resident = 0;
@@ -630,8 +710,14 @@ uint64_t residentKiB() {
     return resident * (uint64_t)sysconf(_SC_PAGESIZE) / 1024;
 }
 
-// Runs `body` on a thread with a stack of `bytes`, painted first; returns the
-// stack's high-water mark below the thread's entry, in bytes.
+/// Runs `body` on a new thread with a stack of `bytes`, waits for it, and returns how many bytes of stack it used below
+/// the frame of the thread's first function.
+///
+/// The stack is filled with one byte value beforehand, and the lowest byte that has changed marks the depth. So the
+/// result is too small if the deepest bytes written had that value, or if the thread reserved stack without writing
+/// to it. Filling the stack also makes all of it resident, which counts in the process's peak. There is no guard page,
+/// so a `body` that needs more stack can overwrite other memory of the process. Ends the process if the stack or the
+/// thread cannot be made.
 uint64_t runOnPaintedStack(size_t bytes, const std::function<void()> &body) {
     void *mem = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED)
@@ -666,6 +752,8 @@ uint64_t runOnPaintedStack(size_t bytes, const std::function<void()> &body) {
     return high;
 }
 
+/// Returns the smallest element of `v` for which at least the fraction `q` of the elements are no larger than it, or 0
+/// if `v` is empty. `q` must be greater than 0 and at most 1.
 double percentile(std::vector<double> v, double q) {
     if (v.empty())
         return 0;
@@ -674,6 +762,24 @@ double percentile(std::vector<double> v, double q) {
     return v[std::min(i, v.size() - 1)];
 }
 
+/// Runs the subcommand `link` with the `argc` arguments at `argv`, which start after the subcommand's name. Returns 0.
+/// Ends the process with status 1 if an argument is wrong, if the directory cannot be read, or if a link fails. Without
+/// options the memory is packed, the engine for JITLink is the tool's own, and the stack has 8192 KiB.
+///
+/// It prints one line of `name=value` pairs. These are not plain from their names:
+///
+/// - `upfront_ms` is the time of all objects that are not of kind `unit`, the data included, and `data_ms` the part
+///   of it for the data. The `unit_` values cover the kind `unit` alone. `stubs_ms` is in neither.
+/// - `slab_bytes` includes the stub block, and `rss_peak_kib` the measured stack, all of it.
+/// - `rss_link_kib` is the growth of resident memory over all the links, and can be negative.
+/// - `eh_section` and `eh_perfde` are the counts of `eco::jit::ehFrameRegistrationCounts`, which are 0 with
+///   RuntimeDyld.
+/// - `und_max` is the largest number of undefined symbols in one object.
+///
+/// With `--one-lookup`, and for data in several objects, one measured time stands for several objects. It is given to
+/// the first of them, and the others get 0. `--per-object` writes the file name, kind and time in milliseconds of each
+/// object to a file. After printing, except with `--one-lookup`, the process ends with status 1 if the engine did not
+/// add one stack map section for each object that has one.
 int link(int argc, char **argv) {
     std::string linker, tag = "-", perObject, dir, memory = "packed", via = "bench";
     size_t stackKiB = 8192;
@@ -708,8 +814,8 @@ int link(int argc, char **argv) {
         die("--memory takes packed or pages");
     if (via != "bench" && via != "ecojit")
         die("--via takes bench or ecojit");
-    // Several graphs in flight at once share pages of packed code: one graph's
-    // finalisation would seal a page another is still fixing up.
+    // One lookup can have several objects in progress at once. Packed objects share pages of code, and finishing one
+    // would take away the right to write to a page that another is still changing.
     if (oneLookup && (linker != "jitlink" || memory != "pages"))
         die("--one-lookup needs --linker=jitlink --memory=pages (packed code allows one link at a time)");
     if (linker == "rtdyld" && memory != "packed")
@@ -773,8 +879,7 @@ int link(int argc, char **argv) {
     double stubsMs = 0;
     std::string failure;
     std::unique_ptr<eco::jit::StubBlock> stubs;
-    // The stub block, on this thread: the same work under both linkers
-    // (recorded, not judged), outside the links' stack measurement.
+    // The stub block is made on this thread, so that it does not count in the stack measured for the links.
     {
         auto t0 = std::chrono::steady_clock::now();
         auto s = eco::jit::StubBlock::create(engine->slab(), functions, 0, (uint32_t)functions.size(),
@@ -814,7 +919,6 @@ int link(int argc, char **argv) {
         while (slices < rows.size() && rows[slices].kind == "data")
             ++slices;
         if (slices > 1) {
-            // The split data unit: one batch, its time on the first slice.
             std::vector<std::unique_ptr<MemoryBuffer>> batch;
             for (size_t k = 0; k < slices; ++k)
                 batch.push_back(std::move(objects[k]));
@@ -886,13 +990,15 @@ int link(int argc, char **argv) {
     if (!oneLookup && sections != withStackMaps)
         die("stack map sections " + std::to_string(sections) + " != objects with stack maps " +
             std::to_string(withStackMaps));
-    stubs.reset();   // deregisters its FDE from slab memory
+    stubs.reset();   // Before the engine, whose slab holds the unwind data that this deregisters.
     engine.reset();
     return 0;
 }
 
 } // namespace
 
+/// Runs the subcommand that the first argument names, `emit` or `link`, with the arguments after it. Ends
+/// the process with status 1 if there is none or it is another.
 int main(int argc, char **argv) {
     if (argc < 2)
         die("usage: eco-jit-link-bench emit|link ...");

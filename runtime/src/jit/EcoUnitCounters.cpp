@@ -14,8 +14,9 @@ namespace eco::jit {
 
 namespace {
 
-// A relaxed read of an aligned 8-byte word another thread writes with plain
-// stores (JIT code) or relaxed atomic stores (a test's stand-in writer).
+/// Returns the counter word at `word`, which must not be null and must be aligned to 8 bytes. Another thread may be
+/// writing it, so the load is atomic. It is relaxed, so a count says nothing about what the writing thread has done
+/// to other memory.
 inline uint64_t relaxedLoad(const uint64_t *word) {
     return __atomic_load_n(word, __ATOMIC_RELAXED);
 }
@@ -97,7 +98,7 @@ void CountSource::poll(int64_t, std::vector<HotVerdict> &over) {
             over.push_back({u, n});
             verdicts_.fetch_add(1, std::memory_order_relaxed);
         } else if (low && n >= lowBarCalls_) {
-            // Below the full bar: a class-B verdict (JitRunProfile).
+            // Marked before the unit is reported, so that whoever is told of the verdict finds the mark.
             lowBar_[u].fetch_or(2, std::memory_order_release);
             lowBarVerdicts_.fetch_add(1, std::memory_order_relaxed);
             over.push_back({u, n});
@@ -114,8 +115,7 @@ uint64_t CountSource::score(uint32_t unit) const {
 }
 
 void CountSource::describe(HotLog &log) {
-    // The sampler's pairs, all zero, so one reader takes either file; then
-    // this source's own.
+    // The names up to `tier1_s`, and the two columns, repeat those in `HotSampler::describe`.
     log.pairs = {
         {"period_ns", "0"},        {"samples", "0"},         {"weight", "0"},
         {"dropped", "0"},          {"stray", "0"},           {"overlaps", "0"},
@@ -166,8 +166,7 @@ EitherSource::EitherSource(std::unique_ptr<HotSource> sample, std::unique_ptr<Co
 }
 
 bool EitherSource::start(std::string &why) {
-    // Counting needs nothing from the system; were it ever to refuse, nothing
-    // is left armed.
+    // The count source goes first, so that nothing is left sampling if it should fail.
     if (!count_->start(why))
         return false;
     std::string sampleWhy;
@@ -181,8 +180,6 @@ bool EitherSource::start(std::string &why) {
 }
 
 void EitherSource::stop() {
-    // The timer first, as under the sampler alone; then the count source
-    // marks the next poll as the last.
     sample_->stop();
     sampling_.store(false, std::memory_order_release);
     count_->stop();
@@ -193,7 +190,6 @@ void EitherSource::take(By source, std::vector<HotVerdict> &over) {
         if (v.unit >= units_)
             continue;
         uint8_t none = (uint8_t)By::None;
-        // The first source to name a unit gives its verdict.
         if (!by_[v.unit].compare_exchange_strong(none, (uint8_t)source, std::memory_order_relaxed))
             continue;
         (source == By::Sample ? bySample_ : byCount_).fetch_add(1, std::memory_order_relaxed);
@@ -203,8 +199,8 @@ void EitherSource::take(By source, std::vector<HotVerdict> &over) {
 }
 
 void EitherSource::poll(int64_t nowNs, std::vector<HotVerdict> &over) {
-    // A sampling source that never started reports nothing (its `poll`
-    // returns at once); one that was stopped still hands over its ring.
+    // The sampling source is polled even when it is not running: after a stop it may still hold samples, and a
+    // `HotSampler` that never started reports nothing.
     scratch_.clear();
     sample_->poll(nowNs, scratch_);
     take(By::Sample, over);
@@ -231,8 +227,7 @@ void EitherSource::describe(HotLog &log) {
     HotLog s, c;
     sample_->describe(s);
     count_->describe(c);
-    // The sampling source's pairs, then the count source's own (those it adds
-    // to the sampler's names), then this source's.
+    // Of the count source's pairs, those with a name the sampling source has too are only its zeros.
     log.pairs = s.pairs;
     for (const auto &pair : c.pairs) {
         bool known = false;
@@ -248,7 +243,6 @@ void EitherSource::describe(HotLog &log) {
     log.columns = s.columns;
     log.tailColumns = c.tailColumns;
     log.tailColumns.push_back("by");
-    // One row per unit either source has a measure for, in unit order.
     std::map<uint32_t, HotLog::Row> rows;
     for (HotLog::Row &r : s.rows) {
         HotLog::Row &row = rows[r.unit];
@@ -260,7 +254,7 @@ void EitherSource::describe(HotLog &log) {
         HotLog::Row &row = rows[r.unit];
         if (row.cells.empty()) {
             row.unit = r.unit;
-            row.cells = r.cells;   // the count source's zero sample cells
+            row.cells = r.cells;   // Zeros, one for each of the sampler's columns.
         }
         row.tail = std::move(r.tail);
     }

@@ -1,16 +1,32 @@
-/**
- * Tests for the type descriptors and their registration (runtime TypeDesc.hpp, `eco_register_type_descs`,
- * HEAP_109).
- *
- * The descriptors are built by hand, as the native lowering of `eco.type_desc` lays them out, for every kind:
- * primitives, a list, a recursive custom type, two mutually recursive ones, a Nullable, a Tagged union with a
- * bare constructor, a record whose heap order differs from its name order, a function, a tuple, a type
- * variable, an erased Wrapper and a custom type with a type argument; one type also has a second copy (as two
- * JIT objects or units would each carry one). The registered graph must equal, array by array, the graph the
- * existing table form gives for the same types in key order (TypeGraphFixture.hpp builds it as the compiler's
- * `eco.type_table` lowering does), every copy of a key must get the same id, and two copies of one key with
- * different shapes must be fatal.
- */
+// Generated code can refer to a type by a type descriptor (`TypeDesc.hpp`), and `registerTypeDescs` numbers the
+// descriptors at startup and builds the type graph that the printers and other readers use. A mistake there could make
+// a program print its values with the wrong names or read them as the wrong type. Two of the tests here compare the
+// graph that registration builds with one written out by hand.
+//
+// `Program` holds 16 descriptors of 15 types, with at least one type of each `EcoTypeKind`. Among them are a type that
+// refers to itself, two that refer to each other, a Tagged type with a bare constructor, a record whose slot order
+// differs from its name order, and an opaque type with a type argument. Registration accepts several copies of a type's
+// descriptor, and Int has two. The descriptors are C++ objects filled in by the test, not output of the compiler.
+// `Program` also builds the expected graph, of the same types in key order, with `FixtureGraph`.
+//
+// What the tests establish:
+//
+//   - `test_descs_build_the_table_graph`: for roots in no particular order, the graph equals the expected one, and each
+//     of the 16 descriptors, both copies of Int included, gets the rank of its key as its id. `appendTypeName` gives
+//     the expected text for five of the types, and `isOpaque` the expected answer for two. Registering the same array
+//     again returns the same graph, and `eco_register_type_descs` leaves that graph registered.
+//   - `test_sorted_roots_fast_path`: roots in key order that include every type they refer to give the expected graph,
+//     and so do sorted roots that refer to two descriptors outside the list.
+//   - `test_descs_without_metadata`: two descriptors without `kDescHasMeta` give a graph with no metadata and no
+//     strings.
+//   - `test_shape_mismatch_is_fatal`: two shape hashes under one key, and a layout version other than the current one,
+//     each abort the process with a message. This test is not built on Windows.
+//
+// Among what is not tested: descriptors and tables that the compiler's lowerings emit, which of the two ways of
+// numbering registration used, null roots, the other faults that registration reports, and calls from several threads.
+//
+// The registered graph is one per process. The tests that register a graph in this process put the earlier one back at
+// their end, but not if an assertion fails first.
 
 #include "TypeDescTest.hpp"
 #include "../../runtime/src/allocator/TypeDesc.hpp"
@@ -39,9 +55,14 @@ using fixture::FixtureGraph;
 
 namespace {
 
+/// The names that the compiler gives to a constructor's first three fields. No constructor here has more.
 const char* const kFieldNames[] = {"field0", "field1", "field2"};
 
-// Stable storage for hand-built descriptors and the arrays they point to.
+/// The storage of hand-built descriptors and of the arrays they point to.
+///
+/// Every pointer that its functions return stays valid for as long as the store exists, whatever is added later. A
+/// `DescStore` must not be copied, because the descriptors in the copy would still point into the original. Names are
+/// not copied into the store, so they must outlive it, and any graph built from its descriptors.
 struct DescStore {
     std::deque<EcoTypeDesc> descs;
     std::deque<std::vector<EcoFieldDesc>> fieldArrays;
@@ -50,7 +71,8 @@ struct DescStore {
     std::deque<std::vector<uint32_t>> u32Arrays;
     std::deque<std::array<const char*, 2>> namePairs;
 
-    // A descriptor of `kind` with key (`a`, 1) and shape `a * 1000`, with metadata and nothing else set.
+    /// Adds an unregistered descriptor of `kind` with the key (`a`, 1), the shape hash `a * 1000` and the flag
+    /// `kDescHasMeta`, and returns it. The members that depend on the kind are left zero, for the caller to fill in.
     EcoTypeDesc* make(EcoTypeKind kind, uint64_t a) {
         EcoTypeDesc d{};
         d.runtime_id = kTypeDescUnregistered;
@@ -63,22 +85,27 @@ struct DescStore {
         descs.push_back(d);
         return &descs.back();
     }
+    /// Adds a descriptor of the primitive type `k` with the key (`a`, 1), and returns it.
     EcoTypeDesc* prim(uint64_t a, EcoPrimKind k) {
         EcoTypeDesc* d = make(EcoTypeKind::Primitive, a);
         d->n = static_cast<uint32_t>(k);
         return d;
     }
+    /// Stores `v`, which must not be empty, and returns a pointer to its first element.
     const EcoFieldDesc* fields(std::vector<EcoFieldDesc> v) {
         fieldArrays.push_back(std::move(v));
         return fieldArrays.back().data();
     }
-    // A constructor whose fields are named field0, field1, ... as the compiler names them.
+    /// Builds a constructor whose fields have the types `types`, at most three, and the names in `kFieldNames`. `bare`
+    /// marks it as a bare constructor, which only a Tagged type may have.
     EcoCtorDesc ctor(uint32_t tag, const char* name, const std::vector<const EcoTypeDesc*>& types, bool bare = false) {
         std::vector<EcoFieldDesc> fs;
         for (size_t i = 0; i < types.size(); ++i) fs.push_back(EcoFieldDesc{kFieldNames[i], types[i]});
         return EcoCtorDesc{tag, static_cast<uint32_t>(types.size()) | (bare ? 0x80000000u : 0u), name,
                            types.empty() ? nullptr : fields(std::move(fs))};
     }
+    /// Gives `d`, a descriptor of a Custom, Wrapper or Tagged type, the type name `name`, the constructors `cs` and the
+    /// type arguments `args`.
     void setCtors(EcoTypeDesc* d, const char* name, std::vector<EcoCtorDesc> cs,
                   std::vector<const EcoTypeDesc*> args = {}) {
         d->name = name;
@@ -88,32 +115,40 @@ struct DescStore {
         d->n_items = static_cast<uint32_t>(args.size());
         if (!args.empty()) d->items = ptrs(std::move(args));
     }
+    /// Stores `v`, which must not be empty, and returns a pointer to its first element.
     const EcoTypeDesc* const* ptrs(std::vector<const EcoTypeDesc*> v) {
         ptrArrays.push_back(std::move(v));
         return ptrArrays.back().data();
     }
+    /// Stores `v`, which must not be empty, and returns a pointer to its first element.
     const uint32_t* u32s(std::vector<uint32_t> v) {
         u32Arrays.push_back(std::move(v));
         return u32Arrays.back().data();
     }
+    /// Stores the pair `a`, `b` and returns a pointer to its first element, for the names of a Nullable type.
     const char* const* names(const char* a, const char* b) {
         namePairs.push_back({a, b});
         return namePairs.back().data();
     }
 };
 
-// The descriptors of the test program, and the same types built the table way.
+/// The 15 types that two of the tests register: their descriptors, and the graph that registration should build.
+/// `roots`, `tInt`, `tIntCopy` and `tTree` point into `s`, and `table` into `fx`, so a `Program` must not be copied or
+/// moved.
 struct Program {
     DescStore s;
+    /// Twelve of the descriptors, in no particular order. Both copies of Int, Float and Rose are missing, and are
+    /// reached only through the types that refer to them.
     std::vector<const EcoTypeDesc*> roots;
     EcoTypeDesc* tInt = nullptr;
-    EcoTypeDesc* tIntCopy = nullptr;  // a second copy of Int, reached only as List Int's element
+    EcoTypeDesc* tIntCopy = nullptr;  ///< A second copy of Int, which only `List Int` refers to.
     EcoTypeDesc* tTree = nullptr;
     FixtureGraph fx;
-    const EcoTypeGraph* table = nullptr;
+    const EcoTypeGraph* table = nullptr;  ///< The expected graph. It belongs to `fx`.
 
+    /// Builds the descriptors and the expected graph. It registers neither.
     Program() {
-        // Keys (a, 1): the key order is the fixture's id order below.
+        // The type with the key (a, 1) must be the one that `fx` gives the id a - 1 below.
         tInt = s.prim(1, EcoPrimKind::Int);
         EcoTypeDesc* tFloat = s.prim(2, EcoPrimKind::Float);
         EcoTypeDesc* tString = s.prim(3, EcoPrimKind::String);
@@ -126,14 +161,14 @@ struct Program {
         EcoTypeDesc* tRose = s.make(EcoTypeKind::Custom, 7);    // Rose = Rose Int Forest
         s.setCtors(tForest, "Main.Forest", {s.ctor(0, "Nil", {}), s.ctor(1, "Cons", {tRose, tForest})});
         s.setCtors(tRose, "Main.Rose", {s.ctor(0, "Rose", {tInt, tForest})});
-        EcoTypeDesc* tNullable = s.make(EcoTypeKind::Nullable, 8);  // a Maybe Int made nullable, spare word 3
+        EcoTypeDesc* tNullable = s.make(EcoTypeKind::Nullable, 8);  // like Maybe Int; the null word is spare word 3
         tNullable->a = tInt;
         tNullable->b = s.names("Nothing", "Just");
         tNullable->n = 3u << 1;
         EcoTypeDesc* tShape = s.make(EcoTypeKind::Tagged, 9);  // Shape = Circle Float (bare) | Square Float Float
         s.setCtors(tShape, "Main.Shape",
                    {s.ctor(0, "Circle", {tFloat}, /*bare=*/true), s.ctor(1, "Square", {tFloat, tFloat})});
-        EcoTypeDesc* tRecord = s.make(EcoTypeKind::Record, 10);  // { a : String, x : Float }, heap order x, a
+        EcoTypeDesc* tRecord = s.make(EcoTypeKind::Record, 10);  // { a : String, x : Float }, slot order x, a
         tRecord->n = 2;
         tRecord->a = s.fields({{"x", tFloat}, {"a", tString}});
         tRecord->n_items = 2;
@@ -152,10 +187,9 @@ struct Program {
         EcoTypeDesc* tBox = s.make(EcoTypeKind::Custom, 15);  // Box Int, opaque
         tBox->flags |= kTypeOpaque;
         s.setCtors(tBox, "Main.Box", {s.ctor(0, "Box", {tInt})}, {tInt});
-        // Roots in no particular order, some reached only as children (Rose, Float, the Int copy).
         roots = {tBox, tFn, tTree, tShape, tList, tRecord, tForest, tNullable, tTuple, tVar, tId, tString};
 
-        // The same types, the table way, in key order.
+        // The same types in key order. `FixtureGraph` numbers types as they are added or reserved.
         uint32_t i = fx.prim(EcoPrimKind::Int);
         uint32_t f = fx.prim(EcoPrimKind::Float);
         uint32_t str = fx.prim(EcoPrimKind::String);
@@ -179,14 +213,16 @@ struct Program {
     }
 };
 
+/// Returns whether two arrays, of `na` and `nb` elements, have equal lengths and equal bytes. `T` must have no padding,
+/// whose bytes would be compared too. A pointer may be null if its array is empty.
 template <class T>
 bool sameArray(const T* a, uint32_t na, const T* b, uint32_t nb) {
     if (na != nb) return false;
     return na == 0 || std::memcmp(a, b, sizeof(T) * na) == 0;
 }
 
-// Whether two entries are equal in their id, kind and the part of `data` their kind uses (an aggregate `{}` leaves
-// the rest of the union indeterminate in the fixture).
+/// Returns whether two entries have the same id, the same kind, and the same values in the members of `data` that the
+/// kind uses. The bytes of `data` that the kind does not use are ignored, because `FixtureGraph` need not clear them.
 bool sameType(const EcoTypeInfo& a, const EcoTypeInfo& b) {
     if (a.type_id != b.type_id || a.kind != b.kind) return false;
     const auto& x = a.data;
@@ -212,8 +248,9 @@ bool sameType(const EcoTypeInfo& a, const EcoTypeInfo& b) {
     return false;
 }
 
-// Whether `a` and `b` hold the same types, fields, constructors, argument ids, strings (by content) and
-// metadata, array by array and in order. Names the first array that differs on stderr.
+/// Returns whether `a` and `b` have equal entries, in the same order, in each of their seven arrays. Strings are
+/// compared by their text, and types as `sameType` compares them. If the graphs differ, it writes the name of the first
+/// array or count found to differ to `stderr`.
 bool sameGraph(const EcoTypeGraph& a, const EcoTypeGraph& b) {
     auto differs = [](const char* what) {
         std::fprintf(stderr, "    type graphs differ in %s\n", what);
@@ -235,12 +272,15 @@ bool sameGraph(const EcoTypeGraph& a, const EcoTypeGraph& b) {
     return true;
 }
 
+/// Returns the name of type `id` of the registered graph, as `tg::appendTypeName` writes it.
 std::string nameOf(uint32_t id) {
     std::string out;
     tg::appendTypeName(id, out);
     return out;
 }
 
+/// Checks the graph, the ids and some of the names that come from registering `Program::roots`, and that registering
+/// the same array twice more keeps the graph.
 void test_descs_build_the_table_graph() {
     const EcoTypeGraph* prev = tg::graph();
     Program p;
@@ -249,12 +289,11 @@ void test_descs_build_the_table_graph() {
     TEST_ASSERT(g->type_count == 15);
     TEST_ASSERT(sameGraph(*g, *p.table));
 
-    // Ids are ranks in key order; both copies of Int got Int's id.
+    // The keys are (1, 1) to (15, 1), so the rank of a key is `key_a - 1`. The loop includes the second copy of Int.
     TEST_ASSERT(p.tInt->runtime_id == 0 && p.tIntCopy->runtime_id == 0);
     TEST_ASSERT(p.tTree->runtime_id == 4);
     for (const EcoTypeDesc& d : p.s.descs) TEST_ASSERT(d.runtime_id == d.key_a - 1);
 
-    // The readers see the types.
     TEST_ASSERT(nameOf(3) == "List Int");
     TEST_ASSERT(nameOf(4) == "Main.Tree");
     TEST_ASSERT(nameOf(9) == "{ a : String, x : Float }");
@@ -262,7 +301,6 @@ void test_descs_build_the_table_graph() {
     TEST_ASSERT(nameOf(14) == "Main.Box Int");
     TEST_ASSERT(tg::isOpaque(14) && !tg::isOpaque(4));
 
-    // Registering the same roots again changes nothing; the C entry point is the same function.
     TEST_ASSERT(tg::registerTypeDescs(p.roots.data(), static_cast<uint32_t>(p.roots.size())) == g);
     eco_register_type_descs(reinterpret_cast<const void* const*>(p.roots.data()),
                             static_cast<uint32_t>(p.roots.size()));
@@ -270,13 +308,18 @@ void test_descs_build_the_table_graph() {
     tg::setGraph(prev);
 }
 
+/// Checks the graph for two lists of roots in ascending key order, and also every id for the first list, and the ids of
+/// Tree and of the copy of Int for the second.
+///
+/// The first holds each type once and refers to nothing outside itself, which is the form in which the native lowering
+/// passes its descriptors. Registration can number such a list by position. The second lacks Float, and its `List Int`
+/// refers to a copy of Int that is not in the list, so registration has to find both through the types that refer to
+/// them. The test sees only the results, not which way of numbering was used.
 void test_sorted_roots_fast_path() {
-    // Roots as compiled code passes them (CGEN_115): every type once, in ascending key order, closed over
-    // children. Registration numbers them by position (its fast path) and gives the same graph.
     const EcoTypeGraph* prev = tg::graph();
     Program p;
     for (EcoTypeDesc& d : p.s.descs)
-        if (d.kind == static_cast<uint8_t>(EcoTypeKind::List)) d.a = p.tInt;  // no second copy of Int
+        if (d.kind == static_cast<uint8_t>(EcoTypeKind::List)) d.a = p.tInt;  // instead of the copy
     std::vector<const EcoTypeDesc*> sorted;
     for (const EcoTypeDesc& d : p.s.descs)
         if (&d != p.tIntCopy) sorted.push_back(&d);
@@ -288,8 +331,7 @@ void test_sorted_roots_fast_path() {
     TEST_ASSERT(sameGraph(*g, *p.table));
     for (uint32_t i = 0; i < sorted.size(); ++i) TEST_ASSERT(sorted[i]->runtime_id == i);
 
-    // Sorted but not closed (Float only a child), or sorted with a child that is a second copy of a root's
-    // key: the general path, the same graph, and the copy gets its key's id.
+    // `key_a` 2 is Float.
     Program q;
     std::vector<const EcoTypeDesc*> open;
     for (const EcoTypeDesc& d : q.s.descs)
@@ -302,9 +344,9 @@ void test_sorted_roots_fast_path() {
     tg::setGraph(prev);
 }
 
+/// Checks that `List Int` and Int, both described without `kDescHasMeta`, give a graph of two types, the second
+/// a list of the first, with no metadata array and no strings.
 void test_descs_without_metadata() {
-    // Hand-written descriptors without kDescHasMeta give a graph without a metadata array, as a table
-    // without type_meta does.
     const EcoTypeGraph* prev = tg::graph();
     DescStore s;
     EcoTypeDesc* i = s.prim(1, EcoPrimKind::Int);
@@ -320,8 +362,12 @@ void test_descs_without_metadata() {
 }
 
 #if !defined(_WIN32)
-// Runs `f` in a forked child (no core dump) with stderr captured; returns the wait status. A copy of the
-// helper in StackMapTest.cpp.
+/// Runs `f` in a forked child process, appends what the child writes to `stderr` to `err`, and returns the child's
+/// status as `waitpid` gives it, or -1 if no pipe could be made. A failed `fork` is not detected.
+///
+/// The child writes no core file, and exits with 0 if `f` returns. `f` must not throw, because the exception would
+/// leave this function in the child, which would go on as a second test run. `StackMapTest.cpp` has a copy of this
+/// function.
 template <class F>
 int runDeathChild(F f, std::string& err) {
     int fds[2];
@@ -346,10 +392,13 @@ int runDeathChild(F f, std::string& err) {
     return st;
 }
 
+/// Checks that registration ends in `SIGABRT`, with the expected text on `stderr`, in two cases: two descriptors with
+/// one key and different shape hashes, where the text includes the descriptor's symbol name, and a descriptor whose
+/// layout version is 2.
 void test_shape_mismatch_is_fatal() {
     DescStore s;
     EcoTypeDesc* a = s.prim(1, EcoPrimKind::Int);
-    EcoTypeDesc* b = s.prim(1, EcoPrimKind::Float);  // the same key, another type
+    EcoTypeDesc* b = s.prim(1, EcoPrimKind::Float);  // the key of `a`, but another type
     b->shape_hash = 4242;
     const EcoTypeDesc* roots[] = {a, b};
     std::string err;
@@ -358,7 +407,6 @@ void test_shape_mismatch_is_fatal() {
     TEST_ASSERT(err.find("type descriptor ODR clash") != std::string::npos);
     TEST_ASSERT(err.find("__eco_type_0000000000001_0000000000001") != std::string::npos);
 
-    // A descriptor of another layout version is fatal too.
     EcoTypeDesc* v = s.prim(2, EcoPrimKind::Int);
     v->version = 2;
     const EcoTypeDesc* roots2[] = {v};

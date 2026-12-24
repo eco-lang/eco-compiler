@@ -20,9 +20,9 @@
 #include <cstring>
 
 namespace {
-// Whether the `ECO_OLDGEN_DEBUG` environment variable was set at start-up, which turns on extra
-// checks in the sweep. It is read once, during static initialisation, so a test of it is a plain
-// load rather than the guarded load of a function-local static.
+/// Whether the `ECO_OLDGEN_DEBUG` environment variable was set at start-up, which turns on extra
+/// checks in the sweep. It is read once, during static initialisation, so a test of it is a plain
+/// load rather than the guarded load of a function-local static.
 const bool g_oldgen_debug = std::getenv("ECO_OLDGEN_DEBUG") != nullptr;
 }
 #include <functional>
@@ -34,21 +34,21 @@ namespace Elm {
 // Global heap base (defined in Allocator.cpp).
 extern char* g_heap_base;
 
-// The M6 trace switch, defined in GCHelperPool.cpp. In a trace build, the M6 probe in this file
-// fires only while it is set.
+/// The M6 trace switch, defined in GCHelperPool.cpp. In a trace build, the M6 probe in this file
+/// fires only while it is set.
 ECO_TLA_TRACE_ONLY(namespace gc { extern bool tla_m6; })
 
-// Trace hooks for the TLA+ model M4, which models promotion into bitmap blocks. They compile to
-// nothing unless ECO_TLA_TRACE is set, and in a trace build they log only while an M4 harness sets
-// `tla_m4`, so traces taken for the other models are unchanged. `tla_m4_tick` orders the events
-// logged under `promo_mu_` and is written only under it. `tla_m4_flip` is the block id of the
-// calling thread's last empty-block flip, or -1.
+/// Trace hooks for the TLA+ model M4, which models promotion into bitmap blocks. They compile to
+/// nothing unless ECO_TLA_TRACE is set, and in a trace build they log only while an M4 harness sets
+/// `tla_m4`, so traces taken for the other models are unchanged. `tla_m4_tick` orders the events
+/// logged under `promo_mu_` and is written only under it. `tla_m4_flip` is the block id of the
+/// calling thread's last empty-block flip, or -1.
 ECO_TLA_TRACE_ONLY(bool tla_m4 = false; int64_t tla_m4_tick = 0; thread_local int64_t tla_m4_flip = -1;)
-// Logs a trace event, as `ECO_TLA_TRACE` does, while `tla_m4` is set.
+/// Logs a trace event, as `ECO_TLA_TRACE` does, while `tla_m4` is set.
 #define ECO_M4_TRACE(...) ECO_TLA_TRACE_ONLY(if (::Elm::tla_m4)) ECO_TLA_TRACE(__VA_ARGS__)
-// The two halves of the name the M4 trace gives a cell `p` of this old generation: its block id and
-// the index of its first mark bit in that block. Both expand to member calls, so they can be used
-// only inside `OldGenSpace` member functions.
+/// The two halves of the name the M4 trace gives a cell `p` of this old generation: its block id and
+/// the index of its first mark bit in that block. Both expand to member calls, so they can be used
+/// only inside `OldGenSpace` member functions.
 #define ECO_M4_BLK(p) blockIdFor(p).v
 #define ECO_M4_BIT(p) static_cast<int64_t>((reinterpret_cast<const char*>(p) - \
                           blocks_.info(blockIdFor(p)).start) / MARK_ALIGNMENT)
@@ -65,21 +65,19 @@ inline void pushSpanOnFreeLists(FreeCell** free_lists, char* span_start,
 #if ECO_HEAP_VALIDATE
 // Validating builds record which call site put each cell on a free list, so that a cell pushed
 // twice can be reported with both sites. Each site names itself with a string literal. Both
-// variables are thread_local (HEAP_053): they describe what the calling thread is pushing.
+// variables are thread_local, since they describe what the calling thread is pushing.
 
-// The name of the call site now pushing onto the free lists; "unknown" outside a
-// `PushOriginScope`.
+/// The name of the call site now pushing onto the free lists; "unknown" outside a
+/// `PushOriginScope`.
 thread_local const char* g_push_origin = "unknown";
-// The site that first pushed each cell, as recorded on this thread.
+/// The site of each cell's latest push recorded by this thread, since it last began a sweep.
 thread_local std::unordered_map<void*, const char*> g_first_push_origin;
 
-/**
- * Names the call site, as `g_push_origin`, for the lifetime of the scope, and restores the previous
- * name when it ends. The name must be a string that outlives the scope, such as a literal.
- */
+/// Names the call site, as `g_push_origin`, for the lifetime of the scope, and restores the previous
+/// name when it ends. The name must be a string that outlives the scope, such as a literal.
 struct PushOriginScope {
-    const char* prev;   // The name to restore.
-    // Makes `name` the current site.
+    const char* prev;   ///< The name to restore; a string that outlives the scope.
+    /// Makes `name` the current site.
     explicit PushOriginScope(const char* name) : prev(g_push_origin) {
         g_push_origin = name;
     }
@@ -93,28 +91,28 @@ struct PushOriginScope {
 // neither, so callers check the size first.
 // ====================================================================
 
-// Returns whether free cell `cell` has the `FreeCellMid` layout, which its size decides.
+/// Returns whether free cell `cell` has the `FreeCellMid` layout, which its size decides.
 inline bool isTierM(const FreeCell* cell) {
     return cell->header.size >= MIN_TIER_M_SIZE;
 }
-// Returns whether a free cell of `bytes` bytes has the `FreeCellMid` layout.
+/// Returns whether a free cell of `bytes` bytes has the `FreeCellMid` layout.
 inline bool isTierMSize(size_t bytes) { return bytes >= MIN_TIER_M_SIZE; }
 
-// Returns `c` as a `FreeCellMid`. `c` must have that layout.
+/// Returns `c` as a `FreeCellMid`. `c` must have that layout.
 inline FreeCellMid* asTierM(FreeCell* c) {
     return reinterpret_cast<FreeCellMid*>(c);
 }
 
-// Returns the free cell at `off` 8-byte units from `blk.start`, or null when `off` is
-// `FREE_CELLS_EMPTY`.
+/// Returns the free cell at `off` 8-byte units from `blk.start`, or null when `off` is
+/// `FREE_CELLS_EMPTY`.
 inline FreeCell* resolveOff(const BlockInfo& blk, uint16_t off) {
     return (off == FREE_CELLS_EMPTY)
         ? nullptr
         : reinterpret_cast<FreeCell*>(blk.start + size_t(off) * 8);
 }
 
-// Returns `c`'s offset from `blk.start` in 8-byte units, or `FREE_CELLS_EMPTY` when `c` is null.
-// A non-null `c` must lie in `blk`.
+/// Returns `c`'s offset from `blk.start` in 8-byte units, or `FREE_CELLS_EMPTY` when `c` is null.
+/// A non-null `c` must lie in `blk`.
 inline uint16_t encodeOff(const BlockInfo& blk, const FreeCell* c) {
     if (c == nullptr) return FREE_CELLS_EMPTY;
     const size_t bytes =
@@ -122,7 +120,7 @@ inline uint16_t encodeOff(const BlockInfo& blk, const FreeCell* c) {
     return static_cast<uint16_t>(bytes / 8);
 }
 
-// Links the `FreeCellMid` cell `c` at the head of the list of `blk`'s free cells.
+/// Links the `FreeCellMid` cell `c` at the head of the list of `blk`'s free cells.
 inline void blockThreadPushHead(BlockInfo& blk, FreeCell* c) {
     FreeCellMid* m = asTierM(c);
     const uint16_t old_head = blk.free_cells_in_block;
@@ -134,8 +132,8 @@ inline void blockThreadPushHead(BlockInfo& blk, FreeCell* c) {
     blk.free_cells_in_block = encodeOff(blk, c);
 }
 
-// Unlinks the `FreeCellMid` cell `c` from the list of `blk`'s free cells, in constant time. `c`'s
-// own links are left as they were.
+/// Unlinks the `FreeCellMid` cell `c` from the list of `blk`'s free cells, in constant time. `c`'s
+/// own links are left as they were.
 inline void blockThreadUnlink(BlockInfo& blk, FreeCell* c) {
     FreeCellMid* m = asTierM(c);
     if (m->prev_in_block == FREE_CELLS_EMPTY) {
@@ -150,9 +148,9 @@ inline void blockThreadUnlink(BlockInfo& blk, FreeCell* c) {
     }
 }
 
-// Unlinks the `FreeCellMid` cell `c` from the class list `free_lists[cls]`, in constant time
-// through its predecessor link. `c` must be on that list. The list of its block's free cells is
-// left alone.
+/// Unlinks the `FreeCellMid` cell `c` from the class list `free_lists[cls]`, in constant time
+/// through its predecessor link. `c` must be on that list. The list of its block's free cells is
+/// left alone.
 inline void classListUnlinkTierM(FreeCell** free_lists, FreeCell* c,
                                  size_t cls) {
     FreeCellMid* m = asTierM(c);
@@ -176,15 +174,14 @@ void* readBarrier(HPointer& ptr) {
     return hpToAddr(ptr);
 }
 
-// A `size_t` block index that means no block. Nothing in this file uses it.
+/// A `size_t` block index that means no block. Nothing in this file uses it.
 static constexpr size_t NO_BLOCK = std::numeric_limits<size_t>::max();
 
-// Returns how far a walk over `block` moves past an object of `obj_size` bytes: the class's cell
-// size in a uniform block, and `obj_size` in any other.
-//
-// An object in a uniform block owns its whole cell, including any slack after its own size, and a
-// walk that stepped by the object's size could land inside the cell and read a free-list link as
-// a header.
+/// Returns how far a walk over `block` moves past an object of `obj_size` bytes: the class's cell
+/// size in a uniform block, and `obj_size` in any other.
+///
+/// An object in a uniform block owns its whole cell, including any slack after its own size, so the
+/// walk moves past the whole cell and the slack is never taken for a separate free cell.
 static inline size_t walkStepFor(const BlockInfo& block, size_t obj_size) {
     if (block.size_class < NUM_SIZE_CLASSES) {
         return OldGenSpaceTestAccess::classToSize(block.size_class);
@@ -221,7 +218,7 @@ OldGenSpace::~OldGenSpace() {
     // it: stop the gang first.
     if (bg_) bg_->stopAndJoin();
     bg_.reset();
-    // HEAP_048: the blocks' memory is the Allocator's; only the metadata reservations are released.
+    // The blocks' memory is the Allocator's; only the metadata reservations are released.
     unassigned_blocks_.clear();
     blocks_.releaseStorage();
     mark_.release();
@@ -250,11 +247,11 @@ void OldGenSpace::reserveMetadata() {
     index_base_ = allocator_->getHeapBase();
     mark_threads_ = resolveMarkThreads(*config_);
     minor_threads_ = resolveMinorThreads(*config_);
-    // HEAP_065: the background marker slots follow the foreground ones.
+    // The background marker slots follow the foreground ones.
     conc_threads_ = resolveConcMarkThreads(*config_, mark_threads_);
     mark_slots_ = mark_threads_ + conc_threads_;
     ensureMarkers();
-    // HEAP_051, HEAP_064: one live-byte accumulator per marker slot.
+    // One live-byte accumulator per marker slot.
     bool live_ok = true;
     for (unsigned i = 0; i < mark_slots_; ++i) {
         live_ok = live_ok && markers_[i]->live.reserve(g.max_blocks);
@@ -279,10 +276,10 @@ void OldGenSpace::reserveMetadata() {
 #endif
 }
 
-// Returns the number of size classes in use for `large_object_threshold`: every small class, and
-// the medium classes, powers of two from `MEDIUM_CLASS_BASE`, whose cell size does not exceed the
-// threshold. A request above the largest class in use, but below a page, is cut from a larger free
-// cell or a page instead.
+/// Returns the number of size classes in use for `large_object_threshold`: every small class, and
+/// the medium classes, powers of two from `MEDIUM_CLASS_BASE`, whose cell size does not exceed the
+/// threshold. A request above the largest class in use, but below a page, is served from a
+/// free cell at least as large, or from a page, instead.
 static size_t computeNumSizeClasses(size_t large_object_threshold) {
     size_t count = NUM_SMALL_CLASSES;
     size_t cell = MEDIUM_CLASS_BASE;
@@ -449,23 +446,25 @@ void OldGenSpace::reset(const HeapConfig* new_config) {
 // TLA-REGION(OGS.reset) end
 
 // ---------------------------------------------------------------------------
-// Header initialization helper.
+// Object headers.
 // ---------------------------------------------------------------------------
+
 void OldGenSpace::initObjectHeader(void* obj) {
     initObjectHeaderWithSize(obj, 0);
 }
 
-// CR-018 (HEAP_073): `cell_bytes` is counted in every phase, not only mid-cycle. The empty-block
-// flip, the reclaim and the shrink take `live_bytes == 0` to mean the block is dead, so a block
-// refilled after its sweep must not read 0. Between a sweep and the next mark `live_bytes` is an
-// upper bound; the mark zeroes it and counts the cells it reaches. A cell allocated mid-cycle
-// already has its bit set, so the mark does not reach it to count it.
+// `cell_bytes` is counted in every phase, not only during a mark or a sweep. The empty-block flip,
+// the reclaim and the shrink take `live_bytes == 0` to mean the block is dead, so a block refilled
+// after its sweep must not read 0. Between a sweep and the next mark `live_bytes` plus the bytes
+// still pending in cursors and tenure grants is an upper bound on the live bytes; the mark zeroes
+// `live_bytes` and counts the cells it reaches. A cell allocated while a mark runs already has its
+// bit set, so the mark does not reach it to count it.
 // TLA-REGION(OGS.initObjectHeaderWithSize) begin
 void OldGenSpace::initObjectHeaderWithSize(void* obj, size_t cell_bytes) {
     Header* hdr = reinterpret_cast<Header*>(obj);
     std::memset(hdr, 0, sizeof(Header));
-    // The mark bit, not the colour, is what keeps a mid-cycle cell through the sweep; the colour is
-    // written for the checks that read it.
+    // The mark bit, not the colour, keeps a cell allocated during a mark or a sweep through that
+    // sweep; the colour is written for the checks that read it.
     const bool black = marking_active || gc_phase_ != GCPhase::Idle;
     hdr->color = static_cast<u32>(black ? Color::Black : Color::White);
     if (!black && cell_bytes == 0) return;   // Idle large paths: nothing to do
@@ -484,8 +483,8 @@ void OldGenSpace::initObjectHeaderWithSize(void* obj, size_t cell_bytes) {
 #if ECO_HEAP_VALIDATE
         assertCellWasWhite(block_id, obj);   // IM4
 #endif
-        // H1: atomic, because a background marker may be setting other bits of the same byte (in a
-        // mixed block that existed at t0).
+        // Atomic, because a background marker may be setting other bits of the same byte (in a mixed
+        // block that existed at t0).
         if (__builtin_expect(test_plain_allocate_black_, 0))   // negative control
             setMarkBitInBlock(block_id, obj);
         else if (!test_skip_allocate_black_)      // negative-control hook only
@@ -532,12 +531,12 @@ void OldGenSpace::recomputeRegionBounds() {
         if (new_base == nullptr || e.first < new_base) new_base = e.first;
         if (e.second > new_end) new_end = e.second;
     }
-    // CR-009: every region-bound write goes through the setters, which store through relaxed
-    // atomic_ref.
+    // The bounds are written through the setters, which store through a relaxed atomic_ref, because
+    // background markers read them.
     setRegionBase(new_base);
     setRegionEnd(new_end);
-    // HEAP_049: the page index is keyed from index_base_, so new bounds need no rebuild. This
-    // commits more of it only if the end moved past what is committed.
+    // The page index is keyed from index_base_, so new bounds need no rebuild. This commits more of
+    // it only if the end moved past what is committed.
     commitPageIndexThrough(new_end);
 }
 // TLA-REGION(OGS.recomputeRegionBounds) end
@@ -573,24 +572,25 @@ void OldGenSpace::assignPageIndexForBlock(BlockId id) {
     const uint32_t enc = encodeOwner(id);
     for (size_t p = first; p <= last; ++p) {
         PageOwners& slot = page_index_[p];
-        // CR-021: this thread is the only writer, but background markers load the words through
-        // atomic_ref (blockIdFor), so this thread's reads go through one too.
+        // One thread writes at a time, the owner or the promotion worker holding promo_mu_.
+        // Background markers and other workers load the words without a lock through atomic_ref
+        // (blockIdFor), so the reads here go through one too.
         const uint32_t prim = loadOwnerRelaxed(slot.primary);
         const uint32_t sec = loadOwnerRelaxed(slot.secondary);
         if (prim == enc || sec == enc) {
             continue;
         }
-        // H3 (HEAP_049): a release store, so a background marker that loads the owner with acquire
-        // in blockIdFor sees the BlockInfo and mark slot materializeBlock wrote before it.
+        // A release store, so a background marker that loads the owner with acquire in blockIdFor
+        // sees the BlockInfo and mark slot materializeBlock wrote before it.
         if (prim == 0) {
             storeOwner(slot.primary, enc);
         } else if (sec == 0) {
             storeOwner(slot.secondary, enc);
         } else {
 #if ECO_HEAP_VALIDATE
-            // HEAP_049: every block is >= alloc_buffer_size, so a slot can
-            // intersect at most two blocks. A third owner means a stale
-            // entry survived a release (or the size premise broke).
+            // Every block is >= alloc_buffer_size, so a slot can intersect
+            // at most two blocks. A third owner means a stale entry survived
+            // a release, or a block smaller than that.
             std::fprintf(stderr,
                 "[heap-validate] HEAP_049: page slot %zu already has two "
                 "owners (ids %u, %u) when assigning id %u\n",
@@ -621,8 +621,8 @@ void OldGenSpace::clearPageIndexForBlock(BlockId id) {
     const uint32_t enc = encodeOwner(id);
     for (size_t p = first; p <= end; ++p) {
         PageOwners& slot = page_index_[p];
-        // Remove `id`; a remaining secondary owner moves up to primary. CR-021: reads go through
-        // atomic_ref, as in assignPageIndexForBlock.
+        // Remove `id`; a remaining secondary owner moves up to primary. Reads go through atomic_ref,
+        // as in assignPageIndexForBlock.
         const uint32_t prim = loadOwnerRelaxed(slot.primary);
         const uint32_t sec = loadOwnerRelaxed(slot.secondary);
         if (prim == enc) {
@@ -651,7 +651,7 @@ static inline void padCellSlack(void* obj, size_t requested_size,
                                 size_t cell_size);
 
 // ---------------------------------------------------------------------------
-// Bitmap allocation: the class cursors and queues (HEAP_054).
+// Bitmap allocation: the class cursors and queues.
 // ---------------------------------------------------------------------------
 
 // TLA-REGION(OGS.resetAllocCursors) begin
@@ -738,7 +738,7 @@ void OldGenSpace::syncCursorLiveBytes() {
 
 void OldGenSpace::setCursor(size_t cls, BlockId id) {
 #if ECO_HEAP_VALIDATE
-    // IM13 (H1b): during a cycle the cursor takes only blocks made after t0, which background
+    // IM13: during a cycle the cursor takes only blocks made after t0, which background
     // markers never write; that is what lets finalizeBitmapCell set its bit with a plain store.
     if (isT0Block(id)) {
         std::fprintf(stderr, "[heap-validate] IM13: the uniform cursor took t0 block %u "
@@ -807,9 +807,8 @@ void* OldGenSpace::finalizeBitmapCell(AllocCursor& c, uint32_t k,
     hdr->color = static_cast<u32>(
         (marking_active || gc_phase_ != GCPhase::Idle) ? Color::Black
                                                        : Color::White);
-    // A uniform block's live_bytes is exact (set cells times cell size) in every phase. The bytes
-    // collect in the cursor until flushCursor adds them, so initObjectHeaderWithSize, which would
-    // count the cell as well, is not called.
+    // The bytes collect in the cursor until flushCursor adds them to the block's live_bytes, so
+    // initObjectHeaderWithSize, which would count the cell as well, is not called.
     c.pending_live += cell;
     c.pending_allocs++;
     allocated_bytes += cell;
@@ -821,8 +820,8 @@ void* OldGenSpace::finalizeBitmapCell(AllocCursor& c, uint32_t k,
 
 void* OldGenSpace::cursorAllocate(size_t cls, size_t requested_size) {
     AllocCursor& c = cursor_[cls];
-    // Fast path: the next cell itself is free (always true in a virgin block
-    // and inside a free run) — one multiply, one byte load, one test.
+    // Fast path: the next cell is itself free, as in a virgin block filled in
+    // order. One bit is tested and no bitmap scan is made.
     if (c.next_cell < c.num_cells) {
         const size_t bit = static_cast<size_t>(c.next_cell) * c.stride_bits;
         if (((c.bits[bit >> 3] >> (bit & 7)) & 1u) == 0) {
@@ -856,7 +855,7 @@ AcquireWait OldGenSpace::acquireWaitPolicy() const {
 bool OldGenSpace::ensureBagPageAvailable() {
     // The same acquisition as in allocateFromBagPage, which keeps its own copy.
     if (unassigned_blocks_.empty() && allocator_ != nullptr) {
-        char* base = allocator_->acquireOldGenBlock(config_->alloc_buffer_size, acquireWaitPolicy());   // CR-007
+        char* base = allocator_->acquireOldGenBlock(config_->alloc_buffer_size, acquireWaitPolicy());
         if (base != nullptr) {
             unassigned_blocks_.emplace_back(base, base + config_->alloc_buffer_size);
             if (char* const rb = regionBase(); rb == nullptr || base < rb) setRegionBase(base);
@@ -940,7 +939,7 @@ void* OldGenSpace::allocateFromSizeClassBitmap(size_t cls, size_t requested_size
     if (startVirginBlock(cls)) {
         if (void* r = cursorAllocate(cls, requested_size)) return r;
     }
-    // (7) Growth: a bag page as one cell.
+    // (7) An exact-size cut from a mixed block, or from a new page if one can now be had.
     if (void* r = allocateFromBagPage(requested_size)) return r;
     // (8) Last resort.
     return panicSweepAndRetryAllocation(cls, requested_size);
@@ -976,12 +975,11 @@ void OldGenSpace::freeUniformCell(BlockId id, char* cell) {
 
 // ---------------------------------------------------------------------------
 // Parallel promotion. The *W functions repeat the steps of the class-cursor
-// functions on a worker's cursor. They are separate copies, so the serial
-// functions are left exactly as they are.
+// functions on a worker's cursor, charging the worker's own counts.
 // ---------------------------------------------------------------------------
 
 #if ECO_HEAP_VALIDATE
-// Prints a mark-cycle validation failure, `what` and the address `p`, to stderr and aborts.
+/// Prints a mark-cycle validation failure, `what` and the address `p`, to stderr and aborts.
 [[noreturn]] static void cycleValidateFail(const char* what, const void* p);   // defined below
 #endif
 
@@ -1048,10 +1046,11 @@ void OldGenSpace::setCursorW(AllocCursor& c, size_t cls, BlockId id, PromoWorker
     b.alloc_state = kAllocCurrent;
 }
 
-// Runs outside promo_mu_. Everything it writes is private to this worker or
-// atomic: the header and slack (the cell is this worker's), the mark bit (an
-// atomic fetch_or, since markers may set other bits of the byte), the block's
-// live_bytes (an atomic add) and the worker's charges.
+// May run without promo_mu_ held, although allocatePromotion holds it when a
+// lazy sweep is in progress and has not finished the cell's block. Everything
+// it writes is private to this worker or atomic: the header and slack (the cell is this worker's), the mark
+// bit (an atomic fetch_or, since markers may set other bits of the byte), the
+// block's live_bytes (an atomic add) and the worker's charges.
 // TLA-REGION(OGS.finalizePoppedCellW) begin
 void* OldGenSpace::finalizePoppedCellW(FreeCell* cell, size_t cls, size_t requested_size,
                                        PromoWorker& pw) {
@@ -1059,8 +1058,8 @@ void* OldGenSpace::finalizePoppedCellW(FreeCell* cell, size_t cls, size_t reques
     const size_t cell_size = classToSize(cls);
     Header* hdr = reinterpret_cast<Header*>(result);
     std::memset(hdr, 0, sizeof(Header));
-    // Outside promo_mu_, so a relaxed atomic_ref load, matching the sweep
-    // completion's relaxed atomic_ref store.
+    // promo_mu_ may not be held here, so this is a relaxed atomic_ref load,
+    // matching the sweep completion's relaxed atomic_ref store.
     const bool black = marking_active ||
         std::atomic_ref<GCPhase>(gc_phase_).load(std::memory_order_relaxed) != GCPhase::Idle;
     // The live_bytes add runs in every phase; only the test hook
@@ -1177,8 +1176,8 @@ void* OldGenSpace::cursorAllocateW(AllocCursor& c, size_t requested_size, PromoW
     ECO_M4_TRACE("m4.exh", "cb", c.cell_bytes, "blk", c.block.v,
                  "flush", c.pending_allocs != 0 ? c.pending_live / c.cell_bytes : 0);
     flushCursorW(c, pw);
-    // With one worker the block is retired here; with chunks, the shared
-    // block is retired under the lock by advanceSharedW.
+    // With one worker the block is retired here. With chunks other workers
+    // may still be using it, so it is not.
     if (!promo_ctx_->chunked) blocks_.info(c.block).alloc_state = kAllocNone;
     c = AllocCursor{};
     return nullptr;
@@ -1447,7 +1446,8 @@ void OldGenSpace::beginParallelPromotion(PromoCtx& ctx, unsigned n) {
             ctx.w[0].cur[cls] = cursor_[cls];     // worker 0 adopts the mutator's cursors
         } else if (cursor_[cls].block.valid()) {
             // The mutator's block becomes the shared block, from the chunk of
-            // its next cell (cells below it are allocated or rewound into it).
+            // its next cell (every cell below its next cell is allocated, since
+            // freeing one moves the cursor back to it).
             flushCursor(cls);
             ECO_M4_TRACE("m4.begin", "cb", classToSize(cls), "blk", cursor_[cls].block.v,
                          "u", cursor_[cls].next_cell / kChunkUnitCells,
@@ -1492,7 +1492,8 @@ void OldGenSpace::endParallelPromotion(PromoCtx& ctx) {
 #endif
     }
     // Unused stashed cells go back onto their class free lists. They were
-    // popped but never made objects, and the sweep has already passed them.
+    // popped but never made objects, and no sweep in progress has still to walk
+    // them.
     for (unsigned w = 0; w < ctx.n; ++w) {
         PromoWorker& pw = ctx.w[w];
         for (size_t cls = 0; cls < NUM_SIZE_CLASSES; ++cls) {
@@ -1654,13 +1655,12 @@ void* OldGenSpace::allocatePromotion(PromoWorker& pw, size_t size, bool per_allo
         if (pw.stash_n[cls] != 0) {
             popped = pw.stash[cls][--pw.stash_n[cls]];
 #if ECO_HEAP_VALIDATE
-            // PM8: a stashed cell is finalized outside
-            // promo_mu_, so no gap sweep may still read or clear its block's
-            // mark words: while a sweep is pending its block is fully swept.
-            // (Outside Sweeping blocks may be !fully_swept - a mark resets it,
-            // a block made at Idle starts so - but no sweeper runs, and nothing
-            // sets Sweeping inside a minor.) gc_phase_ is read outside the
-            // lock here, so atomically.
+            // A stashed cell is finalized outside promo_mu_, so no gap sweep
+            // may still read or clear its block's mark words: while a sweep is
+            // pending its block is fully swept. (Outside Sweeping blocks may be
+            // !fully_swept - a mark resets it, a block made at Idle starts so -
+            // but no sweeper runs, and nothing sets Sweeping inside a minor.)
+            // gc_phase_ is read outside the lock here, so atomically.
             {
                 const BlockId sid = contains(popped) ? blockIdFor(popped) : NO_BLOCK_ID;
                 if (sid.valid() &&
@@ -1709,12 +1709,13 @@ void* OldGenSpace::allocatePromotion(PromoWorker& pw, size_t size, bool per_allo
                     result = cursorAllocateW(c, size, pw);
                 }
             }
-            // Rung 2 in a batch with more than one worker: pop up to kStash
-            // cells now, finalize one after unlocking, keep the rest.
-            // A cell of a block the gap sweep has not
-            // finished is finalized BEFORE the unlock and nothing is stashed;
-            // otherwise only the prefix of the list in fully swept blocks is
-            // stashed (the peek), so every stashed cell is safe outside the lock.
+            // Rung 2 in a batch with more than one worker: pop one cell for
+            // this request and up to kStash more for the stash. The one is
+            // finalized after unlocking, unless a lazy sweep is in progress and
+            // has not finished its block: then it is finalized BEFORE the
+            // unlock and nothing is stashed. The peek stops the stash at the
+            // first cell of such a block, so every stashed cell is safe outside
+            // the lock.
             if (result == nullptr && promo_ctx_->n > 1) {
                 popped = tryPopFromFreeList(cls);
                 const bool inlock = popped != nullptr && cellInUnsweptBlock(popped);
@@ -1766,10 +1767,10 @@ bool OldGenSpace::sweepWillReach(BlockId id, const char* addr) const {
 
 // TLA-REGION(OGS.retireDeadLargeBodies) begin
 void OldGenSpace::retireDeadLargeBodies() {
-    // The gap sweep and the cursor never read dead headers, so dead bodies
-    // are retired here, before any cell can be reused; otherwise a later
-    // freeLargeBodyCell would free a reclaimed cell a second time. Bodies in
-    // is_large blocks are handled by classifyBlocksAfterMark.
+    // Drops any entry left for a dead object outside an is_large block, which
+    // would let a later freeLargeBodyCell free a reused cell a second time.
+    // losSweepAtMarkEnd has already freed the unmarked objects in LOS blocks.
+    // Objects in is_large blocks are handled by classifyBlocksAfterMark.
     for (auto it = large_body_index_.begin(); it != large_body_index_.end();) {
         void* body = it->first;
         const BlockId bid = contains(body) ? blockIdFor(body) : NO_BLOCK_ID;
@@ -1800,9 +1801,8 @@ void OldGenSpace::classifyBlocksAfterMark() {
         if (b.is_large) {
             const bool live = testAndClearMarkBitInBlock(id, b.start);
             if (!live) {
-                // A pinned header (a split-header body or a young large
-                // object) or a raw block, which has no header, may have an
-                // index entry, whatever the tag.
+                // A raw block, which has no header, is always looked up in the
+                // index. So is a pinned object, whatever its tag.
                 const bool tracked = (b.los & kLosRaw) != 0 ||
                                      reinterpret_cast<Header*>(b.start)->pin;
                 if (tracked) {
@@ -1843,10 +1843,10 @@ void OldGenSpace::classifyBlocksAfterMark() {
 #endif
         }
     }
-    // Dead young large objects were retired above, on both paths.
+    // The unmarked young large objects have been retired by now.
     recomputeYoungLargeBounds();
 #if ECO_HEAP_VALIDATE
-    // V12: every surviving nursery-owned body is marked.
+    // V12: every index entry left in a block that is not is_large is marked.
     for (const auto& kv : large_body_index_) {
         void* body = kv.first;
         const BlockId bid = contains(body) ? blockIdFor(body) : NO_BLOCK_ID;
@@ -1941,7 +1941,7 @@ BlockId OldGenSpace::blockIdFor(const void* obj) const {
 
 void *OldGenSpace::allocate(size_t size) {
 #if ECO_HEAP_VALIDATE
-    const DecisionScope im16(*this);   // IM16: the allocation ladder decides
+    const DecisionScope im16(*this);   // IM16: the allocation ladder makes decisions
 #endif
     size = (size + 7) & ~7;  // Align to 8 bytes.
 
@@ -1961,7 +1961,7 @@ void *OldGenSpace::allocate(size_t size) {
     }
 #endif
 
-    // CR-027: allocation never drives marking. A mark cycle advances in its own steps, and a
+    // Allocation never drives marking. A mark cycle advances in its own steps, and a
     // stop-the-world mark runs inside its pause.
 
     // Drive lazy sweep work so that free lists fill up before the bag runs out. Without this, all
@@ -2040,14 +2040,14 @@ void *OldGenSpace::allocate(size_t size) {
 // Slack after an object in its cell.
 // ---------------------------------------------------------------------------
 
-// Writes a free-cell header over the slack between the end of an object of `requested_size`
-// bytes, rounded up to 8, at `obj` and the end of its `cell_size`-byte cell, when the slack can
-// hold a header. The header is linked into no free list and has age 0, so a later sweep may merge
-// it.
-//
-// A walk over a mixed block steps by each object's own size, so without the header it would land
-// in the slack and read whatever is there as an object. A walk over a uniform block steps by the
-// cell size and never reads it, but the block may later be demoted to mixed.
+/// Writes a free-cell header over the slack between the end of an object of `requested_size`
+/// bytes, rounded up to 8, at `obj` and the end of its `cell_size`-byte cell, when the slack can
+/// hold a header. The header is linked into no free list and has age 0, so a later sweep may merge
+/// it.
+///
+/// A walk over a mixed block steps by each object's own size, so without the header it would land
+/// in the slack and read whatever is there as an object. A walk over a uniform block steps by the
+/// cell size and never reads it, but the block may later be demoted to mixed.
 static inline void padCellSlack(void* obj, size_t requested_size,
                                 size_t cell_size) {
     requested_size = (requested_size + 7) & ~static_cast<size_t>(7);
@@ -2122,7 +2122,7 @@ void* OldGenSpace::tryAllocateFromFreeLists(size_t cls, size_t requested_size) {
 }
 // TLA-REGION(OGS.tryAllocateFromFreeLists) end
 
-// HEAP_043: the denominator is the Allocator's cap, not one derived here from the configuration,
+// The denominator is the Allocator's cap, not one derived here from the configuration,
 // which can differ from it. The configuration's is used only when there is no Allocator.
 double OldGenSpace::committedToCapRatio() const {
     if (config_ == nullptr || config_->max_heap_size == 0) return 0.0;
@@ -2150,7 +2150,7 @@ size_t OldGenSpace::computeSweepBudgetForAlloc(size_t requested_size) const {
         base = static_cast<double>(cfg.max_sweep_bytes_per_alloc);
     }
 
-    // A step function of the pressure, committed bytes over the old-generation cap.
+    // A step function of the pressure, getCommittedBytes() over the old-generation cap.
     const double pressure = committedToCapRatio();
     double scale;
     if (pressure < cfg.sweep_cap_ratio_low) {
@@ -2274,13 +2274,14 @@ void* OldGenSpace::allocateFromSizeClass(size_t cls, size_t requested_size) {
         }
     }
 
-    // (6) Last resort: allocateFromBagPage, which accounts for its own bytes.
+    // (6) An exact-size cut from a mixed block, or from a new page if one can
+    //     now be had. allocateFromBagPage accounts for its own bytes.
     if (void* result = allocateFromBagPage(requested_size)) {
         return result;
     }
 
-    // (7) Panic sweep: bag-page acquisition failed, so growth is impossible.
-    //     Drive any remaining lazy-sweep work to completion before OOM.
+    // (7) Panic sweep: no page could be had, so sweep on until the request fits
+    //     or nothing is left to sweep.
     if (void* result = panicSweepAndRetryAllocation(cls, requested_size)) {
         return result;
     }
@@ -2377,15 +2378,13 @@ void* OldGenSpace::tryAllocateBySplittingLarger(size_t target_cls,
 // TLA-REGION(OGS.allocateFromBagPage) begin
 void* OldGenSpace::allocateFromBagPage(size_t requested_size) {
     // Free space is reused before a page is taken: first a cut from the free lists of the classes
-    // only mixed blocks use, which the sweep and demotion fill; then bounded lazy sweep, retrying
-    // after each slice; then a fresh page.
+    // only mixed blocks use; then bounded lazy sweep, retrying after each slice; then a fresh page.
 
     const size_t request_cls = sizeClass(requested_size);
-    // CR-029: the request may be of any size below a page, including one that fits a size class.
-    // Every step cuts exactly `requested_size` bytes from a mixed block and returns the rest as
-    // free cells. A mixed block is walked, and its live bytes counted by the mark, by each
-    // object's own size, so a cut smaller than a class's cell leaves the block parseable and its
-    // live_bytes exact.
+    // The request may be of any size below a page, including one that fits a size class. Every step
+    // cuts exactly `requested_size` bytes from a mixed block and returns the rest as free cells. A
+    // mixed block is walked, and its live bytes counted by the mark, by each object's own size, so
+    // a cut smaller than a class's cell leaves the block parseable.
     assert(requested_size < config_->alloc_buffer_size &&
            (requested_size & 7) == 0 &&
            "allocateFromBagPage: request must be 8-byte aligned and below alloc_buffer_size");
@@ -2420,7 +2419,7 @@ void* OldGenSpace::allocateFromBagPage(size_t requested_size) {
     // Step 3: a page from the bag, acquired from the Allocator if the bag is empty, made a mixed
     // block holding one free cell, from whose front the request is cut.
     if (unassigned_blocks_.empty() && allocator_ != nullptr) {
-        char* base = allocator_->acquireOldGenBlock(config_->alloc_buffer_size, acquireWaitPolicy());   // CR-007
+        char* base = allocator_->acquireOldGenBlock(config_->alloc_buffer_size, acquireWaitPolicy());
         if (base != nullptr) {
             unassigned_blocks_.emplace_back(base, base + config_->alloc_buffer_size);
             if (char* const rb = regionBase(); rb == nullptr || base < rb) setRegionBase(base);
@@ -2453,8 +2452,9 @@ void* OldGenSpace::allocateFromBagPage(size_t requested_size) {
     bi.end_of_objects = page_end;
     bi.size_class = NUM_SIZE_CLASSES;  // mixed/non-uniform
     bi.is_large = false;
-    // Mid-cycle, the block is marked swept, so the lazy sweep does not rewrite the free cells
-    // placed here.
+    // During a sweep the block starts out swept, so the lazy sweep does not rewrite the free cells
+    // placed here. For a block made during a mark, the end of the mark clears the flag, together
+    // with every free list.
     const bool mid_cycle =
         marking_active || gc_phase_ != GCPhase::Idle;
     const BlockId block_idx =
@@ -2467,9 +2467,9 @@ void* OldGenSpace::allocateFromBagPage(size_t requested_size) {
     whole->header.size = static_cast<u32>(alloc_span);
     whole->header.color = static_cast<u32>(Color::White);
 
-    // CR-033 (HEAP_024): every non-zero remainder goes through the pusher, which in a mixed block
-    // places cells of class sizes and gives a tail too small for a list an unlinked free-cell
-    // header, so the page parses by object size up to end_of_objects.
+    // Every non-zero remainder goes through the pusher, which in a mixed block places cells of class
+    // sizes and gives a tail too small for a list an unlinked free-cell header, so the page parses by
+    // object size up to end_of_objects.
     const size_t remainder = alloc_span - requested_size;
     assert((remainder & 7) == 0 && "allocateFromBagPage: the remainder is 8-aligned (the request is)");
     if (remainder != 0) {
@@ -2535,15 +2535,16 @@ bool OldGenSpace::populateFromBlock(size_t cls) {
     bi.end_of_objects = page_start + num_cells * cell_bytes;
     bi.size_class = cls;
     bi.is_large = false;
-    // Mid-cycle, the block is marked swept, so the lazy sweep does not merge the listed free cells
-    // placed here, which would overwrite their headers under the list links.
+    // During a sweep the block starts out swept, so the lazy sweep does not merge the listed free
+    // cells placed here, which would overwrite their headers under the list links. For a block made
+    // during a mark, the end of the mark clears the flag, together with every free list.
     const bool mid_cycle =
         marking_active || gc_phase_ != GCPhase::Idle;
     const BlockId block_idx =
         materializeBlock(bi, {0, 0, mid_cycle}, bitmapBytesForBlock(bi));
 
-    // Pushed in reverse, so the list runs in address order. The cells have age 0, not the
-    // on-a-list mark: mid-cycle the sweep skips the block, and otherwise it may merge them.
+    // Pushed in reverse, so the list runs in address order. The cells have age 0, not the on-a-list
+    // mark: a sweep now in progress skips the block, and a later one starts by clearing the lists.
     const bool tier_m = isTierMSize(cell_bytes);
     BlockInfo& blk_ref = blocks_.info(block_idx);
     for (size_t i = num_cells; i > 0; --i) {
@@ -2606,8 +2607,8 @@ void* OldGenSpace::allocateFromFreeLargeBlocks(size_t size) {
         free_large_blocks_[k] = free_large_blocks_.back();
         free_large_blocks_.pop_back();
 
-        // Resurrect the BlockInfo: parseable region covers just the new
-        // object so sweep walks one header.
+        // The parseable region ends with the new object, so that a sweep
+        // of the block reads one header.
         const size_t total = blk.totalBytes();
         blk.end_of_objects = blk.start + size;
         // Reused as a headered block; allocateRawCell marks it raw again if it takes it.
@@ -2619,9 +2620,8 @@ void* OldGenSpace::allocateFromFreeLargeBlocks(size_t size) {
             meta.garbage_bytes = (total >= size) ? (total - size) : 0;
             meta.fully_swept = true;
         }
-        // Defensive zero of the bitmap before any mark/sweep can observe
-        // this re-purposed block. The arena slot is empty (len 0) for
-        // is_large blocks; the large-mark byte is the single live/dead bit.
+        // The large-mark byte is the block's mark. Its bitmap slot is already
+        // empty, as an is_large block's is, so clearing it is a precaution.
         mark_.clearBlock(idx);
         blocks_.largeMark(idx) = 0;
 
@@ -2637,9 +2637,9 @@ void* OldGenSpace::allocateFromFreeLargeBlocks(size_t size) {
 
 // TLA-REGION(OGS.allocateFromEmptyRegularBlocks) begin
 void* OldGenSpace::allocateFromEmptyRegularBlocks(size_t size) {
-    // CR-016 (HEAP_054): with more than one promotion worker, live_bytes == 0 does not show a block
-    // is empty: its cells may be in another worker's claimed chunk or stash, not yet counted. One
-    // worker has neither, and flushes before it retires a block.
+    // With more than one promotion worker, live_bytes == 0 does not show a block is empty: its
+    // cells may be in another worker's claimed chunk or stash, not yet counted. One worker has
+    // neither, and flushes before it retires a block.
     if (par_promo_active_ && promo_ctx_ && promo_ctx_->n > 1) {
 #if ENABLE_GC_STATS
         alloc_stats_.bm.flip_skipped_parallel++;
@@ -2658,16 +2658,17 @@ void* OldGenSpace::allocateFromEmptyRegularBlocks(size_t size) {
         // A worker cursor's block may read live_bytes 0 with bytes still pending, and detach
         // cannot see the cursor.
         if (par_promo_active_ && blocks_.info(i).alloc_state == kAllocCurrent) continue;
-        // A granted block reads live_bytes 0 until it is returned; its tenure job may be filling it.
+        // A granted block's live_bytes leaves out what its tenure job has allocated until the grant is
+        // returned, so 0 does not show it is empty.
         if (blocks_.info(i).alloc_state == kAllocTenure) continue;
         if (blocks_.info(i).totalBytes() < size) continue;
 
         // Take the block's free cells off the lists before it becomes large.
         if (config_->old_gen_bitmap_alloc) detachFromAllocation(i);
         removeFreeCellsForBlock(i);
-        // CR-035 (HEAP_056): the new object takes the block's start, so a large-object index entry
-        // still inside the block could name it, and its later free would erase the new object's
-        // entry. Every entry in the block is retired, as retireDeadLargeBodies does.
+        // A precaution: no large-object index entry should point into a regular block, but the new object
+        // takes the block's start, and a stale entry there would name it, so that its later free would
+        // erase the new object's entry. Any entry in the block is retired.
         {
             const BlockInfo& fb = blocks_.info(i);
             const size_t retired = retireIndexRange(fb.start, fb.end);
@@ -2706,7 +2707,7 @@ void* OldGenSpace::allocateFromEmptyRegularBlocks(size_t size) {
         }
 #endif
         const size_t total = blk.totalBytes();
-        ECO_TLA_TRACE_ONLY(::Elm::tla_m4_flip = i.v;)   // M4: the empty-block flip (CR-016)
+        ECO_TLA_TRACE_ONLY(::Elm::tla_m4_flip = i.v;)   // M4: the empty-block flip
         blk.is_large = true;
         blk.size_class = NUM_SIZE_CLASSES;
         blk.end_of_objects = blk.start + size;
@@ -2735,18 +2736,18 @@ void* OldGenSpace::allocateLargeBlock(size_t size) {
     assert(allocator_ && "OldGenSpace not initialized with Allocator");
     assert(size >= config_->alloc_buffer_size && "allocateLargeBlock used for small size");
 
-    // 1) Reuse a dedicated large block whose object died in the last sweep.
+    // 1) Reuse a dedicated large block whose object has died.
     if (void* p = allocateFromFreeLargeBlocks(size)) return p;
 
     // 2) Repurpose a fully-free regular page large enough to host the object.
     if (void* p = allocateFromEmptyRegularBlocks(size)) return p;
 
-    // 3) Acquire a fresh block from the Allocator. acquireOldGenBlock advances a bump cursor by the
-    // size asked for, so the size is rounded up to OS_PAGE_SIZE to keep the next acquire aligned.
+    // 3) Acquire a fresh block from the Allocator. The size is rounded up to OS_PAGE_SIZE, so that
+    // what is left of the extent or bump range the block is cut from stays page-aligned.
     constexpr size_t kPageSize = OS_PAGE_SIZE;
     size_t block_size = (size + kPageSize - 1) & ~(kPageSize - 1);
 
-    // CR-007: with more than one promotion worker the no-wait policy applies.
+    // With more than one promotion worker the no-wait policy applies.
     char* block_base = allocator_->acquireOldGenBlock(block_size, acquireWaitPolicy());
     if (block_base == nullptr) {
         return nullptr;
@@ -2759,7 +2760,8 @@ void* OldGenSpace::allocateLargeBlock(size_t size) {
     bi.end_of_objects = block_base + size;
     bi.size_class = NUM_SIZE_CLASSES;
     bi.is_large = true;
-    // Mid-cycle, the block is marked swept, so the lazy sweep does not reset the black header.
+    // During a sweep the block starts out swept, so the lazy sweep passes over it and leaves its
+    // mark byte alone.
     const bool mid_cycle_large =
         marking_active || gc_phase_ != GCPhase::Idle;
 
@@ -2793,12 +2795,12 @@ void OldGenSpace::prepareMark(Allocator &alloc) {
         }
     }
 
-    // Every mark bit is cleared here rather than trusted to be zero: a cell allocated during the
-    // lazy sweep, in a block the sweep had passed, keeps its bit. The next mark would stop at such
-    // a cell as already marked, without counting its bytes, and a block holding only such cells
-    // would look dead and be released under objects still in use. HEAP_050: clearForMark zeroes
-    // every live block's slot and large-mark byte, and gives the memory of slots no live block uses
-    // back to the OS.
+    // Every mark bit is cleared here rather than trusted to be zero: in bitmap mode every allocated
+    // uniform cell has its bit set, and a cell allocated during the lazy sweep, in a block the
+    // sweep had passed, keeps its bit. The next mark would stop at such a cell as already marked,
+    // without counting its bytes, and a block holding only such cells would look dead and be
+    // released under objects still in use. clearForMark zeroes every live block's slot and
+    // large-mark byte, and gives the memory of slots no live block uses back to the OS.
     mark_.clearForMark(blocks_);
     // The bitmap is cleared, so every cursor position and queue entry is stale.
     if (config_->old_gen_bitmap_alloc) resetAllocCursors();
@@ -2835,10 +2837,12 @@ void OldGenSpace::prepareMark(Allocator &alloc) {
     mark_parallel_ = false;   // beginMarkCycle may set it
     nursery_visited_.clear();
 
-    // Store Allocator reference for nursery checks during marking.
+    // The mark uses it to skip words that are not heap addresses, and a cycle takes the t0 nursery
+    // bounds from it.
     allocator_ref_ = &alloc;
 
-    // The mark counts each block's live bytes from zero; a block still at zero after it is dead.
+    // The mark counts each block's live bytes from zero. It counts nothing for header-less bodies;
+    // losSweepAtMarkEnd sets the live bytes of the blocks that hold marked ones.
     resetBufferMetaForMark();
 
 }
@@ -2864,7 +2868,8 @@ void OldGenSpace::startMark(const std::unordered_set<HPointer*> &roots,
         markHPointer(*root);
     }
 
-    // JIT roots hold raw addresses, not HPointer encodings.
+    // A JIT root is a heap word stored as a uint64_t: an address, perhaps with a constructor index,
+    // or an embedded constant.
     for (uint64_t *root: jit_roots) {
         markJitRootRaw(*root, alloc);
     }
@@ -2876,9 +2881,9 @@ void OldGenSpace::startMark(const std::unordered_set<HPointer*> &roots,
 
 void OldGenSpace::markJitRootRaw(uint64_t val, Allocator &alloc) {
     if (isConstantBits(val)) {
-        return;  // Skip embedded constants.
+        return;
     }
-    // A tagged word (HEAP_086) is decoded to its address.
+    // The word may carry a constructor index in its upper bits, which hpToAddr drops.
     void *obj = hpToAddr(hpFromBits(val));
     if (obj && alloc.isInHeap(obj)) {
         pushMarkRoot(obj);
@@ -2887,10 +2892,11 @@ void OldGenSpace::markJitRootRaw(uint64_t val, Allocator &alloc) {
 
 // ===========================================================================
 // The marker. The mark path is written once, as templates over SerialMark and
-// ParallelMark. SerialMark uses plain bit operations, keeps its grey set on
-// slot 0's stack, and may traverse nursery objects. ParallelMark uses atomic
-// bit operations, and its grey set is the slots' private stacks and
-// work-stealing deques. mark_parallel_ selects the path for the current mark.
+// ParallelMark. SerialMark uses plain bit operations, greys onto slot 0, and
+// may traverse nursery objects. ParallelMark uses atomic bit operations, and
+// its grey set is the slots' private stacks and work-stealing deques. Roots and
+// the t0 snapshot are always greyed by SerialMark; mark_parallel_ selects the
+// path runMarkers takes.
 // ===========================================================================
 
 // TLA-REGION(OGS.resolveMarkThreads) begin
@@ -3080,18 +3086,18 @@ void OldGenSpace::greyObject(MarkWorker& w, void* obj) {
     // only the old generation, so nursery objects reached on the serial path
     // are deduplicated through nursery_visited_.
 #if ECO_HEAP_VALIDATE
-    // HEAP_053: the bound nursery must be the calling thread's heap's. Only
-    // checked on the serial path: a gang thread has no tl_heap_.
+    // The bound nursery must be the calling thread's heap's. Checked only on
+    // the serial path: a gang thread has no tl_heap_.
     if constexpr (!P::kParallel) {
         assert(nursery_->contains(obj) == allocator_ref_->isInNursery(obj) &&
                "HEAP_053: bound nursery disagrees with tl_heap_'s nursery");
     }
 #endif
     if constexpr (P::kParallel) {
-        // A parallel marker may run beside the mutator, so it reads only the
-        // t0 view, never the live nursery bounds, the cycle state or the
-        // young-large-object index. Reaching a nursery object is a bug, and
-        // every build aborts on it.
+        // A parallel marker may run beside the mutator, so it tells young
+        // objects by the t0 view, not by the live nursery bounds, the cycle
+        // state or the young-large-object index. Reaching a nursery object is a
+        // bug, and every build aborts on it.
         if (__builtin_expect(young_in_view(obj), 0)) {
             std::fprintf(stderr, "[gc] parallel marker reached nursery object %p\n", obj);
             std::abort();
@@ -3137,7 +3143,8 @@ void OldGenSpace::greyObject(MarkWorker& w, void* obj) {
     }
 
     // Setting the mark bit makes an old object grey, and scanning its popped
-    // entry makes it black. The bit stays set until the sweep clears it.
+    // entry makes it black. The bit outlives the mark, whose end and sweep read
+    // it to tell the object is live.
     if (!contains(obj)) return;
     const BlockId block_id = blockIdFor(obj);
     if (!block_id.valid()) return;
@@ -3150,8 +3157,8 @@ void OldGenSpace::greyObject(MarkWorker& w, void* obj) {
     ECO_TLA_TRACE_ONLY(if (cycle_state_ != CycleState::Idle))
         ECO_TLA_TRACE("grey", "obj", ::Elm::tlatrace::obj(obj),
                       "put", ::Elm::tlatrace::key("g", obj, ::Elm::tlatrace::bound(this, 1)));
-    // Cache the block id on the entry so scanObject can skip a second
-    // blockIdFor lookup when attributing live bytes.
+    // The entry carries the block id, so that scanObject can attribute live
+    // bytes without a second lookup.
     const uint64_t e = markwork::objEntry(obj, block_id.v + 1);
     pushGrey(w, e);
 }
@@ -3258,10 +3265,10 @@ void OldGenSpace::scanChildren(MarkWorker& w, void* obj) {
         }
         case Tag_Closure: {
             // Only the applied slots, [0, n_values), are traced. hdr->size is
-            // the capacity plus the ext kind words, and slots from n_values
-            // to the capacity are unapplied argument space that may be
-            // uninitialised. NurserySpace::scanObject's Tag_Closure arm states
-            // the rule every value-slot writer must keep.
+            // the capacity plus the ext kind words, and slots from n_values to
+            // the capacity are unapplied argument space that may be
+            // uninitialised. Every writer of a closure must therefore keep the
+            // slots below n_values written at each GC point.
             Closure *cl = static_cast<Closure *>(obj);
             for (u32 i = 0; i < cl->n_values; i++) {
                 greyU(cl->values[i], closureSlotKind(cl, i) == 0);
@@ -3321,7 +3328,7 @@ void OldGenSpace::scanChildren(MarkWorker& w, void* obj) {
             break;
         }
         case Tag_Hashed: {
-            // A raw Int, Float or Char value (kind 1 to 3, HEAP_089) is not a pointer.
+            // A raw Int, Float or Char value (kind 1 to 3) is not a pointer.
             ElmHashed *hd = static_cast<ElmHashed *>(obj);
             if (hashedValueKind(hd) == 0) greyH(hd->value.p);
             break;
@@ -3333,8 +3340,8 @@ void OldGenSpace::scanChildren(MarkWorker& w, void* obj) {
             break;
         }
         case Tag_LargeStringHeader: {
-            // Split header: trace the body so it survives major GC. The body
-            // is pointer-free (Tag_String chars[]), so no further traversal.
+            // Split header: the body must be marked to survive the major. It
+            // has no header and no pointers, so greyObject only sets its bit.
             LargeStringHeader *h = static_cast<LargeStringHeader *>(obj);
             greyH(h->body);
             break;
@@ -3344,11 +3351,10 @@ void OldGenSpace::scanChildren(MarkWorker& w, void* obj) {
             greyH(h->body);
             break;
         }
-        // Tag_ByteBuffer: No pointers to mark (raw bytes only).
-        // Tag_Tensor: No pointers to mark (dims and elements only, HEAP_099).
-        // Tag_FieldGroup: No pointers to mark (field IDs only).
-        // Tag_Int, Tag_Float, Tag_Char, Tag_String: No children.
-        // Tag_Free: Never traversed.
+        // No pointers: Tag_Int, Tag_Float, Tag_Char, Tag_String,
+        // Tag_StringUtf8Leaf, Tag_ByteBuffer (raw bytes), Tag_Tensor
+        // (dimensions and elements) and Tag_FieldGroup (field ids). scanObject
+        // returns before scanning a Tag_Free or Tag_Forward cell.
         default:
             break;
     }
@@ -3391,14 +3397,13 @@ bool OldGenSpace::scanObject(MarkWorker& w, void* obj, BlockId block_index) {
 #endif
     Header* hdr = getHeader(obj);
 
-    // Defensive: stale mark-stack entry pointing at a free cell or a
-    // forwarding pointer (compaction can leave Tag_Forward stubs behind
-    // until fixup completes).
+    // A precaution against an entry naming a free cell, or a forwarding stub,
+    // which a compaction leaves behind until its fixup completes.
     if (hdr->tag == Tag_Free || hdr->tag == Tag_Forward) return false;
 
 #if ECO_HEAP_VALIDATE
-    // HEAP_044: nullary constructors are embedded constants, so a live
-    // 0-field Tag_Custom means a construction path missed the embedding.
+    // Nullary constructors are embedded constants, so a live 0-field
+    // Tag_Custom means some construction path allocated one.
     assert(!(hdr->tag == Tag_Custom && hdr->size == 0) &&
            "HEAP_044: live 0-field Tag_Custom — nullary ctors must be "
            "embedded null-cons constants");
@@ -3427,9 +3432,9 @@ bool OldGenSpace::scanObject(MarkWorker& w, void* obj, BlockId block_index) {
     // object was discovered. Attribute live bytes and scan its children.
     if (!contains(obj)) return false;
 #if ECO_HEAP_VALIDATE
-    // HEAP_BUILDER_001: a builder object is a nursery or young large
-    // object, never an old one. The serial path reads the live young-large
-    // index, which is safe because the mutator is paused.
+    // A builder object is a nursery or young large object, never an old
+    // one. The serial path reads the live young-large index, which is safe
+    // because the mutator is paused.
     if constexpr (P::kParallel) {
         // The t0 copy of the young-large set, never the live index.
         assert((!hdr->builder || ylosAtT0(obj)) &&
@@ -3445,14 +3450,14 @@ bool OldGenSpace::scanObject(MarkWorker& w, void* obj, BlockId block_index) {
         if (!blk_idx.valid()) return false;
     }
 
-    // A uniform block's step is its class size; only a mixed block needs the
-    // object's own size.
+    // In a uniform block an object counts as its whole cell; in any other
+    // block it counts as its own size.
     const BlockInfo& blk = blocks_.info(blk_idx);
     const size_t step = (blk.size_class < NUM_SIZE_CLASSES)
         ? OldGenSpaceTestAccess::classToSize(blk.size_class)
         : getObjectSize(obj);
-    // HEAP_051: each marker adds to its own accumulator only;
-    // markLiveMergeAll folds them into the blocks' live_bytes.
+    // Each marker adds to its own accumulator only; markLiveMergeAll folds
+    // them into the blocks' live_bytes.
     w.live.add(blk_idx, step);
     scanChildren<P>(w, obj);
     return true;
@@ -3479,14 +3484,14 @@ void OldGenSpace::scanEntry(MarkWorker& w, uint64_t e) {
 }
 // TLA-REGION(OGS.scanEntry) end
 
-/**
- * The environment markwork::runMarkerLoop runs the serial mark in: slot 0's
- * stack, with nothing to steal and nothing to publish.
- */
+/// The environment markwork::runMarkerLoop runs the serial mark in: slot 0's
+/// stack, with nothing to steal and nothing to publish.
 struct OldGenSpace::SerialEnv {
-    static constexpr bool kParallel = false;
-    OldGenSpace& og;
+    static constexpr bool kParallel = false;   ///< Selects the loop's serial form.
+    OldGenSpace& og;   ///< The space being marked; outlives the run.
+    /// Returns slot 0's counters, which live as long as the space.
     markwork::MarkerCounters& counters(unsigned) { return og.w0().ctr; }
+    /// Pops slot 0's stack, or returns kEmpty.
     uint64_t takeOwn(unsigned) {
         std::vector<uint64_t>& st = og.w0().stack;
         if (st.empty()) return markwork::kEmpty;
@@ -3494,21 +3499,31 @@ struct OldGenSpace::SerialEnv {
         st.pop_back();
         return e;
     }
+    /// Returns kEmpty: there is no other participant.
     uint64_t stealFrom(unsigned) { return markwork::kEmpty; }
+    /// Returns whether slot 0's stack holds an entry.
     bool anyWork() { return !og.w0().stack.empty(); }
+    /// Prefetches the start of entry `e`'s object.
     void prefetch(uint64_t e) { __builtin_prefetch(markwork::entryAddr(e), 0, 3); }
+    /// Scans entry `e`, greying onto slot 0.
     void scan(unsigned, uint64_t e) { og.scanEntry<SerialMark>(og.w0(), e); }
+    /// Does nothing: slot 0's stack keeps its entries between runs.
     void publishAll(unsigned) {}
 };
 
 // TLA-REGION(OGS.ParallelEnv) begin
-// The environment markwork::runMarkerLoop runs the parallel mark in. A member
-// takes from its slot's private stack first, then from its deque, and steals
-// from any slot's deque.
+/// The environment markwork::runMarkerLoop runs the parallel mark in. A member
+/// takes from its slot's private stack first, then from its deque, and steals
+/// from any slot's deque.
 struct OldGenSpace::ParallelEnv {
-    static constexpr bool kParallel = true;
-    OldGenSpace& og;
+    static constexpr bool kParallel = true;   ///< Selects the loop's parallel form.
+    OldGenSpace& og;   ///< The space being marked; outlives the run.
+    /// Returns slot `i`'s counters. The reference is valid until
+    /// `ensureMarkers` destroys the slot.
     markwork::MarkerCounters& counters(unsigned i) { return og.markers_[i]->ctr; }
+    /// Takes an entry of slot `i`, whose owner the caller must be, or returns
+    /// kEmpty. Every 64th pop from the stack calls publishHalf, which may move
+    /// half of it to the deque.
     uint64_t takeOwn(unsigned i) {
         MarkWorker& w = *og.markers_[i];
         if (!w.stack.empty()) {                  // private first: no fence
@@ -3520,9 +3535,10 @@ struct OldGenSpace::ParallelEnv {
         }
         return w.deque.take();
     }
+    /// Steals an entry from slot `v`'s deque; see WorkStealingDeque::steal.
     uint64_t stealFrom(unsigned v) { return og.markers_[v]->deque.steal(); }
-    // Private stacks count as work, although only their owning marker can
-    // pop them.
+    /// Returns whether any slot seems to hold work, from approximate reads.
+    /// Private stacks count, although only their owning marker can pop them.
     bool anyWork() {
         for (unsigned i = 0; i < og.mark_slots_; ++i) {
             const MarkWorker& w = *og.markers_[i];
@@ -3530,9 +3546,14 @@ struct OldGenSpace::ParallelEnv {
         }
         return false;
     }
+    /// Prefetches the start of entry `e`'s object.
     void prefetch(uint64_t e) { __builtin_prefetch(markwork::entryAddr(e), 0, 3); }
+    /// Scans entry `e`, greying onto slot `self`.
     void scan(unsigned self, uint64_t e) { og.scanEntry<ParallelMark>(*og.markers_[self], e); }
-    // IM15: called at every exit of a run, so no private work outlives it.
+    /// Moves slot `self`'s private entries to its deque, where any marker can
+    /// steal them. The loop calls it when asked to share, and before the
+    /// participant goes idle or leaves a run it has joined, so no private work
+    /// outlives a run (IM15).
     void publishAll(unsigned self) {
         if (__builtin_expect(og.test_leave_private_on_exit_, 0)) return;   // test switch
         og.publishAll(*og.markers_[self]);
@@ -3541,11 +3562,9 @@ struct OldGenSpace::ParallelEnv {
 // TLA-REGION(OGS.ParallelEnv) end
 
 namespace {
-/**
- * What markerEntry receives through the gang's context pointer. `og` is the
- * space; this struct and `c` live in runMarkers's frame and are valid for
- * its gang.run call.
- */
+/// What markerEntry receives through the gang's context pointer. `og` is the
+/// space; this struct and `c` live in runMarkers's frame and are valid for
+/// its gang.run call.
 struct MarkRunArgs {
     OldGenSpace* og;
     markwork::SliceControl* c;
@@ -3657,17 +3676,19 @@ uint64_t OldGenSpace::runMarkers(int64_t budget) {
 
 #if ECO_HEAP_VALIDATE
 // ---------------------------------------------------------------------------
-// Checks of the mark, in validate builds. IM10: no entry is scanned twice in
+// Checks of the mark, in validating builds. IM10: no entry is scanned twice in
 // one cycle. IM11: at the handoff, the scanned object entries are exactly the
 // old-generation closure of the t0 grey set, computed independently with
 // visitHeapChildren. IM12: the entries scanned equal the tickets used.
 // ---------------------------------------------------------------------------
-// The entries scanned so far in this cycle, in 64 mutex-guarded shards so
-// that markers rarely contend.
+
+/// The entries scanned so far in this cycle, in 64 mutex-guarded shards so
+/// that markers rarely contend.
 struct OldGenSpace::Im10State {
+    /// One shard. An entry's shard is chosen by a hash of its key.
     struct Shard {
         std::mutex m;
-        std::unordered_set<uint64_t> seen;
+        std::unordered_set<uint64_t> seen;   ///< Guarded by `m`.
     };
     Shard shards[64];
 };
@@ -3729,8 +3750,8 @@ void OldGenSpace::im11Check(const char* where) {
             }
             continue;
         }
-        // HEAP_081: a header-less body is marked without a push, so it is never
-        // scanned: it is not part of the scanned closure IM11 counts.
+        // A header-less body is marked without a push, so it is never scanned,
+        // and it is not part of the scanned closure IM11 counts.
         if (isRawBody(obj)) continue;
         if (!closure.insert(reinterpret_cast<uintptr_t>(obj)).second) continue;
         if (hdr->tag == Tag_Process) {
@@ -3824,8 +3845,8 @@ void OldGenSpace::resetBufferMetaForMark() {
     for (size_t pos = 0; pos < blocks_.size(); ++pos) {
         const BlockId id = blocks_.idAt(pos);
 #if ECO_HEAP_VALIDATE
-        // HEAP_051: the previous merge left every accumulator zero; anything
-        // here was attributed outside a mark.
+        // The previous merge left every accumulator zero; anything here was
+        // attributed outside a mark.
         if (markLivePeek(id) != 0) {
             std::fprintf(stderr, "[heap-validate] HEAP_051: id %u has %llu "
                 "unmerged marker live bytes at mark start\n", id.v,
@@ -3843,14 +3864,14 @@ void OldGenSpace::resetBufferMetaForMark() {
 }
 
 void OldGenSpace::finalizeMetaAfterMark() {
-    // HEAP_051: the markers' accumulators are folded into live_bytes before
-    // anything after the mark reads it.
+    // The markers' accumulators are folded into live_bytes before anything else
+    // in the end-of-mark work reads it.
     markLiveMergeAll();
     // p1::onMarkEnd reads the mark bits here, before any sweep clears them.
     p1::onMarkEnd(*this);
     ++major_epoch_;
-    // Frees unmarked LOS objects and sets every LOS block's live_bytes to its
-    // used granules, before the totals below.
+    // Frees unmarked LOS objects and sets every LOS block's live_bytes to the
+    // bytes of its used granules, before the totals below.
     losSweepAtMarkEnd();
 
     size_t total_live = 0;
@@ -3872,12 +3893,13 @@ void OldGenSpace::finalizeMetaAfterMark() {
 
     frag_stats_.live_bytes = total_live;
     frag_stats_.heap_bytes = total_heap;
-    // Estimate; lazy sweep refines this as it pushes free cells.
+    // An estimate until the sweep completes, when computeFragmentationStats
+    // recomputes it.
     frag_stats_.total_free_bytes =
         (total_heap >= total_live) ? (total_heap - total_live) : 0;
     allocated_bytes = total_live;
     post_sweep_live_bytes_ = total_live;
-    // The garbage-fraction trigger restarts from the live set, less the
+    // The allocation-driven triggers restart from the live set, less the
     // allocate-black bytes of a cycle: those are allocation since t0, which a
     // stop-the-world major at t0 would have counted as allocation after it.
     // Otherwise each cycle's promotions would enlarge the next one's budget.
@@ -3885,31 +3907,27 @@ void OldGenSpace::finalizeMetaAfterMark() {
     post_sweep_live_bytes_ = (total_live > baseline_black_bytes_)
                                  ? total_live - baseline_black_bytes_ : 0;
     prev_major_live_ = major_live_;
-    // HEAP_057: after a cycle, the live-budget reference is the bytes the
-    // marker traced, since allocate-black bytes measure in-cycle allocation,
-    // not the live set. After a stop-the-world major it is total_live.
+    // After a cycle, the live-budget reference is the bytes the markers
+    // traced, since allocate-black bytes measure in-cycle allocation, not the
+    // live set. After a stop-the-world major it is total_live.
     major_live_ = cycle_tail_uses_traced_live_ ? cycle_traced_live_ : total_live;
 }
 
-// Demotion sets `block.size_class` to NUM_SIZE_CLASSES, so the next
-// lazy-sweep walk parses the block by `getObjectSize` (mixed-block step)
-// and re-emits its coalesced free runs through the mixed any-class packer
-// in `pushSpanOnFreeLists`. The packer routes the bulk of the run to the
-// large mixed-only classes, where
-// `tryAllocateBySplittingLarger` can carve smaller cells out of them.
+// Demotion sets `block.size_class` to NUM_SIZE_CLASSES, so the lazy sweep that
+// follows treats the block as mixed: it parses it by object size, and
+// `pushSpanOnFreeLists` cuts its free runs into the largest classes that fit,
+// from which `tryAllocateBySplittingLarger` can cut smaller cells.
 //
-// Why this is safe:
-//   - Live cells in a uniform block were padded by `padCellSlack`. The
-//     padding is a trailing Tag_Free header that makes mixed-mode walking step over
-//     the unused tail of the cell. So a mixed-mode walk of a previously
-//     uniform block lands on every cell start exactly as the uniform-step
-//     walk did.
-//   - In free-list mode, free cells in a uniform block already have
-//     `header.size = cell_size` and `tag = Tag_Free`, so a mixed-mode walk
-//     steps over them by `getObjectSize` returning the same `cell_size`.
-//   - `transitionToSweeping`, which the caller invokes immediately after
-//     this method, clears `free_lists_` so any cells currently parked on
-//     `free_lists_[old_uniform_class]` are dropped without a per-cell walk.
+// A walk by object size finds the same cells as the walk by cell size did:
+//   - Every allocation into a uniform cell put a Tag_Free header over the
+//     cell's unused tail (`padCellSlack` here, `padSlack` in OldGenTenure.cpp),
+//     so the walk steps over the tail.
+//   - Outside bitmap mode, a free cell has a Tag_Free header with the cell's
+//     size. In bitmap mode a free cell may have no valid header, but the sweep
+//     of that mode reads the headers of marked cells only.
+//
+// Cells of the block still on `free_lists_[old class]` are not removed here:
+// the caller next runs `transitionToSweeping`, which clears every list.
 OldGenSpace::DemotionStats
 OldGenSpace::demoteMostlyDeadUniformBlocks() {
     DemotionStats stats;
@@ -3926,7 +3944,6 @@ OldGenSpace::demoteMostlyDeadUniformBlocks() {
         if (block.is_large) continue;
         if (block.size_class >= num_size_classes_) continue;  // already mixed.
 
-        // The block starting at the heap base is never demoted.
         if (heap_base != nullptr && block.start == heap_base) continue;
 
         const size_t total = block.totalBytes();
@@ -3949,8 +3966,9 @@ OldGenSpace::demoteMostlyDeadUniformBlocks() {
 
 void OldGenSpace::prepareMetaForLazySweep() {
     for (size_t pos = 0; pos < blocks_.size(); ++pos) {
-        // Preserve mark-derived live_bytes: the post-mark shrink decision
-        // uses it, and lazy sweep recomputes the same value as it walks.
+        // The live_bytes the mark counted are kept: the reclaim and the shrink
+        // after the mark test them, and the lazy sweep does not count them
+        // again.
         const BlockId id = blocks_.idAt(pos);
         BufferMetadata& meta = blocks_.meta(id);
         meta.garbage_bytes = 0;
@@ -3966,39 +3984,37 @@ void OldGenSpace::runPostMarkTail(GCStats* stats, MajorGCPhaseProfile* profile) 
     auto t_sweep_start = std::chrono::high_resolution_clock::now();
 
     finalizeMetaAfterMark();
-    // Large objects that died during a cycle are freed here, after the merge
-    // and before demotion and reclaim, so their bytes count as garbage.
+    // Large objects found dead during a cycle are freed here, after the merge
+    // and before the reclaim and the shrink, so that those do not count their
+    // bytes as live.
     processDeferredFrees();
 #if ENABLE_GC_STATS
-    // Phase A of the residency snapshot: capture free-list state BEFORE
-    // transitionToSweeping wipes free_lists_ / free_large_blocks_. The
-    // per-block free-bytes map is keyed by BlockInfo::start so it
-    // survives reclaim's swap-remove of blocks_ entries, and is consumed
-    // by Phase B after reclaim + shrink.
+    // The first half of the residency snapshot: the state of the free lists,
+    // taken before transitionToSweeping clears them. The map of free bytes per
+    // block is keyed by BlockInfo::start, which stays valid when the reclaim
+    // reorders blocks_, and the second half below reads it.
     FreeBytesByBlockStart free_by_start;
     if (stats) gatherFreeListSnapshotInto(*stats, free_by_start);
 #else
     (void)stats;
 #endif
-    // Retag mostly-dead uniform blocks as mixed BEFORE transitionToSweeping
-    // so lazy sweep parses them with the mixed-block walk step and the
-    // mixed any-class packer. See demoteMostlyDeadUniformBlocks for the
-    // safety argument.
+    // Demotion comes before transitionToSweeping, so that the sweep treats the
+    // demoted blocks as mixed.
     DemotionStats demotion = demoteMostlyDeadUniformBlocks();
-    // transitionToSweeping clears free_lists_ and free_large_blocks_, which
-    // makes the per-block removeFreeCellsForBlock inside releaseBlockToAllocator
-    // a no-op. Doing it BEFORE reclaim turns reclaim from O(B*F) (B blocks
-    // released, F free-list cells) into O(B). Lazy sweep rebuilds free
-    // lists as it walks the surviving blocks. prepareMetaForLazySweep
-    // preserves mark-derived live_bytes so reclaim's check is unchanged.
+    // transitionToSweeping clears free_lists_ and free_large_blocks_, and must
+    // run before the reclaim: a batch release does not take class 1 cells off
+    // their list, and with the lists empty no release has to search them. The
+    // lazy sweep rebuilds free_lists_ as it walks the surviving blocks. The
+    // live_bytes the mark counted, which the reclaim tests, are kept
+    // (prepareMetaForLazySweep).
     transitionToSweeping();
     AllDeadReclaimStats alldead = reclaimAllDeadBlocksFromMeta();
     losReleaseEmptyBlocks();
     adjustCapacityAfterMajorGC();
 #if ENABLE_GC_STATS
-    // Phase B of the residency snapshot: post-reclaim, post-shrink, so
-    // the live_frac == 0 bucket reflects the truly retained dead pages
-    // rather than candidates about to be released.
+    // The second half of the residency snapshot, after the reclaim and the
+    // shrink, so that its bucket of blocks with no live bytes counts only
+    // blocks that were kept.
     if (stats) gatherResidencySnapshotFrom(*stats, free_by_start);
 #endif
     // Classify blocks, retire dead bodies and queue partial uniform blocks:
@@ -4023,8 +4039,7 @@ void OldGenSpace::runPostMarkTail(GCStats* stats, MajorGCPhaseProfile* profile) 
         profile->demoted_blocks  = demotion.blocks_demoted;
         profile->demoted_bytes   = demotion.bytes_demoted;
         profile->initial_sweep_budget_bytes = config_->initial_sweep_budget;
-        // True post-initial-slice pending count, fed by markBlockFullySwept
-        // throughout the slice.
+        // The count after the slice above.
         profile->sweep_pending_blocks = sweep_pending_blocks_;
     }
 
@@ -4115,7 +4130,7 @@ void OldGenSpace::beginMarkCycle(Allocator &alloc, uint32_t slices) {
     }
 #endif
     // The cycle's mark work runs on every marker slot when there is more than
-    // one; the t0 snapshot pushes onto slot 0's deque as its owner.
+    // one; the t0 snapshot greys onto slot 0.
     mark_parallel_ = mark_slots_ > 1;
     // The t0 view; unchanged until the handoff.
     mark_view_.nursery_lo = allocator_ref_->getHeapBase() + allocator_ref_->getOldGenReservationBytes();
@@ -4153,7 +4168,7 @@ void OldGenSpace::beginMarkCycle(Allocator &alloc, uint32_t slices) {
 #endif
     // Trace: a fresh cycle number for the grey-to-scan ordering keys.
     ECO_TLA_TRACE_ONLY((void)::Elm::tlatrace::bind(this, 1);)
-    // Allocate-black and the other mid-mark branches test gc_phase_ != Idle.
+    // Allocate-black tests gc_phase_ != Idle.
     gc_phase_ = GCPhase::Marking;
     cycle_state_ = CycleState::Marking;
     cycle_slices_ = slices;
@@ -4163,8 +4178,8 @@ void OldGenSpace::beginMarkCycle(Allocator &alloc, uint32_t slices) {
     cycle_tail_uses_traced_live_ = true;
     // The predicted units: the previous cycle's, scaled by the larger of
     // incremental_mark_predict_growth and the occupancy growth since the
-    // previous t0; on the first cycle, occupancy / 48 B (a mean object). It
-    // depends only on occupancy and past units, never on collector progress.
+    // previous t0; when there are no previous units, occupancy / 48 B (a
+    // mean object).
     const size_t occ = allocated_bytes;
     if (prev_cycle_units_ > 0) {
         double scale = config_->incremental_mark_predict_growth;
@@ -4242,7 +4257,8 @@ size_t OldGenSpace::runCycleSlice() {
         // H = ceil(T/2) slices, leaving the rest as a buffer. On an overrun
         // (predicted units done, grey work left) the prediction doubles. The
         // remainder is spread over slices k..H while k <= H, and over slices
-        // k..T-1 after that. The budget depends only on units done.
+        // k..T-1 after that. The budget is at least
+        // incremental_mark_min_slice_units.
         if (!markStackEmpty() && cycle_units_ >= cycle_predicted_) {
             cycle_predicted_ = std::max<uint64_t>(cycle_predicted_, cycle_units_) * 2;
         }
@@ -4362,8 +4378,9 @@ void OldGenSpace::handoffMarkCycle(GCStats* stats, MajorGCPhaseProfile* profile)
 // ===========================================================================
 // Concurrent marking. Background markers (the conc_threads_ slots after the
 // mark_threads_ foreground ones) mark between pauses; the foreground gang
-// joins the running episode for paced assists and at the closing step. Approximate collector progress decides only work
-// inside a pause, never a decision path (assertNotInDecision).
+// joins the running episode for paced assists and at the closing step. How far
+// the background markers seem to have got decides only how much mark work a
+// pause does, never a policy decision (assertNotInDecision).
 // ===========================================================================
 
 #if ECO_HEAP_VALIDATE
@@ -4443,12 +4460,10 @@ uint64_t OldGenSpace::bgConsumedApprox() const {
 }
 
 namespace {
-/**
- * The context of an assist or closing member: the space, the running
- * episode's control, and the assist's unit pool (null for a closing join,
- * whose members draw on the episode's own budget). og and c are non-null.
- * It lives on the caller's stack and is valid only during that gang run.
- */
+/// The context of an assist or closing member: the space, the running
+/// episode's control, and the assist's unit pool (null for a closing join,
+/// whose members draw on the episode's own budget). og and c are non-null.
+/// It lives on the caller's stack and is valid only during that gang run.
 struct ConcArgs {
     OldGenSpace* og;
     markwork::SliceControl* c;
@@ -4663,8 +4678,8 @@ size_t OldGenSpace::closingFinish() {
     const auto t_start = std::chrono::steady_clock::now();
     uint64_t fg_units = 0;                    // marked INSIDE this pause
     reapBackground(/*wait=*/false);
-    // M6: a harness pause point: the episode still runs as the closing join starts.
-    // Only while an M6 harness sets gc::tla_m6: other harnesses' probe callbacks never see it.
+    // A pause point for an M6 harness, while the episode still runs as the closing join starts. It
+    // fires only while such a harness sets gc::tla_m6, so other harnesses' callbacks never see it.
     ECO_TLA_TRACE_ONLY(if (::Elm::gc::tla_m6 && bg_ep_ == BgEpisode::Running) ::Elm::tlatrace::probe("m6.closing");)
     bool with_work = false;
     if (bg_ep_ == BgEpisode::Running) {
@@ -4696,9 +4711,9 @@ size_t OldGenSpace::closingFinish() {
         }
         cycle_units_ += fg_units;
         reapBackground(/*wait=*/true);        // done => the members exit promptly
-        // A foreign stop (a fork's prepare, stopAllAtExit, reset) can end the
-        // episode before its work is done; the work is still in the deques and
-        // the drain below completes the mark.
+        // A fork's prepare handler or stopAllAtExit can stop the episode before
+        // its work is done; the work is still in the deques and the drain below
+        // completes the mark.
         assert(bg_ep_ == BgEpisode::Finished || bg_ep_ == BgEpisode::None);
     }
     if (!markStackEmpty()) {                  // an episode was stopped: plain drain
@@ -4761,8 +4776,9 @@ void OldGenSpace::afterSnapshot() {
             bg_refused_step_ = false;
         }
     } else if (config_->conc_mark == 1 && !markStackEmpty()) {
-        // Synchronous mode: the whole mark runs inside the t0 pause on the
-        // foreground gang, and the steps find nothing to do.
+        // Synchronous mode: the whole mark runs inside the t0 pause, on the
+        // foreground gang when there is more than one marker slot and on this
+        // thread otherwise, and the steps find nothing to do.
         runMarkers(markwork::kDrainBudget);
     }
 }
@@ -5013,29 +5029,33 @@ void OldGenSpace::validateCycleUniformLive(const char* where, bool exact) const 
 // Sweep helpers.
 // ---------------------------------------------------------------------------
 //
-// The sweep walks each block's parseable region [start, end_of_objects).
+// The lazy sweep walks the parseable region [start, end_of_objects) of each
+// block that is not yet fully swept: in bitmap mode the mixed blocks, otherwise
+// every block but the LOS ones, and in neither mode a block added since the
+// sweep began.
 // Consecutive dead objects and unlisted free cells form a run, and each run is
 // cut into free cells and pushed onto the free lists. Liveness comes from the
-// block's mark bits, which the sweep clears as it reads them.
+// block's mark bits, and the sweep clears the bit of each live object it
+// passes.
 namespace {
 
-// Cuts the `span_bytes` bytes at `span_start` into free cells and pushes each
-// onto `free_lists`, so that every cell on list `cls` is exactly
-// classToSize(cls) bytes. In a block of one size class (`block->size_class`
-// below NUM_SIZE_CLASSES) every cell is that class's size, and the span must
-// be a whole number of them (asserted). Otherwise the span is cut front to
-// back into the largest class that fits, and a remainder too small for any
-// class but at least a Header gets an unlinked Tag_Free header so that a
-// header walk can step over it.
-//
-// `block`, when not null, must be the block holding the span; with it, cells
-// with the FreeCellMid layout are also threaded onto the block's own
-// free-cell list. Without it they go on the class list only. `block_index`
-// is used only in diagnostics.
-//
-// With `age_sentinel`, every header written is marked as already on a free
-// list (isFreeCellSentinel), so that the lazy sweep steps over it rather than
-// merging it; otherwise the cells may be merged by a later sweep.
+/// Cuts the `span_bytes` bytes at `span_start` into free cells and pushes each
+/// onto `free_lists`, so that every cell on list `cls` is exactly
+/// classToSize(cls) bytes. In a block of one size class (`block->size_class`
+/// below NUM_SIZE_CLASSES) every cell is that class's size, and the span must
+/// be a whole number of them (asserted). Otherwise the span is cut front to
+/// back into the largest class that fits, and a remainder too small to hold a
+/// FreeCell but at least a Header gets an unlinked Tag_Free header so that a
+/// header walk can step over it.
+///
+/// `block`, when not null, must be the block holding the span; with it, cells
+/// with the FreeCellMid layout are also threaded onto the block's own
+/// free-cell list. Without it they go on the class list only. `block_index`
+/// is used only in diagnostics.
+///
+/// With `age_sentinel`, every header written is marked as already on a free
+/// list (isFreeCellSentinel), so that the lazy sweep steps over it rather than
+/// merging it; otherwise the cells may be merged by a later sweep.
 // TLA-REGION(OGS.pushSpanOnFreeLists) begin
 inline void pushSpanOnFreeLists(FreeCell** free_lists, char* span_start,
                                 size_t span_bytes,
@@ -5083,8 +5103,8 @@ inline void pushSpanOnFreeLists(FreeCell** free_lists, char* span_start,
         FreeCell* cell = reinterpret_cast<FreeCell*>(addr);
 #if ECO_HEAP_VALIDATE
         // A cell pushed twice onto one list makes the list a cycle, so abort
-        // if `cell` is already on it, naming the call sites of both pushes.
-        // The scan costs the list's length per push;
+        // if `cell` is found on it, naming the call sites of both pushes. The
+        // scan runs on every push and gives up after about a million cells;
         // ECO_VALIDATE_FREELIST_DUP_SCAN=0 turns it off.
         static const bool dup_scan_enabled = [] {
             const char* e = std::getenv("ECO_VALIDATE_FREELIST_DUP_SCAN");
@@ -5113,8 +5133,8 @@ inline void pushSpanOnFreeLists(FreeCell** free_lists, char* span_start,
                 }
                 if (++depth > 1'000'000) break;
             }
-            // Record the first-push origin for this cell so a future
-            // duplicate-push abort can report which call site placed it.
+            // Record this push's call site for the cell, so that a later
+            // duplicate-push abort can report it.
             g_first_push_origin[cell] = g_push_origin;
         }
 #endif
@@ -5163,14 +5183,14 @@ inline void pushSpanOnFreeLists(FreeCell** free_lists, char* span_start,
     // to back.
     while (span_bytes >= MIN_FREE_CELL_SIZE) {
         size_t cls = OldGenSpaceTestAccess::freeListClassFor(span_bytes);
-        if (cls >= NUM_SIZE_CLASSES) break;  // Below smallest class.
+        if (cls >= NUM_SIZE_CLASSES) break;  // No class fits.
         size_t cellSize = OldGenSpaceTestAccess::classToSize(cls);
         placeAndLink(span_start, cellSize, cls);
         span_start += cellSize;
         span_bytes -= cellSize;
     }
 
-    // Bytes too few for any class: an unlinked Tag_Free header, so a header
+    // Bytes too few for a FreeCell: an unlinked Tag_Free header, so a header
     // walk can step over them.
     if (span_bytes >= sizeof(Header)) {
         Header* hdr = reinterpret_cast<Header*>(span_start);
@@ -5184,8 +5204,8 @@ inline void pushSpanOnFreeLists(FreeCell** free_lists, char* span_start,
 }
 // TLA-REGION(OGS.pushSpanOnFreeLists) end
 
-// Pushes a run the lazy sweep collected, as pushSpanOnFreeLists does without
-// the sentinel mark: a later sweep may merge the cells with their neighbours.
+/// Pushes a run the lazy sweep collected, as pushSpanOnFreeLists does without
+/// the sentinel mark: a later sweep may merge the cells with their neighbours.
 inline void pushCoalescedFreeCell(FreeCell** free_lists, char* span_start,
                                   size_t span_bytes,
                                   BlockInfo* block,
@@ -5197,8 +5217,8 @@ inline void pushCoalescedFreeCell(FreeCell** free_lists, char* span_start,
                         /*age_sentinel=*/false);
 }
 
-// Returns walkStepFor(`block`, `obj_size`): the bytes a walk of `block`
-// advances past an object of `obj_size` bytes.
+/// Returns walkStepFor(`block`, `obj_size`): the bytes a walk of `block`
+/// advances past an object of `obj_size` bytes.
 inline size_t walkStep(const BlockInfo& block, size_t obj_size) {
     return walkStepFor(block, obj_size);
 }
@@ -5214,8 +5234,9 @@ void OldGenSpace::sweep() {
                   std::numeric_limits<size_t>::max() / 2);
     }
 
-    // With ECO_OLDGEN_DEBUG: abort if a free-list cell lies outside the old
-    // generation's address range.
+    // With ECO_OLDGEN_DEBUG: abort on a free-list cell outside the old
+    // generation's address range. The walk of each list gives up after 100
+    // million cells, in case the list is a cycle.
     if (g_oldgen_debug && allocator_ != nullptr) {
         char* heap_lo = allocator_->heap_base;
         char* heap_hi = allocator_->heap_base + allocator_->getOldGenMaxBytes();
@@ -5249,10 +5270,11 @@ void OldGenSpace::transitionToSweeping() {
 #endif
 
     // Once the heads are cleared no cell is on a list, so a cell still marked
-    // as listed (isFreeCellSentinel) would be stepped over by the sweep and
-    // its bytes never reused. Clear those marks first. The walk touches every
-    // free cell; `free_list_sentinel_count_` is nonzero whenever a marked
-    // cell exists, so when it is 0 the walk is skipped.
+    // as listed (isFreeCellSentinel) would be stepped over by the sweep and its
+    // bytes never reused. Clear the marks of the listed cells first. The walk
+    // touches every listed cell; `free_list_sentinel_count_` is nonzero
+    // whenever a listed cell is marked, so when it is 0 the walk is skipped. A
+    // marked remainder too small to be listed keeps its mark.
     if (free_list_sentinel_count_ == 0) {
         for (size_t i = 0; i < NUM_SIZE_CLASSES; i++) {
             free_lists_[i] = nullptr;
@@ -5270,7 +5292,8 @@ void OldGenSpace::transitionToSweeping() {
     for (size_t pos = 0; pos < blocks_.size(); ++pos) {
         blocks_.info(blocks_.idAt(pos)).free_cells_in_block = FREE_CELLS_EMPTY;
     }
-    // The blocks stay; the sweep lists each dead large block again.
+    // The blocks stay. Each dead large block is listed again by
+    // classifyBlocksAfterMark in bitmap mode, and by the lazy sweep otherwise.
     free_large_blocks_.clear();
 
     prepareMetaForLazySweep();
@@ -5300,14 +5323,14 @@ void OldGenSpace::markBlockFullySwept(BlockId block_index) {
 }
 
 #if ECO_HEAP_VALIDATE
-// After a gap sweep (HEAP_055) every gap is free cells and every popped cell
-// an object, so the block parses header by header.
+// After a gap sweep every gap is free cells and every popped cell an object,
+// so the block parses header by header.
 void OldGenSpace::validateV11(BlockId id) const {
     const BlockInfo& block = blocks_.info(id);
     char* const used_end = block.end_of_objects;
     size_t covered = 0;
     for (char* q = block.start; q < used_end;) {
-        const Header qh = loadHeaderRelaxed(q);   // HEAP_062
+        const Header qh = loadHeaderRelaxed(q);
         const size_t qs = walkStep(block, getObjectSizeFromHeader(&qh));
         if (qs == 0 || q + qs > used_end) {
             std::fprintf(stderr, "[heap-validate] lazySweep: V11 block "
@@ -5350,14 +5373,14 @@ size_t OldGenSpace::lazySweep(size_t target_class, size_t work_budget) {
         run_bytes = 0;
     };
 
-    // Ends the sweep (HEAP_067). Inside a parallel promotion the completion
-    // goes through sweepCompleteInPromotion, which defers onSweepComplete
-    // until the shrink may run. `path` is the M4 trace's label: 2 for the
-    // in-loop completion, 3 for the one after the loop.
+    // Ends the sweep. Inside a parallel promotion the completion goes through
+    // sweepCompleteInPromotion, which with more than one worker defers
+    // onSweepComplete to the promotion's end. `path` is the M4 trace's label:
+    // 2 for the in-loop completion, 3 for the one after the loop.
     auto completeSweep = [&](int path) {
         ECO_TLA_TRACE_ONLY(const int m4_old = static_cast<int>(gc_phase_);)
-        // Promotion workers read gc_phase_ outside promo_mu_ (HEAP_067), so
-        // this write is atomic.
+        // Promotion workers read gc_phase_ outside promo_mu_, so this write is
+        // atomic.
         std::atomic_ref<GCPhase>(gc_phase_).store(GCPhase::Idle, std::memory_order_relaxed);
         ECO_M4_TRACE("m4.swend", "cb", target_class < NUM_SIZE_CLASSES ? classToSize(target_class) : 0,
                      "path", path, "par", par_promo_active_,
@@ -5383,8 +5406,10 @@ size_t OldGenSpace::lazySweep(size_t target_class, size_t work_budget) {
                 completeSweep(2);
                 return work_done;
             }
-            // A block added during the sweep starts fully swept. Walking it
-            // would merge free cells that are already on the lists.
+            // Skip a block with nothing to sweep, such as an LOS block, in
+            // bitmap mode a uniform or large one, or one added during the
+            // sweep. Walking the last would merge free cells that are already
+            // on the lists.
             if (blocks_.meta(blocks_.idAt(sweep_buffer_index_)).fully_swept) {
                 sweep_buffer_index_++;
                 continue;
@@ -5396,30 +5421,27 @@ size_t OldGenSpace::lazySweep(size_t target_class, size_t work_budget) {
         BlockInfo& block = blocks_.info(cur_id);
         char* used_end = block.end_of_objects;
 
-        // Large blocks hold a single object. Decide live vs. dead in
-        // one shot rather than running the coalescing walk: a dead large
-        // block becomes a `free_large_blocks_` entry so the next
-        // allocateLargeBlock reuses its address.
+        // A large block holds one object, so it needs no walk. If the object
+        // is dead, the block goes on free_large_blocks_, from which
+        // allocateLargeBlock can reuse it.
         if (block.is_large && sweep_cursor_ == block.start &&
             sweep_cursor_ < used_end) {
             // In bitmap mode every large block is already fully swept.
             assert(!config_->old_gen_bitmap_alloc &&
                    "lazySweep reached an is_large block in bitmap mode");
-            // Liveness comes from the large-mark byte; testAndClear leaves
-            // the bit at zero so the next mark cycle starts clean.
+            // The large-mark byte is read and cleared.
             const bool live =
                 testAndClearMarkBitInBlock(cur_id, sweep_cursor_);
             {
                 BufferMetadata& meta = blocks_.meta(cur_id);
                 if (live) {
-                    // live_bytes was attributed during mark; nothing to do.
+                    // The mark counted its live_bytes; nothing to do.
                 } else {
-                    // A dead tracked large body (HEAP_026) or young large
-                    // object leaves large_body_index_ here. A raw block
-                    // (HEAP_081) has no header and is always looked up.
+                    // A dead tracked large object or body leaves large_body_index_
+                    // here. A raw block has no header and is always looked up.
                     const bool raw_blk = (block.los & kLosRaw) != 0;
-                    const Header lh = raw_blk ? Header{} : loadHeaderRelaxed(sweep_cursor_);   // HEAP_062
-                    if (raw_blk || lh.pin) {   // a body or a YLOS object: index is authoritative
+                    const Header lh = raw_blk ? Header{} : loadHeaderRelaxed(sweep_cursor_);
+                    if (raw_blk || lh.pin) {   // may be tracked: the index decides
                         auto it = large_body_index_.find(sweep_cursor_);
                         if (it != large_body_index_.end()) {
                             retireIndexEntry(it->second);
@@ -5436,10 +5458,10 @@ size_t OldGenSpace::lazySweep(size_t target_class, size_t work_budget) {
             // Fall through to the block-boundary handling below.
         }
 
-        // Gap sweep (HEAP_055), in bitmap mode: the set mark bits of an
-        // unswept block are exactly its live objects, so the gaps between them
-        // are the runs, found without reading a dead header. work_done counts
-        // the bytes covered, as in the header walk.
+        // The gap sweep, in bitmap mode: the set mark bits of an unswept block
+        // are exactly its live objects, so the gaps between them are the runs,
+        // found without reading a dead header. work_done counts the bytes
+        // covered, as in the header walk.
         const bool gap_sweep = config_->old_gen_bitmap_alloc;
         if (gap_sweep) {
             uint8_t* gbits = mark_.slot(cur_id);
@@ -5467,8 +5489,7 @@ size_t OldGenSpace::lazySweep(size_t target_class, size_t work_budget) {
                 if (live_obj >= used_end) break;
                 // A live object: push the run before it, clear its bit, and
                 // step over it. Its header is read with one relaxed atomic
-                // load (HEAP_062): a young large object's age may be written
-                // under ylos_mu_ meanwhile.
+                // load, as loadHeaderRelaxed describes.
                 const Header lh = loadHeaderRelaxed(live_obj);
                 const size_t step = walkStep(block, getObjectSizeFromHeader(&lh));
                 ECO_TLA_TRACE_ONLY(const int64_t m4_rs = run_start == nullptr ? -1
@@ -5491,7 +5512,7 @@ size_t OldGenSpace::lazySweep(size_t target_class, size_t work_budget) {
         }
 
         while (!gap_sweep && sweep_cursor_ < used_end && work_done < work_budget) {
-            // One relaxed atomic load of the header (HEAP_062).
+            // One relaxed atomic load of the header, as in the gap sweep.
             const Header lh = loadHeaderRelaxed(sweep_cursor_);
             const Header* hdr = &lh;
             size_t step = walkStep(block, getObjectSizeFromHeader(hdr));
@@ -5508,7 +5529,7 @@ size_t OldGenSpace::lazySweep(size_t target_class, size_t work_budget) {
                 flushRun(sweep_buffer_index_);
             } else {
                 // As in the large-block case above.
-                if (hdr->pin) {   // a body or a YLOS object: index is authoritative
+                if (hdr->pin) {   // may be tracked: the index decides
                     auto it = large_body_index_.find(sweep_cursor_);
                     if (it != large_body_index_.end()) {
                         retireIndexEntry(it->second);
@@ -5597,21 +5618,23 @@ OldGenSpace::evaluateMajorGCTrigger() const {
 #if ECO_HEAP_VALIDATE
     const DecisionScope im16(*this);
 #endif
-    // HEAP_063: no trigger fires while a cycle runs.
+    // No trigger fires while a cycle runs.
     if (cycle_state_ != CycleState::Idle) return MajorGCTriggerReason::None;
     const float threshold = config_->major_gc_initiating_occupancy;
 
-    // Occupancy: allocated bytes over this old generation's committed bytes.
+    // Occupancy: allocated bytes over getCommittedBytes(), the size of the
+    // address range this old generation's blocks and pages lie in.
     const size_t committed = getCommittedBytes();
     if (committed != 0 &&
         static_cast<double>(allocated_bytes) / committed >= threshold) {
         return MajorGCTriggerReason::Occupancy;
     }
 
-    // Global pressure: all old generations' committed bytes at or above
-    // major_gc_global_pressure_fraction of the cap.
-    // This catches committed bytes growing faster than `allocated_bytes`, as
-    // when each request takes a page it does not fill.
+    // Global pressure: the bytes held by all old generations together
+    // (`Allocator::getOldGenCommittedBytes`) at or above
+    // major_gc_global_pressure_fraction of the cap. This catches those bytes
+    // growing faster than `allocated_bytes`, as when pages are taken and not
+    // filled.
     if (allocator_ != nullptr) {
         const size_t global_committed = allocator_->getOldGenCommittedBytes();
         const size_t cap = allocator_->getOldGenMaxBytes();
@@ -5622,10 +5645,10 @@ OldGenSpace::evaluateMajorGCTrigger() const {
                 global_pressure_threshold) {
             return MajorGCTriggerReason::GlobalPressure;
         }
-        // Headroom: start the cycle while the bytes promoted over its
-        // pacingHorizonMinors() minors, at the estimated rate p_hat_ times the
-        // margin, still fit under incremental_mark_finish_fraction of the
-        // cap.
+        // Headroom: fires once the bytes held by all old generations, plus the
+        // bytes this one is expected to allocate over its pacingHorizonMinors()
+        // minors (at the estimated rate p_hat_, times the margin), reach
+        // incremental_mark_finish_fraction of the cap.
         const double margin = config_->major_gc_headroom_margin;
         if (margin > 0.0 && cap > 0 && p_hat_ > 0) {
             const double growth = margin * static_cast<double>(pacingHorizonMinors()) *
@@ -5637,18 +5660,18 @@ OldGenSpace::evaluateMajorGCTrigger() const {
         }
     }
 
-    // Garbage fraction: bytes allocated since the baseline set when the last
-    // sweep ended, over committed. A heap whose free lists absorb allocation
-    // never reaches the occupancy threshold, and this bounds the garbage it
-    // can build up. 0 disables it.
+    // Garbage fraction: the growth of `allocated_bytes` over the baseline, plus the external bytes promoted since the
+    // last mark ended, over getCommittedBytes(), which bitmap mode caps as below. The baseline is set at the end of a
+    // mark and again when its sweep ends. A heap whose free lists absorb allocation may stay below the occupancy
+    // threshold, and this trigger can still fire there. It measures allocation, not garbage. 0 disables it.
     float garb_frac = config_->major_gc_garbage_fraction;
     // With LiveBudget on, a backstop value raises the garbage fraction.
     if (config_->major_gc_garbage_backstop > 0.0f && config_->major_gc_live_budget > 0.0 &&
         garb_frac > 0.0f) {
         garb_frac = std::max(garb_frac, config_->major_gc_garbage_backstop);
     }
-    // In bitmap mode the denominator is at most garbage_denom_cap times the
-    // committed bytes at the last major (0: no cap). When garbage cannot be
+    // In bitmap mode the denominator is at most garbage_denom_cap times
+    // getCommittedBytes() at the last major (0: no cap). When garbage cannot be
     // reused before the next major, each allocated byte grows committed, and
     // an uncapped denominator would grow with the numerator.
     const double cap = config_->garbage_denom_cap;
@@ -5657,7 +5680,7 @@ OldGenSpace::evaluateMajorGCTrigger() const {
             ? std::min(committed, static_cast<size_t>(cap * committed_at_major_))
             : committed;
     if (garb_frac > 0.0f && garb_denom > 0) {
-        // External bytes promoted since the major count as allocation (HEAP_097).
+        // External bytes promoted since the last mark ended count as allocation.
         const size_t alloc_since_major =
             ((allocated_bytes >= post_sweep_live_bytes_)
                 ? (allocated_bytes - post_sweep_live_bytes_) : 0) + external_promoted_since_major_;
@@ -5729,9 +5752,10 @@ void OldGenSpace::adjustCapacityAfterMajorGC() {
     allocator_->ensureOldGenCapacityFor(*this, desired_heap);
 }
 
-// The releases run in three passes, each walking back to front and stopping
-// at the target: empty swept page blocks (not LOS or tenure-granted ones),
-// then empty large blocks, then bag pages.
+// What to release is chosen in three passes, each walking back to front and
+// stopping at the target: empty swept page blocks (not LOS or tenure-granted
+// ones), then empty large blocks, then bag pages. The chosen blocks are
+// released together, before the bag pages.
 // TLA-REGION(OGS.maybeShrinkCapacity) begin
 void OldGenSpace::maybeShrinkCapacity(size_t desired_heap_bytes,
                                       ShrinkPass pass) {
@@ -5856,7 +5880,8 @@ void OldGenSpace::maybeShrinkCapacity(size_t desired_heap_bytes,
         // drops those of every block to be released; removeFreeCellsForBlock
         // skips that walk inside the batch.
         std::sort(to_release.begin(), to_release.end());
-        // Ids are taken before any release; they do not move (HEAP_048).
+        // Ids are taken before any release; an id stays with its block when
+        // positions change.
         std::vector<BlockId> release_ids;
         release_ids.reserve(to_release.size());
         std::vector<std::pair<char*, char*>> ranges;
@@ -5919,7 +5944,7 @@ void OldGenSpace::finishSweepForRelease() {
         std::fprintf(stderr, "[gc] FATAL: finishSweepForRelease during a mark cycle (HEAP_076)\n");
         std::abort();
     }
-    while (gc_phase_ != GCPhase::Idle) {   // "!=" keeps the F.gc_phase grep quiet
+    while (gc_phase_ != GCPhase::Idle) {   // "!=": test/tla's F.gc_phase check matches lines with "=="
         lazySweep(NUM_SIZE_CLASSES, std::numeric_limits<size_t>::max() / 2);
     }
 }
@@ -5945,8 +5970,8 @@ void OldGenSpace::removeFreeCellsForBlock(BlockId block_index) {
         blk.free_cells_in_block = FREE_CELLS_EMPTY;
     }
 
-    // Class 1 cells: a walk of the whole class 1 list, which a batch release
-    // has already done for all its blocks.
+    // Class 1 cells: a walk of the whole class 1 list. Inside a batch it is
+    // skipped, because the caller must already have those cells off the list.
     if (batch_release_depth_ == 0 && free_lists_[1] != nullptr) {
         char* lo = blk.start;
         char* hi = blk.end;
@@ -6004,7 +6029,7 @@ void OldGenSpace::fixupCursorsAfterOrderMove(size_t old_pos, size_t new_pos) {
     if (old_pos == new_pos) return;
 
     // Only these two hold positions; everything else holds BlockIds, which
-    // do not move (HEAP_048), or addresses (HEAP_052).
+    // stay with their blocks, or addresses.
     if (sweep_buffer_index_ == old_pos) sweep_buffer_index_ = new_pos;
     if (fixup_buffer_index_ == old_pos) fixup_buffer_index_ = new_pos;
 }
@@ -6013,8 +6038,8 @@ void OldGenSpace::fixupCursorsAfterOrderMove(size_t old_pos, size_t new_pos) {
 void OldGenSpace::releaseBlockToAllocator(BlockId block_index) {
     assert(!cycleActive() && "IM5: release/compaction during an incremental mark cycle");
 #if ECO_HEAP_VALIDATE
-    // HEAP_058: no release inside a parallel promotion with more than one
-    // worker (a release may wait on a populate under promo_mu_).
+    // No release inside a parallel promotion with more than one worker: it may
+    // wait for a helper thread's work, here under promo_mu_.
     if (acquireWaitPolicy() != AcquireWait::Allowed) {
         std::fprintf(stderr, "[heap-validate] CR-007: a block release inside a parallel "
                      "promotion with n > 1 workers\n");
@@ -6050,10 +6075,8 @@ void OldGenSpace::releaseBlockToAllocator(BlockId block_index) {
         }
     }
 
-    // Forget every tracked large body inside the block. A block can be
-    // released before the sweep reaches it (reclaimAllDeadBlocksFromMeta),
-    // and a stale entry would later have freeLargeBodyCell push the body's
-    // bytes onto a free list as part of whatever block reuses the address.
+    // Forget every tracked large object inside the block: a stale entry would
+    // later make freeLargeBodyCell act on whatever block reuses the address.
     {
         char* blk_start = blk.start;
         char* blk_end = blk.end;
@@ -6100,7 +6123,7 @@ void OldGenSpace::releaseBlockToAllocator(BlockId block_index) {
         frag_stats_.heap_bytes = 0;
     }
 
-    // The last position moves into this one; ids do not move (HEAP_048).
+    // The last position moves into this one; ids do not change.
     const size_t pos = blocks_.posOf(block_index);
     const size_t last = blocks_.size() - 1;
     mark_.retire(block_index);
@@ -6122,7 +6145,7 @@ void OldGenSpace::releaseBlockToAllocator(BlockId block_index) {
 void OldGenSpace::releaseUnassignedBlockToAllocator(size_t unassigned_index) {
     assert(!cycleActive() && "IM5: release/compaction during an incremental mark cycle");
 #if ECO_HEAP_VALIDATE
-    // HEAP_058, as in releaseBlockToAllocator.
+    // As in releaseBlockToAllocator.
     if (acquireWaitPolicy() != AcquireWait::Allowed) {
         std::fprintf(stderr, "[heap-validate] CR-007: a page release inside a parallel "
                      "promotion with n > 1 workers\n");
@@ -6178,8 +6201,9 @@ OldGenSpace::reclaimAllDeadBlocksFromMeta() {
         current_heap += static_cast<size_t>(e.second - e.first);
     }
 
-    // Large blocks are kept: the sweep lists a dead one for reuse at the same
-    // address. Releases go in descending position order, which moves none
+    // Large blocks are kept: a dead one is listed later for reuse at the same
+    // address (by classifyBlocksAfterMark in bitmap mode, by the lazy sweep
+    // otherwise). Releases go in descending position order, which moves none
     // still to be released.
     std::vector<BlockId> dead;
     dead.reserve(blocks_.size() / 4);
@@ -6232,8 +6256,8 @@ void OldGenSpace::gatherFreeListSnapshotInto(
     out.clear();
 
     for (size_t cls = 0; cls < NUM_SIZE_CLASSES; ++cls) {
-        // A list that is a cycle would make the walk below endless: detect
-        // one (Floyd's algorithm) and abort.
+        // A list that is a cycle would make the walk below endless. Validating
+        // builds detect one first (Floyd's algorithm) and abort.
 #if ECO_HEAP_VALIDATE
         {
             FreeCell* slow = free_lists_[cls];
@@ -6351,7 +6375,7 @@ bool OldGenSpace::shouldCompact() const {
 }
 
 // ============================================================================
-// Incremental Compaction Implementation
+// Compaction, in slices. Only tests start one.
 // ============================================================================
 
 void OldGenSpace::scheduleCompaction() {
@@ -6392,7 +6416,8 @@ std::vector<BlockId> OldGenSpace::selectEvacuationSet(size_t max_live_to_move) {
 
         if (i == evac_block_index_) continue;
 
-        // Large, LOS and pinned objects do not move.
+        // Large and LOS blocks are never evacuated, nor is a block whose first
+        // object is pinned.
         if (blk.is_large) continue;
         if (blk.los != 0) continue;
         if (blk.end_of_objects > blk.start) {
@@ -6493,15 +6518,15 @@ size_t OldGenSpace::evacuateSlice(size_t work_budget) {
                 // not copied.
                 void* dest = allocateForEvacuation(obj_size);
                 if (dest == nullptr) {
-                    // Out of space: the compaction is abandoned.
+                    // Out of space: nothing more is evacuated. The caller goes on to fix the references to what was
+                    // moved.
                     compact_phase_ = CompactionPhase::Idle;
                     evacuation_set_.clear();
                     return work_done;
                 }
 
                 std::memcpy(dest, evac_cursor_, obj_size);
-                // The copy carries the source's colour; white makes the next
-                // mark trace it.
+                // The copy carries the source's colour; reset it to white.
                 Header* dest_hdr = getHeader(dest);
                 dest_hdr->color = static_cast<u32>(Color::White);
                 installForwardingPointer(evac_cursor_, dest);
@@ -6772,7 +6797,7 @@ void OldGenSpace::fixPointersInObject(void* obj) {
             break;
         }
         case Tag_Hashed: {
-            // A raw Int, Float or Char value (kind 1 to 3, HEAP_089) is not a pointer.
+            // A raw Int, Float or Char value (kind 1 to 3) is not a pointer.
             ElmHashed* hd = static_cast<ElmHashed*>(obj);
             if (hashedValueKind(hd) == 0) fixHPointer(hd->value.p);
             break;
@@ -6784,16 +6809,17 @@ void OldGenSpace::fixPointersInObject(void* obj) {
             break;
         }
         case Tag_LargeStringHeader: {
-            // The body is pinned and has no header (HEAP_081), so it is not
-            // followed: fixHPointer would read payload as a tag.
+            // The body does not move and has no header, so it is not followed:
+            // fixHPointer would read payload as a tag.
             break;
         }
         case Tag_LargeByteHeader: {
             break;
         }
         default:
-            // Tag_Int, Tag_Float, Tag_Char, Tag_String, Tag_FieldGroup,
-            // Tag_ByteBuffer, Tag_Tensor, Tag_Free, Tag_Forward: nothing to fix.
+            // Tag_Int, Tag_Float, Tag_Char, Tag_String, Tag_StringUtf8Leaf,
+            // Tag_FieldGroup, Tag_ByteBuffer, Tag_Tensor, Tag_Free,
+            // Tag_Forward: nothing to fix.
             break;
     }
 }
@@ -6806,7 +6832,7 @@ void OldGenSpace::fixHPointer(HPointer& ptr) {
 
     void* fwd = getForwardingAddress(obj);
     if (fwd != nullptr) {
-        ptr = retarget(ptr, fwd);   // keeps a tagged word's bits 43-52 (HEAP_086)
+        ptr = retarget(ptr, fwd);   // keeps the bits above the address
     }
 }
 
@@ -6859,9 +6885,8 @@ void OldGenSpace::freeEvacuatedBuffers() {
         unassigned_blocks_.emplace_back(e.first, e.second);
     }
 
-    // Later positions shift down, keeping their order; ids do not change
-    // (HEAP_048). The page index is not rebuilt (HEAP_049), so each block's
-    // slots are cleared here.
+    // Later positions shift down, keeping their order; ids do not change. The
+    // page index is not rebuilt, so each block's slots are cleared here.
     for (BlockId idx : evacuation_set_) {
         if (!blocks_.isLive(idx)) continue;
         if (config_->old_gen_bitmap_alloc) detachFromAllocation(idx);
@@ -6875,8 +6900,8 @@ void OldGenSpace::freeEvacuatedBuffers() {
     }
 
     evacuation_set_.clear();
-    // The erase left the fixup position past the end; reset it so the
-    // validator's position-range check (HEAP_048) passes.
+    // The erase left the fixup position past the end; reset it so that the
+    // validator's position-range check passes.
     fixup_buffer_index_ = 0;
     fixup_cursor_ = nullptr;
 
@@ -6992,7 +7017,8 @@ void* OldGenSpace::allocateLos(size_t bytes, bool raw, BlockId* block_out) {
 }
 
 void OldGenSpace::freeLosCell(BlockId id, void* cell, size_t cell_size) {
-    // HEAP_097: every heap entry of an external body dies here, so its buffer reference is dropped here.
+    // An external body's entry that is freed singly is freed here, so its
+    // buffer reference is dropped here.
     if (__builtin_expect(!external_.cells.empty(), 0)) dropExternalCell(cell);
     los_.free(id.v, cell, cell_size);
     // A deferred free may still be marked.
@@ -7031,12 +7057,13 @@ void OldGenSpace::losSweepAtMarkEnd() {
         if (b.los & kLosBlock) {
             blocks_.meta(id).live_bytes = los_.usedBytes(id.v);
         } else if (b.is_large && (b.los & kLosRaw) && isMarkedInBlock(id, b.start)) {
-            // A marked raw huge body was never scanned, so nothing attributed
-            // its bytes; left at 0 the shrink would release a live block.
+            // A marked raw huge body was never scanned, so the markers did not
+            // attribute its bytes; left at 0 the shrink would release a live
+            // block.
             blocks_.meta(id).live_bytes = b.totalBytes();
         }
     }
-    // The major triggers count external bytes promoted from here on (HEAP_097).
+    // The major triggers count external bytes promoted from here on.
     external_promoted_since_major_ = 0;
 #if ECO_HEAP_VALIDATE
     validateLosTracking("losSweepAtMarkEnd");
@@ -7124,13 +7151,13 @@ void OldGenSpace::dropExternalCell(void* cell) {
     if (it == external_.cells.end()) return;
     ext::Buffer* buf = it->second.buf;
     external_.cells.erase(it);
-    // Inside a collection (or a heap's teardown): the release waits for the event loop.
+    // A last reference queues the release rather than running it inside the collection.
     ext::unrefFromCollector(buf);
 }
 
 OldGenSpace::ExternalCells::~ExternalCells() {
-    // The heap is going away with its entries in it: every buffer they hold is dropped, and the releases run now,
-    // since no event loop will run for this heap again.
+    // The heap is going away with its entries in it: the reference each entry holds is dropped, and the queued
+    // releases are run here rather than left for a later `runQueued`.
     for (auto& [cell, e] : cells) ext::unrefFromCollector(e.buf);
     const bool any = !cells.empty();
     cells.clear();
@@ -7206,7 +7233,7 @@ void* OldGenSpace::allocateYoungLarge(size_t size, Tag tag, bool initial_color) 
     h.color = saved_color;
     h.pin = 1;
     h.age = 0;
-    storeHeaderRelaxed(hdr, h);                  // one word: never a size without its K
+    storeHeaderRelaxed(hdr, h);                  // one word: never a field count without its extension-word count
 
     registerLargeBody(obj, cell_size, is_large, initial_color, /*kind=*/1);
     char* lo = static_cast<char*>(obj);
@@ -7256,8 +7283,8 @@ void OldGenSpace::promoteYoungLarge(void* obj) {
     // It stays in the index so the major GC frees it when unmarked.
     large_bodies_[id].kind = 2;
     // Age 0, as for a promoted copy. The young bounding box stays wide until
-    // the minor's recompute. A sweep slice may read this header word
-    // concurrently, hence one relaxed whole-word store.
+    // the minor's recompute. The header is written as one relaxed whole-word
+    // store.
     Header hv = loadHeaderRelaxed(obj);
     hv.age = 0;
     storeHeaderRelaxed(obj, hv);
@@ -7359,10 +7386,10 @@ void OldGenSpace::promoteLargeHeader(HPointer body_hp) {
             break;
         }
     }
-    // It stays in the index: the LOS frees memory only through the index,
-    // so an untracked body would never be freed.
+    // It stays in the index: a major finds the dead objects in LOS blocks by
+    // walking the index, so an untracked body in one would never be freed.
     if (id < large_bodies_.size()) large_bodies_[id].kind = 2;
-    // An external body's buffer now lives until a major: the major triggers count its bytes (HEAP_097).
+    // An external body's buffer now lives until a major, so the major triggers count its bytes.
     if (__builtin_expect(!external_.cells.empty(), 0)) {
         auto e = external_.cells.find(body);
         if (e != external_.cells.end() && !e->second.old) {
@@ -7384,8 +7411,9 @@ size_t OldGenSpace::sweepNurseryLargeBodies(bool minor_color) {
            compact_phase_ != CompactionPhase::FixingRefs &&
            "sweepNurseryLargeBodies must not run during compaction");
 
-    // During a compaction nothing is freed: compaction moves blocks and
-    // their metadata. The statistics count the bytes left for a later sweep.
+    // Reached only with asserts off, since the assertion above covers every
+    // phase but Idle: nothing is freed during a compaction. The statistics
+    // count the bytes left for a later sweep.
     if (compact_phase_ != CompactionPhase::Idle) {
 #if ENABLE_GC_STATS
         alloc_stats_.large_body_minor_sweep_skips++;
@@ -7495,8 +7523,8 @@ void OldGenSpace::freeLargeBodyCell(LargeBodyMeta& m) {
                 bm.fully_swept = true;
             }
             blocks_.largeMark(idx) = 0;
-            // A walker sees a free cell. The block is not on a free list, so
-            // it gets no free-list sentinel (age 0).
+            // A walker sees a free cell. The cell goes on no size-class free
+            // list, so it is not marked as listed (age 0).
             Header* hdr = reinterpret_cast<Header*>(m.body_base);
             std::memset(hdr, 0, sizeof(Header));
             hdr->tag = Tag_Free;
@@ -7560,9 +7588,9 @@ void OldGenSpace::freeLargeBodyCell(LargeBodyMeta& m) {
                 frag_stats_.total_free_bytes += m.cell_size;
             } else if (idx.valid() && !blocks_.info(idx).is_large) {
                 testAndClearMarkBitInBlock(idx, m.body_base);
-                // A sentinel keeps the lazy-sweep coalescer off a cell the
-                // sweep may still walk past: during Marking every block will
-                // be swept, during Sweeping only the unswept ones.
+                // During a lazy sweep, a cell put on a list in a block not yet fully
+                // swept is marked as listed, so that the sweep steps over it instead
+                // of merging it.
                 bool need_sentinel = false;
                 switch (gc_phase_) {
                     case GCPhase::Idle:
@@ -7622,7 +7650,7 @@ void OldGenSpace::freeLargeBodyCell(LargeBodyMeta& m) {
 // Metadata validators (ECO_HEAP_VALIDATE only).
 // ===========================================================================
 #if ECO_HEAP_VALIDATE
-// Prints `what` for check site `where` to stderr and aborts.
+/// Prints `what` for check site `where` to stderr and aborts.
 [[noreturn]] static void metaValidateFail(const char* where, const char* what) {
     std::fprintf(stderr, "[heap-validate] %s: %s\n", where, what);
     std::fflush(stderr);

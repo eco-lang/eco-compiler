@@ -1,9 +1,22 @@
 //===- Generate.hpp - Runner.elm from its template ---------------------------===//
 //
-// The generated project's `src/Runner.elm` imports every test module that exposes a test and hands the
-// tests to `Eco.Test.Worker.worker` (the contract with plan 10): the plain `Test` values in one list and the
-// `IndexedSuite` values in another (plans/eco-0.3.0-elm-explorations-09-eco-test-front-end.md, Design 6).
-// The template is `eco-test/templates/Runner.elm`, compiled into eco-test.
+// The program that runs a project's tests has to name each of them, because an Elm program cannot look up the values
+// of its modules while it runs. This component writes the Elm source that does so.
+//
+// That source is the module `Runner`, called the runner here. It imports the modules that hold the tests, puts the
+// tests in two lists, and passes the lists to the function `worker` of the Elm module `Eco.Test.Worker`, which runs
+// the tests it is asked to run and reports their results. There are two lists because there are two sorts of test
+// with different Elm types: plain tests, of type `Test`, and indexed suites, of type `IndexedSuite`. `ExposedTest`
+// says which sort a test is.
+//
+// The runner is made from a template, an Elm file with placeholders where the imports and the two lists go. The
+// imports and both lists are sorted, so the order in which the tests are given does not affect the text. The order of
+// the lists matters because one entry can hold many single tests, and `Eco.Test.Worker` numbers those in the order of
+// the lists: in another order a single test could get another number.
+//
+// The component also supplies the example test module that `eco-test init` writes. The template and the example are the
+// files `Runner.elm` and `Tests.elm` in `eco-test/templates`. Their text is compiled in, so neither is read at run
+// time.
 //
 //===----------------------------------------------------------------------===//
 
@@ -17,16 +30,26 @@
 
 namespace Elm::EcoTest {
 
-// Renders `templateText` for `tests`:
-//   - `{{ imports }}` becomes the sorted `import M` lines of the modules that hold a test;
-//   - `{{ plain_tests }}` and `{{ indexed_suites }}` become the sorted `M.name` entries of each kind joined by
-//     "\n    , ", as elm-test-rs joins them, and an empty list `[ {{ ... }} ]` becomes `[]`.
+/// Returns `templateText` with its placeholders filled in for `tests`:
+///
+///   - `{{ imports }}` becomes a line `import M` for each module `M` in `tests`, sorted and with each module once;
+///   - `{{ plain_tests }}` becomes the plain tests, each written `M.name`, sorted and joined by "\n    , ", which gives
+///     an Elm list with one entry on each line;
+///   - `{{ indexed_suites }}` becomes the indexed suites in the same form.
+///
+/// The template supplies the brackets of a list. If a list has no entries, `[ {{ plain_tests }} ]`, spaces included,
+/// becomes `[]`, and a placeholder that is not in such brackets is removed.
+///
+/// A placeholder must be spelled exactly as here. One that is missing from the template is not reported, and what
+/// belongs there is then missing from the result. A test that is in `tests` twice is listed twice.
 std::string renderRunner(const std::string& templateText, const std::vector<ExposedTest>& tests);
 
-// Renders the built-in template (`templates/Runner.elm`) for `tests`.
+/// Returns the source of the runner for `tests`: the built-in template, filled in as the other overload describes. With
+/// no tests, both lists are empty.
 std::string renderRunner(const std::vector<ExposedTest>& tests);
 
-// Returns the text of `templates/Tests.elm`, the first test module `eco-test init` writes.
+/// Returns the source of the example test module. The module is called `Tests` and exposes one plain test, `suite`,
+/// which groups two small tests.
 std::string initialTestsModule();
 
 } // namespace Elm::EcoTest

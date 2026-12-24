@@ -14,17 +14,19 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Prints `message` as an eco-test error.
+/// Prints `message` to stderr as an error of eco-test.
 void fail(const std::string& message) {
     std::cerr << "eco-test: " << message << "\n";
 }
 
-// Makes `path` absolute from `cwd`.
+/// Returns `path`, taken from `cwd` if it is relative, with `.` and `..` resolved in its text. `cwd` should be
+/// absolute.
 fs::path absoluteFrom(const fs::path& path, const fs::path& cwd) {
     return (path.is_absolute() ? path : cwd / path).lexically_normal();
 }
 
-// Prints the command line of an eco run, with -v.
+/// Prints to stderr that `program` is about to run with `args` in `cwd`, if `-v` was given. The arguments are joined by
+/// spaces without quoting, so the line cannot always be pasted into a shell.
 void showCommand(const CliOptions& options, const std::string& program, const std::vector<std::string>& args,
                  const fs::path& cwd) {
     if (options.verbosity == 0) {
@@ -37,14 +39,17 @@ void showCommand(const CliOptions& options, const std::string& program, const st
     std::cerr << "\n";
 }
 
-// Writes a captured child's output to stderr.
+/// Writes the captured output of a child to stderr: all of its stdout, then all of its stderr.
 void replay(const ProcessResult& result) {
     std::cerr << result.out << result.err;
     std::cerr.flush();
 }
 
-// Runs eco with `args` in `cwd`, captured. On failure prints its output and `what`, and returns false. With
-// -v the output is shown on success too.
+/// Runs `eco` with `args` in `cwd`, waits for it, and returns whether it succeeded.
+///
+/// If it failed, its output is printed, followed by an error that begins with `what`, a phrase such as
+/// `cannot install elm/json`. If it succeeded, its output is printed only if `-v` was given. With `-v` the command line
+/// is printed first in either case.
 bool runEco(const CliOptions& options, const EcoTool& eco, const std::vector<std::string>& args, const fs::path& cwd,
             const std::string& what) {
     showCommand(options, eco.program, args, cwd);
@@ -60,15 +65,16 @@ bool runEco(const CliOptions& options, const EcoTool& eco, const std::vector<std
     return true;
 }
 
-/**
- * eco/test's own package description: its version and the packages it depends on.
- */
+/// What the build needs from the `elm.json` of the eco/test package.
 struct TestPackageInfo {
     std::string version;
-    std::vector<std::string> dependencies;
+    std::vector<std::string> dependencies;  ///< The names only. Test dependencies are not among them.
 };
 
-// Reads eco/test's elm.json from `package`.
+/// Reads the `elm.json` in `package`, the directory of the eco/test package, into `out`. Returns false, with a message
+/// in `error` and `out` unchanged, if there is none that can be opened or it does not describe a package. `out` should
+/// be newly made, since the dependencies are added to those it has, and `error` should be empty, since text already in
+/// it can end up in the message.
 bool readTestPackage(const fs::path& package, TestPackageInfo& out, std::string& error) {
     const std::optional<std::string> text = readTextFile(package / "elm.json");
     if (!text) {
@@ -88,8 +94,17 @@ bool readTestPackage(const fs::path& package, TestPackageInfo& out, std::string&
     return true;
 }
 
-// Pins a package project's dependencies in the scratch application `<gen>/solve/` with `eco install`, unless
-// the pins there were made from the same elm.json text. Fills `solved` on success.
+/// Chooses an exact version for each dependency and test dependency of the package `project`, and sets `solved` to the
+/// application that pins them. Returns false after printing why it failed, and `solved` may then have changed. The
+/// versions are not compared with the package's ranges here.
+///
+/// The application is made in the directory `solve` of the generated root `genRoot`. It starts with fixed versions of
+/// elm/core and elm/json, and `eco install` is run for each other dependency in turn. Once all are installed,
+/// `projectText`, the text of the package's `elm.json`, is saved beside it. If the next call has the same text, it
+/// reads the application back, if it still can, and installs nothing. A call with another text discards the application
+/// and starts again. Of the inputs, only that text is compared, so a change in another, such as the `eco` used, does
+/// not lead to a new choice. This holds even for versions that the caller then rejects, because they are saved before
+/// the caller checks them.
 bool solvePackage(const CliOptions& options, const EcoTool& eco, const std::string& projectText,
                   const ElmJson& project, const fs::path& genRoot, ElmJson& solved) {
     const fs::path solveDir = genRoot / "solve";
@@ -102,6 +117,7 @@ bool solvePackage(const CliOptions& options, const EcoTool& eco, const std::stri
         }
     }
     std::error_code ec;
+    // Removed first, so that a run that fails halfway does not leave a stamp beside an incomplete application.
     fs::remove(stamp, ec);
     bool changed = false;
     // A fresh scratch application each time, so that pins of removed dependencies do not linger.
@@ -114,6 +130,7 @@ bool solvePackage(const CliOptions& options, const EcoTool& eco, const std::stri
     std::vector<std::string> names;
     for (const auto* set : {&project.packageDependencies, &project.packageTestDependencies}) {
         for (const auto& [name, range] : *set) {
+            // The scratch application starts with these two.
             if (name != "elm/core" && name != "elm/json") {
                 names.push_back(name);
             }
@@ -144,8 +161,6 @@ std::string findEco(const CliOptions& options, const FrontEndContext& context) {
     std::error_code ec;
     if (options.compiler) {
         const fs::path given = *options.compiler;
-        // A bare name is looked up on PATH when it runs; a path is made absolute, since eco runs in the
-        // generated root.
         if (given.has_parent_path()) {
             return absoluteFrom(given, context.cwd).string();
         }
@@ -217,7 +232,6 @@ int buildTests(const CliOptions& options, const EcoTool& eco, const FrontEndCont
     std::error_code ec;
     std::string error;
 
-    // The project.
     const std::optional<fs::path> root = findProjectRoot(absoluteFrom(options.project, context.cwd));
     if (!root) {
         fail("I didn't find any elm.json. Are you in an Elm project?");
@@ -238,10 +252,10 @@ int buildTests(const CliOptions& options, const EcoTool& eco, const FrontEndCont
         return 1;
     }
 
-    // The generated project's elm.json.
     const std::vector<std::string> sourceDirs = generatedSourceDirectories(project, *root, genRoot, hasTestsDir);
     std::string elmJson;
     if (project.kind == ElmJson::Kind::Application) {
+        // An indirect dependency does not count, as the test modules could not import it.
         const bool listed = project.direct.count(kTestPackage) > 0 || project.testDirect.count(kTestPackage) > 0;
         if (!checkTestFramework(listed ? pinnedVersion(project, kTestPackage) : "", error) ||
             !checkRequired(project, testPackage.dependencies, error)) {
@@ -253,6 +267,7 @@ int buildTests(const CliOptions& options, const EcoTool& eco, const FrontEndCont
         const bool listed = project.packageDependencies.count(kTestPackage) > 0 ||
                             project.packageTestDependencies.count(kTestPackage) > 0;
         if (!listed) {
+            // Called for its message: an empty version always fails.
             checkTestFramework("", error);
             fail(error);
             return 1;
@@ -273,10 +288,10 @@ int buildTests(const CliOptions& options, const EcoTool& eco, const FrontEndCont
         fail(error);
         return 1;
     }
-    // eco checks that every source directory exists, the generated `src` included, before the query runs.
+    // `eco` refuses an application with a source directory that does not exist, and the query below runs before
+    // `Runner.elm` is written to this one.
     fs::create_directories(genRoot / "src", ec);
 
-    // The test files.
     std::vector<TestFile> files;
     if (!collectTestFiles(*root, context.cwd, testSourceDirectories(project, *root, hasTestsDir), options.testArgs,
                           files, error)) {
@@ -284,11 +299,11 @@ int buildTests(const CliOptions& options, const EcoTool& eco, const FrontEndCont
         return 1;
     }
 
-    // The exposed tests.
     std::vector<fs::path> paths;
     for (const TestFile& file : files) {
         paths.push_back(file.path);
     }
+    // Without this, a file left by an earlier build would hide that this `eco` did not write one.
     fs::remove(genRoot / kExposedTypesFile, ec);
     if (!runEco(options, eco, queryArgs(eco, paths, options.report), genRoot, "the tests do not compile")) {
         return 1;
@@ -305,7 +320,6 @@ int buildTests(const CliOptions& options, const EcoTool& eco, const FrontEndCont
         return 1;
     }
 
-    // The runner.
     if (!writeIfChanged(genRoot / "src" / "Runner.elm", renderRunner(tests), changed, error)) {
         fail(error);
         return 1;

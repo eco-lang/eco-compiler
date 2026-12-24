@@ -1,19 +1,18 @@
-//===- PortRuntime.cpp - Native Elm ports runtime ---------------------------===//
+// A port's effect manager is built from ordinary closures, whose evaluators are in this file. They rely on what the
+// generated code puts in a port's effect leaves (`Fx_Leaf`), where `home` is the port's name:
 //
-// The effect managers here depend on the values generated code puts in a port's effect leaves (PORT_002):
-//   outgoing `port foo : payload -> Cmd msg`:
-//     foo p  ==>  Fx_Leaf{home="foo", value = p}        (the payload itself, boxed)
-//   incoming `port bar : (payload -> msg) -> Sub msg`:
-//     bar tagger  ==>  Fx_Leaf{home="bar", value = tagger}
+//   outgoing `port foo : payload -> Cmd msg`:         `foo p` is a leaf whose value is `p`, the payload itself
+//   incoming `port bar : (payload -> msg) -> Sub msg`: `bar tagger` is a leaf whose value is `tagger`
 //
-// Manager maps:
-//   outgoing cmdMap = \taggers value -> value          (taggers dropped)
-//   incoming subMap = \f g -> (\v -> f (g v))          (composition, `composeTaggers`)
+// A manager's map function says what `Cmd.map` or `Sub.map` does to such a value. An outgoing port's `cmdMap` returns
+// the payload unchanged, because a port command produces no message. An incoming port's `subMap` composes the new
+// function with the tagger.
 //
-// Each manager's onEffects captures its port's handle, the PortInfo*, as an unboxed Int (PORT_011), so dispatch
-// never looks a port up by name.
+// An Int, Float or Char stays raw, with its slot kind beside it, from the leaf to the host's cursor and from the host's
+// value to the tagger.
 //
-//===----------------------------------------------------------------------===//
+// Each manager's `onEffects` captures its port's handle as an unboxed Int, so dispatching an effect looks up no port by
+// name.
 
 #include "PortRuntime.hpp"
 #include "../embed/EcoValue.hpp"
@@ -43,30 +42,32 @@ namespace Elm::Platform {
 
 namespace {
 
+/// Prints `message` to `stderr` and aborts the process.
 [[noreturn]] void portCrash(const std::string& message);
 
-// Returns the 64-bit word that stores `h`.
+/// Returns the 64-bit word that stores `h`.
 inline uint64_t encodeHP(HPointer h) {
     union { HPointer hp; uint64_t val; } u;
     u.hp = h;
     return u.val;
 }
 
-// Returns the HPointer stored in the word `val`; the inverse of encodeHP.
+/// Returns the `HPointer` stored in the word `val`. The inverse of `encodeHP`.
 inline HPointer decodeHP(uint64_t val) {
     union { HPointer hp; uint64_t val; } u;
     u.val = val;
     return u.hp;
 }
 
-// Returns the address of the heap object `h`, or null if `h` is an embedded constant.
+/// Returns the address of the heap object `h`, or null if `h` is an embedded constant. The address is stale after a
+/// collection.
 inline void* resolveHP(HPointer h) {
     if (h.ptr_ind != 0) return nullptr;
     return Allocator::resolveFast(h);
 }
 
-// Appends the elements of the list `list` to `elems`, first to last, each in its own kind: an outgoing port's Int,
-// Float or Char payload stays raw (HEAP_046, PORT_002; no box, REP_BOX_001). Does not allocate on the Elm heap.
+/// Appends the elements of the list `list` to `elems`, first to last, each in its own kind, so that an Int, Float or
+/// Char payload stays raw. Does not allocate on the Elm heap.
 void gatherList(HPointer list, Elm::alloc::RootedElems& elems) {
     Elm::alloc::RootedListCursor cursor(list);
     Elm::Unboxable head;
@@ -77,8 +78,8 @@ void gatherList(HPointer list, Elm::alloc::RootedElems& elems) {
     }
 }
 
-// Appends the closures of the list `list` (an incoming port's taggers, never primitives) to `slots`, first to last.
-// Does not allocate on the Elm heap.
+/// Appends the elements of `list`, an incoming port's list of taggers, to `slots`, first to last. Aborts the process if
+/// one is a raw Int, Float or Char. Does not allocate on the Elm heap.
 void gatherList(HPointer list, Elm::alloc::RootedSlots& slots) {
     Elm::alloc::RootedListCursor cursor(list);
     Elm::Unboxable head;
@@ -90,24 +91,29 @@ void gatherList(HPointer list, Elm::alloc::RootedSlots& slots) {
     }
 }
 
-// Sets `p.kind` from its flags, after its type. Requires `portsMutex_`.
+/// Sets `p.kind` from `p.registered` and `p.incoming`. The caller must hold `portsMutex_` and have stored `p.typeId`
+/// already.
 void publishKind(PortInfo& p) {
     p.kind.store(!p.registered ? kPortUnregistered : (p.incoming ? kPortIn : kPortOut), std::memory_order_release);
 }
 
-// The printed type `t`, for refusals.
+/// Returns the type `t` as text for a refusal message, or "a value" if it has none.
 std::string typeText(uint32_t t) {
     std::string s = embedapi::typePrint(t);
     return s.empty() ? std::string("a value") : s;
 }
 
-// Set while deliverOutgoing calls subscribers on the eco thread, the one place an emit may write straight into the
-// heap (PORT_010).
+/// Whether the calling thread is in a subscriber's callback made by a delivery, the one place where an emit may write
+/// straight into the heap. `subscribe` does not set it for the calls it makes. Set it with `HostCallbackScope`.
 thread_local bool t_inHostCallback = false;
-// The scope in which the eco thread calls subscribers: marks the thread as in a host callback and in a delivery,
-// and forbids collections (HEAP_083).
+/// A mark on the calling thread, from construction to destruction, that it is calling a subscriber in a delivery.
+///
+/// While it lasts `t_inHostCallback` is set, no collection may start unless an `AllowCollectScope` lifts the ban, and
+/// the thread has a delivery id. Scopes nest, and an inner one keeps the outer delivery id. It must be destroyed on the
+/// thread that made it, and cannot be copied or moved.
 class HostCallbackScope {
 public:
+    /// Sets the mark, remembering its previous value.
     HostCallbackScope() : saved_(t_inHostCallback) { t_inHostCallback = true; }
     ~HostCallbackScope() { t_inHostCallback = saved_; }
     HostCallbackScope(const HostCallbackScope&) = delete;
@@ -115,11 +121,11 @@ public:
 private:
     bool saved_;
     NoCollectScope noCollect_;
-    // Borrowed cursors made in the callback record this delivery's id.
+    /// Gives borrowed cursors made in the callback the id by which they are refused once it is over.
     embedapi::DeliveryScope delivery_;
 };
 
-// Returns the port handle an onEffects closure captured as an unboxed Int.
+/// Returns the port whose handle an `onEffects` closure captured, as an unboxed Int, in the argument word `arg`.
 inline PortInfo* capturedPort(void* arg) {
     return reinterpret_cast<PortInfo*>(arg);
 }
@@ -128,38 +134,40 @@ inline PortInfo* capturedPort(void* arg) {
 // Port effect-manager evaluator closures
 // ---------------------------------------------------------------------------
 
-// Evaluates a port manager's init: returns a task that succeeds with the Empty constant, the state of every port
-// manager.
+/// Evaluates a port manager's `init`: returns a task that succeeds with the Empty constant, which is the state of every
+/// port manager.
 void* portInitEvaluator(void* args[]) {
     (void)args;
     HPointer task = Scheduler::instance().taskSucceed(listNil());
     return reinterpret_cast<void*>(encodeHP(task));
 }
 
-// Evaluates a port manager's onSelfMsg (router, selfMsg, state): returns a task that succeeds with the state
-// unchanged. Ports send no self messages.
+/// Evaluates a port manager's `onSelfMsg` (router, message, state): returns a task that succeeds with the state
+/// unchanged. Nothing here sends a port's manager such a message.
 void* portOnSelfMsgEvaluator(void* args[]) {
     uint64_t stateEnc = reinterpret_cast<uint64_t>(args[2]);
     HPointer task = Scheduler::instance().taskSucceed(decodeHP(stateEnc));
     return reinterpret_cast<void*>(encodeHP(task));
 }
 
-// Evaluates an outgoing port manager's onEffects: passes each command's payload to deliverOutgoing, last first,
-// then returns a task that succeeds with the state unchanged. Last first because Elm 0.19.1 hands a manager a
-// batch's commands in reverse (PORT_005): its port delivers `Cmd.batch [ out 1, out 2 ]` as 2, then 1.
-// Slot layout (1 capture + 4 call args):
-//   args[0] = the port's handle (captured unboxed Int)
-//   args[1] = router (unused)
-//   args[2] = cmdList: each element is a payload, an Int, Float or Char unboxed with its kind (HEAP_046)
-//   args[3] = subList (unused; outgoing ports have no subscriptions)
-//   args[4] = state
+/// Evaluates an outgoing port manager's `onEffects`: delivers each command's payload, then returns a task that succeeds
+/// with the state unchanged.
+///
+/// The payloads are delivered last first, because that is the order Elm 0.19.1 gives: `Cmd.batch [ out 1, out 2 ]`
+/// delivers 2, then 1. The list arrives here in the order of the batch.
+///
+/// The arguments, one captured and four from the call:
+///   args[0] = the port's handle, an unboxed Int
+///   args[1] = the router, not used
+///   args[2] = the commands, a list of payloads, in which an Int, Float or Char is raw
+///   args[3] = the subscriptions, not used
+///   args[4] = the state
 void* portOutgoingOnEffectsEvaluator(void* args[]) {
     PortInfo* port = capturedPort(args[0]);
     HPointer cmdList = decodeHP(reinterpret_cast<uint64_t>(args[2]));
     HPointer state = decodeHP(reinterpret_cast<uint64_t>(args[4]));
 
-    // The payloads sit in a rooted sequence, each in its own kind; each delivery reads its element again for each
-    // subscriber.
+    // Rooted, because a direct builder used by a subscriber may collect.
     Elm::StackRootGuard loopGuard(&state);
     Elm::alloc::RootedElems values;
     gatherList(cmdList, values);
@@ -171,15 +179,15 @@ void* portOutgoingOnEffectsEvaluator(void* args[]) {
     return reinterpret_cast<void*>(encodeHP(task));
 }
 
-// Evaluates an incoming port manager's onEffects: makes subList the port's
-// subscriptions with setIncomingSubs, then returns a task that succeeds with
-// the state unchanged.
-// Slot layout (1 capture + 4 call args):
-//   args[0] = the port's handle (captured unboxed Int)
-//   args[1] = router (unused)
-//   args[2] = cmdList (unused; incoming ports have no commands)
-//   args[3] = subList — current composed taggers (one per active Sub)
-//   args[4] = state
+/// Evaluates an incoming port manager's `onEffects`: makes the subscriptions it is given the port's current ones, then
+/// returns a task that succeeds with the state unchanged.
+///
+/// The arguments, one captured and four from the call:
+///   args[0] = the port's handle, an unboxed Int
+///   args[1] = the router, not used
+///   args[2] = the commands, not used
+///   args[3] = the subscriptions, a list with one tagger for each
+///   args[4] = the state
 void* portIncomingOnEffectsEvaluator(void* args[]) {
     PortInfo* port = capturedPort(args[0]);
     HPointer subList = decodeHP(reinterpret_cast<uint64_t>(args[3]));
@@ -191,22 +199,22 @@ void* portIncomingOnEffectsEvaluator(void* args[]) {
     return reinterpret_cast<void*>(encodeHP(task));
 }
 
-// Evaluates an outgoing port's cmdMap (taggers, value): returns `value`. A
-// port command produces no message, so mapping it changes nothing.
+/// Evaluates an outgoing port's `cmdMap` (taggers, value): returns the value unchanged.
 void* outgoingPortMapEvaluator(void* args[]) {
     return args[1];
 }
 
-// Evaluates an incoming port's subMap (f, g): returns a new closure that computes f (g v) for its argument v,
-// each call in its own kinds (`composeTaggers`), so a raw payload and a raw message stay raw.
+/// Evaluates an incoming port's `subMap` (f, g): returns a new closure that computes `f (g v)` for its argument `v`. A
+/// raw payload, message or value in between stays raw.
 void* incomingPortMapEvaluator(void* args[]) {
     HPointer f = decodeHP(reinterpret_cast<uint64_t>(args[0]));
     HPointer g = decodeHP(reinterpret_cast<uint64_t>(args[1]));
     return reinterpret_cast<void*>(encodeHP(composeTaggers(f, g)));
 }
 
-// Builds the effect-manager closures for `port`, incoming or outgoing. The map a port kind does not use (cmdMap for
-// an incoming port, subMap for an outgoing one) is the Empty constant. Allocates, so it may collect.
+/// Returns the closures of the effect manager for `port`, an incoming port if `incoming`. The map that such a port does
+/// not use is the Empty constant. The words in the result are not rooted, so they are stale after the next call that
+/// may collect. May collect.
 PlatformRuntime::ManagerInfo buildPortManager(PortInfo* port, bool incoming) {
     HPointer initCl = listNil();
     HPointer onEffectsCl = listNil();
@@ -218,7 +226,6 @@ PlatformRuntime::ManagerInfo buildPortManager(PortInfo* port, bool incoming) {
     initCl = allocClosure(portInitEvaluator, 0);
     onSelfMsgCl = allocClosure(portOnSelfMsgEvaluator, 3);
 
-    // onEffects: 1 captured slot (the port's handle) + 4 call args.
     onEffectsCl = allocClosure(incoming ? portIncomingOnEffectsEvaluator : portOutgoingOnEffectsEvaluator, 5);
     if (void* clPtr = resolveHP(onEffectsCl)) {
         closureCapture(clPtr, unboxedInt(static_cast<i64>(reinterpret_cast<intptr_t>(port))),
@@ -235,23 +242,23 @@ PlatformRuntime::ManagerInfo buildPortManager(PortInfo* port, bool incoming) {
     info.onSelfMsg = encodeHP(onSelfMsgCl);
     info.cmdMap = incoming ? encodeHP(listNil()) : encodeHP(mapCl);
     info.subMap = incoming ? encodeHP(mapCl) : encodeHP(listNil());
-    // An outgoing port's cmdMap is `outgoingPortMapEvaluator`, the identity: a mapped Int, Float or Char command is
-    // gathered raw without calling it (PORT_002).
+    // Lets a mapped payload be gathered without a call, so that a raw one stays raw.
     info.cmdMapIsIdentity = !incoming;
     return info;
 }
 
-// Prints `message` to stderr and aborts the process.
 [[noreturn]] void portCrash(const std::string& message) {
     std::fprintf(stderr, "eco ports: %s\n", message.c_str());
     std::fflush(stderr);
     std::abort();
 }
 
-// Calls a lent bytes payload's release function, if it has one, once: at `fire`, or when it goes out of scope.
+/// The duty to call a lent buffer's release function with `ctx`, once: at `fire`, or else on destruction. `release` is
+/// null when there is nothing left to call, and setting it to null passes the duty on. It must not be copied.
 struct ReleaseOnExit {
     EcoPortRelease release;
     void* ctx;
+    /// Calls the release function now, if it is still to be called.
     void fire() {
         if (release) release(ctx);
         release = nullptr;
@@ -259,9 +266,11 @@ struct ReleaseOnExit {
     ~ReleaseOnExit() { fire(); }
 };
 
-// Drops an owned value's reference, if it holds one, once: at `fire`, or when it goes out of scope.
+/// The duty to drop one reference to an owned value, once: at `fire`, or else on destruction. `value` is null when
+/// there is none to drop, and setting it to null passes the reference on. It must not be copied.
 struct UnrefOnExit {
     snapshot::Snapshot* value;
+    /// Drops the reference now, if it is still held.
     void fire() {
         if (value) snapshot::unref(value);
         value = nullptr;
@@ -269,13 +278,13 @@ struct UnrefOnExit {
     ~UnrefOnExit() { fire(); }
 };
 
-// The release function of the buffers an emit fills off the heap.
+/// Frees `p`, a buffer that an emit filled outside the heap. It is that buffer's release function.
 void freeRelease(void* p) {
     std::free(p);
 }
 
-// Returns whether a Bytes value of `length` bytes takes the large form (HEAP_026), as `alloc::allocByteBuffer`
-// decides.
+/// Returns whether a Bytes value of `length` bytes is a large one, with its bytes in a separate body. It must agree
+/// with the test in `alloc::allocByteBuffer`.
 bool isLargeLength(size_t length) {
     const size_t total = (sizeof(ByteBuffer) + length + 7) & ~static_cast<size_t>(7);
     return total >= Allocator::instance().getLargeObjectThreshold();
@@ -288,7 +297,7 @@ bool isLargeLength(size_t length) {
 // ---------------------------------------------------------------------------
 
 PortRuntime& PortRuntime::instance() {
-    // Leaked on purpose, so that it outlives any static destructor or thread that might still use it at exit.
+    // Never freed, so that it outlives any thread or static destructor that still uses it at exit.
     static PortRuntime* runtime = new PortRuntime();
     return *runtime;
 }
@@ -302,8 +311,6 @@ PortInfo& PortRuntime::entryLocked(const std::string& name) {
 }
 
 void PortRuntime::ensureExternalReleases() {
-    // The eco thread only. The releases a collection or a builder call queues run on the event loop's next pass,
-    // outside every pause, callback and lock, and at a stop.
     static bool installed = false;
     if (installed) return;
     installed = true;
@@ -313,7 +320,6 @@ void PortRuntime::ensureExternalReleases() {
 
 void PortRuntime::ensureRuntimeHooks() {
     ensureExternalReleases();
-    // Called only on the eco thread, so plain members suffice.
     if (!hooksInstalled_) {
         hooksInstalled_ = true;
         Scheduler::instance().registerAsyncSource(
@@ -322,15 +328,14 @@ void PortRuntime::ensureRuntimeHooks() {
         Scheduler::instance().addStopHook(&PortRuntime::dropPendingAtStop);
     }
 
-    // The slow form gives the thread a heap if it has none, which may start the first generation.
+    // The slow form, because this may be the thread's first use of the heap, which makes the heap.
     RootSet& roots = Allocator::instance().getRootSetSlow();
     const uint64_t gen = Allocator::instance().heapGeneration();
     if (scannerGeneration_ == gen) return;
     if (scannerGeneration_ != 0) {
-        // A heap reset (tests only): the tagger lists are values of the dead heap, and the ports and the payloads
-        // they kept belong to the program that made them. A port keeps its host subscribers, its handle and its
-        // place in the registration order, and may be registered again. Queued payloads are skipped by the drain
-        // (generation and type checks).
+        // The kept payloads and the lists belong to the program that is gone. Payloads still queued are left to
+        // `drainPendingSends`, which drops every `Heap` payload from before the reset, and any other payload whose port
+        // has not been registered again as an incoming one with a type it fits.
         std::vector<snapshot::Snapshot*> dropped;
         {
             std::lock_guard<std::mutex> lock(portsMutex_);
@@ -355,9 +360,10 @@ void PortRuntime::ensureRuntimeHooks() {
                     if (info.subs) evacuate(info.subs);
                 }
             }
-            // The direct builders' stacks (step 8.7); this runs on the eco thread inside the pause, where they are.
+            // The values held by direct builders. Their stacks are in a list that belongs to the eco thread, which is
+            // the thread this scanner runs on, and no root set reports them.
             dyn::ScannedStack::forEachWord([&](uint64_t& word) { evacuate(word); });
-            // Not nested in portsMutex_ (PORT_010).
+            // Taken after `portsMutex_` is released, as the two are never held together.
             std::lock_guard<std::mutex> lock(pendingMutex_);
             const uint64_t g = Allocator::instance().heapGeneration();
             for (PendingSend& item : pendingSends_) {
@@ -378,8 +384,8 @@ void PortRuntime::registerPort(const std::string& name, bool incoming, uint32_t 
     ensureRuntimeHooks();
     reopenQueue();
 
-    // The port name is the effect-manager registry key, so a port named like another manager would replace it.
-    // This check also catches a second registration of the same port, whose manager is already registered.
+    // A manager of the same name would be replaced silently. This also finds a second registration of a port, whose
+    // manager is there already.
     if (PlatformRuntime::instance().hasManager(name)) {
         portCrash("port name '" + name + "' collides with an existing effect manager");
     }
@@ -409,14 +415,13 @@ void PortRuntime::registerIncoming(const std::string& name, uint32_t typeId) { r
 void PortRuntime::registerOutgoing(const std::string& name, uint32_t typeId) { registerPort(name, false, typeId); }
 
 void PortRuntime::setIncomingSubs(PortInfo* port, HPointer subsList) {
-    ensureRuntimeHooks();   // the word stored below needs this generation's scanner
+    ensureRuntimeHooks();   // the list needs a root scanner in this heap generation
     std::lock_guard<std::mutex> lock(portsMutex_);
     if (!port || !port->incoming) return;
     port->subs = encodeHP(subsList);
 }
 
 void PortRuntime::deliverOutgoing(PortInfo* port, const HPointer& value) {
-    // `value` is the caller's slot (rooted, or a constant on a thread with no heap); nothing is pushed here.
     PayloadRef ref;
     ref.boxed = &value;
     deliverOutgoingRef(port, ref);
@@ -430,7 +435,8 @@ void PortRuntime::deliverOutgoing(PortInfo* port, const Elm::alloc::RootedElems&
 }
 
 namespace {
-// The payload `p` as a slot of port type `type`, read now (a boxed value may have moved).
+/// Returns the payload at `p`, whose type is `type`, as it is now. The result is not rooted, so a boxed one is stale
+/// after a collection.
 inline tg::Slot slotOf(const PortRuntime::PayloadRef& p, uint32_t type) {
     if (!p.elems) return tg::Slot{hpBits(*p.boxed), 0, type};
     const Unboxable u = p.elems->get(p.index);
@@ -441,17 +447,16 @@ inline tg::Slot slotOf(const PortRuntime::PayloadRef& p, uint32_t type) {
 }  // namespace
 
 void PortRuntime::deliverOutgoingRef(PortInfo* port, PayloadRef payload) {
-    // Declared first, so that the references it holds, and any `destroy` they run, go after the callback scope
-    // below has ended.
+    // Declared first, so destroyed last: any `destroy` that dropping these references runs is called with the lock
+    // released.
     std::vector<std::shared_ptr<PortSink>> sinksCopy;
     const uint32_t type = typeOf(port);
     {
         std::lock_guard<std::mutex> lock(portsMutex_);
         if (port->sinks.empty()) {
             if (!port->everSubscribed) {
-                // Kept as an owned value: the heap value may move once this returns. Buffering stops after the
-                // first subscriber, so a port whose subscribers have all left does not grow without bound. An Int,
-                // Float or Char is retained raw with its kind.
+                // Copied, because the heap value may move or die once this returns. Ending this at the first subscriber
+                // keeps a port whose subscribers have all left from filling memory.
                 std::string err;
                 snapshot::Snapshot* s = snapshot::retain(slotOf(payload, type), &err);
                 if (s) {
@@ -465,32 +470,28 @@ void PortRuntime::deliverOutgoingRef(PortInfo* port, PayloadRef payload) {
         }
         sinksCopy = port->sinks;
     }
-    // Called outside the lock, because a callback may call back into this registry, through the transition frame
-    // (HEAP_083, HEAP_096). Each subscriber gets a cursor made from the rooted element, which a collection in an
-    // earlier subscriber's direct build may have moved: the element is read again for each one, never passed by
-    // value.
     for (const auto& sink : sinksCopy) callHostWithBoundary(*sink, port, payload, type);
 }
 
-// The transition frame (HEAP_096, plans/native-port-values.md step 8.2). Not inlined and not a tail call, so its
-// frame is live for the whole callback; the context captured in it is where a collection inside the callback (a
-// direct-builder call) starts its stack walk, below the host's frames, which may have no unwind information.
+// Must be neither inlined nor left by a tail call: the context captured here describes this function's frame, which
+// must be live for as long as a collection in the callback may start its stack walk from it. The host's frames, which
+// may have no unwind information, are then not walked.
 __attribute__((noinline)) void PortRuntime::callHostWithBoundary(PortSink& sink, PortInfo* port, PayloadRef payload,
                                                                  uint32_t type) {
     StackUnwind::Context ctx{StackUnwind::NoCapture{}};
     StackUnwind::captureHere(ctx);
     ThreadLocalHeap* heap = Allocator::instance().getCurrentThreadHeap();
     if (heap == nullptr) {
-        // A thread with no heap (tests): nothing can collect, there is no root stack for a handle table, and so no
-        // direct builder; the callback gets its cursor and nothing else.
+        // Only in tests. With no heap there is nothing to collect and no root stack for the handle table of a
+        // `DeliveryFrame`, so there are no pins or direct builders.
         HostCallbackScope scope;
         const embedapi::Rep cursor = embedapi::borrowed(slotOf(payload, type));
         sink.cb(reinterpret_cast<const eco_value*>(&cursor), sink.user);
         return;
     }
-    // Only the outermost is recorded: a walk from it covers every frame below an inner one too. Tests only: with
-    // ECO_TEST_NO_HOST_BOUNDARY=1 the stack walk ignores it (it still lets direct builds collect), the negative
-    // control of PortDirectBuildNoCfiTest.
+    // A walk from the outermost boundary leaves out every frame of an inner one too, so an inner call records none. For
+    // tests, `ECO_TEST_NO_HOST_BOUNDARY=1` makes the walk ignore the boundary, while direct builders may still collect,
+    // so that a test can show what the boundary is for.
     static const bool walkIgnoresBoundary = [] {
         const char* e = std::getenv("ECO_TEST_NO_HOST_BOUNDARY");
         return e != nullptr && e[0] == '1';
@@ -499,8 +500,7 @@ __attribute__((noinline)) void PortRuntime::callHostWithBoundary(PortSink& sink,
     const bool outermost = heap->hostBoundary() == nullptr;
     if (outermost) heap->setHostBoundary(&ctx);
     {
-        // The handle table, payload first, rooted for the call. The payload is read from its rooted element here,
-        // after the context capture, and again for the cursor.
+        // The payload is read here for the handle table, and again below for the cursor.
         embedapi::DeliveryFrame frame(port, slotOf(payload, type));
         HostCallbackScope scope;
         const int savedAllowed = heap->allowedDepth();
@@ -550,8 +550,6 @@ void PortRuntime::drainPendingSends() {
         }
     }
 
-    // Only what is queued now: an item queued while these run waits for the next call, so that a port ping-pong
-    // cannot keep the event loop here.
     size_t budget;
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
@@ -568,7 +566,8 @@ void PortRuntime::drainPendingSends() {
         PortInfo* port = item.port;
 
         HoldRelease release(item.hold);
-        // A lent buffer goes back to the host, and an owned value is dropped, however this item ends.
+        // However this item ends, its value is dropped and its buffer released, unless a Bytes value has taken over
+        // that release. Its hold is released last.
         ReleaseOnExit lent{item.release, item.ctx};
         UnrefOnExit owned{item.value};
 
@@ -577,7 +576,7 @@ void PortRuntime::drainPendingSends() {
         const EcoTypeGraph* portGraph;
         {
             std::lock_guard<std::mutex> lock(portsMutex_);
-            // A port not registered in this heap generation is dropped.
+            // A heap reset (tests only) has unregistered the port.
             if (!port->registered || !port->incoming) continue;
             subsEnc = port->subs;
             portType = typeOf(port);
@@ -585,51 +584,43 @@ void PortRuntime::drainPendingSends() {
         }
         if (item.kind == PendingSend::Kind::Heap && item.generation != Allocator::instance().heapGeneration())
             continue;
-        // A value made for another program's types (a test heap reset in between) is dropped, as are lent or
-        // copied bytes for a port that is no longer of type Bytes. A Heap item (an emit's, a direct build's) is of
-        // the port's type and is covered by the generation check.
+        // The port may have been registered again, by another program with other types, since the payload was checked
+        // (tests only). A `Heap` payload needs no such check, as its generation has been compared.
         if (item.kind == PendingSend::Kind::Value &&
             (item.value->graph != portGraph || item.value->root.type != portType))
             continue;
         if (item.kind == PendingSend::Kind::Bytes && embedapi::typeKind(portType) != ECO_BYTES) continue;
 
         HPointer subs = (subsEnc == 0) ? listNil() : decodeHP(subsEnc);
-        // The payload in its own kind (REP_BOX_001): `payloadHP` holds it, rooted, when it is boxed; a raw Int,
-        // Float or Char is in `payload` alone and is never rooted.
+        // A boxed payload is in `payloadHP`, which is rooted. A raw one is in `payload` alone.
         HPointer payloadHP = listNil();
         KSlot payload = boxedSlot(listNil());
         Elm::StackRootGuard guard({ &subs, &payloadHP });
 
         if (item.kind == PendingSend::Kind::Heap) {
-            // The value an emit or a direct build made (PORT_010), raw with its kind when it is an Int, Float or
-            // Char. It left the scanner's view when it was popped, and is rooted from here on when boxed; nothing
-            // has allocated since.
+            // The scanner has not seen this value since it left the queue. Nothing has collected since then.
             payload = KSlot{item.heap, item.heapKind};
             if (payload.kind == 0) payloadHP = decodeHP(item.heap);
         } else if (item.kind == PendingSend::Kind::Bytes) {
             if (item.release && isLargeLength(item.length)) {
-                // A large lent buffer is not copied: the Bytes value reads it in place, and the release comes when
-                // the program no longer holds it (HEAP_097).
+                // The value takes over the release: it reads the buffer in place.
                 ext::Buffer* buf = ext::make(item.data, item.length, item.release, item.ctx, /*hostLent=*/true);
                 lent.release = nullptr;
                 payloadHP = Allocator::instance().allocExternalLarge(false, buf, item.data, item.length);
             } else {
-                // The one copy of an incoming buffer.
                 const uint8_t* data = item.release ? item.data : item.copy.data();
                 payloadHP = allocByteBuffer(data, item.length);
                 lent.fire();
             }
         } else {
-            // An owned value, copied into the heap. May collect; `subs` and `payloadHP` are rooted.
             tg::Slot s = snapshot::materialize(*item.value);
             owned.fire();
             payload = KSlot{s.bits, static_cast<uint8_t>(s.kind)};
             if (payload.kind == 0) payloadHP = unboxableOf(payload).p;
         }
 
-        // The taggers last first, as Elm 0.19.1 applies a batch's subscriptions to one port (PORT_005). Each gets
-        // the payload in its own kind (a tagger whose slot is boxed boxes it, its ABI), and the message it makes
-        // goes to `deliverToApp` in its own kind (PLAT_MSG_001).
+        // Last first, as Elm 0.19.1 applies a batch's subscriptions to one payload. The list is copied to `taggers`
+        // first, so a message that changes the subscriptions does not affect this payload.
         Elm::alloc::RootedSlots taggers;
         gatherList(subs, taggers);
         for (size_t i = taggers.size(); i > 0; --i) {
@@ -639,7 +630,6 @@ void PortRuntime::drainPendingSends() {
             PlatformRuntime::instance().deliverToApp(msg);
         }
     }
-    // What was queued meanwhile is processed on the event loop's next turn.
     if (hasPendingSends()) Scheduler::instance().notifyWorkAvailableFromAsync();
 }
 
@@ -668,7 +658,7 @@ HPointer PortRuntime::takeQueuedHeapForTest() {
     if (item.heapKind != 0) {
         Unboxable u;
         std::memcpy(&u, &item.heap, sizeof u);
-        return Elm::alloc::boxElement(u, item.heapKind);   // this test accessor's contract is an HPointer
+        return Elm::alloc::boxElement(u, item.heapKind);   // the result has no room for a kind
     }
     return decodeHP(item.heap);
 }
@@ -682,7 +672,6 @@ void PortRuntime::dropPendingAtStop() {
     PortRuntime& self = instance();
     std::deque<PendingSend> dropped;
     {
-        // From here on nothing is queued (enqueueSend), so nothing can be left behind unreleased.
         std::lock_guard<std::mutex> lock(self.pendingMutex_);
         self.stopped_ = true;
         dropped.swap(self.pendingSends_);
@@ -726,8 +715,8 @@ PortRuntime::SendResult PortRuntime::sendValue(PortInfo* port, snapshot::Snapsho
         std::lock_guard<std::mutex> lock(portsMutex_);
         graph = port->graph;
     }
-    // Checked here, on the sending thread, so that a host learns of a wrong value from this call (PORT_009). A
-    // builder already checked every part; an owned value from elsewhere is checked by its type.
+    // The root's type is enough, because the parts of an owned value were checked against it when it was built or came
+    // from the program. The graph is compared because the same id means another type in another program (tests only).
     if (value->root.type != type || value->graph != graph) {
         lastError() = std::string("Trying to send an unexpected type of value through port `") + port->name +
                       "`:\nExpecting " + typeText(type) + ", not " + typeText(value->root.type);
@@ -738,7 +727,7 @@ PortRuntime::SendResult PortRuntime::sendValue(PortInfo* port, snapshot::Snapsho
     item.port = port;
     item.value = value;
     if (!enqueueSend(item)) return SendResult::NotAPort;
-    owned.value = nullptr;   // queued
+    owned.value = nullptr;   // the queue holds the reference now
     return SendResult::Queued;
 }
 
@@ -753,7 +742,7 @@ PortRuntime::SendResult PortRuntime::sendBuilder(PortInfo* port, eco_builder* b)
         lastError() = std::string("Trying to send an unexpected type of value through port `") + port->name +
                       "`:\n" + embedapi::builderError(b);
         embedapi::builderFree(b);
-        // A builder made for a port that was not then a registered incoming port says so.
+        // The builder was made for a port that was not a registered incoming one at the time.
         return status == ECO_BUILD_NOT_A_PORT ? SendResult::NotAPort : SendResult::Rejected;
     }
     eco_owned_value* o = embedapi::builderFinish(b);
@@ -780,8 +769,6 @@ PortRuntime::SendResult PortRuntime::sendDirect(PortInfo* port, eco_builder* b) 
         embedapi::lastErrorText() = "eco: a direct builder is sent to its own port";
         return refuse("a direct builder is sent to the port it was made for (ECO_BUILD_WRONG_PORT)");
     }
-    // Finished in its delivery, where collections are allowed: the value, in the heap, queued as an emit's is; an
-    // Int, Float or Char root raw with its kind (no box, REP_BOX_001).
     tg::Slot root{};
     if (embedapi::finishDirectSlot(b, &root) != 0) return refuse(embedapi::builderError(b));
     PendingSend item;
@@ -817,11 +804,12 @@ int PortRuntime::emit(PortInfo* port, size_t capacity, EcoBytesFill fill, void* 
     if (t_inHostFill) return kEmitNested;
     if (!isBytesIn(port)) return kEmitNotAPort;
 
-    // The bytes to queue off the heap: a malloc'd buffer of at least `n` bytes,
-    // which `sendBuffer` lends and the eco thread copies in.
+    // Queues the first `n` bytes of `buf`, a buffer from `malloc` that this takes over. `fellBack` says which count to
+    // raise.
     auto queueOffHeap = [&](uint8_t* buf, size_t n, bool fellBack) -> int {
         if (!sendBuffer(port, buf, n, &freeRelease, buf)) {
-            // Only when the program stopped, or (tests only) its heap was reset, since the check above.
+            // The program has stopped, perhaps before this emit began, or, in tests, the heap was reset since the check
+            // above.
             std::free(buf);
             return kEmitNotAPort;
         }
@@ -830,12 +818,9 @@ int PortRuntime::emit(PortInfo* port, size_t capacity, EcoBytesFill fill, void* 
     };
 
     bool fellBack = false;
-    // The thread-local is set only on the eco thread; the heap check is a backstop for a delivery made on a
-    // thread with no heap (tests), where only the off-heap path is possible.
+    // A thread with no heap can be in a delivery only in tests.
     if (t_inHostCallback && Allocator::instance().getCurrentThreadHeap() != nullptr) {
-        // The direct path (PORT_010): the bytes are written into a new Bytes
-        // value allocated without collecting, and nothing collects until the
-        // value is queued, so it stays where it is.
+        // Nothing collects from here until the value is queued, where the root scanner sees it, so it needs no root.
         const bool forced = testForceOffHeap_.load();
         NoCollectBytes blank{hpFromBits(0), nullptr};
         if (capacity > 0 && !forced) {
@@ -856,14 +841,15 @@ int PortRuntime::emit(PortInfo* port, size_t capacity, EcoBytesFill fill, void* 
                 return kEmitOverrun;
             }
 
-            // The form allocByteBuffer(n) would give the value.
+            // From here on the value gets the form, small or large, that `allocByteBuffer(n)` would give it.
             HPointer value = emptyBytes();
             if (n == capacity && n > 0) {
                 value = blank.hp;
             } else if (n > 0) {
                 if (isLargeLength(capacity) && isLargeLength(n) && 2 * n >= capacity) {
-                    // A large header's size is only the logical length; the
-                    // header has not survived a collection, so it may change.
+                    // The size in a large header is only the length of its body, not of the object, and this header has
+                    // not been through a collection, so it may still change. A fill below half the capacity is copied,
+                    // to give up the unused memory.
                     static_cast<LargeByteHeader*>(Allocator::resolveFast(blank.hp))
                         ->header.size = static_cast<u32>(n);
                     value = blank.hp;
@@ -886,7 +872,7 @@ int PortRuntime::emit(PortInfo* port, size_t capacity, EcoBytesFill fill, void* 
             item.port = port;
             item.heap = encodeHP(value);
             item.generation = Allocator::instance().heapGeneration();
-            // Refused only once the program has stopped; the value is then garbage.
+            // The value is then garbage.
             if (!enqueueSend(item)) return kEmitNotAPort;
             emitStats_.direct.fetch_add(1, std::memory_order_relaxed);
             return kEmitQueued;
@@ -894,7 +880,6 @@ int PortRuntime::emit(PortInfo* port, size_t capacity, EcoBytesFill fill, void* 
         fellBack = true;
     }
 
-    // The off-heap path.
     uint8_t* buf = static_cast<uint8_t*>(std::malloc(capacity > 0 ? capacity : 1));
     if (!buf) return kEmitNoMemory;
     size_t n;
@@ -918,8 +903,8 @@ int PortRuntime::emit(PortInfo* port, size_t capacity, EcoBytesFill fill, void* 
 }
 
 bool PortRuntime::enqueueSend(PendingSend& item) {
-    // Acquired before the item is queued, so the event loop never sees an empty queue and no hold while a send is
-    // in flight.
+    // Before the item is queued, so that the event loop never finds a queue emptied and no hold while a send is under
+    // way.
     HoldToken hold = Scheduler::instance().acquireHold(HoldKind::Port, "port.in");
     bool queued = false;
     {
@@ -931,8 +916,6 @@ bool PortRuntime::enqueueSend(PendingSend& item) {
         }
     }
     if (!queued) {
-        // Refused: the program has stopped (dropPendingAtStop). Nothing was queued, and `item`'s resources stay
-        // with the caller.
         Scheduler::instance().releaseHold(hold);
         return false;
     }
@@ -945,9 +928,10 @@ bool PortRuntime::subscribe(PortInfo* port, EcoValueCallback cb, void* user, Eco
     auto sink = std::make_shared<PortSink>();
     sink->cb = cb;
     sink->user = user;
-    // The subscription is installed only when the buffer is found empty. Until then deliveries on the eco thread
-    // keep appending to the buffer, so this loop hands them over too, in order, and the eco thread does not call cb
-    // while the flush runs. A flush is no delivery: `cb` gets owned cursors, on this thread.
+    // The subscription is made only when no kept payload is left. Until then, unless another subscription is made
+    // first, a delivery on the eco thread keeps its payload for the next round here. So for this subscription `cb` gets
+    // them in order and is not called on two threads at once. `subscribe` opens no delivery for these calls: unless it
+    // is itself called inside one, collections are not held off, and an emit made in such a call goes off the heap.
     while (true) {
         std::vector<snapshot::Snapshot*> batch;
         {
@@ -972,7 +956,7 @@ bool PortRuntime::subscribe(PortInfo* port, EcoValueCallback cb, void* user, Eco
 
 bool PortRuntime::unsubscribe(PortInfo* port, EcoValueCallback cb, void* user) {
     if (port == nullptr) return false;
-    // Dropped after the lock, so that its `destroy` runs with no lock held.
+    // Declared outside the lock, so that a `destroy` this runs is called with the lock released.
     std::shared_ptr<PortSink> victim;
     {
         std::lock_guard<std::mutex> lock(portsMutex_);
@@ -998,8 +982,6 @@ const char* PortRuntime::portName(int i) {
     if (i < 0 || i >= static_cast<int>(registrationOrder_.size())) {
         return nullptr;
     }
-    // Valid for the rest of the process: registrations are never removed and the deque does not move its elements
-    // as it grows.
     return registrationOrder_[static_cast<size_t>(i)].c_str();
 }
 
@@ -1016,18 +998,22 @@ int PortRuntime::isIncoming(const char* name) {
 // ---------------------------------------------------------------------------
 // C ABI
 // ---------------------------------------------------------------------------
-//
-// The port functions of eco_embed.h are written once, in eco_port_api.inc, and compiled twice: weak here, for
-// programs that link this file without embed/eco_embed.cpp (the JIT test binary), and strong in eco_embed.cpp,
-// whose symbols a shared-library link can export while EcoRuntimeStatic's are hidden (--exclude-libs). On Windows
-// only this copy exists, not weak.
+// The port functions of `eco_embed.h` are written once, in `eco_port_api.inc`, and compiled twice. This copy is for
+// programs that link this file without `embed/eco_embed.cpp`, and is weak so that the one there is used if both are
+// linked. The other copy exists because a shared library can export its symbols while those of the runtime's static
+// library are hidden. On Windows this is the only copy, and is not weak.
 #if defined(_WIN32)
+/// The specifier of the C functions defined here and in `eco_port_api.inc`: none on Windows, where there is no other
+/// copy of them.
 #define ECO_API_LINKAGE
 #else
+/// The specifier of the C functions defined here and in `eco_port_api.inc`: weak, so that the copy in
+/// `embed/eco_embed.cpp` is used if both are linked.
 #define ECO_API_LINKAGE __attribute__((weak))
 #endif
 #include "eco_port_api.inc"
 
-// The embedding library's copy reads the program's constant instead (eco_embed.cpp), which is known before start.
+// Reads the type the program registered as it started. The copy in `embed/eco_embed.cpp` reads the program's
+// `__eco_program_info`, and so knows the type before the start.
 extern "C" ECO_API_LINKAGE uint32_t eco_flags_type(void) { return Elm::Platform::PlatformRuntime::flagsType(); }
 #undef ECO_API_LINKAGE

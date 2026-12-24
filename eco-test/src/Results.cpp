@@ -27,10 +27,12 @@ namespace Frames = ::EcoTest::Frames;
 
 namespace {
 
-// The size of one positioned read of a result file.
+/// The number of bytes `FrameReader::read` asks for at a time. It asks for more to complete a larger frame, and for
+/// fewer near its limit.
 constexpr std::size_t kReadChunk = 1024 * 1024;
 
-// Reads up to `n` bytes at `offset` of `fd` into `out` (appended). Returns the count, 0 at end of file, -1 on error.
+/// Appends to `out` up to `n` bytes of the file `fd`, from position `offset` on. Returns the number appended, 0 at the
+/// end of the file, or -1 on an error, which leaves `out` unchanged. Fewer than `n` does not mean the end of the file.
 long preadAppend(int fd, uint64_t offset, std::size_t n, std::string& out) {
     const std::size_t old = out.size();
     out.resize(old + n);
@@ -99,7 +101,6 @@ bool FrameReader::read(uint64_t limit, bool exact, const std::function<void(cons
         return false;
     }
     for (;;) {
-        // Decode what is buffered.
         std::size_t consumed = 0;
         const std::vector<Frames::Frame> frames = Frames::decodeFrames(buffer_, consumed);
         for (const Frames::Frame& f : frames) {
@@ -115,7 +116,8 @@ bool FrameReader::read(uint64_t limit, bool exact, const std::function<void(cons
             buffer_.clear();
             return true;
         }
-        // A malformed frame at the head of the buffer ends the readable part.
+        // `decodeFrames` does not say whether it stopped at a malformed frame or at one that needs more bytes, so its
+        // test of the magic and the kind is repeated here.
         if (buffer_.size() >= Frames::kHeaderBytes) {
             const auto* p = reinterpret_cast<const unsigned char*>(buffer_.data());
             if (p[0] != Frames::kFrameMagic || p[1] < 1 || p[1] > 5) {
@@ -126,7 +128,6 @@ bool FrameReader::read(uint64_t limit, bool exact, const std::function<void(cons
                 return true;
             }
         }
-        // Read more: at least the rest of the frame at the head, in 1 MiB steps.
         const uint64_t have = offset_ + buffer_.size();
         std::size_t want = kReadChunk;
         if (buffer_.size() >= Frames::kHeaderBytes) {
@@ -150,7 +151,8 @@ bool FrameReader::read(uint64_t limit, bool exact, const std::function<void(cons
                         std::to_string(limit);
                 return false;
             }
-            buffer_.clear();  // A cut-off frame after a crash: ignored.
+            // `offset_` stays at the start of a frame that is cut off, so a later call reads it again.
+            buffer_.clear();
             return true;
         }
     }
@@ -287,7 +289,7 @@ void ResultStore::writeLine(const std::string& line) {
 
 namespace {
 
-// Writes the "log" member.
+/// Writes the "log" member of a line, with null as its value if `log` is absent or has a length of 0.
 void writeLog(JsonWriter& w, const std::optional<LogRef>& log) {
     w.key("log");
     if (!log || log->bytes == 0) {
@@ -346,7 +348,8 @@ void ResultStore::writeCrashLine(int64_t id, int32_t sub, const std::vector<std:
     }
     w.end();
     w.key("durationMs").raw(jsNumberToString(durationMs));
-    // The vendored Failure.encode form of { given = Nothing, description, reason = Custom }.
+    // This has the form that elm-test gives a failure without a `given` and with the reason `Custom`, so that readers
+    // of the file can treat it like the failures that workers report.
     w.key("failures").beginArray().beginObject();
     w.key("given").null();
     w.key("description").string(description);

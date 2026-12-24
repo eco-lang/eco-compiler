@@ -1,10 +1,19 @@
-// Unit tests of the Debug kernel (elm-kernel/src/core/Debug).
+// `Debug.todo` prints a message and ends the process. While output is captured, text written to the thread's print
+// destination, as the C++ `Debug.log` kernel writes it, goes to an in-memory stream, and the process may exit without
+// publishing that stream. A message written there would be lost, and the program would die with status 1 and no
+// explanation. This test guards against that.
 //
-// todo-message-under-capture (DEBUG-01): Elm_Kernel_Debug_todo wrote its message with eco_output_text and then
-// called exit(1). Under output capture (eco_set_output_stream, which the JIT runner and the harness install) the
-// text landed in the capture stream, and exit(1) never flushes or publishes that stream, so the program died
-// with status 1 and no message anywhere; it now writes to stderr. The case runs Debug.todo "boom" in a forked
-// child with a capture stream installed and looks for the message on the child's stderr.
+// The fixture is a forked child process with a fresh heap and a capture stream installed. The child calls the kernel
+// function behind `Debug.todo` with the string "boom", and the parent reads the child's exit status and stderr.
+//
+// What the test establishes:
+// - The child exits with status 1, rather than returning from the call or dying from a signal.
+// - The child's stderr contains "Debug.todo: boom".
+//
+// On Windows the test is registered but checks nothing, and passes.
+//
+// Among what is not tested: that the capture stream stays empty, `Debug.todo` without capture, the variants of
+// `Elm_Kernel_Debug_todo` that have a raw Int, Float or Char result, `Debug.log` and `Debug.toString`.
 
 #include "DebugKernelTest.hpp"
 
@@ -28,18 +37,19 @@ using namespace Elm;
 
 namespace {
 
-// DEBUG-01: Debug.todo's message must reach stderr even while output is captured.
+/// Checks that `Debug.todo`, called while output is captured, exits with status 1 and writes its message to stderr. On
+/// Windows it checks nothing.
 void testDebugTodoMessageUnderCapture() {
 #if !defined(_WIN32)
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
-        ::alarm(30);   // a hang in exit() must not hang the test binary
+        ::alarm(30);   // ends the child with a signal if it hangs, in `exit` for example
         initAllocator();
-        // The JIT runner's startOutputCapture state: a capture stream on this thread.
+        // Never freed: the stream must stay valid for as long as it is this thread's print destination.
         eco_set_output_stream(new std::ostringstream);
         std::u16string msg = u"boom";
         HPointer s = alloc::allocString(reinterpret_cast<const u16*>(msg.data()), msg.size());
         Elm_Kernel_Debug_todo(HPtr::fromHPointer(s));
-        return 42;   // not reached: Debug.todo exits
+        return 42;   // unreachable, because the kernel is `[[noreturn]]`; gives the lambda its `int` result
     });
     if (!WIFEXITED(r.status)) {
         TEST_FAIL("DEBUG-01: child did not exit normally (status " + std::to_string(r.status) +

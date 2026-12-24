@@ -1,23 +1,30 @@
-//===- EcoToLLVMTypes.cpp - Type and constant lowering patterns -----------===//
+//===- EcoToLLVMTypes.cpp - Constant and string literal lowering ----------===//
 //
-// The eco-to-llvm conversion patterns for the operations that produce an Elm value without allocating a new
-// object: `eco.constant`, `eco.constant.null_cons`, `eco.constant.spare` and `eco.string_literal`.
+// The operations that name a fixed value, `eco.constant`, `eco.constant.null_cons`, `eco.constant.spare` and
+// `eco.string_literal`, have to become LLVM IR that yields that value. This file holds their conversion patterns, and
+// the code that creates the globals holding the text of string literals and of string-case patterns.
 //
-// The two constant operations need no heap object at all. An embedded constant (False, True, or Empty, which
-// stands for Unit, Nil, Nothing and the empty String among others) and a null-cons word (a nullary constructor
-// with its declaration index in bits 43-52) are HPointer words that are not addresses, so each lowers to an
-// `i64` constant converted by `inttoptr` to `ptr addrspace(1)`. The words come from `value_enc::encodeConstant`
-// and `value_enc::encodeNullCons` in EcoToLLVMInternal.h, which own the encoding.
+// The three constant operations need no heap object. Each stands for an embedded constant: a word that has the form of
+// a heap reference but is not an address. These operations produce three groups of them. False, True and Empty have
+// fixed words; Empty stands, among others, for Unit, the empty list, the empty String and, for most types, `Nothing`. A
+// null-cons word stands for a constructor without fields and holds the constructor's index in bits 43-52. A spare word
+// is the Empty word with a level of 1 or more in those bits; it stands for the constructor without fields in some types
+// whose usual word for it is taken, as `spareWordFor` in `allocator/Heap.hpp` explains. Each operation lowers to an
+// `i64` constant converted by `inttoptr` to `ptr addrspace(1)`. The encodings belong to `value_enc` in
+// EcoToLLVMInternal.h.
 //
-// A non-empty string literal does need an object, built at run time by a runtime call from a constant global
-// `__eco_str_<h>`, named by its text's content (`stringGlobalName`, CGEN_116), so equal texts share a global
-// and no name depends on where a literal occurs. The empty literal is the Empty constant and has no global.
-// The rest of the file follows from one constraint: the body conversion runs in parallel and may not create
-// module-level symbols, so every global is created beforehand, serially, by `preMaterializeStringLiterals`;
-// the pattern recomputes the name from the text. A literal whose bytes are all below 0x80 is
-// stored as `[L x i8]` and built by `eco_alloc_string_literal_utf8`; any other is converted to UTF-16, stored
-// as `[L x i16]`, and built by `eco_alloc_string_literal`. Both halves choose with `isAsciiLiteral`, which
-// looks only at the bytes, so they agree without sharing any state.
+// A non-empty string literal does need an object. Its text goes into a constant global, which is only the source data
+// and not an Elm String, and a runtime call returns the String for that global. The empty literal is the Empty constant
+// and has no global. The global is named by its text (`stringGlobalName`), so equal texts share one, and no name
+// depends on where a literal occurs.
+//
+// The rest of the file follows from one constraint: the body conversion may run in parallel and must not create
+// module-level symbols. The globals are therefore created beforehand, serially: those of literals by
+// `preMaterializeStringLiterals`, and those of string-case patterns by `preMaterializeStringCases` in
+// EcoToLLVMControlFlow.cpp. The pattern for literals computes the name again from the text. Text whose bytes are all
+// below 0x80 is stored as `[n x i8]` and read by `eco_alloc_string_literal_utf8`. Any other text is stored as UTF-16
+// units, `[n x i16]`, and read by `eco_alloc_string_literal`. The code that creates a global and the pattern for
+// literals both choose with `isAsciiLiteral`, which looks only at the bytes, so they agree without sharing any state.
 //
 //===----------------------------------------------------------------------===//
 
@@ -37,11 +44,10 @@ namespace {
 // eco.constant -> inttoptr of the embedded-constant word
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.constant` to its embedded-constant word as a `ptr addrspace(1)`.
- *
- * The op's kind is passed to `encodeConstant` unchecked.
- */
+/// The pattern that lowers `eco.constant` to the word of False, True or Empty, as a `ptr addrspace(1)`.
+///
+/// The numbers of the operation's `ConstantKind` must be the codes that `value_enc::encodeConstant` takes. Nothing here
+/// checks that.
 struct ConstantOpLowering : public OpConversionPattern<ConstantOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -64,15 +70,13 @@ struct ConstantOpLowering : public OpConversionPattern<ConstantOp> {
 };
 
 //===----------------------------------------------------------------------===//
-// eco.constant.null_cons -> inttoptr of the null-cons word (HEAP_044)
+// eco.constant.null_cons -> inttoptr of the null-cons word
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.constant.null_cons` to the null-cons word of its declaration index, as a
- * `ptr addrspace(1)`.
- *
- * An index below 0 or above `value_enc::NullConsMax` aborts the compiler with `report_fatal_error`.
- */
+/// The pattern that lowers `eco.constant.null_cons` to the null-cons word of its constructor index, as a
+/// `ptr addrspace(1)`.
+///
+/// An index below 0 or above `value_enc::NullConsMax` stops the compiler with `report_fatal_error`.
 struct ConstantNullConsOpLowering
     : public OpConversionPattern<ConstantNullConsOp> {
     using OpConversionPattern::OpConversionPattern;
@@ -85,8 +89,7 @@ struct ConstantNullConsOpLowering
         auto i64Ty = IntegerType::get(ctx, 64);
         auto hptrTy = getHPtrLLVMType(*ctx);
 
-        // The op verifier already rejects this range; the check here does not depend on verification having
-        // run.
+        // The op verifier rejects the same indexes. This check also covers a module that was not verified.
         int64_t tag = op.getTag();
         if (tag < 0 || tag > static_cast<int64_t>(value_enc::NullConsMax))
             llvm::report_fatal_error(
@@ -103,14 +106,12 @@ struct ConstantNullConsOpLowering
 };
 
 //===----------------------------------------------------------------------===//
-// eco.constant.spare -> inttoptr of the spare word (HEAP_085)
+// eco.constant.spare -> inttoptr of the spare word
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.constant.spare` to the spare word of its level, as a `ptr addrspace(1)`.
- *
- * A level below 1 or above `value_enc::NullConsMax` aborts the compiler with `report_fatal_error`.
- */
+/// The pattern that lowers `eco.constant.spare` to the spare word of its level, as a `ptr addrspace(1)`.
+///
+/// A level below 1 or above `value_enc::NullConsMax` stops the compiler with `report_fatal_error`.
 struct ConstantSpareOpLowering : public OpConversionPattern<ConstantSpareOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -122,8 +123,7 @@ struct ConstantSpareOpLowering : public OpConversionPattern<ConstantSpareOp> {
         auto i64Ty = IntegerType::get(ctx, 64);
         auto hptrTy = getHPtrLLVMType(*ctx);
 
-        // The op verifier already rejects this range; the check here does not depend on verification having
-        // run.
+        // The op verifier rejects the same levels. This check also covers a module that was not verified.
         int64_t level = op.getLevel();
         if (level < 1 || level > static_cast<int64_t>(value_enc::NullConsMax))
             llvm::report_fatal_error("eco.constant.spare: level outside [1, 1023] (HEAP_085)");
@@ -140,31 +140,31 @@ struct ConstantSpareOpLowering : public OpConversionPattern<ConstantSpareOp> {
 // eco.string_literal -> call eco_alloc_string_literal[_utf8]
 //===----------------------------------------------------------------------===//
 
-// Returns whether every byte of `s` is below 0x80, which decides whether a literal's global holds bytes or
-// UTF-16 code units.
-//
-// `isAsciiCasePattern` in EcoToLLVMControlFlow.cpp is a separate copy of the same test for string-case
-// patterns, whose globals `materializeStringGlobal` creates with this one. Nothing ties the two together.
+/// Returns whether every byte of `s` is below 0x80, which decides whether the global of the text `s` holds bytes or
+/// UTF-16 units.
+///
+/// `isAsciiCasePattern` in EcoToLLVMControlFlow.cpp must give the same answer: the string-case lowering uses it to
+/// choose how to read a global that `materializeStringGlobal` laid out with this function. It is a separate copy, and
+/// nothing checks that the two agree.
 static bool isAsciiLiteral(llvm::StringRef s) {
     for (char c : s)
         if (static_cast<unsigned char>(c) & 0x80) return false;
     return true;
 }
 
-/**
- * The pattern that lowers a non-empty `eco.string_literal` to a call that builds the String from its global
- * `__eco_str_<h>`, and the empty literal to the Empty constant.
- *
- * The global must already exist: `preMaterializeStringLiterals` must have run on this `EcoRuntime` for the
- * literal's function. Otherwise an assertion fails in builds with assertions on, and with them off the
- * lookup dereferences the map's end iterator.
- */
+/// The pattern that lowers a non-empty `eco.string_literal` to a runtime call that returns the String for the literal's
+/// global, and the empty literal to the Empty constant.
+///
+/// The call gets the address of the global and its length, in bytes for ASCII text and in UTF-16 units otherwise.
+///
+/// The global must already exist, so `materializeStringGlobal` must have been called for the text on the same
+/// `EcoRuntime`. If it was not, an assertion fails. In a build without assertions, the code produced refers to a global
+/// that was never created.
 struct StringLiteralOpLowering : public OpConversionPattern<StringLiteralOp> {
-    // The runtime whose string globals and runtime-function declarations the pattern uses. It must outlive
-    // the pattern.
+    /// The lowering state that holds the string globals and the runtime-function declarations. Not owned.
     const EcoRuntime &runtime;
 
-    // Creates the pattern; `runtime` must outlive it.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     StringLiteralOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                             const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -190,7 +190,6 @@ struct StringLiteralOpLowering : public OpConversionPattern<StringLiteralOp> {
             return success();
         }
 
-        // The global already exists (preMaterializeStringLiterals): the name is a function of the text alone.
         std::string globalName = stringGlobalName(value);
         assert(runtime.stringGlobals.count(globalName) && "string-literal global not pre-materialized");
         auto addrOf = LLVM::AddressOfOp::create(rewriter, loc, ptrTy, globalName);
@@ -221,7 +220,7 @@ struct StringLiteralOpLowering : public OpConversionPattern<StringLiteralOp> {
 } // namespace
 
 //===----------------------------------------------------------------------===//
-// Pattern Population
+// Pattern population and string globals
 //===----------------------------------------------------------------------===//
 
 void eco::detail::populateEcoTypePatterns(
@@ -249,7 +248,7 @@ void eco::detail::materializeStringGlobal(OpBuilder &builder, const EcoRuntime &
         return;
     }
     auto *ctx = builder.getContext();
-    // The module's location: a shared global carries nothing of the op that first needed it.
+    // Equal texts share the global, so it must not carry the location of whichever operation needed it first.
     Location loc = runtime.module.getLoc();
     OpBuilder::InsertionGuard guard(builder);
     builder.setInsertionPointToStart(runtime.module.getBody());
@@ -259,8 +258,7 @@ void eco::detail::materializeStringGlobal(OpBuilder &builder, const EcoRuntime &
         auto arrayTy = LLVM::LLVMArrayType::get(i8Ty, byteLen);
         auto globalOp = LLVM::GlobalOp::create(builder, loc, arrayTy, /*isConstant=*/true,
                                                LLVM::Linkage::Internal, globalName, Attribute{});
-        // Capturing `value` by copy is safe in a deferred job: it points into attribute storage, which lives
-        // as long as the context.
+        // The job may run later. Its copy of `value` is a reference to characters that it does not own.
         deferOrBuild(runtime, ctx, [=](OpBuilder &builder) mutable {
             Block *initBlock = builder.createBlock(&globalOp.getInitializerRegion());
             builder.setInsertionPointToStart(initBlock);
@@ -274,7 +272,7 @@ void eco::detail::materializeStringGlobal(OpBuilder &builder, const EcoRuntime &
         }, builder);
         return;
     }
-    auto utf16UnitTy = getU16StorageType(ctx);  // String unit, not Char
+    auto utf16UnitTy = getU16StorageType(ctx);  // One UTF-16 unit of a String. An Elm Char is an `i32`.
     std::vector<uint16_t> utf16 = utf8ToUtf16(value);
     size_t length = utf16.size();
     auto arrayTy = LLVM::LLVMArrayType::get(utf16UnitTy, length);
@@ -299,7 +297,7 @@ void eco::detail::preMaterializeStringLiterals(
     for (const PreMatDemand &d : demand)
         for (Operation *o : d.literals) {
             StringRef value = cast<StringLiteralOp>(o).getValue();
-            if (!value.empty())   // the empty string is an embedded constant; no global
+            if (!value.empty())   // The empty string is the Empty constant and needs no global.
                 materializeStringGlobal(builder, runtime, value);
         }
 }

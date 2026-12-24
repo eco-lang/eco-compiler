@@ -1,4 +1,34 @@
-// Unit tests for plans/native-bytes-ports-2.md; see PortBytesTest.hpp.
+// A host exchanges Bytes with an Elm program through ports, and its callbacks can be given pointers into the Elm heap.
+// These tests exist because the faults they look for are easy to miss: a collection inside a callback, which could move
+// or lose a value; a Bytes value of the wrong form; a port handle that goes stale; and a subscriber destroyed while it
+// still runs, or never.
+//
+// Each test runs in a process of its own, in the isolated `PlatformServices` suite, because `PortRuntime` is a
+// singleton. Each sets up a default heap with `initAllocator`. No Elm program runs, so none of the ports named here,
+// all `port-bytes-test/...`, is ever registered. A delivery is made by calling `PortRuntime::deliverOutgoing` directly,
+// with the constant Unit as the payload.
+//
+// What the tests establish, by their names after `port-bytes/`:
+// - `guard-aborts-minor`, `guard-aborts-major`: a collection of that kind inside a `NoCollectScope` ends the process by
+//   `SIGABRT`, with the expected message on `stderr`. Not registered on Windows, which has no `fork`.
+// - `guard-ends`: the no-collection region outlasts an inner scope and ends with the outer one, after which a minor and
+//   a major collection run.
+// - `no-collect-bytes-forms`: `tryAllocByteBufferNoCollect` gives a small or a large value according to the length, on
+//   both sides of the large-object threshold, without collecting.
+// - `no-collect-bytes-fails-when-full`: it fails once the nursery is full, and succeeds after a minor collection.
+// - `no-collect-bytes-survive`: the bytes of one small and one large value are intact after three collections.
+// - `handles`: a port's handle stays the same while 10,000 more names are looked up, and an unregistered port refuses
+//   an emit, a builder and a buffer.
+// - `destroy-after-own-call`, `destroy-waits-for-call-on-another-thread`: a subscriber removed during its own call, by
+//   itself or by another thread, is destroyed once that call has returned.
+// - `failed-subscribe-keeps-user`: a subscription refused for a null port or a null callback does not call `destroy`.
+// - `emit-argument-checks`: an emit is refused for an unregistered port, with a fill and with a null one, and for a
+//   null port.
+//
+// Among what is not tested: any send or emit into a registered port, an owned value sent to an unregistered port, an
+// emit made inside a fill, a subscription refused because the port is an incoming one, and payloads kept for a first
+// subscriber. Emits into a registered port, nested ones included, are made by the native hosts of
+// `PortBytesEmitTest.elm`, in `ElmE2ETestBase.hpp` and `aot_port_host.cpp`.
 
 #include "PortBytesTest.hpp"
 
@@ -35,8 +65,10 @@ namespace {
 
 #if !defined(_WIN32)
 
-// ---- HEAP_083: a collection inside a no-collection region aborts ------------------------------------------------
+// ---- A collection inside a no-collection region aborts ----------------------------------------------------------
 
+/// Checks that a major collection, or a minor one if `major` is false, started inside a `NoCollectScope` ends the
+/// process by `SIGABRT` with the expected message on `stderr`. The collection is made in a forked child.
 void checkGuardAborts(bool major) {
     ForkedChild::ChildResult r = ForkedChild::runInChild([major] {
         initAllocator();
@@ -56,12 +88,15 @@ void checkGuardAborts(bool major) {
     }
 }
 
+/// Checks the abort for a minor collection.
 void testGuardAbortsMinor() { checkGuardAborts(false); }
+/// Checks the abort for a major collection.
 void testGuardAbortsMajor() { checkGuardAborts(true); }
 
 #endif  // !_WIN32
 
-// The control: once the scope has ended, collections run again, and scopes nest.
+/// Checks that the region is still open when an inner scope has ended and closed when the outer one has, and that a
+/// minor and a major collection then run without aborting. It is the control for the two abort tests.
 void testGuardEnds() {
     initAllocator();
     {
@@ -78,7 +113,12 @@ void testGuardEnds() {
 
 // ---- Bytes allocated without collecting --------------------------------------------------------------------------
 
-// Each length takes the form allocByteBuffer gives it, writable, with no collection (the scope would abort).
+/// Checks the Bytes value that `tryAllocByteBufferNoCollect` makes for each of five lengths, among them the longest
+/// that is still small and one 8 bytes longer, which is large.
+///
+/// The tag must be the one for the size, by the rule `allocByteBuffer` uses. The length must be right, and the first
+/// and last bytes written must read back. A collection during the allocation would abort, because of the scope around
+/// it.
 void testNoCollectBytesForms() {
     initAllocator();
     Allocator& a = Allocator::instance();
@@ -103,13 +143,16 @@ void testNoCollectBytesForms() {
     }
 }
 
-// With the nursery at its limit a small one fails, without collecting, and succeeds again after a collection.
+/// Checks that `tryAllocByteBufferNoCollect` of 16 bytes comes to fail as the nursery fills, fails again when repeated,
+/// and succeeds after a minor collection. A collection before that one would abort, because of the scope.
+///
+/// Only a small value is tried. If the function never failed, the loop would not end.
 void testNoCollectBytesFailsWhenFull() {
     initAllocator();
     Allocator& a = Allocator::instance();
     {
         NoCollectScope scope;
-        // Real objects, with headers, until the nursery's limit.
+        // Whole objects with headers, not rooted, until the nursery's limit.
         while (a.tryAllocByteBufferNoCollect(16).bytes != nullptr) {
         }
         NoCollectBytes b = a.tryAllocByteBufferNoCollect(16);
@@ -120,7 +163,8 @@ void testNoCollectBytesFailsWhenFull() {
     TEST_ASSERT(b.bytes != nullptr);
 }
 
-// A filled value survives later collections with its bytes.
+/// Checks that a rooted value from `tryAllocByteBufferNoCollect` keeps its length and all its bytes through a minor, a
+/// major and another minor collection, for a small value of 40 bytes and a large one of 50,000.
 void testNoCollectBytesSurvive() {
     initAllocator();
     Allocator& a = Allocator::instance();
@@ -141,11 +185,20 @@ void testNoCollectBytesSurvive() {
 
 // ---- Port handles -----------------------------------------------------------------------------------------------
 
+/// A fill function for emits that must be refused: records in the `bool` at `user` that it was called, and writes
+/// nothing. `user` may be null only if it is not called.
 size_t neverFill(uint8_t*, size_t, void* user) {
     *static_cast<bool*>(user) = true;
     return 0;
 }
 
+/// Checks the lookup of port handles, and what an unregistered port answers.
+///
+/// A null name gives a null handle, whose kind is -1. A name gives the same handle each time, before and after 10,000
+/// other names are looked up, and the handle keeps its name. The unregistered port has no type, and refuses an emit
+/// without calling its fill, a null value, a builder and a buffer. The null value would be refused by any port. An emit
+/// of 8 GiB gets the same code as the first, which does not show whether its size or the port was the reason, and
+/// `called` is not checked after it.
 void testHandles() {
     initAllocator();
     TEST_ASSERT(eco_port_get(nullptr) == nullptr);
@@ -155,7 +208,6 @@ void testHandles() {
     TEST_ASSERT(std::string(eco_port_get_name(p)) == "port-bytes-test/a");
     TEST_ASSERT(eco_port_kind(p) == Elm::Platform::kPortUnregistered);
 
-    // An unregistered port takes nothing, and an emit to it never calls its fill.
     bool called = false;
     TEST_ASSERT(eco_port_emit(p, 8, neverFill, &called) == Elm::Platform::kEmitNotAPort);
     TEST_ASSERT(!called);
@@ -168,7 +220,7 @@ void testHandles() {
     TEST_ASSERT(eco_port_send_buffer(p, &one, 1, nullptr, nullptr) == 1);
     TEST_ASSERT(eco_port_emit(p, size_t{1} << 33, neverFill, &called) == Elm::Platform::kEmitNotAPort);
 
-    // The handle survives the rehashes that many more entries cause.
+    // Enough entries to make the registry's hash table grow.
     for (int i = 0; i < 10000; ++i) eco_port_get(("port-bytes-test/n" + std::to_string(i)).c_str());
     TEST_ASSERT(eco_port_get("port-bytes-test/a") == p);
     TEST_ASSERT(std::string(eco_port_get_name(p)) == "port-bytes-test/a");
@@ -176,24 +228,32 @@ void testHandles() {
 
 // ---- Subscriber lifetime ----------------------------------------------------------------------------------------
 
+/// How many times `countDestroy` has run since a test last set this to 0. Atomic because a delivery on another thread
+/// may run it.
 std::atomic<int> destroyed{0};
+/// How many times `removeSelf` has been called since the test set this to 0.
 std::atomic<int> calls{0};
 
+/// Counts, in `destroyed`, a subscriber's destruction. The `destroy` function of the subscriptions below.
 void countDestroy(void*) { destroyed.fetch_add(1); }
 
+/// The `user` data of `removeSelf`.
 struct SelfRemover {
-    eco_port* port;
+    eco_port* port;  ///< The port it is subscribed to. Not null, and valid for the rest of the process.
 };
 
+/// A subscriber that removes its own subscription, and checks that there was one to remove and that `destroy` has not
+/// yet run. `user` points to its `SelfRemover`.
 void removeSelf(const eco_value*, void* user) {
     calls.fetch_add(1);
     SelfRemover* self = static_cast<SelfRemover*>(user);
     TEST_ASSERT(eco_port_unsubscribe_value(self->port, removeSelf, user) == 0);
-    // Still inside the call: the subscription is gone, but its destroy waits for the call to return.
+    // The delivery that made this call still refers to the subscriber.
     TEST_ASSERT(destroyed.load() == 0);
 }
 
-// A subscriber that removes itself during its own call is destroyed once, after the call.
+/// Checks that a subscriber which removes itself during its own call is not destroyed in that call, has been destroyed
+/// once when the delivery returns, and is neither called nor destroyed again by a second delivery.
 void testDestroyAfterOwnCall() {
     initAllocator();
     destroyed = 0;
@@ -211,11 +271,18 @@ void testDestroyAfterOwnCall() {
     TEST_ASSERT(destroyed.load() == 1);
 }
 
+/// Guards `entered` and `released` while the delivering thread runs.
 std::mutex latchMutex;
+/// Signalled when `entered` or `released` is set.
 std::condition_variable latchCv;
+/// Whether `blockingSubscriber` has been called.
 bool entered = false;
+/// Whether `blockingSubscriber` may return.
 bool released = false;
 
+/// A subscriber that checks that its payload can be read, sets `entered`, and does not return until `released` is set.
+///
+/// It is called on a thread that catches nothing, so a failed check ends the process.
 void blockingSubscriber(const eco_value* payload, void*) {
     TEST_ASSERT(payload != nullptr && eco_value_status(payload) == ECO_VALUE_OK);
     std::unique_lock<std::mutex> lock(latchMutex);
@@ -224,7 +291,12 @@ void blockingSubscriber(const eco_value* payload, void*) {
     latchCv.wait(lock, [] { return released; });
 }
 
-// A subscriber removed by another thread while its call is in progress is destroyed only after that call returns.
+/// Checks that a subscriber removed by this thread, while another thread is inside its call, is not destroyed by the
+/// removal, and has been destroyed once when the delivering thread has ended.
+///
+/// The latch keeps the call in progress until the first of these checks is done, so the order does not depend on
+/// timing. If a check fails between the start of `deliverer` and the `join`, destroying the thread object ends the
+/// process.
 void testDestroyWaitsForCallOnAnotherThread() {
     initAllocator();
     destroyed = 0;
@@ -233,7 +305,7 @@ void testDestroyWaitsForCallOnAnotherThread() {
     eco_port* p = eco_port_get("port-bytes-test/cross");
     TEST_ASSERT(eco_port_subscribe_value(p, blockingSubscriber, nullptr, countDestroy) == 0);
     std::thread deliverer([p] {
-        // This thread delivers as the eco thread would; a constant payload needs no heap for that.
+        // This thread stands for the eco thread but has no heap, so the payload must be a constant.
         const HPointer payload = Elm::alloc::unit();
         PortRuntime::instance().deliverOutgoing(p, payload);
     });
@@ -252,7 +324,7 @@ void testDestroyWaitsForCallOnAnotherThread() {
     TEST_ASSERT(destroyed.load() == 1);
 }
 
-// A failed subscription does not call destroy.
+/// Checks that a subscription with a null port, and one with a null callback, are refused without calling `destroy`.
 void testFailedSubscribeKeepsUser() {
     initAllocator();
     destroyed = 0;
@@ -261,16 +333,19 @@ void testFailedSubscribeKeepsUser() {
     TEST_ASSERT(destroyed.load() == 0);
 }
 
-// An emit made outside any callback takes the off-heap path; one made inside a fill is refused.
+/// A fill function that would make an emit inside a fill, storing its result in the `int` at `user`. It is not called
+/// here, because the one emit it is given to is refused first.
 size_t nestingFill(uint8_t*, size_t, void* user) {
     *static_cast<int*>(user) = eco_port_emit(eco_port_get("port-bytes-test/a"), 0, neverFill, nullptr);
     return 0;
 }
 
+/// Checks that an emit returns `kEmitNotAPort` for an unregistered port, for a null fill on such a port and for a null
+/// port, and that the first of these does not call its fill.
+///
+/// Despite the function's name, no nested emit is made, so the refusal of one is not tested here.
 void testNestedEmitRefused() {
     initAllocator();
-    // The port is unregistered, so the outer emit is refused before its fill; the refusal for nesting is
-    // checked where a fill runs, by the E2E harness's op 4. Here: the result codes for bad arguments.
     eco_port* p = eco_port_get("port-bytes-test/a");
     int inner = -1;
     TEST_ASSERT(eco_port_emit(p, 4, nestingFill, &inner) == Elm::Platform::kEmitNotAPort);

@@ -18,8 +18,8 @@ nocode  -  -  toy  toy
 
 # ---- whole files ----
 file    954ac6c39d769243d9c6ad67d72115c4244eac43ac62db27c01041f8c085d28b  runtime/src/allocator/MarkWork.hpp  -  M2,W1,W2
-file    cd60afcb35ed9bab981842ed77d02e2005e5929cfaa112947c33464b706b2240  runtime/src/allocator/MinorWork.hpp  -  M3,M4,W3,W5
-file    918efd38c3df4d7a2d5fb2f6805659b203bde37715fbbdb7dabfea5db5ddce2d  runtime/src/allocator/TenureWork.hpp  -  M5,W5,w_running_chain
+file    ac152b04081dd20f353e72d8bbb11918967b73dc0702d60df31e4bd397ea7584  runtime/src/allocator/MinorWork.hpp  -  M3,M4,W3,W5
+file    4298537748aba466c13fe69e57c7907b2e197afaafc7bee84647bad03e17372d  runtime/src/allocator/TenureWork.hpp  -  M5,W5,w_running_chain
 file    3c5e8cf1ea556afc4e46744bc04265263a590a25f2628f2cf0dfe0e8624ec936  runtime/src/allocator/BitmapScan.hpp  -  M4,W3,W4
 file    0a2658df8c772e6e5ead65a225d1e154cadedd0e8079b20056cd9062990de3a1  runtime/src/allocator/GCHelperPool.hpp  -  M6,M7,w_pool_done,w_running_chain
 file    a55d63ce68aa84383e256f161c3f6c24cd8a136ae4606b5a01a6fa8144264510  runtime/src/allocator/GCHelperPool.cpp  -  M6,M7,w_pool_done,w_running_chain
@@ -176,7 +176,7 @@ region  4cd5c1af901a5d909b8e23fc6af7f0a9165183bd390748efc1f21905206630cd  runtim
 # ---- censuses: every allocator file with a concurrency line ----
 census  218043bef0ca3708f71a64c4b1a4e233f5f04c3ee0b1fe12f73c28663381078b  runtime/src/allocator/AllocatorCommon.hpp  -  M3,M4
 census  7d5d75af1902202b2c6a4ec04099500f3c90ab2d6eece6a6728f09ad46ba8c58  runtime/src/allocator/Allocator.cpp  -  M6,M7
-census  12959cd0b43cb23049ed3601600a8e139f4d72e5b26e2357ebae5bee585db454  runtime/src/allocator/Allocator.hpp  -  M6,M7
+census  0fbe5d0215e10135711c4ece07386e448f37fcbc350517d80157e93d345257b9  runtime/src/allocator/Allocator.hpp  -  M6,M7
 census  98e0cc199b0b1c25b1c5d0852164ff03797fd3e4db5e9368ac305f74af84cfbb  runtime/src/allocator/GCHelperPool.cpp  -  M6,M7
 census  641c36e036c6d52598dc6bd335d781404acb99bb3a22f89f0eb8e3f5d294d31b  runtime/src/allocator/GCFork.cpp  -  M6,M7
 census  297cf886ba5a1d3ff54ca96803bb3bb92c89274e5cedcca104fd764b00ed4660  runtime/src/allocator/GCHelperPool.hpp  -  M6,M7
@@ -201,7 +201,7 @@ census  7c1655d91e694b20721f14d258c0f34a9897392b7487aab0ad884ca710057830  runtim
 census  00af54a14ecd18f9da648afa1b49786cd2de2bb5f2e2fc385ea18109346c7ec6  runtime/src/allocator/SnapshotSpace.hpp  -  M1
 census  81894732fcabcd2f5a50f16d3e6ee70c2ea9e8fdaf0c295caefb0b17bae2a67c  runtime/src/allocator/ExternalBody.cpp  -  M1,M8
 census  6b573f21bc92e8cb5825b369014dfe420f61aec4f98963ba30ece4ce00cd1fae  runtime/src/allocator/ExternalBody.hpp  -  M1,M8
-census  014bd8331f1ad33347817b10e2dce4a5d67dabd6ed1db6f1fff73fb741befb90  runtime/src/allocator/TypeGraph.cpp  -  M1
+census  e53e1dcc4bff3f2186b09cb4dbe1c348104691e1b9b065994dedd5987ebf6615  runtime/src/allocator/TypeGraph.cpp  -  M1
 census  bfd6a8f4d353b68ce0536121c6f8c2a4ac9e6cae36e6a261b71757ad98ccecb9  runtime/src/allocator/TypeGraph.hpp  -  M1
 census  1b4b8657f0245a446e8be44cb6c108f5496e1b9f50b985ba02c5a33af09b546a  runtime/src/allocator/StackMap.cpp  -  M1
 census  b4b1d15a7664fd5a53f1478809a791459fe43bbf99454762dd8e3954d797ced1  runtime/src/allocator/ReservedArray.hpp  -  W4

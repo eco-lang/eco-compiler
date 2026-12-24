@@ -1,12 +1,49 @@
-// Tier-1 objects in the unit cache (plans/eco-run-tiering-07-cache.md, JITC_001, JITC_003): a tier
-// job looks its unit up under kind `hot` after main, a hit is checked and published with no backend
-// work, a miss is stored only once the unit's slots were redirected, and a bad entry is deleted.
-// The cases are registered as JitTierCache/<name>. Each runs in a forked child against a
-// synchronous in-memory cache that records every call; the real cache (EcoRunCache) is covered by
-// EcoRunCacheTest.cpp and test/eco-run/run_cache_test.py.
+// Tests of how the lazy JIT uses its object cache for tier-1 code. A mistake here can go unnoticed, because the program
+// still gives the right result: an object is lowered again in every run, or a bad entry is kept and tried each time.
 //
-// Every tiered run is forced (theta 0) with a drain, so which units tier does not depend on a
-// detector or on time. No case asserts how long anything took.
+// The JIT compiles a program in units. A unit of functions is normally lowered at tier 0 for its first call. If it
+// proves hot, a tier job normally provides a tier-1 object for it, made with more optimisation. With a cache, a tier
+// job first looks for a stored tier-1 object, whose entry has the kind `HotUnit`. A hit that passes the engine's checks
+// takes the place of a newly lowered object, and an object that had to be lowered is stored once its unit is published.
+// `EcoUnitCache.h` describes the cache's interface, and `EcoTiering.h` tiering.
+//
+// Nearly every case runs one program, `many_units_2000.mlir`, in a forked child, once or several times. The cache is
+// `RecordingCache`, which is in memory and records the keys, lookups, links and failures that the engine asks for or
+// reports. Tiering is forced: a unit that may tier counts as hot once it is published and main has started, and the
+// exit waits up to 120 s for the tier jobs. So which units tier depends neither on a detector nor on how fast the
+// machine is. Main calls 50 functions, each in a unit of its own, which is where the bound of 50 in many of the checks
+// comes from.
+//
+// What the cases establish:
+//
+// - `coldStoresAfterPublish`: with an empty cache, there is one stored tier-1 object for each unit published at tier 1.
+//   Compile thread 0 stores it, after main has started. For the units that a tiered and an untiered run both request,
+//   the tier-0 modules are the same, and so are the request lines except for the one that asks for counting.
+// - `storeFollowsPublication`: the cache hears of each tier-1 object after a tier-1 publication hook has run.
+// - `abandonedNotStored`: when the code slab is too small for any tier-1 link, no tier-1 object is stored, and no
+//   tier-1 entry is reported as bad.
+// - `warmHits`: a second run takes its tier-1 objects from the cache, also with another counting detector.
+// - `lookupsOnlyAfterHot`: with one unit selected for tiering, a tier-1 key is computed for that unit alone.
+// - `manifestHotAfterMain`: with a program cache, a second run computes no key of a code unit and still hits.
+// - `hitsWhileModuleHeld`: tier-1 hits are published although the program's module has not been loaded.
+// - `preLinkPrefixRefusesTier0`, `hitRunsHotObjectRefusal`: a tier-0 entry, an object that defines data and one with an
+//   initialiser are refused as tier-1 objects. The entry is reported as bad, and the unit is lowered and stored.
+// - `linkFailureDeletesAndAbandons`: an entry that needs an unknown symbol is reported as bad, and its unit stays at
+//   tier 0.
+// - `hitDiagnosticsSilent`: warnings stored with a tier-1 object are not printed.
+// - `noStatsRows`: three rows of the lowering statistics count the tier-0 use of the cache only.
+// - `tierZeroAbiUnstableNotStored`: a tier-0 object that changed a function's ABI is not stored, and its unit does not
+//   tier.
+// - `FeedbackKeysApart`: the feedback of a tier-1 request is part of its key lines. It runs no program and does not
+//   fork.
+//
+// Among what is not tested: the cache on disk (see `EcoRunCacheTest.cpp` and `test/eco-run/run_cache_test.py`), loop
+// entries, whether a slot already leads to the tier-1 code when its object is stored, and a tier-1 link that fails
+// after it has begun.
+//
+// There are no cases on Windows, and `test/main.cpp` leaves this suite out on macOS. `FeedbackKeysApart` exists only on
+// Linux x86-64. The others need tiering, which works only there. Elsewhere, if they are run, they fail; they are not
+// skipped.
 
 #include "JitTests.hpp"
 
@@ -55,6 +92,8 @@
 
 namespace {
 
+/// Makes the enclosing function return 1 if `cond` is false, after printing the condition and its line on stderr. It is
+/// a macro so that it can return from the scenario of a forked child, whose result is the child's exit status.
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
         if (!(cond)) {                                                                         \
@@ -63,7 +102,7 @@ namespace {
         }                                                                                      \
     } while (0)
 
-#if !defined(_WIN32)   // every case forks a child: POSIX only
+#if !defined(_WIN32)   // nearly every case forks a child
 
 using namespace std::chrono_literals;
 using eco::jit::CachedKind;
@@ -77,10 +116,14 @@ using eco::jit::TierSeam;
 using eco::jit::TierState;
 using eco::jit::UnitCacheKey;
 
+/// What main of the program that `manyUnits` returns gives back.
 constexpr int64_t kManyUnitsResult = 1667225;
 
-// 2,000 one-function units reached through a table, of which main calls f0, f40, f80, ...
-// (gen_many_units.py).
+/// Returns the text of `many_units_2000.mlir`, or an empty text if it cannot be read. The reference is valid for the
+/// whole run.
+///
+/// The program has 2,000 functions f0, f1, ... that call no other function. Main reaches them through a table and calls
+/// 50 of them: f0, f40, f80 and so on.
 const std::string &manyUnits() {
     static const std::string text = [] {
         std::ifstream in(std::string(REPO_ROOT) + "/test/jit/many_units_2000.mlir");
@@ -91,6 +134,7 @@ const std::string &manyUnits() {
     return text;
 }
 
+/// Returns `d` as lowercase hexadecimal digits.
 std::string hex(const eco::jit::Digest &d) {
     std::string out;
     char b[3];
@@ -101,44 +145,55 @@ std::string hex(const eco::jit::Digest &d) {
     return out;
 }
 
-/**
- * A synchronous in-memory unit cache that records what the engine asks of it, in order.
- * `onLookup` may replace or edit what a lookup returns.
- */
+/// A unit cache in memory that records the engine's calls of `key`, `lookup`, `linked` and `loadFailed`.
+///
+/// An object given to `linked` is stored by the time the call returns, and entries stay until `loadFailed` removes
+/// them, so several runs can share one. The engine calls it from several threads. The mutex `m` guards the maps and
+/// `events`, and a test reads them without it only when no program is running.
 struct RecordingCache : eco::jit::UnitObjectCache {
+    /// What an event records. The first five come from the engine's calls. `Hit` follows the `Lookup` of a lookup that
+    /// returned an entry, which the engine may still refuse. `Published` is added by a test's publication hook.
     enum Op { Key, Lookup, Hit, Linked, Failed, Published };
+    /// One recorded call. `add` fills in `thread` and `afterMain`.
     struct Event {
         Op op;
         CachedKind kind = CachedKind::CodeUnit;
         std::string head;
         LowerReason why = LowerReason::Start;
-        int thread = -1;         // the compile thread number of the caller
-        bool afterMain = false;  // `mainStarted` when the call was made
-        bool store = false;      // Linked: a copy came with it
-        std::string detail;      // Failed: the reason; Key: the request lines
-        uint32_t unit = 0;       // Published: the unit
+        int thread = -1;         ///< The caller's compile thread number, or -1 on any other thread.
+        bool afterMain = false;  ///< `mainStarted` when the event was added.
+        bool store = false;      ///< For `Linked`: whether an object to store came with the call.
+        std::string detail;      ///< For `Failed` the reason, and for `Key` the request lines.
+        uint32_t unit = 0;       ///< For `Published`: the unit's number.
     };
+    /// The bytes of a stored object, and its facts.
     struct Entry {
         std::string object, facts;
     };
-    using Id = std::pair<CachedKind, std::string>;   // kind and head
+    /// The kind of an object, and its head: the name of its unit's first function, or for the data unit the object's
+    /// name.
+    using Id = std::pair<CachedKind, std::string>;
 
     std::mutex m;
-    std::map<std::string, Entry> entries;   // by key
-    std::map<Id, std::string> keyOf;        // the last key computed for a kind and head
-    std::map<Id, std::string> contentOf;    // its content digest
-    std::map<Id, std::string> linesOf;      // its request lines
+    std::map<std::string, Entry> entries;   ///< By the digest of the key, in hexadecimal.
+    std::map<Id, std::string> keyOf;        ///< The digest of the last key computed, in hexadecimal.
+    std::map<Id, std::string> contentOf;    ///< The content digest that key was computed from.
+    std::map<Id, std::string> linesOf;      ///< The request lines that key was computed from.
     std::vector<Event> events;
+    /// Whether main has started. The test sets it, just before it tells the engine.
     std::atomic<bool> mainStarted{false};
+    /// If set, called in each lookup, on the caller's thread and without `m`, with the key and the result, which it may
+    /// change. Set it only when no program is running.
     std::function<void(const UnitCacheKey &, std::optional<CachedUnit> &)> onLookup;
 
+    /// Appends `e` to `events`, with the calling thread and the state of main filled in.
     void add(Event e) {
         e.thread = eco::jit::UnitScheduler::currentThreadNumber();
         e.afterMain = mainStarted.load();
         std::lock_guard<std::mutex> lock(m);
         events.push_back(std::move(e));
     }
-    // The entry of `kind` and `head`, if one is stored.
+    /// Returns a copy of the entry under the last key computed for `kind` and `head`, or nothing if there is none.
     std::optional<Entry> entry(CachedKind kind, const std::string &head) {
         std::lock_guard<std::mutex> lock(m);
         auto k = keyOf.find({kind, head});
@@ -149,7 +204,7 @@ struct RecordingCache : eco::jit::UnitObjectCache {
             return std::nullopt;
         return it->second;
     }
-    // The events of `op` and `kind`.
+    /// Returns copies of the events of `op` and `kind`, in order.
     std::vector<Event> of(Op op, CachedKind kind) {
         std::lock_guard<std::mutex> lock(m);
         std::vector<Event> out;
@@ -158,16 +213,18 @@ struct RecordingCache : eco::jit::UnitObjectCache {
                 out.push_back(e);
         return out;
     }
+    /// Forgets the events. The entries and the keys stay.
     void forget() {
         std::lock_guard<std::mutex> lock(m);
         events.clear();
     }
 
+    /// The digest is `content` with a hash of `kind`, `head` and `requestLines` mixed into its first 8 bytes.
     UnitCacheKey key(CachedKind kind, llvm::StringRef head, LowerReason why,
                      const eco::jit::Digest &content, llvm::StringRef requestLines) override {
         UnitCacheKey k;
         k.digest = content;
-        uint64_t h = 1469598103934665603ull ^ static_cast<uint64_t>(kind);   // FNV-1a
+        uint64_t h = 1469598103934665603ull ^ static_cast<uint64_t>(kind);
         for (llvm::StringRef s : {head, requestLines})
             for (char c : s)
                 h = (h ^ static_cast<unsigned char>(c)) * 1099511628211ull;
@@ -221,8 +278,12 @@ struct RecordingCache : eco::jit::UnitObjectCache {
     std::vector<std::string> lastRunHeads(CachedKind) override { return {}; }
 };
 
-// Base -O0, no speculation, one function per unit, the environment's tiering variables cleared;
-// with `tier`, tiering on and forced with a drain at exit.
+/// Returns options for a run at base level 0 without speculation, which uses `cache`. The cache is not owned and must
+/// outlive the run.
+///
+/// With `tier`, tiering is on and forced, and the exit waits up to 120 s for the tier jobs. Without it, tiering is off.
+/// The function also changes the environment of the process: each function gets a unit of its own, and the variables
+/// that set the tier policy and the hot threshold or turn on the call census and the unit log are removed.
 LoadOptions options(RecordingCache *cache, bool tier = true) {
     setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
     unsetenv("ECO_RUN_TIER");
@@ -244,16 +305,19 @@ LoadOptions options(RecordingCache *cache, bool tier = true) {
     return o;
 }
 
-/**
- * What one run of the program left.
- */
+/// What one run of the program left.
 struct Ran {
     LazyTotals totals;
-    std::map<std::string, TierState> state;   // by head, of the heads asked for
+    std::map<std::string, TierState> state;   ///< By head, for the heads that were asked for.
 };
 
-// Loads and runs the program under `o` to its exit (the drain included). Returns false, with a
-// line on stderr, when the load fails or the result is wrong. `cache->mainStarted` follows main.
+/// Loads the program under `o`, runs its main, ends the run as at an exit, tier jobs included, and runs main again.
+///
+/// Returns false, with a line on stderr, if the load fails, if tiering is not on or off as `o` asks, or if main returns
+/// the wrong result either time. `out` is then left alone. Otherwise `out` gets the run's totals and the tier state of
+/// the unit of each function in `heads`. Those must be functions of the program, which is not checked.
+///
+/// `cache->mainStarted` is false during the load and true from just before main. `cache` may be null.
 bool run(const LoadOptions &o, RecordingCache *cache, Ran &out,
          const std::vector<std::string> &heads = {}) {
     if (cache)
@@ -274,12 +338,12 @@ bool run(const LoadOptions &o, RecordingCache *cache, Ran &out,
         std::fprintf(stderr, "wrong result\n");
         return false;
     }
-    if (p->programStore) {   // the program cache's tests: drain the tier jobs, then every store
+    if (p->programStore) {   // The tier jobs first, so that the stored manifest lists their objects.
         p->engine->finishForExit();
         p->programStore->settle();
     }
     p->finishForExit();
-    if (p->entry() != kManyUnitsResult) {   // again, through whatever was switched
+    if (p->entry() != kManyUnitsResult) {   // Now through the slots as the tier jobs left them.
         std::fprintf(stderr, "wrong result after the exit\n");
         return false;
     }
@@ -290,15 +354,17 @@ bool run(const LoadOptions &o, RecordingCache *cache, Ran &out,
     return true;
 }
 
+/// Runs `scenario` in a forked child, and fails the test with the child's stderr unless the child exits with status 0.
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
 }
 
+/// Returns whether `part` occurs in `s`.
 bool contains(const std::string &s, const std::string &part) { return s.find(part) != std::string::npos; }
 
-// The request lines without the counting line of a counted tier-0 request (CGEN_108).
+/// Returns the request lines `lines` without the one that asks tier-0 code to count.
 std::string withoutCounting(const std::string &lines) {
     std::string out;
     std::stringstream ss(lines);
@@ -308,10 +374,17 @@ std::string withoutCounting(const std::string &lines) {
     return out;
 }
 
-// coldStoresAfterPublish: every tier-1 object is stored once, by compile thread 0, for the reason
-// `tier`, after its unit's tier-1 publication; its facts name __eco_hot. bodies; no tier key is
-// computed before main; and tiering changes no tier-0 unit module and no tier-0 request beyond the
-// counting line.
+/// Checks what a tiered run with an empty cache stores, and that tiering changes tier-0 requests only in their
+/// counting.
+///
+/// As many tier-1 objects are linked as units are published at tier 1, and as many units reach the tier-1 publication
+/// hook. Each object is stored by compile thread 0 after main has started, for the reason `TierUp`, and its facts name
+/// only bodies that begin with `__eco_hot.`. Each tier-1 key is computed after main has started. None of this checks
+/// that an object is stored after its unit was published, which `testStoreFollowsPublication` is for.
+///
+/// An untiered run then computes no tier-1 key. For each code unit that both runs request, the digest of the module is
+/// the same, and the request lines differ at most in the counting line. The untiered run has no such line, and the
+/// tiered run asks at least 50 units to count entries and loops.
 void testColdStoresAfterPublish() {
     inChild([] {
         static RecordingCache cache, plain;
@@ -337,14 +410,12 @@ void testColdStoresAfterPublish() {
             eco::LoweredUnit facts;
             CHILD_CHECK(!llvm::errorToBool(eco::jit::decodeUnitFacts(stored->facts, facts)));
             CHILD_CHECK(!facts.bodies.empty());
-            // True of every request without loop entries, which is every request made today.
             for (const std::string &b : facts.bodies)
                 CHILD_CHECK(b.rfind("__eco_hot.", 0) == 0);
         }
         for (const auto &e : cache.of(RecordingCache::Key, CachedKind::HotUnit))
             CHILD_CHECK(e.afterMain && e.why == LowerReason::TierUp);
         CHILD_CHECK(cache.of(RecordingCache::Failed, CachedKind::HotUnit).empty());
-        // The same program untiered: the same tier-0 modules and requests.
         Ran off;
         CHILD_CHECK(run(options(&plain, /*tier=*/false), &plain, off));
         CHILD_CHECK(plain.of(RecordingCache::Key, CachedKind::HotUnit).empty());
@@ -366,8 +437,12 @@ void testColdStoresAfterPublish() {
     });
 }
 
-// storeFollowsPublication: at the moment the cache hears `linked` for a tier-1 object, the
-// publication hook of that unit's tier-1 object has already run.
+/// Checks that the cache hears of a tier-1 object only after a tier-1 publication hook has run.
+///
+/// Among the hook's events and those of tier-1 `linked` calls, the two alternate, beginning with the hook, and there
+/// are as many pairs as published units. The hooks run on compile thread 0. The case does not check that both events of
+/// a pair are of the same unit. The hook runs before the unit's slots change, so the case does not show that they had
+/// changed when the object was stored.
 void testStoreFollowsPublication() {
     inChild([] {
         static RecordingCache cache;
@@ -381,8 +456,7 @@ void testStoreFollowsPublication() {
         });
         Ran r;
         CHILD_CHECK(run(o, &cache, r));
-        // Thread 0 does both, one unit at a time: each hot `linked` directly follows a
-        // `Published` among the events of thread 0 after main.
+        // Events of other kinds may lie between the two of a pair.
         size_t pairs = 0;
         bool lastWasPublished = false;
         std::lock_guard<std::mutex> lock(cache.m);
@@ -401,14 +475,17 @@ void testStoreFollowsPublication() {
     });
 }
 
-// abandonedNotStored: with less than kTierSlabReserve of the slab free every tier link is
-// refused: nothing is stored for kind hot, and a cached tier-1 object refused for the reserve
-// keeps its entry.
+/// Checks what happens to the cache when the code slab is too small for any tier-1 link to leave `kTierSlabReserve`
+/// free.
+///
+/// With an empty cache, every unit chosen for tier 1 is abandoned, and the cache hears of no tier-1 object, linked or
+/// bad. After a run with a slab of the normal size has filled the cache, a run with the small slab hits, abandons every
+/// unit again, and reports none of the tier-1 entries as bad.
 void testAbandonedNotStored() {
     inChild([] {
         static RecordingCache cache;
         LoadOptions small = options(&cache);
-        small.engine.codeSlabBytes = eco::jit::kTierSlabReserve / 2;   // never the reserve free
+        small.engine.codeSlabBytes = eco::jit::kTierSlabReserve / 2;   // The reserve can never be free.
         Ran r;
         CHILD_CHECK(run(small, &cache, r));
         CHILD_CHECK(r.totals.tierQueued >= 50 && r.totals.tierPublished == 0);
@@ -416,7 +493,6 @@ void testAbandonedNotStored() {
         CHILD_CHECK(cache.of(RecordingCache::Linked, CachedKind::HotUnit).empty());
         CHILD_CHECK(cache.of(RecordingCache::Failed, CachedKind::HotUnit).empty());
         CHILD_CHECK(!cache.of(RecordingCache::Lookup, CachedKind::HotUnit).empty());
-        // Warm the cache with a slab that has room, then refuse every hit for the reserve.
         Ran warm;
         CHILD_CHECK(run(options(&cache), &cache, warm));
         CHILD_CHECK(warm.totals.tierPublished >= 50);
@@ -431,8 +507,11 @@ void testAbandonedNotStored() {
     });
 }
 
-// warmHits: a second run on the same cache tiers every unit the first did, all from the cache,
-// with the same result; under another counting form too, since a tier-1 request carries none.
+/// Checks that a second run on the same cache publishes as many units at tier 1 as the first, and that every tier-1
+/// lookup hits, with no tier-1 object stored and no tier-1 entry reported as bad.
+///
+/// This is done with the default detector and with one that counts entries only. The tier-0 code of the second counts
+/// differently and so has keys of its own, with fewer than 50 hits, but tier-1 requests do not depend on the counting.
 void testWarmHits() {
     inChild([] {
         static RecordingCache cache;
@@ -452,9 +531,8 @@ void testWarmHits() {
             const auto hits = cache.of(RecordingCache::Hit, CachedKind::HotUnit);
             CHILD_CHECK(lookups.size() == hits.size() && hits.size() == warm.totals.tierPublished);
             for (const auto &e : cache.of(RecordingCache::Linked, CachedKind::HotUnit))
-                CHILD_CHECK(!e.store && e.why == LowerReason::TierUp);   // nothing lowered, nothing stored
+                CHILD_CHECK(!e.store && e.why == LowerReason::TierUp);
             CHILD_CHECK(cache.of(RecordingCache::Failed, CachedKind::HotUnit).empty());
-            // The other counting form has tier-0 keys of its own (CGEN_108).
             const size_t codeHits = cache.of(RecordingCache::Hit, CachedKind::CodeUnit).size();
             if (detect == eco::jit::kDefaultTierDetect)
                 CHILD_CHECK(codeHits >= 50);
@@ -465,10 +543,11 @@ void testWarmHits() {
     });
 }
 
-// manifestHotAfterMain (tiering 12, A4): with the program cache, a warm run finds every code unit
-// and every tier-1 unit through the manifest: no key is computed (no unit module was built), the
-// tier-1 lookups are made only after main by the tier jobs (JITC_001's hot rule), each hits and
-// links for `tier`, and nothing is stored again.
+/// Checks that a second run finds objects of code units through the manifest, the program cache's list of object keys.
+///
+/// The second run computes no key of a code unit at either tier, which would take the unit's module. It publishes as
+/// many units at tier 1 as the first, and every tier-1 lookup hits, on a compile thread and after main has started. No
+/// tier-1 object is stored again, and at least 50 tier-0 lookups hit.
 void testManifestHotAfterMain() {
     inChild([] {
         static RecordingCache cache;
@@ -500,11 +579,12 @@ void testManifestHotAfterMain() {
     });
 }
 
-// hitsWhileModuleHeld (U21, the warm-run tier stall): on a warm start the module loads in the
-// background, and here it is held until the exit (it never loads). The tier jobs still find every
-// tier-1 unit through the manifest and publish it while main runs: neither a hit nor the facts
-// build waits for the module holding a tier thread. Before U21 the facts build waited for the
-// module first, so nothing tiered before the exit.
+/// Checks that tier-1 hits are published although the program's module is not there.
+///
+/// With a filled program cache, the module is loaded in the background. Here that load is held until the exit, so it
+/// never runs. The case waits up to about 20 s for as many tier-1 publications as in the first run, before it ends the
+/// run. They must all come from the cache without a tier-1 key being computed. The case would fail if building the
+/// facts for tier-1 lowering waited for the module and kept the tier jobs from running.
 void testHitsWhileModuleHeld() {
     inChild([] {
         static RecordingCache cache;
@@ -524,11 +604,11 @@ void testHitsWhileModuleHeld() {
             std::fprintf(stderr, "load: %s\n", llvm::toString(p.takeError()).c_str());
             return 1;
         }
-        CHILD_CHECK(p->engine->moduleLoad() != nullptr);   // a warm start: loaded in the background
+        CHILD_CHECK(p->engine->moduleLoad() != nullptr);
         cache.mainStarted = true;
         p->engine->markMainStarted();
         CHILD_CHECK(p->entry() == kManyUnitsResult);
-        // Before the exit (which stops the held load): every tier-up published from the cache.
+        // This must come before `finishForExit`, which gives up the held load.
         bool all = false;
         for (int i = 0; i < 2000 && !all; ++i) {
             all = p->lazyTotals().tierPublished >= cold.totals.tierPublished;
@@ -548,16 +628,18 @@ void testHitsWhileModuleHeld() {
     });
 }
 
-// lookupsOnlyAfterHot: a tier key is computed only for a unit that tiers in this run, and only
-// after main: with a selection of one head, for that head alone.
+/// Checks that a tier-1 key is computed only for a unit that tiers.
+///
+/// The cache is first filled by a run in which at least 50 units tier, so a lookup of any of them would hit. In a
+/// second run only the unit of f40 is selected for tiering. One key is computed, for f40 and after main has started. It
+/// hits, and f40 is the one unit published at tier 1.
 void testLookupsOnlyAfterHot() {
     inChild([] {
         static RecordingCache cache;
-        // Warm, so that a lookup of any unit would hit.
         Ran cold;
         CHILD_CHECK(run(options(&cache), &cache, cold));
         const size_t all = cache.of(RecordingCache::Key, CachedKind::HotUnit).size();
-        CHILD_CHECK(all >= 50);   // the control: without a selection, every tiered unit
+        CHILD_CHECK(all >= 50);   // Without a selection there are many.
         cache.forget();
         LoadOptions o = options(&cache);
         o.tierSelect.kind = eco::jit::TierSelection::Kind::Heads;
@@ -573,8 +655,11 @@ void testLookupsOnlyAfterHot() {
     });
 }
 
-// The second run of the cases below: `edit` changes what the lookup of a tier-1 entry returns.
-// Returns the run's record through `out`.
+/// Fills `cache` with one run, then runs the program again with `edit` changing the results of tier-1 lookups.
+///
+/// `edit` gets the key and the result, which is empty for a miss, and may replace it. It is called on the engine's
+/// compile threads. `out` and `heads` are those of the second run, as for `run`. The events of the first run are
+/// forgotten. Returns false if a run fails or if the first published fewer than 50 units at tier 1.
 bool editedRun(RecordingCache &cache,
                std::function<void(const UnitCacheKey &, std::optional<CachedUnit> &)> edit, Ran &out,
                const std::vector<std::string> &heads) {
@@ -591,7 +676,7 @@ bool editedRun(RecordingCache &cache,
     return ok;
 }
 
-// The events of `op` for kind hot and `head`.
+/// Returns copies of the tier-1 events of `op` for the unit whose head is `head`, in order.
 std::vector<RecordingCache::Event> hotOf(RecordingCache &cache, RecordingCache::Op op,
                                          const std::string &head) {
     std::vector<RecordingCache::Event> out;
@@ -601,9 +686,11 @@ std::vector<RecordingCache::Event> hotOf(RecordingCache &cache, RecordingCache::
     return out;
 }
 
-// preLinkPrefixRefusesTier0: a tier-0 entry offered for a tier-1 key fails the pre-link check
-// (its facts name __eco_body. bodies), is deleted, and the unit is lowered afresh in the same
-// job, published and stored.
+/// Checks that a tier-0 entry is refused where a tier-1 one is wanted.
+///
+/// The lookup of f40's tier-1 object returns its tier-0 entry, whose facts name the body `__eco_body.f40`. That is the
+/// one tier-1 entry reported as bad, with that reason. A new tier-1 object is stored for f40, which ends at tier 1, and
+/// no unit is abandoned.
 void testPreLinkPrefixRefusesTier0() {
     inChild([] {
         static RecordingCache cache;
@@ -633,9 +720,12 @@ void testPreLinkPrefixRefusesTier0() {
     });
 }
 
-// hitRunsHotObjectRefusal: a tier-1 entry whose object defines global data, or holds an
-// initialiser, passes the body checks and is refused by the hot-object check on the hit; the
-// entry is deleted and the unit lowered afresh in the same job, published and stored.
+/// Checks that a hit is refused if its object holds what a tier-1 object must not, although its facts are right and it
+/// defines the body.
+///
+/// The object returned for f40 also defines a global variable, and the one for f80 has an initialiser. These two
+/// entries are reported as bad, each with its reason, and no other tier-1 entry is. New tier-1 objects are stored for
+/// both units, which end at tier 1, and no unit is abandoned.
 void testHitRunsHotObjectRefusal() {
     inChild([] {
         static RecordingCache cache;
@@ -672,9 +762,12 @@ void testHitRunsHotObjectRefusal() {
     });
 }
 
-// linkFailureDeletesAndAbandons: a tier-1 entry that publishHot refuses (its facts name an
-// external symbol nobody defines) is deleted once, its unit is abandoned with no second link,
-// and nothing is stored for it.
+/// Checks what follows when a tier-1 hit passes the checks of the lookup but is refused at its publication.
+///
+/// The facts returned for f40 name an external symbol that does not exist, which the engine finds before the link
+/// begins. Compile thread 0 reports f40's entry as bad, once, and it is gone afterwards. Unlike an entry refused at the
+/// lookup, it is not replaced: f40 is abandoned, and no tier-1 object of it is linked or stored. It is the only unit
+/// abandoned, and f80 ends at tier 1.
 void testLinkFailureDeletesAndAbandons() {
     inChild([] {
         static RecordingCache cache;
@@ -701,7 +794,9 @@ void testLinkFailureDeletesAndAbandons() {
     });
 }
 
-// hitDiagnosticsSilent: the warnings in a tier-1 entry's facts are never printed.
+/// Checks that a warning put into the facts of the tier-1 hits does not appear on the child's stderr.
+///
+/// In the run with the warning, at least 50 tier-1 lookups hit and no tier-1 entry is reported as bad.
 void testHitDiagnosticsSilent() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         static RecordingCache cache;
@@ -727,8 +822,9 @@ void testHitDiagnosticsSilent() {
     TEST_ASSERT(r.stderrText.find("injected by the tier cache test") == std::string::npos);
 }
 
-// The `calls` of the phase `name` in a statistics CSV (`section,name,seconds,calls`); 0 when the
-// row is absent.
+/// Returns the last field, the number of calls, of the first row of `csv` whose name is `name`, or 0 if there is none.
+///
+/// `csv` is what `LoweringStats::print` writes, with the columns `section,name,seconds,calls`.
 uint64_t statCalls(const std::string &csv, const std::string &name) {
     std::stringstream ss(csv);
     for (std::string line; std::getline(ss, line);) {
@@ -741,8 +837,10 @@ uint64_t statCalls(const std::string &csv, const std::string &name) {
     return 0;
 }
 
-// noStatsRows: a tier job's lookup adds nothing to the lowering statistics: the cache rows count
-// the tier-0 lookups only.
+/// Checks that the use of the cache by tier jobs is not counted in the lowering statistics.
+///
+/// In a second run, with at least 50 tier-1 hits, the rows for computing digests, for lookups and for checking hits
+/// have exactly as many calls as the cache saw tier-0 keys, lookups and hits of code units. Other rows are not checked.
 void testNoStatsRows() {
     inChild([] {
         static RecordingCache cache;
@@ -780,9 +878,11 @@ void testNoStatsRows() {
     });
 }
 
-// tierZeroAbiUnstableNotStored: a tier-0 object whose lowering changed a member's ABI is linked
-// but never stored (JITC_003), so every tier-0 hit is ABI-stable; its unit never tiers and so
-// has no tier-1 entry either.
+/// Checks that a tier-0 object whose lowering changed a function's ABI is linked but not stored.
+///
+/// The seam marks the fresh tier-0 object of f40 so. The engine relies on this rule when it takes every tier-0 hit to
+/// have kept the ABI. The objects of the other code units are stored. The unit of f40 is abandoned, and no tier-1 key
+/// is computed for it, while f80 ends at tier 1.
 void testTierZeroAbiUnstableNotStored() {
     inChild([] {
         static RecordingCache cache;
@@ -815,15 +915,15 @@ void testTierZeroAbiUnstableNotStored() {
     });
 }
 
-#if defined(__linux__) && defined(__x86_64__)   // the tier-0 profile is Linux x86-64 only
-// FeedbackKeysApart (CGEN_112, CGEN_113, plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md
-// P4): a tier-1 request carries its quantised target profile as `feedback=<digest>`. Two
-// different arm lists give two keys; two snapshots of different counts but the same arms give one
-// key; no feedback gives a third, without the line. (Until user ruling U20 this case quantised
-// branch classes, and FeedbackKeyStable checked them across two monitor-driven runs; both went
-// with the branch profile.)
+#if defined(__linux__) && defined(__x86_64__)
+/// Checks that the key lines of a tier-1 request tell apart requests with different feedback.
+///
+/// Feedback is the list of targets, called arms, that tier-1 code tests for at a call through a closure. It is made
+/// from the call counts that tier-0 code records. Here two snapshots with different counts but the same arms give the
+/// same digest and the same lines. One with the arms in the other order gives another digest and other lines. A request
+/// without feedback gives lines without `feedback=`, and one with it has its digest there.
 void testFeedbackKeysApart() {
-    // One function with one site at word 0: reached, generic, four (descriptor, count) pairs, other.
+    // One function with one call site, whose words begin at word 0.
     eco::ProfileLayout l;
     eco::ProfileFunction f;
     f.hash = "0123456789abcdef";
@@ -835,6 +935,8 @@ void testFeedbackKeysApart() {
     names.add(0x1000, "dB");
     names.add(0x2000, "dA");
     names.seal();
+    // The site's words when the target dB was called `b` times and dA `a` times. Words 2 to 5 are two pairs of a
+    // descriptor's address and its count.
     auto words = [](uint64_t b, uint64_t a) {
         std::vector<uint64_t> w(eco::kProfileSiteWords, 0);
         w[0] = a + b;
@@ -844,9 +946,9 @@ void testFeedbackKeysApart() {
         w[5] = a;
         return w;
     };
-    auto a = eco::jit::quantiseProfile(l, words(900, 100), 64, nullptr, &names);    // dB dA
-    auto a2 = eco::jit::quantiseProfile(l, words(940, 60), 64, nullptr, &names);    // the same arms
-    auto b = eco::jit::quantiseProfile(l, words(100, 900), 64, nullptr, &names);    // dA dB
+    auto a = eco::jit::quantiseProfile(l, words(900, 100), 64, nullptr, &names);    // arms dB, dA
+    auto a2 = eco::jit::quantiseProfile(l, words(940, 60), 64, nullptr, &names);    // arms dB, dA
+    auto b = eco::jit::quantiseProfile(l, words(100, 900), 64, nullptr, &names);    // arms dA, dB
     TEST_ASSERT(a && a2 && b);
     TEST_ASSERT(a->text == a2->text && a->digest == a2->digest && a->digest != b->digest);
     eco::UnitRequest r;

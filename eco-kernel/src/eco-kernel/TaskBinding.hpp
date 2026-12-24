@@ -1,16 +1,23 @@
 //===- TaskBinding.hpp - Eco-namespaced Task_Binding helpers --------------===//
 //
-// A kernel function that returns a Task must do its IO when the Task is run, not when the function is called
-// (invariant KERNEL_TASK_IO_001). It meets that rule by putting the IO in a binding body, a function the
-// scheduler calls each time it steps the Task; `Elm::Platform::makeBinding` in the runtime's
-// `platform/TaskBinding.hpp` owns that mechanism and its rooting rules. This header makes it convenient to
-// write binding bodies inside `Eco::Kernel`.
+// An Elm Task describes work to do later, and can be run many times or never. A kernel function that returns a Task
+// must therefore do its IO when the Task runs, not when the function is called. This header gives the kernels in
+// `Eco::Kernel` short names for doing so.
 //
-// It has two parts. `makeBinding` forwards to the runtime's function, so callers in this namespace need not
-// qualify it. The `succeed*` and `fail*` functions build the Task a body returns. They wrap the `taskSucceed*`
-// and `taskFail*` builders of `KernelHelpers.hpp`, which return the `uint64_t` word of the Task (the kernel ABI
-// shape), and decode that word back to an `HPointer`, the form a binding body returns. Each one allocates, so
-// each is a GC point; what each Task holds is stated on its `KernelHelpers.hpp` builder.
+// The IO goes in a *body*, a C++ function that `makeBinding` wraps in a Task. The scheduler calls the body each time
+// that Task runs, and the running Elm process continues with the Task the body returns. The mechanism, and the rules
+// a body has to keep, belong to `platform/TaskBinding.hpp`. Two matter most here: the value a body is given is not
+// rooted, and a C++ exception that leaves a body ends the program, so a body reports an expected failure by returning
+// a failed Task.
+//
+// The `succeed*` and `fail*` functions build the Tasks a body usually returns: ones that are already finished, with
+// a result or an error. Each does what the `taskSucceed*` or `taskFail*` function of `KernelHelpers.hpp` with the
+// matching name does, but returns an `HPointer`, as a body must, and not a 64-bit word.
+//
+// Every function here allocates on the Elm heap, so each is a *GC point*: a call that may run a collection, which can
+// move or free an object the caller has not rooted. The Task each one returns is not rooted either. Every function here
+// is for the thread that runs Elm code. A *heap word* below is an `HPointer` that refers to an object, and an *embedded
+// constant* is one that is a value by itself, such as Unit or True.
 //
 //===----------------------------------------------------------------------===//
 
@@ -26,19 +33,23 @@ namespace Eco::Kernel {
 using ::Elm::HPointer;
 using ::Elm::Platform::BindingBody;
 
-/// Returns a new Binding Task that calls `Body(captured)` each time the scheduler steps it. Making the
-/// Task does no IO. A GC point.
+/// Returns a new Task that calls `Body(captured)` each time it runs, and continues with the Task `Body` returns.
+/// Making the Task does not call `Body`. A GC point.
 ///
-/// The Task keeps `captured` reachable for as long as the Task is. `Body` receives an unrooted copy of it,
-/// so a body that allocates must root it, or unpack it, before its first allocation.
+/// `captured` must be a heap word or an embedded constant, such as `unit()` when there is nothing to pass. For a
+/// single Int, Float or Char, use `Elm::Platform::makeBindingRaw`. The Task keeps `captured` reachable for as long as
+/// the Task itself is, but the caller must root its own copy if that refers to a heap object that the caller uses
+/// afterwards. `Body` receives an unrooted copy, so a body that allocates must first root it or take what it needs out
+/// of it.
 template <BindingBody Body>
 inline HPointer makeBinding(HPointer captured) {
     return ::Elm::Platform::makeBinding<Body>(captured);
 }
 
-/// Returns a new Task that succeeds with the boxed value `value`. A GC point.
+/// Returns a new Task that succeeds with `value`. A GC point.
 ///
-/// `value` must be rooted by the caller if it is a heap object that the caller uses afterwards.
+/// `value` must be a heap word or an embedded constant, not the bits of an Int, Float or Char. The caller must root it
+/// if it refers to a heap object that the caller uses afterwards.
 inline HPointer succeed(HPointer value) {
     return Export::decode(taskSucceed(value));
 }
@@ -82,9 +93,10 @@ inline HPointer succeedStringList(const std::vector<std::string>& items) {
     return Export::decode(taskSucceedStringList(items));
 }
 
-/// Returns a new Task that fails with the boxed value `error`. A GC point.
+/// Returns a new Task that fails with `error`. A GC point.
 ///
-/// `error` must be rooted by the caller if it is a heap object that the caller uses afterwards.
+/// `error` must be a heap word or an embedded constant, not the bits of an Int, Float or Char. The caller must root it
+/// if it refers to a heap object that the caller uses afterwards.
 inline HPointer fail(HPointer error) {
     return Export::decode(taskFail(error));
 }
@@ -94,22 +106,25 @@ inline HPointer failString(const std::string& msg) {
     return Export::decode(taskFailString(msg));
 }
 
-/// Returns a new Task that fails with the IO error tuple `( tag, path, message )`, as `taskFailIO` builds it.
-/// A GC point.
+/// Returns a new Task that fails with the IO error tuple `( tag, path, message )`. A GC point.
+///
+/// `tag` classifies the error, with the numbering `ioErrorTagFromErrno` lists, and is not checked. `path` and
+/// `message` are UTF-8 text.
 inline HPointer failIO(int tag, const std::string& path, const std::string& message) {
     return Export::decode(taskFailIO(tag, path, message));
 }
 
-/// Returns a new Task that fails with the IO error tuple for the `errno` value `err`, as `taskFailErrno`
-/// builds it. A GC point.
+/// Returns a new Task that fails with the IO error tuple `( tag, path, message )`, where `tag` is the one
+/// `ioErrorTagFromErrno` gives the `errno` value `err`. A GC point.
 ///
-/// This is not the error `Eco::System::failErrno` builds, which has a different shape.
+/// `message` is used as it is: no description of `err` is added. `Eco::System::failErrno` builds an error of a
+/// different shape.
 inline HPointer failErrno(int err, const std::string& path, const std::string& message) {
     return Export::decode(taskFailErrno(err, path, message));
 }
 
-/// Returns a new Task that fails with the IO error tuple for the `std::error_code` `ec`, as
-/// `taskFailErrorCode` builds it. A GC point.
+/// Returns a new Task that fails with the IO error tuple `( tag, path, message )`, where `tag` is the one
+/// `ioErrorTagFromErrorCode` gives `ec`, and ": " and `ec.message()` are added to the end of `message`. A GC point.
 inline HPointer failErrorCode(const std::error_code& ec, const std::string& path, const std::string& message) {
     return Export::decode(taskFailErrorCode(ec, path, message));
 }

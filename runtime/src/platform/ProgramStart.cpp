@@ -1,9 +1,9 @@
-// The start sequence of an Elm program, `eco::runProgram`, and the two parts of process setup. The header says
-// what each host passes and in which order the steps run; invariant HEAP_104 (`ProgramStartOrder`) states the
-// order as a rule.
+// How a program is run and what process setup does are described in the header. Most of this file is three pieces of
+// machinery that the short start sequence, `runOnThisThread`, relies on or that surrounds it:
 //
-// The GC-statistics handlers and the SIGPIPE setting came here unchanged from `codegen/eco_entry.cpp`, which used
-// to be the only host that installed them.
+// - The exit handlers that print the GC statistics.
+// - The walk floor, a stack address that tells the collector how far up the stack it has to look for compiled code.
+// - The signal storm, which is compiled only with the test hooks and on Linux.
 
 #include "ProgramStart.hpp"
 
@@ -24,9 +24,8 @@
 #include <windows.h>
 #include <process.h>   // _beginthreadex
 #include <io.h>        // _write, _fileno
-// Windows has no SIGBUS, SIGQUIT or SIGPIPE. The statistics handlers use the
-// CRT's `signal` for the six signals it has, and a console control handler for
-// Ctrl+C, Ctrl+Break, console close, logoff and shutdown.
+// The Windows C library has no SIGBUS, SIGQUIT or SIGPIPE. The statistics handlers use its `signal` for the six signals
+// it has, and a console control handler for Ctrl+C, Ctrl+Break, console close, logoff and shutdown.
 #else
 #include <pthread.h>
 #include <unistd.h>
@@ -47,25 +46,21 @@ namespace {
 // GC statistics at exit
 // ============================================================================
 //
-// The statistics are printed once per process, by whichever of the exit paths
-// gets there first: the `atexit` handler, a signal handler, or on Windows the
-// console control handler.
+// The statistics are printed at most once per process, by whichever of the exit paths gets there first: the `atexit`
+// handler, a signal handler, or on Windows the console control handler.
 //
-// The signal path is not async-signal-safe. Printing writes to `std::cout` and
-// `Elm::Allocator::getCombinedStats` takes the allocator's mutex, so a signal
-// raised while the interrupted thread holds that mutex or is inside the stream
-// can deadlock or crash in the handler.
+// The signal path is not async-signal-safe. Printing uses `std::cout`, and `Elm::Allocator::getCombinedStats` takes the
+// allocator's mutex and reads live statistics. A signal that interrupted the allocator, the stream or the C library's
+// memory allocation can therefore make the handler deadlock, crash or print inconsistent figures.
 #if ENABLE_GC_STATS
-// Whether the statistics have been printed, or are being printed, already.
+/// Whether printing the statistics has begun in this process. It never goes back to false.
 std::atomic<bool> g_stats_printed{false};
 
-// Prints the combined GC statistics to stdout, headed by a line on stderr that
-// names `reason`, unless they have already been printed in this process.
-//
-// The stderr line is written with a single `write` call, so it appears even if
-// the process dies while the statistics are printed. The C++ and C stream
-// buffers are flushed afterwards, since a caller may terminate the process
-// next.
+/// Prints the GC statistics of all heaps to stdout, after a line on stderr that names `reason`, unless printing them
+/// has already begun in this process. `reason` must not be null.
+///
+/// The stderr line does not go through a stream, so it is out even if the process dies while the statistics are being
+/// printed. The streams are flushed before returning, since the process may be about to end.
 void printGCStatsOnce(const char *reason) {
     if (g_stats_printed.exchange(true)) return;
     {
@@ -82,22 +77,18 @@ void printGCStatsOnce(const char *reason) {
         }
     }
     Elm::Allocator::instance().getCombinedStats().print();
-    // `std::cout` buffers separately from `stdout`, even with `stdout`
-    // unbuffered, and a re-raised signal would discard what it holds.
+    // `std::cout` can hold output of its own, apart from `stdout`, if its synchronization with stdio was turned off.
     std::cout.flush();
     std::fflush(stdout);
     std::fflush(stderr);
 }
 
-// Prints the GC statistics at a normal process exit, after making the
-// figures final.
-//
-// It runs on the thread that called `exit`, or that returned from `main`.
-// When that thread still has a heap (a program that called `exit` from Elm
-// code) and `ECO_GC_EXIT_MAJOR` starts with `1`, it first runs a major
-// collection, as `runProgram` does when `main` returns. It then finishes the
-// calling thread's last tenure job and waits for posted GC helper jobs, so
-// that their work is counted. The signal handler does none of this.
+/// Prints the GC statistics at an exit that runs `atexit` handlers, once the calling thread's figures are final.
+///
+/// It runs on the thread that called `exit` or returned from the process's `main`. If that thread still has a heap, as
+/// when a program calls `exit`, and `ECO_GC_EXIT_MAJOR` starts with `1`, it runs a major collection first. It then
+/// finishes the thread's last tenure job (the copying of survivors to the old generation, which can run beside the
+/// program) and waits for the collector's helper jobs, so that their work is counted.
 void atexitPrintStats() {
     if (const char *exit_major = std::getenv("ECO_GC_EXIT_MAJOR");
         exit_major && exit_major[0] == '1' &&
@@ -109,11 +100,12 @@ void atexitPrintStats() {
     printGCStatsOnce("normal exit");
 }
 
-// Prints the GC statistics, and in census builds the P1 census report, then
-// restores the default action for `sig` and raises it again, so that the
-// process ends as it would have without this handler.
-//
-// It is not async-signal-safe; see the section comment above.
+/// Restores the default action of `sig`, prints the GC statistics unless that has already begun, and raises `sig`
+/// again, so that the process ends as that signal ends it by default. In a build with the survivor-write census
+/// (`P1Census.hpp`) it also prints the census report, before it raises the signal.
+///
+/// Unlike `atexitPrintStats` it does nothing to make the figures final. It is not async-signal-safe, as described at
+/// the head of this section.
 void signalPrintStats(int sig) {
     std::signal(sig, SIG_DFL);
     const char *name = "signal";
@@ -138,9 +130,8 @@ void signalPrintStats(int sig) {
 }
 
 #if defined(_WIN32)
-// Prints the GC statistics for a console control event (Ctrl+C, Ctrl+Break,
-// console close, logoff or shutdown), naming the event, and returns `FALSE`
-// so that the next handler in the chain decides what happens next.
+/// Prints the GC statistics for console control event `ctrlType`, and returns `FALSE` so that the next handler decides
+/// what happens to the process.
 BOOL WINAPI consoleCtrlHandler(DWORD ctrlType) {
     const char* name = "console-ctrl";
     switch (ctrlType) {
@@ -155,19 +146,18 @@ BOOL WINAPI consoleCtrlHandler(DWORD ctrlType) {
 }
 #endif
 
-// Installs the handlers that print the GC statistics: `atexitPrintStats` for a
-// normal exit, and `signalPrintStats` for SIGABRT, SIGSEGV, SIGFPE, SIGILL,
-// SIGINT and SIGTERM, plus SIGBUS and SIGQUIT outside Windows. On Windows it
-// also installs `consoleCtrlHandler`. Does nothing without `ENABLE_GC_STATS`.
+/// Installs the handlers that print the GC statistics when the process ends, as `installExitStatistics` describes. A
+/// failure to install one is ignored.
 void installStatsHandlers() {
     std::atexit(atexitPrintStats);
 
 #if !defined(_WIN32)
-    // SIGPIPE is left out: `installSigpipeIgnore` ignores it.
+    // SIGPIPE is left out, because `initProgramProcess` sets it to be ignored.
     struct sigaction sa{};
     sa.sa_handler = signalPrintStats;
     sigemptyset(&sa.sa_mask);
-    // No SA_RESETHAND: the handler restores SIG_DFL itself.
+    // Without SA_NODEFER the signal would be blocked in its own handler, and the one it raises would have to wait.
+    // SA_RESETHAND is not needed, because the handler restores the default action itself.
     sa.sa_flags = SA_NODEFER;
     int signals[] = {
         SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL,
@@ -185,14 +175,12 @@ void installStatsHandlers() {
 #endif
 }
 #else
-// Does nothing: this build has no GC statistics to print.
+/// Does nothing, because this build has no GC statistics to print.
 void installStatsHandlers() {}
 #endif
 
-// Sets SIGPIPE to be ignored, outside Windows, so that a write to a pipe whose
-// reader has gone fails with `EPIPE`, which the kernel's IO functions report
-// as an error to the program, instead of killing the process. Windows has no
-// SIGPIPE, so there it does nothing.
+/// Sets SIGPIPE to be ignored, so that a write to a pipe whose reader has gone fails with `EPIPE`, which the kernels
+/// can report to the program, instead of ending the process. Does nothing on Windows, which has no SIGPIPE.
 void installSigpipeIgnore() {
 #if !defined(_WIN32)
     std::signal(SIGPIPE, SIG_IGN);
@@ -203,36 +191,43 @@ void installSigpipeIgnore() {
 // The run
 // ============================================================================
 
-// Whether `ECO_GC_EXIT_MAJOR` asks for a major collection after `main`.
+/// Returns whether the environment asks for a major collection after `main`: `ECO_GC_EXIT_MAJOR` starts with `1`.
 bool exitMajorRequested() {
     const char *v = std::getenv("ECO_GC_EXIT_MAJOR");
     return v && v[0] == '1';
 }
 
-/**
- * One run's hooks and its result, shared with the program thread. The thread is joined before `result` is read.
- */
+/// One run's hooks and its result, shared by `runProgram` and the thread that runs the program.
+///
+/// That thread writes the outcome to `result`, apart from `onNewThread`. `runProgram` keeps the state alive while
+/// `runOnThisThread` runs, and reads what that wrote only after it has returned.
 struct RunState {
-    const eco::ProgramHooks *hooks;
+    const eco::ProgramHooks *hooks;  ///< The caller's hooks, borrowed for the run. Not null.
     eco::ProgramResult result;
 };
 
-// Sets the calling thread's GC stack walk floor (HEAP_101) for its lifetime and clears it on every way out, a C++
-// exception from the program included.
+/// A period in which a heap has a stack walk floor, from construction to destruction.
+///
+/// `ThreadLocalHeap::setStackWalkFloor` says what a floor does. The destructor clears it, also when an exception
+/// unwinds the stack, and does not restore a floor that was set before. A scope cannot be copied or moved.
 struct StackWalkFloorScope {
-    Elm::ThreadLocalHeap *heap;
+    Elm::ThreadLocalHeap *heap;  ///< The heap whose floor is set. Not owned, not null, and must outlive the scope.
+    /// Sets the floor of `h`, which must not be null, to the stack address `floor`.
     StackWalkFloorScope(Elm::ThreadLocalHeap *h, uintptr_t floor) : heap(h) { heap->setStackWalkFloor(floor); }
     ~StackWalkFloorScope() { heap->setStackWalkFloor(0); }
     StackWalkFloorScope(const StackWalkFloorScope &) = delete;
     StackWalkFloorScope &operator=(const StackWalkFloorScope &) = delete;
 };
 
-// Calls `body(arg)` with the walk floor set (HEAP_101). The frames above this one are runOnThisThread, runProgram
-// or the program thread's entry, and their callers: host code with no stack-map records. A frame-record walk stops
-// at the first frame whose sp is above the marker; a walk that ends below it ended early, which is fatal. Both
-// pieces of compiled code the start sequence calls run under it: `initGlobals` (which can make first calls into
-// lazy units and so collect) and `main`. noinline keeps the marker in a frame of its own below the callers'; the
-// guard's destructor runs after `body`, so the call is never a tail call.
+/// Calls `body(arg)` with the calling thread's stack walk floor set to this function's frame. The thread must have a
+/// heap.
+///
+/// The frames above this one belong to the start sequence and the host. They hold no compiled Elm code, so the
+/// collector's stack walk need not cover them. The floor lets a walk that is given it stop here. If such a walk ends
+/// before it gets here, it may have missed compiled frames, and the process is aborted.
+///
+/// The function is kept from being inlined, so that `marker` lies in a frame below those of its callers. The call of
+/// `body` cannot become a tail call, which would take that frame away, because the scope's destructor runs after it.
 #if defined(_MSC_VER)
 __declspec(noinline)
 #else
@@ -246,14 +241,15 @@ void runWithWalkFloor(void (*body)(void *), void *arg) {
     (void)marker;
 }
 
-// Runs the program's `initGlobals` hook under the walk floor.
+/// Calls `h.initGlobals`, which must not be null, under a walk floor. It is program code like `main`.
 void initGlobalsWithWalkFloor(const eco::ProgramHooks &h) {
     runWithWalkFloor([](void *p) { static_cast<const eco::ProgramHooks *>(p)->initGlobals(); },
                      const_cast<eco::ProgramHooks *>(&h));
 }
 
-// Calls the program's main under the walk floor and returns whether it was called (`callMain`'s result).
+/// Calls `h.callMain` with `mainValue` under a walk floor, and returns what it returned.
 bool callMainWithWalkFloor(const eco::ProgramHooks &h, int64_t *mainValue) {
+    // What the captureless lambda below needs, passed through its one argument.
     struct Call {
         const eco::ProgramHooks *hooks;
         int64_t *mainValue;
@@ -274,22 +270,28 @@ bool callMainWithWalkFloor(const eco::ProgramHooks &h, int64_t *mainValue) {
 
 #if ECO_SIGNAL_STORM_HOOK
 
-// Signals the current run's mutator has handled, and signals sent to it.
+/// The signals handled since the last storm began.
 std::atomic<uint64_t> g_stormHandled{0};
+/// The signals sent since the last storm began. The sender counts one after sending it, so this can briefly be below
+/// `g_stormHandled`.
 std::atomic<uint64_t> g_stormSent{0};
-// Whether a storm is running whose report line has not been written.
+/// Whether a storm has begun whose report has not been written. Whoever changes it to false writes the report.
 std::atomic<bool> g_stormReportOwed{false};
-// `<dir>/storm.txt` of the current run, or empty for no report.
+/// The path of the report file as a NUL-terminated string, or an empty string for no report. Each run for which a
+/// storm is asked sets it before its sender starts. A longer path is cut to fit.
 char g_stormReportPath[4096];
 
-// The storm's handler: it counts, as the sampler's handler stores a sample, and touches nothing else.
+/// Counts one signal. This is the storm's signal handler, and it does nothing else, so it is async-signal-safe and
+/// leaves `errno` alone.
 void stormHandler(int, siginfo_t *, void *) {
     g_stormHandled.fetch_add(1, std::memory_order_relaxed);
 }
 
-// Appends one line for this process to the report file, with a single write so that lines of
-// concurrent processes never mix. `counts` is false for a run that was not stormed. The line is
-// cut at 4 KiB, command line included.
+/// Appends one line for this process to the report file, if there is one. `counts` says whether the line gives the
+/// counts, or says that the run was skipped.
+///
+/// The line is cut at 4 KiB, command line included, and written with a single appending `write`, so that processes that
+/// share the file do not mix their lines. A failure loses the line and is not reported.
 void writeStormReport(bool counts) {
     if (g_stormReportPath[0] == '\0') return;
     char line[4096];
@@ -298,7 +300,7 @@ void writeStormReport(bool counts) {
                                    static_cast<unsigned long long>(g_stormHandled.load()))
                    : std::snprintf(line, sizeof line, "%ld skipped argv=", static_cast<long>(::getpid()));
     if (n < 0) return;
-    // The command line names the program: arguments are separated by a NUL in /proc.
+    // Each argument in this file ends with a NUL.
     if (int fd = ::open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC); fd >= 0) {
         ssize_t got;
         do {
@@ -315,9 +317,9 @@ void writeStormReport(bool counts) {
     line[n++] = '\n';
     const int fd = ::open(g_stormReportPath, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return;
-    // Under RLIMIT_FSIZE (a test of the host's own handling of it) a write past the limit raises
-    // SIGXFSZ, whose default action ends the process. The report is not the program's write, so
-    // that instance is taken here and the line is lost instead.
+    // If the process has a file size limit (RLIMIT_FSIZE), a write past it raises SIGXFSZ, whose default action ends
+    // the process. The report must not do that to the program, so the signal is blocked during the write and the
+    // instance it raised is then discarded. A caller that had it blocked already keeps the instance pending.
     sigset_t xfsz, old;
     sigemptyset(&xfsz);
     sigaddset(&xfsz, SIGXFSZ);
@@ -334,23 +336,27 @@ void writeStormReport(bool counts) {
     ::close(fd);
 }
 
-// Writes the report of a storm that is still running when the process exits (a program that calls exit).
+/// Writes the report of a storm that is still running when the process exits, as when a program calls `exit`. This is
+/// an `atexit` handler.
 void stormReportAtExit() {
     if (g_stormReportOwed.exchange(false)) writeStormReport(true);
 }
 
-/**
- * One run's storm: armed on the mutator thread when it is constructed, ended when it is destroyed.
- * Does nothing unless `ECO_TEST_SIGNAL_STORM_HZ` asks for a storm.
- */
+/// The signal storm of one run, if the environment asks for one: a thread that keeps signalling the thread which
+/// constructed the scope.
+///
+/// The storm begins at construction and ends at destruction, which must happen on the same thread. The destructor stops
+/// the sending thread, waits for it to end, and writes the report. If no storm is asked for or it cannot be set up, the
+/// scope holds nothing. A scope cannot be copied or moved. The signal's reservation and handler outlive it.
 class SignalStormScope {
 public:
+    /// Begins the storm on the calling thread, as `arm` describes.
     SignalStormScope() { arm(); }
 
-    // Ends the storm before the mutator thread can end, so no signal is sent to a thread id that
-    // has been given to another thread. Every signal sent has been handled when the line is
-    // written: the sender has ended, and a signal pending for this thread is delivered before a
-    // system call it makes returns.
+    // The sender is joined while the signalled thread still exists, so no signal can go to another thread that was
+    // given its id. Once the sender has ended, the system call makes sure that the signals already sent are handled
+    // before the report is written: an unblocked signal pending for this thread is delivered before a system call
+    // returns.
     ~SignalStormScope() {
         if (!running_) return;
         stop_.store(true);
@@ -363,7 +369,8 @@ public:
     SignalStormScope &operator=(const SignalStormScope &) = delete;
 
 private:
-    // Starts the storm when the environment asks for one; a run that cannot be stormed says so in the report.
+    /// Starts the storm if `ECO_TEST_SIGNAL_STORM_HZ` asks for one. If it asks but the storm cannot be set up, writes a
+    /// report line that says the run was skipped.
     void arm() {
         const char *hzText = std::getenv("ECO_TEST_SIGNAL_STORM_HZ");
         if (!hzText || !*hzText) return;
@@ -376,15 +383,15 @@ private:
         if (const char *dir = std::getenv("ECO_TEST_SIGNAL_STORM_REPORT"); dir && *dir)
             std::snprintf(g_stormReportPath, sizeof g_stormReportPath, "%s/storm.txt", dir);
 
-        // An in-process host runs many programs: the handler found may be the storm's own, from an
-        // earlier run. Any other handler owns the signal, and this run is left alone.
+        // One process may run many programs, so the handler found may be the storm's own, from an earlier run. Any
+        // other handler owns the signal, and then this run is left alone.
         const int sig = eco::platform::kSampleSignal;
         struct sigaction cur {};
         if (::sigaction(sig, nullptr, &cur) != 0) return writeStormReport(false);
         const bool own = (cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == &stormHandler;
         if (!own) {
-            // eco_signal_reserve accepts a signal that is already reserved whatever its action is,
-            // so a handler somebody else installed since then is looked for here.
+            // `eco_signal_reserve` accepts a signal that is already reserved whatever its action, so a handler that
+            // somebody installed since then has to be looked for here.
             if (cur.sa_handler != SIG_DFL && cur.sa_handler != SIG_IGN) return writeStormReport(false);
             if (eco_signal_reserve(sig) != 0) return writeStormReport(false);
             struct sigaction sa {};
@@ -400,7 +407,7 @@ private:
         g_stormSent.store(0);
         stop_.store(false);
         target_ = static_cast<pid_t>(::syscall(SYS_gettid));
-        // The sender starts with every signal blocked, so it takes no asynchronous signal itself.
+        // A new thread inherits the signal mask. The sender must not take signals meant for the rest of the process.
         sigset_t all, old;
         sigfillset(&all);
         pthread_sigmask(SIG_SETMASK, &all, &old);
@@ -411,18 +418,20 @@ private:
         g_stormReportOwed.store(true);
     }
 
+    /// Runs `send` on the scope that `self` points to. This is the entry function of the sending thread.
     static void *sendEntry(void *self) {
         static_cast<SignalStormScope *>(self)->send();
         return nullptr;
     }
 
-    // Sends at least one signal, then one each period on an absolute schedule until told to stop.
+    /// Sends one signal at once, and then one each period until `stop_` is set. The times are absolute, so the time
+    /// taken by a send does not add up. `stop_` is looked at once each period.
     void send() {
         const pid_t pid = ::getpid();
         struct timespec next {};
         clock_gettime(CLOCK_MONOTONIC, &next);
         do {
-            // EAGAIN means the queue of pending real-time signals is full: that instance is not counted.
+            // This fails with EAGAIN if the queue of pending real-time signals is full. That signal was not sent.
             if (::syscall(SYS_tgkill, pid, target_, eco::platform::kSampleSignal) == 0)
                 g_stormSent.fetch_add(1, std::memory_order_relaxed);
             next.tv_nsec += periodNs_;
@@ -430,7 +439,7 @@ private:
                 next.tv_nsec -= 1000000000L;
                 ++next.tv_sec;
             }
-            // A sender that fell behind does not send a burst to catch up.
+            // A sender that fell behind starts the schedule again from now, so that it sends no burst to catch up.
             struct timespec now {};
             clock_gettime(CLOCK_MONOTONIC, &now);
             if (now.tv_sec > next.tv_sec || (now.tv_sec == next.tv_sec && now.tv_nsec > next.tv_nsec)) next = now;
@@ -438,32 +447,33 @@ private:
         } while (!stop_.load());
     }
 
-    bool running_ = false;
-    long periodNs_ = 0;
-    pid_t target_ = 0;
+    bool running_ = false;           ///< Whether `sender_` is a thread that has to be joined.
+    long periodNs_ = 0;              ///< Nanoseconds from one signal to the next.
+    pid_t target_ = 0;               ///< The kernel's thread id of the signalled thread.
     pthread_t sender_{};
-    std::atomic<bool> stop_{false};
+    std::atomic<bool> stop_{false};  ///< Tells the sender to end.
 };
 
 #else
 
-// Builds without the hook have no storm.
+/// Stands in for the signal storm in a build without that hook, and does nothing.
 struct SignalStormScope {};
 
 #endif // ECO_SIGNAL_STORM_HOOK
 
-// Runs the sequence of `runProgram` on the calling thread, which becomes the mutator for the run, and records the
-// outcome in `st.result`. Every path after `initThread` ends with `cleanupThread`. `callMain` is called exactly
-// once, and the call is followed by more work, so it is never a tail call.
+/// Runs the steps that `eco::runProgram` lists on the calling thread, and writes the outcome to `st.result`, apart from
+/// `onNewThread`. The required hooks must not be null.
+///
+/// Every return destroys the thread's heap. An exception that escapes does not.
 void runOnThisThread(RunState &st) {
     const eco::ProgramHooks &h = *st.hooks;
     auto &alloc = Elm::Allocator::instance();
     alloc.initialize();
     alloc.initThread();
-    // Test hook: signals this thread from here until the function returns (ECO_TEST_SIGNAL_STORM_HZ).
+    // Declared here, so that a storm lasts until after the heap is destroyed.
     [[maybe_unused]] SignalStormScope storm;
     h.registerKernelGcRoots();
-    // Before any compiled code runs, so no collection inside a compiled frame can see a missing map.
+    // This must come before any compiled code runs, because a collection inside a compiled frame needs its map.
     if (!h.installStackMap(h.context)) {
         alloc.cleanupThread();
         st.result.status = eco::ProgramStatus::StackMapFailed;
@@ -471,8 +481,8 @@ void runOnThisThread(RunState &st) {
     }
     if (h.initGlobals) initGlobalsWithWalkFloor(h);
     h.registerEffectManagers();
-    // After everything that compiles or starts the runtime, just before main: the stdin-delay harness reads the
-    // reset as "the program starts".
+    // This comes after the preparation above, because another thread may poll the exit code and take the reset as the
+    // sign that the program is about to start. The end-to-end tests that delay a program's input do so.
     eco_set_exit_code(0);
     if (h.beforeMain && !h.beforeMain(h.context)) {
         alloc.cleanupThread();
@@ -487,17 +497,17 @@ void runOnThisThread(RunState &st) {
         st.result.status = eco::ProgramStatus::MainFailed;
         return;
     }
-    // Changes the exit statistics (one more major collection, its pause and the residency it leaves), and
-    // nothing the program computes.
+    // This is for the statistics, which gain one more major collection and show the memory still in use after it. It
+    // changes nothing that the program computes.
     if (h.honourExitMajorGc && exitMajorRequested()) alloc.majorGC();
     alloc.cleanupThread();
     st.result.status = eco::ProgramStatus::Ran;
     st.result.mainValue = mainValue;
-    // Read after the heap is destroyed, as the code the program recorded with eco_set_exit_code.
     st.result.exitCode = eco_get_exit_code();
 }
 
-// Runs `runOnThisThread` for the `RunState` that `arg` points to; the entry of the program thread.
+/// Runs `runOnThisThread` for the `RunState` that `arg` points to, and returns null. This is the entry function of the
+/// program's own thread.
 void *threadEntry(void *arg) {
     runOnThisThread(*static_cast<RunState *>(arg));
     return nullptr;
@@ -514,13 +524,12 @@ uint64_t testSignalStormHandled() { return g_stormHandled.load(std::memory_order
 void initProgramProcess() {
     static std::once_flag once;
     std::call_once(once, [] {
-        // Unbuffered, so output written before the process is killed, including statistics printed by a signal
-        // handler, is not lost. setvbuf must precede any other operation on the stream.
+        // Without buffers, output already written is not lost when the process is killed.
         std::setvbuf(stdout, nullptr, _IONBF, 0);
         std::setvbuf(stderr, nullptr, _IONBF, 0);
         installSigpipeIgnore();
 #if !defined(_WIN32)
-        // Recorded before the program's thread starts, so no reader can race it.
+        // Recording is not synchronized with reading, so it is done before the program's thread starts.
         eco_set_process_main_thread(pthread_self());
 #endif
     });
@@ -543,11 +552,9 @@ ProgramResult runProgram(const ProgramHooks &hooks) {
         return st.result;
     }
 #if defined(_WIN32)
-    /**
-     * Adapts `threadEntry` to the thread entry type `_beginthreadex` takes.
-     */
+    // Holds the entry function, because `_beginthreadex` needs another signature than `threadEntry` has.
     struct WinAdapter {
-        // Runs `threadEntry(a)` with the entry signature `_beginthreadex` requires.
+        /// Runs `threadEntry(a)` and returns 0.
         static unsigned __stdcall run(void *a) {
             threadEntry(a);
             return 0;

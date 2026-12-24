@@ -1,3 +1,27 @@
+// How the set of sections can change while lookups read it.
+//
+// Every change publishes an immutable `Snapshot` through `State::current`, or null if it leaves no
+// sections, and a reader uses what it found there. A snapshot has one of two forms. After a parse it
+// is the one parsed section, which may not be indexed yet. After an add it is two `Level`s, sorted
+// groups of sections that are all indexed already: a `base` of any size, which consecutive snapshots
+// may share, and a small `recent` level, which each add copies. When `recent` outgrows `kRecentMax`
+// it is merged into `base`. An add therefore does not copy the whole set each time.
+//
+// A level sorts its sections that have records by the start of their spans and groups those that
+// overlap into clusters. A lookup in a level is one binary search over the clusters, then one hash
+// probe for each member of the cluster whose span holds the address.
+//
+// A replaced snapshot may still be in use, so a reader pins the one it uses. Between loading
+// `current` and incrementing the pin count a reader is not yet visible in that count.
+// `State::entering` covers this window. After each publish the writer waits until it reads 0, and from
+// then on no reader can newly pin a replaced snapshot, so a pin count of 0 means that it can be freed.
+//
+// Memory orders. The reader does: `entering` +1 (seq_cst), `current` load (seq_cst), `pins` +1
+// (relaxed, ordered by the next release), `entering` -1 (release), and at the end `pins` -1 (release).
+// The writer does: `current` store (seq_cst), `entering` load (seq_cst), `pins` load (acquire). A
+// snapshot is complete before the store that publishes it, apart from the index of a parsed section,
+// which has its own flag.
+
 #include "StackMap.hpp"
 #include <algorithm>
 #include <atomic>
@@ -19,25 +43,26 @@ namespace Elm {
 
 namespace {
 
-// A cursor that reads fixed-width integers, in host byte order, from a byte buffer it does not own.
-// The buffer must outlive the reader. Each read checks its bounds only by `assert`; with assertions
-// off, reading past the end is undefined.
+/// A cursor that reads fixed-width integers, in host byte order, from a byte buffer it does not own.
+///
+/// The buffer must outlive the reader. Reads and skips check their bounds only by `assert`, so with
+/// assertions off, reading past the end is undefined.
 class BinaryReader {
 public:
-    // Creates a reader positioned at the start of the `size` bytes at `data`.
+    /// Creates a reader positioned at the start of the `size` bytes at `data`.
     BinaryReader(const uint8_t* data, size_t size)
         : data_(data), size_(size), pos_(0) {}
 
-    // Returns whether `n` more bytes can be read.
+    /// Returns whether `n` more bytes can be read.
     bool hasRemaining(size_t n) const { return pos_ + n <= size_; }
 
-    // Reads one byte and advances past it.
+    /// Reads one byte and advances past it.
     uint8_t readU8() {
         assert(hasRemaining(1));
         return data_[pos_++];
     }
 
-    // Reads a 16-bit unsigned integer and advances past it.
+    /// Reads a 16-bit unsigned integer and advances past it.
     uint16_t readU16() {
         assert(hasRemaining(2));
         uint16_t val;
@@ -46,7 +71,7 @@ public:
         return val;
     }
 
-    // Reads a 32-bit unsigned integer and advances past it.
+    /// Reads a 32-bit unsigned integer and advances past it.
     uint32_t readU32() {
         assert(hasRemaining(4));
         uint32_t val;
@@ -55,7 +80,7 @@ public:
         return val;
     }
 
-    // Reads a 32-bit signed integer and advances past it.
+    /// Reads a 32-bit signed integer and advances past it.
     int32_t readI32() {
         assert(hasRemaining(4));
         int32_t val;
@@ -64,7 +89,7 @@ public:
         return val;
     }
 
-    // Reads a 64-bit unsigned integer and advances past it.
+    /// Reads a 64-bit unsigned integer and advances past it.
     uint64_t readU64() {
         assert(hasRemaining(8));
         uint64_t val;
@@ -73,25 +98,25 @@ public:
         return val;
     }
 
-    // Advances past `n` bytes.
+    /// Advances past `n` bytes.
     void skip(size_t n) {
         assert(hasRemaining(n));
         pos_ += n;
     }
 
-    // Advances to the next multiple of `alignment` bytes from the start, unless already at one. It
-    // does not check bounds.
+    /// Advances to the next multiple of `alignment` bytes from the start, unless already at one. It
+    /// does not check bounds, so it may leave the reader past the end.
     void alignTo(size_t alignment) {
         size_t rem = pos_ % alignment;
         if (rem != 0)
             pos_ += alignment - rem;
     }
 
-    // Returns the number of bytes read or skipped so far.
+    /// Returns the number of bytes read or skipped so far.
     size_t position() const { return pos_; }
 
 private:
-    const uint8_t* data_;
+    const uint8_t* data_;  ///< The buffer. Not owned; must outlive the reader.
     size_t size_;
     size_t pos_;
 };
@@ -140,7 +165,8 @@ private:
 
 namespace {
 
-// Mixes a 64-bit return address for indexing the open-addressing table (SplitMix64 finalizer).
+/// Returns a hash of `x` whose low bits depend on all of its bits, as a table indexed by the low bits
+/// needs. It is the finalizer of SplitMix64.
 inline uint64_t hashAddr(uint64_t x) {
     x ^= x >> 30;
     x *= 0xbf58476d1ce4e5b9ULL;
@@ -150,10 +176,10 @@ inline uint64_t hashAddr(uint64_t x) {
     return x;
 }
 
-// Grows `ix.slots` so that `n` records fit in it at most half full. The slots already filled are
-// moved directly, not through `insertRecord`, so `records`, `lo` and `hi` do not change. The table
-// is sized by the section's own records, from 8 slots up: a JIT adds one small section per unit,
-// and a larger floor would be most of their memory (HEAP_100).
+/// Grows the table of `ix` if needed, so that `n` records fill it at most half. Its contents, span and
+/// counts do not change.
+///
+/// The smallest table has 8 slots, because a set may hold many sections with few records each.
 void reserveFor(StackMapIndex& ix, size_t n) {
     if (n * 2 <= ix.slots.size())
         return;
@@ -173,10 +199,11 @@ void reserveFor(StackMapIndex& ix, size_t n) {
     ix.slots.swap(grown);
 }
 
-// Records that the record at byte `offset` has return address `ra`. A later record with the same
-// return address replaces the earlier one, as the eager parser did. The caller has reserved room.
-// `ra` is never 2^64 - 1, the one address whose span `[ra, ra + 1)` wraps to empty: no user-space
-// code returns there.
+/// Enters the record at byte `offset` of the section under the return address `ra`, replacing an earlier
+/// record with the same address.
+///
+/// The table must have room (see `reserveFor`). `ra` must not be 2^64 - 1, for which the end of the
+/// span would wrap to 0; this is checked only by `assert`.
 void insertRecord(StackMapIndex& ix, uint64_t ra, uint64_t offset) {
     assert(ra != ~static_cast<uint64_t>(0));
     const size_t mask = ix.slots.size() - 1;
@@ -200,77 +227,71 @@ void insertRecord(StackMapIndex& ix, uint64_t ra, uint64_t offset) {
 } // anonymous namespace
 
 //===----------------------------------------------------------------------===//
-// The set of sections (plans/eco-run-jit-04-multi-section-stackmap.md, HEAP_100)
-//
-// Every change publishes an immutable `Snapshot` through `State::current`. A snapshot is either one
-// parsed section, indexed at the first lookup (HEAP_098), or two immutable levels of added
-// sections, every one indexed before it was published: a large `base`, shared by consecutive
-// snapshots, and a `recent` level of at most `kRecentMax` sections, rebuilt per add and merged into
-// `base` when it grows past that. A level sorts its sections with records by span and groups the
-// overlapping ones into clusters, so a lookup is one binary search and, normally, one probe.
-//
-// A reader pins the snapshot it uses. `State::entering` covers the few instructions from loading
-// `current` to incrementing the snapshot's pin count; after each publish the writer waits for it to
-// be 0, after which no reader can newly pin a retired snapshot, and it frees a retired snapshot
-// only when its pin count is 0. Memory orders: reader `entering` +1 (seq_cst), `current` load
-// (seq_cst), `pins` +1 (relaxed, ordered by the next release), `entering` -1 (release), and at the
-// end `pins` -1 (release); writer `current` store (seq_cst), `entering` load (seq_cst), `pins` load
-// (acquire). A level is built before the seq_cst store that publishes it.
+// The set of sections
 //===----------------------------------------------------------------------===//
 
 namespace stackmap_detail {
 
-// One section. Nothing changes after it is added but its lazily built index (parse form only).
+/// One section of a map, with its index.
+///
+/// It does not change once a snapshot names it, except that the index of a parsed section is built
+/// later, by `StackMap::ensureIndexed`.
 struct Section {
     StackMap::SectionId id = 0;
-    std::vector<uint8_t> owned;            // The copy (Ownership::Copy); empty when borrowed.
-    const uint8_t* data = nullptr;         // `owned.data()` or the borrowed bytes.
-    const uint8_t* callerData = nullptr;   // The pointer the caller passed (duplicate-add check).
+    std::vector<uint8_t> owned;            ///< The map's copy of the bytes. Empty when they are borrowed.
+    const uint8_t* data = nullptr;         ///< The bytes: `owned.data()`, or the caller's when borrowed.
+    const uint8_t* callerData = nullptr;   ///< The caller's pointer. Never read through: a copy's may dangle.
     size_t size = 0;
     uint64_t loadBase = 0;
-    std::atomic<bool> ready{false};        // Stored true, with release, only once `index` is complete.
-    std::once_flag once;
+    std::atomic<bool> ready{false};        ///< Whether `index` is complete.
+    std::once_flag once;                   ///< Guards the building of a parsed section's index.
     StackMapIndex index;
 };
 
-// An immutable, searchable set of indexed sections.
+/// A searchable group of indexed sections, not changed once a snapshot holds it.
+///
+/// Levels share their sections, so a changed copy of a level does not copy any section.
 struct Level {
-    std::vector<std::shared_ptr<Section>> sections;  // Ascending id.
-    std::vector<StackMapLookup::Entry> entries;      // The sections with records, by (lo, id).
-    std::vector<uint64_t> starts;                    // Each cluster's lo, ascending.
+    std::vector<std::shared_ptr<Section>> sections;  ///< Every section, by ascending id.
+    std::vector<StackMapLookup::Entry> entries;      ///< The sections with records, by `lo` and then `id`.
+    std::vector<uint64_t> starts;                    ///< Each cluster's lowest return address, ascending.
     std::vector<Cluster> clusters;
-    uint64_t lo = ~static_cast<uint64_t>(0);         // Union span of the level.
-    uint64_t hi = 0;
+    uint64_t lo = ~static_cast<uint64_t>(0);         ///< The lowest return address of any section.
+    uint64_t hi = 0;                                 ///< One past the highest.
     size_t records = 0;
     size_t functions = 0;
 };
 
-// What the map holds at one moment. Exactly one of two forms: the parse form, `single` the one
-// section; or the add form, `single` null and `base` and `recent` both set.
+/// The sections of a map at one moment, if it has any.
+///
+/// Either `single` is set, and is the one parsed section, or `base` and `recent` both are. Only the pin
+/// count changes after the snapshot is published.
 struct Snapshot {
     std::shared_ptr<Section> single;
-    std::shared_ptr<const Level> base;     // Shared with the previous snapshot.
-    std::shared_ptr<const Level> recent;   // At most kRecentMax sections.
-    std::atomic<uint64_t> pins{0};         // Live StackMapLookups on this snapshot.
+    std::shared_ptr<const Level> base;
+    std::shared_ptr<const Level> recent;   ///< At most `kRecentMax` sections, with ids above those in `base`.
+    std::atomic<uint64_t> pins{0};         ///< The lookups, and calls in progress, that use this snapshot.
 };
 
-// The map's state. Everything but `current`, `entering` and the snapshots' pin counts is read and
-// written only under `writer`.
-// The two fields every `lookup()` touches share a cache line of their own, so that writers taking
-// the lock and updating their bookkeeping do not take that line from a walking mutator.
+/// Everything a map holds.
+///
+/// `writer` guards every member but the two atomics, which readers use without it. Those two are
+/// aligned apart from the rest, so that a writer at work on the other members does not take the cache
+/// line that every lookup touches, where a line is 64 bytes.
 struct State {
-    alignas(64) std::atomic<Snapshot*> current{nullptr};  // `live.get()`, read by lookups.
-    std::atomic<uint64_t> entering{0};               // Readers between loading `current` and pinning.
-    alignas(64) std::mutex writer;                   // addSection, removals, parse, parseInPlace.
-    std::unique_ptr<Snapshot> live;                  // The current snapshot; null for the empty map.
-    std::vector<std::unique_ptr<Snapshot>> retired;  // Replaced snapshots, freed when unpinned.
-    // Live added sections by the pointer their caller passed: (id, size).
+    alignas(64) std::atomic<Snapshot*> current{nullptr};  ///< The same snapshot as `live`, for readers.
+    std::atomic<uint64_t> entering{0};               ///< Readers between loading `current` and pinning it.
+    alignas(64) std::mutex writer;                   ///< Held to change the map, but not while a removal waits.
+    std::unique_ptr<Snapshot> live;                  ///< The current snapshot. Null for a map with no sections.
+    std::vector<std::unique_ptr<Snapshot>> retired;  ///< Replaced snapshots that may still be pinned.
+    /// The id and size of each borrowed section, by the address of its bytes.
     std::unordered_map<const uint8_t*, std::pair<StackMap::SectionId, size_t>> byCallerData;
     StackMap::SectionId nextId = 1;
 };
 
-// The most sections `recent` holds before it is merged into `base`. An add copies at most this
-// many entries; every this many adds, one linear merge copies `base`.
+/// The most sections that a snapshot's `recent` level holds; an add that would exceed it merges the
+/// level into `base`. A larger number makes each add copy more, and a smaller one makes the merges,
+/// which copy all of `base`, more frequent.
 constexpr size_t kRecentMax = 256;
 
 } // namespace stackmap_detail
@@ -282,16 +303,18 @@ using stackmap_detail::Section;
 using stackmap_detail::Snapshot;
 using stackmap_detail::State;
 
-// The pinning lookups this thread holds, over every map. A removal by a thread that holds one would
-// wait for itself, so it aborts instead (HEAP_100). A lookup keeps the address of its taking
-// thread's count, so that its destruction on another thread, which would corrupt both counts,
-// aborts too.
-// Stack-map bookkeeping, not heap state (HEAP_053).
+/// The number of lookups that this thread took and that are not yet destroyed, over all maps. Empty
+/// lookups are not counted.
+///
+/// A removal on a thread that holds one could wait for itself, so it aborts if this is not 0. The
+/// address of the variable also identifies the thread that took a lookup, but only while that thread
+/// runs: a later thread may have its variable at the same address.
 thread_local uint32_t t_lookupsHeld = 0;
 
-// Unpins a snapshot when it goes out of scope, unless `release()` handed the pin on.
+/// A pin on a snapshot, given up on destruction unless `release` has handed it on.
 class PinGuard {
 public:
+    /// Takes over the caller's pin on `s`. A null `s` makes a guard that holds nothing.
     explicit PinGuard(Snapshot* s) : s_(s) {}
     PinGuard(const PinGuard&) = delete;
     PinGuard& operator=(const PinGuard&) = delete;
@@ -299,7 +322,7 @@ public:
         if (s_)
             s_->pins.fetch_sub(1, std::memory_order_release);
     }
-    // Returns the snapshot; the pin is now the caller's.
+    /// Returns the snapshot and leaves the guard holding nothing. The caller must unpin it.
     Snapshot* release() {
         Snapshot* s = s_;
         s_ = nullptr;
@@ -307,34 +330,35 @@ public:
     }
 
 private:
-    Snapshot* s_;
+    Snapshot* s_;  ///< The pinned snapshot, which its map owns. Null when the guard holds nothing.
 };
 
-// The level with no section, shared by every empty level. Never destroyed, like `globalStackMap()`.
+/// Returns a level with no sections. It is never destroyed, so maps may use it while the process exits.
 const std::shared_ptr<const Level>& emptyLevel() {
     static const auto* const kEmpty = new std::shared_ptr<const Level>(std::make_shared<const Level>());
     return *kEmpty;
 }
 
-// Whether the entry `a` sorts before `b` in a level: by span start, then by id.
+/// Returns whether `a` comes before `b` in a level: by the start of the span, then by id.
 bool entryBefore(const StackMapLookup::Entry& a, const StackMapLookup::Entry& b) {
     return a.lo != b.lo ? a.lo < b.lo : a.id < b.id;
 }
 
-// Returns the section of `l` with id `id`, or null.
+/// Returns a pointer to the section of `l` with id `id`, or null if there is none. It points into `l`.
 const std::shared_ptr<Section>* sectionWithId(const Level& l, StackMap::SectionId id) {
     auto it = std::lower_bound(l.sections.begin(), l.sections.end(), id,
                                [](const std::shared_ptr<Section>& s, StackMap::SectionId v) { return s->id < v; });
     return it != l.sections.end() && (*it)->id == id ? &*it : nullptr;
 }
 
+/// Returns `ra` in hexadecimal, with a `0x` prefix.
 std::string hexAddress(uint64_t ra) {
     char buf[32];
     std::snprintf(buf, sizeof buf, "0x%llx", static_cast<unsigned long long>(ra));
     return buf;
 }
 
-// The message of a return address with records in two sections.
+/// Returns the message that the return address `ra` has records in both section `a` and section `b`.
 std::string duplicateMessage(uint64_t ra, uint64_t a, uint64_t b) {
     if (a > b)
         std::swap(a, b);
@@ -342,6 +366,7 @@ std::string duplicateMessage(uint64_t ra, uint64_t a, uint64_t b) {
            " and " + std::to_string(b);
 }
 
+/// Prints that `ra` has records in both section `a` and section `b`, and aborts.
 [[noreturn]] void fatalDuplicate(uint64_t ra, uint64_t a, uint64_t b) {
     std::fprintf(stderr, "[gc] FATAL: %s (HEAP_100)\n", duplicateMessage(ra, a, b).c_str());
     std::abort();
@@ -357,13 +382,12 @@ StackMap::StackMap() : state_(std::make_unique<State>()) {}
 StackMap::~StackMap() = default;
 
 void StackMap::ensureIndexed(Section& s) {
-    // One acquire load once the index is built, which pairs with the release store below so that a
-    // thread that reads true sees the whole index. `std::call_once` alone is not a single load on
-    // libstdc++ (it sets two thread-locals and calls pthread_once even when done).
+    // Once the index is built this load is all the work. It pairs with the release store below, so a
+    // thread that reads true sees the whole index. `std::call_once` alone may do more than one load
+    // even when the work is done.
     if (s.ready.load(std::memory_order_acquire))
         return;
-    // Threads that arrive together wait here until one of them has built the index. A throw leaves
-    // the flag unset, so the next call builds it again.
+    // A throw leaves the flag unset, so the next call builds the index again.
     std::call_once(s.once, [&s] {
         buildIndex(s.data, s.size, s.loadBase, s.id, s.index);
         s.ready.store(true, std::memory_order_release);
@@ -403,7 +427,6 @@ void StackMap::sweep(Level& l) {
         const size_t first = i;
         uint64_t hi = l.entries[i].hi;
         ++i;
-        // Spans overlap when the next one starts before the cluster's end; overlap is legal (M3).
         while (i < n && l.entries[i].lo < hi) {
             hi = std::max(hi, l.entries[i].hi);
             ++i;
@@ -478,21 +501,19 @@ Snapshot* StackMap::pinCurrent(State& st) noexcept {
 }
 
 void StackMap::publishLocked(State& st, std::unique_ptr<Snapshot> next) {
-    // The one allocation, made first, so that a std::bad_alloc leaves the map as it was.
+    // The one allocation, made first, so that a `std::bad_alloc` leaves the snapshots as they were.
     st.retired.reserve(st.retired.size() + 1);
     if (st.live)
         st.retired.push_back(std::move(st.live));
     st.live = std::move(next);
     st.current.store(st.live.get(), std::memory_order_seq_cst);
-    // Grace: a reader that loaded a retired pointer incremented `entering` before that load, so it
-    // is counted here until it has pinned the snapshot; once this reads 0, every such pin is visible
-    // and no reader can newly pin a retired snapshot.
+    // A reader that loaded a replaced pointer incremented `entering` before that load, and is counted
+    // there until it has pinned the snapshot. Once this reads 0, each such pin is visible, and no
+    // reader can newly pin a replaced snapshot.
     //
-    // One counter serves every reader, so this waits for a moment when no reader at all is inside
-    // the window. With one mutator, which enters it once per walk (HEAP_007), that moment comes at
-    // once. Several threads calling `lookup()` back to back (test-only, CR-012) can keep the counter
-    // above 0 for long stretches while this holds the writer lock; a counter per epoch, flipped by
-    // the writer, would bound the wait if that ever mattered.
+    // One counter serves all readers, so this waits for a moment when none of them is in the window.
+    // Several threads that take lookups back to back can delay that moment, and this holds the writer
+    // lock meanwhile.
     while (st.entering.load(std::memory_order_seq_cst) != 0)
         std::this_thread::yield();
     reclaimLocked(st);
@@ -510,7 +531,7 @@ bool StackMap::replaceAll(const uint8_t* data, size_t size, uint64_t loadBase, O
     State& st = *state_;
     std::lock_guard<std::mutex> g(st.writer);
     std::unique_ptr<Snapshot> next;
-    // The new bookkeeping is built aside, so that a std::bad_alloc leaves it as it was.
+    // Built aside, so that a `std::bad_alloc` while building it leaves the map's own as it was.
     decltype(st.byCallerData) byCallerData;
     const bool ok = data && size >= 16 && data[0] == 3;
     if (ok) {
@@ -522,8 +543,7 @@ bool StackMap::replaceAll(const uint8_t* data, size_t size, uint64_t loadBase, O
             sec->data = sec->owned.data();
         } else {
             sec->data = data;
-            // Remembered from the parse on, so that `addSection` refuses these bytes from its first
-            // call, as it refuses a borrowed added section's.
+            // So that `addSection` refuses these bytes, as it refuses those of a borrowed added section.
             byCallerData.emplace(data, std::make_pair(sec->id, size));
         }
         sec->size = size;
@@ -533,9 +553,8 @@ bool StackMap::replaceAll(const uint8_t* data, size_t size, uint64_t loadBase, O
         ++st.nextId;
     }
     st.byCallerData.swap(byCallerData);
-    // No lookup may be in use (the contract of `parse`), so the grace step returns at once and every
-    // retired snapshot is freed, but one a lookup kept, unused, across the parse: that one is freed
-    // by a later publish once the lookup is destroyed.
+    // This frees the replaced snapshots, except one pinned by a lookup that was kept, unused, across
+    // the parse. A later change frees that one, once the lookup is destroyed.
     publishLocked(st, std::move(next));
     return ok;
 }
@@ -550,32 +569,30 @@ bool StackMap::parseInPlace(const uint8_t* data, size_t size, uint64_t loadBase)
 
 void StackMap::buildIndex(const uint8_t* data, size_t size, uint64_t loadBase, SectionId id,
                           StackMapIndex& ix) {
-    // Start from empty: `call_once` runs this again after an exception (`std::bad_alloc` from the
-    // table), and on glibc a child forked while another thread was in here runs it again in its own
-    // `call_once`. Either way the earlier attempt may have left a partial index.
+    // Start from empty. `call_once` runs this again after an exception, and some C libraries also run
+    // it again in a child forked while another thread was in here. Either may have left a partial index.
     (void)id;  // read only by the ECO_GC_DEBUG dump
     ix = StackMapIndex{};
     BinaryReader reader(data, size);
 #if ECO_GC_DEBUG
-    size_t debugCount = 0;  // Records dumped by this build: each build dumps its own first 20.
+    size_t debugCount = 0;  // Records dumped so far; the first 20 are.
 #endif
 
-    // A blob's function entries, kept while its records are read: record -> function is blob-local.
+    // A function entry of the blob being read.
     struct Function {
         uint64_t address;      // The start address in the blob plus `loadBase`.
-        uint64_t recordCount;  // How many consecutive records, after the previous entries', it owns.
+        uint64_t recordCount;  // How many records it owns, following those of the entries before it.
     };
     std::vector<Function> functions;
 
     while (reader.hasRemaining(16)) {
-        // Blobs are 8-byte aligned within the section; absorb padding between blobs.
+        // Blobs start at multiples of 8 bytes, so there may be padding between them.
         reader.alignTo(8);
         if (!reader.hasRemaining(16))
             break;
 
         uint8_t version = reader.readU8();
-        // Not a v3 header here => trailing zero padding at the end of the section (or an
-        // unsupported version); stop.
+        // Zero padding at the end of the section also ends the loop here.
         if (version != 3)
             break;
 
@@ -597,11 +614,11 @@ void StackMap::buildIndex(const uint8_t* data, size_t size, uint64_t loadBase, S
         }
         ix.functions += numFunctions;
 
-        // The constant pool: nothing reads it (a `ConstantIndex` location is never a GC root).
+        // The constant pool is not indexed. No function here returns its values.
         reader.skip(static_cast<size_t>(numConstants) * 8);
 
-        // Each function entry owns the next `recordCount` records, in order. Entries with no
-        // records are skipped by the inner loop.
+        // Each function entry owns the next `recordCount` records, in order. The inner
+        // loop passes over entries with no records.
         uint32_t funcIdx = 0;
         uint64_t recordsForFunc = 0;
 
@@ -617,18 +634,17 @@ void StackMap::buildIndex(const uint8_t* data, size_t size, uint64_t loadBase, S
             reader.skip(2); // reserved
             uint16_t numLocations = reader.readU16();
 
-            // Location entries are 12 bytes each in v3; then padding to 8 bytes.
+            // The locations, 12 bytes each, then padding to 8 bytes.
             reader.skip(static_cast<size_t>(numLocations) * 12);
             reader.alignTo(8);
 
-            // Live-outs, 4 bytes each, after a 2-byte padding and their count; then padding to 8.
+            // 2 bytes of padding, the number of live-outs, the live-outs, 4 bytes each, and padding to 8.
             reader.skip(2);
             uint16_t numLiveOuts = reader.readU16();
             reader.skip(static_cast<size_t>(numLiveOuts) * 4);
             reader.alignTo(8);
 
-            // A record beyond every function entry's count has no function to give it an address,
-            // and is dropped.
+            // Without a function entry there is no address for the record, so it is dropped.
             if (funcIdx < numFunctions) {
                 const uint64_t returnAddr = functions[funcIdx].address + instructionOffset;
                 insertRecord(ix, returnAddr, recordOffset);
@@ -659,8 +675,6 @@ void StackMap::buildIndex(const uint8_t* data, size_t size, uint64_t loadBase, S
     }
 
 #if ECO_GC_DEBUG
-    // Printed when the index is built: for a parsed section at the first stack walk (or at startup in
-    // debug builds, whose `initStackMapFromSelf` calls `hasRecords()`), for an added one in `addSection`.
     {
         size_t totalLocs = 0, nRegister = 0, nDirect = 0, nIndirect = 0, nConst = 0, nConstIdx = 0, nOther = 0;
         size_t zeroLocRecords = 0;
@@ -701,10 +715,10 @@ StackMapLookup StackMap::lookup() const {
     Snapshot* s = pinCurrent(*state_);
     if (!s)
         return {};
-    PinGuard guard(s);  // unpins on every exit but success, a throw of the index build included
+    PinGuard guard(s);  // so that an empty result, or a throw while indexing, unpins
     StackMapLookup l;
     if (s->single) {
-        ensureIndexed(*s->single);  // parse form; may throw std::bad_alloc
+        ensureIndexed(*s->single);
         const StackMapIndex& ix = s->single->index;
         if (ix.records == 0)
             return {};
@@ -738,8 +752,8 @@ StackMapLookup StackMap::lookup() const {
 StackMapLookup::StackMapLookup(StackMapLookup&& other) noexcept
     : lo_(other.lo_), hi_(other.hi_), levels_(other.levels_), single_(other.single_), base_(other.base_),
       recent_(other.recent_), snap_(other.snap_), owner_(other.owner_) {
-    // `find` reads the span first: an empty one rejects every address, so the moved-from lookup no
-    // longer reads the snapshot it gave away.
+    // `find` tests the span first, and an empty one rejects every address, so the moved-from lookup
+    // does not read the snapshot it gave away.
     other.lo_ = ~static_cast<uint64_t>(0);
     other.hi_ = 0;
     other.levels_ = false;
@@ -749,7 +763,6 @@ StackMapLookup::StackMapLookup(StackMapLookup&& other) noexcept
 
 StackMapLookup::~StackMapLookup() {
     if (snap_) {
-        // One compare of an address the thread pointer gives: cheap enough to check in every build.
         if (owner_ != &t_lookupsHeld) {
             std::fprintf(stderr, "[gc] FATAL: a StackMapLookup was destroyed on a thread other than the one "
                                  "that took it (HEAP_100)\n");
@@ -775,7 +788,7 @@ StackMapRecordRef StackMapLookup::find(uint64_t returnAddress) const {
     if (returnAddress < lo_ || returnAddress >= hi_)
         return {};
     if (!levels_)
-        return probe(single_, returnAddress);  // one section: one probe
+        return probe(single_, returnAddress);
     return findInLevels(returnAddress);
 }
 
@@ -805,10 +818,11 @@ StackMapRecordRef StackMapLookup::findInCluster(const LevelView& v, uint32_t clu
 
 namespace {
 
-// Returns `ifAtMost` when `v <= limit`, else `otherwise`, by a conditional move where the compiler
-// would emit a branch: clang turns a select inside a loop into a branch, and on random addresses
-// that branch mispredicts half the time, each mispredict also keeping the next frames' probes from
-// overlapping this one's cache miss.
+/// Returns `ifAtMost` if `v` is at most `limit`, and `otherwise` if not. When GCC or Clang compiles it
+/// for x86-64, it does so without a branch.
+///
+/// A compiler may turn the plain conditional expression into a branch. In a binary search that branch
+/// would be hard to predict, which is why the conditional move is written out.
 inline uint64_t selectIfAtMost(uint64_t v, uint64_t limit, uint64_t ifAtMost, uint64_t otherwise) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __asm__("cmpq %[limit], %[v]\n\tcmovbeq %[yes], %[r]"
@@ -826,7 +840,8 @@ inline uint64_t selectIfAtMost(uint64_t v, uint64_t limit, uint64_t ifAtMost, ui
 StackMapRecordRef StackMapLookup::findInLevel(const LevelView& v, uint64_t returnAddress, uint64_t* foundId) {
     if (returnAddress < v.lo || returnAddress >= v.hi)
         return {};
-    // The last cluster whose start is <= the address: v.starts[0] == v.lo <= returnAddress.
+    // Find the last cluster that starts at or below the address. There is one, because `v.starts[0]`
+    // is `v.lo`.
     uint64_t ci64 = 0;
     uint32_t len = v.nClusters;
     while (len > 1) {
@@ -886,10 +901,9 @@ StackMap::SectionId StackMap::addSection(const uint8_t* data, size_t size, Owner
     sec->size = size;
     sec->loadBase = loadBase;
     try {
-        // On this thread, outside the lock, before any lookup can see the section. Not through
-        // `ensureIndexed`: the section is not shared yet, so it needs no `call_once`, and an
-        // exception thrown through `call_once` crosses a C frame of the C library, which a process
-        // that mixes unwinders (the test binary links LLVM's libunwind and libgcc_s) cannot unwind.
+        // Not through `ensureIndexed`: no other thread can see the section yet, so it needs no
+        // `call_once`. An exception thrown through `call_once` may have to cross a frame of the C
+        // library, and a process that mixes unwinders may crash there.
         buildIndex(sec->data, sec->size, sec->loadBase, 0, sec->index);
         sec->ready.store(true, std::memory_order_release);
     } catch (const std::bad_alloc&) {
@@ -898,20 +912,19 @@ StackMap::SectionId StackMap::addSection(const uint8_t* data, size_t size, Owner
 
     State& st = *state_;
     std::lock_guard<std::mutex> g(st.writer);
-    // Whatever the size: bytes at the address of a borrowed section are that section's bytes, or a
-    // prefix or extension of them, whose records would be in two sections.
+    // The size does not matter: bytes at the address of a borrowed section are the same bytes, or fewer
+    // or more of them, and with the same load base their records would be in two sections.
     if (auto it = st.byCallerData.find(data); it != st.byCallerData.end())
         return fail("these bytes are already stack map section " + std::to_string(it->second.first));
     std::shared_ptr<const Level> base = emptyLevel();
     std::shared_ptr<const Level> recent = emptyLevel();
     std::shared_ptr<Section> parsed;
     if (st.live && st.live->single) {
-        // The parse form: its section becomes the only member of the base level.
+        // The parsed section becomes the only member of the base level.
         parsed = st.live->single;
-        // Under `call_once`, unlike the new section above: if this build throws std::bad_alloc, a
-        // process that mixes unwinders crashes instead of seeing the exception (HEAP_098's
-        // exposure, "As built" item 2 of plans/eco-run-jit-04-multi-section-stackmap.md). Only the
-        // first add after a parse that no walk has indexed yet can get here with work to do.
+        // This indexes the section if no query has yet. It runs under `call_once`, unlike the build
+        // above, so in a process that mixes unwinders running out of memory here may crash instead of
+        // throwing `std::bad_alloc`.
         ensureIndexed(*parsed);
         base = withSection(*base, parsed);
     } else if (st.live) {
@@ -928,15 +941,13 @@ StackMap::SectionId StackMap::addSection(const uint8_t* data, size_t size, Owner
     auto next = std::make_unique<Snapshot>();
     next->base = std::move(base);
     next->recent = std::move(recent);
-    // Only borrowed bytes are remembered: they stay valid until the section is removed, so their
-    // address cannot be another live section's. A copied section's caller may free its buffer at
-    // once, and a later section may then be built at the same address.
-    // `data` is not a key (checked above), so this inserts, and a throw leaves the map unchanged.
-    // A borrowed parsed section was remembered by its parse.
-    st.retired.reserve(st.retired.size() + 1);  // the publish's one allocation, made before any change
+    // Only borrowed bytes are remembered. They stay valid until the section is removed, so nothing else
+    // can be at their address. The buffer of a copied section may be freed at once, and another section
+    // may then be built at the same address.
+    st.retired.reserve(st.retired.size() + 1);  // so that `publishLocked` cannot throw
     if (ownership == Ownership::Borrow)
         st.byCallerData.emplace(data, std::make_pair(id, size));
-    // Nothing below throws: from here the map changes.
+    // Nothing below throws.
     ++st.nextId;
     publishLocked(st, std::move(next));
     return id;
@@ -957,13 +968,13 @@ size_t StackMap::removeSections(const SectionId* ids, size_t count) {
 
     State& st = *state_;
     std::vector<SectionId> removed;  // ascending
-    // Publishes the set without the sections; false if none of them is in it.
+    // Whether any of the sections was in the set. If so, the set without them has been published.
     const bool any = [&] {
         std::lock_guard<std::mutex> g(st.writer);
         if (!st.live)
             return false;
         Snapshot& cur = *st.live;
-        std::vector<std::pair<const uint8_t*, SectionId>> removedKeys;  // their byCallerData keys
+        std::vector<std::pair<const uint8_t*, SectionId>> removedKeys;
         bool inBase = false;
         bool inRecent = false;
         for (SectionId id : wanted) {
@@ -997,6 +1008,7 @@ size_t StackMap::removeSections(const SectionId* ids, size_t count) {
         }
         publishLocked(st, std::move(next));
         for (const auto& [key, id] : removedKeys) {
+            // The id is compared because the key of a copied section may by now belong to a borrowed one.
             auto it = st.byCallerData.find(key);
             if (it != st.byCallerData.end() && it->second.first == id)
                 st.byCallerData.erase(it);
@@ -1006,12 +1018,11 @@ size_t StackMap::removeSections(const SectionId* ids, size_t count) {
     if (!any)
         return 0;
 
-    // Wait for the lookups pinned on a snapshot that names a removed section. Lookups taken after the
-    // publish pin the new snapshot and never delay this. The writer lock is taken only to read the
-    // retired list, never across the wait: a thread that holds a lookup this waits for may still add
-    // a section (and then destroy its lookup), and other changes go ahead meanwhile. A snapshot that
-    // names a removed section stays in the list while it is pinned, because nothing frees a pinned
-    // one, and no later snapshot names a removed section, because ids are never reused.
+    // Wait for the lookups pinned on a snapshot that names a removed section. The writer lock is taken
+    // only to read the retired list and never across the wait, so a thread that holds such a lookup can
+    // still add a section and then destroy its lookup. A snapshot that names a removed section stays in
+    // the list while it is pinned, because only an unpinned one is freed. No later snapshot names a
+    // removed section, because ids are never reused.
     auto names = [&removed](const Snapshot& s) {
         auto gone = [&removed](SectionId id) { return std::binary_search(removed.begin(), removed.end(), id); };
         if (s.single)
@@ -1091,7 +1102,7 @@ bool StackMap::verifySections(std::string* error) const {
 
 bool StackMap::checkDuplicates(const Snapshot& s, std::string* error) {
     if (s.single)
-        return true;  // one section: a repeated address inside it keeps the later record
+        return true;  // one section cannot clash with another
     auto report = [error](uint64_t ra, uint64_t a, uint64_t b) {
         if (error)
             *error = duplicateMessage(ra, a, b);
@@ -1120,8 +1131,8 @@ bool StackMap::checkDuplicates(const Snapshot& s, std::string* error) {
             }
         }
     }
-    // Across the levels: every address of a recent section, looked up in base. Base has no
-    // duplicate of its own here, so the lookup cannot abort.
+    // Across the levels: every address of a recent section, looked up in base. The loop above found no
+    // duplicate within base, so `findInLevel` does not abort.
     if (s.base->entries.empty())
         return true;
     const StackMapLookup::LevelView base = viewOf(*s.base);
@@ -1139,7 +1150,7 @@ bool StackMap::checkDuplicates(const Snapshot& s, std::string* error) {
 }
 
 StackMap& globalStackMap() {
-    static StackMap* const m = new StackMap;  // never destroyed
+    static StackMap* const m = new StackMap;
     return *m;
 }
 

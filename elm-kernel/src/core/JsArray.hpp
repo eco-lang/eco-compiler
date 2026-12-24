@@ -1,18 +1,20 @@
 #ifndef ECO_JSARRAY_HPP
 #define ECO_JSARRAY_HPP
 
-// The C++ side of elm/core's kernel module `JsArray`, the flat array that Elm's `Array` is built from.
+// Elm's `Array` is a tree whose nodes and leaves are flat arrays, and elm/core works on those flat arrays through its
+// kernel module `JsArray`. C++ functions implement that module for native code. This component holds two helpers for
+// them: `initializeFromList`, which does the work of every form of the kernel function of that name, and
+// `unboxByKind`. The functions that native code calls are declared in `KernelExports.h`.
 //
-// An Elm `Array` is a tree whose nodes and leaves are flat arrays. Here a flat array is the runtime's
-// `ElmArray` heap object, and an operation that changes an array returns a new one and leaves its
-// arguments as they were. All of an array's elements share one slot kind, recorded in the low two bits of the array's
-// header `unboxed` field: 0 boxed (an HPointer per element), 1 raw Int, 2 raw Float, 3 raw Char. An
-// element is read back according to that kind, so an operation that builds an array must set the kind
-// its elements have.
+// A flat array is an `ElmArray` heap object, and a kernel function that changes one returns a new array and leaves
+// its arguments as they were. One rule shapes the code here. An array records a single slot kind for all its
+// elements: 0 for boxed, where each element is an `HPointer`, 1 for raw Int, 2 for raw Float and 3 for raw Char.
+// The collector goes by that kind to tell references from numbers, and code compiled for an array of Ints, Floats or
+// Chars expects them raw. So code that builds an array must set the kind that suits the element type, and store every
+// element in it.
 //
-// Almost all of the module is in `JsArrayExports.cpp`, as the C-linkage kernel entry points declared in
-// `KernelExports.h`. This header declares only what that file shares with `JsArray.cpp`:
-// `initializeFromList`, which every form of `JsArray.initializeFromList` shares, and `unboxByKind`.
+// A caller that needs the elements to be raw Ints, Floats or Chars names their kind. Otherwise it passes
+// `kKeepElementKind`, and the first element decides.
 
 #include "allocator/Heap.hpp"
 #include "allocator/HeapHelpers.hpp"
@@ -20,26 +22,37 @@
 
 namespace Elm::Kernel::JsArray {
 
-/// The `wantedKind` that asks an array builder to keep the slot kinds its elements arrive in, instead
-/// of storing every element in one kind fixed by the caller.
+/// The `wantedKind` that names no slot kind, for a caller that does not ask for the elements of the new array to be
+/// raw Ints, Floats or Chars. The array then takes its kind from the elements. It is negative because 0 to 3 are slot
+/// kinds.
 inline constexpr int kKeepElementKind = -1;
 
-/// Returns the raw slot of kind `kind` (1 Int, 2 Float, 3 Char) that holds the value of the boxed
-/// `ElmInt`, `ElmFloat` or `ElmChar` that `boxed` names. A Char slot is zero-extended (REP_HEAP_002).
-/// `boxed` must name a heap object of that type, which is asserted. Does not allocate.
+/// Returns the value of the boxed Int, Float or Char `boxed` as a raw slot value of kind `kind`, which must be 1 (Int),
+/// 2 (Float) or 3 (Char). The upper 32 bits of a raw Char are 0.
+///
+/// `boxed` must be current, in the sense of `allocator/HeapHelpers.hpp`, and refer to an `ElmInt`, `ElmFloat` or
+/// `ElmChar`, whichever `kind` names. Assertions check `kind` and the type of the object. Does not allocate.
 inline Unboxable unboxByKind(HPointer boxed, u32 kind) {
     assert(kind >= 1 && kind <= 3 && "unboxByKind: kind must be Int, Float or Char");
     return alloc::convertToKind(alloc::boxed(boxed), 0, static_cast<u8>(kind));
 }
 
-/// Builds an array from the first `max` elements of `list`, and returns the pair (array, rest of the
-/// list). The rest is the list after those elements, `[]` if `list` had no more than `max`.
+/// Returns the pair of an array holding the first `max` elements of `list`, and the rest of the list. If `list` has
+/// `max` elements or fewer, the array holds them all and the rest is `[]`.
 ///
-/// The array has room for `max` elements whatever the length of `list`. With `wantedKind` 1, 2 or 3 (the
-/// slot kind of the call site's element type, Int, Float or Char) every element is stored in that kind,
-/// a boxed list head being unboxed. With `kKeepElementKind` the first element binds the array's kind
-/// (a boxed Int, Float or Char binds its primitive kind, HEAP_046) and every later element is converted
-/// to it (`alloc::arrayPushConverted`). `list` must be current on entry. Allocates, so it is a GC point.
+/// The array has room for `max` elements whatever the length of `list`.
+///
+/// `wantedKind` must be 1 (Int), 2 (Float), 3 (Char) or `kKeepElementKind`. If it is a slot kind, every element taken
+/// must already be raw in that kind, and is stored so. The process aborts in every build at one that is not, a boxed
+/// Int, Float or Char included.
+///
+/// With `kKeepElementKind` the first element sets the array's kind: a raw element its own kind, a boxed Int, Float or
+/// Char the kind of its raw value, and any other boxed value 0. Later elements are converted to that kind, so all
+/// must be of one Elm type. Assertions catch only some breaches of that.
+///
+/// An array that receives no elements has kind 0, whatever `wantedKind` is.
+///
+/// A GC point, in the terms that `allocator/HeapHelpers.hpp` defines. `list` must be current.
 HPointer initializeFromList(u32 max, HPointer list, int wantedKind = kKeepElementKind);
 
 } // namespace Elm::Kernel::JsArray

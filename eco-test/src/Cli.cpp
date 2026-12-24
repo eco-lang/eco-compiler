@@ -1,10 +1,12 @@
 //===- Cli.cpp - eco-test's command line ------------------------------------===//
 //
-// A hand-written parser in the manner of clap, which elm-test-rs uses: long options take their value as the
-// next argument or after `=`, `-v` repeats (also as `-vvv`), `--` ends the options, and the first positional
-// argument may name the subcommand. Every option is checked against the subcommand chosen once the whole
-// line is read, so an option written before the subcommand is still refused when that subcommand has no use
-// for it. Errors are written in clap's shape and give exit code 1 (elm-test-rs reserves 2 for failing tests).
+// A hand-written parser in the manner of clap, the argument parser elm-test-rs uses. A long option takes its value
+// from the next argument, whatever that looks like, or after `=`. `-v` may be repeated, also as `-vvv`. `--` ends
+// the options.
+//
+// Parsing takes two passes. The first splits the line into options and positional arguments, for which the option
+// table is enough. The second checks each option's value, and that the option belongs to the subcommand. It has to
+// wait for the whole line, because an option may be written before the subcommand it is checked against.
 //
 //===----------------------------------------------------------------------===//
 
@@ -16,6 +18,8 @@
 #include <cstdlib>
 #include <thread>
 
+// `ECO_TEST_ISATTY` tells whether a file descriptor is a terminal, and `ECO_TEST_FILENO` gives the descriptor of a
+// `FILE*`. They are macros because the functions have other names on Windows.
 #if defined(_WIN32)
 #include <io.h>
 #define ECO_TEST_ISATTY _isatty
@@ -27,6 +31,7 @@
 #endif
 
 #ifndef ECO_TEST_VERSION
+/// The version to report. This value is for a build that does not define one.
 #define ECO_TEST_VERSION "0.0.0"
 #endif
 
@@ -36,26 +41,25 @@ namespace {
 
 // ========== Option table ==========
 
-// The subcommands an option is valid for, as a bit set.
-constexpr unsigned kRun = 1u << 0;
-constexpr unsigned kInit = 1u << 1;
-constexpr unsigned kMake = 1u << 2;
-constexpr unsigned kInstall = 1u << 3;
-constexpr unsigned kAll = kRun | kInit | kMake | kInstall;
-constexpr unsigned kBuild = kRun | kMake;
+// Sets of subcommands, one bit for each, saying where an option is valid.
+constexpr unsigned kRun = 1u << 0;      ///< The set of `run` alone.
+constexpr unsigned kInit = 1u << 1;     ///< The set of `init` alone.
+constexpr unsigned kMake = 1u << 2;     ///< The set of `make` alone.
+constexpr unsigned kInstall = 1u << 3;  ///< The set of `install` alone.
+constexpr unsigned kAll = kRun | kInit | kMake | kInstall;  ///< Every subcommand.
+constexpr unsigned kBuild = kRun | kMake;                   ///< The subcommands that build the tests.
 
-/**
- * One long option: its name, whether it takes a value, the subcommands it is valid for, whether it may be
- * given more than once, and the name of its value in messages.
- */
+/// The syntax of one long option.
 struct OptionSpec {
-    const char* name;
+    const char* name;       ///< Without the leading `--`. A string literal.
     bool takesValue;
-    unsigned validFor;
-    bool repeatable;
-    const char* valueName;
+    unsigned validFor;      ///< A set of subcommands, such as `kBuild`.
+    bool repeatable;        ///< Whether giving it twice is allowed.
+    const char* valueName;  ///< What messages call the value. A string literal, or null if it takes none.
 };
 
+/// Every long option that is recognised, `--deno` included, although it is not supported. The short options `-v`, `-h`
+/// and `-V` are not here.
 const OptionSpec kOptions[] = {
     {"project", true, kAll, false, "path"},
     {"elm-home", true, kAll, false, "path"},
@@ -81,7 +85,8 @@ const OptionSpec kOptions[] = {
     {"keep-results", false, kRun, false, nullptr},
 };
 
-// Returns the spec of the long option `name`, or null.
+/// Returns the entry of `kOptions` for `name`, given without `--`, or null if there is none. The entry lasts as long as
+/// the program.
 const OptionSpec* findOption(const std::string& name) {
     for (const OptionSpec& spec : kOptions) {
         if (name == spec.name) {
@@ -91,7 +96,7 @@ const OptionSpec* findOption(const std::string& name) {
     return nullptr;
 }
 
-// Returns the bit of `subcommand`.
+/// Returns the set that holds only `subcommand`.
 unsigned bitOf(Subcommand subcommand) {
     switch (subcommand) {
         case Subcommand::Run:
@@ -106,7 +111,7 @@ unsigned bitOf(Subcommand subcommand) {
     return kRun;
 }
 
-// Returns the name of `subcommand` as typed.
+/// Returns the word that selects `subcommand` on the command line, as a string literal.
 const char* nameOf(Subcommand subcommand) {
     switch (subcommand) {
         case Subcommand::Run:
@@ -121,7 +126,7 @@ const char* nameOf(Subcommand subcommand) {
     return "run";
 }
 
-// Returns the usage line of `subcommand`.
+/// Returns the line that shows the form of a `subcommand` command line, for help and error texts.
 std::string usageLine(Subcommand subcommand) {
     switch (subcommand) {
         case Subcommand::Run:
@@ -136,7 +141,8 @@ std::string usageLine(Subcommand subcommand) {
     return "";
 }
 
-// Returns a usage error outcome for `message` under `subcommand`.
+/// Builds the outcome of a command line that is wrong as `message` says, with exit code 1. The text for stderr adds the
+/// usage line of `subcommand`.
 CliOutcome usageError(const std::string& message, Subcommand subcommand) {
     CliOutcome outcome;
     outcome.proceed = false;
@@ -146,7 +152,8 @@ CliOutcome usageError(const std::string& message, Subcommand subcommand) {
     return outcome;
 }
 
-// Parses a decimal unsigned integer with no sign and no other character, at most `max`.
+/// Reads `text` as a decimal number into `out`. Returns false, leaving `out` as it was, if `text` is empty, has more
+/// than 20 characters, holds anything but digits, or is above `max`. `max` must be at least 9.
 bool parseUnsigned(const std::string& text, uint64_t max, uint64_t& out) {
     if (text.empty() || text.size() > 20) {
         return false;
@@ -166,7 +173,7 @@ bool parseUnsigned(const std::string& text, uint64_t max, uint64_t& out) {
     return true;
 }
 
-// Tells whether `text` is `author/project=path` with a non-empty author, project and path.
+/// Returns whether `text` has the form `author/project=path`, with no part empty and one `/` before the `=`.
 bool validLocalPackage(const std::string& text) {
     const size_t eq = text.find('=');
     if (eq == std::string::npos || eq + 1 >= text.size()) {
@@ -178,7 +185,8 @@ bool validLocalPackage(const std::string& text) {
            name.find('/', slash + 1) == std::string::npos;
 }
 
-// Maps a positional argument to the subcommand it names, if it names one.
+/// Returns `word` if it names a subcommand, and nothing otherwise. `help` and `completions` count, although
+/// `Subcommand` has no value for them.
 std::optional<std::string> subcommandWord(const std::string& word) {
     static const char* const kWords[] = {"run", "init", "make", "install", "help", "completions"};
     for (const char* candidate : kWords) {
@@ -253,6 +261,7 @@ bool parseOnlyIds(const std::string& text, std::vector<std::pair<uint64_t, uint6
         const size_t dash = item.find('-');
         uint64_t first = 0;
         uint64_t last = 0;
+        // One below the largest number, so that the end of the half-open range, one past the id, still fits.
         const uint64_t maxId = UINT64_MAX - 1;
         if (dash == std::string::npos) {
             if (!parseUnsigned(item, maxId, first)) {
@@ -363,8 +372,8 @@ CliOutcome parseCommandLine(const std::vector<std::string>& args, const CliEnvir
     options.seed = env.defaultSeed;
     options.workers = env.hardwareThreads > 0 ? env.hardwareThreads : 1;
 
-    std::optional<std::string> chosenSubcommand;  // The subcommand word, once seen.
-    std::vector<std::string> positionals;         // Positional arguments after the subcommand word.
+    std::optional<std::string> chosenSubcommand;  // No value until a subcommand is named.
+    std::vector<std::string> positionals;         // Without the subcommand word.
     std::vector<std::pair<const OptionSpec*, std::string>> given;  // Each option and its value, in order.
     bool wantHelp = false;
     bool wantVersion = false;

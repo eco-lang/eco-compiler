@@ -1,15 +1,3 @@
-/**
- * Tests for the stack walker's captured context (plans/native-port-values.md step 8.1).
- *
- * The collector used to walk from a `Context` captured inside the context's own out-of-line constructor, a frame
- * that had returned by the time the walk started: the walk then read that frame's return address and saved
- * registers from stack memory the next calls had overwritten. It worked only because those calls happened to sit
- * at the same depth and return into the same function. The first test shows the hazard: a context captured in a
- * helper that returns, then later calls, gives a walk whose next frame is at the wrong call site. The second shows the fix:
- * `captureHere`, inlined into a frame that is still running, gives a walk that visits that frame, then its callers
- * in order, while a deeper frame runs and has written over the stack below.
- */
-
 #include "StackUnwindTest.hpp"
 #include "TestHelpers.hpp"
 #include "../../runtime/src/allocator/StackUnwind.hpp"
@@ -30,7 +18,8 @@ namespace {
 
 #if !defined(_WIN32)
 
-// The instruction pointers of the walk from `ctx`, at most `limit` of them.
+/// Walks the stack from `ctx`, which must be filled, and returns the instruction pointer of each frame, innermost
+/// first. It stops after `limit` frames, or when the cursor cannot step further. The first frame is always included.
 std::vector<uintptr_t> walk(Context& ctx, int limit = 64) {
     std::vector<uintptr_t> ips;
     Cursor cur(ctx);
@@ -40,26 +29,30 @@ std::vector<uintptr_t> walk(Context& ctx, int limit = 64) {
     return ips;
 }
 
-// Captures the registers of its own frame into `*ctx` and records where it returns to in its caller, then returns:
-// the frame the snapshot describes is gone.
-// The return address is read before any call: on arm64 it is the link register, which a call overwrites.
+/// Captures the registers of its own frame into `*ctx`, writes its return address to `*returnsTo`, and returns, so the
+/// frame that the snapshot describes is gone when the caller gets it. Neither pointer may be null.
+///
+/// The return address is read before any call because on arm64 it arrives in the link register, which a call
+/// overwrites. The empty `asm` after the capture keeps the capture from being a tail call, which would give up this
+/// frame first.
 __attribute__((noinline)) void captureInReturningHelper(Context* ctx, uintptr_t* returnsTo) {
     *returnsTo = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     captureHere(*ctx);
     asm volatile("" ::: "memory");
 }
 
-// Writes a pattern over 8 KiB of the stack below its caller's frame.
+/// Overwrites 8 KiB of the stack below its caller's frame, where the frames of calls that have returned were.
 __attribute__((noinline)) void scribble() {
     volatile unsigned char junk[8192];
     for (size_t i = 0; i < sizeof junk; ++i) junk[i] = 0x41;
     asm volatile("" ::: "memory");
 }
 
-// The hazard: walking from a dead frame's snapshot. The helper's return-address slot has since been reused by the
-// later calls from this function, so the walk's second frame is this function at the wrong call site, the last
-// call's, not the helper's: the collector would look up the stack map record of the wrong safepoint, and with it
-// the wrong root slots. Returns whether the walk got the helper's call site right.
+/// Walks from the snapshot of a helper that has returned, and returns whether the walk's second instruction pointer is
+/// the helper's return address.
+///
+/// The helper's frame has been reused by then, by `scribble` and by the walk itself. Where the slot that held the
+/// return address now holds that of a later call made from here, the walk finds this function at the wrong call site.
 __attribute__((noinline)) bool walkFromDeadFrameFindsCallSite() {
     Context ctx{NoCapture{}};
     uintptr_t helperReturn = 0;
@@ -70,28 +63,40 @@ __attribute__((noinline)) bool walkFromDeadFrameFindsCallSite() {
     return ips.size() > 1 && ips[1] == helperReturn;
 }
 
+/// Checks that a walk from a returned helper's snapshot does not have the helper's return address second. It does not
+/// check what the walk finds instead, so a walk that ends after one frame passes too.
+///
+/// The walk reads stack memory that is no longer the helper's, so the result depends on how the compiler lays out the
+/// frames.
 void test_dead_frame_walk_goes_wrong() {
     TEST_ASSERT(!walkFromDeadFrameFindsCallSite());
 }
 
-// The fix: three frames deep, the middle one captures with captureHere and the inner one, still running, writes
-// over the stack below and walks. The walk visits the middle frame first (never the inner one), then the outer
-// frame, then the test function, and so on out to the C library.
+/// What the live-frame test records: the walk, and the return addresses it is compared with.
+///
+/// `outer` calls `middle`, which captures, and `middle` calls `inner`, which walks.
 struct Seen {
     std::vector<uintptr_t> ips;
-    uintptr_t middleReturn = 0;   // into outer
-    uintptr_t outerReturn = 0;    // into the test function
+    uintptr_t middleReturn = 0;   ///< Where `middle` returns to, in `outer`.
+    uintptr_t outerReturn = 0;    ///< Where `outer` returns to, in the test function.
 };
 
+/// Overwrites stack below its own frame, then walks from `ctx` into `seen.ips`. The function that filled `ctx` must
+/// still be running.
 __attribute__((noinline)) void inner(Context& ctx, Seen& seen) {
     scribble();
     seen.ips = walk(ctx);
     asm volatile("" ::: "memory");
 }
 
-// Reads its return address from its frame record ([fp, fp + 8] on arm64 and x86-64), where the unwinder reads it,
-// not with __builtin_return_address: the Context makes this frame 4 KiB or more, so on Apple arm64 the prologue
-// calls ___chkstk_darwin, which overwrites the link register before any statement here runs.
+/// Records its return address, captures its own registers with `captureHere`, and calls `inner` to walk from them while
+/// this frame is live.
+///
+/// It reads the return address from its frame record, the saved frame pointer and return address that the frame pointer
+/// points to on arm64 and x86-64, and not with `__builtin_return_address`, which on arm64 may take it from the link
+/// register. The `Context` makes this frame larger than 4 KiB, and a compiler may make the prologue of so large a frame
+/// call a stack probe, such as `___chkstk_darwin` on Apple arm64. On arm64 that call would overwrite the link register
+/// before any statement here runs.
 __attribute__((noinline)) void middle(Seen& seen) {
     void* const* frame = static_cast<void* const*>(__builtin_frame_address(0));
     seen.middleReturn = reinterpret_cast<uintptr_t>(frame[1]);
@@ -101,17 +106,25 @@ __attribute__((noinline)) void middle(Seen& seen) {
     asm volatile("" ::: "memory");
 }
 
+/// Records its return address and calls `middle`. It is the caller that the walk must find after `middle`, so the empty
+/// `asm` keeps the call from being a tail call, which would remove this frame.
 __attribute__((noinline)) void outer(Seen& seen) {
     seen.outerReturn = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     middle(seen);
     asm volatile("" ::: "memory");
 }
 
+// Declared early because `describe` takes its address.
 void test_live_frame_walk();
 
-// Prints `what` = `a`, placed two ways: as an offset into whichever of inner, middle, outer and the test function
-// has the nearest entry at or below it (a guess that holds for an address in one of them), and as dladdr's symbol
-// and offset plus the offset into the loaded image, which `atos`, `lldb` or `objdump` can look up in the binary.
+/// Prints one line to stderr that says where the code address `a` lies, labelled `what`, which must not be null, to
+/// help explain a failed walk.
+///
+/// The address is placed in two ways. The first is an offset from the nearest entry at or below it among `inner`,
+/// `middle`, `outer` and the test function, which is a guess that holds only for an address inside one of them. The
+/// second is the symbol and offset that `dladdr` gives, with the offset into the loaded image, which can be looked up
+/// in the binary with a tool such as `atos`, `lldb` or `objdump`. A name that is not found is printed as `?`, and its
+/// offset as 0.
 void describe(const char* what, uintptr_t a) {
     const struct {
         const char* name;
@@ -140,12 +153,13 @@ void describe(const char* what, uintptr_t a) {
                  static_cast<unsigned long>(base ? a - base : 0));
 }
 
+/// Checks that a walk from a `captureHere` snapshot in `middle` has at least four frames, with `middle`'s return
+/// address second and `outer`'s third. If not, it first prints the return addresses and up to six frames of the walk to
+/// stderr.
 void test_live_frame_walk() {
     Seen seen;
     outer(seen);
     if (seen.ips.size() < 4 || seen.ips[1] != seen.middleReturn || seen.ips[2] != seen.outerReturn) {
-        // Print the walk, so a failure shows which frame it skipped, repeated or misplaced, and where each
-        // address falls.
         std::fprintf(stderr, "live-frame walk, %zu frames; entries inner=%#lx middle=%#lx outer=%#lx:\n",
                      seen.ips.size(), static_cast<unsigned long>(reinterpret_cast<uintptr_t>(&inner)),
                      static_cast<unsigned long>(reinterpret_cast<uintptr_t>(&middle)),
@@ -159,8 +173,7 @@ void test_live_frame_walk() {
         }
     }
     TEST_ASSERT(seen.ips.size() >= 4);
-    // Frame 0 is middle (its ip is where captureHere returned to); frame 1 is outer, at middle's return address;
-    // frame 2 is the test function, at outer's return address; the walk goes on from there.
+    // Frame 0 should be `middle` itself, so its caller `outer` is frame 1 and the test function is frame 2.
     TEST_ASSERT(seen.ips[1] == seen.middleReturn);
     TEST_ASSERT(seen.ips[2] == seen.outerReturn);
 }

@@ -1,118 +1,159 @@
 //===- EcoNativeLowerCheck.cpp - Dump the lazy JIT's unit objects ---------===//
 //
-// A developer tool (plans/eco-run-jit-05-lazy-engine.md, step 6; not shipped,
-// EXCLUDE_FROM_ALL). It runs the lazy JIT's up-front steps on a whole-program
-// eco MLIR file (parse, the closed-world MLIR pipeline, compact calls, the
-// unit plan and the split facts) and writes what the engine would link, so
-// the objects can be inspected with llvm-nm, llvm-readelf or llvm-objdump:
+// The lazy JIT compiles a program a piece at a time while the program runs, and links the objects in memory. That makes
+// them hard to inspect, and a run need not make all of them. This developer tool makes the same kinds of object without
+// running the program. It writes them to files, where llvm-nm, llvm-readelf or llvm-objdump can read them, and checks
+// properties that the JIT relies on.
 //
+// The pieces are *units*: each is one or more functions that are lowered together, as EcoUnitPlan.h describes. The
+// first function of a unit is its *head*. The program's global data is a separate *data unit*, which can be cut into
+// *slices*. A unit can be lowered twice: its *tier-0* object has the optimization level that a run starts with, and
+// its *tier-1* object has the level `eco::jit::kTierUpLevel`, which is the higher one in a run that tiers. Not every
+// unit may be lowered again: one that `eco::jit::tierEligible` accepts is called *eligible* below.
+// EcoObjectLowering.h describes the forms an object can have: counters, profiles, and the swap sites and loop entries
+// of loop swapping.
+//
+// The tool first does what the JIT does before it lowers a unit. It loads the program, runs the closed-world MLIR
+// pipeline, replaces plain calls to declared functions with compact ones (`prepareSplitSource`), and computes the unit
+// plan and the split facts, which are the whole-program facts that extracting a unit needs. Then it does one of four
+// things. If the options ask for more than one, the first in this list is done:
+//
+//   eco-native-lower-check <in.mlir> -O<l> --program-items-check [--twice]
+//                          [--module-format=bytecode|text|generic] [--items-dump=<dir>]
+//   eco-native-lower-check <in.mlir> -O<l> --data-slices-check[=<n>]
+//   eco-native-lower-check <in.mlir> -O<l> --out=<dir> --swap-census [--units=<k,...>]
 //   eco-native-lower-check <in.mlir> -O<l> --out=<dir>
-//                          [--unit-max-ops=<n>] [--units=<k,...>]
-//                          [--jit-inline-tls]
+//                          [--units=<k,...>] [--jit-inline-tls]
 //                          [--hot-unit=<head>]... [--hot-all]
 //                          [--count-units[=loops]]
-//                          [--swap-census] [--swap-sites[=lazy]] [--loop-entries]
+//                          [--swap-sites[=lazy]] [--loop-entries]
 //                          [--lazy-entries] [--profile[=lower]]
-//   eco-native-lower-check <in.mlir> -O<l> --data-slices-check[=<n>]
-//   eco-native-lower-check <in.mlir> -O<l> --program-items-check [--twice]
 //
-// `--data-slices-check` (tiering 12, B1) builds every slice of the data unit
-// of at most n global definitions (default: the JITLink default,
-// kJITLinkDataSliceGlobals) both ways, as the engine before step 12 did
-// (`buildDataUnitModuleFor`, the oracle) and directly (`cloneDataSliceModule`),
-// and compares the two printed in generic form with locations, and the slice
-// counts (the facts' against the oracle's). It prints `data-slices: identical
-// (<k> slices)` and exits 0, or the first differing slice and line and exits 1.
-// Nothing else is lowered and --out is not needed.
+// `<in.mlir>` is a module or a bundle of fragments. `-O<l>`, with a level from 0 to 3, is required and is the level of
+// tier 0. `--unit-max-ops=<n>` is accepted in all four and sets the cap of the unit plan, which otherwise comes from
+// `unitMaxOpsFromEnvironment`. The exit status is 0 on success, 1 on a failure and 2 for a wrong command line.
 //
-// `--program-items-check` (tiering 12, A2) prepares the program as eco-run does (the plan, the
-// base facts of -O<l>, the tier facts of kTierUpLevel, the external names), writes every
-// program-cache item (the module as bytecode, plan, facts, tierfacts, externs), reads them back
-// into a fresh context and compares: the plan and both fact sets field by field, the external
-// names (as decoded and as recomputed from the loaded module), and, for every code unit (base
-// and tier facts) and every data slice (kJITLinkDataSliceGlobals), the BLAKE3 of the unit
-// module's generic print with locations built from the loaded set against the fresh one. It
-// prints each item's size and encode and decode times, the module's write and eager load times
-// (information for the plan's A5 rule and Open decision 7; never asserted), then
-// `program-items: identical (...)` and exits 0, or the first difference and exits 1. With
-// `--twice` it also runs the pipeline a second time in another context and compares the two
-// modules' printed digests (pipeline determinism; information).
+// Writing objects
+// ---------------
 //
-// `--jit-inline-tls` lowers the units with inline TLS
-// (ObjectLoweringOptions::jitInlineTls, CGEN_104), as eco-run does under
-// JITLink on Linux x86-64; without it, the call form.
+// Without further options the last form writes:
 //
-//   <dir>/plan.txt       the unit plan, as `ecoc -emit=unit-plan` prints it
-//   <dir>/unit-<k>.o     the object of unit k (every unit, or those listed)
-//   <dir>/data.o         the data unit's object
-//   <dir>/stubs.bin      the stub block's bytes as written for a slab at
-//                        address 0 (x86-64 layout; offsets, not addresses)
-//   <dir>/stubs.txt      the stub block's parts and every symbol's offset
+//   <dir>/plan.txt       the unit plan, in the format of `ecoc -emit=unit-plan`
+//   <dir>/unit-<k>.o     the tier-0 object of unit k, for every unit or for those that `--units` lists
+//   <dir>/data.o         the object of the whole data unit, not cut into slices
+//   <dir>/stubs.bin      the block of stubs through which functions are called, as `StubBlock::dump` writes it:
+//                        the x86-64 block as it would be at address 0
+//   <dir>/stubs.txt      the parts of that block and the offsets of each function's symbols
 //
-// `--hot-unit=<head>` (repeatable) also lowers the tier-1 object (CGEN_107,
-// plans/eco-run-tiering.md) of the unit whose head has that public name, as
-// plan.txt prints it (`eco_main` for main); `--hot-all` does so for every
-// code unit that is not pinned. A tier-1 object is lowered at
-// eco::jit::kTierUpLevel from the unit module extracted with that level's
-// split facts, whatever `-O<l>` is (which stays the level of the tier-0
-// objects, as in a tiering run):
+// `--jit-inline-tls` makes the objects access thread-local variables inline instead of through calls. The engine can
+// link such objects only where `eco::jit::decideHostTls` gives it the host's thread-pointer offsets.
 //
-//   <dir>/hot-<k>.o      the tier-1 object of unit k (not written when the
-//                        lowering failed or the object was refused)
-//   <dir>/hot-<k>.txt    `module`, `level`, one `body` line per member,
-//                        `object_bytes`, `abi_stable 0|1`, `abi_changed`
-//                        (member names), `import_copies_tier0` and
-//                        `import_copies_tier1` (the available_externally
-//                        functions of the two unit modules), and `refused
-//                        <reason>` or `failed <text>` when there is no object
+// Units are lowered on several threads. The objects are meant to be byte-identical from run to run, which the tool
+// does not check.
 //
-// and one line on stdout: `hot: units <n> lowered <n> refused <n>
-// abi_unstable <n> import_copies tier0 <n> tier1 <n>`. The exit status is 1
-// if a chosen unit failed to lower, was refused, or is not abi_stable.
+// Tier-1 objects
+// --------------
 //
-// `--profile` (with `--hot-unit` or `--hot-all`; CGEN_112, plan
-// jit-runtime-opt-01 Design 1 and 2a) numbers the branch points of each chosen
-// unit that may tier twice, on the unit module extracted with the base facts
-// (as tier 0 records) and on the tier-1 unit module (as tier 1 would read),
-// and writes the first layout:
+// `--hot-unit=<head>`, which can be repeated, chooses the unit whose head has that name in plan.txt (`eco_main` for
+// `main`). `--hot-all` chooses every unit that is not pinned, those too large to be eligible included. A unit is
+// *pinned* if it must be compiled before it is called (`Unit::pinned`). To name one with `--hot-unit`, or a function
+// that is not a head, is an error that ends the run before anything is written. `--units` has no influence on the
+// choice. A chosen unit is extracted with the split facts of `kTierUpLevel` and lowered at that level, whatever
+// `-O<l>` is:
 //
-//   <dir>/profile-<k>.txt   `words <n> skipped <n>`, then per function
-//                           `f <member> <hash> <blocks>` and its sites
-//                           `e s<ordinal>:<n>[@word] ...`
+//   <dir>/hot-<k>.o      the tier-1 object of unit k. It is not written if the object was refused, if that lowering
+//                        or a step before it failed, or if, with `--lazy-entries`, the module for one of the unit's
+//                        loop entries could not be extracted (`hotObjectRefusal` says what a tier-1 object may not
+//                        contain)
+//   <dir>/hot-<k>.txt    lines that begin with `module`, `level`, `body` (one per member), `object_bytes`,
+//                        `abi_stable` (0 or 1) and `abi_changed` (the names whose calling interface changed). With loop
+//                        entries, also `swap_digest` and one `loop_entry` per entry. `import_copies_tier0` and
+//                        `import_copies_tier1` count the import copies in the unit modules of the two tiers: functions
+//                        that are present only so that they can be inlined. Without an object, a line
+//                        `refused <reason>` or `failed <text>` takes the place of those that describe it.
 //
-// One more line on stdout: `profile: units <n> functions <n> words <n>
-// skipped <n> differ <n>`; a unit whose two layouts differ is a failure.
-// `--profile=lower` also lowers each such unit's tier-0 object with the
-// profiling form `targets` (and count-loops counters and lazy swap sites, as
-// a tiering run's tier-0 request has them) and checks what the engine's link checks: the
-// object names its unit's block `__eco_prof.<head>` exactly when its layout
-// has words. The line then ends `lowered <n> lost_sites <n> unnamed <n>`
-// (units whose object names no block although its layout has words: failures).
+// The summary on stdout is `hot: units <n> lowered <n> refused <n> abi_unstable <n> import_copies tier0 <n> tier1 <n>`.
+// It is a failure if a chosen unit is not lowered, is refused, or has an unstable calling interface.
 //
-// `--count-units` lowers the tier-0 object of every unit that may tier
-// (`eco::jit::tierEligible`: not pinned, at most kTierMaxUnitOps ops) with
-// entry counters, `--count-units=loops` with entry and loop counters
-// (CGEN_108, plans/eco-run-tiering-06x5-counting-detector.md), as a test
-// host's run with a counting detector requests them: `unit-<k>.o` is then the
-// counted object, which leaves `__eco_count.<head>` undefined. One more line
-// on stdout: `count: units <n> counted <n> form <entries|entries+loops>`.
-// Tier-1 objects and the data unit are never counted.
+// Counters
+// --------
 //
-// Loop swapping (CGEN_109, CGEN_110): `--swap-sites` lowers the tier-0
-// objects of units that may tier with swap sites (`--swap-sites=lazy`: lazy
-// sites) and writes `swap-<k>.txt` (`swap_digest`, one `loop_entry` per site
-// and, for lazy sites, one `site_digest` per site); `--loop-entries` lowers
-// the tier-1 objects with every loop entry. `--lazy-entries` (with
-// `--hot-unit` or `--hot-all`) lowers, for each chosen unit that may tier,
-// one entry object per admitted loop (`LoopSwap::Entry`) and writes
-// `entry-<k>-<entry>.o` and one row per entry into `entries.txt`: `unit
-// entry result bytes lower_ms unit_ms reason`, where result is lowered,
-// failed or refused and unit_ms is that unit's tier-1 lowering time. With
-// `--swap-sites=lazy` too, each lowered entry's digest is checked against its
-// tier-0 site digest; one more stdout line counts the mismatches.
+// `--count-units` gives the tier-0 objects of eligible units entry counters, and `--count-units=loops` entry and loop
+// counters. Such an object refers to its counter word `__eco_count.<head>` and does not define it. Tier-1 objects and
+// the data unit are never counted. The summary is `count: units <n> counted <n> form <entries|entries+loops>`.
+// `units` counts the units whose tier-0 objects were asked for, and `counted` those of them that are eligible and
+// whose module could be extracted, whether or not the lowering then succeeded.
 //
-// Units are lowered in parallel, as the engine's compile threads would. Two
-// runs give byte-identical objects (13's R3).
+// Profiles
+// --------
+//
+// Tier 0 can record which functions the closure calls of a unit reach, and tier 1 can use the record only if both
+// tiers number the call sites alike. `--profile` numbers the sites of each chosen unit that is eligible, in the unit
+// module of tier 0 and in that of tier 1. It is a failure if the two layouts differ. The layout of tier 0 is written:
+//
+//   <dir>/profile-<k>.txt   `words <n> skipped <n>`, then for each function of the layout a line
+//                           `f <member> <hash> <blocks>` and a line `e` with its sites, each as
+//                           `s<ordinal>:<n>@<word>`, where a site that has no word lacks the `@<word>`. `ProfileLayout`
+//                           gives the meaning of these.
+//
+// The summary is `profile: units <n> functions <n> words <n> skipped <n> differ <n>`.
+//
+// `--profile=lower` also lowers the tier-0 object of each such unit at `-O<l>` with a profile, entry and loop
+// counters, and lazy swap sites. That object is not written to a file. The summary then ends `lowered <n> lost_sites
+// <n> unnamed <n>`. Lost sites are those whose recording code could not be placed. `unnamed` counts objects that do
+// not name their profile block `__eco_prof.<head>` although their layout has words, which would be a failure, as
+// would the reverse. Neither is expected: `lowerUnitModule` gives the layout of an object that names no block 0
+// words, and an object names a block only for call sites that have words.
+//
+// Loop swapping
+// -------------
+//
+// `--swap-census` lowers nothing. It writes plan.txt and swap-census.txt, which has one row for each loop of the
+// eligible units and says whether the loop is admitted to loop swapping or why not. Stdout has the totals by that
+// status. For an eligible unit that `--units` lists, the LLVM IR of its functions that have loops goes to
+// `swap-ir-<k>.ll`. If the loops of a unit cannot be listed, its rows are missing and the exit status is 1, but the
+// tool does not report which unit failed or why. MLIR may print an error of its own on stderr. If `swap-ir-<k>.ll`
+// cannot be opened, there is a message on stderr, but the exit status does not change.
+//
+// `--swap-sites` gives the tier-0 objects of eligible units swap sites, and `--swap-sites=lazy` lazy ones. For each
+// unit that has any, `swap-<k>.txt` has a `swap_digest`, a `loop_entry` for each admitted loop and, for lazy sites, a
+// `site_digest` for each. `--loop-entries` makes the tier-1 objects of the chosen eligible units define all their loop
+// entries. Each of the two prints a summary line.
+//
+// `--lazy-entries` lowers, for each chosen unit that is eligible, one more object per admitted loop, which defines
+// only the entry of that loop: `entry-<k>-<entry>.o`. The file `entries.txt` has a row for each entry whose lowering
+// was tried, with the columns `unit entry result bytes lower_ms unit_ms reason`. The result is `lowered`, `failed` or
+// `refused`, and `unit_ms` is the time that the unit's own tier-1 lowering took. A row with a result other than
+// `lowered` does not change the exit status, and nothing about it is printed on stderr. If the module for an entry
+// cannot be extracted, the unit fails, and that entry and the unit's later ones have no row. The summary is `lazy
+// entries: lowered <n> failed <n> refused <n>`. With `--swap-sites=lazy` too, the digest of each lowered entry is
+// compared with the one that the tier-0 object has for the same entry name. A difference is a failure. An entry for
+// which there is no tier-0 digest is passed over, and the line `lazy entry digests: checked <n> differ <n>` says how
+// many were compared.
+//
+// Checking data slices
+// --------------------
+//
+// `--data-slices-check` compares the two ways of building the module of a data slice: `cloneDataSliceModule`, and
+// `buildDataUnitModuleFor`, which clones all the global data for each slice and serves as the reference. `<n>` is the
+// most global definitions that a slice holds on average. It must not be 0, and is 2000 by default, which is the
+// engine's `kJITLinkDataSliceGlobals`. The slices are compared as printed text with source locations. The numbers of
+// slices that the two ways lead to are compared too. It prints `data-slices: identical (<k> slices)`, or the first
+// difference found, which is a failure.
+//
+// Checking program items
+// ----------------------
+//
+// The JIT can store a prepared program and load it again. `--program-items-check` encodes the items that are stored:
+// the module, the unit plan, the split facts of tier 0 and of tier 1, and the external names. It decodes them in a new
+// MLIR context and checks that what was loaded is equivalent to what was stored, down to the module of every unit in
+// both tiers and of every data slice. It prints the size of each item and the times to encode and decode it, which are
+// for information only, and then `program-items: identical (...)` or the first difference reported, which is a failure.
+//
+// `--module-format` sets the encoding of the module, which is bytecode by default. With `--items-dump=<dir>`, the two
+// texts of one pair of modules that differ are written to `fresh.mlir` and `loaded.mlir` in that directory, which must
+// exist. `--twice` also loads the input and runs the MLIR pipeline a second time in another context, and says whether
+// the two modules print the same. A difference there is not a failure.
 //
 //===----------------------------------------------------------------------===//
 
@@ -159,11 +200,13 @@
 #include <string>
 #include <vector>
 
+// Defined in Passes/EcoGCStrategy.cpp. The call in `main` keeps that file, which registers the GC strategy `eco-gc`
+// with LLVM, from being left out when this tool is linked.
 namespace eco { void linkEcoGCStrategy(); }
 
 namespace {
 
-// Prints the usage text on stderr and returns 2.
+/// Prints the usage text on stderr and returns 2, the exit status for a wrong command line.
 int usage() {
     llvm::errs() << "usage: eco-native-lower-check <in.mlir> -O<0-3> --out=<dir> "
                     "[--unit-max-ops=<n>] [--units=<k,...>] [--jit-inline-tls] "
@@ -173,8 +216,7 @@ int usage() {
     return 2;
 }
 
-// Returns the number of import copies (available_externally functions) of a
-// unit module.
+/// Returns the number of import copies in the module `unit`, which are its `available_externally` functions.
 uint64_t importCopies(mlir::ModuleOp unit) {
     uint64_t n = 0;
     for (auto f : unit.getOps<mlir::LLVM::LLVMFuncOp>())
@@ -182,23 +224,27 @@ uint64_t importCopies(mlir::ModuleOp unit) {
     return n;
 }
 
-/**
- * What the tier-1 lowering of one unit gave, for hot-<k>.txt and the summary.
- */
+/// The outcome of the work on one unit that was chosen for tier 1, as the `hot:` and `profile:` summary lines count it.
+///
+/// Work that was not done, or not reached because of a failure, leaves its members at their initial values.
 struct HotResult {
-    bool lowered = false;
-    bool refused = false;
-    bool abiStable = false;
-    uint64_t copiesTier0 = 0, copiesTier1 = 0;
-    // --profile: whether the unit was numbered, and its layout's counts.
+    bool lowered = false;   ///< Whether there is a tier-1 object, even one whose calling interface changed.
+    bool refused = false;   ///< Whether `hotObjectRefusal` refused the object. False for any other failure.
+    bool abiStable = false; ///< `LoweredUnit::abiStable` of the tier-1 object. Means nothing unless `lowered`.
+    uint64_t copiesTier0 = 0, copiesTier1 = 0; ///< The import copies in the unit module of each tier.
+
+    // For `--profile`: whether the call sites were numbered, whether the layouts of the two tiers differ, and the
+    // counts of the tier-0 layout.
     bool profiled = false, profileDiffers = false;
     uint64_t profileFunctions = 0, profileWords = 0, profileSkipped = 0;
-    // --profile=lower: the tier-0 object with the form.
+
+    // For `--profile=lower`: whether the profiled tier-0 object was made, whether it names no profile block although
+    // its layout has words, and how many of its sites are lost.
     bool profileLowered = false, profileUnnamed = false;
     uint64_t profileLost = 0;
 };
 
-// The text of `--profile`'s profile-<k>.txt (file comment).
+/// Returns `l` in the format of `profile-<k>.txt`, which the file comment gives.
 std::string profileLayoutText(const eco::ProfileLayout &l) {
     std::string t = "words " + std::to_string(l.words) + " skipped " + std::to_string(l.skipped) + "\n";
     for (const eco::ProfileFunction &f : l.functions) {
@@ -213,7 +259,9 @@ std::string profileLayoutText(const eco::ProfileLayout &l) {
     return t;
 }
 
-// Writes `bytes` to `path`; returns false after printing a message.
+/// Writes `bytes` to the file `path`, replacing any contents it had, and returns whether the file could be opened. If
+/// not, prints a message on stderr. An error while writing ends the process, because the stream is destroyed with its
+/// error set.
 bool writeFile(const std::string &path, llvm::StringRef bytes) {
     std::error_code ec;
     llvm::raw_fd_ostream os(path, ec, llvm::sys::fs::OF_None);
@@ -226,7 +274,8 @@ bool writeFile(const std::string &path, llvm::StringRef bytes) {
     return true;
 }
 
-// `m`'s generic print with locations, never eliding (as unitContentDigest prints it).
+/// Returns `m` as MLIR text in the generic syntax, with source locations and with large constants in full. This is the
+/// form that `eco::jit::unitContentDigest` hashes for the JIT's object cache.
 std::string printGeneric(mlir::ModuleOp m) {
     std::string text;
     llvm::raw_string_ostream os(text);
@@ -238,17 +287,25 @@ std::string printGeneric(mlir::ModuleOp m) {
     return text;
 }
 
+/// Returns the BLAKE3 hash of the text that `printGeneric` gives for `m`.
 std::array<uint8_t, 32> printDigest(mlir::ModuleOp m) {
     return llvm::BLAKE3::hash(llvm::arrayRefFromStringRef(printGeneric(m)));
 }
 
-// --items-dump=<dir>: where samePrint writes both prints of the first difference it finds.
+/// The directory that `--items-dump` names, where `samePrint` writes two texts that differ. Empty for none. Set only
+/// while the command line is read.
 std::string gItemsDump;
-// --module-format=bytecode|text|generic (the module item's encoding).
+/// The encoding of the module in `--program-items-check`, which `--module-format` sets.
 eco::jit::ProgramModuleFormat gModuleFormat = eco::jit::ProgramModuleFormat::Bytecode;
+/// The flag that makes `samePrint` write to `gItemsDump` at most once, whichever thread is first to find a difference.
 std::once_flag gItemsDumped;
 
-// Whether `a` and `b` print the same; if not, `why` gets `what` and the first differing line.
+/// Returns whether `printGeneric` gives the same text for `a`, the fresh module, and `b`, the loaded one.
+///
+/// If not, sets `why` to a message with `what`, the number of the first line that differs and that line in both texts,
+/// each cut to 400 characters. The first call that finds a difference also writes both texts to `gItemsDump`, if that
+/// is set. If the texts are the same, `why` is left alone. Several threads may call this at once with different
+/// modules.
 bool samePrint(mlir::ModuleOp a, mlir::ModuleOp b, const std::string &what, std::string &why) {
     const std::string x = printGeneric(a), y = printGeneric(b);
     if (x == y)
@@ -272,11 +329,13 @@ bool samePrint(mlir::ModuleOp a, mlir::ModuleOp b, const std::string &what, std:
     return false;
 }
 
+/// Returns the time since `t0` in milliseconds.
 double msSince(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// A context as eco-run's loader makes one, with the split translations registered.
+/// Creates an MLIR context into which the program can be loaded a second time. As in the JIT's loader, it has eco's
+/// dialects, allows unregistered ones, and has the translations to LLVM IR that units need.
 std::unique_ptr<mlir::MLIRContext> loaderContext() {
     mlir::DialectRegistry registry;
     eco::registerRequiredDialects(registry);
@@ -287,8 +346,11 @@ std::unique_ptr<mlir::MLIRContext> loaderContext() {
     return ctx;
 }
 
-// Runs `fn(k)` for k in [0, n) on up to 8 threads; returns false once any call did (the others
-// still run). `fn` writes its message to `why` under the lock it is given.
+/// Calls `fn` once for each number from 0 to `n - 1`, on 8 threads, and returns whether every call returned true.
+///
+/// `fn` runs on several threads at once. It gets the number and a string of its own, in which it leaves a message if it
+/// returns false. A failure does not stop the other calls. If any call fails, `firstWhy` receives the message of the
+/// failed call with the lowest number. Otherwise it is left alone.
 bool forEachParallel(uint32_t n, const std::function<bool(uint32_t, std::string &)> &fn,
                      std::string &firstWhy) {
     std::atomic<uint32_t> next{0};
@@ -317,7 +379,12 @@ bool forEachParallel(uint32_t n, const std::function<bool(uint32_t, std::string 
     return firstBad == UINT32_MAX;
 }
 
-// --program-items-check (file comment).
+/// Carries out `--program-items-check`, as the file comment describes it, on the prepared `module` with its `plan`, its
+/// split facts `facts` and those of the tier-1 level, `tierFacts`. The two sets of facts may be one object.
+///
+/// Prints the results on stdout and returns the exit status: 0 if the loaded program is equivalent, or 1 after the
+/// first failure. With `twice`, reads the file `input` again and runs the pipeline on it a second time. A failure to do
+/// that returns 1, but a different result does not.
 int programItemsCheck(const std::string &input, mlir::ModuleOp module, const eco::UnitPlan &plan,
                       const eco::SplitFacts &facts, const eco::SplitFacts &tierFacts, bool twice) {
     using Clock = std::chrono::steady_clock;
@@ -327,7 +394,6 @@ int programItemsCheck(const std::string &input, mlir::ModuleOp module, const eco
     };
     const std::vector<std::string> externs = eco::externalDeclarationNames(module, /*parallel=*/false);
 
-    // Encode.
     std::string moduleBytes;
     auto t0 = Clock::now();
     {
@@ -349,7 +415,6 @@ int programItemsCheck(const std::string &input, mlir::ModuleOp module, const eco
     const std::string externBytes = eco::jit::encodeExternNames(externs);
     const double externEnc = msSince(t0);
 
-    // Decode into a fresh context.
     std::unique_ptr<mlir::MLIRContext> ctx = loaderContext();
     t0 = Clock::now();
     auto loaded = eco::jit::readProgramModule(llvm::MemoryBufferRef(moduleBytes, "module"), *ctx);
@@ -388,7 +453,6 @@ int programItemsCheck(const std::string &input, mlir::ModuleOp module, const eco
     row("tierfacts", tierBytes, tierEnc, tierDec);
     row("externs", externBytes, externEnc, externDec);
 
-    // Compare the items.
     if (eco::encodeUnitPlan(*plan2) != planBytes || plan2->units.size() != plan.units.size() ||
         plan2->index.functions.size() != plan.index.functions.size())
         return fail("the plan differs");
@@ -401,12 +465,12 @@ int programItemsCheck(const std::string &input, mlir::ModuleOp module, const eco
         return fail("the external names differ");
     if (eco::externalDeclarationNames(lm, /*parallel=*/false) != externs)
         return fail("the loaded module's external names differ");
-    // R-B39: the parallel walk gives the serial walk's list, on both modules.
+    // The lists so far come from the serial walk. The parallel one must give the same, on both modules.
     if (eco::externalDeclarationNames(module, /*parallel=*/true) != externs ||
         eco::externalDeclarationNames(lm, /*parallel=*/true) != externs)
         return fail("the parallel walk's external names differ from the serial walk's");
 
-    // Every unit module, both fact sets, and every data slice.
+    // The first pass builds the unit modules with the facts of tier 0, the second with those of tier 1.
     const uint32_t units = (uint32_t)plan.units.size();
     for (int pass = 0; pass < 2; ++pass) {
         const eco::SplitFacts &fa = pass ? tierFacts : facts;
@@ -441,9 +505,9 @@ int programItemsCheck(const std::string &input, mlir::ModuleOp module, const eco
     if (sa->slices() != sb->slices())
         return fail("the data slice counts differ");
     const unsigned slices = sa->slices();
-    // Tiering 12, A5: the slice count and each slice's exported names from facts decoded without
-    // their module (a warm start's manifest hits), against the module: the plan's count and the
-    // exported global definitions of each slice module. Then the binding of those facts.
+    // Facts can also be decoded before their module is there, and then give the number of slices and the names that
+    // each slice exports. Both are compared with what the module gives, and then the facts are bound to the loaded
+    // module.
     {
         auto unbound = eco::decodeSplitFactsUnbound(lm.getContext(), factsBytes);
         if (!unbound)
@@ -512,7 +576,7 @@ int programItemsCheck(const std::string &input, mlir::ModuleOp module, const eco
             return fail("cannot read the input again");
         llvm::SourceMgr sm;
         sm.AddNewSourceBuffer(std::move(*file), llvm::SMLoc());
-        auto m2 = eco::loadProgramModule(sm, c2.get());   // a bundle too (CGEN_117)
+        auto m2 = eco::loadProgramModule(sm, c2.get());
         if (!m2 || mlir::failed(mlir::verify(*m2)) ||
             mlir::failed(eco::runEcoToLLVMPipeline(*m2, eco::closedWorldPipelineOptions(), nullptr)))
             return fail("the second pipeline run failed");
@@ -525,6 +589,12 @@ int programItemsCheck(const std::string &input, mlir::ModuleOp module, const eco
 
 } // namespace
 
+/// Runs the tool as the file comment describes, and returns the exit status.
+///
+/// A wrong option or a failure of the preparation ends the run at once. When objects are written, a failure in one
+/// unit is reported on stderr and the other units are still lowered. The exception is a loop entry of
+/// `--lazy-entries` that fails to lower, which is reported only in `entries.txt` and in the counts on stdout. A
+/// difference between the digests of a loop entry is a failure that shows only in a count on stdout.
 int main(int argc, char **argv) {
     llvm::InitLLVM initLLVM(argc, argv);
     eco::linkEcoGCStrategy();
@@ -537,15 +607,12 @@ int main(int argc, char **argv) {
     std::vector<std::string> hotHeads;
     bool hotAll = false;
     eco::UnitCounting counting = eco::UnitCounting::None;
-    // Loop swapping (CGEN_109): the census of loops (no object is lowered);
-    // tier-0 objects with swap sites; tier-1 objects with loop entries.
     bool swapCensus = false, swapSites = false, loopEntries = false;
-    // CGEN_110: lazy sites at tier 0; one entry object per admitted loop.
     bool lazySites = false, lazyEntries = false;
-    bool profile = false;   // --profile (CGEN_112)
-    bool profileLower = false;   // --profile=lower
-    unsigned dataSlicesCheck = 0;   // --data-slices-check: globals per slice, 0 off
-    bool programItems = false, twice = false;   // --program-items-check [--twice]
+    bool profile = false;
+    bool profileLower = false;
+    unsigned dataSlicesCheck = 0;   // The global definitions per slice, or 0 when the check is not asked for.
+    bool programItems = false, twice = false;
     for (int i = 1; i < argc; ++i) {
         llvm::StringRef a(argv[i]);
         if (a.size() == 3 && a.starts_with("-O") && a[2] >= '0' && a[2] <= '3') {
@@ -587,6 +654,7 @@ int main(int argc, char **argv) {
         } else if (a == "--twice") {
             twice = true;
         } else if (a == "--data-slices-check") {
+            // The value of `eco::jit::kJITLinkDataSliceGlobals`, written out here.
             dataSlicesCheck = 2000;
         } else if (a.consume_front("--data-slices-check=")) {
             if (a.getAsInteger(10, dataSlicesCheck) || dataSlicesCheck == 0)
@@ -665,7 +733,6 @@ int main(int argc, char **argv) {
         llvm::errs() << "eco-native-lower-check: " << llvm::toString(plan.takeError()) << "\n";
         return 1;
     }
-    // The units to lower at tier 1 too (ascending).
     std::set<uint32_t> hotUnits;
     for (const std::string &head : hotHeads) {
         auto it = plan->index.byName.find(head);
@@ -699,8 +766,8 @@ int main(int argc, char **argv) {
         llvm::errs() << "eco-native-lower-check: " << llvm::toString(facts.takeError()) << "\n";
         return 1;
     }
-    // The tier split facts (CGEN_107): those of kTierUpLevel over the same
-    // module; the base facts when the two levels give the same parameters.
+    // The split facts of `kTierUpLevel`, built only if a unit was chosen or the program items are to be checked. When
+    // that level has the same settings as `-O<l>`, they would equal `facts`, which then serve for both.
     std::unique_ptr<eco::SplitFacts> ownTierFacts;
     const eco::SplitFacts *tierFacts = facts->get();
     if (!hotUnits.empty() || programItems) {
@@ -810,10 +877,6 @@ int main(int argc, char **argv) {
     lowering.unitMaxOps = cap;
     lowering.jitInlineTls = jitInlineTls;
 
-    // The census of loops (--swap-census): swap-census.txt has one row per
-    // loop of each unit that may tier, "unit ops function k depth liveins
-    // slots allocas status", and stdout the totals by status. Nothing is
-    // lowered.
     if (swapCensus) {
         std::vector<std::string> texts(plan->units.size());
         std::atomic<int> bad{0};
@@ -829,7 +892,6 @@ int main(int argc, char **argv) {
                         ++bad;
                         return;
                     }
-                    // With --units=, the translated IR of the units' looping functions too.
                     std::string ir;
                     auto rows = eco::loopSwapCensus(**m, eco::unitRequestFor(*plan, u, lowering),
                                                     only.count(u) ? &ir : nullptr);
@@ -869,11 +931,10 @@ int main(int argc, char **argv) {
         return bad ? 1 : 0;
     }
 
-    // The data unit, then the units, in parallel.
     std::atomic<int> failures{0};
-    std::atomic<uint64_t> sited{0}, siteCount{0}, entryCount{0};   // --swap-sites, --loop-entries
-    std::atomic<uint64_t> counted{0};   // units lowered with a counting form (--count-units)
-    std::mutex errMutex;
+    std::atomic<uint64_t> sited{0}, siteCount{0}, entryCount{0};
+    std::atomic<uint64_t> counted{0};
+    std::mutex errMutex;   // Held while `report` writes to stderr.
     auto report = [&](const std::string &what, llvm::Error err) {
         std::lock_guard<std::mutex> lock(errMutex);
         llvm::errs() << "eco-native-lower-check: " << what << ": "
@@ -895,16 +956,16 @@ int main(int argc, char **argv) {
             units.push_back(u);
     std::vector<uint32_t> hotList(hotUnits.begin(), hotUnits.end());
     std::vector<HotResult> hotResults(hotList.size());
-    // --lazy-entries: per chosen unit, its rows of entries.txt; the site
-    // digests of the lazy tier-0 objects and the entries' digests, by entry.
-    std::vector<std::string> entryRows(hotList.size());
+    std::vector<std::string> entryRows(hotList.size());   // The rows of entries.txt, by position in `hotList`.
+    // The digest of each loop by the name of its loop entry: as the tier-0 object with lazy sites has it, and as the
+    // object of the entry has it. `digestMutex` guards both maps while the pool runs.
     std::mutex digestMutex;
     std::map<std::string, std::string> siteDigestOf, entryDigestOf;
     std::atomic<uint64_t> entriesLowered{0}, entriesFailed{0}, entriesRefused{0};
     {
         llvm::DefaultThreadPool pool;
-        // The tier-1 objects: each job writes its own files and its own slot
-        // of `hotResults`.
+        // Each job writes its own files and its own elements of `hotResults` and `entryRows`. Anything else that the
+        // jobs write is atomic or guarded by a mutex, and the module, the plan and the facts are only read.
         for (size_t h = 0; h < hotList.size(); ++h)
             pool.async([&, h] {
                 const uint32_t u = hotList[h];
@@ -918,20 +979,21 @@ int main(int argc, char **argv) {
                 llvm::raw_string_ostream os(text);
                 os << "module " << request.moduleName << "\n"
                    << "level " << request.lowering.optLevel << "\n";
+                // Writes hot-<k>.txt. Each way out of the job calls it once, as the last step.
                 auto finish = [&] {
                     os << "import_copies_tier0 " << r.copiesTier0 << "\n"
                        << "import_copies_tier1 " << r.copiesTier1 << "\n";
                     if (!writeFile(out + "/hot-" + std::to_string(u) + ".txt", text))
                         ++failures;
                 };
-                // Writes a `failed` line and counts the failure.
+                // Ends the job with a `failed` line, after reporting and counting the failure.
                 auto failed = [&](llvm::Error err) {
                     const std::string why = llvm::toString(std::move(err));
                     os << "failed " << why << "\n";
                     report(what, llvm::createStringError(why));
                     finish();
                 };
-                // The tier-0 module is extracted only to count its import copies.
+                // Not lowered. It serves to count the import copies and to number the call sites.
                 auto base = eco::buildUnitModuleFor(*module, **facts, *plan, u);
                 if (!base)
                     return failed(base.takeError());
@@ -940,7 +1002,6 @@ int main(int argc, char **argv) {
                 if (!tier)
                     return failed(tier.takeError());
                 r.copiesTier1 = importCopies(**tier);
-                // --profile: the two numberings of the unit (file comment).
                 if (profile && eco::jit::tierEligible(plan->units[u].ops, plan->units[u].pinned, false)) {
                     auto l0 = eco::profileCensus(**base, eco::unitRequestFor(*plan, u, lowering));
                     if (!l0)
@@ -962,8 +1023,9 @@ int main(int argc, char **argv) {
                         if (!m0)
                             return failed(m0.takeError());
                         eco::UnitRequest q = eco::unitRequestFor(*plan, u, lowering);
-                        // As the engine's tier-0 request of a tiering run (count-loops,
-                        // lazy swap sites: the defaults since U6 and U13).
+                        // The forms that `eco-run` gives the tier-0 objects of eligible units by default, when it
+                        // tiers from base level 0. They are repeated here and do not follow the defaults in
+                        // EcoTiering.h by themselves.
                         q.profiling = eco::UnitProfiling::Targets;
                         q.counting = eco::UnitCounting::EntriesAndLoops;
                         q.loopSwap = eco::LoopSwap::LazySites;
@@ -988,8 +1050,7 @@ int main(int argc, char **argv) {
                                              std::to_string(r.profileLost) + " lost sites)"));
                     }
                 }
-                // The lazy entries (CGEN_110), before the unit's own lowering
-                // consumes nothing: the census gives the admitted loops.
+                // The names of the loop entries to lower: those of the loops that the census admits.
                 std::vector<std::string> wanted;
                 if (lazyEntries &&
                     eco::jit::tierEligible(plan->units[u].ops, plan->units[u].pinned, false)) {
@@ -1043,6 +1104,7 @@ int main(int argc, char **argv) {
                 }
                 if (!lowered) {
                     std::string why = llvm::toString(lowered.takeError());
+                    // The text that `lowerUnitModule` puts before the reason when it refuses a tier-1 object.
                     static const char kRefused[] = "tier-1 object refused (CGEN_107): ";
                     const size_t at = why.find(kRefused);
                     r.refused = at != std::string::npos;
@@ -1121,7 +1183,6 @@ int main(int argc, char **argv) {
         pool.wait();
     }
 
-    // The stub block, laid out for a slab at address 0.
     {
         std::string bytes, text;
         eco::jit::StubBlock::dump(plan->index.functions, bytes, text);

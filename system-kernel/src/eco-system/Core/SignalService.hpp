@@ -2,14 +2,15 @@
 //
 // A process signal can arrive at any moment, on any thread, while the code that wants to react to it runs only on
 // the eco thread (the one thread that runs the Elm scheduler). This component carries each signal from the one to
-// the other: SIGINT, SIGTERM, SIGWINCH, or any other catchable signal.
+// the other: SIGINT, SIGTERM, SIGWINCH, or any other signal that `subscribe` accepts.
 //
 // Two terms are kept apart. A *subscription* to a signal means this component's handler is installed for it.
-// Subscriptions are reference counted per signal: the first `subscribe` installs the handler and saves the
-// disposition it replaces, and the last `unsubscribe` puts that disposition back. A *listener* is a callback for one
-// signal; `addListener` takes one subscription for it and `removeListener` gives it back. While a signal is
-// subscribed it loses its previous effect, so a subscribed SIGINT does not end the process. A listener that wants
-// the previous effect asks for it with `chainToPrevious`.
+// Subscriptions are counted per signal: taking the first one installs the handler and saves the disposition it
+// replaces (the signal's previous handler, or its default action, or being ignored), and giving back the last one
+// restores the saved disposition (see `unsubscribe`). A *listener* is a callback for one signal; `addListener` takes
+// one subscription for it and `removeListener` gives it back. While a signal is subscribed its saved disposition
+// does not apply, so a subscribed SIGINT does not end the process. A listener that wants the previous effect asks for
+// it with `chainToPrevious`.
 //
 // The signal travels through a self-pipe, a pipe the process writes to itself:
 //   * the handler, installed with `SA_RESTART`, writes the signal number as one byte to the non-blocking write end
@@ -17,15 +18,15 @@
 //   * a detached reader thread waits for the pipe to become readable, moves its bytes into a queue of signal
 //     numbers, and wakes the scheduler loop;
 //   * the scheduler's readiness check, `pollReady`, also empties the pipe into the queue itself, and on Linux also
-//     takes subscribed signals that are pending but whose handler has not run yet. The loop does not go quiescent
-//     while an async source is ready, so a signal already received when the loop checks is queued then, not left
-//     to a reader thread that has not yet been scheduled;
+//     takes subscribed signals that are pending but whose handler has not run yet. The loop makes this check before
+//     it goes quiescent, the point at which a program can end, so a signal in the pipe when the check is made is
+//     found even if the reader thread has not yet been scheduled;
 //   * the signal drain, `signalDrain`, pops each queued signal on the eco thread and calls every listener of it.
 //
 // Nothing here takes a scheduler hold, so a subscription does not keep the program running.
 //
-// In embed mode (`Scheduler::embedMode()`) and on Windows, `subscribe` does nothing and returns false, so no
-// handler is ever installed and the host's dispositions are left alone.
+// In embed mode (`Scheduler::embedMode()`), where signals belong to the host, and on Windows, `subscribe` does
+// nothing and returns false.
 //
 //===----------------------------------------------------------------------===//
 
@@ -45,22 +46,26 @@ namespace Eco::System {
 /// The process's signal subscriptions, the queue of signals received, and the listeners they are delivered to.
 ///
 /// There is one, obtained with `instance`, created on first use and never destroyed. It can be neither copied nor
-/// constructed elsewhere. Subscriptions, listeners and dispatch must be used on the eco thread only: nothing
-/// guards that state. `takeFromPipe`, `hasReady` and `tryPop` may be called from any thread.
+/// constructed elsewhere. Subscriptions, listeners and dispatch must be used on the eco thread only, reads
+/// included: nothing guards that state. `hasReady` and `tryPop` may be called from any thread, and so may
+/// `takeFromPipe` once a `subscribe` that returned true has happened before the call.
 class SignalService {
 public:
-    /// Returns the single service, creating it on the first call. The first call must be made on the eco thread,
-    /// because the service binds `Scheduler::instance()` there.
+    /// Returns the single service, creating it on the first call. The reference stays valid for the rest of the
+    /// process. The first call must be made on the eco thread, because the service binds `Scheduler::instance()`
+    /// there.
     static SignalService& instance();
 
-    /// Takes one subscription to `signo`, installing the handler if it is the first, and returns whether the
-    /// subscription is held. Returns false, changing nothing, in embed mode, on Windows, for SIGKILL, SIGSTOP, a
-    /// number outside 1..127 or not below `NSIG`, for a signal the runtime reserved with `eco_signal_reserve`
-    /// (SYS_013: the tiering sampler's signal under `eco-run`), or when the pipe or reader thread cannot be set up.
-    /// Also returns false when `sigaction` fails; a pipe and reader thread that were set up then stay set up.
+    /// Takes one subscription to `signo` and returns whether it was taken. The first subscription to a signal
+    /// installs the handler. Returns false, changing nothing, in embed mode, on Windows, for SIGKILL, SIGSTOP, a
+    /// number outside 1..127 or not below `NSIG`, for a signal the runtime keeps for itself (see
+    /// `eco_signal_reserve`), or when the pipe or reader thread cannot be set up. Also returns false when
+    /// `sigaction` fails; a pipe and reader thread that were set up then stay set up. May throw `std::bad_alloc`,
+    /// without having taken the subscription.
     bool subscribe(int signo);
-    /// Gives back one subscription to `signo`, and when none are left restores the disposition the first
-    /// subscription replaced. Does nothing for a signal with no subscriptions.
+    /// Gives back one subscription to `signo`, and when none are left restores the saved disposition, which is the
+    /// one the handler replaced unless `chainToPrevious` has since made it the default. Does nothing for a signal
+    /// with no subscriptions. Instances already queued stay queued.
     void unsubscribe(int signo);
     /// Returns how many subscriptions `signo` has, or 0 for a number outside 1..127.
     int subscribers(int signo) const;
@@ -72,9 +77,10 @@ public:
     bool hasReady() const { return readyCount_.load(std::memory_order_acquire) > 0; }
     /// Returns whether any signal is queued. This is the ready predicate of the signal drain source.
     ///
-    /// When the queue is empty and the service has started, it first queues every signal already received:
-    /// written to the pipe by the handler but not yet taken by the reader thread or, on Linux, a subscribed signal
-    /// pending with its handler not yet run. That step takes this service's two locks, which the reader thread
+    /// When the queue is empty and the service has started, it first queues the signals already received: those the
+    /// handler has written to the pipe and the reader thread has not taken and, on Linux, subscribed signals pending
+    /// for the process or for this thread. A signal whose handler is running on another thread and has not yet
+    /// written to the pipe is not seen. That step takes this service's two locks, which the reader thread
     /// also takes. It does not wait for a signal, and it never notifies the scheduler, because the scheduler calls
     /// it with its own lock held. Must be called on the eco thread.
     bool pollReady();
@@ -96,10 +102,10 @@ public:
     using ListenerId = uint64_t;
 
     /// Takes one subscription to `signo` and adds `fn` as a listener of it, returning the new identifier. Returns
-    /// 0, adding nothing, when `fn` is null or `subscribe` fails. If making room for the listener throws
-    /// (`std::bad_alloc`), it throws before subscribing, so nothing is left subscribed.
+    /// 0, adding nothing, when `fn` is null or `subscribe` returns false. If it throws
+    /// `std::bad_alloc`, neither the listener nor its subscription has been added.
     ///
-    /// `ctx` is kept and passed to `fn`; whatever it points to must outlive the listener.
+    /// `ctx` is kept and passed to `fn`, and may be null; whatever it points to must outlive the listener.
     ListenerId addListener(int signo, Listener fn, void* ctx);
     /// Removes listener `id` and gives back its subscription. Does nothing for an unknown id, 0 included.
     void removeListener(ListenerId id);
@@ -107,24 +113,25 @@ public:
     int listenerCount(int signo) const;
 
     /// Calls every listener of `signo`, as one delivery, in the order and with the add/remove rules `Listener`
-    /// states. Exceptions thrown by a listener propagate from here; only `signalDrain` turns them into a fatal
-    /// error.
+    /// states. An exception thrown by a listener propagates from here, and the listeners after it are not called;
+    /// `signalDrain` turns it into a fatal error.
     void dispatch(int signo);
 
     /// Gives `signo` the effect it would have had without this service's handler.
     ///
-    /// What it does depends on the disposition saved by the first subscription. A previous handler is called
-    /// directly on the calling thread, with `signo` (unless `SA_NODEFER`) and the handler's own `sa_mask` blocked
-    /// around the call, while this service's handler stays installed, so an instance of the signal that arrives
-    /// meanwhile is still queued for the listeners. A `SA_SIGINFO` handler gets a `siginfo_t` made up for a
+    /// What it does depends on the saved disposition. A previous handler is called directly on the calling thread,
+    /// with `signo` (unless `SA_NODEFER`) and the handler's own `sa_mask` blocked around the call, while this
+    /// service's handler stays installed, so an instance of the signal that arrives meanwhile is still queued for
+    /// the listeners. A `SA_SIGINFO` handler gets a `siginfo_t` made up for a
     /// signal the process sent itself (`SI_USER`, this pid and uid) and a null context, so a handler that reads
     /// the context must not be chained. A saved `SA_RESETHAND` makes the saved disposition the default one
     /// afterwards. An ignoring disposition does nothing, and so does the default one of a signal ignored by
-    /// default (SIGCHLD, SIGCONT, SIGURG, SIGWINCH). For any other default disposition the saved one is
+    /// default (SIGCHLD, SIGCONT, SIGURG, SIGWINCH). For any other signal with the default disposition, that is
     /// reinstated, the signal is raised on the calling thread, and this service's handler is put back if the
-    /// process survives; for SIGINT or SIGTERM the process ends, and an instance arriving in that window gets the
-    /// default action too. Does nothing for a signal with no subscriptions, when the saved disposition cannot be
-    /// reinstated, or on Windows. Must be called on the eco thread, outside a signal handler.
+    /// process survives; an instance arriving in that window gets the default action too. The default action of
+    /// SIGINT and SIGTERM normally ends the process. Does nothing for a signal with no subscriptions, when the
+    /// saved disposition cannot be reinstated or the signal mask cannot be set, or on Windows. Must be called on
+    /// the eco thread, outside a signal handler.
     void chainToPrevious(int signo);
 
     /// Moves everything now in the pipe into the queue, and returns whether anything was moved. Never notifies the
@@ -142,22 +149,25 @@ private:
     ~SignalService() = default;
 
     /// Creates the pipe, starts the reader thread and adds the signal drain source, the first time it succeeds,
-    /// and returns whether all of that is in place. On failure nothing is left behind. Eco thread only.
+    /// and returns whether all of that is in place. When it returns false nothing is left behind. If adding the
+    /// drain source throws, the pipe and the reader thread remain, and the next call makes new ones. Eco thread only.
     bool ensureStarted();
     /// Appends `signo` to the queue. Takes `readyMutex_`; never notifies.
     void queue(int signo);
-    /// Queues every subscribed signal that is pending with its handler not yet run, dequeuing it so the handler
-    /// will not also see it. Linux only; does nothing elsewhere. Eco thread only.
+    /// Queues every subscribed signal that is pending for the process or the calling thread, taking it from the
+    /// kernel so that the handler does not also run for it. Linux only; does nothing elsewhere. Eco thread only.
     void takePending();
 
-    /// One more than the highest signal number this service accepts; it is also the size of the per-signal tables.
+    /// The size of the per-signal tables. No signal number from this up is accepted; `NSIG` can set a lower limit.
     static constexpr int kMaxSig = 128;
 
-    Scheduler* sched_ = nullptr;   ///< The scheduler bound by the constructor; the reader thread wakes it.
-    bool started_ = false;
-    int counts_[kMaxSig] = {};
-    /// For each signal, a heap `struct sigaction` holding the disposition its first subscription replaced, or
-    /// null if never subscribed. Allocated once per signal and never freed.
+    /// The process-wide scheduler, never null once constructed; the reader thread wakes it.
+    Scheduler* sched_ = nullptr;
+    bool started_ = false;         ///< Whether `ensureStarted` has succeeded.
+    int counts_[kMaxSig] = {};     ///< Subscriptions held, indexed by signal number.
+    /// For each signal, a `struct sigaction` owned by this service that holds the disposition the last
+    /// `unsubscribe` restores, or null if installing the handler was never tried. Meaningful only while the
+    /// signal's count is above 0. Allocated once per signal and never freed.
     void* saved_[kMaxSig] = {};
 
     int readFd_ = -1;            ///< Non-blocking read end of the pipe; set before the reader thread starts.
@@ -181,7 +191,7 @@ private:
 /// signal drain source, and must be called on the eco thread.
 ///
 /// An exception escaping a listener ends the process through `Eco::Kernel::reportFatal`. It does not call
-/// `Scheduler::drain()`.
+/// `Scheduler::drain()` itself, so a process that a listener makes runnable may still be waiting when it returns.
 void signalDrain();
 
 } // namespace Eco::System

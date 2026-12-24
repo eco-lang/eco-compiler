@@ -1,12 +1,12 @@
-//===- EcoDensifyTypeIds.cpp - Stable type keys to type-table indices -----===//
+//===- EcoDensifyTypeIds.cpp - Stable type names to table indices ------===//
 //
-// The `eco-densify-type-ids` module pass: `eco::densifyTypeIds` (dialect/EcoTypeKeys.h) as the first pass of every
-// native pipeline (`eco::buildEcoToEcoPipeline`), before any canonicalization or CSE could fold a constant marked
-// `eco.type_key` together with an unmarked one. A no-op on a module whose type table has no `type_keys`.
+// The front end can name an Elm type in a form that does not depend on the rest of the program. The functions in
+// `dialect/EcoTypeKeys.h` replace such names by indices into the module's table of types, and this file makes each of
+// them available as a pass, so that a pass manager can run it. One pass uses the table that the module has. The other
+// is for a module that describes its types in `eco.type_desc` ops instead, and builds the table from them.
 //
-// The `eco-type-descs-to-table` module pass: `eco::lowerTypeDescsToTable` (the same header), which turns a module's
-// `eco.type_desc` ops into the equivalent `eco.type_table` with compile-time ranks (CGEN_114). It runs just before
-// densification, under the --type-descs=table fallback only (CGEN_115). A no-op on a module without descriptors.
+// The passes add nothing of their own. `dialect/EcoTypeKeys.h` and the factories in `Passes.h` describe what is
+// rewritten, when that fails, and which passes must run later.
 //
 //===----------------------------------------------------------------------===//
 
@@ -20,9 +20,7 @@ using namespace mlir;
 
 namespace {
 
-/**
- * The `eco-densify-type-ids` module pass, whose contract is on `eco::createEcoDensifyTypeIdsPass` in `Passes.h`.
- */
+/// The pass made by `eco::createEcoDensifyTypeIdsPass`.
 struct EcoDensifyTypeIdsPass : public PassWrapper<EcoDensifyTypeIdsPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoDensifyTypeIdsPass)
 
@@ -38,10 +36,7 @@ struct EcoDensifyTypeIdsPass : public PassWrapper<EcoDensifyTypeIdsPass, Operati
     }
 };
 
-/**
- * The `eco-type-descs-to-table` module pass, whose contract is on `eco::createEcoTypeDescsToTablePass` in
- * `Passes.h`.
- */
+/// The pass made by `eco::createEcoTypeDescsToTablePass`.
 struct EcoTypeDescsToTablePass : public PassWrapper<EcoTypeDescsToTablePass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoTypeDescsToTablePass)
 

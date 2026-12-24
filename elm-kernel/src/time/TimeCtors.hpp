@@ -1,16 +1,16 @@
 #ifndef ECO_TIME_CTORS_HPP
 #define ECO_TIME_CTORS_HPP
 
-// Constructor tags of the heap values that elm/time's kernel exports build and its effect manager reads, defined
-// once so the two sides cannot disagree: `TimeExports.cpp` builds the subscriptions and `TimeEffectManager.cpp`
-// matches on them.
+// The kernel's C++ sources that build or read elm/time's `Every` subscription must agree on its constructor index, so
+// it is defined once, here. The index is the position in the Elm declaration, from 0. `Every`, declared in Elm as
+// `Every Float (Posix -> msg)`, is the only constructor of its type. Nothing here checks the index against that.
 
 #include "allocator/Heap.hpp"
 
 namespace Elm::Kernel::Time {
 
-/// The constructor index of the `Every` subscription that `Time.setInterval` builds and the Time effect manager
-/// matches on: field 0 is the interval in milliseconds (an unboxed Float), field 1 the `Posix -> msg` tagger.
+/// The constructor index of `Every`, a subscription to the current time at a regular interval. Field 0 is the interval
+/// in milliseconds, held as a raw Float. Field 1 is declared as a function that makes a message from the time.
 inline constexpr u16 CTOR_TIME_EVERY = 0;
 
 } // namespace Elm::Kernel::Time

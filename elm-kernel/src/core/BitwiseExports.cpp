@@ -1,4 +1,4 @@
-//===- BitwiseExports.cpp - C-linkage exports for Bitwise module -----------===//
+// Defines the entry points that `KernelExports.h` declares for `Bitwise`. The code is in Bitwise.cpp.
 
 #include "../KernelExports.h"
 #include "Bitwise.hpp"

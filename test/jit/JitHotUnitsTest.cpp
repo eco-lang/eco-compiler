@@ -1,9 +1,43 @@
-// Tier-1 unit objects (plans/eco-run-tiering-02-hot-objects.md, CGEN_107): JitHot/*. The backend
-// can lower a unit a second time at eco::jit::kTierUpLevel with bodies named `__eco_hot.<n>`, and
-// every lowering reports whether its members kept their calling interface. Nothing here uses the
-// lazy engine: the cases extract and lower units directly. Each case that runs the MLIR pipeline
-// or the backend does so in a forked child (ForkedChild.hpp), so an LLVM fatal error fails the
-// case and not the binary. See JitTests.hpp.
+// While a program runs in the JIT, a unit (one or more functions that are lowered together) that
+// turns out to be hot can be lowered a second time, optimized, so that the new code takes over calls
+// from callers that were compiled earlier. That is sound only if, among other things, the new code
+// is for the same functions and each is still called in the same way. These tests check that second
+// lowering, tier 1, against the first, tier 0.
+//
+// The JIT engine is not used. A case that needs the module of a unit extracts it with
+// `buildUnitModuleFor`, or with `buildDataUnitModuleFor` for the data unit, which holds the
+// program's global data. One that needs the object of a unit lowers that module with
+// `lowerUnitModule`. None of the code made is linked or run.
+//
+// Two groups of programs serve as input (`forEachProgram`):
+//
+// - S is `JitTestSupport::syntheticProgram(60)`, once with the default cap on the size of a unit,
+//   and once with cap 0, which gives each function a unit of its own. Its `step$cap` is small and
+//   called from other functions, so above level 0, with default settings, a unit that calls it
+//   without owning it gets an import copy: an `available_externally` copy, there to be inlined.
+// - R is six `.mlir` files of the codegen and eco-run suites, read from the source tree.
+//
+// The cases:
+//
+// - RequestNames: the names, members and options in the lowering requests of the two tiers.
+// - TierFactsImportCopies: a unit's modules for the two tiers define the same functions in the
+//   same way, apart from one inlining attribute.
+// - LowerBothTiers: units lower at both tiers, keep their calling interface, and agree on which
+//   functions are free of garbage collection.
+// - SameCodeAsLazyO2: a tier-1 object has the machine code that a run at the tier-1 level makes
+//   for the unit, before relocation.
+// - RefusedRequests: three requests that `lowerUnitModule` must refuse.
+// - AbiSignature: which differences between functions `memberAbiSignature` shows.
+// - HotObjectRefusal: which objects `hotObjectRefusal` accepts, and its reasons for others.
+//
+// The first five are POSIX only, because each runs in a forked child: a fatal error of LLVM then
+// fails the case and does not end the test binary. SameCodeAsLazyO2 is also Linux only. The last
+// two run in the test process, and HotObjectRefusal compiles there. `test/main.cpp` leaves the
+// whole suite out on macOS.
+//
+// Among what is not tested: linking and running tier-1 code, the optional forms of a request
+// (counting, profiling, loop swapping and feedback), a member whose calling interface did change,
+// and `GcLeafLedger::checkRelower`.
 
 #include "JitTests.hpp"
 #include "JitTestSupport.hpp"
@@ -44,6 +78,7 @@ namespace {
 
 using eco::jit::kTierUpLevel;
 
+/// Returns `op` printed as MLIR text.
 std::string printed(mlir::Operation *op) {
     std::string out;
     llvm::raw_string_ostream os(out);
@@ -51,32 +86,38 @@ std::string printed(mlir::Operation *op) {
     return out;
 }
 
+/// Returns whether `s` begins with `prefix`.
 bool startsWith(const std::string &s, const std::string &prefix) {
     return s.compare(0, prefix.size(), prefix) == 0;
 }
 
 #if !defined(_WIN32)   // the cases below fork a child (ForkedChild.hpp): POSIX only
 
-// Runs `scenario` in a forked child and fails with its stderr when it does not exit 0. A
-// TEST_FAIL inside the scenario ends the child with its text on stderr.
+/// Runs `scenario` in a forked child, and fails the test with the child's stderr unless the child
+/// exits with status 0. An exception in the scenario, such as that of `TEST_FAIL`, also fails the
+/// test, with its text.
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
 }
 
-/**
- * A program after the closed-world pipeline, prepared for extraction, with its unit plan and two
- * fact sets: `base`, those of a -O0 run, and `tier`, those of kTierUpLevel (CGEN_107).
- */
+/// A program lowered to the LLVM dialect and prepared for the extraction of units, with its unit
+/// plan and the split facts for each tier.
+///
+/// Split facts are what extraction needs to know about the whole program. They decide, among other
+/// things, which functions a unit's module gets import copies of.
 struct Program {
-    std::string label;
+    std::string label;   ///< Names the program in failure messages.
     mlir::MLIRContext ctx;
     mlir::OwningOpRef<mlir::ModuleOp> module;
     eco::UnitPlan plan;
+    /// The facts of a run at level 0, for tier 0, and those of `kTierUpLevel`, for tier 1.
     std::unique_ptr<eco::SplitFacts> base, tier;
 
-    // Loads `source`: MLIR text, or with `isPath` a file under the repository root.
+    /// Loads and prepares a program. `source` is MLIR text or, with `isPath`, the path of a file
+    /// relative to the repository root. `cap` is the unit size limit that `buildUnitPlan` takes.
+    /// Throws `std::runtime_error` if a step fails.
     Program(const std::string &label, const std::string &source, bool isPath, unsigned cap)
         : label(label) {
         JitTestSupport::initNativeTarget();
@@ -100,9 +141,10 @@ struct Program {
         eco::installUnitDiagnosticRouting(ctx);
     }
 
+    /// Throws `std::runtime_error` with the program's label and `what`.
     [[noreturn]] void fail(const std::string &what) const { throw std::runtime_error(label + ": " + what); }
 
-    // Builds the split facts of the module as a run at `level` builds them.
+    /// Builds the split facts that a run at optimization level `level` uses.
     std::unique_ptr<eco::SplitFacts> factsFor(unsigned level) {
         eco::SplitFactsParams fp = eco::splitFactsParamsForLevel(level);
         auto f = eco::buildSplitFacts(*module, fp.imports, fp.leafMaxOps, fp.soloThreshold);
@@ -110,34 +152,35 @@ struct Program {
         return std::move(*f);
     }
 
-    // Extracts the unit module of `u` with `facts`.
+    /// Returns the module of unit `u`, extracted with `facts`. Fails the case on an error.
     mlir::OwningOpRef<mlir::ModuleOp> extract(uint32_t u, const eco::SplitFacts &facts) {
         auto m = eco::buildUnitModuleFor(*module, facts, plan, u);
         if (!m) fail("unit " + std::to_string(u) + ": " + llvm::toString(m.takeError()));
         return std::move(*m);
     }
 
-    // Lowers `unitModule` with `request`; a failure fails the case.
+    /// Lowers `unitModule` as `request` says. Fails the case on an error.
     eco::LoweredUnit lower(mlir::ModuleOp unitModule, const eco::UnitRequest &request) {
         auto l = eco::lowerUnitModule(unitModule, request);
         if (!l) fail(request.moduleName + ": " + llvm::toString(l.takeError()));
         return std::move(*l);
     }
 
-    // The public name of the head of unit `u`.
+    /// Returns the public name of the first member of unit `u`. The reference is valid as long as
+    /// `plan` is not changed.
     const std::string &head(uint32_t u) const { return plan.index.functions[plan.units[u].members[0]].name; }
 };
 
-// The fixture programs. S: the synthetic program of JitTestSupport (its `step$cap` is import-copied
-// above -O0), at the default cap and with one function per unit. R: eco-dialect programs of the
-// codegen and eco-run suites, through the whole pipeline.
+/// The files of group R, relative to the repository root. They contain ops of the eco
+/// dialect, which the pipeline lowers. S is written in the LLVM dialect.
 const char *const kRealPrograms[] = {
     "test/codegen/closure_higher_order.mlir",      "test/codegen/closure_recursive.mlir",
     "test/codegen/call_indirect_many_captured.mlir", "test/codegen/allocate_closure_large_arity.mlir",
     "test/codegen/fast_dispatch_pap_prefix.mlir",  "test/eco-run/mlir/init_globals_gc.mlir",
 };
 
-// Calls `body` on each fixture of S, and of R when `real`.
+/// Calls `body` on each program of S and, if `real`, on each of R. A program lives only for its call.
+/// The labels of the S programs begin with "S ", which tells them from those of R.
 void forEachProgram(bool real, const std::function<void(Program &)> &body) {
     for (unsigned cap : {eco::kDefaultUnitMaxOps, 0u}) {
         Program p("S cap " + std::to_string(cap), JitTestSupport::syntheticProgram(60), false, cap);
@@ -150,7 +193,8 @@ void forEachProgram(bool real, const std::function<void(Program &)> &body) {
     }
 }
 
-// The names of the functions `unit` owns (defined and not an import copy), in module order.
+/// Returns the names of the functions that `unit` owns, which are those it defines other than as
+/// import copies, in module order.
 std::vector<std::string> ownedNames(mlir::ModuleOp unit) {
     std::vector<std::string> names;
     for (auto f : unit.getOps<mlir::LLVM::LLVMFuncOp>())
@@ -159,7 +203,7 @@ std::vector<std::string> ownedNames(mlir::ModuleOp unit) {
     return names;
 }
 
-// The import copies (available_externally functions) of `unit`.
+/// Returns the import copies in `unit`, in module order. They are handles, valid while the module is.
 std::vector<mlir::LLVM::LLVMFuncOp> importCopies(mlir::ModuleOp unit) {
     std::vector<mlir::LLVM::LLVMFuncOp> copies;
     for (auto f : unit.getOps<mlir::LLVM::LLVMFuncOp>())
@@ -167,7 +211,8 @@ std::vector<mlir::LLVM::LLVMFuncOp> importCopies(mlir::ModuleOp unit) {
     return copies;
 }
 
-// Whether `op` carries the passthrough `gc-leaf-function`.
+/// Returns whether the `passthrough` attribute of `op` has `gc-leaf-function`, which marks a function
+/// that never collects.
 bool isGcLeaf(mlir::Operation *op) {
     if (auto pt = op->getAttrOfType<mlir::ArrayAttr>("passthrough"))
         for (mlir::Attribute a : pt)
@@ -176,8 +221,10 @@ bool isGcLeaf(mlir::Operation *op) {
     return false;
 }
 
-// Removes the solo stamp (the passthrough `function-inline-threshold`, the one thing the fact
-// set adds to an owned clone) from `op`, and the passthrough attribute when nothing is left.
+/// Removes the solo stamp from `op`, and the whole `passthrough` attribute if nothing else is in it.
+///
+/// The solo stamp is the entry `function-inline-threshold`, which the split facts of a level above 0
+/// can add to a function. It is all that extraction adds to its clone of an owned function.
 void stripSoloStamp(mlir::Operation *op) {
     auto pt = op->getAttrOfType<mlir::ArrayAttr>("passthrough");
     if (!pt) return;
@@ -196,10 +243,10 @@ void stripSoloStamp(mlir::Operation *op) {
         op->setAttr("passthrough", mlir::ArrayAttr::get(op->getContext(), kept));
 }
 
-// The owned definitions of `unit`, printed, by name. Each is printed in a scope of its own, so
-// its SSA names do not depend on what else the module holds: the generic printer numbers values
-// across the whole module, so a tier-1 module's import copies, once B8b's canonical order moved
-// them, renamed the values of an otherwise equal definition.
+/// Returns the text of each function that `unit` owns, by name.
+///
+/// Each function is printed in a scope of its own, so that the names of its values do not depend on
+/// what else the module holds. The modules of the two tiers can hold different import copies.
 std::map<std::string, std::string> ownedPrinted(mlir::ModuleOp unit) {
     std::map<std::string, std::string> out;
     for (auto f : unit.getOps<mlir::LLVM::LLVMFuncOp>())
@@ -212,7 +259,7 @@ std::map<std::string, std::string> ownedPrinted(mlir::ModuleOp unit) {
     return out;
 }
 
-// The name of every symbol of the object `bytes`.
+/// Returns the names of the symbols in the object file `bytes`. Fails the test if it cannot be read.
 std::vector<std::string> symbolNames(llvm::StringRef bytes) {
     auto obj = llvm::object::ObjectFile::createObjectFile(llvm::MemoryBufferRef(bytes, "object"));
     if (!obj) TEST_FAIL("an object does not parse: " + llvm::toString(obj.takeError()));
@@ -225,13 +272,15 @@ std::vector<std::string> symbolNames(llvm::StringRef bytes) {
     return names;
 }
 
-// The member signatures of unit `u` right after translation of `unitModule`, in member order
-// (`main` is looked up under its MLIR name, as `lowerUnitModule` sees it before its renaming).
+/// Translates `unitModule`, a module of unit `u`, to LLVM IR and returns the `memberAbiSignature` of
+/// each member, in member order. Fails the case if the translation fails or a member is missing.
 std::vector<std::string> translatedSignatures(Program &p, uint32_t u, mlir::ModuleOp unitModule) {
     llvm::LLVMContext ctx;
     std::unique_ptr<llvm::Module> lm = mlir::translateModuleToLLVMIR(unitModule, ctx, "abi");
     if (!lm) p.fail("unit " + std::to_string(u) + " does not translate");
     std::vector<std::string> out;
+    // By the MLIR name, because the translation does not rename the program's `main` to its public
+    // name.
     for (uint32_t m : p.plan.units[u].members) {
         const llvm::Function *f = lm->getFunction(p.plan.index.functions[m].mlirName);
         if (!f) p.fail("no translated function " + p.plan.index.functions[m].mlirName);
@@ -240,16 +289,21 @@ std::vector<std::string> translatedSignatures(Program &p, uint32_t u, mlir::Modu
     return out;
 }
 
-// Whether two option sets are equal in every field but the level.
+/// Returns whether `a` and `b` agree in every field except `optLevel`. A field added to
+/// `ObjectLoweringOptions` must be added here too, or a difference in it goes unseen.
 bool sameButLevel(const eco::ObjectLoweringOptions &a, const eco::ObjectLoweringOptions &b) {
     return a.flavour == b.flavour && a.unitMaxOps == b.unitMaxOps && a.verbose == b.verbose &&
            a.functionSections == b.functionSections && a.dataSliceGlobals == b.dataSliceGlobals &&
            a.jitInlineTls == b.jitInlineTls;
 }
 
-// RequestNames: the tier-1 request of every unit has tier 0's members, the module name
-// `eco-hot-<head>`, the hot prefix and kTierUpLevel, and leaves every other lowering field as
-// given; the tier-0 request has the lazy prefix.
+/// Checks the request of each unit of S for each tier.
+///
+/// Both have the same members, at least one, and the module names are `eco-unit-<head>` and
+/// `eco-hot-<head>`. The body prefixes are those of the tiers, and their text is checked as well. The
+/// level is 0 as given for tier 0, and `kTierUpLevel` for tier 1. The other options must come back as
+/// they were given. `flavour` and `verbose` are given with their default values, so a request that
+/// reset one of those would pass.
 void testRequestNames() {
     inChild([] {
         forEachProgram(false, [](Program &p) {
@@ -279,10 +333,14 @@ void testRequestNames() {
     });
 }
 
-// TierFactsImportCopies: the tier-1 unit module (extracted with kTierUpLevel's facts) owns what
-// the tier-0 module owns, is the same from an independently built fact set, carries import copies
-// where the -O0 module has none, and its owned definitions differ from tier 0's by the solo stamp
-// only (the premise of the calling-interface argument, CGEN_107).
+/// Checks the modules extracted for the two tiers, for each unit of S and R.
+///
+/// - Both define exactly the unit's members, apart from import copies.
+/// - Without the solo stamp, each member's definition has the same text in both. So the two
+///   lowerings of a function start from the same calling interface.
+/// - A second set of tier-1 facts, built separately, gives the same tier-1 module.
+/// - No tier-0 module has an import copy. At least one tier-1 module of S at cap 0 has one; for
+///   the other programs none is required.
 void testTierFactsImportCopies() {
     inChild([] {
         forEachProgram(true, [](Program &p) {
@@ -295,7 +353,6 @@ void testTierFactsImportCopies() {
                 auto tierAgain = p.extract(u, *again);
                 if (printed(tierModule->getOperation()) != printed(tierAgain->getOperation()))
                     p.fail(un + ": two tier fact sets give different tier modules");
-                // The owned functions: the unit's members (the modules keep the source's order).
                 const std::vector<std::string> owned = ownedNames(*tierModule);
                 if (owned != ownedNames(*baseModule)) p.fail(un + ": the two tiers own different functions");
                 std::multiset<std::string> members;
@@ -304,7 +361,6 @@ void testTierFactsImportCopies() {
                     p.fail(un + ": the tier module does not own exactly the unit's members");
                 baseCopies += importCopies(*baseModule).size();
                 tierCopies += importCopies(*tierModule).size();
-                // Equal definitions once the solo stamp is gone from both.
                 for (mlir::ModuleOp m : {*baseModule, *tierModule})
                     for (auto f : m.getOps<mlir::LLVM::LLVMFuncOp>()) stripSoloStamp(f.getOperation());
                 const auto baseOwned = ownedPrinted(*baseModule), tierOwned = ownedPrinted(*tierModule);
@@ -318,19 +374,34 @@ void testTierFactsImportCopies() {
                     p.fail(un + ": the tiers own different definitions");
             }
             if (baseCopies != 0) p.fail("a -O0 unit module has import copies");
-            // With one function per unit every caller of `step$cap` gets a copy; under the
-            // default cap the program may be one unit that owns it.
+            // This is required only at cap 0, although `step$cap` has many callers and so is in a unit
+            // of its own at either cap.
             if (p.label == "S cap 0" && tierCopies == 0) p.fail("no tier module has an import copy");
         });
         return 0;
     });
 }
 
-// LowerBothTiers: every unit lowers at tier 0 and (unless pinned) at tier 1; the bodies carry the
-// tier's prefix; both lowerings are abiStable and the two unit modules translate to equal member
-// signatures; the GC-leaf reports agree; no object names a body of the other tier; the tier-1
-// object passes hotObjectRefusal. Over R the tier-1 modules must cover a `$cap` import copy and a
-// gc-leaf import copy, or the corpus shows nothing about them.
+/// Lowers the units of S and R at both tiers and compares the results. Pinned units, which are never
+/// lowered at tier 1, are lowered only at tier 0.
+///
+/// Each lowering must report an unchanged calling interface and name its bodies with its tier's
+/// prefix, in member order. For a unit that is lowered twice, also:
+///
+/// - the members' signatures are equal in the two modules as translated;
+/// - the two reports on GC-free functions define the same functions and stamp the same ones, and
+///   the tier-1 report agrees with the tier-0 reports of all units. The reports are not required
+///   to have anything in them;
+/// - neither list of external names has a body of either tier, and neither object has a symbol with
+///   the other tier's prefix in its name;
+/// - `hotObjectRefusal` accepts the tier-1 object, as it already has inside `lowerUnitModule`.
+///
+/// The data unit must lower at tier 0. The check that it reports no change cannot fail, because it
+/// has no members.
+///
+/// The tier-1 modules of R must hold an import copy of a `$cap` function and one of a GC-free
+/// function, which may be the same copy. Otherwise the case fails, because R would not show that
+/// units with such copies lower correctly.
 void testLowerBothTiers() {
     inChild([] {
         size_t realCapCopies = 0, realLeafCopies = 0, hotLowered = 0;
@@ -390,7 +461,6 @@ void testLowerBothTiers() {
                     if (n.find(eco::kHotBodyPrefix) != std::string::npos)
                         p.fail(un + ": the tier-0 object has the tier-1 symbol " + n);
             }
-            // The data unit has no member, so nothing can change.
             auto data = eco::buildDataUnitModuleFor(*p.module, *p.base);
             if (!data) p.fail("data unit: " + llvm::toString(data.takeError()));
             eco::LoweredUnit lowered = p.lower(**data, eco::dataUnitRequest(lo));
@@ -408,12 +478,14 @@ void testLowerBothTiers() {
 
 #if defined(__linux__)   // compares ELF function sections by name
 
-// The sections of the object `bytes`: contents by name (the last of a repeated name), and the
-// summed size per name.
+/// The sections of an object file, by name.
 struct Sections {
+    /// The bytes of the text sections. Of several with one name, the last is kept.
     std::map<std::string, std::string> contents;
+    /// The size of every section, summed over those with the same name.
     std::map<std::string, uint64_t> sizes;
 };
+/// Reads the sections of the object file `bytes`. Fails the test if it cannot be read.
 Sections sectionsOf(llvm::StringRef bytes) {
     auto obj = llvm::object::ObjectFile::createObjectFile(llvm::MemoryBufferRef(bytes, "object"));
     if (!obj) TEST_FAIL("an object does not parse: " + llvm::toString(obj.takeError()));
@@ -431,12 +503,18 @@ Sections sectionsOf(llvm::StringRef bytes) {
     return out;
 }
 
-// SameCodeAsLazyO2: the tier-1 object of a unit holds the code a lazy run at kTierUpLevel makes for
-// that unit. The two objects are built by independent paths: the lazy one from that run's own
-// options, fact set and tier-0 request; the tier-1 one from a -O0 run's options, the tier fact set
-// and the hot request. The options and the unit modules must be equal first; then each member's
-// function section has the same bytes under its two names, and every section both objects have
-// under one name has one size (the string table aside, which holds the names).
+/// Checks that the tier-1 object of a unit has the code that a run at `kTierUpLevel` from the start
+/// makes for it. It does so for each unit of S that is not pinned.
+///
+/// The two objects are made separately. One comes from the options of a run at that level, facts
+/// built for it, and a tier-0 request. The other comes from the options of a run at level 0, the
+/// tier-1 facts and a tier-1 request. The lowering options in the two requests must be equal, and so
+/// must the extracted modules. Then the function section of each member must have the same bytes in
+/// both objects, and at least one byte, and each section name that both objects have must have the
+/// same total size, except the string table.
+///
+/// The bytes are those before relocation, and the relocation sections of a function are named after
+/// its body, so they are not compared. Code that differed only in what it calls could pass.
 void testSameCodeAsLazyO2() {
     inChild([] {
         size_t compared = 0;
@@ -477,6 +555,7 @@ void testSameCodeAsLazyO2() {
                 }
                 for (const auto &[name, size] : a.sizes) {
                     auto other = b.sizes.find(name);
+                    // The string table holds the names of the bodies, which differ in length.
                     if (name == ".strtab" || other == b.sizes.end()) continue;
                     if (other->second != size) p.fail(un + ": section " + name + " differs in size");
                 }
@@ -490,11 +569,16 @@ void testSameCodeAsLazyO2() {
 
 #endif   // __linux__
 
-// RefusedRequests: `lowerUnitModule` takes the two body prefixes only, gives the data unit no
-// tier 1, and refuses a tier-1 object with an initialiser: under the call census every unit with
-// calls registers its table from `.init_array`, which tier 0 accepts and tier 1 does not.
+/// Checks that `lowerUnitModule` refuses three requests, each with an error that has the expected
+/// text: a body prefix that is neither tier's, the tier-1 prefix for the data unit, and a tier-1
+/// lowering whose object has an initialiser.
+///
+/// The initialiser comes from the call census, a debugging aid that adds to an object with calls a
+/// constructor that registers its counters. The unit is the one that holds `f0`. The same unit must
+/// lower at tier 0 with the census on.
 void testRefusedRequests() {
     inChild([] {
+        // The backend reads this once per process, so it must be set before the first lowering.
         setenv("ECO_CALL_CENSUS", "1", 1);
         Program p("S", JitTestSupport::syntheticProgram(60), false, eco::kDefaultUnitMaxOps);
         eco::ObjectLoweringOptions lo;
@@ -515,7 +599,6 @@ void testRefusedRequests() {
         eco::UnitRequest hotData = eco::dataUnitRequest(lo);
         hotData.bodyPrefix = eco::kHotBodyPrefix;
         expectError(**data, hotData, "the data unit has no tier 1");
-        // The census: tier 0 lowers (the engine runs its initialiser), tier 1 is refused.
         auto baseModule = p.extract(u, *p.base);
         p.lower(*baseModule, eco::unitRequestFor(p.plan, u, lo));
         expectError(*tierModule, eco::hotUnitRequestFor(p.plan, u, lo),
@@ -526,8 +609,16 @@ void testRefusedRequests() {
 
 #endif   // !_WIN32
 
-// AbiSignature: the text changes with the type, the convention, the GC strategy and the
-// attributes that change how a call is made, and with nothing else.
+/// Checks which differences between functions change the text of `memberAbiSignature`.
+///
+/// The names in the IR tell what is expected. Each `d_` function differs from `base` in one thing
+/// that must change the text: the return type, the calling convention, the GC strategy, or an
+/// extension or `inreg` attribute. Each `e_` function has one more attribute that must not change
+/// it: `noundef`, `nonnull`, `dereferenceable`, `align` on an ordinary pointer, or one of four
+/// function attributes. The `m_` functions are compared with each other. `sret` and `byval` change
+/// the text, and so do the type and the alignment of a `byval` argument, but not `noundef` beside it.
+///
+/// The text must also tell `noext` from no extension attribute, and show which parameter has `inreg`.
 void testAbiSignature() {
     llvm::LLVMContext ctx;
     llvm::SMDiagnostic diag;
@@ -589,9 +680,12 @@ define void @m_byval_other(ptr byval(i32) align 8 %s) { ret void }
     if (sig("m_byval8") == sig("m_byval_other")) TEST_FAIL("the byval type is not part of the signature");
 }
 
-// HotObjectRefusal: an object that defines only its bodies (and local read-only data) is
-// accepted; a second global function, global data, unnamed writable data, an initialiser and
-// bytes that are not an object are each refused with their reason.
+/// Checks the answers of `hotObjectRefusal` for small objects compiled from LLVM IR at level 0.
+///
+/// Accepted are objects with one or two bodies, with a local constant and a local function, and with
+/// a reference to a function they do not define. Refused, each with its reason, are a global
+/// function or global data that is not in the list of bodies, an initialiser at two priorities,
+/// bytes that are no object file and, on Linux only, local data that is writable.
 void testHotObjectRefusal() {
     const std::string body = "define i64 @__eco_hot.f() { ret i64 7 }\n";
     const std::vector<std::string> bodies = {"__eco_hot.f"};
@@ -604,7 +698,6 @@ void testHotObjectRefusal() {
     };
     expect(refusal(body, bodies), "");
     expect(refusal(body + "define void @__eco_hot.g() { ret void }\n", {"__eco_hot.f", "__eco_hot.g"}), "");
-    // Local, read-only: a private constant and an internal function.
     expect(refusal("@x = private unnamed_addr constant [4 x i64] [i64 1, i64 2, i64 3, i64 4]\n"
                    "define internal i64 @helper(i64 %i) noinline {\n"
                    "  %p = getelementptr [4 x i64], ptr @x, i64 0, i64 %i\n"
@@ -612,7 +705,6 @@ void testHotObjectRefusal() {
                    "define i64 @__eco_hot.f() { %r = call i64 @helper(i64 2)\n  ret i64 %r }\n",
                    bodies),
            "");
-    // An undefined reference is not a definition.
     expect(refusal("declare i64 @elsewhere()\n"
                    "define i64 @__eco_hot.f() { %r = call i64 @elsewhere()\n  ret i64 %r }\n",
                    bodies),
@@ -638,8 +730,8 @@ void testHotObjectRefusal() {
                            "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] "
                            "[{ i32, ptr, ptr } { i32 " + priority + ", ptr @init, ptr null }]\n",
                     bodies);
-        // `.init_array` or `.ctors` (the target machine's options decide), `__mod_init_func` on
-        // Mach-O; with a priority suffix for 101.
+        // Only the start is compared, because the section's name depends on the object format and
+        // the target options, and can end in the priority.
         if (!startsWith(got, "initialiser section ")) TEST_FAIL("an initialiser is not refused: \"" + got + "\"");
     }
     const std::string garbage = "this is not an object file";
@@ -649,6 +741,7 @@ void testHotObjectRefusal() {
 
 }  // namespace
 
+// The conditions repeat those around the definitions above.
 void registerJitHotUnitsTests(Testing::TestSuite& suite) {
 #if !defined(_WIN32)
     suite.add(Testing::TestCase("JitHot/RequestNames", testRequestNames));

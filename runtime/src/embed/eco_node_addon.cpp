@@ -1,7 +1,5 @@
-//===- eco_node_addon.cpp - N-API glue for .node output --------------------===//
-//
-// A program compiled by Eco can be built as a Node.js native addon, a `.node` file, and this file is what lets
-// JavaScript load and drive it with the same calls it would use on the program compiled to JavaScript:
+// A program compiled by Eco can be built as a Node.js addon, a `.node` file, and this file is what lets JavaScript load
+// and drive it. The calls are those JavaScript would use on the same program compiled to JavaScript, with `stop` added:
 //
 //     const { Elm } = require("./main.node");
 //     const app = Elm.Main.init({ flags: null });
@@ -9,29 +7,35 @@
 //     app.ports.onP2PSend.send({ subjectId: 1, messageId: 2 });
 //     await app.stop();   // stops the program; resolves to its exit code once it has finished
 //
-// It is written against Node's C API, N-API, and against the embedding interface in `eco_embed.h`. The program
-// runs on its own eco thread, as `eco_app_start` describes; JavaScript runs on Node's main thread. Values cross
-// between the two with no JSON text (plans/native-port-values.md): flags and incoming values are converted on the
-// main thread from JavaScript values into builder calls, typed by the program's own types; each payload an outgoing
-// port sends is kept as an owned value on the eco thread and converted to a JavaScript value on the main thread.
-// Bytes, anywhere in a payload, are a `Uint8Array` out (over the owned value's memory) and a `Uint8Array`,
-// `ArrayBuffer` or `DataView` in.
+// It is written against Node's C API, Node-API, and against the embedding interface in `eco/eco_embed.h`. Two facts
+// shape it: the program and JavaScript run on different threads, and Node exits when nothing keeps its event loop
+// running.
 //
-// The eco thread may not call JavaScript, so it hands work to the main thread through N-API thread-safe
-// functions (TSFNs): a TSFN wraps a function to be run on the main thread and lets any thread queue a call to
-// it. A TSFN is either referenced, in which case it keeps Node's event loop from exiting, or unreferenced, in
-// which case it does not. Most of this file is about which TSFNs are referenced, and when:
+// The program runs on the eco thread, as `eco_app_start` describes. JavaScript runs on the thread that loaded the
+// addon, called the main thread here. The state of this file is global and there is one program per process, so the
+// addon is written for one Node environment: nothing here supports loading it into a second one, such as a worker
+// thread's.
 //
-// - Each outgoing-port subscription has its own TSFN, unreferenced, so a subscription alone does not keep the
-//   process running.
-// - One keepalive TSFN, `g_keepalive`, is referenced from its creation and while the program reports itself
-//   busy through the idle hook (`eco_set_idle_hook`), and from each port send until the next idle report; an
-//   idle report unreferences it, unless a payload queued for a subscriber has not been delivered yet. Once
-//   `app.stop()` has been called it is never referenced again, and it is unreferenced when the stop completes;
-//   a failed start releases it.
+// Values are converted on the main thread, in both directions, by the program's own types. Flags and the values sent
+// to incoming ports are put together part by part with an `eco_builder`, except that a `Bytes` port is lent a copy of
+// the bytes. A payload of an outgoing port is kept as an owned value (`eco_owned_value`) when the program sends it,
+// and converted later. Of the values, only a `Json.Value` goes through JSON text.
 //
-//===----------------------------------------------------------------------===//
+// The eco thread may not call JavaScript, so it hands work to the main thread through Node-API's thread-safe functions
+// (TSFNs). A TSFN stands for a function to be run on the main thread, and any thread may queue a call to it. While a
+// TSFN is referenced it keeps Node's event loop from ending, and while it is unreferenced it does not. The addon has
+// two kinds:
+//
+// - Each subscription to an outgoing port has a TSFN of its own, unreferenced, so a subscription alone does not keep
+//   the process running.
+// - One keepalive TSFN, `g_keepalive`, holds the event loop while the program has something to do. It is referenced
+//   when it is made and by each port send. `settleKeepalive` references or unreferences it by the state of the program.
+//   That is done when the program reports itself busy or idle, when the last waiting payload has been delivered, and
+//   at the end of a subscribe. Once `app.stop()` has been called nothing references it again, and it is unreferenced by
+//   the time the stop completes. A failed start releases it.
 
+/// The version of Node-API this file is written against. `node_api.h` reads it, so it must be defined before that
+/// header is included.
 #define NAPI_VERSION 8
 #include <node_api.h>
 
@@ -55,42 +59,39 @@ namespace {
 // ---------------------------------------------------------------------------
 // Event-loop liveness
 //
-// The eco thread reports busy and idle through `ecoActivity`, which records the state in `g_ecoBusy` and queues a
-// call to `keepaliveTrampoline`; that call, on the main thread, references or unreferences `g_keepalive` to match
-// the state it reads then. `portSend` also references it directly, so that the loop is held from the moment a
-// value is sent rather than from the moment the eco thread picks it up.
+// The eco thread reports busy and idle through `ecoActivity`, which records the state in `g_ecoBusy` and queues a call
+// to `keepaliveTrampoline`. That call, on the main thread, references or unreferences `g_keepalive` to match the state
+// it finds then. `portSend` also references it directly, so that the loop is held from the moment a value is sent
+// rather than from the moment the eco thread picks it up.
 //
-// An idle report must not unreference the keepalive while the program still has something on its way to
-// JavaScript, or Node exits with it undelivered, where the JS backend would have called the subscriber at once.
-// Two cases (found 2026-11-06 by test/embed/embed_host.js, whose hosts do not pin the loop themselves):
+// The last report alone does not decide, because an idle report could then let Node exit too early in two cases:
 //
-// - A payload the program sends a subscriber is queued on the subscription's TSFN, which is unreferenced, and
-//   the program then reports itself idle; the two calls reach the main thread in either order.
-//   `g_pendingDeliveries` counts the queued payloads.
-// - An idle report the eco thread made just before a `send` can reach the main thread after it, and would undo
-//   the send's reference. `eco_app_is_busy` reads the program's busy holds as they are now, and a send's hold
-//   is taken before the send returns.
-//
-// `settleKeepalive` holds the loop while the last report was busy, the program has busy holds, or a payload is
-// queued.
+// - The program sends a subscriber a payload, which is queued on the subscription's unreferenced TSFN, and then reports
+//   itself idle. The two calls may reach the main thread in either order. If the idle one came first and Node then
+//   exited, the payload would be lost. `g_pendingDeliveries` counts the queued payloads.
+// - The eco thread reports idle just before a `send`, and the report reaches the main thread after it. It would undo
+//   the send's reference. `eco_app_is_busy` counts a send from the moment the send returns.
 
-// The keepalive TSFN, set by `elmInit` and released by `ecoEnvCleanup`; null until `elmInit` creates it.
+/// The keepalive TSFN. It is null until `elmInit` creates it, and again after a failed start or `ecoEnvCleanup` has
+/// released it. The main thread writes it, only while no eco thread is running, and both threads read it.
 napi_threadsafe_function g_keepalive = nullptr;
-// Whether the program last reported itself busy; true until the first report. Written on the eco thread, read
-// on the main thread.
+/// Whether the program last reported itself busy, and true until its first report. Written on the eco thread and read
+/// on the main thread.
 std::atomic<bool> g_ecoBusy{true};
-// Whether `app.stop()` has been called. Used on the main thread only. Once set, nothing references
-// `g_keepalive` again, so a stopped program never holds Node's event loop.
+/// Whether `app.stop()` has been called. Used on the main thread only. Once it is set, nothing references `g_keepalive`
+/// again.
 bool g_stopped = false;
-// Whether `elmInit` has started the program.
+/// Whether `elmInit` has started the program. Used on the main thread only.
 bool g_inited = false;
-// The payloads queued on a subscription TSFN and not yet delivered: incremented on the queuing thread, before
-// the call is queued, and decremented on the main thread once the call has run.
+/// The number of payloads queued on subscription TSFNs whose calls have not finished. Counted up on the thread that
+/// queues, before the call is queued, and down on the main thread, or by the queuing thread if the TSFN refuses the
+/// call.
 std::atomic<int> g_pendingDeliveries{0};
 
-// References `g_keepalive` if the app has not been stopped and the program last reported itself busy, has busy
-// holds now or has a payload still to be delivered, and unreferences it otherwise. Main thread only; does
-// nothing before `elmInit` creates it.
+/// References `g_keepalive` if `app.stop()` has not been called and the program last reported itself busy, is busy now
+/// by `eco_app_is_busy`, or has a payload still to be delivered. Unreferences it otherwise.
+///
+/// Must be called on the main thread. Does nothing if `env` or `g_keepalive` is null.
 void settleKeepalive(napi_env env) {
     if (env == nullptr || g_keepalive == nullptr) return;
     const bool busy = g_ecoBusy.load() || g_pendingDeliveries.load() > 0 || (g_inited && eco_app_is_busy());
@@ -100,10 +101,11 @@ void settleKeepalive(napi_env env) {
         napi_unref_threadsafe_function(env, g_keepalive);
 }
 
-/**
- * Marks one queued payload delivered when it goes out of scope, in a subscription TSFN's call, and settles the
- * keepalive once none is left.
- */
+/// A guard for one call of a subscription's TSFN. Its destructor takes the call's payload off `g_pendingDeliveries`,
+/// and settles the keepalive if that was the last one.
+///
+/// It is for the main thread. `env` may be null, and the keepalive is then left as it is. It must not be copied,
+/// because the destructor of each copy would count down once more.
 struct DeliveryDone {
     napi_env env;
     ~DeliveryDone() {
@@ -111,8 +113,8 @@ struct DeliveryDone {
     }
 };
 
-// Queues `payload` on the subscription TSFN `tsfn`, counting it in `g_pendingDeliveries`; returns whether it
-// was queued.
+/// Queues `payload` on the subscription TSFN `tsfn`, counted in `g_pendingDeliveries`, and returns whether it was
+/// queued. If it was not, `payload` stays the caller's. May be called on any thread.
 bool queueDelivery(napi_threadsafe_function tsfn, void* payload) {
     g_pendingDeliveries.fetch_add(1);
     if (napi_call_threadsafe_function(tsfn, payload, napi_tsfn_blocking) == napi_ok) return true;
@@ -120,8 +122,8 @@ bool queueDelivery(napi_threadsafe_function tsfn, void* payload) {
     return false;
 }
 
-// Tries to throw a JavaScript `Error` carrying N-API's last error message for `env`. If a JavaScript exception is
-// already pending, that exception is what propagates.
+/// Tries to throw a JavaScript `Error` with Node-API's last error message for `env`, or a general message if there is
+/// none. If a JavaScript exception is already pending, that exception is what propagates.
 void throwLastNapiError(napi_env env) {
     const napi_extended_error_info* info = nullptr;
     napi_get_last_error_info(env, &info);
@@ -130,13 +132,11 @@ void throwLastNapiError(napi_env env) {
                                                  : "eco: N-API call failed");
 }
 
-// Evaluates the N-API call `call` and, if it does not return `napi_ok`, tries to throw a JavaScript `Error`
-// carrying N-API's last error message for `env` and returns `ret` from the enclosing function. If a JavaScript
-// exception is already pending, as when a called JavaScript function threw, that exception is what propagates.
-//
-// It is a macro because it returns from its caller. It expands to a statement and evaluates `env` more than
-// once.
-
+/// Evaluates the Node-API call `call` and, if it does not return `napi_ok`, throws as `throwLastNapiError` does and
+/// returns `ret` from the enclosing function.
+///
+/// It is a macro because it returns from its caller. It expands to a statement, and evaluates each argument at most
+/// once.
 #define NAPI_CALL_RET(env, call, ret)                                       \
     do {                                                                     \
         napi_status status_ = (call);                                        \
@@ -146,14 +146,15 @@ void throwLastNapiError(napi_env env) {
         }                                                                    \
     } while (0)
 
-// `NAPI_CALL_RET` returning a null `napi_value`, which N-API treats as `undefined`.
+/// Does the same as `NAPI_CALL_RET`, returning a null `napi_value`, which JavaScript receives as `undefined`.
 #define NAPI_CALL(env, call) NAPI_CALL_RET(env, call, nullptr)
 
-// The name of the program's root Elm module, as a C string, defined by the compiler in the program object.
-// The declaration is weak, so the address is null when the program does not define it.
+/// The name of the program's root Elm module, as a C string that the compiler puts into the program if it was given the
+/// name. The declaration is weak, so that a program without it still links, and the variable's address is then null.
 extern "C" __attribute__((weak)) const char* __eco_root_module;
 
-// Returns `__eco_root_module`, or `"Main"` if it is undefined or null.
+/// Returns the name in `__eco_root_module`, or `"Main"` if the program does not define it or it is null. The string is
+/// valid while the addon stays loaded.
 const char* rootModuleName() {
     return (&__eco_root_module != nullptr && __eco_root_module != nullptr)
                ? __eco_root_module
@@ -164,13 +165,26 @@ const char* rootModuleName() {
 // Values to JavaScript (main thread)
 // ---------------------------------------------------------------------------
 //
-// An outgoing payload reaches JavaScript as the JS backend would hand it over, for the types Elm's ports allow, and
-// by the conventions of plans/native-port-values.md (decision 10) for the native-only ones: a custom value is
-// `{ $: "Ctor", a: [args] }` (no `a` for a constructor without arguments), a Char a one-code-point string, a Dict a
-// `Map`, a Set a `Set`, a Dynamic `{ type: "<printed type>", value }`. Bytes become a `Uint8Array` over the owned
-// value's own memory, which the array keeps alive.
+// The types that Elm allows in ports take the forms Elm gives them in JavaScript:
+//
+// - an Int or a Float is a number, so an Int beyond 2^53 may be rounded;
+// - `()` and `Nothing` are `null`, and a `Just` is its payload alone, so `Just Nothing` is `null` too;
+// - a List, an Array or a tuple is an array, and a record is an object;
+// - a `Json.Value` is the value its JSON text stands for.
+//
+// The ports of a native program also carry other types:
+//
+// - Bytes are a `Uint8Array`;
+// - a Char is a string of one code point;
+// - a Set is a `Set`, and a Dict is a `Map`;
+// - a value of another custom type is `{ $: "Ctor", a: [args] }`, without `a` if the constructor has no arguments;
+// - a Dynamic is `{ type, value }`, where `type` is the type's text as `eco_type_print` gives it.
+//
+// In the functions of this section that return a `napi_value`, null means that a Node-API call failed. Not every
+// failure is noticed: one inside a container is not checked for.
 
-// Calls `global[ctorName]` as a constructor with `arg` (or none), for `Map` and `Set`.
+/// Returns `new globalThis[ctorName](arg)`, or without an argument if `arg` is null. Returns null if a Node-API call
+/// fails.
 napi_value newGlobal(napi_env env, const char* ctorName, napi_value arg) {
     napi_value global, ctor, out = nullptr;
     if (napi_get_global(env, &global) != napi_ok || napi_get_named_property(env, global, ctorName, &ctor) != napi_ok)
@@ -179,7 +193,7 @@ napi_value newGlobal(napi_env env, const char* ctorName, napi_value arg) {
     return out;
 }
 
-// Appends the UTF-16 code units of the string at `v` to `out`, whatever form it is stored in.
+/// Appends the UTF-16 code units of the String or JSON string at `v` to `out`. Appends nothing if `v` is neither.
 void stringUnits(const eco_value* v, std::u16string& out) {
     eco_value_string_segments(
         v,
@@ -210,21 +224,29 @@ void stringUnits(const eco_value* v, std::u16string& out) {
         &out);
 }
 
+/// Returns the JavaScript string with the UTF-16 code units `s`, or null on failure.
 napi_value jsString(napi_env env, const std::u16string& s) {
     napi_value out = nullptr;
     napi_create_string_utf16(env, s.data(), s.size(), &out);
     return out;
 }
 
+/// Returns JavaScript's `null`.
 napi_value jsNull(napi_env env) {
     napi_value out = nullptr;
     napi_get_null(env, &out);
     return out;
 }
 
+/// Converts the value at `v` to JavaScript, in the forms listed above. A value of a type that cannot be read, such as a
+/// function, gives `undefined`.
+///
+/// `v` must be a cursor into `owner`, which must not be null. The caller keeps its reference on `owner`. A `Uint8Array`
+/// in the result may read the memory of `owner`, on which it then holds a reference of its own.
 napi_value toJs(napi_env env, const eco_value* v, eco_owned_value* owner);
 
-// An Array of the elements of `v` (a List, Array, Set or JSON array), or of `[key, value]` pairs (a Dict).
+/// Returns an array of the elements of the List, Array or Set at `v`, or, if `pairs` is set, of the `[key, value]`
+/// pairs of the Dict at `v`. The array is empty if `v` cannot be walked. `owner` is as for `toJs`.
 napi_value iterToJs(napi_env env, const eco_value* v, eco_owned_value* owner, bool pairs) {
     napi_value arr;
     if (napi_create_array(env, &arr) != napi_ok) return nullptr;
@@ -247,8 +269,8 @@ napi_value iterToJs(napi_env env, const eco_value* v, eco_owned_value* owner, bo
     return arr;
 }
 
-// Appends `units` to `out` as a JSON string literal; every unit outside printable ASCII is escaped, so lone
-// surrogates survive JSON.parse.
+/// Appends the UTF-16 text `units` to `out` as a JSON string literal. Every unit outside printable ASCII is escaped, so
+/// that unpaired surrogates survive `JSON.parse`.
 void quoteUnits(const std::u16string& units, std::string& out) {
     static const char* hex = "0123456789abcdef";
     out += '"';
@@ -270,23 +292,33 @@ void quoteUnits(const std::u16string& units, std::string& out) {
     out += '"';
 }
 
-// The text of each array and object already rendered in one conversion, by its cursor: a value shared in the
-// program (a DAG) is rendered once and copied after that.
+/// The position a cursor is at, as a key for a hash table: the cursor's words, with those that do not describe the
+/// position set to 0. Equal keys mean the same position.
 struct CursorKey {
     uint64_t w[8];
+    /// Returns whether all the words are equal.
     bool operator==(const CursorKey& o) const { return std::memcmp(w, o.w, sizeof w) == 0; }
 };
+/// The hash function for `CursorKey`, which agrees with its `==`.
 struct CursorKeyHash {
+    /// Returns a hash of all the words of `k`.
     size_t operator()(const CursorKey& k) const {
         uint64_t h = 0xcbf29ce484222325ull;
         for (uint64_t x : k.w) h = (h ^ x) * 0x100000001b3ull;
         return static_cast<size_t>(h);
     }
 };
+/// Where the text of each JSON array and object rendered so far is in the output of `jsonText`, as an offset and a
+/// length. A value that the program shares between several places can so be rendered once and copied after that. It
+/// means something only together with the output string it was filled for.
 using RenderedJson = std::unordered_map<CursorKey, std::pair<size_t, size_t>, CursorKeyHash>;
 
-// Appends the JSON text of the Json.Value at `v` to `out`; `seen` maps each array or object rendered so far to
-// where its text is in `out`.
+/// Appends the JSON text of the `Json.Value` at `v` to `out`. A number that is not finite, and anything that cannot be
+/// read, is written as `null`.
+///
+/// `seen` must hold only what earlier calls with the same `out` put there, and `out` must not have been changed in
+/// between other than by appending. The values those calls rendered must still be in place, because `seen` knows a
+/// value by its position. Recurses once for each level of nesting.
 void jsonText(const eco_value* v, std::string& out, RenderedJson& seen) {
     switch (eco_value_json_kind(v)) {
         case ECO_JSON_BOOL: out += eco_value_bool(v) ? "true" : "false"; return;
@@ -351,8 +383,9 @@ void jsonText(const eco_value* v, std::string& out, RenderedJson& seen) {
     }
 }
 
-// The JavaScript value of the Json.Value at `v`: its JSON text, rendered here and parsed by `JSON.parse`, which
-// for a large or shared tree costs far less than one N-API call per node.
+/// Returns the JavaScript value of the `Json.Value` at `v`, or null if a Node-API call fails.
+///
+/// It renders the value as text and has `JSON.parse` read it, to save a Node-API call for each node of the tree.
 napi_value jsonToJs(napi_env env, const eco_value* v, eco_owned_value* /*owner*/) {
     std::string text;
     RenderedJson seen;
@@ -366,18 +399,26 @@ napi_value jsonToJs(napi_env env, const eco_value* v, eco_owned_value* /*owner*/
     return out;
 }
 
-// Unrefs the owned value an external ArrayBuffer was made over; the buffer's finalizer.
+/// Drops the reference on the owned value `hint` that an ArrayBuffer made by `bytesToJs` holds. It is the finalizer of
+/// that buffer.
 void unrefOwned(napi_env /*env*/, void* /*data*/, void* hint) {
     eco_value_unref(static_cast<eco_owned_value*>(hint));
 }
 
+/// Returns a `Uint8Array` of the Bytes value at `v`, a cursor into `owner`, or null if the array or its buffer cannot
+/// be made.
+///
+/// The array normally reads the memory of `owner` in place, and its buffer holds a reference on `owner` until the
+/// buffer is finalized. Nothing here stops JavaScript from writing to that memory through the array, though
+/// `eco_value_bytes` forbids it, and the program may hold a Bytes value that reads the same memory. The bytes are
+/// copied instead if Node refuses a buffer over outside memory.
 napi_value bytesToJs(napi_env env, const eco_value* v, eco_owned_value* owner) {
     const uint8_t* data = nullptr;
     size_t length = 0;
     eco_value_bytes(v, &data, &length);
     napi_value buffer = nullptr;
     if (length > 0) {
-        // Over the owned value's own memory, which the buffer keeps alive with a reference of its own.
+        // The buffer's reference, which `unrefOwned` drops.
         eco_value_ref(owner);
         if (napi_create_external_arraybuffer(env, const_cast<uint8_t*>(data), length, unrefOwned, owner, &buffer) !=
             napi_ok) {
@@ -386,7 +427,7 @@ napi_value bytesToJs(napi_env env, const eco_value* v, eco_owned_value* owner) {
         }
     }
     if (buffer == nullptr) {
-        // An empty payload, or a runtime that refuses external buffers: a copy.
+        // The value is empty, or the external buffer was refused.
         void* copy = nullptr;
         if (napi_create_arraybuffer(env, length, &copy, &buffer) != napi_ok) return nullptr;
         if (length > 0) std::memcpy(copy, data, length);
@@ -396,7 +437,6 @@ napi_value bytesToJs(napi_env env, const eco_value* v, eco_owned_value* owner) {
     return array;
 }
 
-// The JavaScript value of `v`, a cursor into the owned value `owner`.
 napi_value toJs(napi_env env, const eco_value* v, eco_owned_value* owner) {
     napi_value out = nullptr;
     eco_value c;
@@ -489,34 +529,67 @@ napi_value toJs(napi_env env, const eco_value* v, eco_owned_value* owner) {
 // JavaScript values to builder calls (main thread)
 // ---------------------------------------------------------------------------
 //
-// The rules of plans/native-port-values.md, "Host-value conversion rules", which match the JS backend's port
-// decoders for Elm's types: the same values are accepted and the same refusal text is given.
+// What JavaScript gives is converted by the type that is expected:
+//
+// - an Int is a number without a fraction in the range of 64 bits, and a Float is any finite number;
+// - `()` is `null`;
+// - a Maybe is `null` or `undefined` for `Nothing`, and otherwise the payload of the `Just`, so `Just Nothing` cannot
+//   be given;
+// - a List or an Array is an array, and a tuple is an array of at least its length, whose further elements are ignored;
+// - a record is an object with every field, whose other properties are ignored. A field that is `undefined` is missing;
+// - a `Json.Value` is any value, taken as `JSON.stringify` sees it;
+// - Bytes are a `Uint8Array`, an `ArrayBuffer` or a `DataView`;
+// - a Char is a string of one code point (the second half of a surrogate pair is not checked), a Set is a `Set` or an
+//   array, and a Dict is a `Map`;
+// - a value of another custom type and a Dynamic have the forms `toJs` gives them. A value is refused if its
+//   constructor is one that `eco_begin_ctor` cannot begin because the program does not store it.
+//
+// For the types Elm allows in ports, the rules and the refusal texts follow those of the decoders Elm uses for ports in
+// JavaScript. They are not the same throughout. For example, those decoders accept NaN and the infinities as a Float
+// and a `String` object as a String, and do not take `undefined` as `Nothing`.
 
+/// One conversion of a JavaScript value into builder calls.
+///
+/// It holds the environment and the builder it is given and owns neither. Both must stay valid while it is used, and it
+/// is used on the main thread. A refusal is worded for the person who wrote the JavaScript: it shows the value, what
+/// was expected and, for most parts of a larger value, where the part is.
 class FromJs {
 public:
+    /// Creates a conversion that adds its parts to `b`, which must not be null.
     FromJs(napi_env env, eco_builder* b) : env_(env), b_(b) {}
 
-    // Builds the value of type `t` from `v`. False with `problem()` set on a refusal, or with a JavaScript exception
-    // pending (`threw()`) when a conversion threw.
+    /// Puts `v` into the builder as a value of type `t`, and returns whether it could. `flagsRoot` says that `v` is the
+    /// whole of a program's flags, for which `()` accepts any value.
+    ///
+    /// On false the builder may hold a part of the value and is of no further use. Either `problem` gives the reason,
+    /// or `threw` is true and a JavaScript exception is pending. Call it once.
     bool build(eco_type t, napi_value v, bool flagsRoot) { return go(t, v, flagsRoot); }
+    /// Returns why the value was refused, or an empty text if it was not. The reference is valid while this object
+    /// lives.
     const std::string& problem() const { return problem_; }
+    /// Returns whether the conversion ended because a call of `Array.from`, or of `JSON.stringify` to convert a
+    /// `Json.Value`, failed. The JavaScript exception is then still pending.
     bool threw() const { return threw_; }
 
 private:
+    /// Returns the JavaScript type of `v`, or `napi_undefined` if it cannot be found out.
     napi_valuetype typeOf(napi_value v) {
         napi_valuetype t = napi_undefined;
         napi_typeof(env_, v, &t);
         return t;
     }
+    /// Returns whether `v` is `null` or `undefined`.
     bool isNullish(napi_value v) {
         const napi_valuetype t = typeOf(v);
         return t == napi_null || t == napi_undefined;
     }
+    /// Returns whether `v` is an array.
     bool isArray(napi_value v) {
         bool is = false;
         napi_is_array(env_, v, &is);
         return is;
     }
+    /// Returns whether `v` is an object that is an instance of the global constructor named `ctorName`.
     bool isInstance(napi_value v, const char* ctorName) {
         napi_value global, ctor;
         bool is = false;
@@ -526,17 +599,22 @@ private:
         napi_instanceof(env_, v, ctor, &is);
         return is;
     }
+    /// Returns the length of the array `arr`, or 0 if it is not one.
     uint32_t length(napi_value arr) {
         uint32_t n = 0;
         napi_get_array_length(env_, arr, &n);
         return n;
     }
+    /// Returns element `i` of the array `arr`, which is `undefined` past the end, or null on failure. If reading it
+    /// throws, the JavaScript exception is left pending.
     napi_value at(napi_value arr, uint32_t i) {
         napi_value out = nullptr;
         napi_get_element(env_, arr, i, &out);
         return out;
     }
-    // The property `name` of `obj`, or null when it is missing (or `undefined`, which JSON drops).
+    /// Returns the property `name` of `obj`. Returns null if `obj` is not an object or is an array, or if the property
+    /// is missing or `undefined`. Also returns null if looking for the property or reading it throws, and leaves the
+    /// JavaScript exception pending.
     napi_value member(napi_value obj, const char* name) {
         if (typeOf(obj) != napi_object || isArray(obj)) return nullptr;
         bool has = false;
@@ -545,6 +623,7 @@ private:
         napi_get_named_property(env_, obj, name, &out);
         return typeOf(out) == napi_undefined ? nullptr : out;
     }
+    /// Returns the UTF-16 code units of the JavaScript string `s`.
     std::u16string units(napi_value s) {
         size_t n = 0;
         napi_get_value_string_utf16(env_, s, nullptr, 0, &n);
@@ -553,6 +632,7 @@ private:
         out.resize(n);
         return out;
     }
+    /// Returns the JavaScript string `s` as UTF-8.
     std::string utf8(napi_value s) {
         size_t n = 0;
         napi_get_value_string_utf8(env_, s, nullptr, 0, &n);
@@ -561,7 +641,8 @@ private:
         out.resize(n);
         return out;
     }
-    // `Array.from(v)`, for a Map's entries and a Set's elements.
+    /// Returns `Array.from(v)`: the entries of a `Map` or the elements of a `Set`. If the call fails, sets `threw_` and
+    /// returns null.
     napi_value arrayFrom(napi_value v) {
         napi_value global, arrayCtor, from, out = nullptr;
         napi_get_global(env_, &global);
@@ -570,7 +651,8 @@ private:
         if (napi_call_function(env_, arrayCtor, from, 1, &v, &out) != napi_ok) threw_ = true;
         return out;
     }
-    // `v` as `JSON.stringify(v, null, 4)` renders it, as the JS backend shows a value it refuses.
+    /// Returns `v` as `JSON.stringify(v, null, 4)` renders it, or `undefined` if that call fails or gives no text.
+    /// If it fails, the pending JavaScript exception is cleared, even one that was pending before.
     std::string shown(napi_value v) {
         napi_value global, json, stringify, out = nullptr, nul, four;
         napi_get_global(env_, &global);
@@ -587,6 +669,8 @@ private:
         return typeOf(out) == napi_string ? utf8(out) : std::string("undefined");
     }
 
+    /// Sets `problem_` to say that `v` was refused where `expecting` was expected, with the steps in `path_` if there
+    /// are any. Always returns false. The text shown for `v` is cut after 500 bytes.
     bool fail(napi_value v, const std::string& expecting) {
         std::string text = shown(v);
         if (text.size() > 500) text = text.substr(0, 500) + "...";
@@ -602,15 +686,19 @@ private:
                    "\n\n" + indented + "\n\nExpecting " + expecting;
         return false;
     }
+    /// Returns whether `rc`, the result of a builder call made for `v`, is success. If not, refuses `v` with the
+    /// builder's own reason.
     bool ok(int rc, napi_value v) {
         if (rc == ECO_BUILD_OK) return true;
         return fail(v, std::string("a value the program can take: ") + eco_builder_error(b_));
     }
 
-    // A JSON value, as `JSON.stringify` sees it (`toJSON` applied, `undefined` and functions skipped in objects and
-    // null in arrays, non-finite numbers null, a BigInt thrown): the text `JSON.stringify` makes, parsed here into
-    // builder calls, which for a large or shared tree costs far less than N-API calls per node. A value that
-    // stringifies to nothing (`undefined`, a function) is null.
+    /// Puts `v` as a `Json.Value`, as `JSON.stringify` sees it. So `toJSON` methods are applied, a property that is
+    /// `undefined` or a function is left out, and a number that is not finite is null. A value for which
+    /// `JSON.stringify` gives no text, such as `undefined`, is null. Returns false as `build` does, with `threw_` set
+    /// if `JSON.stringify` threw, as it does for a BigInt.
+    ///
+    /// It has `JSON.stringify` make the text and reads that, to save Node-API calls for each node of the tree.
     bool json(napi_value v) {
         napi_value global, jsonObj, stringify, text = nullptr;
         napi_get_global(env_, &global);
@@ -627,16 +715,22 @@ private:
         return true;
     }
 
-    // Builder calls from JSON text `JSON.stringify` made, so well formed: no error recovery beyond stopping.
+    /// A reader of JSON text that makes a builder call for each part of it.
+    ///
+    /// The text must be well formed, as the text `JSON.stringify` makes is. Malformed text is not detected and may be
+    /// read past its end. The text and the builder belong to the caller and must stay valid while the reader is used.
     struct JsonTextParser {
-        const char16_t* p;
-        const char16_t* end;
-        eco_builder* b;
-        int rc = ECO_BUILD_OK;
+        const char16_t* p;    ///< The next unit to read.
+        const char16_t* end;  ///< The end of the text.
+        eco_builder* b;       ///< Must not be null.
+        int rc = ECO_BUILD_OK;  ///< The result of the last builder call.
+        /// Records `r`, the result of a builder call, in `rc`, and returns whether it is success.
         bool call(int r) {
             rc = r;
             return r == ECO_BUILD_OK;
         }
+        /// Reads the string literal whose opening quote is at `p`, moves `p` past its closing quote, and returns its
+        /// text with the escapes replaced.
         std::u16string str() {
             std::u16string out;
             ++p;  // "
@@ -667,6 +761,8 @@ private:
             ++p;  // "
             return out;
         }
+        /// Reads the value that starts at `p`, puts it into the builder and moves `p` past it. Stops at the first
+        /// builder call that fails and returns false, with the code in `rc`.
         bool value() {
             switch (*p) {
                 case u'n': p += 4; return call(eco_json_null(b));
@@ -705,7 +801,7 @@ private:
                     }
                 }
                 default: {
-                    // A number: an integer literal that fits an Int is one, as the Json kernel's lexer reads it.
+                    // A number. An integer literal that fits an Int is put as an Int, and any other as a Float.
                     char buf[64];
                     size_t n = 0;
                     bool integral = true;
@@ -720,8 +816,9 @@ private:
                         const auto r = std::from_chars(buf, buf + n, i);
                         if (r.ec == std::errc() && r.ptr == buf + n) return call(eco_json_int(b, i));
                     }
-                    // strtod, not std::from_chars: the libc++ in Xcode 16 and in the static musl build has no
-                    // floating-point from_chars. The JSON lexer (JsonLex.hpp) reads numbers the same way.
+                    // Not `std::from_chars`, whose floating-point form is missing from some of the C++ libraries
+                    // Eco is built with (libc++ in Xcode 16 and in the static musl build). `strtod` expects the
+                    // decimal point of the current C locale, which must be `.` here.
                     buf[n] = '\0';
                     const double d = std::strtod(buf, nullptr);
                     return call(eco_json_float(b, d));
@@ -730,7 +827,10 @@ private:
         }
     };
 
-    // The bytes of a `Uint8Array`, `ArrayBuffer` or `DataView`; false for anything else.
+    /// Sets `data` and `len` to the bytes that `v`, a `Uint8Array`, an `ArrayBuffer` or a `DataView`, refers to.
+    /// Returns false, leaving both as they were, for anything else. `data` may be set to null if there are no bytes.
+    ///
+    /// The memory is JavaScript's own, so the bytes must be used before any JavaScript runs again.
     bool bytesOf(napi_value v, const uint8_t** data, size_t* len) {
         bool is = false;
         napi_is_typedarray(env_, v, &is);
@@ -764,6 +864,7 @@ private:
         return false;
     }
 
+    /// Puts each element of the array `arr` as a value of type `elem`. Returns false as `build` does.
     bool elements(eco_type elem, napi_value arr) {
         const uint32_t n = length(arr);
         for (uint32_t i = 0; i < n; ++i) {
@@ -774,6 +875,8 @@ private:
         return true;
     }
 
+    /// Does what `build` describes for `v`, which may be a part of the whole value. On false `path_` is left as it was
+    /// when the failure was found.
     bool go(eco_type t, napi_value v, bool flagsRoot = false) {
         const napi_valuetype vt = typeOf(v);
         switch (eco_type_kind(t)) {
@@ -927,15 +1030,24 @@ private:
     }
 
     napi_env env_;
-    eco_builder* b_;
+    eco_builder* b_;  ///< Not owned, and never null.
+    /// The steps from the whole value towards the part being converted, for the text of a refusal. A step is `.name`
+    /// for a record field, `.a[i]` for a constructor's argument, and `[i]` for an element of an array or a tuple or an
+    /// entry of a Set or a Dict. The step into the value of a Dynamic is not recorded, nor whether a part of a Dict's
+    /// entry is the key or the value.
     std::vector<std::string> path_;
     std::string problem_;
     bool threw_ = false;
 };
 
-// Builds the value of type `t` from the JavaScript value `v` as an owned value. On a refusal, throws a JavaScript
-// `Error` whose message is `head` and the problem, and returns null; a conversion that threw leaves its exception
-// pending.
+/// Returns the JavaScript value `v` as an owned value of type `t`, with a reference for the caller to drop. `flagsRoot`
+/// says that `v` is the whole of a program's flags.
+///
+/// Returns null, with a JavaScript exception pending, on failure. For a value that is refused it is an `Error` whose
+/// message is `head` followed by the reason. If `FromJs::threw` is true it is the exception thrown.
+///
+/// An exception may also be pending when a value is returned: an array element of a Maybe type is taken as `Nothing` if
+/// reading it throws.
 eco_owned_value* buildFromJs(napi_env env, eco_type t, napi_value v, bool flagsRoot, const std::string& head) {
     eco_builder* b = eco_builder_new(t);
     FromJs from(env, b);
@@ -953,25 +1065,29 @@ eco_owned_value* buildFromJs(napi_env env, eco_type t, napi_value v, bool flagsR
 // Outgoing subscriptions: one TSFN per call to subscribe
 // ---------------------------------------------------------------------------
 
-/**
- * One JavaScript function subscribed to one outgoing port. Its address is the `user` pointer given to
- * `eco_port_subscribe_value`, so it is never freed: see `portUnsubscribe`.
- */
+/// One subscription of a JavaScript function to an outgoing port.
+///
+/// Its address is the `user` pointer given to `eco_port_subscribe_value`. Once it has been given there it is never
+/// freed, and nor is its TSFN released here, because the eco thread may still be using them after an unsubscribe.
 struct SubEntry {
-    eco_port* port = nullptr;
-    napi_threadsafe_function tsfn = nullptr;  // Calls the subscriber on the main thread; never released.
-    napi_ref fnRef = nullptr;                 // The subscriber, held to find this entry on unsubscribe.
+    eco_port* port = nullptr;  ///< The port's handle, valid for the rest of the process. Set before the entry is used.
+    napi_threadsafe_function tsfn = nullptr;  ///< Calls the subscriber on the main thread. Null until it is created.
+    napi_ref fnRef = nullptr;  ///< The subscriber, by which an unsubscribe finds the entry. Deleted then.
 };
 
-// Returns the subscriptions not yet unsubscribed, in the order they were made. Used on the main thread only.
+/// Returns the subscriptions not yet unsubscribed, in the order they were made. The reference is to the process's one
+/// such vector, valid until the process exits, and must be used on the main thread only.
 std::vector<SubEntry*>& subEntries() {
     static std::vector<SubEntry*> v;
     return v;
 }
 
-// Converts the owned value `data` (a payload `nodeSink` kept) to JavaScript, calls the subscriber `jsCb` with it
-// and drops the value, on the main thread. If `env` or `jsCb` is null, as when the TSFN is being torn down, the
-// subscriber is not called.
+/// Calls the subscriber `jsCb` with the payload `data`, converted to JavaScript, and drops the reference on `data`, an
+/// `eco_owned_value` that `nodeSink` queued. It is the function a subscription's TSFN runs on the main thread.
+///
+/// If `env` or `jsCb` is null, as Node-API allows for a TSFN that is being torn down, or if the payload cannot be
+/// converted, the subscriber is not called. An exception that the subscriber throws is not handled here, and is left
+/// pending.
 void callJsTrampoline(napi_env env, napi_value jsCb, void* /*ctx*/, void* data) {
     DeliveryDone done{env};
     auto* owned = static_cast<eco_owned_value*>(data);
@@ -988,10 +1104,12 @@ void callJsTrampoline(napi_env env, napi_value jsCb, void* /*ctx*/, void* data) 
     eco_value_unref(owned);
 }
 
-// Keeps the payload (an owned copy, since the cursor is valid only during the call) and queues it on the TSFN of
-// the `SubEntry` that `user` points to, for `callJsTrampoline` to deliver. This is the `eco_value_callback` every
-// subscription is made with. The TSFN's queue is unbounded, so the call does not wait. The payload is dropped if
-// `user` or its TSFN is null, if it cannot be kept, or if the TSFN refuses it.
+/// Queues an owned copy of `payload` for the subscriber of the `SubEntry` at `user`. It is the `eco_value_callback` of
+/// every subscription, so it is called on the eco thread, and on the main thread for payloads kept before a port's
+/// first subscriber.
+///
+/// It does not wait for the subscriber, nor for room in the queue, which is unbounded. The payload is dropped without a
+/// message if `user` or its TSFN is null, if the payload cannot be kept, or if the TSFN refuses it.
 void nodeSink(const eco_value* payload, void* user) {
     auto* entry = static_cast<SubEntry*>(user);
     if (entry == nullptr || entry->tsfn == nullptr) return;
@@ -1000,19 +1118,21 @@ void nodeSink(const eco_value* payload, void* user) {
     if (!queueDelivery(entry->tsfn, owned)) eco_value_unref(owned);
 }
 
-// Settles `g_keepalive` with `settleKeepalive`; the call queued by `ecoActivity`.
-//
-// It reads the state when it runs, not when it was queued, so after a burst of reports the TSFN matches the
-// latest. It does nothing when `env` is null, as when the TSFN is being torn down.
+/// Settles the keepalive as `settleKeepalive` does. It is the function `g_keepalive` runs on the main thread, once for
+/// each report `ecoActivity` queues.
+///
+/// It goes by the state when it runs, not when it was queued. `env` may be null, as when the TSFN is being torn down,
+/// and nothing is done then.
 void keepaliveTrampoline(napi_env env, napi_value /*jsCb*/, void* /*ctx*/,
                          void* /*data*/) {
     settleKeepalive(env);
 }
 
-// Records `busy` in `g_ecoBusy` and queues a call to `keepaliveTrampoline`; the idle hook `elmInit` installs.
-//
-// It runs on the eco thread, possibly with the scheduler's lock held, as `eco_set_idle_hook` describes. It does
-// not call into the scheduler, and the queue is unbounded, so it does not wait.
+/// Records in `g_ecoBusy` whether the program is busy, and has the main thread settle the keepalive. It is the idle
+/// hook that `elmInit` installs.
+///
+/// It runs on the eco thread, possibly with the scheduler's lock held, as `eco_set_idle_hook` describes. So it makes no
+/// call into the scheduler, and does not wait: the TSFN's queue is unbounded.
 void ecoActivity(int busy, void* /*user*/) {
     g_ecoBusy.store(busy != 0);
     if (g_keepalive != nullptr)
@@ -1024,13 +1144,16 @@ void ecoActivity(int busy, void* /*user*/) {
 // ports.<name>.subscribe / unsubscribe / send
 // ---------------------------------------------------------------------------
 //
-// Each port function's data pointer is the port's `eco_port` handle.
+// `portSubscribe`, `portUnsubscribe` and `portSend` are called by JavaScript, on the main thread. Each has the
+// `eco_port` handle of its port as its data pointer, and returns `undefined` if it does not throw. Most failures of a
+// Node-API call in them are thrown as an `Error`.
 
-// Implements `ports.<name>.subscribe(fn)`: subscribes the JavaScript function `fn` to the outgoing port that is the
-// function's data, so that it is called on the main thread with each payload, converted to JavaScript.
-//
-// Throws a `TypeError` if `fn` is not a function. The subscription does not keep Node's event loop alive.
-// Subscribing the same function twice subscribes it twice.
+/// Implements `ports.<name>.subscribe(fn)`: has `fn` called on the main thread with the payloads the program sends on
+/// the port, converted to JavaScript, except those that `nodeSink` or `callJsTrampoline` drops. The first subscriber
+/// of a port also gets the payloads that were kept for it, as `eco_port_subscribe_value` describes.
+///
+/// Throws a `TypeError` if `fn` is not a function. A function subscribed twice is called twice. The subscription does
+/// not itself keep Node's event loop running.
 napi_value portSubscribe(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1] = {nullptr};
@@ -1045,7 +1168,7 @@ napi_value portSubscribe(napi_env env, napi_callback_info info) {
         return nullptr;
     }
 
-    // Owned here until every N-API call has succeeded, so a failure leaks neither the entry nor its TSFN.
+    // Owned here until every Node-API call has succeeded, so a failure leaks neither the entry nor its TSFN.
     auto entry = std::make_unique<SubEntry>();
     entry->port = port;
 
@@ -1057,7 +1180,7 @@ napi_value portSubscribe(napi_env env, napi_callback_info info) {
     napi_status st = napi_unref_threadsafe_function(env, entry->tsfn);
     if (st == napi_ok) st = napi_create_reference(env, argv[0], 1, &entry->fnRef);
     if (st != napi_ok) {
-        // No other thread has the TSFN yet, so it can be released here.
+        // The eco thread does not have the TSFN yet, so it can be released.
         throwLastNapiError(env);
         napi_release_threadsafe_function(entry->tsfn, napi_tsfn_release);
         return nullptr;
@@ -1066,16 +1189,16 @@ napi_value portSubscribe(napi_env env, napi_callback_info info) {
     SubEntry* subscribed = entry.release();
     subEntries().push_back(subscribed);
     eco_port_subscribe_value(port, nodeSink, subscribed, nullptr);
-    // A first subscriber is handed the payloads kept before it, queued here; the loop holds until they are
-    // delivered.
+    // Payloads kept for a first subscriber were queued by the call above, and must hold the loop until delivered.
     settleKeepalive(env);
     return nullptr;
 }
 
-// Implements `ports.<name>.unsubscribe(fn)`: removes the earliest subscription of `fn` to the port that is the
-// function's data, or does nothing if there is none.
-//
-// `fn` may still be called afterwards, once for each payload already queued on its TSFN, which is kept.
+/// Implements `ports.<name>.unsubscribe(fn)`: removes the earliest subscription of `fn` to the port, or does nothing if
+/// there is none.
+///
+/// `fn` may still be called afterwards, with payloads that were already queued for it or that the program was sending
+/// at the time.
 napi_value portUnsubscribe(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1] = {nullptr};
@@ -1095,22 +1218,26 @@ napi_value portUnsubscribe(napi_env env, napi_callback_info info) {
         eco_port_unsubscribe_value(port, nodeSink, entry);
         napi_delete_reference(env, entry->fnRef);
         entries.erase(it);
-        // The entry and its TSFN are leaked: a delivery in progress may still be using the entry, and N-API
-        // forbids releasing a TSFN while another thread may call it. The TSFN is unreferenced, so it does not hold
-        // the loop.
+        // The entry and its TSFN are leaked on purpose. A delivery in progress on the eco thread may still use both,
+        // and the TSFN must not be released while another thread may call it. It is unreferenced, so it does not
+        // hold the loop.
         return nullptr;
     }
     return nullptr;
 }
 
-// Implements `ports.<name>.send(value)`: converts `value` to the incoming port's payload type and sends it. A port
-// whose payload type is `Bytes` takes a `Uint8Array`, an `ArrayBuffer` or a `DataView`, as on the JS backend, and
-// the bytes are copied once and lent to the port.
-//
-// Throws an `Error` with the JS backend's message when the value is not of the port's payload type, and when the
-// send is refused; an exception thrown while converting (a `toJSON`, a BigInt in a `Json.Value`) propagates. On
-// success, unless `app.stop()` has been called, it references `g_keepalive` before returning, so that Node's event
-// loop is held until the program next reports itself idle.
+/// Implements `ports.<name>.send(value)`: converts `value` to the port's payload type and queues it for the program. A
+/// port whose payload type is `Bytes` takes a `Uint8Array`, an `ArrayBuffer` or a `DataView`, and gets a copy of the
+/// bytes.
+///
+/// Throws an `Error` that names the port and gives the reason if `value` does not fit the payload type, or a
+/// `TypeError` if the port is a `Bytes` port. Throws an `Error` if the program has stopped, or if the copy of the bytes
+/// cannot be allocated. An exception that a `toJSON` method throws while a `Json.Value` is converted propagates. One
+/// that a property getter throws may be lost, and the value refused with an `Error` instead. It may also be thrown
+/// although the value has been sent, in the case `buildFromJs` describes.
+///
+/// After a successful send Node's event loop is held at least until the keepalive is next settled, unless `app.stop()`
+/// has been called.
 napi_value portSend(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1] = {nullptr};
@@ -1135,7 +1262,7 @@ napi_value portSend(napi_env env, napi_callback_info info) {
             void* p = nullptr;
             napi_value buffer;
             NAPI_CALL(env, napi_get_typedarray_info(env, value, &type, &count, &p, &buffer, &offset));
-            // Only a Uint8Array, as on the JS backend.
+            // A typed array of another element type is refused.
             if (type == napi_uint8_array) {
                 bytes = p;
                 length = count;
@@ -1166,8 +1293,8 @@ napi_value portSend(napi_env env, napi_callback_info info) {
             napi_throw_type_error(env, nullptr, "eco: a Bytes port's send expects a Uint8Array, ArrayBuffer or DataView");
             return nullptr;
         }
-        // The eco thread copies the bytes later, by when JavaScript may have changed or dropped the buffer, so the
-        // port gets a copy of its own.
+        // The eco thread reads the bytes later, perhaps in place for as long as the program holds the value, and
+        // JavaScript may change or drop its buffer meanwhile. So the port is lent a copy.
         uint8_t* copy = nullptr;
         if (length > 0) {
             copy = static_cast<uint8_t*>(std::malloc(length));
@@ -1193,29 +1320,27 @@ napi_value portSend(napi_env env, napi_callback_info info) {
         napi_throw_error(env, nullptr, msg.c_str());
         return nullptr;
     }
-    // Referenced here, not left to the idle hook, so that the loop is held before the eco thread has seen the
-    // value and reported itself busy.
+    // Not left to the idle hook, so that the loop is held before the eco thread has seen the value.
     if (g_keepalive != nullptr && !g_stopped) napi_ref_threadsafe_function(env, g_keepalive);
     return nullptr;
 }
 
-/**
- * One `app.stop()` in progress: the async work that waits for the eco thread off the main thread, the
- * deferred of the Promise it settles, and the program's exit code once it has finished.
- */
+/// One `app.stop()` in progress: the wait for the eco thread and the Promise to settle after it. It is allocated by
+/// `appStop`, which also frees it if the work cannot be queued. Once the work is queued, `stopComplete` frees it.
 struct StopWork {
     napi_async_work work = nullptr;
     napi_deferred deferred = nullptr;
-    int exitCode = 0;
+    int exitCode = 0;  ///< Set by `stopExecute`.
 };
 
-// Waits for the eco thread to finish, with `eco_app_join`; runs on a libuv worker thread.
+/// Waits for the eco thread to finish and records the program's exit code in the `StopWork` at `data`. It runs on a
+/// worker thread of Node's, because the wait blocks.
 void stopExecute(napi_env /*env*/, void* data) {
     static_cast<StopWork*>(data)->exitCode = eco_app_join();
 }
 
-// Unreferences `g_keepalive`, resolves the stop's Promise with the exit code and frees the work; runs on the
-// main thread once `stopExecute` has returned.
+/// Unreferences `g_keepalive`, resolves the Promise of the `StopWork` at `data` with the exit code, and frees the
+/// `StopWork`. It runs on the main thread after `stopExecute`.
 void stopComplete(napi_env env, napi_status /*status*/, void* data) {
     auto* sw = static_cast<StopWork*>(data);
     if (g_keepalive != nullptr) napi_unref_threadsafe_function(env, g_keepalive);
@@ -1226,10 +1351,11 @@ void stopComplete(napi_env env, napi_status /*status*/, void* data) {
     delete sw;
 }
 
-// Implements `app.stop()`: asks the program to stop with `eco_app_stop` and returns a Promise that resolves to
-// the program's exit code once the eco thread has finished. The wait, `eco_app_join`, runs on a libuv worker
-// thread, so Node's main thread is not blocked. From this call on, nothing references `g_keepalive` again.
-// Calling it again returns another Promise that resolves the same way.
+/// Implements `app.stop()`: asks the program to stop, and returns a Promise that resolves to the program's exit code
+/// once the eco thread has finished. It does not wait, and nothing references `g_keepalive` after this call. A repeated
+/// call returns another Promise, which resolves to the same code.
+///
+/// If a Node-API call fails it throws an `Error`, but the program has been asked to stop all the same.
 napi_value appStop(napi_env env, napi_callback_info /*info*/) {
     g_stopped = true;
     eco_app_stop();
@@ -1247,7 +1373,7 @@ napi_value appStop(napi_env env, napi_callback_info /*info*/) {
         napi_delete_async_work(env, sw->work);
         return nullptr;
     }
-    sw.release();  // stopComplete frees it
+    sw.release();  // `stopComplete` frees it.
     return promise;
 }
 
@@ -1255,9 +1381,9 @@ napi_value appStop(napi_env env, napi_callback_info /*info*/) {
 // Elm.<RootModule>.init(opts)
 // ---------------------------------------------------------------------------
 
-// Returns a new `ports` object with one property per port the program has registered: an object with `send` for
-// an incoming port, or with `subscribe` and `unsubscribe` for an outgoing one. Returns null, with a JavaScript
-// exception pending, if an N-API call fails.
+/// Returns a new object with one property for each port the program has registered: an object with `send` for an
+/// incoming port, or with `subscribe` and `unsubscribe` for an outgoing one. Returns null, with a JavaScript exception
+/// pending, if a Node-API call fails.
 napi_value buildPortsObject(napi_env env) {
     napi_value ports;
     NAPI_CALL(env, napi_create_object(env, &ports));
@@ -1287,21 +1413,25 @@ napi_value buildPortsObject(napi_env env) {
     return ports;
 }
 
-// Whether `elmInit` tried to start the program and failed. `eco_app_start` cannot be retried, so a later call
-// fails at once.
+/// Whether `elmInit` tried to start the program and failed for a reason other than its flags. `eco_app_start` cannot
+/// then succeed, so later calls of `elmInit` fail at once. Used on the main thread only.
 bool g_startFailed = false;
 
-// Implements `Elm.<Root>.init(opts)`: starts the program with `opts.flags` as its flags and returns the app
-// object, `{ ports, stop }`.
-//
-// `opts.flags` is converted to the program's flags type (plans/native-port-values.md, "Flags"). Flags that are
-// not of that type throw an `Error` with the JS backend's message, and nothing is started, so init may be called
-// again (PORT_007); an exception thrown while converting propagates, also before anything starts. If `opts` is
-// null, a function or a primitive, or `opts.flags` is `undefined`, the program is started with no flags. Throws
-// an `Error` if the program has already been started successfully by this function, or fails to start; since
-// `eco_app_start` cannot be retried, a later call after a failed start fails too, creating nothing. Before
-// starting it, creates `g_keepalive`, referenced, and installs `ecoActivity` as the idle hook, so that the loop
-// is held from the start until the program first reports itself idle; a failed start releases both.
+/// Implements `Elm.<Root>.init(opts)`: starts the program with `opts.flags` as its flags, and returns the app object,
+/// `{ ports, stop }`.
+///
+/// The program is started without flags if `opts` is not an object, or if `opts.flags` is missing or `undefined`.
+/// `opts` is not looked at if the program takes no flags from its host, or takes `()`.
+///
+/// Throws an `Error` if the flags do not fit the program's flags type, or are needed and were not given. An exception
+/// that a `toJSON` method throws while a `Json.Value` is converted propagates. In these cases nothing has been started,
+/// and `init` may be called again. Also throws an `Error` if an earlier call started the program, if this one fails to
+/// start it, or if an earlier one failed to.
+///
+/// Node's event loop is held from the start until the keepalive is first settled. If a Node-API call fails after the
+/// start, `init` throws and the program keeps running. One possible cause is a getter that threw while the flags were
+/// read. The program may then be started all the same, without flags if it was the getter of `opts.flags`, and `init`
+/// throws the getter's exception.
 napi_value elmInit(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -1318,8 +1448,7 @@ napi_value elmInit(napi_env env, napi_callback_info info) {
         return nullptr;
     }
 
-    // The flags, built from `opts.flags` by the program's flags type; none when it is absent or `undefined`, or
-    // when the program takes no host flags or `()`, which ignore what they are given.
+    // Stays null for no flags.
     eco_owned_value* flags = nullptr;
     const eco_type flagsType = eco_flags_type();
     if (argc >= 1 && flagsType != ECO_TYPE_NONE && eco_type_kind(flagsType) != ECO_UNIT) {
@@ -1333,8 +1462,7 @@ napi_value elmInit(napi_env env, napi_callback_info info) {
                 if (givenType != napi_undefined) {
                     flags = buildFromJs(env, flagsType, given, /*flagsRoot=*/true,
                                         "Problem with the flags given to your Elm program on initialization.\n\n");
-                    // Refused before anything started (PORT_007), so init may be called again, as on the JS
-                    // backend, whose message this is.
+                    // Nothing has been started, and `g_startFailed` stays unset, so `init` may be called again.
                     if (flags == nullptr) return nullptr;
                 }
             }
@@ -1355,16 +1483,15 @@ napi_value elmInit(napi_env env, napi_callback_info info) {
     }
 
     const int started = eco_app_start(0, nullptr, flags);
-    if (flags) eco_value_unref(flags);   // the runtime took its own reference
+    if (flags) eco_value_unref(flags);   // The runtime took a reference of its own.
     if (started != 0) {
-        // No eco thread exists to call the hook or the TSFN, so both can go here; otherwise the referenced
-        // keepalive would hold Node's event loop for good.
+        // This call left no eco thread that could call the hook or the TSFN, so both can go. The referenced
+        // keepalive would otherwise hold Node's event loop for good.
         eco_set_idle_hook(nullptr, nullptr);
         napi_release_threadsafe_function(g_keepalive, napi_tsfn_release);
         g_keepalive = nullptr;
         if (started == ECO_APP_ERR_BAD_FLAGS) {
-            // Refused before anything started (PORT_007), so init may be called again, as on the JS backend,
-            // whose message this is.
+            // Such a call does not count as a start, so `init` may be called again.
             napi_throw_error(env, nullptr, eco_last_error());
             return nullptr;
         }
@@ -1392,17 +1519,16 @@ napi_value elmInit(napi_env env, napi_callback_info info) {
 
 namespace {
 
-// Stops the program and waits for the eco thread to finish, if `elmInit` started it, then releases
-// `g_keepalive`; the cleanup hook registered for Node's environment.
-//
-// The program is stopped here so that the eco thread is not still running when the process's static
-// destructors run.
+/// Stops the program and waits for the eco thread to finish, if `elmInit` started it, and releases `g_keepalive`. It is
+/// the cleanup hook for Node's environment, and blocks until the program has finished.
+///
+/// Stopping here means that the eco thread is not still running when the process's static destructors run.
 void ecoEnvCleanup(void* /*arg*/) {
     if (g_inited) {
         eco_app_stop();
         eco_app_join();
     }
-    // When the program was started, the eco thread has finished, so no `ecoActivity` call races this release.
+    // No eco thread is running now, so no `ecoActivity` call races this release.
     if (g_keepalive != nullptr) {
         napi_release_threadsafe_function(g_keepalive, napi_tsfn_release);
         g_keepalive = nullptr;
@@ -1411,9 +1537,10 @@ void ecoEnvCleanup(void* /*arg*/) {
 
 }  // namespace
 
-// Returns the addon's exports, `{ Elm: { <Root>: { init } } }`, where `<Root>` is `rootModuleName()`, and
-// registers `ecoEnvCleanup` to run when Node's environment is torn down. Node calls this when the addon is
-// loaded. Returns null, with a JavaScript exception pending, if an N-API call fails.
+/// Returns the addon's exports, `{ Elm: { <Root>: { init } } }`, where `<Root>` is `rootModuleName()`, and registers
+/// `ecoEnvCleanup` to run when Node's environment is torn down. Node calls it when it loads the addon.
+///
+/// Returns null, with a JavaScript exception pending, if a Node-API call fails.
 extern "C" napi_value napi_register_module_v1(napi_env env,
                                               napi_value /*exports*/) {
     napi_add_env_cleanup_hook(env, ecoEnvCleanup, nullptr);

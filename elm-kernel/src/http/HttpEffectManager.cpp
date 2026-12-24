@@ -1,32 +1,48 @@
 //===- HttpEffectManager.cpp - Http effect manager implementation ----------===//
 //
-// The stock elm/http package declares an effect manager, `Http`, and implements
-// it in Elm. A native program cannot run that Elm code, so this file supplies
-// the same manager as five closures (`init`, `onEffects`, `onSelfMsg`, `cmdMap`
-// and `subMap`) and registers them with `PlatformRuntime` under the name
-// `"Http"`.
+// elm/http's commands, which send a request or cancel one, and its
+// subscriptions, which report a request's progress, are carried out by an
+// effect manager named `Http`. A request made as a Task, with `Http.task` or
+// `Http.riskyTask`, does not pass through it. The package writes that manager
+// in Elm, but the native platform runs only the managers registered with
+// `PlatformRuntime`. This file is the C++ manager that is registered there
+// under the same name.
 //
-// The manager rests on the stock package's value shapes, which this file reads
-// directly. A command (`MyCmd msg`) is `Cancel tracker`, constructor 0, or
-// `Request r`, constructor 1, where `r` is the Request record. A subscription
-// (`MySub msg`) is `MySub tracker toMsg`, constructor 0. A *tracker* is the
-// String a request is named by for `Http.track` and `Http.cancel`. The
-// manager's State is the current subscription list.
+// The manager is five closures: `init`, `onEffects`, `onSelfMsg`, `cmdMap` and
+// `subMap`. `PlatformRuntime::ManagerInfo` says what each is given and returns.
+// The function a closure runs is its *evaluator*. It takes an array `args` of
+// the closure's captured values followed by the arguments of the call. Each is
+// an `HPointer` word, except where a comment gives it a kind, in which case it
+// may be a raw Int, Float or Char.
 //
-// What happens to a request belongs to `http/HttpExports`. Here, `onEffects`
-// asks it for the Task of each `Request` and spawns that Task, and passes each
-// `Cancel` to it, which withdraws the latest request issued with that tracker,
-// if still in flight. A withdrawn request's result is discarded instead of delivered (*drop-delivery*).
-// Progress comes back as a self-message `(tracker, progress)`, which
-// `onSelfMsg` hands to the subscriptions with a matching tracker.
+// The commands and subscriptions are values of elm/http's own types, whose
+// constructors and fields this file reads by number. Nothing checks the
+// numbers against `Http.elm`:
 //
-// `cmdMap` and `subMap` do what the stock Elm code does for `Cmd.map` and
-// `Sub.map`: a Request's `expect` is wrapped so the response reaches the app
-// through the tagger, and a subscription's `toMsg` is composed with it.
+//   type MyCmd msg = Cancel String      -- constructor 0
+//                  | Request { ... }    -- constructor 1
+//   type MySub msg = MySub String (Progress -> msg)   -- constructor 0
 //
-// All of this runs on the eco thread, the thread that runs the Elm scheduler.
-// Every evaluator allocates or runs Elm code, either of which may collect, so
-// any heap value held across such a call is rooted.
+// `HttpRequestLayout.hpp` gives the slots of the Request record. The String in
+// `Cancel` and `MySub` is a *tracker*, the name a program gives a request so
+// that `Http.track` and `Http.cancel` can refer to it.
+//
+// `HttpExports.cpp` makes the requests and knows which are in flight. The
+// manager asks it for the Task of each `Request` and spawns that Task, and
+// passes each `Cancel` on to it. Progress comes back from it as a message to
+// the manager itself, the pair `(tracker, progress)`, which `onSelfMsg` hands
+// to the subscriptions with that tracker. The manager's own state is therefore
+// only the current list of subscriptions.
+//
+// `Cmd.map` and `Sub.map` reach the manager through `cmdMap` and `subMap`,
+// which put the function inside a `Request` or a subscription, where it is
+// applied to the message once there is one. A `Cancel` produces no message and
+// is left as it is. Without the two closures, `PlatformRuntime` would apply
+// the function to the command or subscription itself.
+//
+// All of this runs on the eco thread, the one thread that runs Elm code.
+// Allocating on the Elm heap and running Elm code may both collect, so a heap
+// value needed after either must be rooted.
 //
 //===----------------------------------------------------------------------===//
 
@@ -50,19 +66,21 @@ using namespace Elm::Platform;
 namespace Export = Elm::Kernel::Export;
 using namespace Elm::Kernel::HttpRequestLayout;
 
-/// Defined and documented in `HttpExports.cpp`.
+// Two entry points of `HttpExports.cpp`, whose contracts are at their
+// definitions. No header declares them, and with C linkage nothing checks these
+// signatures against the definitions, so the two must be kept the same by hand.
+
 extern "C" void Eco_Http_cancelTracker(uint64_t trackerEnc);
-/// Defined and documented in `HttpExports.cpp`.
 extern "C" uint64_t Eco_Http_toTaskForSpawn(uint64_t routerEnc, uint64_t resultToTaskEnc,
                                             uint64_t requestEnc, uint64_t trackerEnc);
 
 namespace {
 
-/// Returns the Elm String `hp` as UTF-8, or "" when `hp` is an embedded
-/// constant (such as the empty String) or does not resolve to an object.
+/// Returns the text of the Elm String `hp` in UTF-8. The result is empty for an
+/// embedded constant, which is how the empty String is held. Does not allocate
+/// on the Elm heap.
 static std::string trackerToStd(HPointer hp) {
-    // Checked before `resolve`, which asserts on a constant in validating
-    // builds.
+    // `resolveFast` must not be given a constant.
     if (hp.ptr_ind != 0) return "";
     void* ptr = Allocator::resolveFast(hp);
     return Elm::StringOps::toStdString(ptr);
@@ -72,8 +90,8 @@ static std::string trackerToStd(HPointer hp) {
 // Effect Manager Closures
 // ============================================================================
 
-/// Returns `Task.succeed []`: the manager's initial State, an empty
-/// subscription list. Takes no arguments.
+/// Returns `Task.succeed []`, whose value is the manager's initial state, an
+/// empty list of subscriptions. The evaluator of `init`; it has no arguments.
 static void* httpInitEvaluator(void* args[]) {
     (void)args;
     HPointer nilState = listNil();
@@ -81,14 +99,14 @@ static void* httpInitEvaluator(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
-/// Sends `args[1]` to the app through router `args[0]`, and returns
-/// `Task.succeed ()`.
+/// Sends the message `args[1]` to the program through the router `args[0]`, and
+/// returns `Task.succeed ()`. The evaluator of the closures that
+/// `makeSuccessHandler` makes.
 ///
-/// This is the `resultToTask` a spawned request is built with, so `args[1]`
-/// is the result of the request's expect, which is already a message of the
-/// app's type: any `Cmd.map` tagger was applied to the expect by `cmdMap`. It
-/// arrives in the program's message kind (the closure's slot 1 has that kind,
-/// `makeSuccessHandler`), so a raw Int, Float or Char message is not boxed.
+/// `args[1]` has the program's message kind, so a message that is an Int, a
+/// Float or a Char is passed on raw. It needs no tagger applied, because
+/// `cmdMap` has already put any `Cmd.map` function into the command. The
+/// program's `update` runs during this call.
 static void* httpSuccessHandler(void* args[]) {
     uint64_t routerEnc = reinterpret_cast<uint64_t>(args[0]);
 
@@ -101,10 +119,12 @@ static void* httpSuccessHandler(void* args[]) {
         Scheduler::instance().taskSucceed(unit())));
 }
 
-/// Returns `Task.succeed (mapper value)`, where `mapper` is `args[0]` and
-/// `value` is `args[1]`, in `mapper`'s parameter kind (the closure's slot 1 has
-/// that kind). `cmdMap` uses it to map the result of a command that is a Task;
-/// the value and the mapped one each stay in their own kind.
+/// Returns `Task.succeed (mapper value)`, where `mapper` is the function
+/// `args[0]` and `value` is `args[1]`. The evaluator of the closure with which
+/// `cmdMap` maps a command that is a Task.
+///
+/// `value` has the kind of `mapper`'s parameter, and the Task's value has the
+/// kind `mapper` returns, so neither is boxed here.
 static void* httpMapHandler(void* args[]) {
     HPointer mapper = Export::decode(reinterpret_cast<uint64_t>(args[0]));
     const KSlot value = argSlot(args[1], nextParamKind(mapper));
@@ -115,8 +135,9 @@ static void* httpMapHandler(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
-/// Returns a new `httpSuccessHandler` closure over `router`, whose message
-/// slot has the program's message kind (PLAT_MSG_001). A GC point.
+/// Returns a new closure that sends the message it is applied to to the program
+/// through `router`, and returns `Task.succeed ()`. Its parameter has the
+/// program's message kind. A GC point, and the result is not rooted.
 static HPointer makeSuccessHandler(HPointer router) {
     Elm::StackRootGuard routerRoot(&router);
     HPointer successCl = allocClosure(httpSuccessHandler, 2);
@@ -126,32 +147,30 @@ static HPointer makeSuccessHandler(HPointer router) {
     return successCl;
 }
 
-/// Carries out the commands in `args[1]` and returns `Task.succeed subs`,
-/// making the subscription list `args[2]` the new State. `args[0]` is the
-/// router; the previous State, `args[3]`, is not read.
+/// Carries out the commands in the list `args[1]`, and returns a Task whose
+/// value, the subscription list `args[2]`, is the manager's new state. The
+/// evaluator of `onEffects`. `args[0]` is the router. The old state, `args[3]`,
+/// is not read. A GC point.
 ///
-/// A `Request` command's Task is built by `Eco_Http_toTaskForSpawn` and
-/// spawned, so the request starts when the scheduler runs it, not here. The
-/// commands are handled last first (PORT_005). Its
-/// result is sent to the app through the router. A `Cancel` command withdraws
-/// the latest request issued with its tracker, if still in flight. A command that is a Task rather than a
-/// `MyCmd` value is spawned with its result sent to the app. Any other command
-/// is ignored.
+/// The commands are handled last first. For a `Request`, the request's Task is
+/// spawned, so the request starts when the scheduler runs the new process and
+/// not during this call. Its result is sent to the program, unless the request
+/// is withdrawn first. A `Cancel` withdraws the latest request issued with its
+/// tracker, if that has not finished. A command that is itself a Task, which
+/// elm/http 2.0.0 never makes, is spawned with its result sent to the program.
+/// Any other command is ignored.
 ///
-/// `args[2]` is read after the loop, whose allocations may collect, so the
-/// caller must keep the `args` buffer rooted, as `eco_apply_closure` does.
+/// `args[2]` is read after the commands have been handled, which may collect,
+/// so the caller must keep the `args` array rooted for the whole call, as
+/// `eco_apply_closure` does.
 static void* httpOnEffectsEvaluator(void* args[]) {
     auto& sched = Scheduler::instance();
 
-    // The loop body allocates (allocClosure, Eco_Http_toTaskForSpawn,
-    // taskAndThen, rawSpawn), so `router` and the list position must be rooted
-    // across it. The cursor keeps its spine node rooted and resolves it again
-    // on each read and advance.
     HPointer router = Export::decode(reinterpret_cast<uint64_t>(args[0]));
     Elm::StackRootGuard outerRoots(&router);
-    // The commands are handled last first, as stock elm/http handles the list Elm 0.19.1 gives it, which holds
-    // a batch's commands in reverse (PORT_005): a `Cmd.batch [ request, cancel ]` cancels before the request
-    // exists. They are gathered into rooted slots first, which does not allocate.
+    // Elm 0.19.1 gives a manager the commands of a batch in reverse, and elm/http's own manager handles them in the
+    // order given. Going backwards here has the same effect: `Cmd.batch [ request, cancel ]` cancels before the
+    // request exists. The commands are gathered first, which does not allocate on the Elm heap.
     Elm::alloc::RootedSlots commands;
     {
         Elm::alloc::RootedListCursor cursor(
@@ -182,10 +201,10 @@ static void* httpOnEffectsEvaluator(void* args[]) {
                 HPointer successCl = makeSuccessHandler(router);
                 Elm::StackRootGuard clRoot(&successCl);
 
-                // The Request record's `tracker` is a `Maybe String`.
                 // `Nothing` is an embedded constant, and `Just` a Custom whose
-                // field 0 is the String. The word is read after the last
-                // allocation above, and the call reads it before it allocates.
+                // field 0 is the String. The word is not rooted: nothing
+                // allocates between here and the call, which reads the String
+                // before it allocates.
                 uint64_t trackerEnc = 0;
                 if (void* rp = Allocator::resolveFast(req)) {
                     HPointer mt = static_cast<Record*>(rp)->values[REQ_TRACKER].p;
@@ -201,8 +220,7 @@ static void* httpOnEffectsEvaluator(void* args[]) {
                 Elm::StackRootGuard taskRoot(&taskHP);
                 sched.rawSpawn(taskHP);
             } else if (header->tag == Tag_Custom && ctor == 0) {
-                // Cancel tracker. Neither reading the String nor the cancel
-                // allocates, so nothing more needs rooting.
+                // Cancel tracker. The call does not allocate on the Elm heap.
                 HPointer tracker = static_cast<Custom*>(cmdPtr)->values[0].p;
                 Eco_Http_cancelTracker(Export::encode(tracker));
             } else if (header->tag == Tag_Task) {
@@ -219,15 +237,15 @@ static void* httpOnEffectsEvaluator(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
-/// Delivers a progress report to the app and returns `Task.succeed state`,
-/// leaving the State unchanged. `args[0]` is the router, `args[1]` the
-/// self-message `(tracker, progress)` and `args[2]` the State, the
-/// subscription list.
+/// Delivers a progress report to the program, and returns a Task whose value is
+/// the unchanged state. The evaluator of `onSelfMsg`. `args[0]` is the router,
+/// `args[1]` the pair `(tracker, progress)`, and `args[2]` the state, a list of
+/// subscriptions. A GC point.
 ///
-/// For each subscription `MySub subTracker toMsg` in the State whose tracker
-/// has the same text as `tracker`, `toMsg progress` is sent to the app, last
-/// first. A self-message that does not resolve to an object delivers
-/// nothing.
+/// For each `MySub subTracker toMsg` in the state whose `subTracker` has the
+/// same text as `tracker`, last first, it sends `toMsg progress` to the
+/// program, whose `update` runs before the next is sent. An `args[1]` that is an
+/// embedded constant delivers nothing.
 static void* httpOnSelfMsgEvaluator(void* args[]) {
     auto& sched = Scheduler::instance();
     auto& allocator = Allocator::instance();
@@ -245,9 +263,7 @@ static void* httpOnSelfMsgEvaluator(void* args[]) {
         Elm::StackRootGuard msgRoots(&tracker, &progress);
         std::string wantTracker = trackerToStd(tracker);
 
-        // `toMsg` and `sendToApp` run Elm code, which may collect; `router` (topRoots) and `progress`
-        // (msgRoots) are already rooted across those calls. The subscriptions are visited last first, as stock
-        // elm/http visits the list Elm 0.19.1 gives it (PORT_005); they are gathered into rooted slots first.
+        // Last first for the reason given in `httpOnEffectsEvaluator`: Elm 0.19.1 reverses the subscriptions too.
         Elm::alloc::RootedSlots subs;
         {
             Elm::alloc::RootedListCursor cursor(state);
@@ -277,28 +293,24 @@ static void* httpOnSelfMsgEvaluator(void* args[]) {
         }
     }
 
-    // `state` is rooted, so it holds the current address after the loop.
     HPointer task = sched.taskSucceed(state);
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
-/// Returns the command `args[1]` with its message mapped by the function
-/// `args[0]`, as stock elm/http's `cmdMap` does:
+/// Returns the command `args[1]` with the function `args[0]` applied to the
+/// message it will produce, if any, as elm/http's own `cmdMap` does. The
+/// evaluator of `cmdMap`. A GC point, and the result is not rooted.
 ///
 ///     cmdMap func cmd =
 ///         case cmd of
 ///             Cancel tracker -> Cancel tracker
 ///             Request r -> Request { r | expect = Elm.Kernel.Http.mapExpect func r.expect }
 ///
-/// Without this, the response would reach the app without the `Cmd.map`
-/// tagger applied, as a value of the wrong message type. A `Request` gets a
-/// new record that differs only in `expect`. A command that is a Task is
-/// mapped with `taskAndThen` and `httpMapHandler`. Anything else, including a
-/// `Cancel` and a `Request` whose field is not a record, is returned
-/// unchanged.
+/// A command that is a Task gives a Task whose value is mapped. Any other
+/// object, and a `Request` whose field is not a record, is returned unchanged.
+/// The command and the field of a `Request` must not be embedded constants.
 static void* httpCmdMapEvaluator(void* args[]) {
 
-    // mapExpect, the new records and allocClosure / taskAndThen all allocate.
     HPointer mapper = Export::decode(reinterpret_cast<uint64_t>(args[0]));
     HPointer origCmd = Export::decode(reinterpret_cast<uint64_t>(args[1]));
     Elm::StackRootGuard guards(&mapper, &origCmd);
@@ -322,7 +334,7 @@ static void* httpCmdMapEvaluator(void* args[]) {
             HPtr::fromBits(Export::encode(mapper)), HPtr::fromBits(Export::encode(expect))).toBits());
         Elm::StackRootGuard expectRoot(&mappedExpect);
 
-        // mapExpect allocated, so the record is resolved again.
+        // `mapExpect` may have collected, so the record is resolved again.
         Record* req = static_cast<Record*>(Allocator::resolveFast(reqHP));
         const u32 n = req->header.size;
         std::vector<Unboxable> fields(req->values, req->values + n);
@@ -350,14 +362,14 @@ static void* httpCmdMapEvaluator(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(mappedTask));
 }
 
-/// Returns the subscription `args[1]` with its message mapped by the function
-/// `args[0]`, as stock elm/http's `subMap` does:
+/// Returns the subscription `args[1]` with the function `args[0]` applied to
+/// the messages it will produce, as elm/http's own `subMap` does. The evaluator
+/// of `subMap`. A GC point, and the result is not rooted.
 ///
 ///     subMap func (MySub tracker toMsg) = MySub tracker (toMsg >> func)
 ///
-/// Without this, the `Sub.map` taggers would be applied to the `MySub` value
-/// itself, and progress under `Sub.map` would not reach the app. A
-/// subscription that is not a Custom is returned unchanged.
+/// An object that is not a Custom is returned unchanged. The subscription must
+/// not be an embedded constant.
 static void* httpSubMapEvaluator(void* args[]) {
     HPointer func = Export::decode(reinterpret_cast<uint64_t>(args[0]));
     HPointer sub = Export::decode(reinterpret_cast<uint64_t>(args[1]));
@@ -371,7 +383,7 @@ static void* httpSubMapEvaluator(void* args[]) {
     HPointer toMsg = static_cast<Custom*>(subPtr)->values[1].p;
     Elm::StackRootGuard fieldRoots(&tracker, &toMsg);
 
-    // `toMsg >> func`, each in its own kind (`composeTaggers`).
+    // This is `toMsg >> func`: `composeTaggers` applies its second argument first.
     HPointer composed = composeTaggers(func, toMsg);
     Elm::StackRootGuard composedRoot(&composed);
     std::vector<Unboxable> fields(2);
@@ -389,13 +401,8 @@ static void* httpSubMapEvaluator(void* args[]) {
 
 extern "C" {
 
-/// Registers the `Http` effect manager's closures with `PlatformRuntime`,
-/// replacing any manager already registered under that name.
-///
-/// It allocates on the heap, so it must run on the eco thread once the
-/// thread's heap exists. It is called by `eco_register_all_effect_managers`.
 void eco_register_http_effect_manager() {
-    // Each closure stays rooted across the later allocations.
+    // Each closure stays rooted while the later ones are allocated.
     HPointer initCl = allocClosure(httpInitEvaluator, 0);
     Elm::StackRootGuard initRoot(&initCl);
 

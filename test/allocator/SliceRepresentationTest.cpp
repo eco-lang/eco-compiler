@@ -1,10 +1,43 @@
-// Byte-buffer / String representation coverage (plan: string-bytes-testing-gap.md).
+// A Bytes value and a String each have several heap forms, and an operation or a collector that handles only the
+// simplest of them returns wrong contents or corrupts the heap. Most of these tests use the other forms; those of
+// encoding, decoding and hashing use only the simplest.
 //
-// Covers the non-flat representations that the existing BytesOps/StringOps
-// suites under-test: Tag_ByteBufferSlice, Tag_LargeByteHeader, Tag_StringSlice,
-// Tag_StringRope, Tag_LargeStringHeader. The clean tests fail via a thrown
-// assertion (caught by the runner) or pass; the crasher tests drive a real GC
-// over a byte slice and may abort the process under the getObjectSize (F1) bug.
+// The simplest form is a *leaf*, one object that holds the bytes, or the text as UTF-16 units, itself. The others
+// here are:
+//
+// - a *slice*, an object that names a range of another value, its *base*, by an offset and a length;
+// - a *large* value, a header object whose contents are in a separate body, which `alloc::allocString` and
+//   `BytesOps::fromVector` make once a leaf would reach the large-object threshold, 8 KiB by default;
+// - a *rope*, Strings only, which joins two other Strings.
+//
+// Each test starts with a fresh heap from `initAllocator`, in the default configuration unless the variable
+// `ECO_TEST_MINOR_THREADS` changes it, and builds its own values: byte buffers of 64 bytes, in most of which byte
+// `i` is `i`, large buffers of 9,000 or 10,000 bytes, UTF-16 Strings, and a few short values. A 64-byte buffer is
+// sliced from byte 10 up to but not including byte 50.
+//
+// What the tests check:
+//
+// - Byte slices: the tag and length of a slice; that a slice of a slice refers to the leaf; reads through the offset,
+//   and -1 for a read just past the end; and that `getObjectSize` gives the size of the whole slice object.
+// - Large buffers: the tag, length and contents, a slice of one, and joining two.
+// - Collection of the other forms: a rope, a String slice, a large String and a large buffer after one minor
+//   collection and a mark-and-sweep.
+// - Encoding and decoding: a two-byte and a three-byte UTF-8 sequence, 32-bit integers in both byte orders, and
+//   whether decoding an unsigned integer gives `Nothing` inside and past the end of a buffer.
+// - Hashing: two buffers that differ in one byte hash differently.
+// - Strings: the length and one or two characters of a leaf, a large String, a slice and a rope, the text of the leaf
+//   and the rope, and only the length of the text of the other two; and comparison of leaves with each other and with
+//   a slice.
+// - Collection of byte slices: a slice after a minor collection, alone and with another live buffer, and after enough
+//   minor collections to promote it followed by a mark-and-sweep.
+//
+// The last group guards against one fault. If the collector took a byte slice to be only as big as its header, 8 bytes
+// and not 24, it would copy neither the base nor the offset, and a walk from object to object would lose its place.
+// That can abort the process, so these cases are registered in a suite that runs each in a process of its own. They,
+// and the `getObjectSize` test, are expected to pass, although their names say `[fail-now F1]`.
+//
+// Among what is not tested: the UTF-8 String forms; the value inside a decoded `Just`; surrogate pairs; equality of
+// two distinct buffers; and promotion to the old generation of a rope, a String slice or a large value.
 
 #include "SliceRepresentationTest.hpp"
 #include "../../runtime/src/allocator/AllocatorCommon.hpp"
@@ -22,48 +55,50 @@ using namespace Elm;
 
 namespace {
 
-// Compare two eco.value HPointers by raw bits (for Just/Nothing discrimination).
+/// Returns whether `a` and `b` are the same word, bit for bit. `Nothing` is an embedded constant, so comparing with it
+/// tells `Nothing` from a `Just`.
 static bool sameHP(HPointer a, HPointer b) {
     return HPtr::fromHPointer(a).toBits() == HPtr::fromHPointer(b).toBits();
 }
 
 // ---------------------------------------------------------------------------
-// G2 — byte buffer slice + large-header (U4, U5, U7, U9, U10, U11)
+// Byte slices and large buffers
 // ---------------------------------------------------------------------------
 
-// U4: a slice of length >= 32 is a real Tag_ByteBufferSlice with correct length.
+/// Checks that a 40-byte range of a leaf is a slice object of length 40. A range of fewer than
+/// `alloc::MAKE_BYTEBUFFER_SLICE_MIN_LEN` bytes would be copied instead.
 static void test_bytebuffer_slice_tag() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::vector<u8> data(64);
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<u8>(i);
     HPointer buf = BytesOps::fromVector(data);
-    HPointer sliceHP = BytesOps::slice(alloc.resolve(buf), 10, 50);  // 40 bytes
+    HPointer sliceHP = BytesOps::slice(alloc.resolve(buf), 10, 50);
     void* sliceObj = alloc.resolve(sliceHP);
     TEST_ASSERT(alloc::getTag(sliceObj) == Tag_ByteBufferSlice);
     TEST_ASSERT(BytesOps::length(sliceObj) == 40);
 }
 
-// U5: slice-of-slice collapses to a single slice over the underlying leaf,
-// absorbing the offset.
+/// Checks that a slice of a slice has the right bytes, refers to the leaf and not to the first slice, and has the sum
+/// of the two offsets.
 static void test_bytebuffer_slice_of_slice_collapses() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::vector<u8> data(64);
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<u8>(i);
     HPointer buf = BytesOps::fromVector(data);
-    HPointer sliceHP = BytesOps::slice(alloc.resolve(buf), 10, 50);   // [10,50)
-    HPointer slice2HP = BytesOps::slice(alloc.resolve(sliceHP), 2, 38);  // [12,48), 36 bytes
+    HPointer sliceHP = BytesOps::slice(alloc.resolve(buf), 10, 50);
+    HPointer slice2HP = BytesOps::slice(alloc.resolve(sliceHP), 2, 38);  // Bytes 12 to 47 of `buf`.
     void* s2 = alloc.resolve(slice2HP);
     TEST_ASSERT(alloc::getTag(s2) == Tag_ByteBufferSlice);
     std::vector<u8> want;
     for (int i = 12; i < 48; ++i) want.push_back(static_cast<u8>(i));
     TEST_ASSERT(BytesOps::toVector(s2) == want);
-    // Base must be the flat leaf (collapsed), not the intermediate slice.
     ElmByteBufferSlice* slc = static_cast<ElmByteBufferSlice*>(s2);
     TEST_ASSERT(alloc::getTag(alloc.resolve(slc->base)) == Tag_ByteBuffer);
     TEST_ASSERT(slc->offset == 12);
 }
 
-// U7: byteBufferView / getAt / toVector read through the slice offset.
+/// Checks that `getAt` and `toVector` read the bytes of a slice from its offset on, and that `getAt` gives -1 for the
+/// index just past the end of the slice, although the leaf has a byte there.
 static void test_bytebuffer_slice_reads_through_offset() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::vector<u8> data(64);
@@ -73,13 +108,14 @@ static void test_bytebuffer_slice_reads_through_offset() { G1SyntheticHeapScope 
     for (int i = 0; i < 40; ++i) {
         TEST_ASSERT(BytesOps::getAt(sliceObj, i) == 10 + i);
     }
-    TEST_ASSERT(BytesOps::getAt(sliceObj, 40) == -1);   // out of bounds
+    TEST_ASSERT(BytesOps::getAt(sliceObj, 40) == -1);
     std::vector<u8> want;
     for (int i = 10; i < 50; ++i) want.push_back(static_cast<u8>(i));
     TEST_ASSERT(BytesOps::toVector(sliceObj) == want);
 }
 
-// U9: operations on a Tag_LargeByteHeader (>= 8 KiB) buffer.
+/// Checks the tag, length, one byte and the whole contents of a large buffer, and the tag, length and first byte of a
+/// slice of it. `equal` is given the same buffer twice, so only its answer for identical arguments is checked.
 static void test_large_bytebuffer_ops() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::vector<u8> data(10000);
@@ -91,15 +127,15 @@ static void test_large_bytebuffer_ops() { G1SyntheticHeapScope g1Synthetic;
     TEST_ASSERT(BytesOps::getAt(bufObj, 5000) == (5000 & 0xFF));
     TEST_ASSERT(BytesOps::toVector(bufObj) == data);
     TEST_ASSERT(BytesOps::equal(bufObj, bufObj));
-    // A slice over a large header.
-    HPointer sliceHP = BytesOps::slice(alloc.resolve(buf), 100, 5000);  // 4900 bytes
+    HPointer sliceHP = BytesOps::slice(alloc.resolve(buf), 100, 5000);
     void* sliceObj = alloc.resolve(sliceHP);
     TEST_ASSERT(alloc::getTag(sliceObj) == Tag_ByteBufferSlice);
     TEST_ASSERT(BytesOps::length(sliceObj) == 4900);
     TEST_ASSERT(BytesOps::getAt(sliceObj, 0) == (100 & 0xFF));
 }
 
-// U10: appending two large (>= 8 KiB) buffers.
+/// Checks the length of two large buffers joined, and the first and last byte of each part. The other bytes and the
+/// form of the result are not checked.
 static void test_large_bytebuffer_append() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer ha = BytesOps::fromVector(std::vector<u8>(9000, 0xAA));
@@ -117,23 +153,22 @@ static void test_large_bytebuffer_append() { G1SyntheticHeapScope g1Synthetic;
     alloc.getRootSet().removeRoot(&ha);
 }
 
-// U11 (fail-now, F1): getObjectSize must report a slice as 24 bytes, not 8.
+/// Checks that `getObjectSize` gives the size of the whole slice object, not only that of its header, which it gives
+/// for a tag that it has no case for.
 static void test_getObjectSize_bytebuffer_slice() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer buf = BytesOps::fromVector(std::vector<u8>(64, 7));
     void* sliceObj = alloc.resolve(BytesOps::slice(alloc.resolve(buf), 10, 50));
     TEST_ASSERT(alloc::getTag(sliceObj) == Tag_ByteBufferSlice);
-    // ElmByteBufferSlice is 24 bytes (static_assert in Heap.hpp). getObjectSize
-    // omits the Tag_ByteBufferSlice case and falls through to sizeof(Header)=8.
     TEST_ASSERT(getObjectSize(sliceObj) == sizeof(ElmByteBufferSlice));
 }
 
 // ---------------------------------------------------------------------------
-// G4 — GC of non-flat forms, direct (U13, U14, U16). Byte-slice GC lives in
-// the crasher suite below.
+// Collection of ropes, String slices and large values
 // ---------------------------------------------------------------------------
 
-// U13: a Tag_StringRope survives minor + major GC with content intact.
+/// Checks that a rope of 2,000 `a` and 2,000 `b` has the right length and text length after a minor collection and a
+/// mark-and-sweep, and the right character at both ends and on both sides of the join.
 static void test_string_rope_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer left = alloc::allocString(std::u16string(2000, u'a'));
@@ -155,8 +190,9 @@ static void test_string_rope_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     alloc.getRootSet().removeRoot(&left);
 }
 
-// U14: a Tag_StringSlice survives GC (string slices HAVE a getObjectSize case,
-// unlike byte slices — this should pass, contrasting with U6).
+/// Checks the length, and the first and last character, of a slice of a large String after a minor collection and a
+/// mark-and-sweep. Every character of the base is the same, so a wrong offset that keeps the range inside the base
+/// would not show.
 static void test_string_slice_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer base = alloc::allocString(std::u16string(6000, u'z'));
@@ -174,7 +210,8 @@ static void test_string_slice_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     alloc.getRootSet().removeRoot(&base);
 }
 
-// U16: large split-headers (string + byte) survive minor + major GC.
+/// Checks a large String and a large buffer after a minor collection and a mark-and-sweep: the length of both, the
+/// length of the String's text, and the last byte of the buffer. The characters of the String are not checked.
 static void test_large_headers_survive_gc() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer bigStr = alloc::allocString(std::u16string(6000, u's'));
@@ -194,10 +231,11 @@ static void test_large_headers_survive_gc() { G1SyntheticHeapScope g1Synthetic;
 }
 
 // ---------------------------------------------------------------------------
-// G5/G6 — content round-trips + encode/decode holes (U17, U18, U20, U21)
+// Encoding, decoding and hashing of Bytes
 // ---------------------------------------------------------------------------
 
-// U17: encodeUtf8 emits correct multi-byte UTF-8 for 2- and 3-byte code points.
+/// Checks the bytes that `encodeUtf8` gives for a String of one code point that takes two bytes and one that takes
+/// three.
 static void test_encode_utf8_multibyte() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::u16string s16;
@@ -210,7 +248,8 @@ static void test_encode_utf8_multibyte() { G1SyntheticHeapScope g1Synthetic;
     TEST_ASSERT(got == want);
 }
 
-// U18: 32-bit encode, both endiannesses, plus a signed (two's complement) value.
+/// Checks the bytes of an unsigned 32-bit integer encoded in both byte orders, and of -2 encoded as a signed one with
+/// the least significant byte first.
 static void test_encode_int32_endianness() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     using BytesOps::Width;
@@ -226,7 +265,9 @@ static void test_encode_int32_endianness() { G1SyntheticHeapScope g1Synthetic;
                 (std::vector<u8>{0xFE, 0xFF, 0xFF, 0xFF}));
 }
 
-// U20: decode at a non-zero offset returns Just; past-end returns Nothing.
+/// Checks that `decodeUnsignedInt` gives something other than `Nothing` for one and two bytes that lie in the buffer,
+/// and `Nothing` for one byte that starts at its end and for two of which only the first is in it. The decoded values
+/// are not checked. `getAt` is checked at one index.
 static void test_decode_nonzero_offset_and_bounds() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     using BytesOps::Width;
@@ -235,15 +276,14 @@ static void test_decode_nonzero_offset_and_bounds() { G1SyntheticHeapScope g1Syn
     void* b = alloc.resolve(buf);
     TEST_ASSERT(BytesOps::getAt(b, 2) == 30);
     HPointer nothing = alloc::nothing();
-    // valid non-zero offset -> Just
     TEST_ASSERT(!sameHP(BytesOps::decodeUnsignedInt(b, 2, Width::W8, Endianness::BE), nothing));
     TEST_ASSERT(!sameHP(BytesOps::decodeUnsignedInt(b, 3, Width::W16, Endianness::BE), nothing));
-    // past end -> Nothing
     TEST_ASSERT(sameHP(BytesOps::decodeUnsignedInt(b, 5, Width::W8, Endianness::BE), nothing));
     TEST_ASSERT(sameHP(BytesOps::decodeUnsignedInt(b, 4, Width::W16, Endianness::BE), nothing));
 }
 
-// U21: different buffers hash differently; same buffer hashes consistently.
+/// Checks that two buffers that differ only in the last byte have different hashes, and that hashing one buffer twice
+/// gives the same hash.
 static void test_hash_distinguishes_buffers() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer a = BytesOps::fromVector({1, 2, 3});
@@ -253,11 +293,11 @@ static void test_hash_distinguishes_buffers() { G1SyntheticHeapScope g1Synthetic
 }
 
 // ---------------------------------------------------------------------------
-// G6/G7 — string large-header ops, cross-representation compare, op matrix
-// (U22, U23, U24)
+// Operations on the String forms
 // ---------------------------------------------------------------------------
 
-// U22: a top-level Tag_LargeStringHeader answers length/charAt/slice/toStdString.
+/// Checks the length, the first and last character and the text length of a large String, and the length and text
+/// length of a slice of it.
 static void test_large_string_header_ops() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer str = alloc::allocString(std::u16string(5000, u'a'));
@@ -272,8 +312,9 @@ static void test_large_string_header_ops() { G1SyntheticHeapScope g1Synthetic;
     TEST_ASSERT(StringOps::toStdString(sl).size() == 3000);
 }
 
-// U23: equal/compare are correct across flat vs slice representations, and
-// ordering works (not just equality).
+/// Checks that a leaf and a slice with the same 200 characters are equal and compare as 0, and that two leaves that
+/// differ in the last character are unequal and are ordered by it, whichever comes first. A slice is not compared
+/// with a String that differs from it.
 static void test_string_compare_across_representations() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     HPointer flat200 = alloc::allocString(std::u16string(200, u'a'));
@@ -281,39 +322,36 @@ static void test_string_compare_across_representations() { G1SyntheticHeapScope 
     std::u16string diffS(200, u'a');
     diffS[199] = u'b';
     HPointer flatDiff = alloc::allocString(diffS);
-    HPointer slice200 = StringOps::slice(alloc.resolve(base), 100, 300);  // 200 'a's
+    HPointer slice200 = StringOps::slice(alloc.resolve(base), 100, 300);
     void* f = alloc.resolve(flat200);
     void* sl = alloc.resolve(slice200);
     void* d = alloc.resolve(flatDiff);
     TEST_ASSERT(alloc::getTag(sl) == Tag_StringSlice);
     TEST_ASSERT(StringOps::equal(f, sl) == true);
     TEST_ASSERT(StringOps::compare(f, sl) == 0);
-    TEST_ASSERT(StringOps::compare(f, d) < 0);   // "...a" < "...b"
+    TEST_ASSERT(StringOps::compare(f, d) < 0);
     TEST_ASSERT(StringOps::compare(d, f) > 0);
     TEST_ASSERT(StringOps::equal(f, d) == false);
 }
 
-// U24: run length/toStdString/charAt against flat, large, slice, and rope forms.
+/// Checks the tag, the length and one character of a leaf, a large String, a slice of that large String, and a rope,
+/// and the whole text of the leaf and the rope.
 static void test_string_op_matrix() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
-    // flat leaf
     void* f = alloc.resolve(alloc::allocString(std::u16string(u"hello world")));
     TEST_ASSERT(alloc::getTag(f) == Tag_String);
     TEST_ASSERT(StringOps::length(f) == 11);
     TEST_ASSERT(StringOps::toStdString(f) == "hello world");
     TEST_ASSERT(StringOps::charAt(f, 0) == u'h');
-    // large header
     HPointer large = alloc::allocString(std::u16string(5000, u'L'));
     void* l = alloc.resolve(large);
     TEST_ASSERT(alloc::getTag(l) == Tag_LargeStringHeader);
     TEST_ASSERT(StringOps::length(l) == 5000);
     TEST_ASSERT(StringOps::charAt(l, 4999) == u'L');
-    // slice (over the large header)
     void* s = alloc.resolve(StringOps::slice(alloc.resolve(large), 100, 3100));
     TEST_ASSERT(alloc::getTag(s) == Tag_StringSlice);
     TEST_ASSERT(StringOps::length(s) == 3000);
     TEST_ASSERT(StringOps::charAt(s, 0) == u'L');
-    // rope
     HPointer L2 = alloc::allocString(std::u16string(u"foo"));
     HPointer R2 = alloc::allocString(std::u16string(u"bar"));
     alloc.getRootSet().addRoot(&L2);
@@ -328,13 +366,13 @@ static void test_string_op_matrix() { G1SyntheticHeapScope g1Synthetic;
 }
 
 // ---------------------------------------------------------------------------
-// Crasher tests (U6, U15, U25) — byte-slice GC under F1. Registered LAST.
-// Each checks the raw `offset` field (an int compare) BEFORE dereferencing the
-// possibly-corrupted base, so it fails cleanly if the minor-GC scan itself does
-// not abort first.
+// Collection of byte slices
+//
+// These tests compare the `offset` field before they read any byte through the slice. So if a collection damages the
+// slice without aborting, a wrong offset fails the test before the test itself follows the base.
 // ---------------------------------------------------------------------------
 
-// U6 (fail-now, F1): a byte slice survives a minor GC.
+/// Checks that a byte slice still has its tag, offset and bytes after a minor collection.
 static void test_bytebuffer_slice_survives_minor_gc() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::vector<u8> data(64);
@@ -348,15 +386,18 @@ static void test_bytebuffer_slice_survives_minor_gc() { G1SyntheticHeapScope g1S
     void* s1 = alloc.resolve(sliceHP);
     TEST_ASSERT(alloc::getTag(s1) == Tag_ByteBufferSlice);
     ElmByteBufferSlice* slc = static_cast<ElmByteBufferSlice*>(s1);
-    TEST_ASSERT(slc->offset == 10);  // F1: offset not evacuated -> garbage
+    TEST_ASSERT(slc->offset == 10);
     TEST_ASSERT(BytesOps::toVector(s1) ==
                 std::vector<u8>(data.begin() + 10, data.begin() + 50));
     alloc.getRootSet().removeRoot(&sliceHP);
     alloc.getRootSet().removeRoot(&buf);
 }
 
-// U15 (fail-now, F1): byte slice with a live neighbour survives a minor GC
-// (targets the Cheney scan stride, which mis-steps by 8 vs 24).
+/// Checks that a minor collection keeps the offset of a byte slice and the bytes of another live buffer.
+///
+/// If the collector took the slice to be smaller than it is, the copy of another object could lie over the fields of
+/// the slice's copy. The roots are visited in no fixed order, so the test does not control which object follows the
+/// slice. The bytes of the slice are not checked.
 static void test_bytebuffer_slice_scan_stride() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::vector<u8> data(64);
@@ -368,7 +409,6 @@ static void test_bytebuffer_slice_scan_stride() { G1SyntheticHeapScope g1Synthet
     HPointer neighbour = BytesOps::fromVector(std::vector<u8>{0xDE, 0xAD, 0xBE, 0xEF});
     alloc.getRootSet().addRoot(&neighbour);
     alloc.minorGC();
-    // Slice and neighbour both intact after the strided scan.
     ElmByteBufferSlice* slc = static_cast<ElmByteBufferSlice*>(alloc.resolve(sliceHP));
     TEST_ASSERT(slc->offset == 10);
     TEST_ASSERT(BytesOps::toVector(alloc.resolve(neighbour)) ==
@@ -378,7 +418,8 @@ static void test_bytebuffer_slice_scan_stride() { G1SyntheticHeapScope g1Synthet
     alloc.getRootSet().removeRoot(&buf);
 }
 
-// U25 (fail-now, F1): a byte slice survives promotion to old gen + major GC.
+/// Checks that a byte slice still has its tag, offset and bytes after the minor collections that promote it to the old
+/// generation, and a mark-and-sweep. Nothing checks that it was promoted.
 static void test_bytebuffer_slice_survives_promotion() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     std::vector<u8> data(64);

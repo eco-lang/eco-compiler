@@ -1,6 +1,8 @@
 //===- EcoToJvmClosures.cpp - closure classes and closure sites ----------------===//
 //
-// See EcoToJvmClosures.h and design_docs/jvm-backend/closures-and-calls.md.
+// In the comments below, "pushes" and "the stack" speak of the stack of values
+// that a `MethodBuilder` keeps while a method is written, not of the operand
+// stack of a running method.
 //
 //===----------------------------------------------------------------------===//
 
@@ -16,8 +18,11 @@ namespace eco::jvm::closures {
 
 namespace {
 
+/// The internal name of the Java class whose static methods box and unbox values.
 constexpr const char *RtC = "eco/runtime/Rt";
 
+/// Returns the descriptor of a value with letter `l`: `J`, `D`, `I` for a `C`, and `Ljava/lang/Object;` for any other
+/// letter. The string is a constant that stays valid for the whole run.
 const char *letterDesc(char l) {
     switch (l) {
     case 'J':
@@ -31,7 +36,7 @@ const char *letterDesc(char l) {
     }
 }
 
-// Boxes the value of kind `k` on the stack (D4: Rt.boxInt & co.; a Bool is Boolean).
+/// Replaces the value of kind `k` on top of the stack by its box. A `Ref` is left as it is.
 void boxKind(MethodBuilder &cb, SsaKind k) {
     switch (k) {
     case SsaKind::I64:
@@ -51,7 +56,8 @@ void boxKind(MethodBuilder &cb, SsaKind k) {
     }
 }
 
-// Unboxes the Object on the stack to kind `k` (a closure slot's argument: Rt.unboxInt & co.).
+/// Replaces the box on top of the stack by the value of kind `k` that it holds. For a `Ref` the object is left as it
+/// is.
 void unboxKind(MethodBuilder &cb, SsaKind k) {
     switch (k) {
     case SsaKind::I64:
@@ -71,7 +77,7 @@ void unboxKind(MethodBuilder &cb, SsaKind k) {
     }
 }
 
-// Boxes a raw value of letter `l` (J/D/C; O: nothing).
+/// Replaces the raw value of letter `l` on top of the stack by its box. An `O` is left as it is.
 void boxLetter(MethodBuilder &cb, char l) {
     switch (l) {
     case 'J':
@@ -88,7 +94,8 @@ void boxLetter(MethodBuilder &cb, char l) {
     }
 }
 
-// Converts the boxed result of a boxed entry to letter `l` (Closure.resultJ/D/C, §2).
+/// Replaces the object on top of the stack, which a boxed entry returned, by the raw value of letter `l`. An `O` is
+/// left as it is.
 void resultLetter(MethodBuilder &cb, char l) {
     switch (l) {
     case 'J':
@@ -105,7 +112,8 @@ void resultLetter(MethodBuilder &cb, char l) {
     }
 }
 
-// The result kind of a target's stage (Closure.resultKind: 0 O, 1 J, 2 D, 3 C; a Bool is O).
+/// Returns the code of the result of `t` for the Java field `Closure.resultKind`: 1 for a `J`, 2 for a `D`, 3 for a
+/// `C`, and 0 for an `O`. `t` must have a result.
 i32 resultKindOf(const FuncSym &t) {
     switch (t.results[0]) {
     case SsaKind::I64:
@@ -119,7 +127,8 @@ i32 resultKindOf(const FuncSym &t) {
     }
 }
 
-// Ends a method and adds it to the class; returns "" or an error.
+/// Ends the method that `cb` builds and adds it to `cw`. Returns an empty string, or an error message that starts with
+/// `what`. Each method of `cw` must be added before the next one is ended.
 std::string addMethod(ClassBuilder &cw, MethodBuilder &cb, const std::string &what) {
     Result<MethodInfo> m = cb.finish();
     if (!m) {
@@ -131,6 +140,8 @@ std::string addMethod(ClassBuilder &cw, MethodBuilder &cb, const std::string &wh
     return "";
 }
 
+/// Returns the integers of the attribute `name` of `op`, which may be a `DenseI64ArrayAttr` or an `ArrayAttr` of
+/// integers. Returns `std::nullopt` if there is no such attribute or it is anything else.
 std::optional<std::vector<int64_t>> i64Array(mlir::Operation *op, llvm::StringRef name) {
     mlir::Attribute a = op->getAttr(name);
     if (auto d = llvm::dyn_cast_or_null<mlir::DenseI64ArrayAttr>(a)) {
@@ -150,18 +161,21 @@ std::optional<std::vector<int64_t>> i64Array(mlir::Operation *op, llvm::StringRe
     return std::nullopt;
 }
 
+/// Returns the integer attribute `name` of `op`, or `dflt` if there is none.
 int64_t intAttr(mlir::Operation *op, llvm::StringRef name, int64_t dflt) {
     auto a = op->getAttrOfType<mlir::IntegerAttr>(name);
     return a ? a.getInt() : dflt;
 }
 
-// The kind of a value (Ref for an unsupported type: the function converter reports those).
+/// Returns the kind of `v`, or `Ref` if its type is not supported. The conversion of the function that holds `v`
+/// reports such a type.
 SsaKind kindOfValue(mlir::Value v) {
     std::optional<SsaKind> k = ssaKind(v.getType());
     return k ? *k : SsaKind::Ref;
 }
 
-// The site signature of an apply: its new arguments' and result's SSA kinds (i1 is O).
+/// Returns the signature of the application site `op`, from the kinds of its operands after the closure and of its
+/// result. The result letter is `O` if there is not exactly one result.
 std::string siteSignature(mlir::Operation *op) {
     std::vector<SsaKind> params;
     for (mlir::Value v : op->getOperands().drop_front()) {
@@ -171,7 +185,9 @@ std::string siteSignature(mlir::Operation *op) {
     return signatureOf(params, r);
 }
 
-// Kernel operands of a list or array template op (after the callback, before the captures).
+/// Returns how many operands the template op named `n` has between its callback, which is its first operand, and the
+/// values that the callback holds, which are the last operands and are passed to its callee. A template op is one that
+/// applies a callback, such as `eco.list.map`. `n` must name one: for another name the result means nothing.
 size_t templateKernelOperands(llvm::StringRef n) {
     if (n == "eco.list.foldl" || n == "eco.list.foldr") {
         return 2;
@@ -188,9 +204,11 @@ size_t templateKernelOperands(llvm::StringRef n) {
     return 1;
 }
 
-// The capture-layout letter of a kind: O J D C, Z for an i1.
+/// Returns the letter of kind `k` in a capture layout. It differs from `letterOf` in giving `Z` for an `I1`, because a
+/// captured Bool is held raw.
 char capsLetter(SsaKind k) { return k == SsaKind::I1 ? 'Z' : letterOf(k); }
 
+/// Returns the letters of the layout made by the first `n` parameters of `t`, which must have that many.
 std::string capsLetters(const FuncSym &t, size_t n) {
     std::string l;
     for (size_t i = 0; i < n; ++i) {
@@ -199,6 +217,8 @@ std::string capsLetters(const FuncSym &t, size_t n) {
     return l;
 }
 
+/// Returns `letters` with each run of two or more of one letter written as the letter and the length, as in `O3J` for
+/// `OOOJ`. Different layouts give different texts.
 std::string rle(const std::string &letters) {
     std::string out;
     for (size_t i = 0; i < letters.size();) {
@@ -215,7 +235,7 @@ std::string rle(const std::string &letters) {
     return out;
 }
 
-// Cuts `s` to at most `max` bytes at a UTF-8 boundary.
+/// Returns the longest prefix of `s` of at most `max` bytes that does not end inside a UTF-8 character.
 std::string cutUtf8(const std::string &s, size_t max) {
     size_t n = std::min(max, s.size());
     while (n > 0 && n < s.size() && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) {
@@ -224,20 +244,21 @@ std::string cutUtf8(const std::string &s, size_t max) {
     return s.substr(0, n);
 }
 
-/**
- * What a concrete closure class forwards: `pre` flat slots read from the receiver, then the stage's
- * `m` arguments, to `t`.
- */
+/// What the entries of one generated class do: call `t` with `pre` values held by the closure, its flat slots, and then
+/// the `m` arguments of the stage.
+///
+/// `t` must be set before use, to a function of the symbol map that is not wide, and must outlive this.
 struct Forwarder {
-    std::string cls;
-    std::string owner;                 // The class declaring the pre-slot fields.
+    std::string cls;                   ///< The class itself, for messages.
+    std::string owner;                 ///< The class that declares the fields of the flat slots.
     const FuncSym *t = nullptr;
     size_t pre = 0;
-    std::vector<bool> self;            // Per pre slot: `this`.
-    std::vector<std::string> desc;     // Per pre slot: the field's descriptor.
+    std::vector<bool> self;            ///< For each flat slot, whether its value is `this`, so that no field is read.
+    std::vector<std::string> desc;     ///< For each flat slot, the field's descriptor. Not used for a self slot.
     size_t m = 0;
 };
 
+/// Pushes the values of the flat slots of `f`, inside an instance method of its class.
 void loadPre(MethodBuilder &cb, const Forwarder &f) {
     for (size_t i = 0; i < f.pre; ++i) {
         cb.load(cb.self());
@@ -247,7 +268,8 @@ void loadPre(MethodBuilder &cb, const Forwarder &f) {
     }
 }
 
-// call<m>(Object x m)Object: unbox each argument by its parameter kind, call, box the result.
+/// Adds the entry `call<m>`, which unboxes its arguments by the kinds of the target's parameters and boxes the result.
+/// Returns an empty string or an error message.
 std::string emitBoxedEntry(ClassBuilder &cw, const Forwarder &f) {
     std::string desc = boxedEntryDesc(f.m);
     std::unique_ptr<MethodBuilder> owner = cw.method(Acc::Public, "call" + std::to_string(f.m), desc);
@@ -263,8 +285,9 @@ std::string emitBoxedEntry(ClassBuilder &cw, const Forwarder &f) {
     return addMethod(cw, cb, f.cls + ".call" + std::to_string(f.m));
 }
 
-// call_<sig>: the raw arguments (a Bool parameter is boxed: unboxed here), the raw result (a Bool
-// result is boxed here).
+/// Adds the typed entry `call_<sig>`, where `sig` must be the signature of the stage. The values pass through as they
+/// are, apart from Bools, which are boxed in an entry and raw in the target. Returns an empty string or an error
+/// message.
 std::string emitTypedEntry(ClassBuilder &cw, const Forwarder &f, const std::string &sig) {
     std::unique_ptr<MethodBuilder> owner = cw.method(Acc::Public, "call_" + sig, entryDesc(sig));
     MethodBuilder &cb = *owner;
@@ -283,7 +306,8 @@ std::string emitTypedEntry(ClassBuilder &cw, const Forwarder &f, const std::stri
     return addMethod(cw, cb, f.cls + ".call_" + sig);
 }
 
-// sat([Object)Object: argument j is a[j].
+/// Adds the entry `sat`, which finds the arguments boxed in an array and returns the result boxed. Returns an empty
+/// string or an error message.
 std::string emitSat(ClassBuilder &cw, const Forwarder &f) {
     std::unique_ptr<MethodBuilder> owner = cw.method(Acc::Public, "sat", "([Ljava/lang/Object;)Ljava/lang/Object;");
     MethodBuilder &cb = *owner;
@@ -300,9 +324,11 @@ std::string emitSat(ClassBuilder &cw, const Forwarder &f) {
     return addMethod(cw, cb, f.cls + ".sat");
 }
 
-// sat_<raw letters>_<r>([Object; raws...)r, a typed tail (§5.1): the first m-k arguments boxed in the
-// array (unboxed here by their kinds), the last k (1 or 2) raw (a Bool boxed), the raw result (a Bool
-// boxed). A generic Pap whose last stage takes k arguments calls it from its own typed entry.
+/// Adds the typed tail `sat_<tail>`, where `tail` must be the signature of the last `k` arguments and the result.
+///
+/// The arguments before those come boxed in an array. The last `k` and the result are passed as in a typed entry, so a
+/// Bool among them is boxed. The Java class `Pap`, the general partial application, calls a tail with one or two
+/// arguments to complete the stage without boxing them. Returns an empty string or an error message.
 std::string emitTail(ClassBuilder &cw, const Forwarder &f, const std::string &tail, size_t k) {
     std::string desc = "([Ljava/lang/Object;" + entryDesc(tail).substr(1);
     std::unique_ptr<MethodBuilder> owner = cw.method(Acc::Public, "sat_" + tail, desc);
@@ -328,11 +354,14 @@ std::string emitTail(ClassBuilder &cw, const Forwarder &f, const std::string &ta
     return addMethod(cw, cb, f.cls + ".sat_" + tail);
 }
 
-// The entries of a forwarding class (§4.4): call<m> and its typed entry, or sat; and, for a stage of
-// three or more, its typed tails of one and two raw arguments when they carry a J/D/C letter.
+/// Adds the entries of a class whose stage has the signature `sig`, and returns an empty string or an error message.
+///
+/// A stage of up to four arguments gets `call<m>`, and its typed entry if `sig` is in the runtime set or the program
+/// set. A longer one gets `sat`, and its typed entry if `sig` is in the program set. A stage of three or more also gets
+/// the typed tails of its last argument and of its last two, each only if the tail's signature, result included, has a
+/// letter other than `O`. `sig` may be empty if the stage takes more than `MaxProgramEntryArity` arguments.
 std::string emitEntries(ClassBuilder &cw, const Forwarder &f, const std::string &sig, const ClosurePlan &plan) {
     if (f.m >= 3) {
-        // The typed tails of one and two raw arguments (letters from the target's own kinds).
         for (size_t k = 1; k <= 2; ++k) {
             std::string tail;
             for (size_t j = f.m - k; j < f.m; ++j) {
@@ -400,18 +429,16 @@ bool allBoxed(const std::string &sig) {
 }
 
 const std::vector<std::string> &runtimeSet() {
-    // Closure.TYPED_ENTRIES, in its declaration order (closures-and-calls.md §5.2).
     static const std::vector<std::string> r = {
         "O_J",  "O_D",  "O_C",  "J_O",  "J_J",  "J_D",  "J_C",  "D_O",  "D_J",  "D_D",  "D_C",
         "C_O",  "C_J",  "C_D",  "C_C",  "CC_C", "CD_D", "CJ_J", "CO_O", "DC_C", "DD_D", "DJ_J",
         "DO_O", "JC_C", "JC_D", "JC_J", "JC_O", "JD_C", "JD_D", "JD_J", "JD_O", "JJ_C", "JJ_D",
         "JJ_J", "JJ_O", "JO_C", "JO_D", "JO_J", "JO_O", "OC_C", "OD_D", "OJ_J", "OJ_O",
-        // The O-prefixed two-argument family, so that a generic Pap holding one value forwards every
-        // one-argument typed entry to its function's (Pap.java).
+        // The signatures of the next line, with those of two arguments above that start with `O`, let a `Pap` whose one
+        // held value has the letter `O` forward each typed entry of one argument to a typed entry of two arguments of
+        // its function.
         "OJ_D", "OJ_C", "OD_O", "OD_J", "OD_C", "OC_O", "OC_J", "OC_D", "OO_J", "OO_D", "OO_C",
-        // Every primitive-carrying XY_O (the platform's update: msg -> model -> (model, Cmd)).
         "DJ_O", "DD_O", "DC_O", "CJ_O", "CD_O", "CC_O",
-        // The rest: every two-argument signature but the all-boxed OO_O (the coordinator's ruling).
         "DO_J", "DO_D", "DO_C", "DJ_D", "DJ_C", "DD_J", "DD_C", "DC_J", "DC_D",
         "CO_J", "CO_D", "CO_C", "CJ_D", "CJ_C", "CD_J", "CD_C", "CC_J", "CC_D",
     };
@@ -548,7 +575,8 @@ std::optional<Trace> traceDef(mlir::Value v) {
         auto ra = d->getAttrOfType<mlir::IntegerAttr>("remaining_arity");
         size_t nargs = d->getNumOperands() - 1;
         if (!ra || static_cast<int64_t>(nargs) >= ra.getInt() || nargs == 0) {
-            return std::nullopt; // Generic, or saturated: whatever the stage returned.
+            // A generic site, one without arguments, or one whose value is what the target returned.
+            return std::nullopt;
         }
         t.chain.push_back(d);
         t.held += nargs;
@@ -585,7 +613,8 @@ size_t ClosurePlan::keyClass(const FuncSym &t, size_t n, const std::vector<bool>
     if (c.wide && group) {
         errors.push_back("eco.papCreateGroup sibling @" + t.name + " takes more than 255 parameter slots");
     }
-    // The name (§4.1): the escaped symbol, cut when long; later keys of a target get ~v<i>.
+    // A cut symbol is told apart by the target's position in the symbol map, and the later keys of one target by their
+    // number among its classes.
     std::string base = sanitizeMethodName(t.name);
     if (base.size() > MaxNameBytes) {
         base = cutUtf8(base, CutNameBytes) + "~n" + std::to_string(syms->index.at(t.name));
@@ -636,7 +665,7 @@ bool ClosurePlan::build(mlir::ModuleOp module, const SymbolMap &map, const std::
         return f;
     };
 
-    // 1. Keys, in module order.
+    // The closure keys.
     module.walk([&](mlir::Operation *op) {
         llvm::StringRef n = op->getName().getStringRef();
         if (n == "eco.papCreate") {
@@ -711,7 +740,7 @@ bool ClosurePlan::build(mlir::ModuleOp module, const SymbolMap &map, const std::
         return false;
     }
 
-    // Capture layouts (§4.2): one abstract base class per layout, named by its letters.
+    // The capture layouts.
     {
         std::map<std::string, std::vector<bool>> layouts;
         for (const ClosureClass &c : classes) {
@@ -734,7 +763,7 @@ bool ClosurePlan::build(mlir::ModuleOp module, const SymbolMap &map, const std::
         }
     }
 
-    // 2. Typed PAP classes: the (K, k) pairs a typed partial site builds (§5.2).
+    // The typed PAP classes, one for each closure class and number of held arguments that a traced site needs.
     std::set<std::pair<size_t, size_t>> pairs;
     module.walk([&](mlir::Operation *op) {
         if (op->getName().getStringRef() != "eco.papExtend" || op->getNumResults() != 1) {
@@ -775,12 +804,10 @@ bool ClosurePlan::build(mlir::ModuleOp module, const SymbolMap &map, const std::
         pap_index[{paps[i].base, paps[i].k}] = i;
     }
 
-    // 3. The program's typed entries P (§3.2): signatures of some class's stage, outside R, with a
-    // primitive letter, ranked by the sites that would call them through the entry choice.
-    // A candidate is a signature some site would call through the entry choice: two to
-    // MaxProgramEntryArity parameters (every one-argument signature is in R), a primitive letter, not
-    // in R. (A closure of that stage overrides it; any other closure reaches Fn's default, which applies
-    // the stages one at a time through their typed entries.)
+    // The program set. A candidate is a signature that some site uses through the entry choice. A signature of one
+    // or two arguments is never one, because each that has a letter other than `O` is in the runtime set. No closure
+    // need have a stage of that signature: the general body in `Fn` serves the others. The second application of a
+    // `DirectOver` site makes the entry choice too, but is not counted.
     auto candidate = [](const std::string &sig) {
         size_t n = sigArity(sig);
         return n >= 2 && n <= MaxProgramEntryArity && !allBoxed(sig) && !inRuntimeSet(sig);
@@ -797,6 +824,8 @@ bool ClosurePlan::build(mlir::ModuleOp module, const SymbolMap &map, const std::
         if ((sp.form == SiteForm::Entry || sp.form == SiteForm::StampedPap) && candidate(sp.sig)) {
             ++count[sp.sig];
         }
+        // `DirectOver` has no name here, so it and the forms after it up to `StampedPap` are each counted under the
+        // name of the next form. For `TypedPap` the read is past the end of the array, which is undefined behaviour.
         static const char *form_names[] = {"entry", "direct", "stamped-bare", "stamped", "stamped-pap", "typed-pap"};
         std::string form = form_names[static_cast<int>(sp.form)];
         if (sp.form == SiteForm::Entry) {
@@ -881,9 +910,8 @@ SitePlan ClosurePlan::planSite(mlir::Operation *op) const {
     sp.sig = siteSignature(op);
     auto ra = op->getAttrOfType<mlir::IntegerAttr>("remaining_arity");
     if (sp.nargs > 1 && op->getNumResults() == 1) {
-        // Over-saturating a closure traced to its creation (by definitions only): the stage is the
-        // target's parameters less the captures and held arguments, a fact of the creation, so the
-        // target is called directly with that many and the rest applied to its result (as natively).
+        // How many arguments the closure takes follows from its creation, so this needs no `remaining_arity` and holds
+        // for a generic site too.
         if (std::optional<Trace> tr = traceDef(op->getOperand(0))) {
             auto ref = tr->create->getAttrOfType<mlir::FlatSymbolRefAttr>("function");
             const FuncSym *f = ref ? syms->lookup(ref.getValue()) : nullptr;
@@ -899,12 +927,11 @@ SitePlan ClosurePlan::planSite(mlir::Operation *op) const {
         }
     }
     if (!ra || sp.nargs == 0 || op->getNumResults() != 1) {
-        return sp; // Generic: the entry choice.
+        return sp;
     }
     int64_t r = ra.getInt();
     if (static_cast<int64_t>(sp.nargs) == r) {
-        // Saturating, typed (remaining_arity is proven). A closure traced to its creation is called
-        // directly; else a stamp names the code.
+        // A trace is preferred to a stamp, because it reads no field of the closure object.
         if (std::optional<Trace> tr = traceDef(op->getOperand(0))) {
             auto ref = tr->create->getAttrOfType<mlir::FlatSymbolRefAttr>("function");
             const FuncSym *f = ref ? syms->lookup(ref.getValue()) : nullptr;
@@ -929,7 +956,8 @@ SitePlan ClosurePlan::planSite(mlir::Operation *op) const {
                         sp.callee = t;
                         return sp;
                     }
-                    // The stamp proves the capture layout, not the class (§6): read by position.
+                    // The layout's class and not the class of `t`, which another member of the stamped group is not an
+                    // instance of. A layout that no closure of the module has leaves the entry choice.
                     if (const CapsClass *cc = capsOfLayout(*t, c)) {
                         sp.form = SiteForm::Stamped;
                         sp.callee = t;
@@ -937,6 +965,7 @@ SitePlan ClosurePlan::planSite(mlir::Operation *op) const {
                         return sp;
                     }
                 } else {
+                    // The stamp does not say which of several keys the closure has, so there must be only one.
                     std::vector<const ClosureClass *> ks = classesOf(t->name, c - static_cast<size_t>(prefix));
                     const PapClass *p = ks.size() == 1 ? papOf(ks[0], static_cast<size_t>(prefix)) : nullptr;
                     if (p) {
@@ -952,7 +981,6 @@ SitePlan ClosurePlan::planSite(mlir::Operation *op) const {
         return sp;
     }
     if (static_cast<int64_t>(sp.nargs) < r) {
-        // Typed partial: a typed PAP when traced and qualifying.
         if (std::optional<Trace> tr = traceDef(op->getOperand(0))) {
             const ClosureClass *K = classOfCreate(tr->create);
             const PapClass *p = papOf(K, tr->held + sp.nargs);
@@ -979,7 +1007,9 @@ ProjectPlan ClosurePlan::planProject(mlir::Operation *op) const {
             return pp;
         }
     }
-    // The template whose callback this is names its callee T and passes c captures.
+    // A template op passes its callee the values that its callback holds, as its last operands. So a template op with
+    // `v` as its callback says what `v` holds, and the first one found is used: `t` is its callee, and `c` the number
+    // of those values.
     const FuncSym *t = nullptr;
     size_t c = 0;
     for (mlir::Operation *u : v.getUsers()) {
@@ -998,9 +1028,12 @@ ProjectPlan ClosurePlan::planProject(mlir::Operation *op) const {
         break;
     }
     if (!t) {
-        return pp; // Held, no guard: heldValue.
+        return pp;
     }
-    // A lambda with c captures (CallbackLambda): its captures by position in the layout's class.
+    // If `c` is not 0, the callback is taken to be a closure created with `c` captures if `t` has a class with that
+    // many, or if its name ends in `$cap`, which marks the function of a closure with captures. In any other case, or
+    // if there is no class to read the captures from, it is taken to be a partial application of a closure without
+    // captures.
     std::vector<const ClosureClass *> lambdas = classesOf(t->name, c);
     if (c > 0 && (!lambdas.empty() || llvm::StringRef(t->name).ends_with("$cap"))) {
         if (!lambdas.empty() && lambdas[0]->wide) {
@@ -1026,7 +1059,7 @@ ProjectPlan ClosurePlan::planProject(mlir::Operation *op) const {
 
 namespace {
 
-// Pushes local `l` (a raw argument of letter `letter`), boxed when `box`.
+/// Pushes the local `l`, which holds a value of letter `letter` as a typed entry takes it, and boxes it if `box`.
 void pushArg(MethodBuilder &cb, Local l, char letter, bool box) {
     cb.load(l);
     if (box) {
@@ -1040,7 +1073,6 @@ void ClosurePlan::emitApply(MethodBuilder &cb, Local recv, const std::vector<Loc
     size_t n = sigArity(sig);
     char res = sig[n + 1];
     if (allBoxed(sig) || n > MaxProgramEntryArity || (!inRuntimeSet(sig) && !inProgramSet(sig))) {
-        // Boxed: call<n>, or Closure.apply above four.
         if (n <= 4) {
             cb.load(recv);
             cb.checkcast(ClosureC);
@@ -1072,7 +1104,7 @@ void ClosurePlan::emitApply(MethodBuilder &cb, Local recv, const std::vector<Loc
         cb.invokeVirtual(ClosureC, "call_" + sig, entryDesc(sig));
         return;
     }
-    // A program entry: through Fn when the closure is a program closure, else its static slow path.
+    // Closures written in Java, in the runtime and the kernels, are not instances of `Fn` and do not have this entry.
     Local out = cb.newLocal(res == 'J' ? JType::Long : res == 'D' ? JType::Double : res == 'C' ? JType::Int : JType::Ref);
     Label slow = cb.newLabel(), end = cb.newLabel();
     cb.load(recv);
@@ -1114,8 +1146,8 @@ std::string ClosurePlan::emitProgramEntry(ClassBuilder &cw, const std::string &s
         args.push_back(cb.param(first + j));
     }
     if (n <= 4) {
-        // A closure whose stage takes fewer arguments: each stage through its typed entry (the first k
-        // arguments to an Object, then the rest), nothing boxed when those entries are overridden.
+        // If the stage takes fewer than `n` arguments, the stage and then its result are each applied by the entry
+        // choice. This boxes nothing where both have a typed entry that the closure's class overrides.
         std::vector<std::pair<i32, Label>> cases;
         for (size_t k = 1; k < n; ++k) {
             cases.emplace_back(static_cast<i32>(k), cb.newLabel());
@@ -1146,7 +1178,6 @@ std::string ClosurePlan::emitProgramEntry(ClassBuilder &cw, const std::string &s
         resultLetter(cb, res);
         cb.returnValue();
     } else {
-        // Five to eight arguments: a closure that does not override this goes through Closure.apply.
         cb.load(recv);
         cb.iconst(static_cast<i32>(n));
         cb.anewarray(rt::Object);
@@ -1165,7 +1196,7 @@ std::string ClosurePlan::emitProgramEntry(ClassBuilder &cw, const std::string &s
 
 
 std::string ClosurePlan::emitClasses(ModuleBuilder &builder) const {
-    // eco/program/Fn (§3.2).
+    // `Fn`.
     {
         std::unique_ptr<ClassBuilder> owner = builder.newClass(fn_class);
         ClassBuilder &cw = *owner;
@@ -1197,7 +1228,7 @@ std::string ClosurePlan::emitClasses(ModuleBuilder &builder) const {
         }
     }
 
-    // Capture-layout classes (§4.2).
+    // The capture-layout classes.
     for (const CapsClass &C : caps) {
         std::unique_ptr<ClassBuilder> owner = builder.newClass(C.name);
         ClassBuilder &cw = *owner;
@@ -1231,7 +1262,7 @@ std::string ClosurePlan::emitClasses(ModuleBuilder &builder) const {
         }
     }
 
-    // Target classes (§4).
+    // The closure classes.
     for (const ClosureClass &K : classes) {
         std::unique_ptr<ClassBuilder> owner = builder.newClass(K.name);
         ClassBuilder &cw = *owner;
@@ -1249,7 +1280,6 @@ std::string ClosurePlan::emitClasses(ModuleBuilder &builder) const {
                 return "class " + K.name + ": " + s.error().message;
             }
         }
-        // <init>.
         {
             std::unique_ptr<MethodBuilder> mo = cw.method(Acc::Public, "<init>", K.ctorDesc());
             MethodBuilder &cb = *mo;
@@ -1265,8 +1295,8 @@ std::string ClosurePlan::emitClasses(ModuleBuilder &builder) const {
                     cb.putField(K.name, "cs", rt::ObjArrDesc);
                 }
             } else {
-                // The captures go to the layout class; a self slot is `this` (written after the super
-                // call), a sibling slot null until the group is wired (§4.6).
+                // `this` cannot be passed before the superclass is constructed, so a self slot is written after that.
+                // The code that creates the group writes the sibling slots.
                 const CapsClass &C = capsOf(K);
                 size_t p = 0;
                 for (size_t i = 0; i < K.n; ++i) {
@@ -1302,7 +1332,7 @@ std::string ClosurePlan::emitClasses(ModuleBuilder &builder) const {
             }
         }
         if (K.wide) {
-            // sat: (captures ++ a) or a, to the target's Object[] (§4.7).
+            // The target takes the captures and the arguments in one array, so nothing is unboxed.
             std::unique_ptr<MethodBuilder> mo =
                 cw.method(Acc::Public, "sat", "([Ljava/lang/Object;)Ljava/lang/Object;");
             MethodBuilder &cb = *mo;
@@ -1341,7 +1371,7 @@ std::string ClosurePlan::emitClasses(ModuleBuilder &builder) const {
         }
     }
 
-    // Typed PAP classes (§5.2).
+    // The typed PAP classes.
     for (const PapClass &P : paps) {
         const ClosureClass &K = classes[P.base];
         const FuncSym &t = *K.target;
@@ -1386,7 +1416,8 @@ std::string ClosurePlan::emitClasses(ModuleBuilder &builder) const {
         if (std::string e = emitEntries(cw, f, P.sig, *this); !e.empty()) {
             return e;
         }
-        // heldCount()I and heldValue(I)Object.
+        // Code that knows only that a closure holds arguments reads them through `heldCount` and `heldValue`. Captures
+        // are not counted.
         {
             std::unique_ptr<MethodBuilder> mo = cw.method(Acc::Public, "heldCount", "()I");
             MethodBuilder &cb = *mo;

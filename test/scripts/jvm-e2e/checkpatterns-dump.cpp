@@ -1,18 +1,37 @@
-// checkpatterns-dump.cpp — the C++ side of `run-jvm-e2e.js --self-test`'s parser comparison
-// (plans/jvm-phase2-03-runner.md step 9): reads each test source named on the command line with
-// the one authoritative reader, test/CheckPatterns.hpp, and prints what it found in the record
-// format of selftest.js dumpRecord(), which prints the same records from jvm-e2e/directives.js.
-// The two outputs must be identical. Built by the self-test (`c++ -std=c++20 -I test`) into
-// <build>/test-jvm/tools/; not part of any CMake target.
+// The comment lines that say how to run an Elm test and what it must print, its *directives*, have more than one
+// reader. The C++ one is test/CheckPatterns.hpp, and the JVM test runner has its own in JavaScript, `directives.js`. If
+// the two came to disagree, a test could check one thing natively and another on the JVM without anyone noticing.
 //
-// Per file: "FILE <path>", then one line per item, values escaped by esc():
-//   P <neg> <kind> <pattern> [<&|/><continuation>]...   each CHECK-family pattern (-- CHECK:)
-//   M <neg> <pattern> ...                              each CHECK-MLIR-family pattern
-//   EXIT|STDIN|CE|FSIZE|DELAY|BOXES|XFB <value>        when present (XFB: the -- XFAIL-BOXES: reason)
-//   ENV <name>=<value>, UNSET <name>
-//   V <which> <diagnostic>   verifyPatterns(Unordered) against: the source itself (src), the empty
-//                            output (empty) and the patterns' own text one per line (self)
-//   ERR <what>               a directive the reader rejects (the rest of the record is then empty)
+// This program is the C++ half of a comparison of the two. It reads each file named on its command line with
+// CheckPatterns.hpp and prints a record of what it found. `dumpRecord` in `selftest.js` builds the same kind of record
+// from `directives.js`, and `run-jvm-e2e.js --self-test` compares the two, file by file. That self-test also compiles
+// this program, which is in no CMake target. If it finds no C++ compiler, it skips the comparison and does not count
+// that as a failure. The program judges nothing: a file with a rejected directive does not change its exit status,
+// which is 0.
+//
+// The printed text, its order and its spacing are a protocol: change them only together with `dumpRecord`. A record is
+// the line `FILE <path>`, then these lines, in this order. `esc` escapes the values, but not the numbers or the path.
+//
+//   P <neg> <kind> <pattern> [<&|/><continuation>]...
+//                      One CHECK directive with the prefix `-- CHECK:`. <neg> is 1 for a CHECK-NOT and 0 otherwise, and
+//                      <kind> is `check`, `dag` or `label`. A CHECK-SAME attached to it follows `&`, a CHECK-NEXT `/`.
+//   M ...              The same for the prefix `-- CHECK-MLIR:`.
+//   EXIT, STDIN, CE, FSIZE, DELAY, BOXES, XFB, each followed by a value
+//                      The directives EXIT, STDIN, COMPILE-ERROR, RLIMIT-FSIZE, STDIN-DELAY-MS, BOXES and XFAIL-BOXES,
+//                      each only if the file has it.
+//   ENV <name>=<value> One `-- ENV:` line, with any `${VAR}` in the value left as written.
+//   UNSET <name>       One name from an `-- UNSETENV:` line.
+//   V <which> <diagnostic>
+//                      The result of matching the P patterns, in `CheckOrder::Unordered`, against one text. The
+//                      diagnostic is empty if each positive pattern matches, with its continuations, and no CHECK-NOT
+//                      does. There are three such lines: `src` is for the file itself, `empty` for an empty text, and
+//                      `self` for the patterns' own texts, continuations and CHECK-NOTs included, one to a line.
+//
+// If the reader rejects a directive, `ERR <message>` is the only line after `FILE`. The self-test ignores the message,
+// so two readers that reject a file for different reasons count as agreeing.
+//
+// Among what is not compared: the directives with no line above, such as XFAIL-NATIVE, CONFIG and LINUX-ONLY; matching
+// the M patterns; and matching in `CheckOrder::Ordered`, which `directives.js` does not have.
 #include "CheckPatterns.hpp"
 
 #include <fstream>
@@ -21,6 +40,9 @@
 
 namespace {
 
+/// Returns `s` with each backslash doubled and each byte outside printable ASCII written as `\x` and two lowercase hex
+/// digits, so that a value never breaks its line. Spaces are kept, so a space inside a pattern looks like the one that
+/// separates two fields.
 std::string esc(const std::string& s) {
     static const char* hex = "0123456789abcdef";
     std::string o;
@@ -32,6 +54,7 @@ std::string esc(const std::string& s) {
     return o;
 }
 
+/// Returns the name of `k` in a P or M line, a string literal.
 const char* kindName(eco_test::CheckPattern::Kind k) {
     switch (k) {
         case eco_test::CheckPattern::Kind::Dag: return "dag";
@@ -40,6 +63,7 @@ const char* kindName(eco_test::CheckPattern::Kind k) {
     }
 }
 
+/// Prints one line for each pattern in `ps`, starting with `tag`, which must not be null.
 void dumpPatterns(const char* tag, const std::vector<eco_test::CheckPattern>& ps) {
     for (const auto& p : ps) {
         std::cout << tag << ' ' << (p.negated ? 1 : 0) << ' ' << kindName(p.kind) << ' ' << esc(p.pattern);
@@ -50,10 +74,12 @@ void dumpPatterns(const char* tag, const std::vector<eco_test::CheckPattern>& ps
     }
 }
 
+/// Prints the record of the file at `path`. A file that cannot be opened gives the record of an empty one.
 void dumpFile(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     std::cout << "FILE " << path << '\n';
+    // Everything is read before anything more is printed, so a rejected directive leaves no partial record.
     try {
         auto ps = eco_test::extractCheckPatterns(content, "-- CHECK:", "-- CHECK-NOT:");
         auto ms = eco_test::extractCheckPatterns(content, "-- CHECK-MLIR:", "-- CHECK-MLIR-NOT:");
@@ -93,6 +119,7 @@ void dumpFile(const std::string& path) {
 
 }  // namespace
 
+/// Prints the record of each file named on the command line, in order.
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) dumpFile(argv[i]);
     return 0;

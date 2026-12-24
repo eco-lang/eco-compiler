@@ -3,31 +3,32 @@
 // Building an Elm list one prepend at a time allocates one cons cell per
 // element. This pass rewrites list builders of that kind, in programs compiled
 // for chunked lists, so that they push each element onto the runtime's list
-// scratch stack and build the whole list with one call at the end, which can
-// produce a dense chunk instead of a chain of cells.
+// scratch stack and build the whole list with one call at the end. That call
+// can put runs of elements into one object, a chunk, instead of a cell each.
 //
-// The list scratch stack is a runtime stack of pending list elements. Its
-// calls (`eco_scratch_mark`, `eco_scratch_push_boxed`,
+// The list scratch stack is a per-thread runtime stack of pending list
+// elements. Its functions (`eco_scratch_mark`, `eco_scratch_push_boxed`,
 // `eco_scratch_push_scalar`, `eco_scratch_finish`, `eco_scratch_finish_fwd`)
-// are declared in `allocator/RuntimeExports`, which states what each builds.
-// A builder takes a mark, pushes elements, and finishes with the mark. What
-// matters here is the order: `eco_scratch_finish` puts the entries in front
-// of its tail argument in reverse push order, and `eco_scratch_finish_fwd`
-// puts them in front of its rest argument in push order. Boxed entries are GC
-// roots, so code between pushes may allocate. A builder nested inside another
-// is balanced if its own mark and finish both run between two of the outer
-// builder's pushes.
+// are declared in `allocator/RuntimeExports.h`, which states what each does.
+// A builder takes a mark, which is the depth of the stack, pushes elements,
+// and finishes with the mark. What matters here is the order:
+// `eco_scratch_finish` puts the entries in front of a given list in reverse
+// push order, and `eco_scratch_finish_fwd` puts them in front of it in push
+// order. Boxed entries are GC roots, so code between pushes may allocate. A
+// builder nested inside another is balanced if its own mark and finish both
+// run between two of the outer builder's pushes.
 //
-// An element kind is the 2-bit code for a list head used throughout: 0 boxed
-// (`!eco.value`), 1 Int (`i64`), 2 Float (`f64`), 3 Char (`i32`). A scalar is
-// pushed as a 64-bit pattern together with its kind. A prepend is either
-// `eco.construct.list` or a direct `eco.call` of `Elm_Kernel_List_cons` or
-// its `_Int`, `_Float` and `_Char` variants; both carry the head as operand 0
-// and the tail as operand 1.
+// A prepend is either `eco.construct.list` or a direct `eco.call` of
+// `Elm_Kernel_List_cons` or its `_Int`, `_Float` and `_Char` variants. Both
+// carry the head as operand 0 and the tail as operand 1. The element kind of
+// a prepend is the slot kind of its head: 0 boxed (`!eco.value`), 1 Int
+// (`i64`), 2 Float (`f64`), 3 Char (`i32`). A head of kind 1 to 3 is pushed as
+// a 64-bit pattern together with its kind.
 //
 // The pass does nothing unless some `func.func` in the module has the
 // `eco.list_chunks` attribute. When one does, it considers every function in
-// the module. It has two rewrites, called Phase 1 and 2 in the code:
+// the module that has a body. It has two rewrites, called Phase 1 and Phase 2
+// in the code:
 //
 // - Phase 1 rewrites `scf.while` loops that have a cons-accumulator: an
 //   iteration argument that every path through the loop body either passes
@@ -35,21 +36,27 @@
 //   `scf.if`, `scf.index_switch` or `eco.case`. Each prepend becomes a push
 //   at the same place, the accumulator is passed on unchanged, and
 //   `eco_scratch_finish` after the loop builds the list in front of the
-//   loop's initial value. Pushes run in the order the prepends ran and finish
-//   reverses them, so the result is the list the loop would have built.
-// - Phase 2 rewrites unwind-cons recursion: a function whose returned value
-//   is a chain of prepends around a call to itself. Each prepend becomes a
-//   push placed before the recursion, the function returns what lies under
-//   the prepends unchanged, and every call from another function is wrapped
-//   in a mark and an `eco_scratch_finish_fwd`.
+//   loop's initial value. Pushes run in the order the prepends ran, and the
+//   finish reverses them, as prepending does. Some loops that this gives a
+//   wrong result are not rejected (see `walkChain` and `tryRewrite`).
+// - Phase 2 rewrites unwind-cons recursion: a function that returns a chain of
+//   prepends which ends, on at least one path, at a call to the function
+//   itself. The chain needs a prepend somewhere, not necessarily on that path.
+//   Each prepend becomes a push. It has to run before the pushes for the rest
+//   of the chain under it, and only when its path is taken. Neither is checked,
+//   and for some functions the finished list has its elements in the wrong
+//   order or has extra ones (see `walkUnwind`). The function returns what lies
+//   under the prepends, and every call from outside the function is wrapped in
+//   a mark and an `eco_scratch_finish_fwd`.
 //
-// `eco.list.map` and the other List templates are expanded by EcoSpanTemplate (plans/eco-span-05).
+// `eco.list.map` and the other list ops that take a callback are not handled
+// here. The pass from `createEcoSpanTemplatePass` expands them.
 //
 // The pass declares the runtime functions its rewrites call as private kernel
 // functions. Two read-only scans run in parallel through `eco::forEachChunk`;
 // every rewrite runs on the calling thread. When `ECO_LIST_TEMPLATE_DEBUG` is
 // set to any value, the pass prints to stderr how many candidates each phase
-// rewrote and why the others were rejected.
+// rewrote and why it rejected others.
 //
 //===----------------------------------------------------------------------===//
 
@@ -79,21 +86,23 @@ using namespace ::eco;
 
 namespace {
 
-// The runtime function that returns the current scratch-stack mark.
+/// The runtime function that returns the current scratch-stack mark.
 constexpr const char *kMarkFn = "eco_scratch_mark";
-// The runtime function that pushes one boxed element.
+/// The runtime function that pushes one boxed element.
 constexpr const char *kPushBoxedFn = "eco_scratch_push_boxed";
-// The runtime function that pushes one scalar element as its 64-bit pattern and element kind.
+/// The runtime function that pushes one scalar element as its 64-bit pattern and element kind.
 constexpr const char *kPushScalarFn = "eco_scratch_push_scalar";
-// The runtime function that builds the entries above a mark, in reverse push order, in front of a tail.
+/// The runtime function that builds the entries above a mark, in reverse push order, in front of a tail.
 constexpr const char *kFinishFn = "eco_scratch_finish";
-// The runtime function that builds the entries above a mark, in push order, in front of a rest.
+/// The runtime function that builds the entries above a mark, in push order, in front of a rest.
 constexpr const char *kFinishFwdFn = "eco_scratch_finish_fwd";
 
-/**
- * Counts of Phase 1 candidates and the reasons they were rejected, printed
- * when `ECO_LIST_TEMPLATE_DEBUG` is set.
- */
+/// Counts of what Phase 1 examined and rewrote, and of the reasons it rejected
+/// candidates, printed when `ECO_LIST_TEMPLATE_DEBUG` is set.
+///
+/// `whiles` and `rewritten` count loops. `valueArgs` counts the `!eco.value`
+/// iteration arguments examined, and the reasons from `beforeFwd` to `kinds`
+/// each count such arguments.
 struct BailStats {
     unsigned whiles = 0, valueArgs = 0, beforeFwd = 0, beforeUses = 0,
              chainFail = 0, chainEmpty = 0, baseUses = 0, kinds = 0,
@@ -101,7 +110,7 @@ struct BailStats {
     // Reasons `walkChain` rejected a chain.
     unsigned wcBlockArg = 0, wcConsUses = 0, wcHeadTy = 0,
              wcRegionShape = 0, wcMultiUse = 0, wcOtherOp = 0;
-    // Prints the counts to stderr.
+    /// Prints the counts to stderr.
     void dump() {
         fprintf(stderr,
                 "[eco-list-template] whiles=%u valueArgs=%u bail{beforeFwd=%u "
@@ -117,18 +126,17 @@ struct BailStats {
     }
 };
 
-/**
- * Counts of functions Phase 2 considered and the reasons it rejected them,
- * printed when `ECO_LIST_TEMPLATE_DEBUG` is set.
- *
- * The pass keeps two: one over every function, and one over functions whose
- * name contains `List_foldrHelper_$_`. Counting has no effect on the output.
- */
+/// Counts of functions Phase 2 considered and the reasons it rejected them,
+/// printed when `ECO_LIST_TEMPLATE_DEBUG` is set.
+///
+/// The pass keeps two: one over every function with a body, and one over those
+/// whose name contains `List_foldrHelper_$_`. Counting has no effect on the
+/// output.
 struct UnwindBailStats {
     unsigned seen = 0, multiBlock = 0, retShape = 0, walkFail = 0,
              noLinks = 0, noSelfCalls = 0, kindMix = 0, selfEscape = 0,
              domFail = 0, useShape = 0, noOuter = 0, ok = 0;
-    // Prints the counts to stderr, labelled with `what`.
+    /// Prints the counts to stderr, labelled with `what`, which must not be null.
     void tally(const char *what) {
         fprintf(stderr,
                 "[eco-list-template] unwind-bail(%s) seen=%u ok=%u "
@@ -140,20 +148,18 @@ struct UnwindBailStats {
     }
 };
 
-/**
- * One prepend found in a cons chain, with its element kind.
- *
- * `op` points into the IR being rewritten and is valid until the rewrite
- * erases it.
- */
+/// One prepend found in a cons chain, with its element kind.
+///
+/// `op` points into the IR being rewritten and is valid until the rewrite
+/// erases it.
 struct ConsLink {
     Operation *op;
     int64_t kind;  // 2-bit element kind (0 boxed, 1 Int, 2 Float, 3 Char)
 };
 
-// Returns the element kind of `op` if it is a direct call of
-// `Elm_Kernel_List_cons` or one of its typed variants with two operands and
-// one result, and -1 otherwise.
+/// Returns the element kind of `op` if it is a direct call of
+/// `Elm_Kernel_List_cons` or one of its typed variants with two operands and
+/// one result, and -1 otherwise.
 int64_t kernelConsKind(Operation *op) {
     auto call = dyn_cast<eco::CallOp>(op);
     if (!call)
@@ -170,34 +176,41 @@ int64_t kernelConsKind(Operation *op) {
         .Default(-1);
 }
 
-/**
- * The prepends found for one `scf.while` iteration argument by `walkChain`
- * and `walkChainQ`, and whether the walk accepted it.
- */
+/// The prepends found by `walkChain` and `walkChainQ` for one `scf.while`
+/// iteration argument and its secondary slots (see `tryRewrite`), and whether
+/// the walks accepted them.
+///
+/// The pointers into the IR are valid until the loop is rewritten.
 struct Chain {
     SmallVector<ConsLink, 8> conses;
-    // The exact operand slots through which the base (after-region block
-    // argument) is allowed to be used. After the walk, every use of the
-    // base must be one of these.
+    // The operands through which the walks reached the base, which is the
+    // argument's after-region block argument. The loop can be rewritten only
+    // if every use of the base is one of these.
     SmallPtrSet<OpOperand *, 8> baseUses;
     // False once a walk has rejected the chain; later walks then do nothing.
     bool ok = true;
     // Where to count rejection reasons, or null when not counting.
     BailStats *bs = nullptr;
-    llvm::SmallVector<Operation *, 4> otherOps;  // debug: chain-breaking ops
+    llvm::SmallVector<Operation *, 4> otherOps;  // Operations that ended a walk, kept only when counting.
 };
 
-// Follows `v` back towards `base` and records it in `ch` if `v` is `base`
-// with zero or more prepends in front, of which some may be conditional.
-//
-// `slot` is the operand that consumes `v`. Each operand through which `base`
-// is reached is added to `ch.baseUses`, and each prepend to `ch.conses`. The
-// walk passes through a single-use result of `scf.if`, `scf.index_switch` or
-// `eco.case` by following the same result of every region's single-block
-// yield. Any other defining operation, a block argument other than `base`,
-// a prepend whose result has more than one use, or a head whose type does not
-// match its element kind sets `ch.ok` to false. A value equal to `altBase`,
-// when given, is accepted and not recorded.
+/// Follows `v` back towards `base` and records it in `ch` if `v` is `base`
+/// with zero or more prepends in front, of which some may be conditional.
+///
+/// `slot` is the operand that consumes `v`. Each operand through which `base`
+/// is reached is added to `ch.baseUses`, and each prepend to `ch.conses`. The
+/// walk passes through a single-use result of `scf.if`, `scf.index_switch` or
+/// `eco.case` by following the same result of every region's single-block
+/// yield. Any other defining operation, a region of another shape, a block
+/// argument other than `base`, a prepend whose result has more than one use, or
+/// a head whose type does not match its element kind sets `ch.ok` to false.
+/// `altBase`, when not null, is accepted wherever `base` is, and is not
+/// recorded.
+///
+/// The walk does not check that a prepend is inside the region whose yield uses
+/// it. A prepend placed before an `scf.if` and yielded by one branch is accepted,
+/// and the push that replaces it runs whichever branch is taken. When another
+/// branch is taken, the finished list has an element that it should not have.
 void walkChain(Value v, Value base, OpOperand &slot, Chain &ch,
                Value altBase = nullptr) {
     if (!ch.ok)
@@ -206,8 +219,7 @@ void walkChain(Value v, Value base, OpOperand &slot, Chain &ch,
         ch.baseUses.insert(&slot);
         return;
     }
-    // Secondary (result-slot) walks may thread their own placeholder
-    // through unchanged on continue iterations.
+    // A secondary slot (see tryRewrite) may pass its own argument on unchanged.
     if (altBase && v == altBase)
         return;
     Operation *def = v.getDefiningOp();
@@ -239,7 +251,6 @@ void walkChain(Value v, Value base, OpOperand &slot, Chain &ch,
             return;
         }
         ch.conses.push_back(ConsLink{def, consKind});
-        // Both link forms carry (head, tail) as operands 0/1.
         walkChain(def->getOperand(1), base, def->getOpOperand(1), ch,
                   altBase);
         return;
@@ -278,18 +289,20 @@ void walkChain(Value v, Value base, OpOperand &slot, Chain &ch,
     ch.ok = false;
 }
 
-// Walks a secondary result slot of a loop, as `walkChain` does, but taking
-// account of the loop's done flag.
-//
-// `vq` is the value yielded in the slot and `vd` the done flag yielded
-// alongside it. Where `vd` is the constant false, the iteration continues and
-// the slot is not read, so any value is accepted; a direct yield of `base`
-// there is still recorded in `ch.baseUses`. Where `vd` is the constant true,
-// or is not known, the slot must be `baseQ` (the slot's own iteration
-// argument) or a chain rooted at `base`. A constant there, such as an empty
-// list returned on exit, rejects the chain. Where `vq` and `vd` are results of
-// the same `scf.if`, `scf.index_switch` or `eco.case`, each region's yields
-// are walked in turn.
+/// Walks a secondary slot of a loop (see `tryRewrite`), as `walkChain` does,
+/// but taking account of the loop's done flag.
+///
+/// `vq` is the value yielded in the slot, `slotQ` the operand that yields it,
+/// and `vd` the done flag yielded alongside it. Where `vd` is the constant
+/// false, any value is accepted, and a direct yield of `base` is recorded in
+/// `ch.baseUses`. The walk does not check that the next iteration leaves the
+/// slot unread. If `base` is yielded there and the next iteration reads the
+/// slot, it reads a list without the pushed elements. Where `vd` is the
+/// constant true, or is not known, `vq` must be a chain of zero or more
+/// prepends rooted at `base` or at `baseQ`, the slot's own after-region
+/// argument. A constant there, such as an empty list returned on exit, rejects
+/// the chain. Where `vq` and `vd` are results of the same `scf.if`,
+/// `scf.index_switch` or `eco.case`, each region's yields are walked in turn.
 void walkChainQ(Value vq, Value vd, Value base, Value baseQ,
                 OpOperand &slotQ, Chain &ch) {
     if (!ch.ok)
@@ -307,8 +320,8 @@ void walkChainQ(Value vq, Value vd, Value base, Value baseQ,
         }
         if (isBool) {
             if (isFalse) {
-                // Continue arm: the slot is dead; account a direct base
-                // yield so the closure check stays exact.
+                // Any value is accepted, but a direct yield of the base is a
+                // use that the caller must find recorded.
                 if (vq == base)
                     ch.baseUses.insert(&slotQ);
                 return;
@@ -348,9 +361,9 @@ void walkChainQ(Value vq, Value vd, Value base, Value baseQ,
     walkChain(vq, base, slotQ, ch, baseQ);
 }
 
-// Adds a private declaration of `name` with type `ft` to the end of `m`,
-// marked as a kernel function with the given logical parameter and result
-// types, unless `m` already has a function of that name.
+/// Adds a private declaration of `name` with type `ft` to the end of `m`,
+/// marked as a kernel function with the given logical parameter and result
+/// types, unless `m` already has a `func.func` of that name.
 void ensureDecl(ModuleOp m, StringRef name, FunctionType ft,
                 ArrayRef<StringRef> paramKinds,
                 ArrayRef<StringRef> resultKinds) {
@@ -365,13 +378,11 @@ void ensureDecl(ModuleOp m, StringRef name, FunctionType ft,
     f->setAttr("eco.logical_result_types", b.getStrArrayAttr(resultKinds));
 }
 
-/**
- * The `eco-list-template` pass: the three rewrites this file describes.
- *
- * The data members are the Phase 2 symbol-use index and flags, which
- * `runOnOperation` resets at the start of Phase 2, and the debug lists, which
- * are never cleared.
- */
+/// The `eco-list-template` pass: the two rewrites this file describes.
+///
+/// The data members are the Phase 2 symbol-use index and flags, which
+/// `runOnOperation` resets at the start of Phase 2, and the debug lists, which
+/// are never cleared.
 struct EcoListTemplatePass
     : public PassWrapper<EcoListTemplatePass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoListTemplatePass)
@@ -404,8 +415,8 @@ struct EcoListTemplatePass
         BailStats bs;
         bool debug = std::getenv("ECO_LIST_TEMPLATE_DEBUG") != nullptr;
 
-        // One parallel pre-scan finds the functions holding an scf.while, so the serial phases below walk
-        // only those, in module order.
+        // Finds the functions that hold an scf.while, so that the serial walk
+        // below visits only those, in module order.
         SmallVector<func::FuncOp> withWhile;
         {
             SmallVector<func::FuncOp> all;
@@ -426,8 +437,8 @@ struct EcoListTemplatePass
                     withWhile.push_back(all[i]);
             }
         }
-        // Post-order walk: inner loops are transformed before outer ones,
-        // which is what keeps nested mark/finish pairs balanced.
+        // The walk is post-order, so the operations inside a loop have been
+        // visited before a rewrite of that loop erases some of them.
         for (func::FuncOp f : withWhile)
             f.walk([&](scf::WhileOp w) {
                 bs.whiles++;
@@ -435,9 +446,8 @@ struct EcoListTemplatePass
                     bs.rewritten++;
             });
 
-        // Phase 2: unwind-cons recursion (cons around a self-call result,
-        // the foldr/encoder family). Snapshot the function list first --
-        // rewrites add call-site wrappers inside other functions.
+        // Phase 2. The functions are listed first because a rewrite can add
+        // declarations to the module.
         SmallVector<func::FuncOp, 64> fns;
         for (auto f : m.getBody()->getOps<func::FuncOp>())
             if (!f.getBody().empty())
@@ -478,32 +488,52 @@ struct EcoListTemplatePass
         }
     }
 
-    // The Phase 2 index of symbol uses, built once per run by the first
-    // `tryRewriteUnwind` call. `useIndexFailed` is never set to true.
-    // `finishFwdMade` records that `eco_scratch_finish_fwd` has been declared.
+    /// The Phase 2 index: for each symbol, the operations that refer to it. It is
+    /// built at most once per run, by the first `tryRewriteUnwind` call that
+    /// needs it. A prepend erased since then leaves a dangling pointer under
+    /// the name of the kernel function it called, so the entry of a cons kernel
+    /// function must not be read. `tryRewriteUnwind` reads only the entry of a
+    /// function whose return chain has a prepend and a self-call.
+    /// `useIndexFailed` is never set to true. `finishFwdMade` records that
+    /// `eco_scratch_finish_fwd` has been declared.
     bool useIndexBuilt = false, useIndexFailed = false, finishFwdMade = false;
     llvm::DenseMap<StringAttr, SmallVector<Operation *, 2>> useIndex;
 
-    // Operations that ended a chain, and owners of unaccounted base uses, kept
-    // for the debug histograms. These are not cleared between runs.
+    /// Operations that ended a chain, and owners of unaccounted base uses, kept
+    /// for the debug histograms. An entry of `debugBaseUseOwners` can be a
+    /// prepend that a later rewrite in the same run erases. Neither list is
+    /// cleared between runs, so entries from an earlier run may dangle too. The
+    /// histograms read the entries without checking.
     llvm::SmallVector<Operation *, 16> debugOtherOps;
     llvm::SmallVector<Operation *, 16> debugBaseUseOwners;
 
-    // Rewrites the first cons-accumulator iteration argument of `w` that
-    // qualifies, and returns whether it rewrote one.
-    //
-    // An `!eco.value` argument qualifies when its before-region argument is used
-    // only to forward it through `scf.condition` in the same position, the value
-    // yielded for it is a chain of prepends rooted at its after-region argument
-    // (see `walkChain`), every prepend has the same element kind, and there is at
-    // least one prepend. A use of the after-region argument that is not part of
-    // the chain is allowed only where it is yielded, possibly through region
-    // results, into another position: a secondary result slot. Such a slot must
-    // itself be forwarded unchanged through `scf.condition`, and is checked with
-    // `walkChainQ` against the loop's single `i1` argument if there is one. Only
-    // one argument per loop is rewritten. `declsMade` records whether the
-    // runtime declarations have been added. Counts go to `bs` when it is not
-    // null.
+    /// Rewrites the first cons-accumulator iteration argument of `w` that
+    /// qualifies, and returns whether it rewrote one.
+    ///
+    /// An `!eco.value` argument qualifies when its before-region argument is
+    /// used only to forward it through `scf.condition` in the same position,
+    /// the value yielded for it is its after-region argument with zero or more
+    /// prepends in front (see `walkChain`), every prepend found has the same
+    /// element kind, and at least one is found. The prepends found include
+    /// those in the secondary slots described next, so the argument's own chain
+    /// may have none. A use of the after-region argument that is not part of
+    /// the chain is allowed only where it is yielded, possibly through region
+    /// results, into another position, which is then a secondary slot. The slot
+    /// can be an ordinary argument of the loop, not only one that carries a
+    /// result out of it. The before-region argument of such a slot must also be
+    /// used only to forward it through `scf.condition` in the same position,
+    /// and the slot is checked with `walkChainQ` against the loop's `i1`
+    /// argument if there is exactly one, and with `walkChain` otherwise. Only
+    /// one argument per loop is rewritten.
+    ///
+    /// Other uses of a secondary slot's after-region argument are not examined, so
+    /// a loop whose body reads the slot is accepted. After the rewrite the
+    /// accumulator argument holds the loop's initial value in every iteration, so
+    /// a body that reads the accumulator through such a slot gets a list without
+    /// the pushed elements.
+    ///
+    /// `declsMade` records whether the shared runtime declarations have been added.
+    /// Counts go to `bs` when it is not null.
     bool tryRewrite(ModuleOp m, scf::WhileOp w, bool &declsMade,
                     BailStats *bs) {
         auto condOp = w.getConditionOp();
@@ -515,9 +545,8 @@ struct EcoListTemplatePass
                 continue;
             if (bs) bs->valueArgs++;
 
-            // Before region: the candidate arg must pass through untouched —
-            // its single use is the condition's forwarded operand p (operand
-            // p + 1 on scf.condition; operand 0 is the i1 condition).
+            // The arguments of scf.condition start at operand 1. Operand 0 is
+            // the i1 condition.
             Value beforeArg = w.getBefore().getArgument(p);
             if (condOp.getArgs()[p] != beforeArg) {
                 if (bs) bs->beforeFwd++;
@@ -535,7 +564,6 @@ struct EcoListTemplatePass
                 continue;
             }
 
-            // After region: yield operand p must be base extended by conses.
             Value base = w.getAfterArguments()[p];
             Chain ch;
             ch.bs = bs;
@@ -549,22 +577,18 @@ struct EcoListTemplatePass
                 continue;
             }
 
-            // Joinpoint-normalized TCO loops carry a done-flag and a RESULT
-            // slot: at the exit iteration the accumulated list is yielded
-            // into slot q as well (downstream reads result q, not p). Any
-            // base use at another yield position nominates q as a secondary
-            // slot: every path there must be its own placeholder identity or
-            // a chain rooted at the primary base. Post-rewrite both results
-            // collapse to threaded inits, and result p (pure base thread) is
-            // exactly finish's `next`.
+            // A loop made from a tail-recursive function can carry a done flag
+            // and a result slot: the iteration that ends the loop yields the
+            // accumulated list into slot q, and the code after the loop reads
+            // result q, not p. A base use yielded at any other position makes
+            // that position a secondary slot, whether or not it is a result slot.
             SmallVector<unsigned, 2> qSlots;
             bool basesOk = true;
             for (OpOperand &u : base.getUses()) {
                 if (ch.baseUses.count(&u))
                     continue;
-                // Ascend from the use through single-use region results to
-                // the top-level yield slot it feeds (region terminators
-                // inside the case tree yield the base into the result slot).
+                // Ascend from the use through single-use region results to the
+                // yield operand of the loop that it feeds.
                 OpOperand *cur = &u;
                 int q = -1;
                 while (true) {
@@ -620,7 +644,8 @@ struct EcoListTemplatePass
                     ch.ok = false;
                     break;
                 }
-                // Locate the done flag: the unique i1 iter arg, if any.
+                // The done flag is taken to be the only i1 argument; -2 means
+                // that there are several.
                 int done = -1;
                 for (unsigned i = 0; i < n; ++i) {
                     if (w.getInits()[i].getType().isInteger(1)) {
@@ -646,8 +671,8 @@ struct EcoListTemplatePass
                 if (bs) bs->chainEmpty++;
                 continue;
             }
-            // Re-verify closure: every base use must now be recorded (the
-            // q walks visit the region-terminator slots arm-wise).
+            // The secondary walks may have recorded the base uses that the
+            // first check left open. Now every use must be recorded.
             for (OpOperand &u : base.getUses()) {
                 if (!ch.baseUses.count(&u)) {
                     basesOk = false;
@@ -659,7 +684,6 @@ struct EcoListTemplatePass
                 continue;
             }
 
-            // All conses must agree on the element kind.
             int64_t kind = ch.conses.front().kind;
             bool kindsOk = true;
             for (auto &c : ch.conses) {
@@ -674,17 +698,28 @@ struct EcoListTemplatePass
             }
 
             rewrite(m, w, p, qSlots, ch, kind, declsMade);
-            return true;  // one accumulator per while (scratch contiguity)
+            return true;  // Pushes of two accumulators would mix on the one scratch stack.
         }
         return false;
     }
 
-    // Rewrites argument `p` of `w`, whose prepends `ch` holds, to use the
-    // scratch stack: a mark before the loop, a push in place of each prepend,
-    // and an `eco_scratch_finish` of the loop's result `p` after it with element
-    // kind `kind`. Uses of result `p` and of each secondary slot in `qSlots` are
-    // replaced by the finished list. Declares the runtime functions first unless
-    // `declsMade` is already true.
+    /// Rewrites argument `p` of `w` to use the scratch stack: a mark before the
+    /// loop, a push in place of each prepend in `ch`, and an
+    /// `eco_scratch_finish` of the loop's result `p` after it with element kind
+    /// `kind`. Erases the prepends, which leaves the pointers in `ch.conses`
+    /// dangling. Declares the shared runtime functions first unless `declsMade`
+    /// is already true.
+    ///
+    /// Uses of result `p` and of each secondary slot in `qSlots` are replaced by
+    /// the finished list. That is right only if the loop would have ended with the
+    /// accumulated list in each of those slots. A loop that can end with a slot's
+    /// initial value is not detected. Nor is a loop whose body reads a secondary
+    /// slot. If the slot was given the accumulator, such a read gets a list without
+    /// the pushed elements, whatever the results are replaced with.
+    ///
+    /// `ch` can hold prepends made onto a secondary slot's own argument. These
+    /// become pushes too, so the list that replaces result `p` can gain
+    /// elements that the loop did not put there.
     void rewrite(ModuleOp m, scf::WhileOp w, unsigned p,
                  ArrayRef<unsigned> qSlots, Chain &ch, int64_t kind,
                  bool &declsMade) {
@@ -747,8 +782,7 @@ struct EcoListTemplatePass
             loc, TypeRange{value}, ValueRange{mark.getResults()[0], res, kc},
             FlatSymbolRefAttr::get(ctx, kFinishFn), nullptr, nullptr);
         res.replaceAllUsesExcept(fin.getResults()[0], fin);
-        // Secondary result slots carried the same accumulated list out of
-        // the exit iteration; their post-rewrite value is a placeholder.
+        // The loop no longer carries the list in the secondary slots either.
         for (unsigned q : qSlots)
             w.getResult(q).replaceAllUsesWith(fin.getResults()[0]);
     }
@@ -756,39 +790,41 @@ struct EcoListTemplatePass
     //===------------------------------------------------------------------===//
     // Phase 2: unwind-cons recursion.
     //
-    // Shape: a single-block function whose return value is a chain of prepends
-    // ending at either a call to the function itself (the recursion) or any
-    // other value (the rest). The chain may pass through the results of scf.if,
-    // scf.index_switch and eco.case. Rewrite: each prepend becomes a push placed
-    // before the operation that leads towards the recursion on its path -- the
-    // self-call for prepends at the same level, the region operation for
-    // prepends outside a region that recurses inside -- so pushes run in the
-    // order of descent. The function then returns the rest unchanged, and every
-    // call from another function becomes mark / call / finish_fwd, which builds
-    // entry[mark] :: ... :: entry[top-1] :: rest.
+    // A candidate is a single-block function whose return value is a chain of
+    // prepends that ends, on each path, at either a call to the function itself
+    // (the recursion) or any other value (the rest). The chain may pass through
+    // the results of scf.if, scf.index_switch and eco.case.
+    //
+    // A push has to run before those of the recursion below it, so it cannot
+    // always stay where the prepend was. It goes before the self-call for
+    // prepends at the same level, and before the region operation for prepends
+    // at a level that ends at one. If the pushes run in the order of descent,
+    // finish_fwd after the outermost call builds entry[mark] :: ... ::
+    // entry[top-1] :: rest. They need not run in that order when a self-call
+    // or a prepend in a region's part of the chain was made before the region
+    // operation (see walkUnwind).
     //===------------------------------------------------------------------===//
 
-    /**
-     * One prepend in a Phase 2 chain and where its push goes.
-     */
+    /// One prepend in a Phase 2 chain and where its push goes.
+    ///
+    /// The pointers refer to the IR being rewritten. `cons` is valid until the
+    /// rewrite erases it, and so is `pushAt` where it is a prepend.
     struct UnwindLink {
-        Operation *cons;    // eco.construct.list or kernel-cons eco.call
-        Operation *pushAt;  // the push precedes this; null until assigned
+        Operation *cons;
+        Operation *pushAt;  // The push goes just before this. Null until assigned.
         int64_t kind;
     };
 
-    /**
-     * The prepends and self-calls found in a function's return chain by
-     * `walkUnwind`, and whether it accepted the chain.
-     */
+    /// The prepends and self-calls found in a function's return chain by
+    /// `walkUnwind`, and whether it accepted the chain.
     struct UnwindPlan {
         SmallVector<UnwindLink, 16> links;
-        SmallVector<Operation *, 4> selfCalls;  // self-calls ending the chain
+        SmallVector<Operation *, 4> selfCalls;  // Only those that end the chain.
         bool ok = true;
     };
 
-    // Sets the push position of each prepend in `run` that has none to before
-    // `barrier`, then empties `run`.
+    /// Sets the push position of each prepend in `run` that has none to before
+    /// `barrier`, then empties `run`.
     void setRunBarrier(SmallVectorImpl<Operation *> &run, Operation *barrier,
                        UnwindPlan &plan) {
         for (Operation *c : run) {
@@ -800,22 +836,41 @@ struct EcoListTemplatePass
         run.clear();
     }
 
-    // Collects into `plan` the prepends and self-calls of the chain ending in
-    // `v`, inside a function named `selfName`, recursing into region results.
-    //
-    // A self-call ends the chain and must be single-use and not musttail. A
-    // region result ends this level and the walk continues into each region's
-    // yield. A block argument, a call of another function or any other
-    // operation is the rest. Prepends at one level get their push before the
-    // self-call or region operation that ends the level, or, when the level ends
-    // at the rest, before the outermost prepend. Sets `plan.ok` to false on any
-    // shape it cannot handle.
+    /// Collects into `plan` the prepends and self-calls of the chain ending in
+    /// `v`, inside a function named `selfName`, recursing into region results.
+    ///
+    /// A self-call ends the chain and must be single-use and not musttail. A
+    /// region result ends this level and the walk continues into each region's
+    /// yield. A block argument, a call of another function or any other
+    /// operation is the rest. Prepends at one level get their push before the
+    /// self-call or region operation that ends the level, or, when the level
+    /// ends at the rest, before the outermost prepend. Sets `plan.ok` to false
+    /// for a self-call that breaks that rule, a prepend or region result that
+    /// does not have exactly one use, a head whose type does not match its
+    /// element kind, and a region that is not a single block ending in a yield
+    /// of the result.
+    ///
+    /// Like `walkChain`, it does not check that a prepend or a self-call is
+    /// inside the region whose yield uses it. Two things can go wrong when one
+    /// is not:
+    ///
+    /// - A self-call outside the region that yields its result runs whichever
+    ///   region is taken. So do a region's pushes if the operation they go
+    ///   before is outside that region. When another region is taken, what was
+    ///   pushed this way stays on the scratch stack, and the finished list has
+    ///   elements that it should not have.
+    /// - A prepend onto the result of a region operation is pushed before that
+    ///   operation. If a self-call or a prepend in a region's part of the chain
+    ///   was made earlier still, its pushes run first, and the finished list
+    ///   can have its elements in the wrong order. Examples are `let rest = f t
+    ///   in h :: (if c then rest else [])` and `let r = k :: ys in h :: (if c
+    ///   then r else f t)`, when the `let` value is computed before the `if`.
     void walkUnwind(Value v, StringRef selfName, UnwindPlan &plan) {
-        SmallVector<Operation *, 8> run;  // outer -> inner cons run
+        SmallVector<Operation *, 8> run;  // The prepends of this level, outermost first.
         while (plan.ok) {
             Operation *def = v.getDefiningOp();
             if (!def)
-                break;  // block-arg leaf = rest
+                break;  // A block argument is the rest.
             int64_t ck = -1;
             if (auto c = dyn_cast<eco::ListConstructOp>(def)) {
                 ck = c.getHeadKind();
@@ -853,7 +908,7 @@ struct EcoListTemplatePass
                     setRunBarrier(run, def, plan);
                     return;
                 }
-                break;  // foreign call result = rest leaf
+                break;  // The result of another call is the rest.
             }
             if (isa<scf::IfOp, scf::IndexSwitchOp, eco::CaseOp>(def)) {
                 if (!v.hasOneUse()) {
@@ -879,30 +934,36 @@ struct EcoListTemplatePass
                 }
                 return;
             }
-            break;  // any other def = rest leaf
+            break;  // Any other value is the rest.
         }
-        // Plain leaf: this run's pushes sit at its outermost cons.
+        // The level ends at the rest, so its pushes go at its outermost prepend.
         if (plan.ok && !run.empty())
             setRunBarrier(run, run.front(), plan);
     }
 
-    // Applies the Phase 2 rewrite to `f` if it qualifies, and returns whether
-    // it did.
-    //
-    // `f` qualifies when its body is one block returning one `!eco.value`, the
-    // return chain (see `walkUnwind`) has at least one prepend and one self-call,
-    // every prepend has the same element kind and a push position, every
-    // self-call in the body ends the chain, every prepend's head dominates its
-    // push position, and every use of `f`'s symbol in the module is a direct
-    // `eco.call` of it returning one `!eco.value`, with at least one call from
-    // another function and none of those musttail. A function referenced in
-    // any other way, such as by a closure, is left alone. `declsMade` records
-    // whether the shared runtime declarations have been added. Counts go to
-    // `all` and `fh` when they are not null.
+    /// Applies the Phase 2 rewrite to `f` if it qualifies, and returns whether
+    /// it did.
+    ///
+    /// `f` qualifies when its body is one block returning one `!eco.value`, the
+    /// return chain (see `walkUnwind`) has at least one prepend and one
+    /// self-call, every prepend has the same element kind and a push position,
+    /// every self-call in the body ends the chain, and every head that an
+    /// operation defines is defined by one that dominates the push position or
+    /// is itself the operation at that position. In the last case the push is
+    /// placed before the operation that defines its head, which is invalid IR.
+    /// Also, every operation in the module that refers to `f`'s symbol must be
+    /// a direct `eco.call` of it. At least one of these calls must be outside
+    /// `f`, and each of those must return one `!eco.value` and not be musttail.
+    /// A function referred to in any other way, such as by a closure, is left
+    /// alone. The visibility of `f` is not tested, so callers outside the
+    /// module are not considered.
+    ///
+    /// `declsMade` records whether the shared runtime declarations have been
+    /// added. Counts go to `all` and `fh` when they are not null.
     bool tryRewriteUnwind(ModuleOp m, func::FuncOp f, bool &declsMade,
                           UnwindBailStats *all = nullptr,
                           UnwindBailStats *fh = nullptr) {
-        // Bump the same counter in both scopes.
+        // Adds one to the same counter of both.
         auto bump = [&](unsigned UnwindBailStats::*slot) {
             if (all)
                 all->*slot += 1;
@@ -949,8 +1010,8 @@ struct EcoListTemplatePass
                 return false;
             }
 
-        // Every self-call in the body must be a chain leaf; otherwise a
-        // recursive result escapes the accumulation.
+        // The result of any other self-call would lack the elements that the
+        // callee now leaves on the scratch stack.
         unsigned selfCallsInBody = 0;
         f.walk([&](eco::CallOp c) {
             auto callee = c.getCalleeAttr();
@@ -962,7 +1023,6 @@ struct EcoListTemplatePass
             return false;
         }
 
-        // Heads must dominate their push sites.
         DominanceInfo dom(f);
         for (auto &l : plan.links) {
             Value h = l.cons->getOperand(0);
@@ -974,16 +1034,13 @@ struct EcoListTemplatePass
             }
         }
 
-        // Every module-wide use must be a direct, non-musttail eco.call.
-        // One module walk indexes every symbol's uses, reused for every
-        // candidate. Phase 2 rewrites only add calls to the scratch
-        // declarations and erase prepends, so a candidate's uses do not change
-        // after the index is built.
+        // Every use in the module must be a direct, non-musttail eco.call. One
+        // index of every symbol's uses serves all candidates. The only calls
+        // Phase 2 adds are of the scratch functions, and it erases no calls but
+        // prepends, so a candidate's uses do not change after the index is built.
         if (!useIndexBuilt) {
             useIndexBuilt = true;
-            // Collected in parallel chunks with symgraph::forEachSymbolRef,
-            // merged in module order. Only each symbol's set of users matters
-            // below.
+            // Collected in parallel and merged in module order.
             SmallVector<Operation *> tops;
             for (Operation &op : *m.getBody())
                 tops.push_back(&op);
@@ -1021,7 +1078,7 @@ struct EcoListTemplatePass
                 return false;
             }
             if (call->getParentOfType<func::FuncOp>() == f)
-                continue;  // recursion, handled by the chain rewrite
+                continue;  // A self-call, already checked against the chain.
             if (call.getMusttail() && *call.getMusttail()) {
                 bump(&UnwindBailStats::useShape);
                 return false;
@@ -1035,7 +1092,7 @@ struct EcoListTemplatePass
         }
         if (outerSites.empty()) {
             bump(&UnwindBailStats::noOuter);
-            return false;  // dead or closure-referenced-only function
+            return false;  // Nothing outside the function calls it.
         }
 
         MLIRContext *ctx = m.getContext();
@@ -1054,15 +1111,17 @@ struct EcoListTemplatePass
                        FunctionType::get(ctx, {i64, value, i64}, {value}),
                        {"i64", "value", "i64"}, {"value"});
         }
-        // Once per run: ensureDecl's lookup scans the module and the
-        // declaration sits at its end.
+        // The flag saves a call of ensureDecl for each later function that
+        // qualifies: its lookup scans the module, and the declaration is at the
+        // end.
         if (!finishFwdMade && (finishFwdMade = true))
             ensureDecl(m, kFinishFwdFn,
                        FunctionType::get(ctx, {i64, value, i64}, {value}),
                        {"i64", "value", "i64"}, {"value"});
 
-        // Pushes first (collection order is outer->inner per path, which is
-        // descent order at every level), then collapse the conses.
+        // All pushes are made before any prepend is erased, because a push
+        // position can be a prepend. Links are listed outermost first, so
+        // pushes at one position run outermost first.
         for (auto &l : plan.links) {
             OpBuilder cb(l.pushAt);
             Location cl = l.cons->getLoc();
