@@ -1,14 +1,20 @@
 module ListTemplatesTest exposing (main)
 
-{-| The elm/core List functions eco compiles to templates (plans/eco-span-05): `map`, `map2`, `map3`,
-`indexedMap`, `filter`, `filterMap`, `foldl`, `foldr`, `length`, `reverse`, `++`, `concat`, `take` and
-`drop`, and `any` and `all` (plans/eco-span-06, stopping at the first decisive element), over empty,
-short (under four elements, built as cons cells), one-segment and many-segment lists (510 elements a
-segment), with Int, Float, Char and boxed elements, `take` and `drop` with negative and
-over-length counts, `map2`/`map3` to the shortest input, `filterMap` with an unboxed and a boxed payload,
-and callbacks that are lambdas with captures, top-level functions and functions from a list (unknown at the
-call). Only the folds' results pin the order of their calls (`foldl` first to last, `foldr` last to first,
-SPAN_014). Recorded from Elm on node.
+{-| The elm/core List functions that eco compiles to inline loops of its own: `map`, `map2`,
+`map3`, `indexedMap`, `filter`, `filterMap`, `foldl`, `foldr`, `length`, `reverse`, `++`, `concat`,
+`take`, `drop`, `any` and `all`, the last two stopping at the first element that decides.
+
+Such a loop, where it builds a long list, fills it in segments of up to 510 elements, and many of
+them make a result of under four elements in another way, so the lists here are empty, short, and of
+1200 elements or so. The elements are Int, Float, Char and boxed ones. `take` and `drop` also get
+negative and over-long counts, `map2` and `map3` lists of unequal length, and `filterMap` a raw and
+a boxed payload. The functions passed are lambdas, one written with a capture, top-level functions,
+and functions taken from a list, which are not known at the call.
+
+Only `foldl` and `foldr` promise an order of calls, first to last and last to first, and their
+results depend on it. The order in which the other functions call theirs is not checked.
+
+The expected values are recorded from Elm on node.
 
 -}
 
@@ -38,31 +44,43 @@ SPAN_014). Recorded from Elm on node.
 
 
 
+{-| The numbers 0 to 1199, built by `List.range`.
+-}
 xs : List Int
 xs =
     List.range 0 1199
 
 
+{-| The numbers 0 to 1199, built one `::` at a time so that the list is made of cons cells.
+-}
 cells : List Int
 cells =
     List.foldl (\x acc -> x :: acc) [] (List.range 0 1199) |> List.foldl (\x acc -> x :: acc) []
 
 
+{-| Returns the length, the sum and the last element, or -1 in place of the last of an empty list.
+-}
 stats : List Int -> ( Int, Int, Int )
 stats l =
     ( List.length l, List.sum l, Maybe.withDefault -1 (List.head (List.reverse l)) )
 
 
+{-| Returns `acc` combined with `x` in a way that depends on the order of the elements.
+-}
 step : Int -> Int -> Int
 step x acc =
     modBy 1000003 (acc * 31 + x)
 
 
+{-| Returns twice `x`. It is a top-level function to pass as a callback.
+-}
 double : Int -> Int
 double x =
     x * 2
 
 
+{-| Returns ten times an even `x`, and `Nothing` for an odd one.
+-}
 evenTen : Int -> Maybe Int
 evenTen x =
     if modBy 2 x == 0 then

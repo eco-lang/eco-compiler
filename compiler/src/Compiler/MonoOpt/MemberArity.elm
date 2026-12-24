@@ -3,17 +3,20 @@ module Compiler.MonoOpt.MemberArity exposing
     , SetClass(..), classify, setArity
     )
 
-{-| The first-stage arities of lambda-set members, and what the lambda set on a
-callee's type says about how many arguments the closure it holds takes.
+{-| A call that applies a function value to several arguments can be split in the
+right place if it is known how many arguments the value takes at once, even when
+it is not known which function the value is. This module works that number out
+from the lambda set on the type of the called value.
 
-A complete set (`Mono.LSet`) names every function that can flow through its
-arrow. When every member takes the same number of arguments in its first stage,
-a call through that arrow can split its arguments at that number and leave the
-rest of the call as it is. `setArity` gives that number. Step 5 of
-GlobalOptimize records it on generic calls (`CallInfo.setArity`), and code
-generation uses it only behind run-time guards (CGEN_094).
-`Compiler.MonoOpt.GenCallCensus` counts calls by `classify`, so the census and
-the hint cannot disagree.
+A function's _first-stage arity_ is the number of arguments it takes before it
+returns something, which may be another function. A complete lambda set
+(`Mono.LSet`) lists, as integer _members_, the functions that can flow through
+an arrow of a type. When all of them have the same first-stage arity, a call
+through that arrow can split its arguments at that number.
+
+`memberArities` finds the arity of each member it can, from the whole graph.
+`classify` looks up the members of one callee's set and says whether they agree,
+and `setArity` gives the number they agree on.
 
 @docs MemberArity, memberArities
 @docs SetClass, classify, setArity
@@ -30,11 +33,19 @@ import Hash
 import Set exposing (Set)
 
 
-{-| What is known of a member's first-stage arity: the arities of the closures
-and values that carry it (`Known`), that it is a kernel function, whose closure
-takes its whole flattened type's parameters (`KernelFlat`), or why it is not
-known (`Unknown`: `define` or `node` for a global whose node shows no arity,
-`noSpec` for a global with no specialization).
+{-| What is known of one member's first-stage arity.
+
+`Known` holds the arities found. There can be several, since closures or
+specializations that share a member can differ.
+
+`KernelFlat` is a kernel function. Its arity is the number of arguments its
+type takes over all stages, so it depends on the type it is used at.
+
+`Unknown` says why no arity was found, for reports: `define` for a global with
+a specialization defined by something other than a function literal, `node` for
+one with another kind of node that shows no arity, and `noSpec` for a global
+with no node in the graph.
+
 -}
 type MemberArity
     = Known (Set Int)
@@ -42,11 +53,19 @@ type MemberArity
     | Unknown String
 
 
-{-| Reads the member arities of a graph: the parameter counts of the closures
-that carry each member (`lssMember`, else `srcLambda`, else the single member
-of their type's head set), and for a member that `lssMemberOrigins` describes
-and no closure carries, the arity of the value it stands for. It must be given
-the graph before `Mono.clearLssTables` empties `lssMemberOrigins`.
+{-| Returns what is known of the arity of each member found in the graph, by
+member id.
+
+A closure carries the member its `lssMember` names, else its `srcLambda`, else
+the single member of the lambda set on its type's outermost arrow. The arities
+of a member that closures carry are their parameter counts. A member that no
+closure carries, but `lssMemberOrigins` describes, gets the arity of what it
+stands for. For a global that is `Known` only if every specialization of it in
+the graph shows its arity.
+
+`Mono.clearLssTables` can empty `lssMemberOrigins`, so the graph must be read
+before that.
+
 -}
 memberArities : Mono.MonoGraph -> Dict Int MemberArity
 memberArities (Mono.MonoGraph mono) =
@@ -234,12 +253,25 @@ memberArities (Mono.MonoGraph mono) =
         mono.lssMemberOrigins
 
 
-{-| What the lambda set at the head of a callee's type says about the arity of
-the closure it holds: no complete set (`SetTop` with the ⊤'s provenance label,
-`SetVar`, `SetPartial`), a complete set with a member whose arity is not known
-(`SetUnresolved`, with why: `none` for a member with no entry), a complete set
-with no members (`SetEmpty`), members whose arities differ (`SetDisagree`), or
-members that all take the same number of arguments (`SetAgree`).
+{-| What the lambda set on the outermost arrow of a callee's type says about the
+first-stage arity of the function called.
+
+`SetTop`, `SetVar` and `SetPartial` are for a type with no complete set there:
+its annotation is `Mono.LTop`, `Mono.LVar` or `Mono.LPartial`. `SetTop` carries
+the label of the annotation's provenance code (`Mono.topKindLabel`). It also
+stands for a type that is not a function.
+
+`SetUnresolved` is a complete set with a member whose arity is not known. It
+carries the reason in `Unknown`, or `none` for a member with no entry.
+
+`SetEmpty` is a complete set with no members.
+
+`SetDisagree` is a complete set in which every member's arity is known, but more
+than one arity was found, in different members or in one.
+
+`SetAgree` carries the one arity known for all the members. It can be less
+than 1.
+
 -}
 type SetClass
     = SetTop String
@@ -251,9 +283,9 @@ type SetClass
     | SetAgree Int
 
 
-{-| Classifies the lambda set at the head of `calleeType`. A kernel member
-takes as many arguments as `calleeType` has once flattened, as code generation
-gives a kernel function value (`Ctx.kernelFuncSignatureFromType`).
+{-| Classifies the lambda set on the outermost arrow of `calleeType`, given the
+arities `memberArities` found. A kernel member counts as taking all the
+arguments of `calleeType`, over all its stages.
 -}
 classify : Dict Int MemberArity -> Mono.MonoType -> SetClass
 classify arities calleeType =
@@ -315,9 +347,8 @@ classify arities calleeType =
                             SetDisagree
 
 
-{-| The first-stage arity every member of the callee type's head set agrees
-on, when the set is complete, every member's arity is known, and they agree on
-one arity of at least 1.
+{-| Returns the arity `classify` gives as `SetAgree`, when it is at least 1, and
+`Nothing` for any other class.
 -}
 setArity : Dict Int MemberArity -> Mono.MonoType -> Maybe Int
 setArity arities calleeType =

@@ -1,11 +1,13 @@
 module LocalFunctionPartialSelfTest exposing (main)
 
-{-| A local function passed, partially applied, to itself.
+{-| A local function can be passed, partially applied, to itself.
 
-The third argument of the outer `pass` is `pass` given three arguments, and that of the innermost
-one is `finish k`. A use of a let-bound function wrote its own member only on the arrows of its
-parameters and nothing for the partial application, so `next` read as the one function `finish k`
-and the program printed 1099511629906, a pointer added to a number (LSS\_045).
+In `stages` the third argument of the outer `pass` is `pass` given three arguments, and that of
+the innermost one is `finish k`. So `next` stands for two different functions. If the compiler
+records only `finish k` for it, it calls `finish` directly where the value is a partial
+application of `pass`, and the result is wrong.
+
+The CHECK line expects `((9 + 1) * 2 + 3) + 41`, which is 64.
 
 -}
 
@@ -14,11 +16,15 @@ and the program printed 1099511629906, a pointer added to a number (LSS\_045).
 import Html exposing (text)
 
 
+{-| A computation that runs in labelled stages. The function in a `Stage` gives the rest of it.
+-}
 type Staged
     = Stage String (() -> Staged)
     | Finished Int
 
 
+{-| Runs the stages one after another and returns the final number.
+-}
 run : Staged -> Int
 run staged =
     case staged of
@@ -29,11 +35,15 @@ run staged =
             n
 
 
+{-| Returns a last stage that finishes with `k + n`.
+-}
 finish : Int -> Int -> Staged
 finish k n =
     Stage "finish" (\() -> Finished (k + n))
 
 
+{-| Builds three stages that add 1, double and add 3 to `s0`, and a last one that adds `k`.
+-}
 stages : Int -> Int -> Staged
 stages k s0 =
     let

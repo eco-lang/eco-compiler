@@ -1,18 +1,20 @@
 module BytesFrame exposing (bench, benchPrefixed)
 
-{-| Encode the same scene of 2,000 triangle records `n` times, as a renderer sends an unchanged
-frame: `Encode.encode (Encode.sequence (List.map encodeTriangle triangles))`, each triangle a
-`u32` id and three `float32` coordinates (16 bytes), written by a function whose parameter is a
-pattern. Two workloads do the same work:
+{-| Times encoding a list of fixed-width records to `Bytes`, with and without the list's length before
+it.
 
-  - `bytes-frame` writes the list alone, with no length before it.
-  - `bytes-frame-prefixed` writes `unsignedInt32 (List.length triangles)` first, the shape
-    eco's encoder fusion has long recognised, so the ratio between the two shows what the
-    plain shape costs.
+The list is a _scene_ of 2,000 triangles, and a _frame_ is one encoding of the whole scene. A triangle
+takes 16 bytes: an unsigned 32-bit id and three `float32` coordinates. Each workload encodes the same
+scene `n` times:
 
-Every frame's width must be the scene's, and the last frame must decode back to the scene
-exactly (the coordinates are multiples of 1/4 below 1,024, which `float32` holds exactly), at
-every size.
+  - `bench` (bytes-frame) writes the triangles alone, as a `sequence` of a `List.map`.
+  - `benchPrefixed` (bytes-frame-prefixed) writes the number of triangles first, as an unsigned
+    32-bit number.
+
+The check is that every frame has the right width and that the last one decodes back to the scene.
+The contents of the earlier frames are not looked at. With `n` below 1 there is no frame to check, and
+the result is `True`. The coordinates are multiples of 1/4 below 1,024, which `float32` holds exactly,
+so the decoded scene can be compared with `==`.
 
 -}
 
@@ -21,15 +23,22 @@ import Bytes.Decode as Decode exposing (Decoder, Step(..))
 import Bytes.Encode as Encode
 
 
+{-| One record of the scene: an `id` that fits in 32 bits, and the coordinates of one point.
+-}
 type Triangle
     = Triangle { id : Int, x : Float, y : Float, z : Float }
 
 
+{-| The number of triangles in the scene.
+-}
 triangleCount : Int
 triangleCount =
     2000
 
 
+{-| The triangles that every frame encodes. Their coordinates are multiples of 1/4 from 0 to 1,023.75,
+so encoding them as `float32` loses nothing.
+-}
 scene : List Triangle
 scene =
     List.map
@@ -44,6 +53,8 @@ scene =
         (List.range 0 (triangleCount - 1))
 
 
+{-| Produces an encoder for a triangle's 16 bytes: the id, then `x`, `y` and `z`, all little-endian.
+-}
 encodeTriangle : Triangle -> Encode.Encoder
 encodeTriangle (Triangle t) =
     Encode.sequence
@@ -54,11 +65,15 @@ encodeTriangle (Triangle t) =
         ]
 
 
+{-| Encodes the triangles one after another, with nothing before them.
+-}
 encodeFrame : List Triangle -> Bytes
 encodeFrame triangles =
     Encode.encode (Encode.sequence (List.map encodeTriangle triangles))
 
 
+{-| Encodes the number of triangles in 4 bytes, little-endian, and then the triangles.
+-}
 encodeFramePrefixed : List Triangle -> Bytes
 encodeFramePrefixed triangles =
     Encode.encode
@@ -67,6 +82,8 @@ encodeFramePrefixed triangles =
         )
 
 
+{-| A decoder for one triangle as `encodeTriangle` writes it.
+-}
 decodeTriangle : Decoder Triangle
 decodeTriangle =
     Decode.map4 (\id x y z -> Triangle { id = id, x = x, y = y, z = z })
@@ -76,6 +93,8 @@ decodeTriangle =
         (Decode.float32 LE)
 
 
+{-| Produces a decoder for `count` triangles, one after another.
+-}
 decodeTriangles : Int -> Decoder (List Triangle)
 decodeTriangles count =
     Decode.loop ( count, [] )
@@ -88,8 +107,9 @@ decodeTriangles count =
         )
 
 
-{-| Encodes the scene `n` times with `encode`; true if every frame is `width` bytes and the last
-one decodes back to the scene with `decoder`.
+{-| Encodes the scene `n` times with `encode`, and returns whether every frame is `width` bytes and the
+last one decodes back to the scene with `decoder`. With `n` below 1 nothing is encoded, and the result
+is `True`.
 -}
 run : (List Triangle -> Bytes) -> Int -> Decoder (List Triangle) -> Int -> Bool
 run encode width decoder n =
@@ -120,11 +140,18 @@ run encode width decoder n =
             False
 
 
+{-| Encodes the scene `n` times without a length, and returns whether every frame had the right width
+and the last one decoded back to the scene. With `n` below 1 it returns `True`.
+-}
 bench : Int -> Bool
 bench n =
     run encodeFrame (16 * triangleCount) (decodeTriangles triangleCount) n
 
 
+{-| Encodes the scene `n` times with its length first, and returns whether every frame had the right
+width and the last one decoded back to the scene. The decoder reads as many triangles as the length
+says. With `n` below 1 it returns `True`.
+-}
 benchPrefixed : Int -> Bool
 benchPrefixed n =
     run encodeFramePrefixed

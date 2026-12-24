@@ -1,11 +1,14 @@
 module EraseWrapperFloatTest exposing (main)
 
-{-| A wrapper around a `Float`, `type Q = Q Float`, inside a list, a `Dict`
-value, a record field, a closure capture, a `Maybe` and a tuple, and flowing
-through `List.foldl` and a polymorphic helper. Under `EraseWrappers` with
-unboxed payloads (plans/constructor-representation-levels.md E1b) a `Q` is an
-`f64` wherever no erased view of it exists, and stays a heap value where one
-does; the results are the same either way.
+{-| A wrapper around a `Float`, `type Q = Q Float`, gives the same results however
+`Compiler.MonoOpt.EraseWrappers` represents it. The pass can hold a `Q` as a raw
+Float, or leave it a heap value when another view of the type in the program
+conflicts with that. A place that took one for the other would read a wrong
+number.
+
+The program puts a `Q` inside a list, a `Dict` value, a record field, a closure
+capture, a `Maybe` and a tuple, passes it through `List.foldl` and a polymorphic
+helper, and prints it inside a list and a record.
 
 -}
 
@@ -23,20 +26,28 @@ import Dict
 import Html exposing (text)
 
 
+{-| The wrapper under test.
+-}
 type Q
     = Q Float
 
 
+{-| Returns the sum of two values, unwrapping both and wrapping the result.
+-}
 addQ : Q -> Q -> Q
 addQ (Q a) (Q b) =
     Q (a + b)
 
 
+{-| Returns the Float in a value.
+-}
 val : Q -> Float
 val (Q x) =
     x
 
 
+{-| Returns the length of a list. It is the polymorphic helper.
+-}
 lengthOf : List a -> Int
 lengthOf xs =
     List.length xs

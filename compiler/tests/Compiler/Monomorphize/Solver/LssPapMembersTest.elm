@@ -51,7 +51,7 @@ The tests:
   - Test 4 checks the same of `applyTwice`'s parameter in
     `papDevirtModule`'s graph, so `addTo`'s own `g|` member there fails it.
   - Test 5 applies `TestLogic.Monomorphize.LambdaSetWellFormed.lambdaSetIssues`
-    (LSS\_001) to the graphs of all three fixtures: no annotation in a registry
+    to the graphs of all three fixtures: no annotation in a registry
     demand type, a node type or an expression type is the empty `LSet`, and
     every member list is strictly ascending; a fixture whose run fails fails
     the test. The same check runs over the standard catalogue, after the

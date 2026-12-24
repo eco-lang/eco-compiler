@@ -1,9 +1,16 @@
 module KvRandomizedTest exposing (main)
 
-{-| A Kv built by 4,000 pseudo-random inserts, updates and removes, with keys of several kinds (Ints,
-Strings, tuples, records, lists, constructors), agrees with a `Dict` model at every step: `get` of the
-key touched, `member`, `size`, and every 200 steps the full contents through `foldUnordered` (sorted before
-comparing, since `foldUnordered` visits in no particular order), `map`, and removal of everything down to empty.
+{-| Checks Kv against a `Dict` model through 4,000 pseudo-random inserts, updates and removes, so
+that a fault that needs an unusual sequence of operations is not missed. The sequence is the same in
+every run. The keys are Ints, Strings, tuples, records with a list, and constructors, at most 300
+different ones in all, so that operations often meet a key that is present.
+
+After every step `get` and `member` of the key touched and `size` must agree with the model. Every
+200 steps the full contents must agree, read through `foldUnordered` and sorted before comparing,
+since it visits in no particular order. Every 500 steps the contents after a `map` must agree. At
+the end, removing every key of the model must leave an empty Kv.
+
+The program prints `PASS`, or up to 20 of the disagreements.
 
 -}
 
@@ -15,6 +22,8 @@ import System
 import Task
 
 
+{-| The keys, one constructor for each kind of value.
+-}
 type Key
     = KInt Int
     | KStr String
@@ -23,7 +32,8 @@ type Key
     | KCtor (Maybe Int)
 
 
-{-| A comparable stand-in for each key, for the model.
+{-| Returns the key that the number `r` selects, with a String that stands for it in the model,
+whose keys must be comparable.
 -}
 keyOf : Int -> ( Key, String )
 keyOf r =
@@ -48,15 +58,23 @@ keyOf r =
             ( KCtor (Just n), "c" ++ String.fromInt n )
 
 
+{-| Returns the number after `r` in a linear congruential sequence.
+-}
 next : Int -> Int
 next r =
     modBy 2147483647 (r * 48271)
 
 
+{-| The Kv, the model it must agree with, and the disagreements so far, newest first.
+-}
 type alias State =
     { kv : Kv Key Int, model : Dict String ( Key, Int ), errors : List String }
 
 
+{-| Applies one operation, chosen by the random state `r0`, to the Kv and the model, and compares
+them. Half of the operations are meant to be inserts, 3 in 10 removes, and the rest updates that
+change only a key that is present.
+-}
 step : Int -> ( Int, State ) -> ( Int, State )
 step i ( r0, st ) =
     let
@@ -104,6 +122,9 @@ step i ( r0, st ) =
     ( r2, { kv = kv1, model = model1, errors = errs2 } )
 
 
+{-| Adds an error to `errs` when `i` is a multiple of 500 and a `map` over `kv` disagrees with the
+model.
+-}
 errs2Map : Kv Key Int -> Dict String ( Key, Int ) -> Int -> List String -> List String
 errs2Map kv model i errs =
     if modBy 500 i == 0 && contents (Kv.map (\_ v -> v * 2) kv) /= List.sort (List.map (\( _, ( k, v ) ) -> ( keyName k, v * 2 )) (Dict.toList model)) then
@@ -113,16 +134,22 @@ errs2Map kv model i errs =
         errs
 
 
+{-| Returns the text of a key, so that entries can be sorted.
+-}
 keyName : Key -> String
 keyName k =
     Debug.toString k
 
 
+{-| Returns the entries of `kv`, sorted, with their keys as text.
+-}
 contents : Kv Key Int -> List ( String, Int )
 contents kv =
     List.sort (Kv.foldUnordered (\k v acc -> ( keyName k, v ) :: acc) [] kv)
 
 
+{-| Runs all the steps and then removes every key, and returns the disagreements in order.
+-}
 run : () -> List String
 run () =
     let
@@ -147,6 +174,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Logs the result.
+-}
 report : () -> ()
 report () =
     let

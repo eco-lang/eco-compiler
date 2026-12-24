@@ -13,22 +13,21 @@ operations that add to it.
 
 A _node id_ is the integer that canonicalization puts on every canonical
 expression and pattern; expressions and patterns share one numbering within a
-module. The record maps each node id to the solver variable whose solved type is
-that node's type. It also keeps, under each annotated definition's name, the
-solver variables that stand for type variables of that definition's annotation.
+module. The record maps node ids to the solver variables that stand for the
+nodes' types. It also keeps, under an annotated definition's name, solver
+variables that stand for type variables of that definition's annotation, and it
+lists the variables of the integer literals that have a `Can.WideInt`.
 
 The record lives in the type checker's state, as the `NodeIdState` that
 `Compiler.Type.State.IO` defines and describes, so each recording operation is an
-`IO ()` action and nothing else has to be threaded through constraint
-generation. That state carries a `recording` flag. With it off,
-`recordNodeVar` and `recordSchemeBinders` leave the state unchanged and
-`recordSyntheticExprVar` is not called, so constraints can be generated
-without building a record; `emptyNodeIdState` and `erasedNodeIdState` are the
-starting states with it on and off.
+`IO ()` action. That state carries a `recording` flag, and `emptyNodeIdState` and
+`erasedNodeIdState` are the starting states with it on and off. With it off,
+`recordNodeVar` and `recordSchemeBinders` leave the state unchanged. The other
+two operations do not look at it: `recordWideIntLiteral` is meant to record
+either way, and `recordSyntheticExprVar` is meant to be called only with it on.
 
-Recording never fails and never checks for an earlier entry: a second record
-for the same node id, or for the same definition name, replaces the first.
-`recordNodeVar` ignores a negative node id.
+When `recordNodeVar` or `recordSchemeBinders` records something for a node id or a
+definition name that already has an entry, it replaces that entry without any error.
 
 
 # Types
@@ -114,7 +113,7 @@ emptyNodeIdState =
 
 {-| The node-id state to start constraint generation from when no record is
 wanted: nothing recorded, and `recording` off, so `recordNodeVar` and
-`recordSchemeBinders` leave it unchanged.
+`recordSchemeBinders` leave it unchanged. `recordWideIntLiteral` still adds to it.
 -}
 erasedNodeIdState : NodeIdState
 erasedNodeIdState =
@@ -139,10 +138,13 @@ recordNodeVar id var =
         )
 
 
-{-| Records `var` as the solver variable of the integer literal `id`, one with a
-`Can.WideInt`, in `wideIntLiterals`. Unlike `recordNodeVar` it records whether
-`recording` is on or not: the erased path needs these few variables to tell a
-literal used at `Int` from one used at `Float`.
+{-| Adds the integer literal `id`, one with a `Can.WideInt`, and its solver
+variable `var` to the front of `wideIntLiterals`.
+
+Unlike `recordNodeVar` it records whether `recording` is on or not, because which
+of these literals are used at `Int` is also wanted when no record of the other
+nodes is.
+
 -}
 recordWideIntLiteral : Int -> Vars.Variable -> IO ()
 recordWideIntLiteral id var =
@@ -154,9 +156,9 @@ recordWideIntLiteral id var =
 whose variable is a placeholder, by adding it to `syntheticExprIds`.
 
 A placeholder is a variable made only so that an expression with no variable of
-its own has one to record. Unlike the other recording operations it does not
-look at `recording`: its only caller makes a placeholder only when `recording`
-is on. `id` must not be negative, which holds for every canonical expression id.
+its own has one to record. Unlike `recordNodeVar` this does not look at
+`recording`, so the caller has to, before it makes a placeholder. `id` must not
+be negative.
 
 -}
 recordSyntheticExprVar : Int -> Vars.Variable -> IO ()
@@ -191,10 +193,7 @@ recordSchemeBinders defName binders =
 
 
 {-| Returns `arr` with `val` at index `idx`, first lengthening it with `Nothing`
-up to `idx` when it is too short.
-
-`idx` must not be negative.
-
+up to `idx` when it is too short. A negative `idx` leaves `arr` unchanged.
 -}
 arraySetGrowing : Int -> Maybe a -> Array (Maybe a) -> Array (Maybe a)
 arraySetGrowing idx val arr =

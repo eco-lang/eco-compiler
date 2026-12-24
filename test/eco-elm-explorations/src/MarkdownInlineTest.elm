@@ -1,10 +1,16 @@
 module MarkdownInlineTest exposing (main)
 
-{-| Inline elements through `Markdown.toHtmlWith`, natively and on the JVM
-(plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, M2): emphasis, strong, code spans, links with and
-without titles, autolinks, reference links, images, hard and soft breaks, backslash escapes, and the
-escaping of `<`, `&` and quotes by the writer. Each CHECK line is the text the package's `marked` gives
-(test/scripts/marked-reference.js --compare), inside the `div`.
+{-| Natively and on the JVM, `Markdown.toHtmlWith` does not run `marked`, the JavaScript parser
+that elm-explorations/markdown contains. The parsers eco uses there, md4c and commonmark-java,
+could differ from it without any error.
+
+Each case here is a text with inline elements: emphasis, code spans, links, images, line breaks,
+backslash escapes, and characters that HTML must escape. The CHECK line is what
+`Html.Dom.htmlToString` must give for it, and it is the HTML that `marked` gives for the same text
+inside a `div`. The script test/scripts/marked-reference.js compares the two.
+
+Cases where eco differs from `marked` are in test/eco-divergence.
+
 -}
 
 -- SKIP-JS: markdown renders through marked inside a virtual-dom widget on the JS target, and Html.Dom serialises a widget as an empty div
@@ -35,6 +41,9 @@ import Stream
 import System
 
 
+{-| Builds `Markdown.Options` from its fields. The last two arguments are `sanitize` and
+`smartypants`.
+-}
 options : Maybe { tables : Bool, breaks : Bool } -> Maybe String -> Bool -> Bool -> Markdown.Options
 options githubFlavored defaultHighlighting sanitize smartypants =
     { githubFlavored = githubFlavored
@@ -44,6 +53,8 @@ options githubFlavored defaultHighlighting sanitize smartypants =
     }
 
 
+{-| The cases, each a label, the options and the markdown text.
+-}
 cases : List ( String, Markdown.Options, String )
 cases =
     [ ( "emphasis", options (Just { tables = False, breaks = False }) Nothing True False, "*em* and _em_" )
@@ -67,8 +78,8 @@ cases =
     ]
 
 
-{-| One line per case: the label, then the serialised node with each newline written as \n, then a bar
-(so the CHECK line pins the whole text).
+{-| Returns the output line of a case: its label and the serialised node, with each newline
+written as `\n`. The bar at the end lets the CHECK line show where the text ends.
 -}
 render : ( String, Markdown.Options, String ) -> String
 render ( label, opts, markdown ) =

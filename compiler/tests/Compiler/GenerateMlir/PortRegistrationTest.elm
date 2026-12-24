@@ -1,60 +1,57 @@
 module Compiler.GenerateMlir.PortRegistrationTest exposing (suite)
 
-{-| Tests that the generated module tells the runtime the type of every port and
-of the flags, by ids that name entries of the module's type table.
+{-| A native host reads and builds the values of a program's ports and its flags
+by their types, which the generated module describes. The module tells the runtime
+which description belongs to which port. If it named the wrong one, or none, the
+program would still compile, and a host would misread the values. These tests check
+the names.
 
-On native code a port carries an Elm value, which the host reads and builds by
-its type's `eco.type_table` entry (PORT\_002, PORT\_007). The preamble
-`@__eco_register_ports` registers each port with its name and its payload
-type's id, an `i64` `arith.constant`, and the program's host flags with their
-type's id; `@main` carries that id as its `eco.flags_type` attribute, or
-`0xFFFFFFFF` when the program takes no flags from the host. The ids are
-registered before the type table is built (`Backend.generateTrailer`), so each
-must be less than the length of the table's `types` array and name the entry
-for its type (CGEN\_099).
+The function `@__eco_register_ports` calls a runtime kernel for the type of the
+_host flags_, the flags a program takes from its host, and one for each port, with the
+port's name and the type of its payload. `@main` names the flags type too, in its
+attribute `eco.flags_type`, which is `0xFFFFFFFF` when there are no host flags. The
+types are described in one of two forms, chosen by the setting `names.typeDescs`: one
+`eco.type_table` for the program, with the types named by number, or, by default, one
+`eco.type_desc` op for each type, named by its symbol.
 
-The fixtures are graphs built by `generate`, holding an extern `Main.main` and
-the given ports and flags, and generated with
+The fixtures are graphs that hold an extern `Main.main` and the given ports and flags:
+an incoming port of a record, an outgoing port of a `List Int`, and flags of a tuple.
+The MLIR is made in memory by
 `Compiler.GenerateMlir.BackendModule.generateMlirModule`.
 
-  - With an incoming port of a record, an outgoing port of a `List Int` and
-    host flags of a tuple, the preamble calls, in order,
-    `Elm_Kernel_Platform_registerFlagsType`, then
-    `Elm_Kernel_Platform_registerIncomingPort` and
-    `Elm_Kernel_Platform_registerOutgoingPort`, and nothing else.
-  - Each of those calls ends with an `i64` operand defined by an
-    `arith.constant`, whose value is the id of an entry of the type table of
-    the right kind (record, list, tuple): with `names.stable` on the entry's
-    stable key from the table's `type_keys` (CGEN\_099), and the port calls
-    start with the port's name. These fixtures are generated with
-    `names.typeDescs` off, so that they have a type table.
-  - `@main`'s `eco.flags_type` is the flags call's id.
-  - A program with no flags gives `@main` an `eco.flags_type` of `0xFFFFFFFF`
-    and no `registerFlagsType` call.
-  - The old registration kernels (`registerFlagsDecoder` and the bytes-port
-    kernels) are never called.
+With a type table, the tests establish:
 
-With `names.typeDescs` on (CGEN\_109, the default) the same program is checked
-again:
+  - Of the kernels whose name starts with `Elm_Kernel_Platform_register`, the
+    function calls `registerFlagsType`, `registerIncomingPort` and
+    `registerOutgoingPort`, in that order, and no other.
+  - The last operand of those calls is an `i64` constant that names an entry of
+    the type table, of the tuple, record and list kind in turn.
+  - The first operand of a port's call is the port's name.
+  - `@main`'s `eco.flags_type` is the number in the flags call.
+  - Without host flags, `@main`'s `eco.flags_type` is `0xFFFFFFFF` and only the
+    port is registered.
+  - The module has no call of `registerFlagsDecoder`, `registerIncomingBytesPort` or
+    `registerOutgoingBytesPort`, names for which the runtime has no kernel.
 
-  - each registration call's last operand is an `eco.type_id` naming an
-    `eco.type_desc` of the module of the payload's kind, in the same order;
-  - `@main`'s `eco.flags_type` is the symbol the flags call's `eco.type_id`
-    names, and `0xFFFFFFFF` without host flags;
-  - the module has no `eco.type_table` and no `eco.type_key` constant;
-  - two port payloads whose types collide in the first lane of their key (two
-    records whose field names `StableHash` hashes alike) get two descriptors,
-    distinct symbols with one first lane, and each port names its own.
+With type descriptors, they establish:
 
-Under `names.stable` alone the same two ports stop the compiler (a stable type
-key clash is a hard failure since
-plans/incremental-front-end-03-order-free-output.md B6, which a test cannot
-catch), so that case is not tested.
+  - The last operands of the three calls are `eco.type_id` ops that name
+    descriptors of the tuple, record and list kind in turn. The module has no
+    `eco.type_table` at its top level, and no op with the attribute
+    `eco.type_key`, which marks a number that stands for a type.
+  - `@main`'s `eco.flags_type` is the symbol that the flags call names, and
+    `0xFFFFFFFF` without host flags.
+  - A descriptor's key is a pair of hashes. Two ports of record types that agree
+    in the first hash get two descriptors, and the two calls name one each.
 
-Among what is not tested: a payload of a custom type (whose entry needs the
-graph's constructor shapes), the flags init of an eco/system program (see
-`Compiler.GenerateMlir.EcoSystemManagerRegistrationTest`), and the streaming
-writers.
+With a type table a type is named by the first hash alone, so those two ports stop
+the compiler with a crash. A test cannot catch that, and none covers it.
+
+Among what else is not tested: which of those two descriptors each port names; the
+fields of a payload's description beyond its kind; a payload of a custom type, which
+would need its constructor shapes in the graph; the flags of an eco/system program (see
+`Compiler.GenerateMlir.EcoSystemManagerRegistrationTest`); and the streaming writers,
+which write the compiler's real output.
 
 -}
 
@@ -73,6 +70,9 @@ import Test exposing (Test)
 import TestLogic.Generate.CodeGen.Invariants exposing (getArrayAttr, walkOpAndChildren)
 
 
+{-| The registration tests: first those with a type table, then those with type
+descriptors, then one more with a type table.
+-}
 suite : Test
 suite =
     Test.describe "port and flags type registration (PORT_002, PORT_007, CGEN_099)"
@@ -224,9 +224,10 @@ incomingPort =
     }
 
 
-{-| Two outgoing ports carrying one-field records whose field names
-`StableHash` hashes alike (`Compiler.IR.Mono.StableNamesTest`), so the two
-types share the first lane of their key.
+{-| An outgoing port carrying a record of one field. The field's name and the one in
+`clashPortV` collide in the first lane of `Compiler.Core.StableHash`, so the keys of the
+two payload types agree in their first half. `Compiler.IR.Mono.StableNamesTest` tests the
+same pair of names.
 -}
 clashPortU : Mono.PortRegistration
 clashPortU =
@@ -237,6 +238,8 @@ clashPortU =
     }
 
 
+{-| The port whose payload type clashes with that of `clashPortU`.
+-}
 clashPortV : Mono.PortRegistration
 clashPortV =
     { name = "clashV"
@@ -264,15 +267,16 @@ flagsType =
     Mono.mTuple (Mono.tupleOf Mono.MInt Mono.MFloat Nothing)
 
 
-{-| `Config.default` with `names.typeDescs` on, as it is by default; spelled
-out so that the checks do not depend on the default.
+{-| The configuration with type descriptors. It sets them explicitly, so that the checks
+do not depend on the default.
 -}
 typeDescsConfig : Config.EcoConfig
 typeDescsConfig =
     withTypeDescs True
 
 
-{-| `Config.default` with `names.typeDescs` set to `on`.
+{-| Returns `Config.default` with `names.typeDescs` set to `on` and the other `names`
+settings written out.
 -}
 withTypeDescs : Bool -> Config.EcoConfig
 withTypeDescs on =
@@ -292,7 +296,7 @@ generate =
     generateWith (withTypeDescs False)
 
 
-{-| `generate` under `ecoConfig`.
+{-| Returns the module that `generate` describes, but generated under `ecoConfig`.
 -}
 generateWith : Config.EcoConfig -> List Mono.PortRegistration -> Maybe Mono.MonoType -> MlirModule
 generateWith ecoConfig ports maybeFlags =
@@ -345,9 +349,9 @@ type alias RegisterCall =
     }
 
 
-{-| The calls of `Elm_Kernel_Platform_register*` kernels in
+{-| Returns the calls of `Elm_Kernel_Platform_register*` kernels in
 `@__eco_register_ports`, in order, each with the descriptor symbol of the
-`eco.type_id` that defines its last operand (`names.typeDescs`), if it is one.
+`eco.type_id` that defines its last operand, or `Nothing` when no such op does.
 -}
 registerDescs : MlirModule -> List ( String, Maybe String )
 registerDescs mlirModule =
@@ -385,7 +389,7 @@ registerDescs mlirModule =
         ops
 
 
-{-| The kind of each `eco.type_desc` of the module, by its symbol.
+{-| Returns the kind tag of each `eco.type_desc` of the module, by its symbol.
 -}
 descKinds : MlirModule -> Dict.Dict String Int
 descKinds mlirModule =
@@ -402,7 +406,7 @@ descKinds mlirModule =
         |> Dict.fromList
 
 
-{-| The `eco.flags_type` attribute of `@main`, as a list of its one value
+{-| Returns the `eco.flags_type` attribute of `@main`, as a list of its one value
 (empty when the attribute is missing).
 -}
 mainFlagsAttr : MlirModule -> List MlirAttr
@@ -412,7 +416,7 @@ mainFlagsAttr mlirModule =
         |> List.filterMap (\op -> Dict.get "eco.flags_type" op.attrs)
 
 
-{-| The calls of `Elm_Kernel_Platform_register*` kernels in
+{-| Returns the calls of `Elm_Kernel_Platform_register*` kernels in
 `@__eco_register_ports`, in order.
 -}
 registerCalls : MlirModule -> List RegisterCall
@@ -474,7 +478,7 @@ registerCalls mlirModule =
         ops
 
 
-{-| The ops, at any depth, of the `func.func` named `name`.
+{-| Returns the ops, at any depth, of the `func.func` named `name`.
 -}
 funcOps : String -> MlirModule -> List MlirOp
 funcOps name mlirModule =
@@ -483,7 +487,7 @@ funcOps name mlirModule =
         |> List.concatMap walkOpAndChildren
 
 
-{-| The callee of a call op, or `Nothing` for any other op.
+{-| Returns the callee of a call op, or `Nothing` for an op without one.
 -}
 calleeOf : MlirOp -> Maybe String
 calleeOf op =
@@ -495,15 +499,15 @@ calleeOf op =
             Nothing
 
 
-{-| Every callee called anywhere in the module.
+{-| Returns the callee of each call in the module, at any depth.
 -}
 allCallees : MlirModule -> List String
 allCallees mlirModule =
     List.concatMap walkOpAndChildren mlirModule.body |> List.filterMap calleeOf
 
 
-{-| The `eco.flags_type` of `@main`, as a list of its one value (empty when
-the attribute is missing).
+{-| Returns the `eco.flags_type` of `@main` where it is an `i64`, as a list of its one
+value (empty when it is missing or is a descriptor's symbol).
 -}
 mainFlagsType : MlirModule -> List Int
 mainFlagsType mlirModule =
@@ -520,11 +524,10 @@ mainFlagsType mlirModule =
             )
 
 
-{-| The kind tag of each entry of the module's type table, by the type id
-written outside the table: the entry's position, or, when the table has
-`type_keys` (`names.stable`, CGEN\_099), the key at that position. An entry is
-listed only when its first element is its own position, so an id that is out
-of range, or names an entry with another id, finds nothing.
+{-| Returns the kind tag of each entry of the module's type table, by the number
+that names the type outside the table: the key at the entry's position in the table's
+`type_keys`, or the position itself when the table has none. An entry whose first
+element is not its own position is left out.
 -}
 typeEntries : MlirModule -> Dict.Dict Int Int
 typeEntries mlirModule =
@@ -568,19 +571,22 @@ typeEntries mlirModule =
         |> Dict.fromList
 
 
-{-| The type-table kind tags (`Compiler.GenerateMlir.TypeTable.typeKindToTag`)
-of a list, a tuple and a record.
+{-| The kind tag of a list, as `Compiler.GenerateMlir.TypeTable.typeKindToTag` gives it.
 -}
 listKind : Int
 listKind =
     1
 
 
+{-| The kind tag of a tuple.
+-}
 tupleKind : Int
 tupleKind =
     2
 
 
+{-| The kind tag of a record.
+-}
 recordKind : Int
 recordKind =
     3

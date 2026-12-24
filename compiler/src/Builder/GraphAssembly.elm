@@ -8,14 +8,13 @@ this module joins the per-module and per-package graphs into that one graph.
 
 A _local graph_ is what compiling one module yields: its definitions as nodes
 keyed by global name, its record field counts and, on the typed path, its type
-information. A _global graph_ is the same information for any number of modules
-merged together. Both come in two kinds, the erased graphs of
-`Compiler.IR.Optimized` and the typed graphs of `Compiler.IR.Typed.Optimized`,
-and each kind has its own functions here. A kernel module is added to an erased
-global graph from its parsed chunks rather than from a local graph, by
-`addOptKernel`.
+information. A _global graph_ can hold the definitions of any number of modules.
+Both come in two kinds, the erased graphs of `Compiler.IR.Optimized` and the
+typed graphs of `Compiler.IR.Typed.Optimized`, and each kind has its own
+functions here. A kernel module is added to an erased global graph from its
+parsed chunks rather than from a local graph, by `addOptKernel`.
 
-Every merge is a left-biased union: where both sides hold an entry under the same
+Merging two graphs is a left-biased union: where both hold an entry under the same
 key, the entry from the first argument is kept and the other is dropped. That
 holds for nodes, type information and field counts alike, so a field counted by
 both sides keeps the first side's count rather than the sum. Adding a local
@@ -143,8 +142,8 @@ addKernelDep chunk deps =
 
 
 {-| Returns one typed global graph holding the nodes, field counts, type
-schemes and scheme roots (see `TOpt.GlobalGraph`) of both, keeping
-the first graph's entry where both have one.
+schemes and scheme roots (see `TOpt.GlobalGraph`) of both, keeping the first
+graph's entry where both have one.
 -}
 addTypedGlobalGraph : TOpt.GlobalGraph Name -> TOpt.GlobalGraph Name -> TOpt.GlobalGraph Name
 addTypedGlobalGraph (TOpt.GlobalGraph nodes1 fields1 ann1 roots1) (TOpt.GlobalGraph nodes2 fields2 ann2 roots2) =
@@ -156,8 +155,8 @@ addTypedGlobalGraph (TOpt.GlobalGraph nodes1 fields1 ann1 roots1) (TOpt.GlobalGr
 
 
 {-| Returns the typed global graph with the local graph's nodes, field counts,
-type schemes and scheme roots added, the local graph's entries
-replacing any under the same key. The local graph's `main` is dropped.
+type schemes and scheme roots added, the local graph's entries replacing any
+under the same key. The local graph's `main` is dropped.
 
 A local graph keys its type schemes and scheme roots by bare name, and a global
 graph keys them by global. Each is re-keyed by going through the local graph's

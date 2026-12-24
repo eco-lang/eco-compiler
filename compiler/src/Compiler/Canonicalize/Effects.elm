@@ -14,15 +14,13 @@ two shapes. An outgoing port is `payload -> Cmd msg`, where `msg` is a type
 variable. An incoming port is `(payload -> msg) -> Sub msg`, where the
 callback's result and the `Sub`'s argument are the same type variable. The
 _payload_ is the type of the value the port carries, and only some types may
-be one; `checkPayload` decides which, for a `PortTarget`. JavaScript takes the
-types Elm allows; native code takes more, since its ports carry Elm values
-rather than JSON.
+be one; `checkPayload` decides which, for a `PortTarget`.
 
-An _effect manager_ is the module named by an `effect module` header. It must
-define `init`, `onEffects` and `onSelfMsg`; `cmdMap` too if it manages commands,
-and `subMap` if it manages subscriptions. The header names the type that
-represents its commands, its subscriptions, or both, and each named type must
-be one of the custom types passed in.
+An _effect manager_ is a module with an `effect module` header. It must define
+`init`, `onEffects` and `onSelfMsg`; `cmdMap` too if it manages commands, and
+`subMap` if it manages subscriptions. The header names the type that represents
+its commands, its subscriptions, or both, and each named type must be one of
+the custom types passed in.
 
 Problems are reported as `Compiler.Canonicalize.Error` errors, with
 the error-collecting behaviour of the `Compiler.Reporting.Result` combinators.
@@ -56,7 +54,9 @@ import Dict exposing (Dict)
 -- ====== RESULT ======
 
 
-{-| A canonicalization computation that fails with `Error.Error`s.
+{-| A canonicalization computation that can fail with one or more
+`Error.Error`s. It is a name for `ReportingResult.RResult` with the error type
+fixed, not a new type.
 -}
 type alias EResult i w a =
     ReportingResult.RResult i w Error.Error a
@@ -66,9 +66,15 @@ type alias EResult i w a =
 -- ====== PORT TARGET ======
 
 
-{-| The back end a module's ports are compiled for, which decides the payload
-types they may carry (see `checkPayload`). `JsPorts` is the erased path, whose
-ports carry JSON; `NativePorts` is the typed path, whose ports carry Elm values.
+{-| The way a module's ports are compiled, which decides the payload types they
+may carry (see `checkPayload`).
+
+`JsPorts` is for JavaScript output, where a port's value is converted to or from
+a JavaScript value by a codec made from its payload type.
+
+`NativePorts` is for the typed path, whose ports carry Elm values without a
+codec, and so may have more payload types.
+
 -}
 type PortTarget
     = JsPorts
@@ -100,11 +106,12 @@ or `Outgoing`; the ports are returned keyed by name.
 
 For an effect manager, the result carries the regions of the names of the
 `init`, `onEffects` and `onSelfMsg` definitions, in that order, and the names
-of the effect types, each of which must be a key of `unions`. A missing function is
-reported at the region of the effect module header. `cmdMap` and `subMap` are
-looked for only after every effect type has been found, so a header naming an
-unknown type reports that and not a missing `cmdMap` or `subMap`; for a manager
-of both, `subMap` is looked for only once `cmdMap` has been found.
+of the effect types, each of which must be a key of `unions`. A missing function
+is reported at the region of the header's `effect module` keywords. `cmdMap`
+and `subMap` are looked for only after every effect type has been found, so a
+header naming an unknown type reports that and not a missing `cmdMap` or
+`subMap`; for a manager of both, `subMap` is looked for only once `cmdMap` has
+been found.
 
 Each port's payload is checked by `checkPayload target`.
 
@@ -176,11 +183,12 @@ canonicalizeWith target env values unions effects =
 its annotation is not an allowed port type.
 
 The shape is read from the annotation with every alias expanded, while the
-stored `func` is the canonical annotation as written. An outgoing port with no
-payload argument, more than one argument, or a `Cmd` argument that is not a
-type variable is rejected, as is an incoming port of any shape other than
-`(payload -> msg) -> Sub msg` with the same variable `msg` in both places.
-The payload is checked by `checkPayload target`.
+stored `func` is the canonical annotation as written. An annotation whose result
+is neither a `Cmd` nor a `Sub` is rejected. An outgoing port with no payload
+argument, more than one argument, or a `Cmd` argument that is not a type
+variable is rejected, as is an incoming port of any shape other than
+`(payload -> msg) -> Sub msg` with the same variable `msg` in both places. The
+payload is checked by `checkPayload target`.
 
 -}
 canonicalizePort : PortTarget -> Env.Env -> Src.Port -> EResult i w ( Name.Name, Can.Port )
@@ -284,7 +292,7 @@ toNameRegion (A.At _ (Src.Value v)) =
 
 {-| Returns the region of the name of the definition of `name` in `values`,
 and otherwise an `EffectFunctionNotFound` error at `tagRegion`, the region of
-the effect module header.
+the header's `effect module` keywords.
 -}
 verifyManager : A.Region -> Dict Name.Name A.Region -> Name.Name -> EResult i w A.Region
 verifyManager tagRegion values name =
@@ -312,14 +320,14 @@ extensible records and any other named type.
 `NativePorts` also allows `Char`, and any other named type whose arguments are
 all allowed, as a `Can.PayloadNative` carrying the type: `Dict`, `Set`, custom
 types and `Dynamic` among them. Type variables, functions and extensible
-records are still rejected. What a named type holds is not known here, so
-whether it can really cross (no function inside, not opaque to the runtime)
-is checked after monomorphization, by `Compiler.Monomorphize.PortTypes`.
+records are still rejected. What a named type holds is not looked at here, so
+an accepted type can still be refused after monomorphization, by
+`Compiler.Monomorphize.PortTypes`.
 
-Aliases are expanded before checking. An `Ok` carries the type as a
-`Can.Payload`. An `Err` carries the first offending part, not the whole type,
-and why it is rejected. Tuple parts and a named type's arguments are checked
-left to right, and record fields in the order of their names.
+An alias is expanded before it is checked. An `Ok` carries the type as a
+`Can.Payload`. An `Err` carries the first offending part, which may be the whole
+type, and why it is rejected. Tuple parts and a named type's arguments are
+checked left to right, and record fields in the order of their names.
 
 -}
 checkPayload : PortTarget -> Can.Type Name -> Result ( Can.Type Name, Error.InvalidPayload ) Can.Payload

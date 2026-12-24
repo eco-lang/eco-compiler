@@ -1,41 +1,50 @@
 module Compiler.Monomorphize.Solver.CaptureQualTest exposing (suite)
 
 {-| Checks the capture signatures that the solver engine adds to the keys of
-lambda members (plans/lss-capture-qualified-members.md): how a signature is
-rendered, that one lambda instance gets one id wherever it is minted, and that
-monomorphization still terminates when recursion wraps lambdas in lambdas.
+lambda members: how a signature is rendered, that one lambda instance gets one
+id wherever it is minted, and that monomorphization still terminates when
+recursion wraps lambdas in lambdas.
 
 Under lambda-set specialization every function arrow carries an annotation
-naming the function values (_members_) that can flow through it. A lambda
-translated inside a specialization (spec) gets a member id interned from a key.
-The key starts with the lambda's _family key_, `l|<raw lambda id>|<widened
-key>`, and, when the lambda's body uses function values it does not bind, ends
-with a _capture signature_: for each such free local, in name order, its name
-and the annotations of the arrows in its type. A captured lambda member is
-written by its family number, `f<n>`, never by its own id. ⊤ and a set
-variable are both written `?`.
+that says which function values (_members_) can flow through it: a complete set,
+a partial set, a set variable, or ⊤ when nothing is known. A lambda translated
+inside a specialization (spec), other than a definition's root lambda, gets a
+member id interned from a key. The key starts with the lambda's _family key_,
+`l|<raw lambda id>|<widened key>`. When the lambda's body uses function values
+it does not bind, a _capture signature_ can follow. It lists such free locals in
+name order, each with its name and the annotations of the arrows in its type, and
+leaves out the _local-multi_ functions described below. A captured lambda member is
+written there by the number of its family, `f<n>`, and not by its own id. ⊤ and a
+set variable are both written `?`.
 
 **Rendering.** `Engine.renderCaptureSig` and `Engine.withCaptureSig` are
 tested directly, with no pipeline.
 
 **Agreement.** One lambda instance is minted at several places: where it is
 passed as an argument, where it is translated, at each use of a local-multi
-function whose right-hand side it is, and where a recursive `let` function
-refers to itself. The callee's demand gets the id from the first place and the
-closure from the second, so they must agree, or a call could be stamped with
-another closure's code. `argMembersAgree` checks every call to a global in a
+function (a `let` function with one instance per type it is used at) whose
+right-hand side it is, and where a recursive `let` function refers to itself.
+The callee's demand gets the id from the first place and the closure from the
+second, so they must agree, or a call could be stamped with another closure's
+code. `argMembersAgree` checks every call to a global in a
 monomorphized graph: where argument `i` is a closure carrying member `m`, or a
-local variable a `let` binds to such a closure, the
-callee's parameter `i` must be an arrow whose annotation is ⊤, a set variable,
-a partial set, or a set containing `m`. Four fixtures exercise the four places.
+local variable a `let` binds to such a closure, and the callee's parameter `i` is
+an arrow annotated with a complete set, that set must contain `m`. Any other
+annotation passes. The four fixtures are chosen to reach the four places between
+them.
 
 **Termination.** A lambda's key names the families of the lambdas it captures,
-so keys nest one level deep and the set of keys is finite. The μ-tie alone
-does not stop the two fixtures here, where recursion alternates between two
-lambdas, or two functions each wrap the other's function. They run with the
-default unlimited per-global budget (so no spec is widened) and with the spec
-watchdog lowered to 64 (`specBreadth`), so a run that does not terminate fails
-with the watchdog's error instead of running on.
+not their signatures, so keys nest one level deep. Without that bound, recursion
+that wraps lambdas in lambdas could mint new keys, and so new specs, without end.
+The engine has a second guard, the _μ-tie_: a lambda takes the member id that the
+type of the spec being translated already carries for it. The two fixtures are
+meant as cases that the μ-tie alone would not stop: in one, recursion alternates
+between two lambdas, and in the other two functions each wrap the other's
+function. They run with the default lambda-set settings, which put no budget on
+the specs of a global: a budget would widen the demands past it, and could so hide
+a run that does not terminate. The watchdog on the number of specs of a global
+(`specBreadth`) is lowered to 64, so a run that keeps making specs of one global
+fails with the watchdog's error instead of running on.
 
 The tests establish:
 
@@ -45,12 +54,12 @@ The tests establish:
     and a set variable alike as `?`; a partial set as `~[...]`; a function's own
     annotation before those in its argument types; names joined with `;` in
     the order given.
-  - In each agreement fixture, every closure passed straight to a global has
-    its member in the callee's parameter set, and at least one such closure is
-    checked.
-  - The alternating fixture finishes with at most 5 specs of `alt` (the trace
-    in the plan's §3.2 gives exactly 5), and the mutual fixture with at most 3
-    specs each of `ping` and `pong`.
+  - In each agreement fixture, the check above finds no disagreement and has at
+    least one closure argument to check. The local-multi fixture has two
+    `let`-bound closures for `g`, one per type.
+  - The alternating fixture finishes with between 1 and 5 specs of `alt`, and
+    the mutual fixture with between 1 and 3 specs each of `ping` and `pong`. The
+    bound 5 is the number of specs that tracing `alt` on paper gives.
 
 Among what is not tested: calls through local functions; the order in which
 the four mint sites are reached; the stamps AbiCloning gives; and the
@@ -200,9 +209,9 @@ paramsUpTo count t =
                 []
 
 
-{-| Returns how many closure arguments of calls to globals in `graph` were
-checked, and a description of each one whose member is missing from the
-callee's parameter set.
+{-| Returns how many closure arguments of calls to globals in the graph's
+definitions were checked, and a description of each one whose member is missing
+from the complete set on the callee's parameter.
 -}
 argMembersAgree : Mono.MonoGraph -> ( Int, List String )
 argMembersAgree (Mono.MonoGraph g) =
@@ -306,7 +315,7 @@ checkArg letClosures specId ( arg, param ) ( checked, bad ) =
             ( checked, bad )
 
 
-{-| Returns the names that `let`s in the graph's node bodies bind to closures.
+{-| Returns the names that `let`s in the graph's `MonoDefine` bodies bind to closures.
 -}
 letClosureNames : Mono.MonoGraph -> List String
 letClosureNames (Mono.MonoGraph g) =
@@ -354,7 +363,8 @@ expectAgreement m =
                     Expect.fail (String.join "\n" bad)
 
 
-{-| The agreement tests, one per mint site.
+{-| The agreement tests of the four fixtures, and a check that the local-multi
+fixture has the two instances it is meant to have.
 -}
 agreementPins : List Test
 agreementPins =
@@ -403,7 +413,7 @@ specCount name (Mono.MonoGraph g) =
 
 
 {-| The default limits with the per-global spec watchdog lowered to 64, so a
-run that does not terminate fails fast.
+run that keeps making specs of one global fails fast.
 -}
 tightLimits : Config.SpecLimits
 tightLimits =
@@ -414,8 +424,8 @@ tightLimits =
     { d | specBreadth = 64 }
 
 
-{-| Passes when `m` monomorphizes under `tightLimits` with at most `bound`
-specs of each global in `names`.
+{-| Passes when `m` monomorphizes under `tightLimits` and each global named in
+`bounds` has at least one spec and at most the number paired with it.
 -}
 expectBounded : Src.Module -> List ( String, Int ) -> Expect.Expectation
 expectBounded m bounds =
@@ -670,7 +680,7 @@ alternatingModule =
         ]
 
 
-{-| `ping n f = if n <= 0 then f 0 else pong (n - 1) (\x -> f x + 1)`,
+{-| `ping n f = if n <= 0 then f 0 else pong (n - 1) (\x -> f x + 2)`,
 `pong n g = if n <= 0 then g 0 else ping (n - 1) (\y -> g y * 2)` and
 `testValue = ping 4 inc`: each function wraps the other's function.
 -}

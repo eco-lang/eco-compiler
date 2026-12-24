@@ -1,11 +1,12 @@
 module TaskRawPayloadTest exposing (main)
 
-{-| `Task.succeed` and `Task.fail` with Int, Float and Char payloads, saturated and as function
-values, run through `andThen`, `onError`, `map`, `map2`, `sequence`, `perform` and `attempt`
-(plans/eco-span-02, G3: a Task holds such a payload raw, with its slot kind). The results are
-read by compiled code.
+{-| A `Task` holds the Int, Float or Char it succeeds or fails with raw, together with a note of its
+kind. If a step lost the kind, a number would be read as a pointer or the reverse. This program runs
+`Task.succeed` and `Task.fail` with such payloads through `andThen`, `onError`, `map`, `map2`,
+`sequence`, `perform` and `attempt`. Both are also used as function values, in `List.map` and
+`Task.onError`. `update` logs each payload that arrives.
 
-Recorded from Elm on node.
+The expected output is what Elm gives on node. It is checked without regard to order.
 
 -}
 
@@ -27,6 +28,12 @@ Recorded from Elm on node.
 import Task exposing (Task)
 
 
+{-| The result of one task, by the type of its payload.
+
+`Int`, `Float` and `Char` carry what a task that cannot fail succeeded with. `Attempt` and
+`AttemptChar` carry the result of one that can, with an Int or a Char as its error.
+
+-}
 type Msg
     = Int Int
     | Float Float
@@ -35,6 +42,8 @@ type Msg
     | AttemptChar (Result Char Int)
 
 
+{-| A task that adds 1 to 100 in a chain of `andThen`s, each step succeeding with the sum so far.
+-}
 chain : Task Never Int
 chain =
     List.foldl (\i t -> t |> Task.andThen (\acc -> Task.succeed (acc + i))) (Task.succeed 0) (List.range 1 100)

@@ -1,12 +1,15 @@
 module EraseWrapperDebugTest exposing (main)
 
-{-| `Debug.toString` and `Debug.log` of wrapper values print the constructor
-whether or not `EraseWrappers` (plans/constructor-representation-levels.md E1a,
-E2) represents the value as its field: a wrapper on its own, nested, inside a
-list, a tuple, a record, a `Maybe` and a `Dict`, and elm/core's `Set`, which is
-itself a wrapper around a `Dict`. A record whose field is an erased wrapper of a
-Float or an Int stores that field unboxed, first in its heap layout; the type
-table must describe the record in that layout (plans/dynamic.md step 0.5).
+{-| `Debug.toString` and `Debug.log` print the constructor of a _wrapper_, a type
+with one constructor of one field, whether or not
+`Compiler.MonoOpt.EraseWrappers` represents the value as its field.
+
+The program prints a wrapper on its own, nested, and inside a list, a tuple, a
+record, a `Maybe` and a `Dict`, and a wrapper of a function. It also prints
+elm/core's `Set`, which is itself a wrapper around a `Dict`. A record whose field
+is an erased wrapper of a Float or an Int stores that field unboxed, first in its
+heap layout. The compiler's type table must describe the record in that layout,
+which the last two lines of output check.
 
 -}
 
@@ -29,22 +32,33 @@ import Html exposing (text)
 import Set
 
 
+{-| A wrapper of any type.
+-}
 type Box a
     = Box a
 
 
+{-| A wrapper of a list.
+-}
 type Tag
     = Tag (List Int)
 
 
+{-| A wrapper of a function, whose payload prints as `<function>`.
+-}
 type Fn
     = Fn (Int -> Int)
 
 
+{-| A wrapper of a Float. As the field `q` it comes after `a` by name but before it in the heap
+layout.
+-}
 type Q
     = Q Float
 
 
+{-| A wrapper of an Int.
+-}
 type N
     = N Int
 

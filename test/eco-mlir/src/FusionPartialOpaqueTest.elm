@@ -1,26 +1,23 @@
 module FusionPartialOpaqueTest exposing (main)
 
-{-| An elm/bytes encoder that mixes fixed encoders with one produced by a function argument chosen at runtime encodes all of its parts.
+{-| An elm/bytes encoder that mixes fixed encoders with one produced by a function argument chosen
+at runtime encodes all of its parts.
 
 `encodeWith` sequences `unsignedInt8 7`, the encoder returned by its function
 argument applied to `n`, and `string "hi"`. Called with `pickEnc 42` and 42, the
 middle encoder writes the single byte 42, so the bytes are `[ 7, 42, 'h', 'i' ]`
-and `Bytes.width` is 4.
+and `Bytes.width` is 4. Only the width is checked.
 
 ## eco
 
-Exercises the bytes fusion escape hatch (plans/bytes-fusion-escape-hatch.md): an unrecognised
-subtree becomes an `EOpaque` (compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm) written
-with `eco.bytes.encoder_write`, which delegates to the runtime walker `elm_encoder_write_into`
-(runtime/src/allocator/ElmBytesRuntime.h), while the rest of the encoder stays fused. Before the
-escape hatch, any unfusable subtree made the whole encoder fall back to `Elm_Kernel_Bytes_encode`.
-The CHECK-MLIR lines assert one `eco.span.alloc` with `eco.span.write`, `eco.bytes.encoder_write` and
-`eco.string.utf8_encode` writes.
+An encoder whose shape is not known at compile time must not stop the parts around it from being
+fused. `compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm` makes it an `EOpaque` node, which
+is written at run time by `eco.bytes.encoder_write`. The CHECK-MLIR lines assert that this op, a
+fused buffer, a fused write and a UTF-8 write are all in the program.
 
-`pickEnc` chooses between two encoders at run time. Passing `unsignedInt8` directly would be a
-single-member set that the function-global devirtualisation (`devirtFnGlobals`, configured in
-compiler/src/Builder/Generate.elm) resolves, making the whole encoder fuse and the
-`eco.bytes.encoder_write` this test pins disappear.
+`pickEnc` chooses between two encoders so that the compiler cannot tell which one it gets. Passing
+`unsignedInt8` directly could let the whole encoder be fused, and the op under test would not
+appear.
 
 -}
 
@@ -36,6 +33,8 @@ import Bytes.Encode as E
 import Html exposing (text)
 
 
+{-| Encodes 7, the encoder that `mkEnc` returns for `n`, and the text `hi`, in that order.
+-}
 encodeWith : (Int -> E.Encoder) -> Int -> Bytes
 encodeWith mkEnc n =
     E.encode

@@ -21,15 +21,16 @@ non-regular type: `depth : Nested a -> Int` calls
 demands `depth` at a type with one more `List` than the last, so both the
 number of `depth` specs and the size of their types grow without bound. Each
 test expected to trip sets one limit and disables the other, so only one
-check can trip. Since finding F13 the solver engine rejects this growth itself,
-as polymorphic recursion, once the type has grown twice, before either
-watchdog can trip; its watchdogs are therefore tested on `manyTypesModule`,
-which uses one global at four unrelated types, and on `bigTypeModule`, which
-uses it at one type of 63 nodes. `benignModule`, whose `testValue` is the
-literal `42`, is the control. That the solver engine rejects `polyRecModule`
-at the default limits is checked over the negative catalogue, where the
-program is a case of `SourceIR.MonoFailsCases`; the tests here all set limits,
-which no catalogue run does.
+check can trip. The solver engine has a check of its own that rejects this
+growth as polymorphic recursion once the type has grown twice, which under the
+limits used here is before either watchdog would trip. Its watchdogs are
+therefore tested on `manyTypesModule`, which uses one global at four unrelated
+types, and on `bigTypeModule`, which uses it once, on an argument whose type
+has 63 nodes. `benignModule`, whose `testValue` is the literal `42`, is the
+control. That the solver engine rejects `polyRecModule` at the default limits
+is checked over the negative catalogue, where the program is a case of
+`SourceIR.MonoFailsCases`; the watchdogs are tested here because no catalogue
+run sets limits.
 
 The tests establish:
 
@@ -92,8 +93,7 @@ import TestLogic.TestPipeline as Pipeline
 
 
 {-| The watchdog tests, in three groups: type-node counting, the registry's
-created-spec count, and the two engines on `polyRecModule` and
-`benignModule`.
+created-spec count, and the two engines on the fixture modules.
 -}
 suite : Test
 suite =
@@ -372,7 +372,7 @@ manyTypesModule =
 
 
 {-| A module `Test` that uses `count : a -> Int` once, at a pair of pairs five
-levels deep, whose 31 `Int` leaves and 31 tuples make a type of 63 nodes (65
+levels deep, whose 32 `Int` leaves and 31 tuples make a type of 63 nodes (65
 with `count`'s arrow and result).
 -}
 bigTypeModule : Src.Module

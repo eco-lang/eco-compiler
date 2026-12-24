@@ -5,45 +5,40 @@ module Compiler.Monomorphize.Solver.MemberNames exposing
     , Canon, canonInit, canonType, canonMember
     )
 
-{-| The stable symbols of specializations (NAME\_001, steps S2a to S2c of the
-stable-identities plan): each spec's symbol is `<Mod>_<name>_$_<H>`, where `H`
-is the `StableHash` of the spec's key, its global and its stored type at the
-end of monomorphization (`Compiler.IR.Mono.StableNames.assignSpecSymbols`).
+{-| The stable symbol of a specialization contains a hash of its type, and a type can
+name functions by numbers that change when an unrelated part of the program is
+edited. This module writes such types without the numbers, so that a symbol can
+stay the same when its own specialization has not changed.
 
-A stored type names lambda-set members by their ids, which the engine hands out
-from one run-wide supply in discovery order, so the hash must not read them.
-Each member is written instead by a token derived from its interned key
-(`Engine.MemberKey`), recursively, by `memberHash`:
+A _specialization_ (spec) is one global at one type. A function type in it can
+carry a _lambda set_, the functions that can be its value, and each of these
+_members_ is written as a number, its member id. The solver engine gives new
+members their ids in the order it meets them. So here a member is written as a
+_token_, a string made from what the member is:
 
-  - a global, constructor, kernel, accessor or partial application by its name;
-  - a ground member by its global and its qualifier;
-  - a lambda instance by its source lambda's holder name
-    (`FreeLocals.lambdaHolders`: holder global, the names of the `let`
-    definitions around the lambda, and its position among their lambdas;
-    never the run-wide source-lambda id, so adding a lambda to one local
-    definition renames no lambda of another), its qualifier, its instance tag (a hash of
-    per-spec let-instance ordinals) and its capture signature with each member
-    written by its own token and each captured family by its family's token
-    (`Engine.parseCaptureSig`), each set re-sorted as tokens;
-  - a qualifier by its widened type (`QualType`), or by the global and widened
-    stored type of the spec it names (`QualSpecId`, counted as
-    `qualSpecIdRendered`; under LSS every spec has a widened key, so 0 is
-    expected);
-  - a source-lambda id used as a member un-interned by its holder name.
+  - `M<hash>` for an interned member, one with an entry in the engine's member
+    table. The hash is of its key (`Engine.MemberKey`), in which types and
+    members are written by their own tokens.
+  - `L<holder>` for a source lambda whose own id is used as the member id. The
+    _holder name_ says where in its top-level definition the lambda is
+    (`Compiler.IR.Typed.FreeLocals.lambdaHolders`).
+  - `?<id>` for any other id, and `^` for a member met again while its own token
+    is being computed. These two do not identify a member independently of the
+    order of work. They are counted, and none is expected from the solver engine.
 
-An interned member's token is `M` and the hash of its key's fragments, so a
-token is short whatever the member's key holds; the tokens are memoized, and a
-member reached again while its own token is being computed is written `^` and
-counted as `memberCycle` (a captured lambda is named by its family, never by
-its signature). A member id with no key and no holder is written by its id and
-counted as `unknownMember`. Both would depend on order, so with the solver's
-members (`nameSpecs`) either, or a spec-symbol clash, crashes. The hashes of all interned
-members, and of the holder token of every source lambda, are kept in the graph
-as `lssMemberHashes`: ABI cloning takes a member's closure kind from there.
+A lambda's key can include its _capture signature_, the lambda sets of the
+values it captures. A captured lambda is written there by its _family_, its key
+without the capture signature, as `F<hash>`.
 
-Only the specs that survive the engine's pruning are named, from their keys
-before pruning: those are the keys MONO\_005 makes unique, and pruning's
-closing of residual number variables could merge two of them.
+The tokens have three uses. `nameSpecs` gives a graph its symbols
+(`Compiler.IR.Mono.StableNames.assignSpecSymbols`) and its `lssMemberHashes`.
+`dumpRows` writes rows about those names for comparing two builds. `canonType` and
+`canonMember` give strings by which types and members can be ordered without
+reading their ids.
+
+The specs named are those that pruning kept, but each is hashed at the type it had
+before. Pruning also closes type variables found to be numbers, which can make the
+types of two specs equal.
 
 @docs Census, emptyCensus, censusToDict
 @docs nameSpecs, nameSpecsWithoutMembers
@@ -70,9 +65,16 @@ import System.Crash exposing (crash)
 -- ====== CENSUS ======
 
 
-{-| The counts of the stable naming of specs, each expected to be 0 on a
-whole program: see the module docstring. `collisionGroups` counts symbols that
-more than one spec hashed to.
+{-| What was counted while a graph was named.
+
+`namedSpecs` and `members` are totals: the specs with a stable symbol and the
+interned members. The other four count things that are not expected after the
+solver engine. `qualSpecIdRendered` counts the hashed qualifiers that are a SpecId
+and not a type. `memberCycle` counts the `^` tokens.
+`unknownMember` counts what could be written only by its number, or, for a
+capture signature that does not parse, by its text. `collisionGroups` counts the
+symbols that more than one spec hashed to.
+
 -}
 type alias Census =
     { qualSpecIdRendered : Int
@@ -91,7 +93,8 @@ emptyCensus =
     { qualSpecIdRendered = 0, memberCycle = 0, unknownMember = 0, collisionGroups = 0, namedSpecs = 0, members = 0 }
 
 
-{-| The census as the graph's `nameCensus`, by counter name.
+{-| Returns the counts keyed by their field names, the form of the graph's
+`nameCensus`.
 -}
 censusToDict : Census -> Dict String Int
 censusToDict c =
@@ -109,9 +112,12 @@ censusToDict c =
 -- ====== NAMING ======
 
 
-{-| What a member token is computed from: the inverted member and family
-tables, the holder names of source lambdas, and the registry's entries (for a
-`QualSpecId` qualifier).
+{-| What a member token is computed from.
+
+`keyOf` and `familyKeyOf` give the key of a member id and of a family number.
+`holders` gives the holder name of a source lambda's id. `entries` gives the global
+and type of a SpecId, for a key that names a spec.
+
 -}
 type alias Tables =
     { keyOf : Dict Int Engine.MemberKey
@@ -121,8 +127,9 @@ type alias Tables =
     }
 
 
-{-| The memo of member and family tokens, the members whose tokens are being
-computed, and the census.
+{-| The state of computing tokens: the tokens already known of members, families
+and types, the members whose tokens are being computed (`visiting`), and the
+counts so far.
 -}
 type alias Memo =
     { members : Dict Int String
@@ -133,7 +140,8 @@ type alias Memo =
     }
 
 
-{-| The `StableNames.TypeHasher` of the member tokens, its type memo in `Memo`.
+{-| Returns the `StableNames.TypeHasher` that writes members by `memberToken`
+and keeps the tokens of types in the `Memo`.
 -}
 hasher : Tables -> StableNames.TypeHasher Memo
 hasher tables =
@@ -143,15 +151,17 @@ hasher tables =
     }
 
 
-{-| Returns `pruned` with a stable symbol for every spec it keeps
-(`StableNames.assignSpecSymbols`), named from its key in `raw`, the graph
-before pruning, with the member tokens of the module docstring; and with
-`lssMemberHashes` and `nameCensus` filled. `holders` is
-`FreeLocals.lambdaHolders` of the program and `table` the engine's member
-table. Crashes when the census counts a member cycle (`memberCycle`), a member
-with no key (`unknownMember`) or a symbol clash (`collisionGroups`): each would
-name something by the order it was met in
-(plans/incremental-front-end-03-order-free-output.md B6).
+{-| Returns `pruned` with a stable symbol for each spec it keeps, hashed from
+the spec's global and type in `raw`, the graph before pruning. `holders` is the
+program's `FreeLocals.lambdaHolders` and `table` the engine's member table.
+
+The result's `lssMemberHashes` holds the hash in the token of each interned member
+and, for each source lambda in `holders`, the hash of its `L<holder>` token. Its
+`nameCensus` holds the counts of `Census`.
+
+Crashes if `memberCycle`, `unknownMember` or `collisionGroups` is not 0, since a
+name could then depend on more than its own spec.
+
 -}
 nameSpecs : Dict Int String -> Engine.LssMemberTable -> Mono.MonoGraph -> Mono.MonoGraph -> Mono.MonoGraph
 nameSpecs holders table raw pruned =
@@ -170,8 +180,6 @@ nameSpecs holders table raw pruned =
             graph
 
         _ ->
-            -- Each of these names something by the order it was met in
-            -- (plans/incremental-front-end-03-order-free-output.md B6).
             crash
                 ("stable spec naming: "
                     ++ String.join ", " (List.map (\k -> k ++ "=" ++ String.fromInt (census k)) bad)
@@ -179,7 +187,8 @@ nameSpecs holders table raw pruned =
                 )
 
 
-{-| `nameSpecs` without its checks.
+{-| Returns what `nameSpecs` does, with the counts in `nameCensus` left
+unchecked.
 -}
 nameSpecsWith : Dict Int String -> Engine.LssMemberTable -> Mono.MonoGraph -> Mono.MonoGraph -> Mono.MonoGraph
 nameSpecsWith holders table (Mono.MonoGraph raw) (Mono.MonoGraph pruned) =
@@ -188,7 +197,7 @@ nameSpecsWith holders table (Mono.MonoGraph raw) (Mono.MonoGraph pruned) =
         tables =
             buildTables holders table raw.registry
 
-        -- Every interned member, in id order, so that the hashes are all kept.
+        -- Interned members that no spec's type names need a hash too.
         memo1 : Memo
         memo1 =
             Dict.foldl (\mid _ memo -> Tuple.second (memberToken tables mid memo))
@@ -249,8 +258,8 @@ nameSpecsWith holders table (Mono.MonoGraph raw) (Mono.MonoGraph pruned) =
         }
 
 
-{-| The inverted member and family tables, with `holders` and the registry's
-entries.
+{-| Returns the `Tables` for `holders`, the engine's member table and the specs
+of `registry`.
 -}
 buildTables : Dict Int String -> Engine.LssMemberTable -> Mono.SpecializationRegistry -> Tables
 buildTables holders table registry =
@@ -263,13 +272,13 @@ buildTables holders table registry =
     }
 
 
-{-| Adds the hash of source lambda `lam`'s holder token (`L` and its holder
-name, the token `memberToken` writes for it) unless `lam` is an interned
-member id: a source-lambda id used as a member un-interned (wherever the
-engine mints no qualified id) then has a stable closure kind too
-(`AbiCloning.kindIdFor`, NAME\_001 clause 4). The engine seeds its member
-supply above the source-lambda ids, so the two never share an id; the check
-only mirrors `memberToken`'s precedence.
+{-| Returns `acc` with the hash of the token `L<holder>` at source lambda `lam`,
+or `acc` unchanged if `lam` is the id of an interned member.
+
+The solver engine numbers its members from above the source-lambda ids, so the
+two are not expected to share an id. The test puts the member first, as
+`memberToken` does.
+
 -}
 addHolderHash : Dict Int Engine.MemberKey -> Int -> String -> Dict Int Int -> Dict Int Int
 addHolderHash keyOf lam holder acc =
@@ -280,9 +289,13 @@ addHolderHash keyOf lam holder acc =
         Dict.insert lam (StableHash.finish (StableHash.string ("L" ++ holder) StableHash.init)) acc
 
 
-{-| `nameSpecs` for a graph whose engine interns no members (the substitution
-engine): a source-lambda id is written by its holder name, and any other member
-id by its id, counted as `unknownMember`.
+{-| Returns `pruned` named as `nameSpecs` names it, for a graph from an engine
+that has no member table: a member id is written by its holder name if it is a
+source lambda in `holders`, and by its number otherwise.
+
+Unlike `nameSpecs` it does not crash on an unexpected count; `nameCensus` has the
+counts.
+
 -}
 nameSpecsWithoutMembers : Dict Int String -> Mono.MonoGraph -> Mono.MonoGraph -> Mono.MonoGraph
 nameSpecsWithoutMembers holders raw pruned =
@@ -293,9 +306,9 @@ nameSpecsWithoutMembers holders raw pruned =
 -- ====== TOKENS ======
 
 
-{-| Returns the token member `mid` is written as inside a type: `M<hash>` for
-an interned member, `L` and its holder name for an un-interned source-lambda
-id, and `?<id>` (counted) for anything else.
+{-| Returns the token of member `mid`: `M<hash>` for an interned member,
+`L<holder>` for a source lambda's id, and `?<id>` for anything else. An interned
+member whose token is still being computed gives `^`. The last two are counted.
 -}
 memberToken : Tables -> Int -> Memo -> ( String, Memo )
 memberToken tables mid memo =
@@ -358,21 +371,27 @@ familyToken tables fam memo =
                     ( "?f" ++ String.fromInt fam, bump (\c -> { c | unknownMember = c.unknownMember + 1 }) memo )
 
 
+{-| Returns the memo with its counts changed by `f`.
+-}
 bump : (Census -> Census) -> Memo -> Memo
 bump f memo =
     { memo | census = f memo.census }
 
 
+{-| A key part of the way through being hashed: the hash so far, and the memo.
+-}
 type alias Acc =
     ( StableHash.State, Memo )
 
 
+{-| Adds one fragment to the hash.
+-}
 emit : String -> Acc -> Acc
 emit s ( st, memo ) =
     ( StableHash.string s st, memo )
 
 
-{-| Emits the token a function of the memo gives.
+{-| Adds the token that `f` gives to the hash, and keeps the memo it returns.
 -}
 emitToken : (Memo -> ( String, Memo )) -> Acc -> Acc
 emitToken f ( st, memo ) =
@@ -381,7 +400,8 @@ emitToken f ( st, memo ) =
             ( StableHash.string tok st, memo1 )
 
 
-{-| Runs a token function on the memo inside an accumulator.
+{-| Returns the token `f` gives for `i`, and the accumulator with the memo `f`
+returns. The hash is unchanged.
 -}
 lift : (Int -> Memo -> ( String, Memo )) -> Int -> Acc -> ( String, Acc )
 lift f i ( st, memo ) =
@@ -390,7 +410,8 @@ lift f i ( st, memo ) =
             ( tok, ( st, memo1 ) )
 
 
-{-| Streams the fragments of a member key into the hash.
+{-| Adds a member key to the hash. Each kind of key starts with a letter of its
+own, and a capture signature is added only when it is not empty.
 -}
 walkKey : Tables -> Engine.MemberKey -> Acc -> Acc
 walkKey tables key acc =
@@ -421,8 +442,9 @@ walkKey tables key acc =
                 acc |> walkFamily tables fk |> emit "|c:" |> walkSig tables sig
 
 
-{-| Streams a family key: `l`, the source lambda's holder name, the qualifier
-and the instance tag.
+{-| Adds a family key to the hash: `l`, the source lambda's holder name, the
+qualifier and the instance tag. A lambda with no holder name is added by its
+number and counted as unknown.
 -}
 walkFamily : Tables -> Engine.FamilyKey -> Acc -> Acc
 walkFamily tables (Engine.FamilyKey raw q tag) acc =
@@ -441,6 +463,10 @@ walkFamily tables (Engine.FamilyKey raw q tag) acc =
     acc1 |> walkQualifier tables q |> emit ("#" ++ String.fromInt tag)
 
 
+{-| Adds a qualifier to the hash: a type by its token, or a spec by its global
+and the token of its type with the lambda sets widened. A spec that is not in the
+registry is added by its number and counted as unknown.
+-}
 walkQualifier : Tables -> Engine.KeyQualifier -> Acc -> Acc
 walkQualifier tables q acc =
     case q of
@@ -467,14 +493,16 @@ walkQualifier tables q acc =
                         |> Tuple.mapSecond (bump (\c -> { c | unknownMember = c.unknownMember + 1 }))
 
 
+{-| Adds a global to the hash: author, project, module and name.
+-}
 walkTGlobal : TOpt.Global -> Acc -> Acc
 walkTGlobal (TOpt.Global (ModuleName.Canonical ( author, project ) moduleName) name) acc =
     acc |> emit author |> emit project |> emit moduleName |> emit name
 
 
-{-| Streams a capture signature with every member and family written by its
-token and each set re-sorted. A signature that does not parse is streamed as
-it is and counted as `unknownMember`.
+{-| Adds a capture signature to the hash, its members and families written by
+their tokens. A signature that does not parse is added as it is and counted as
+unknown.
 -}
 walkSig : Tables -> String -> Acc -> Acc
 walkSig tables sig acc =
@@ -493,6 +521,9 @@ walkSig tables sig acc =
                 |> Tuple.mapSecond (bump (\c -> { c | unknownMember = c.unknownMember + 1 }))
 
 
+{-| Adds one arrow of a capture signature to the hash: `?`, or the tokens of its
+set in sorted order between brackets, with `~` in front for a partial set.
+-}
 walkSigToken : Tables -> Engine.SigToken -> Acc -> Acc
 walkSigToken tables tok acc =
     case tok of
@@ -536,10 +567,13 @@ walkSigToken tables tok acc =
 -- ====== FULL RENDERING ======
 
 
-{-| Returns the full rendering of member `mid`'s key, members inside it
-rendered the same way down to `depth` levels, then by their tokens' kind and
-id. It is injective on keys as far as it goes, and is used only to order specs
-whose hashes clash (`StableNames.assignSpecSymbols`), so it is not memoized.
+{-| Returns the key of member `mid` written out in full, without hashes. Members
+inside it are written the same way down to `depth` levels, and below that as `#`
+and their id.
+
+It orders specs whose symbols clash (`StableNames.SpecNaming`). Nothing is
+memoized.
+
 -}
 fullMemberString : Tables -> Int -> Int -> String
 fullMemberString tables depth mid =
@@ -570,6 +604,10 @@ fullMemberString tables depth mid =
     "{" ++ String.join "\u{0001}" (List.reverse frags) ++ "}"
 
 
+{-| Returns `acc` with the fragments of a member key in front, the last one
+first. `member` writes the members inside the key. Families are written out in
+full.
+-}
 fullKey : Tables -> (Int -> List String -> ( String, List String )) -> Engine.MemberKey -> List String -> List String
 fullKey tables member key acc =
     let
@@ -670,23 +708,21 @@ fullKey tables member key acc =
 -- ====== NAMES DUMP ======
 
 
-{-| The monomorphization part of the names dump (`names.dump`,
-`Compiler.GenerateMlir.NamesDump`), for `named`, the graph `nameSpecs` returned
-from `raw`:
+{-| Returns the rows about source lambdas and specs for the names dump
+(`Compiler.GenerateMlir.NamesDump`). `named` is the graph `nameSpecs` made, and
+`raw` the graph from before pruning that it was named from. There are two kinds of
+row, with columns separated by tabs:
 
-  - `srclambda<TAB><token><TAB><holder><TAB><token>`: every source lambda's
-    holder token (`holders`, `FreeLocals.lambdaHolders`), and the name of the
-    global that holds it (the token up to its last `#`);
-  - `@spec<TAB><symbol><TAB>shape=<S> in=<tokens>`: for every named spec, the
-    extra column code generation appends to its `spec` row. `<S>` is the hash
-    of its key with every source lambda written by its holder alone (what is
-    left of the key when no lambda's identity within its holder counts), and
-    `<tokens>` the sorted holder tokens of the source lambdas its key names, at
-    any depth (`-` when none).
+  - `srclambda`, a source lambda's holder name, the global that holds it, and the
+    holder name again. There is one for each entry of `holders`.
+  - `@spec`, a spec's symbol, and `shape=<S> in=<names>`. There is one for each spec
+    with a stable symbol. `<S>` is the hash of its key with source lambdas written
+    only by the global that holds them. `<names>` are the holder names of the source
+    lambdas found in its key, sorted and joined by commas, or `-` if there are none.
 
-So a locality check can tell a spec renamed only because a source lambda
-inside its key was renamed (equal shape, and every token still present after
-the edit) from one whose key changed.
+A lambda's holder name can change when another lambda is added to the same
+definition. By itself that changes the symbols of the specs whose keys name the
+lambda, but not their shapes.
 
 -}
 dumpRows : Dict Int String -> Engine.LssMemberTable -> Mono.MonoGraph -> Mono.MonoGraph -> List String
@@ -740,8 +776,9 @@ dumpRows holders table (Mono.MonoGraph raw) (Mono.MonoGraph named) =
     srcRows ++ specRows
 
 
-{-| A holder token without what follows its last `#`: the holder global's
-name and the `#`.
+{-| Returns a holder name up to and including its last `#`, which is the name of
+the global that holds the lambda and the `#`. A string without a `#` is returned
+unchanged.
 -}
 holderOnly : String -> String
 holderOnly tok =
@@ -753,8 +790,8 @@ holderOnly tok =
             tok
 
 
-{-| The memo of `typeInputs`: the source-lambda holder tokens of each member
-and of each hash-consed type, and the members being visited.
+{-| The state of collecting holder names: those already found for a member and for
+a type, and the members whose names are being collected (`visiting`).
 -}
 type alias InMemo =
     { members : Dict Int (Set String)
@@ -763,8 +800,8 @@ type alias InMemo =
     }
 
 
-{-| The holder tokens of the source lambdas a type names through its
-lambda-set members, at any depth.
+{-| Returns the holder names of the source lambdas that the lambda sets of a type
+name, directly or inside the keys of their members.
 -}
 typeInputs : Tables -> Mono.MonoType -> InMemo -> ( Set String, InMemo )
 typeInputs tables mt memo =
@@ -824,6 +861,8 @@ typeInputs tables mt memo =
             ( Set.empty, memo )
 
 
+{-| Returns `typeInputs` of a child type, from the memo when it is there.
+-}
 childInputs : Tables -> Hash.Hashed Mono.MonoType -> InMemo -> ( Set String, InMemo )
 childInputs tables ht memo =
     case Kv.get ht memo.types of
@@ -836,6 +875,10 @@ childInputs tables ht memo =
                     ( s, { memo1 | types = Kv.insert ht s memo1.types } )
 
 
+{-| Returns the holder names found in the key of member `mid`, or its own holder
+name if it is a source lambda's id. A member with neither, or one whose names are
+still being collected, gives none.
+-}
 memberInputs : Tables -> Int -> InMemo -> ( Set String, InMemo )
 memberInputs tables mid memo =
     case Dict.get mid memo.members of
@@ -862,6 +905,10 @@ memberInputs tables mid memo =
                                 ( Set.empty, memo )
 
 
+{-| Returns the holder names in a member key: a lambda's own, and those in its
+qualifier and capture signature. A ground member has only those in its qualifier,
+and the other kinds of key have none.
+-}
 keyInputs : Tables -> Engine.MemberKey -> InMemo -> ( Set String, InMemo )
 keyInputs tables key memo =
     let
@@ -944,7 +991,8 @@ keyInputs tables key memo =
 -- ====== CANONICAL TYPE STRINGS ======
 
 
-{-| The tables and memo `canonType` and `canonMember` work from.
+{-| What `canonType` and `canonMember` read, and what they have computed so far.
+It is made by `canonInit`, and each call returns the one to use for the next.
 -}
 type alias Canon =
     { tables : Tables
@@ -952,7 +1000,8 @@ type alias Canon =
     }
 
 
-{-| A `Canon` over the member table and registry as they stand.
+{-| Creates a `Canon` from the program's `FreeLocals.lambdaHolders`, the engine's
+member table and the registry. A member interned afterwards is not known to it.
 -}
 canonInit : Dict Int String -> Engine.LssMemberTable -> Mono.SpecializationRegistry -> Canon
 canonInit holders table registry =
@@ -961,13 +1010,14 @@ canonInit holders table registry =
     }
 
 
-{-| A rendering of a type that does not read member ids or type-variable ids:
-every member is written by its token (`memberToken`), each set sorted by token,
-and every annotation in full (set, partial, variable number, ⊤ code), so that
-two types that differ only in the order the run met their members render
-alike, and two types that differ in anything else render differently, except
-for the ids of boxed variables and the provenance codes of ⊤s. The solver sorts
-and elects by it where a SpecId would follow the work order (MONO\_039).
+{-| Returns a type as a string in which lambda-set members are written by their
+tokens, sorted within each set, so that types can be ordered without reading
+member ids.
+
+The string leaves out the id of a type variable and the provenance code of a ⊤
+(`Mono.LTop`). An open number differs from `Int` in it, and a partial set
+(`Mono.LPartial`) from a complete one.
+
 -}
 canonType : Mono.MonoType -> Canon -> ( String, Canon )
 canonType t canon =
@@ -978,6 +1028,9 @@ canonType t canon =
     ( String.concat (List.reverse parts), { canon | memo = memo1 } )
 
 
+{-| Adds the pieces of a type's string to the front of the list, the last one
+first.
+-}
 canonFrags : Tables -> Mono.MonoType -> ( List String, Memo ) -> ( List String, Memo )
 canonFrags tables t ( acc, memo ) =
     let
@@ -1032,6 +1085,10 @@ canonFrags tables t ( acc, memo ) =
             child ret (many args ( ("A" ++ annoStr ++ "(") :: acc, memo1 ) |> Tuple.mapFirst ((::) "->")) |> Tuple.mapFirst ((::) ")")
 
 
+{-| Returns the string of a lambda-set annotation: `T` for a ⊤ whatever its
+provenance code, `v` and its number for a variable, and `S[...]` or `P[...]` with
+the sorted member tokens for a complete or partial set.
+-}
 canonAnno : Tables -> Mono.LambdaSetAnno -> Memo -> ( String, Memo )
 canonAnno tables anno memo =
     let
@@ -1041,7 +1098,6 @@ canonAnno tables anno memo =
     in
     case anno of
         Mono.LTop _ ->
-            -- The provenance code is left out: it is for counting only.
             ( "T", memo )
 
         Mono.LVar n ->
@@ -1054,8 +1110,9 @@ canonAnno tables anno memo =
             toks ms memo |> Tuple.mapFirst (\x -> "P[" ++ x ++ "]")
 
 
-{-| The stable token of member `mid` (`memberToken`): a function of its member
-key tree, not of its id. The μ-tie breaks ties by it (LSS\_018).
+{-| Returns the token of member `mid`, a string by which members can be ordered
+without reading their ids. It is `M<hash>` for an interned member and `L<holder>`
+for a source lambda's id. An id that is neither is written by its number.
 -}
 canonMember : Int -> Canon -> ( String, Canon )
 canonMember mid canon =

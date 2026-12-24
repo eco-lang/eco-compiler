@@ -1,8 +1,19 @@
 module TensorMathTest exposing (main)
 
-{-| `Tensor.Math`: linear-algebra vectors and matrices as F64 tensors and back, the Mat4 column-major
-layout, `toMat4 (fromMat4 m) == Just m`, and `Nothing` for a wrong shape or element type
-(plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md).
+{-| `Tensor.Math` converts between the vectors and matrices of linear-algebra and `F64` tensors,
+and a mistake in the order of a matrix's entries would give a valid but wrong matrix. These tests
+check:
+
+  - `fromVec2`, `fromVec3`, `fromVec4` and their inverses, and that a `Mat4` is laid out column by
+    column;
+  - that `toMat4` undoes `fromMat4` on a translation matrix;
+  - `Nothing` for a wrong shape given to `toVec3` and `toMat4`, and for an `F32` tensor given to
+    `toVec2`;
+  - a vector used in tensor arithmetic and converted back, and a converted vector used in
+    `Vector3.add`;
+  - `Tensor.matmul` of two converted matrices, which equals `Matrix4.mul` with the arguments
+    exchanged because each tensor is the transpose of its matrix.
+
 -}
 
 -- CHECK: fromVec2: F64 [2] [1,2]
@@ -32,11 +43,16 @@ import Tensor.Math as TM
 import TensorTestHelp exposing (run, show)
 
 
+{-| Returns the tensor `Tensor.fromList` makes, or an empty `F64` tensor when it refuses the
+arguments.
+-}
 t : DType -> List Int -> List Float -> Tensor
 t d s xs =
     Maybe.withDefault (Tensor.fromFloatList []) (Tensor.fromList d s xs)
 
 
+{-| A translation. It is not symmetric, so a transposed layout shows.
+-}
 m : M4.Mat4
 m =
     M4.makeTranslate3 1 2 3

@@ -11,9 +11,8 @@ addresses, and the endpoints of sockets.
 An [`Address`](#Address) is valid by construction. It is made only here: by parsing text with
 [`fromString`](#fromString), from bytes with [`fromOctets`](#fromOctets), as one of the
 well-known addresses, or with [`unmapIPv4`](#unmapIPv4). [`toString`](#toString) prints every
-address in one canonical form, which `fromString` reads back as the same address. Parsing and
-printing are pure Elm and never touch the network, so they behave the same on every platform
-and backend.
+address in one canonical form, which `fromString` reads back as the same address. Neither touches
+the network.
 
 Host names are not addresses: `fromString "localhost"` is `Nothing`. Resolve a name with
 [`Socket.lookup`](Socket#lookup), or connect to one directly with
@@ -30,7 +29,7 @@ The _unspecified_ address, `0.0.0.0` or `::`, names no particular host. [`any`](
 An _IPv4-mapped_ address is an IPv6 address that carries an IPv4 address in its last 32 bits,
 written `::ffff:a.b.c.d`. It is an IPv6 address and is not equal to the IPv4 address it carries;
 [`unmapIPv4`](#unmapIPv4) returns that IPv4 address. A TCP listener or UDP socket on the
-unspecified IPv6 address with `ipv6Only = False` sees its IPv4 peers this way.
+unspecified IPv6 address that also takes IPv4 traffic sees its IPv4 peers this way.
 
 An _endpoint_ is where a socket is: an address and a port, or the path of a Unix domain socket.
 
@@ -95,9 +94,9 @@ type Family
 
   - **IPv4:** four decimal fields from 0 to 255, separated by dots, each of 1 to 3 ASCII digits.
     A leading zero is not allowed (`"01.2.3.4"` is rejected).
-  - **IPv6:** the text form of RFC 4291: groups of 1 to 4 hexadecimal digits (in either case)
-    separated by colons, at most one `::` standing for one or more zero groups, and optionally a
-    dotted IPv4 address, written as above, in place of the last two groups
+  - **IPv6:** groups of 1 to 4 hexadecimal digits (in either case) separated by colons, at most
+    one `::` standing for one or more zero groups, and optionally a dotted IPv4 address, written
+    as above, in place of the last two groups
     (`"::ffff:192.0.2.1"`). Without `::` there must be exactly 8 groups; with it, at most 7. A
     dotted ending counts as two groups.
   - An IPv6 address may end in a scope: `%` followed by 1 to 15 characters from `A-Z`, `a-z`,
@@ -136,10 +135,9 @@ fromString text =
 same address.
 
   - IPv4: dotted decimal, `"127.0.0.1"`.
-  - IPv6 (RFC 5952): lower-case hexadecimal without leading zeros; the longest run of two or more
-    zero groups (the leftmost one if there is a tie) is written `::`, and a single zero group is
-    written `0`. IPv4-mapped addresses are written `"::ffff:a.b.c.d"`. The scope, if any, follows
-    after a `%`.
+  - IPv6: lower-case hexadecimal without leading zeros. The longest run of two or more zero
+    groups (the leftmost one if there is a tie) is written `::`, and any other zero group `0`.
+    IPv4-mapped addresses are written `"::ffff:a.b.c.d"`. The scope, if any, follows after a `%`.
 
 ```
 fromString "2001:DB8:0:0:1:0:0:1" |> Maybe.map toString
@@ -241,8 +239,8 @@ loopback fam =
 As the address to listen or bind on, it stands for every local interface rather than one.
 Whether the IPv6 one also takes IPv4 traffic is set by `ipv6Only` in
 [`Socket.Tcp.ListenOptions`](Socket-Tcp#ListenOptions) and
-[`Socket.Udp.BindOptions`](Socket-Udp#BindOptions). [`Http.Server`](Http-Server) has no
-`ipv6Only` and listens as if it were `False`.
+[`Socket.Udp.BindOptions`](Socket-Udp#BindOptions). The JVM has no such setting, so there the field
+is ignored. [`Http.Server`](Http-Server) has no `ipv6Only` and listens as if it were `False`.
 
 -}
 any : Family -> Address
@@ -576,8 +574,8 @@ groupsOf octets =
             []
 
 
-{-| Prints IPv6 groups as RFC 5952 text: lower-case hexadecimal without leading zeros, with the
-longest run of two or more zero groups written `::`, the leftmost one when runs tie.
+{-| Prints IPv6 groups in lower-case hexadecimal without leading zeros, with the longest run of two
+or more zero groups written `::`, the leftmost one when runs tie.
 -}
 compressGroups : List Int -> String
 compressGroups groups =

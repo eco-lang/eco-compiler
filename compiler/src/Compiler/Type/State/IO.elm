@@ -21,7 +21,7 @@ actions, and the iterators run an action once for each element of a list, array
 or dictionary, handing the state each run leaves on to the next.
 
 The heart of the state is the _point store_, the union-find store itself, which
-holds one cell for each type variable; `Compiler.IR.Typed.TypeVars` describes points and
+holds one cell for each point; `Compiler.IR.Typed.TypeVars` describes points and
 their cells. The point store is an ordinary immutable `Array`, so a state kept
 from before an action is a snapshot: going back to it undoes everything the
 action did. Alongside the point store, the state holds a table of vectors, the
@@ -32,9 +32,9 @@ Because every step may change the state, the order in which an iterator visits
 elements is part of what it computes. It decides, for instance, which index each
 newly made point is given. `traverseList`, `mapM`, `foldM`, `foldMArray`,
 `traverseArrayMaybe` and `traverseMapWithKey` go from the first element to the
-last. `foldrM`, `mapM_` and `forM_` go from the last element to the first. Each iterator loops through
-a self-tail-recursive helper, which Elm compiles to a loop, so a long list does
-not deepen the stack.
+last. `foldrM`, `mapM_` and `forM_` go from the last element to the first. Each
+iterator loops through a self-tail-recursive helper, which Elm compiles to a
+loop, so a long list does not deepen the stack.
 
 The last group of functions serves lambda sets, which `Compiler.IR.Typed.TypeVars`
 defines, and is used by `Compiler.Type.Unify` and by the monomorphization
@@ -115,8 +115,8 @@ type alias IO a =
 {-| Everything an action can change.
 
 `ioRefsPoint` is the point store, with one cell for each point, indexed by the
-point's number. An attempt that may have to be abandoned is undone by putting
-back the point store from before it.
+point's number. Putting back the point store from before an attempt undoes what
+the attempt did to the points.
 
 `ioRefsMVector` holds every vector made by `Compiler.Type.State.IORef.newIORefMVector`, such
 as the solver's pools of variables by rank. A reference to a vector is its
@@ -138,7 +138,8 @@ into annotations and error types.
 `compAppends`, hold for each kind of variable (plain, `number`, `comparable`,
 `appendable` and `compappend`) the index from which the next generated name is
 tried. `canMemo` maps the index of a union-find root to the type already built
-for it, so that a root reached twice is converted once.
+for it, for the roots whose type has been remembered, so that such a root is
+not converted again.
 
 -}
 type alias NameState =
@@ -200,14 +201,14 @@ stands for each expression and pattern of a module.
 `mapping` is indexed by node id, and holds `Nothing` for an id with no
 variable recorded. `syntheticExprIds` holds the ids of expressions whose
 variable in `mapping` is a placeholder made in order to be recorded; it is
-filled only when `trackSynthetic` is on.
-`schemeBinderVars` maps an annotated definition's name to the type variables
-its annotation introduces, those not already bound by an enclosing annotation,
-each by its name. `recording` says whether records are to be made at all; this
-module only stores it, and it is off in `emptyState`. `wideIntLiterals` holds,
-whatever `recording` says, the id and variable of each integer literal with a
-`Can.WideInt`, latest first, so that the erased path can read back which of
-them are used at type `Int` (`Compiler.Compile.typeCheck`).
+filled only when `trackSynthetic` is on. `schemeBinderVars` maps an annotated
+definition's name to the type variables its annotation introduces, those not
+already bound by an enclosing annotation, each by its name; a second definition
+of the same name replaces the first. `recording` says whether `mapping` and
+`schemeBinderVars` are to be filled; this module only stores it, and it is off
+in `emptyState`. `wideIntLiterals` holds, whatever `recording` says, the id and
+variable of each integer literal with a `Can.WideInt`, latest first, so that the
+type each is used at can be read back after solving.
 
 -}
 type alias NodeIdState =
@@ -308,10 +309,9 @@ andThen f ma s0 =
 {-| Returns an action that folds `f` over `xs`, starting from `z0`, where `f`
 takes an element and the value so far.
 
-As Haskell's `foldrM`, the elements are visited from the end of the list to its
-head. The order matters where `f` changes the state: `Compiler.Type.Type`'s
-`getVarNames` uses it, so which of two clashing variables keeps its name is the
-one upstream Elm picks.
+The elements are visited from the end of the list to its head. The order matters
+where `f` changes the state: if `f` renames variables whose names clash, for
+instance, it decides which of two clashing variables keeps its name.
 
 -}
 foldrM : (a -> b -> IO b) -> b -> List a -> IO b
@@ -363,9 +363,8 @@ foldMGo f acc list s0 =
 {-| Returns an action that runs `f` on every key and value of `dict` and
 returns a dictionary of the results under the same keys.
 
-The entries are visited in ascending order of their projected keys.
-`keyComparison` has no effect, because `Data.Map.toList` ignores its ordering
-function. Each result is filed under `toComparable` of its key, so
+The entries are visited in ascending order of their projected keys, the keys
+`dict` is ordered by. Each result is filed under `toComparable` of its key, so
 `toComparable` should be the projection `dict` was built with.
 
 -}
@@ -539,7 +538,7 @@ pointKey (Pt n) =
 
 
 {-| The content of a set slot holding the top lambda set with provenance code
-10, the value of `Compiler.IR.Mono.tkLegacy`.
+10, that of `Compiler.IR.Mono.topLegacy`.
 
 `lsTopContentK` also returns it for code 10 and for any code above 20. This
 module keeps one shared content for each code from 0 to 20, here and in the
@@ -552,160 +551,160 @@ lsTopContent =
     Structure (LambdaSet1 (LsTop 10))
 
 
-{-| The top lambda-set content with provenance code 0,
-`Compiler.IR.Mono.tkPoison`.
+{-| The top lambda-set content with provenance code 0, that of
+`Compiler.IR.Mono.topPoison`.
 -}
 lsTopPoison : Content
 lsTopPoison =
     Structure (LambdaSet1 (LsTop 0))
 
 
-{-| The top lambda-set content with provenance code 1,
-`Compiler.IR.Mono.tkConflict`.
+{-| The top lambda-set content with provenance code 1, that of
+`Compiler.IR.Mono.topConflict`.
 -}
 lsTopConflict : Content
 lsTopConflict =
     Structure (LambdaSet1 (LsTop 1))
 
 
-{-| The top lambda-set content with provenance code 2,
-`Compiler.IR.Mono.tkWiden`.
+{-| The top lambda-set content with provenance code 2, that of
+`Compiler.IR.Mono.topWiden`.
 -}
 lsTopWiden : Content
 lsTopWiden =
     Structure (LambdaSet1 (LsTop 2))
 
 
-{-| The top lambda-set content with provenance code 3,
-`Compiler.IR.Mono.tkEdge`.
+{-| The top lambda-set content with provenance code 3, that of
+`Compiler.IR.Mono.topEdge`.
 -}
 lsTopEdge : Content
 lsTopEdge =
     Structure (LambdaSet1 (LsTop 3))
 
 
-{-| The top lambda-set content with provenance code 4,
-`Compiler.IR.Mono.tkAbi`.
+{-| The top lambda-set content with provenance code 4, that of
+`Compiler.IR.Mono.topAbi`.
 -}
 lsTopAbi : Content
 lsTopAbi =
     Structure (LambdaSet1 (LsTop 4))
 
 
-{-| The top lambda-set content with provenance code 5,
-`Compiler.IR.Mono.tkDeclZonk`.
+{-| The top lambda-set content with provenance code 5, that of
+`Compiler.IR.Mono.topDeclZonk`.
 -}
 lsTopDeclZonk : Content
 lsTopDeclZonk =
     Structure (LambdaSet1 (LsTop 5))
 
 
-{-| The top lambda-set content with provenance code 6, which
-`Compiler.IR.Mono` names `tkDeclStoreC`.
+{-| The top lambda-set content with provenance code 6, that of
+`Compiler.IR.Mono.topDeclStoreC`.
 -}
 lsTopDeclScheme : Content
 lsTopDeclScheme =
     Structure (LambdaSet1 (LsTop 6))
 
 
-{-| The top lambda-set content with provenance code 7, which
-`Compiler.IR.Mono` names `tkDeclStoreS`.
+{-| The top lambda-set content with provenance code 7, that of
+`Compiler.IR.Mono.topDeclStoreS`.
 -}
 lsTopDeclKey : Content
 lsTopDeclKey =
     Structure (LambdaSet1 (LsTop 7))
 
 
-{-| The top lambda-set content with provenance code 8, which
-`Compiler.IR.Mono` names `tkDeclOther`.
+{-| The top lambda-set content with provenance code 8, that of
+`Compiler.IR.Mono.topDeclOther`.
 -}
 lsTopDeclSpec : Content
 lsTopDeclSpec =
     Structure (LambdaSet1 (LsTop 8))
 
 
-{-| The top lambda-set content with provenance code 9,
-`Compiler.IR.Mono.tkSynth`.
+{-| The top lambda-set content with provenance code 9, that of
+`Compiler.IR.Mono.topSynth`.
 -}
 lsTopSynth : Content
 lsTopSynth =
     Structure (LambdaSet1 (LsTop 9))
 
 
-{-| The top lambda-set content with provenance code 11,
-`Compiler.IR.Mono.tkClassCase`.
+{-| The top lambda-set content with provenance code 11, that of
+`Compiler.IR.Mono.topClassCase`.
 -}
 lsTopCls11 : Content
 lsTopCls11 =
     Structure (LambdaSet1 (LsTop 11))
 
 
-{-| The top lambda-set content with provenance code 12,
-`Compiler.IR.Mono.tkClassIf`.
+{-| The top lambda-set content with provenance code 12, that of
+`Compiler.IR.Mono.topClassIf`.
 -}
 lsTopCls12 : Content
 lsTopCls12 =
     Structure (LambdaSet1 (LsTop 12))
 
 
-{-| The top lambda-set content with provenance code 13,
-`Compiler.IR.Mono.tkClassLocal`.
+{-| The top lambda-set content with provenance code 13, that of
+`Compiler.IR.Mono.topClassLocal`.
 -}
 lsTopCls13 : Content
 lsTopCls13 =
     Structure (LambdaSet1 (LsTop 13))
 
 
-{-| The top lambda-set content with provenance code 14,
-`Compiler.IR.Mono.tkClassLit`.
+{-| The top lambda-set content with provenance code 14, that of
+`Compiler.IR.Mono.topClassLit`.
 -}
 lsTopCls14 : Content
 lsTopCls14 =
     Structure (LambdaSet1 (LsTop 14))
 
 
-{-| The top lambda-set content with provenance code 15,
-`Compiler.IR.Mono.tkClassParam`.
+{-| The top lambda-set content with provenance code 15, that of
+`Compiler.IR.Mono.topClassParam`.
 -}
 lsTopCls15 : Content
 lsTopCls15 =
     Structure (LambdaSet1 (LsTop 15))
 
 
-{-| The top lambda-set content with provenance code 16,
-`Compiler.IR.Mono.tkClassDestr`.
+{-| The top lambda-set content with provenance code 16, that of
+`Compiler.IR.Mono.topClassDestr`.
 -}
 lsTopCls16 : Content
 lsTopCls16 =
     Structure (LambdaSet1 (LsTop 16))
 
 
-{-| The top lambda-set content with provenance code 17,
-`Compiler.IR.Mono.tkClassLambda`.
+{-| The top lambda-set content with provenance code 17, that of
+`Compiler.IR.Mono.topClassLambda`.
 -}
 lsTopCls17 : Content
 lsTopCls17 =
     Structure (LambdaSet1 (LsTop 17))
 
 
-{-| The top lambda-set content with provenance code 18,
-`Compiler.IR.Mono.tkClassCall`.
+{-| The top lambda-set content with provenance code 18, that of
+`Compiler.IR.Mono.topClassCall`.
 -}
 lsTopCls18 : Content
 lsTopCls18 =
     Structure (LambdaSet1 (LsTop 18))
 
 
-{-| The top lambda-set content with provenance code 19,
-`Compiler.IR.Mono.tkClassLet`.
+{-| The top lambda-set content with provenance code 19, that of
+`Compiler.IR.Mono.topClassLet`.
 -}
 lsTopCls19 : Content
 lsTopCls19 =
     Structure (LambdaSet1 (LsTop 19))
 
 
-{-| The top lambda-set content with provenance code 20,
-`Compiler.IR.Mono.tkClassMisc`.
+{-| The top lambda-set content with provenance code 20, that of
+`Compiler.IR.Mono.topClassMisc`.
 -}
 lsTopCls20 : Content
 lsTopCls20 =

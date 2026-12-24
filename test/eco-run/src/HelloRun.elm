@@ -1,6 +1,7 @@
 module HelloRun exposing (main)
 
-{-| eco-run's smallest program (plans/eco-run-jit-07-host-binary.md): one line on stdout.
+{-| One line on stdout, for the tests of eco-run's own options and reports, which need some program
+that works.
 -}
 
 import Stream

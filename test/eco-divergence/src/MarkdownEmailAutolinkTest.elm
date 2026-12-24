@@ -1,8 +1,13 @@
 module MarkdownEmailAutolinkTest exposing (main)
 
-{-| An email autolink (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, step 11): marked writes the address with every character as a random mix of decimal and hexadecimal references (its "mangle" option, on by default), which differs on every run; eco writes the plain `mailto:` link.
-The DIVERGENCE line is the text `marked` gives inside the package's widget (test/scripts/marked-reference.js),
-in the same form as the CHECK line.
+{-| An email address written as `<me@example.com>` becomes a plain `mailto:` link natively and on
+the JVM. `marked` writes each character of the address as a decimal or hexadecimal reference chosen
+at random (its `mangle` option, which is on by default), so its output differs from run to run.
+
+The DIVERGENCE line is what `marked`, the package's JavaScript renderer, gives for the same text, in
+the form of the CHECK line. test/scripts/marked-reference.js prints it without the outer `<div>`.
+The line shows one run.
+
 -}
 
 -- DIVERGENCE: marked gives <div><p><a href="&#109;&#x61;&#105;&#108;&#116;&#111;&#58;&#x6d;&#101;&#64;&#101;&#120;&#x61;&#109;&#x70;&#x6c;&#x65;&#46;&#99;&#111;&#x6d;">&#x6d;&#101;&#64;&#101;&#120;&#x61;&#109;&#x70;&#x6c;&#x65;&#46;&#99;&#111;&#x6d;</a></p>\n</div>
@@ -16,6 +21,9 @@ import Stream
 import System
 
 
+{-| GitHub-flavoured Markdown without tables. A plain newline in a paragraph is not made a
+line break.
+-}
 options : Markdown.Options
 options =
     { githubFlavored = Just { tables = False, breaks = False }

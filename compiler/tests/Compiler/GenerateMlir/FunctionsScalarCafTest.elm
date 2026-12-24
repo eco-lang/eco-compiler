@@ -1,14 +1,15 @@
 module Compiler.GenerateMlir.FunctionsScalarCafTest exposing (suite)
 
 {-| Pins which top-level `Int` and `Float` values `Compiler.GenerateMlir.Functions`
-memoises (CGEN\_068 scalar CAFs, plans/eco-0.3.0-elm-exp-issue-fixes.md F6).
+memoises. Memoising too few makes a program repeat work, and memoising too many adds a
+check where the value is cheaper to compute. Neither changes a result.
 
-A scalar value is memoised only when its body makes a call that references do
-not compute in place: its thunk gets the `eco.caf_memo` attribute and an
-`eco.global` slot named `__eco_cafs$<thunk>`, a prefix distinct from the
-`__eco_caf$` of `!eco.value` slots so that no root registration sees it
-(HEAP\_035). A literal is never memoised, nor is a constant that CGEN\_082
-folds into its references.
+A top-level Int or Float is compiled to a function, its _thunk_. A memoised thunk
+has the `eco.caf_memo` attribute and an `eco.global` slot for its value. A scalar
+is memoised only when its body makes a call and references to it are not computed
+in place, as `cafMemoQualifies` there says. Its slot is named `__eco_cafs$<thunk>`. The
+prefix differs from the `__eco_caf$` of slots that hold an `!eco.value`, because a slot
+with a raw number must not become a root of the garbage collector.
 
 The program, compiled with `TestLogic.TestPipeline.runToMlirWith`:
 
@@ -38,12 +39,13 @@ The program, compiled with `TestLogic.TestPipeline.runToMlirWith`:
 
 The tests:
 
-  - Under `Config.default`, `total` and `ratio` have a `__eco_cafs$` slot, and
-    their thunks the attribute; no slot of either prefix names `lit` or
-    `folded`. The thunks with the attribute are exactly those of `total`,
-    `ratio` and `testValue` (a `Float` whose body calls `toFloat` and the
-    other thunks; the pipeline's `main` uses it).
+  - Under `Config.default`, `total` and `ratio` have one `__eco_cafs$` slot each, and
+    `total` has no `__eco_caf$` slot. No slot is named after `lit`, a literal, or
+    `folded`, whose references compute it in place. The thunks with the attribute are
+    those of `total`, `ratio` and `testValue`, which makes calls too.
   - With `cafMemo.scalars` off, no `__eco_cafs$` slot is emitted.
+
+Among what is not tested: `Char` values, and the value a memoised thunk returns.
 
 -}
 
@@ -70,6 +72,8 @@ import TestLogic.Generate.CodeGen.Invariants exposing (findOpsNamed, getStringAt
 import TestLogic.TestPipeline exposing (runToMlirWith)
 
 
+{-| The two tests, with scalar memoisation on and off.
+-}
 suite : Test
 suite =
     Test.describe "scalar CAF memoisation (CGEN_068, HEAP_035)"
@@ -108,6 +112,9 @@ suite =
         ]
 
 
+{-| Compiles `program` under `cfg` and applies `check` to its MLIR module. Fails when
+compilation gives an error.
+-}
 withMlir : Config.EcoConfig -> (MlirModule -> Expectation) -> Expectation
 withMlir cfg check =
     case runToMlirWith cfg program of
@@ -118,7 +125,7 @@ withMlir cfg check =
             check mlirModule
 
 
-{-| The `sym_name` of every `eco.global` in the module.
+{-| Returns the `sym_name` of every `eco.global` in the module.
 -}
 slotNames : MlirModule -> List String
 slotNames mlirModule =
@@ -126,16 +133,16 @@ slotNames mlirModule =
         |> List.filterMap (getStringAttr "sym_name")
 
 
-{-| Whether `slot` is the slot, under `prefix`, of a thunk of the value `name`
-(`Test_<name>_$_<specId>`).
+{-| Returns whether `slot` is the slot, under `prefix`, of a thunk of the value `name`,
+whose symbol is `Test_<name>_$_` and a suffix.
 -}
 isSlotOf : String -> String -> String -> Bool
 isSlotOf prefix name slot =
     String.startsWith (prefix ++ "Test_" ++ name ++ "_$_") slot
 
 
-{-| The names, without their `_$_<specId>` suffix, of the `func.func`s that
-carry `eco.caf_memo`.
+{-| Returns the names of the `func.func`s that carry `eco.caf_memo`, each cut before
+its `_$_`.
 -}
 memoisedThunks : MlirModule -> List String
 memoisedThunks mlirModule =
@@ -145,6 +152,8 @@ memoisedThunks mlirModule =
         |> List.map (\n -> List.head (String.split "_$_" n) |> Maybe.withDefault n)
 
 
+{-| The program that the module docstring shows, as the module `Test`.
+-}
 program : Src.Module
 program =
     let

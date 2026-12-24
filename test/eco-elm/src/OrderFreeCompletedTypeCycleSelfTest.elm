@@ -1,9 +1,16 @@
 module OrderFreeCompletedTypeCycleSelfTest exposing (main)
 
-{-| The output must be the same whatever order the solver takes its work items in (MONO\_039); the
-order-shuffle gate compiles this program under every seed.
+{-| The compiler's solver specializes functions one work item at a time, and the code generated must
+not depend on the order in which it takes them. The program guards one shape where it could. The
+`CHECK` lines check only the values printed; `test/scripts/check-order-shuffle.sh` compiles the
+program under several orders and requires the same MLIR from each.
 
-As OrderFreeCompletedTypeCycleArgTest where one of them also partially applies itself.
+The shape is two top-level function values, `f` and `g`, that partially apply each other, where `g`
+also partially applies itself. Neither has parameters of its own: each picks a lambda by a
+condition. Each passes on the function it was given, and the partial applications stand beside `dec`
+in lists, so what is called is one of two functions.
+
+The fault it is meant to catch is the one `OrderFreeCompletedTypeTest` describes.
 
 -}
 
@@ -13,14 +20,21 @@ As OrderFreeCompletedTypeCycleArgTest where one of them also partially applies i
 import Html exposing (text)
 
 
+{-| Adds 1.
+-}
 inc x =
     x + 1
 
 
+{-| Subtracts 1.
+-}
 dec x =
     x - 1
 
 
+{-| Applies `k` twice to an `x` of 40 or less, and for one above 40 goes on through `g k` and a
+function chosen by `x > 60`.
+-}
 f : (Int -> Int) -> Int -> Int
 f =
     if String.length "abc" > 2 then
@@ -47,6 +61,8 @@ f =
         \k x -> k (x + 1)
 
 
+{-| Does as `f` with a limit of 30, going on through `f k` and, in a second sum, through `g k`.
+-}
 g : (Int -> Int) -> Int -> Int
 g =
     if String.length "abcd" > 2 then
@@ -86,6 +102,8 @@ g =
         \k x -> k (x + 2)
 
 
+{-| Sums the results of applying the functions of a list, `f inc` and one chosen by `n > 2`, to `n`.
+-}
 p1 n =
     List.sum
         (List.map (\h -> h n)
@@ -102,6 +120,9 @@ p1 n =
         )
 
 
+{-| Sums the results of applying the functions of a list, `f inc` and one chosen by `n > 3`, to
+twice `n`.
+-}
 p2 n =
     List.sum
         (List.map (\h -> h (n * 2))

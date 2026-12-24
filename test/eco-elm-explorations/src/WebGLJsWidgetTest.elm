@@ -1,9 +1,9 @@
 module WebGLJsWidgetTest exposing (main)
 
-{-| On the JS target the package's own kernel stays in place
-(plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md, W4): `WebGL.toHtml` is a virtual-dom widget, which
-eco/system's `Html.Dom.htmlToString` writes as a `div` with the caller's attributes and no children.
-Natively and on the JVM it is an empty `canvas` element (WebGLSceneTest).
+{-| `WebGL.toHtml` gives a different node on JavaScript than on the other hosts, and this test
+pins down the JavaScript one. There the package's own kernel makes a custom virtual-dom node,
+which `Html.Dom.htmlToString` writes as a `div` with the caller's attributes and no children.
+Natively and on the JVM the node is an empty `canvas` element, which `WebGLSceneTest` checks.
 -}
 
 -- JS-ONLY: the JS target keeps the package's widget kernel; natively and on the JVM the node is a canvas element (WebGLSceneTest)

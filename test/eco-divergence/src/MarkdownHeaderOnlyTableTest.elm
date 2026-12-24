@@ -1,8 +1,16 @@
 module MarkdownHeaderOnlyTableTest exposing (main)
 
-{-| A table with a header row and no body row (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, step 11): marked's table rule needs at least one body row and leaves the lines as a paragraph; GFM (md4c, commonmark-java) makes a table, and eco writes an empty `tbody`.
-The DIVERGENCE line is the text `marked` gives inside the package's widget (test/scripts/marked-reference.js),
-in the same form as the CHECK line.
+{-| A table of a header row and a delimiter row, with no body row and no line break at the end.
+Eco must render it as a table with an empty `tbody`; the expected output is the whole HTML.
+GitHub-flavoured Markdown makes a table of these lines, and so do the parsers eco uses, md4c and
+commonmark-java.
+
+`marked` needs a line break after the delimiter row before it sees a table, so it leaves these
+lines as a paragraph.
+
+The DIVERGENCE line records what `marked`, the parser inside the package's JavaScript kernel,
+gives for the same text, as test/scripts/marked-reference.js prints it. It is not an assertion.
+
 -}
 
 -- DIVERGENCE: marked gives <div><p>| a | b |\n|---|---|</p>\n</div>
@@ -16,6 +24,8 @@ import Stream
 import System
 
 
+{-| Options with GitHub-flavoured Markdown and its tables on, and `sanitize` on.
+-}
 options : Markdown.Options
 options =
     { githubFlavored = Just { tables = True, breaks = False }

@@ -1,19 +1,18 @@
 module BytesEncoderSurvivesGCTest exposing (main)
 
-{-| A list of a thousand `Bytes.Encode.unsignedInt16` encoders built before a burst of unrelated allocation still encodes to 2000 bytes once it is run.
+{-| The test is meant to guard the slot kinds of a `Bytes.Encode.unsignedInt16` encoder, which tell
+the garbage collector that its number is not a pointer. If they were wrong, a collection between
+building the encoders and running them could damage them. The test does not check this, because
+eco does not compile it to run in that order.
 
-The encoders are built first, then the program builds and concatenates over
-five thousand strings, and only then are the encoders combined with
-`Bytes.Encode.sequence` and run. Only the width is checked, not the bytes.
+A list of a thousand encoders is defined first, then a burst of unrelated allocation, then the bytes
+the encoders give. Only the width, 2000, is checked, not the bytes. The list repeats one encoder
+value.
 
-## eco
-
-Exercises `makeEncoder2_pi` in elm-kernel/src/bytes/BytesExports.cpp: each
-encoder node is a Custom holding `(endianness_hptr, i64)`. With a wrong
-2-bit slot-kind bitmap (e.g. 2 instead of 4) the GC would skip tracing the
-endianness HPointer, leaving a stale reference
-after a minor GC. The churn between building and using the encoders forces
-that minor GC. Slot kinds: HEAP_019 in design_docs/invariants.csv.
+The burst was meant to force a collection while the encoders wait. It does not depend on the
+bytes, nor they on it, so their order in the source does not fix the order in which they run. In
+the program eco compiles, the burst runs after the encoding. A pass therefore shows that the
+sequence encodes to the right width, and not that encoders survive a collection.
 
 -}
 
@@ -30,7 +29,7 @@ main =
         encoders =
             List.repeat 1000 (E.unsignedInt16 BE 0xABCD)
 
-        -- Allocation between building the encoders and running them; the result is unused.
+        -- Unrelated allocation; the result is unused.
         _ =
             List.range 0 5000
                 |> List.map (\n -> String.repeat 20 (String.fromInt n))

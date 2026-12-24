@@ -10,39 +10,39 @@ module Compiler.GenerateMlir.Types exposing
     , ctorSlotTypes, isAggCustomType, isAggValueType, tupleSlotTypes
     )
 
-{-| The MLIR back end has to decide, for every Elm value, whether it travels as
-a raw machine value or as a pointer to a heap object, and this module is where
-those decisions are made.
+{-| The MLIR back end has to know whether an Elm value travels as a raw machine
+value or as a reference, and this module gives it rules for that.
 
 A value that travels as a machine value is _unboxed_: an Int is an `i64`, a
-Float an `f64`, a Char an `i32`. Any other value is _boxed_: it is a
-`!eco.value`, a reference to a heap object or an embedded constant. The
-decision depends on the context the value is in, and the module rests on three
-rules, one per context.
+Float an `f64`, a Char an `i32`. A _boxed_ value is a `!eco.value`, a reference
+to a heap object or an embedded constant. The decision depends on the context the
+value is in, and the module rests on three rules, one per context.
 
-The _ABI type_ of a value, given by `monoTypeToAbi`, is its type at a boundary
-between pieces of code: function parameters and results, closure captures,
-and the operands of partial applications. Int, Float and Char are unboxed
-there, and everything else, Bool included, is `!eco.value`. No number type
-variable (`MVar _ CNumber`) reaches code generation: Prune closes every one to
-Int and fails if one survives (MONO\_002, MONO\_028).
+The _ABI type_ of a value, given by `monoTypeToAbi`, is its usual type at a
+boundary between pieces of code: function parameters and results, closure captures,
+and the operands of partial applications. As ABI types Int, Float and Char are
+unboxed, and other types, Bool included, are `!eco.value`. No number type
+variable (`MVar _ CNumber`) should reach this module, because
+`Compiler.Monomorphize.Prune` closes them to Int. The functions here do not agree
+on one: `monoTypeToAbi` gives `i64`, and the heap functions a boxed slot.
 
 The _operand type_ of a value is its type as an SSA value inside a function.
-It is the ABI type except that a Bool is `i1`, so that it can drive a branch
-directly: a Bool literal is an `i1` constant (`Compiler.GenerateMlir.Expr`). A Bool read from a boundary or from the
-heap is a `!eco.value` and has to be unboxed before it can be used as an `i1`.
+It is usually the ABI type. A Bool, though, can be an `i1`, so that it can
+drive a branch directly: a Bool literal is an `i1` constant. A Bool read from a
+boundary or from the heap is a `!eco.value` and has to be unboxed before it can
+be used as an `i1`. A tuple or constructor can be a value aggregate, described below.
 
 Inside a heap object (a record, tuple or constructor) only Int, Float and Char
 fields are stored unboxed.
 
-The rest of the module is the heap rule worked out for each kind of object. A
+Much of the module is the heap rule worked out for each kind of object. A
 _layout_ says where each field of a record, tuple or constructor goes and
 whether it is unboxed. Every Int, Float and Char field of a record or
 constructor is stored unboxed, whatever its index. A slot's kind (0 boxed,
 1 Int, 2 Float, 3 Char) is recorded per slot (`ctorSlotKinds`,
-`recordSlotKinds`), and the backend packs the kinds of slots beyond an object's
-header bitmap into extension words (HEAP\_019). Tuples keep a small Elm-side
-bitmap (`TupleLayout.unboxedBitmap`, at most 3 slots, two bits per slot).
+`recordSlotKinds`), and the lowering to LLVM packs them into the object. Tuples
+keep a small bitmap instead (`TupleLayout.unboxedBitmap`, at most 3 slots, two
+bits per slot).
 
 The module also recognises _value aggregates_: tuples and constructors held
 as SSA values, of types such as `!eco.tuple2<..>` and `!eco.custom<..>`,
@@ -124,13 +124,13 @@ canUnbox monoType =
             False
 
 
-{-| Returns the ABI type of a value of the given type: its MLIR type as a
+{-| Returns the ABI type of a value of the given type: its usual MLIR type as a
 function parameter or result, a closure capture, or an operand of a partial
 application.
 
-Int is `i64`, Float `f64` and Char `i32`. Every other type, Bool included, is
-`!eco.value`. The mapping is defined in
-`Compiler.IR.Mono.Abi`, so that passes below the back end can use it too.
+Int and a number type variable are `i64`, Float `f64` and Char `i32`. Every other
+type, Bool included, is `!eco.value`. The mapping is defined in
+`Compiler.IR.Mono.Abi`, so that passes before the back end can use it too.
 
 -}
 monoTypeToAbi : Mono.MonoType -> MlirType
@@ -253,8 +253,8 @@ mlirTypeToKind ty =
             0
 
 
-{-| Returns the MLIR type as text, for messages. A named type such as
-`eco.value` is given without MLIR's leading `!`.
+{-| Returns the MLIR type as text, such as `i64` or `(i64) -> (f64)`. A named
+type such as `eco.value` is given without MLIR's leading `!`.
 -}
 mlirTypeToString : MlirType -> String
 mlirTypeToString ty =
@@ -339,6 +339,11 @@ type alias CtorLayout =
 
 {-| Which elements of a tuple are stored unboxed. Each entry of `elements` is
 an element's type and whether it is unboxed, in element order.
+
+`unboxedBitmap` holds the slot kind of each element, not one bit: 0 for a boxed
+element, 1 for Int, 2 for Float and 3 for Char, with element `i` in bits `2i` and
+`2i + 1`.
+
 -}
 type alias TupleLayout =
     { unboxedBitmap : Int
@@ -370,30 +375,33 @@ slotKindOf monoType =
             0
 
 
-{-| The slot kind of each field of a constructor layout, in field order: 1 Int,
-2 Float, 3 Char for an unboxed field, 0 for a boxed one. This is the
-`slot_kinds` attribute of `eco.construct.custom` (HEAP\_019, CGEN\_020).
+{-| Returns the slot kind of each field of a constructor layout, in field order: 1
+for Int, 2 for Float, 3 for Char and 0 for a boxed field. This is the form of the
+`slot_kinds` attribute of `eco.construct.custom`.
 -}
 ctorSlotKinds : CtorLayout -> List Int
 ctorSlotKinds layout =
     List.map fieldSlotKind layout.fields
 
 
-{-| The slot kind of each field of a record layout, in layout order (the
-`slot_kinds` attribute of `eco.construct.record`).
+{-| Returns the slot kind of each field of a record layout, in layout order: 1 for
+Int, 2 for Float, 3 for Char and 0 for a boxed field. This is the form of the
+`slot_kinds` attribute of `eco.construct.record`.
 -}
 recordSlotKinds : RecordLayout -> List Int
 recordSlotKinds layout =
     List.map fieldSlotKind layout.fields
 
 
+{-| Returns the slot kind of a field, from its type.
+-}
 fieldSlotKind : FieldInfo -> Int
 fieldSlotKind field =
     slotKindOf field.monoType
 
 
-{-| The bitmap of a tuple layout (at most three slots, so plain Int
-arithmetic is exact): slot i's kind times 4^i.
+{-| Returns the bitmap of a tuple layout from its slot kinds: the sum of slot `i`'s
+kind times 4^i, with `i` counted from 0.
 -}
 tupleBitmap : List Int -> Int
 tupleBitmap kinds =
@@ -474,7 +482,7 @@ ctorSlotTypes layout =
 
 
 {-| Returns the layout of a tuple with the given element types. Every Int,
-Float or Char element is unboxed; no index cap is applied.
+Float or Char element is unboxed.
 -}
 computeTupleLayout : Mono.TupleShape Mono.MonoType -> TupleLayout
 computeTupleLayout types =

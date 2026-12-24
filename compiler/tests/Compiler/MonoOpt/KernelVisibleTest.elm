@@ -1,43 +1,36 @@
 module Compiler.MonoOpt.KernelVisibleTest exposing (suite)
 
-{-| Tests for `Compiler.MonoOpt.KernelVisible` (plans/constructor-representation-levels.md
-§4, MONO_032).
+{-| A kernel, a function implemented outside Elm, can build or read a custom value and rely on its
+layout. `Compiler.MonoOpt.KernelVisible` finds those types, so that the passes that change
+representations leave them alone. A type missed here would be laid out one way by the compiler and
+read another way by the kernel; a type marked needlessly only loses an optimization.
 
-The type environment comes from monomorphizing a small program declaring
-`type W = W Int` and `type V = V Int`. The graph's nodes are then replaced by
-hand-built kernel calls over those types and `Rec = { n : Int }`, so that each
-test exercises one rule:
+The type environment comes from monomorphizing a small program that declares `type W = W Int` and
+`type V = V Int`. The graph's nodes are then replaced by hand-built expressions, mostly one kernel
+call, over those types and `rec`, the record type `{ n : Int }`. What a kernel does with its values
+is listed in `Compiler.IR.Kernel.Visibility`.
 
-  - `W` passed to a kernel the table does not list (here `Debugger.unsafeCoerce`) is
-    kernel-visible: the deny-all closure of the call's argument and result
-    types;
-  - `V` passed only to `List.cons`, which the table lists `Transparent`, is
-    not;
-  - a kernel used as a function value (not called) closes deny-all over its own
-    type;
-  - `Maybe Int` returned by a kernel (`String.toInt`) is a visible
-    instantiation while `Maybe Rec`, which no kernel touches, is not, though
-    the type constructor `Maybe` is then visible: the set keeps both, so that
-    `NullableMaybe`, which decides per instantiation, is not stopped by one
-    kernel's `Maybe`;
-  - a kernel that never returns (`Crash.crash`) marks nothing;
-  - `Bytes.decode` pins the `Maybe` it builds, but not the payload it copies
-    out of the decoder's result without looking at it (`W` stays erasable);
-  - from the kernel review (`design_docs/elm_kernel_functions.csv`):
-    `String.foldl` only moves its accumulator, `Process.sleep` is found under
-    its own home, and `HttpServer.createServerWith`, which reads a `Maybe`
-    option's tag and field, keeps that instantiation boxed; `Dynamic.witnessFor` builds a Witness but
-    never its witnessed type, which stays erasable.
+The tests establish:
 
-  - a kernel reached only through an alias global (`kInfo = Eco.Kernel.Tls.info`,
-    whose shared node has type variables where the kernel's types are) is
-    applied at each use site's type: `Tls.info`'s declared `Maybe` is visible at
-    the instantiation a use returns, and a wrapper passed to an unlisted
-    kernel's alias is visible (plans/constructor-representation-followups.md F2,
-    found by the `SocketTls*` E2E tests).
+  - `W` is visible when it is passed to a kernel that is not listed, `Debugger.unsafeCoerce`, and
+    when that kernel is used as a value of type `W -> W`.
+  - `V` is not visible when it is only passed to `List.cons`, listed as `Transparent`.
+  - After a call of `String.toInt`, `Maybe Int` is a visible instance and `Maybe rec`, which no
+    kernel touches, is not, although the type constructor `Maybe` is visible. The set keeps both
+    answers so that `Compiler.MonoOpt.NullableMaybe`, which asks about the instance, is not stopped
+    by one kernel's `Maybe`.
+  - `Crash.crash` at the result type `W` does not make `W` visible.
+  - `Bytes.decode` makes the `Maybe W` it returns a visible instance, but not `W`.
+  - `W` is not visible as the accumulator of `String.foldl`, the error type of the task of
+    `Process.sleep`, or the witnessed type of `Dynamic.witnessFor`.
+  - The `Maybe` option of `HttpServer.createServerWith` is a visible instance.
+  - A kernel alias, a global defined as nothing but a kernel, counts as that kernel at the type of
+    each use, even where the alias's own node has type variables. One test uses an alias of
+    `Tls.info`, which is listed with `Maybe`, and one an alias of `Debugger.unsafeCoerce`.
 
-An effect manager's command type (the `MonoManagerLeaf` rule) is covered by the
-E2E test `ProcessSpawnExternalTest`, whose `Maybe` the C++ manager builds.
+Among what is not tested: the types of ports, flags and effect managers. The end-to-end program
+`ProcessSpawnExternalTest` in test/eco-system uses an effect manager whose native code builds a
+`Maybe`.
 
 -}
 
@@ -65,11 +58,16 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The source type `Int`.
+-}
 tInt : Src.Type
 tInt =
     tType "Int" []
 
 
+{-| A module `TestMod` that declares `W` and `V` and uses each constructor once, so that the type
+environment has both.
+-}
 program : Src.Module
 program =
     let
@@ -89,36 +87,52 @@ program =
     makeModuleWithTypedDefsUnionsAliases "TestMod" [ def "w" "W", def "v" "V", testValue ] unions []
 
 
+{-| The record type `{ n : Int }`.
+-}
 rec : Mono.MonoType
 rec =
     Mono.mRecord (Dict.fromList [ ( "n", Mono.MInt ) ])
 
 
+{-| Returns the type `Maybe t`.
+-}
 maybeOf : Mono.MonoType -> Mono.MonoType
 maybeOf t =
     Mono.mCustom ModuleName.maybe "Maybe" [ t ]
 
 
+{-| Returns the type `Task x a`.
+-}
 taskOf : Mono.MonoType -> Mono.MonoType -> Mono.MonoType
 taskOf x a =
     Mono.mCustom ModuleName.platform "Task" [ x, a ]
 
 
+{-| Returns a function type that takes the given parameters in one stage, with an unknown lambda
+set.
+-}
 fn : List Mono.MonoType -> Mono.MonoType -> Mono.MonoType
 fn =
     Mono.mFunction Mono.topSynth
 
 
+{-| A type variable, boxed at run time.
+-}
 var : Mono.MonoType
 var =
     Mono.MVar TypeIds.firstMVarId Mono.CEcoValue
 
 
+{-| The source region given to the hand-built expressions.
+-}
 region : A.Region
 region =
     A.zero
 
 
+{-| Builds a call of the kernel `Elm.Kernel.<home>.<name>`, whose function type is made from the
+types of `args` and `result`.
+-}
 kernelCall : String -> String -> List Mono.MonoExpr -> Mono.MonoType -> Mono.MonoExpr
 kernelCall home name args result =
     Mono.MonoCall region
@@ -128,14 +142,16 @@ kernelCall home name args result =
         Mono.defaultCallInfo
 
 
+{-| Builds a use of a local variable. Nothing binds it.
+-}
 local : String -> Mono.MonoType -> Mono.MonoExpr
 local =
     Mono.MonoVarLocal
 
 
-{-| The set computed on the program's graph with its nodes replaced by
-`exprs`, each a `MonoDefine` of its own type, and the type constructors `W`
-and `V` of the program.
+{-| Computes the visible types of the program's graph with its nodes replaced by the expressions
+`exprs` gives, and passes them to `check`. Both functions are also given the types `W` and `V`, in
+that order. The first expression is at SpecId 0, which the alias tests refer to.
 -}
 withKv : (KernelVisible.KvSet -> Mono.MonoType -> Mono.MonoType -> Expect.Expectation) -> (Mono.MonoType -> Mono.MonoType -> List Mono.MonoExpr) -> () -> Expect.Expectation
 withKv check exprs _ =
@@ -165,11 +181,15 @@ withKv check exprs _ =
             check (KernelVisible.compute globalTypeEnv (Mono.MonoGraph { g | nodes = nodes, flagsDecoder = Nothing })) w v
 
 
+{-| Tells whether the type constructor of a custom type is visible, whatever its type arguments.
+-}
 visible : KernelVisible.KvSet -> Mono.MonoType -> Bool
 visible =
     KernelVisible.isVisible
 
 
+{-| The tests of the module docstring.
+-}
 suite : Test
 suite =
     describe "Compiler.MonoOpt.KernelVisible"
@@ -247,7 +267,7 @@ suite =
             withKv (\kv w _ -> visible kv w |> Expect.equal False)
                 (\w _ -> [ kernelCall "Process" "sleep" [ local "ms" Mono.MFloat ] (taskOf w Mono.MUnit) ])
         , test "Dynamic.witnessFor builds a Witness, never the witnessed type: a witnessed wrapper stays erasable" <|
-            -- plans/json-value-native-representation.md step 7.2: the Dynamic builder builds optimised forms.
+            -- The code that builds a value from a `Dynamic` is meant to build optimized forms.
             withKv (\kv w _ -> visible kv w |> Expect.equal False)
                 (\w _ -> [ kernelCall "Dynamic" "witnessFor" [ local "u" Mono.MUnit ] (Mono.mCustom (ModuleName.Canonical ( "eco", "experimental" ) "Dynamic.Internal") "Witness" [ w ]) ])
         , test "HttpServer.createServerWith reads its Maybe option: that instantiation stays boxed" <|

@@ -1,21 +1,32 @@
 module HashedViewTest exposing (main)
 
-{-| `Hash.hashed (Ctor ...)` of a constructor built in place (plans/hashed-self-hashing-constructors.md
-Phase 2): natively the object gets a hash slot, filled by an inline chain that reproduces the walker, and
-its `Hashed` is a view of it (HEAP_090, HEAP_091, CGEN_097); a value built elsewhere, a bare or nullary
-constructor, or a primitive is wrapped by the kernel as before. Checks, over a tagged union with Int,
-Float, Char, String and `Hashed` fields, a `List (Hashed _)`, a `List String`, a list of tuples and a list
-of records of 0, 1, 2, 200 and 300 elements (past the walker's 256-item budget), a 30-field constructor (an extension kind word before the
-slot) and nested children:
+{-| Checks `Hash.hashed (Ctor ...)` where the constructor is built in place. Natively the
+constructor's object then gets a _hash slot_, a word that holds its own hash, and its `Hashed` is a
+_view_: the object's own address, marked, with no wrapper around it. Any other value without a slot
+of its own, such as a nullary constructor, a primitive or a constructor built out of sight of the
+call, is put in a wrapper by the kernel. A slot that disagreed with the runtime's hash of the plain
+value, or a view that some reader did not recognise, would give a wrong `==` or a missed key.
 
-  - the stored hash is the walker's (`TestHash.hash h == TestHash.hash (value h)`), also after collections;
-  - `==` of views, wrappers and both mixed, and `value` back to the plain value;
-  - `Hash.hashed (value v)` views the same object again, and a `Hashed` of a `Hashed` wraps;
-  - `Debug.toString` prints a view as its value;
-  - a `HashedSet` interns views and wrappers of equal values as one;
-  - a String of 32 units or more is its own `Hashed` (Phase 4), a shorter one is wrapped.
+The nodes hold Int, Float, Char, String and `Hashed` fields, a `List (Hashed _)`, a `List String`, a
+list of tuples and a list of records. The lists have lengths between 0 and 300: the runtime's hash
+reads at most 256 items, and some of these go past that. `Wide` has 30 fields, so that an extra
+header word describing its fields stands before the slot.
 
-The Bools are the same on both backends.
+  - `identity` and `lists`: the stored hash is the hash of the plain value
+    (`TestHash.hash h == TestHash.hash (value h)`), and is the same for a view and a wrapper.
+  - `equality`: `==` of two views, of a view and a wrapper in both orders, and of nodes that hold
+    them.
+  - `values`: `value` gives back the plain value.
+  - `reviewed`: hashing the `value` of a `Hashed` again gives an equal `Hashed`, natively a view of
+    the same object, and `value` undoes hashing a `Hashed`, which is put in a wrapper.
+  - `toString` and `show`: `Debug.toString` and `Debug.log` print a `Hashed` as its value.
+  - `strings`: `hashed` of a String. Natively a String of 32 units or more has a slot and is its own
+    `Hashed`, and a short one such as `"12345"` is wrapped.
+  - `interned`: a `HashedSet` counts views and wrappers of equal values as one.
+  - `afterGc`: the stored hashes of 100,000 nodes still agree after many more allocations, which are
+    meant to cause collections.
+
+The Bools are the same on every backend.
 
 -}
 
@@ -40,6 +51,8 @@ import Task
 import TestHash
 
 
+{-| The values hashed. Their constructors differ in the kinds and the number of their fields.
+-}
 type Node
     = Leaf Int
     | Pair (Hashed Node) (Hashed Node)
@@ -56,40 +69,51 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
-{-| The stored hash of `h` is the walker's hash of its value.
+{-| Returns whether the stored hash of `h` is the runtime's hash of its plain value.
 -}
 consistent : Hashed Node -> Bool
 consistent h =
     TestHash.hash h == TestHash.hash (value h)
 
 
+{-| Returns the `Hashed` of a `Leaf` built in place.
+-}
 leaf : Int -> Hashed Node
 leaf n =
     hashed (Leaf n)
 
 
-{-| Built where the call cannot see the constructor: the kernel wraps it.
+{-| Returns the `Hashed` of a node the caller built. The constructor is meant to be out of sight of
+the call, so that the kernel wraps the node.
 -}
 wrapped : Node -> Hashed Node
 wrapped n =
     hashed n
 
 
+{-| Returns the `Hashed` of a `Named` node with `k` leaves, numbered from 1.
+-}
 named : String -> Int -> Hashed Node
 named s k =
     hashed (Named s (List.map leaf (List.range 1 k)))
 
 
+{-| Returns the `Hashed` of a `Tags` node with a list of `k` Strings.
+-}
 tags : Int -> Hashed Node
 tags k =
     hashed (Tags (List.map String.fromInt (List.range 1 k)) k)
 
 
+{-| Returns the `Hashed` of a 30-field node whose first field is `i`.
+-}
 wide : Int -> Hashed Node
 wide i =
     hashed (Wide i 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 "wide")
 
 
+{-| Runs the checks and logs one line for each group.
+-}
 report : () -> ()
 report () =
     let
@@ -131,7 +155,7 @@ report () =
                 , consistent (hashed (Fields (List.map (\i -> ( String.fromInt i, leaf i )) (List.range 1 200)) (Just "e")))
                 , consistent (hashed (Recs (List.map (\i -> { k = "k", v = i, w = ( 'c', toFloat i ) }) (List.range 1 300))))
                 , consistent (hashed (Recs [ { k = "", v = 0, w = ( 'x', -0.0 ) } ]))
-                , -- past the 256-item budget the hashes agree, as the walker's do, and == decides
+                , -- they differ past the 256 items hashed: the hashes agree, == decides
                   TestHash.hash (named "n" 300) == TestHash.hash (named "n" 299) && named "n" 300 /= named "n" 299
                 ]
 

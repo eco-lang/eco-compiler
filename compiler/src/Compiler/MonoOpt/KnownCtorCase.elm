@@ -2,33 +2,29 @@ module Compiler.MonoOpt.KnownCtorCase exposing
     ( Stats, run, renderStats
     )
 
-{-| Case of a known constructor (plans/constructor-representation-levels.md §8,
-units K0 and K1): a `case x of ...` where `x` is bound, earlier in the same
-function, to a saturated constructor call `C a b` (or to a nullary constructor)
-picks its branch at compile time, and the branch's destructuring of `x` reads
-the constructor's arguments directly. Inlining creates many such sites; folding
-them saves the allocation of `x` when nothing else uses it, and the tag test
-always.
+{-| Inlining often leaves a `case` on a value that was built just above it, in the same function.
+This pass picks the branch of such a `case` at compile time, and lets the branch read the
+constructor's arguments directly instead of the value's fields where it can. That saves the test,
+and also building the value when nothing uses it any more.
 
-A site is folded only when
+A _known_ local is one that a `let` binds to a constructor given all its arguments, `C a b`, or to a
+constructor that takes none, where the constructor has a `MonoCtor` or `MonoEnum` node in the graph.
+A _site_ is a `case` on a known local, in the scope of its `let` and not inside a closure that the
+scope contains. A site is folded, which means replaced by the branch it takes, when these hold:
 
-  - every argument of the constructor call is trivial (a local variable, a
-    global, a literal or unit), so that using it in place of a field read
-    repeats no work and moves no evaluation;
-  - every test the decision tree reaches from its root is on the scrutinee
-    itself, so the constructor alone decides it (a test on a field, such as
-    `Just (Just _)`, is left alone); and
-  - no binding between the constructor call and the `case` rebinds `x` or a
-    variable among the arguments.
+  - Each argument of the constructor is a local variable, a global, a literal or unit, which can be
+    used in place of a field read.
+  - The constructor alone decides the branch. A `case` whose branch also depends on a test of a
+    field, such as `Just (Just _)`, is left alone.
+  - Nothing between the `let` and the `case` rebinds the local or a variable among the arguments.
+    After such a binding, a `case` is not counted as a site of this `let` either.
 
-A binding `x = (let a = e in ... C a ...)`, which inlining a function that builds the value
-leaves, has its `let` chain floated above it first (`floatOut`), so that `C ...` is what `x` is
-bound to.
+Inlining a function that builds a value can leave the constructor at the end of a chain of `let`s,
+as in `x = (let a = e in C a)`. `floatOut` moves such a chain out in front of `x` where it can, so
+that `x` is bound to `C a` itself.
 
-After folding, a binding `x = C ...` that nothing uses any more is dropped.
-
-`run` always counts the sites (the K0 census: `sites`, `trivialArgs`,
-`rootOnly`) and folds them only when `fold` is set.
+The pass can also be run only to count the sites and how many meet each of the first two
+conditions.
 
 @docs Stats, run, renderStats
 
@@ -44,7 +40,13 @@ import Set
 import System.Crash
 
 
-{-| The census of known-constructor `case` sites, and the folds made.
+{-| Counts of the sites met and of what was done with them.
+
+`trivialArgs` counts the sites whose constructor arguments are all local variables, globals, literals
+or unit, and `rootOnly` those whose branch the constructor alone decides. A site can be in both, and
+is folded only if it is. `bindingsDropped` counts the `let`s of known locals that were removed
+because nothing used them any more.
+
 -}
 type alias Stats =
     { sites : Int
@@ -55,12 +57,14 @@ type alias Stats =
     }
 
 
+{-| The counts before any site has been met.
+-}
 emptyStats : Stats
 emptyStats =
     { sites = 0, trivialArgs = 0, rootOnly = 0, folded = 0, bindingsDropped = 0 }
 
 
-{-| The statistics as one line for the inline report.
+{-| Renders the counts as one line.
 -}
 renderStats : Stats -> String
 renderStats s =
@@ -76,21 +80,26 @@ renderStats s =
         ++ String.fromInt s.bindingsDropped
 
 
-{-| A constructor whose node is known: its name and number of fields.
+{-| A constructor that has a node in the graph. `arity` is its number of fields.
 -}
 type alias KnownCtor =
     { name : String, arity : Int }
 
 
-{-| A local bound to a known constructor's value: the constructor and its
+{-| The value of a known local: the name of the constructor that built it, and the constructor's
 arguments.
 -}
 type alias Known =
     { ctor : String, args : List MonoExpr }
 
 
-{-| Counts, and with `fold` folds, the known-constructor `case` sites of
-`graph`.
+{-| Counts the sites in the graph, and with `fold` folds those it can. Without `fold`, or when
+nothing was folded, the graph is returned unchanged. When something was folded, its `callEdges` are
+computed again from the new nodes.
+
+The bodies of ports are not looked at. The counts with and without `fold` can differ, because a site
+inside a branch that a fold discards is not met.
+
 -}
 run : { fold : Bool } -> Mono.MonoGraph -> ( Mono.MonoGraph, Stats )
 run opts (Mono.MonoGraph g) =
@@ -140,10 +149,16 @@ run opts (Mono.MonoGraph g) =
         ( Mono.MonoGraph g, stats )
 
 
+{-| What stays the same during the pass: the constructors by the SpecId of their node, and whether
+to fold.
+-}
 type alias Env =
     { ctors : Dict Int KnownCtor, fold : Bool }
 
 
+{-| Runs `walk` on the body of a `MonoDefine` or `MonoTailFunc` that can hold a site, and returns
+any other node unchanged. The counts are added to `st`.
+-}
 rewriteNode : Env -> Mono.MonoNode -> Stats -> ( Mono.MonoNode, Stats )
 rewriteNode env node st =
     case node of
@@ -165,10 +180,9 @@ rewriteNode env node st =
             ( node, st )
 
 
-{-| Whether `expr` binds a known constructor value with a `let`, directly or at
-the end of a `let` chain (`floatOut`): only then can it hold a site. A read-only
-scan, so that `walk`, which rebuilds what it visits, runs only where it can
-count or fold something.
+{-| Tells whether `expr` has a `let` that binds a local to a known constructor's value, directly or
+at the end of a chain of `let`s. Without one it holds no site. This only reads `expr`, so it is a
+cheap test to make before `walk`, which rebuilds what it visits.
 -}
 hasCandidate : Env -> MonoExpr -> Bool
 hasCandidate env expr =
@@ -187,6 +201,9 @@ hasCandidate env expr =
         expr
 
 
+{-| Tells whether `e` is a local variable, a global, a literal or unit, which can be repeated in
+place of a field read.
+-}
 isTrivial : MonoExpr -> Bool
 isTrivial e =
     case e of
@@ -206,8 +223,8 @@ isTrivial e =
             False
 
 
-{-| The known constructor value `e` builds, if it is a saturated constructor
-call or a nullary constructor.
+{-| Returns the constructor and arguments of the value `e` builds, when `e` is a call that gives a
+constructor in `env.ctors` all its arguments, or is a constructor there that takes none.
 -}
 knownOf : Env -> MonoExpr -> Maybe Known
 knownOf env e =
@@ -240,7 +257,7 @@ knownOf env e =
             Nothing
 
 
-{-| The local names `known` refers to.
+{-| Returns the names of the local variables among the arguments of `known`.
 -}
 argNames : Known -> List String
 argNames known =
@@ -256,8 +273,8 @@ argNames known =
         known.args
 
 
-{-| `knowns` without the entries a new binding of `names` would invalidate:
-an entry for one of the names, and an entry whose arguments mention one.
+{-| Returns `knowns` without the entries that a new binding of `names` makes wrong: the entries for
+those names, and those with one of them among their arguments.
 -}
 shadow : List String -> Dict String Known -> Dict String Known
 shadow names knowns =
@@ -272,11 +289,14 @@ shadow names knowns =
         Dict.filter (\x k -> not (Set.member x ns) && not (List.any (\a -> Set.member a ns) (argNames k))) knowns
 
 
-{-| `let name = (let inner = e in rest) in body` as `let inner = e in let name = rest in body`,
-when `rest` is a `let` chain that ends in a known constructor value and `body` does not use
-`inner`. Inlining a function that builds the value leaves this shape (`InlineSimplify` binds each
-parameter to a fresh name); floating the chain out makes the constructor call `name`'s bound
-expression. The program is pure and strict, so the order of evaluation is unchanged.
+{-| Returns `let name = (let inner = e in rest) in body`, given as its parts, in the form
+`let inner = e in let name = rest in body`. The three expressions are evaluated in the same order in
+both.
+
+It returns `Nothing` when `bound` is not such a `let`, when `rest` does not end in a known
+constructor's value, or when moving `inner` out could change what a name means: `inner` is `name`,
+or `body` uses `inner`.
+
 -}
 floatOut : Env -> String -> MonoExpr -> MonoExpr -> Mono.MonoType -> Maybe MonoExpr
 floatOut env name bound body t =
@@ -292,6 +312,9 @@ floatOut env name bound body t =
             Nothing
 
 
+{-| Returns the expression under the chain of `let`s at the head of `e`, or `e` itself when there is
+none. A `let` that binds a tail-recursive function ends the chain.
+-}
 chainEnd : MonoExpr -> MonoExpr
 chainEnd e =
     case e of
@@ -302,6 +325,13 @@ chainEnd e =
             e
 
 
+{-| Counts the sites in `expr`, and with `env.fold` folds those it can. `knowns` holds, by name, the
+known locals bound outside `expr` on which a `case` in `expr` can be a site.
+
+When folding, the `let` of a known local is dropped if a site in its body was folded and nothing in
+the resulting body uses the local.
+
+-}
 walk : Env -> Dict String Known -> MonoExpr -> Stats -> ( MonoExpr, Stats )
 walk env knowns expr st =
     case expr of
@@ -328,7 +358,6 @@ walk env knowns expr st =
                         ( body1, st2 ) =
                             walk env knowns1 body st1
                     in
-                    -- A constructor value is pure: once no case or other use reads it, the binding goes.
                     if env.fold && knownOf env bound1 /= Nothing && st2.folded > st1.folded && not (usesName name body1) then
                         ( body1, { st2 | bindingsDropped = st2.bindingsDropped + 1 } )
 
@@ -430,6 +459,9 @@ walk env knowns expr st =
             walkChildren env knowns expr st
 
 
+{-| Walks the branches of a `case` that is not folded, both those inside its decision tree and those
+in its jump list.
+-}
 walkCaseChildren : Env -> Dict String Known -> String -> String -> Mono.Decider Mono.MonoChoice -> List ( Int, MonoExpr ) -> Mono.MonoType -> Stats -> ( MonoExpr, Stats )
 walkCaseChildren env knowns label scrut decider jumps t st =
     let
@@ -451,6 +483,8 @@ walkCaseChildren env knowns label scrut decider jumps t st =
     ( MonoCase label scrut decider1 jumps1 t, st2 )
 
 
+{-| Walks the branches held in the leaves of a decision tree, leaving its tests as they are.
+-}
 walkDecider : Env -> Dict String Known -> Mono.Decider Mono.MonoChoice -> Stats -> ( Mono.Decider Mono.MonoChoice, Stats )
 walkDecider env knowns decider st =
     case decider of
@@ -495,16 +529,16 @@ walkDecider env knowns decider st =
                     ( decider, st )
 
 
-{-| Walks every child of `expr` with the same known bindings. Binding forms
-are handled by `walk`; every other expression binds nothing.
+{-| Walks the children of `expr` as `walkShallow` does.
 -}
 walkChildren : Env -> Dict String Known -> MonoExpr -> Stats -> ( MonoExpr, Stats )
 walkChildren =
     walkShallow
 
 
-{-| Rewrites the nearest binding forms and cases below `expr` (not `expr`
-itself) with `walk`, leaving everything else as it is.
+{-| Walks the direct sub-expressions of `expr`, each with the same known locals. This is right only
+for an expression that binds no names. `walk` handles the forms that do, and `case`, itself; given
+one of those, this returns it unchanged.
 -}
 walkShallow : Env -> Dict String Known -> MonoExpr -> Stats -> ( MonoExpr, Stats )
 walkShallow env knowns expr st =
@@ -573,6 +607,9 @@ walkShallow env knowns expr st =
             ( expr, st )
 
 
+{-| Builds a tuple shape from the elements `es`, which should be as many as `shape` has. Crashes
+when there are fewer than two.
+-}
 rebuildTuple : Mono.TupleShape a -> List b -> Mono.TupleShape b
 rebuildTuple shape es =
     case ( shape, es ) of
@@ -589,6 +626,9 @@ rebuildTuple shape es =
             System.Crash.crash "KnownCtorCase.rebuildTuple: arity"
 
 
+{-| Walks each expression in a list with the same known locals. The list keeps its order, but the
+counts are threaded from the last expression to the first.
+-}
 walkList : Env -> Dict String Known -> List MonoExpr -> Stats -> ( List MonoExpr, Stats )
 walkList env knowns es st =
     List.foldr
@@ -603,8 +643,12 @@ walkList env knowns es st =
         es
 
 
-{-| The branch the decision tree takes for a value built by `ctor`, when every
-test reached is on the scrutinee `scrut` itself.
+{-| Returns the branch the decision tree takes when `scrut`, the local being matched, was built by
+the constructor `ctor`, or `Nothing` when that does not decide it.
+
+A `Chain` fails as soon as one of its tests is known to fail, whatever its other tests are on. It
+succeeds only when all of them are known to pass.
+
 -}
 evalDecider : String -> String -> Mono.Decider Mono.MonoChoice -> Maybe Mono.MonoChoice
 evalDecider scrut ctor decider =
@@ -653,6 +697,8 @@ evalDecider scrut ctor decider =
                 Nothing
 
 
+{-| Tells whether the path is the local `scrut` itself, not a part of its value.
+-}
 isRoot : String -> Mono.MonoDtPath -> Bool
 isRoot scrut path =
     case path of
@@ -663,6 +709,9 @@ isRoot scrut path =
             False
 
 
+{-| Returns the result of a test when `scrut` was built by the constructor `ctor`. It is known only
+for a constructor test on `scrut` itself, and `Nothing` otherwise.
+-}
 testResult : String -> String -> Mono.MonoDtPath -> Test.Test -> Maybe Bool
 testResult scrut ctor path test =
     if isRoot scrut path then
@@ -677,10 +726,16 @@ testResult scrut ctor path test =
         Nothing
 
 
-{-| `e` with each destructuring of a field of `scrut` replaced by a binding of
-the constructor's argument for it: `MonoIndex k` of `scrut` reads argument `k`.
-A deeper path through such a field is re-rooted on the argument when the
-argument is a local variable.
+{-| Returns `e` with the destructurings that read a field of `scrut` by its position, with
+`Mono.MonoIndex`, changed to use the constructor's argument for that field. A `Mono.MonoUnbox` of
+`scrut` itself is left as it is.
+
+One that reads the field itself becomes a `let` that binds the name to the argument. One that reads
+something inside the field starts from the argument instead, if the argument is a local variable. If
+it is not, the destructuring is left as it is and still reads `scrut`.
+
+The bodies of closures inside `e` are changed too, but no capture is added to their lists.
+
 -}
 bindFields : String -> Known -> MonoExpr -> MonoExpr
 bindFields scrut known e =
@@ -715,6 +770,10 @@ bindFields scrut known e =
         e
 
 
+{-| Returns `path` with the `Mono.MonoIndex` read of a field of `scrut` that it starts with replaced
+by the local variable that is the constructor's argument for the field. Returns `Nothing` when the
+path does not start with such a read, or the argument is not a local variable.
+-}
 rerootPath : String -> Known -> Mono.MonoPath -> Maybe Mono.MonoPath
 rerootPath scrut known path =
     case path of
@@ -743,8 +802,11 @@ rerootPath scrut known path =
             Nothing
 
 
-{-| Whether `name` occurs in `e` as a variable, a destructuring root or a
-decision-tree root.
+{-| Tells whether `name` occurs in `e` as a variable, as the start of a destructuring's path, as the
+local a `case` matches on, as the name of a closure's capture, or as the function a tail call calls.
+
+Scope is ignored, so an occurrence that refers to another binding of the same name counts too.
+
 -}
 usesName : String -> MonoExpr -> Bool
 usesName name e =

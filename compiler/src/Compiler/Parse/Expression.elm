@@ -1,7 +1,7 @@
 module Compiler.Parse.Expression exposing (expression)
 
 {-| Parses Elm expressions into the source AST of `Compiler.IR.Source`, keeping
-the comments found between their parts.
+most of the comments found between their parts.
 
 `expression` is the one entry point. An expression is a `let`, `if` or `case`
 expression, a lambda, or a _chain_: a possibly negated term followed by
@@ -21,7 +21,7 @@ is canonicalized. A `let`, `case`, `if` or lambda may be the last operand only,
 since its own body extends as far as it can.
 
 A `-` is either subtraction or negation, and spacing decides which. At the start
-of an expression or of an operand it negates the term after it. After a term, a
+of an expression or of an operand it negates the term directly after it. After a term, a
 `-` with whitespace before it and none after (`f -x`) negates the next term,
 which becomes an argument; any other `-` there is the subtraction operator.
 Negation applies to one term only, so `-f x` calls `-f` with `x`.
@@ -29,13 +29,13 @@ Negation applies to one term only, so `-f x` calls `-f` with `x`.
 Layout decides where things end. An argument or operator must be indented
 further than the current indent, as `Compiler.Parse.Space` checks it. The
 branches of a `case` start in the column of its first pattern, and the
-definitions of a `let` in the column of its first definition; a line that starts
-in that column begins the next branch or definition.
+definitions of a `let` in the column of its first definition.
 
 `expression` returns, with the expression, the comments it consumed after it
-and the position where the expression ended, before those comments. A caller
-attaches the comments where they belong and checks the indentation of the next
-token against that position.
+and the position where the expression ended, before those comments. That is the
+position to give `Space.checkIndent` before the next token. The comments are not
+returned after an expression that ends in a negated argument, such as the `-x` of
+`f -x`: they are stored with that argument.
 
 -}
 
@@ -82,7 +82,7 @@ term =
 
 
 {-| Produces a parser for a single-line or multi-line string literal starting at
-`start`, kept in its escaped source form as `Compiler.Parse.String` describes.
+`start`, giving its escaped text as `Compiler.Parse.String` describes it.
 -}
 string : A.Position -> P.Parser E.Expr Src.Expr
 string start =
@@ -153,8 +153,8 @@ accessible start expr =
         expr
 
 
-{-| Produces a parser for the field name after a dot at `pos`, wrapping `expr` in
-an access of that field and then reading any further accesses.
+{-| Produces a parser for the field name at `pos`, just after a dot, wrapping
+`expr` in an access of that field and then reading any further accesses.
 -}
 chompAccessField : A.Position -> Src.Expr -> A.Position -> P.Parser E.Expr Src.Expr
 chompAccessField start expr pos =
@@ -368,10 +368,10 @@ chompTupleEnd start firstExpr revExprs =
 {-| Produces a parser for an expression that starts with `{` at `start`: an empty
 record, a record literal, or a record update such as `{ point | x = 1 }`.
 
-The record being updated must be a plain lower-case variable. Anything after
-the `{` other than `}` or a lower-case name, such as an upper-case name,
-fails with `E.RecordOpen`; a lower-case name followed by anything but `|` or `=`
-fails with `E.RecordEquals`.
+The record being updated must be a plain lower-case variable. Indented text after
+the `{` that starts with neither `}` nor a lower-case name, such as an upper-case
+name, fails with `E.RecordOpen`. Indented text after the first name that starts
+with neither `|` nor `=` fails with `E.RecordEquals`.
 
 -}
 record : A.Position -> P.Parser E.Expr Src.Expr
@@ -455,8 +455,8 @@ type alias Field =
 {-| Produces a parser for the fields of a record after the first, each preceded
 by a comma, up to and including the `}`.
 
-`fields` holds the fields read so far in reverse order, and the result has them
-in source order, paired with the comments after the last field.
+The result is `fields`, which is in reverse order, followed by the fields read
+here, all in source order and paired with the comments after the last field.
 
 -}
 chompFields : Src.FComments -> List Field -> P.Parser E.Record (Src.C1 (List Field))
@@ -513,8 +513,9 @@ lambda, or a chain of a possibly negated term, its arguments, and binary
 operators with their operands.
 
 The expression is returned with the comments that follow it, and with the
-position where it ends, which is before those comments. Operators are left
-ungrouped in a `Src.Binops`, in source order.
+position where it ends, which is before those comments. After an expression that
+ends in a negated argument, as `f -x` does, the comments are stored with the
+argument instead. Operators are left ungrouped in a `Src.Binops`, in source order.
 
 -}
 expression : Space.Parser E.Expr (Src.C1 Src.Expr)
@@ -556,12 +557,11 @@ expression =
 {-| The progress of a chain being read by `chompExprEnd`.
 
 `expr` and `args` are the current operand, a possibly negated term and the
-arguments applied to it so far, with `args` in reverse order and each argument carrying the comments
-before it, except a negated argument (`f -x`), which carries the comments after
-it. `ops` holds every earlier operand, already turned into a call, paired
-with the operator after it and the comments either side of that operator, latest
-first. `end` is where the last term read ends, the position the next token's
-indentation is checked against.
+arguments applied to it so far. `args` is in reverse order, and each argument
+carries the comments before it, except a negated argument (`f -x`), which carries
+the comments after it. `ops` holds the earlier operands, latest first, each with
+its arguments applied and paired with the operator after it and the comments
+either side of that operator. `end` is where the last term read ends.
 
 -}
 type State
@@ -579,10 +579,14 @@ argument, which carries its trailing comments) and `start` is where the chain
 began.
 
 It reads, in order of preference, another argument term, or an operator and the
-operand after it, and stops when neither an argument nor an operator can be
-read. A `let`, `case`, `if` or lambda after an operator ends the chain. With no
-operator read, the result is the current operand alone; otherwise it is a
-`Src.Binops` spanning from `start`.
+operand after it, and stops when the next token is not indented or starts
+neither. An indented `=`, `|`, `:` or `->` standing alone is a failure rather than
+the end of the chain. A `let`, `case`, `if` or lambda after an operator ends the
+chain. With no operator read, the result is the current operand alone; otherwise
+it is a `Src.Binops` spanning from `start`.
+
+Two groups of comments are dropped: those before a negated argument, and those
+between an operator and a `let`, `case`, `if` or lambda.
 
 -}
 chompExprEnd : A.Position -> State -> Src.FComments -> Space.Parser E.Expr (Src.C1 Src.Expr)
@@ -737,8 +741,8 @@ toBinops olderOps newestOp final =
             Src.Binops firstOp (laterOps ++ [ newestOp ]) final
 
 
-{-| Produces a parser for a term starting at `start`, negated if a `-` comes
-directly before it.
+{-| Produces a parser for a term, negated if a `-` comes directly before it. The
+`-`, or the term if there is none, is at `start`.
 -}
 possiblyNegativeTerm : A.Position -> P.Parser E.Expr Src.Expr
 possiblyNegativeTerm start =
@@ -1123,8 +1127,8 @@ buildBranchResult prePatternComments postPatternComments pattern preBranchExprCo
 
 
 {-| Produces a parser for further `case` branches, each starting in the column
-of the first one, and returns all the branches in source order once no more
-line starts there.
+of the first one, and returns all the branches in source order once no further
+branch starts there.
 
 `branches` is in reverse order; `prePatternComments` are the comments after the
 latest branch, which go with the next branch if there is one and with the
@@ -1204,8 +1208,8 @@ buildLetExpr start defs bodyComments ( ( trailingComments, body ), end ) =
 
 
 {-| Produces a parser for further `let` definitions, each starting in the column
-of the first one, and returns them all in source order once no more line starts
-there.
+of the first one, and returns them all in source order once no further
+definition starts there.
 
 Each definition carries the comments after it. Only the first also carries
 comments before it; between two definitions the comments go with the earlier

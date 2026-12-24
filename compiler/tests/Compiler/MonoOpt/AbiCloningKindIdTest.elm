@@ -1,23 +1,22 @@
 module Compiler.MonoOpt.AbiCloningKindIdTest exposing (suite)
 
-{-| Closure kind numbers do not depend on order (step N10 of
-plans/incremental-front-end-01-stable-names.md, NAME\_001 clause 4).
+{-| `AbiCloning.abiCloningPass` stamps a call that only one lambda-set member can reach with that
+member's `ClosureKindId`. With `names.stable` on, the number must be the member's own hash and not
+depend on the order in which the pass meets the members. A number that did would make the
+compiler's output change with the order of the graph's nodes.
 
-`AbiCloning.abiCloningPass` stamps a call through a singleton lambda set with
-the member's `ClosureKindId`. The tests run it over hand-built graphs of two
-`MonoDefine` nodes, each a list of a closure of one member (`m1` or `m2`,
-capturing an `Int`) and a call of a local `f` whose arrow carries that member's
-singleton set. The graphs are not runnable programs. They establish:
+The first two tests run the pass over graphs of two nodes, in both orders. Each node is a list of
+a closure of one member (`m1` or `m2`) and a call of a local `f` whose type names that member
+alone. The graphs are not runnable programs: nothing binds `f`. The tests establish:
 
-  - With `lssMemberHashes` seeded (as `MemberNames.nameSpecs` seeds it under
-    `names.stable`), every stamped call carries its member's hash, and
-    swapping the two nodes (so their SpecIds, the order they are walked in)
-    gives every member the same kind.
-  - With an empty table (`names.stable` off: the legacy numbering, kept until
-    step N11), kinds are numbered in first-stamp order, so the same swap gives
-    the members each other's numbers: the property above is not vacuous.
-  - `MemberNames.nameSpecsWithoutMembers` gives a source lambda with no
-    interned key the hash of its holder token, whatever its run-wide id.
+  - With hashes for the two members in the graph's `lssMemberHashes`, each call is stamped with its
+    member's hash, in either order of the nodes.
+  - With `lssMemberHashes` empty, as it is with `names.stable` off, the numbers are given out in
+    the order of stamping, so swapping the nodes swaps them. This shows that the first test's
+    swap does change the order that the pass sees.
+  - `MemberNames.nameSpecsWithoutMembers` gives a source lambda the hash of `L` followed by its
+    holder name, which says where in its definition it is. The lambda ids 5 and 9 with one holder
+    name get the same hash.
 
 -}
 
@@ -35,6 +34,8 @@ import Kv
 import Test exposing (Test)
 
 
+{-| The three tests the module docstring lists.
+-}
 suite : Test
 suite =
     Test.describe "Closure kind ids (AbiCloning.kindIdFor, NAME_001)"
@@ -85,28 +86,36 @@ suite =
 -- ====== FIXTURE MACHINERY ======
 
 
+{-| The lambda-set member of the first node's closure in the unswapped graph.
+-}
 m1 : Int
 m1 =
     77001
 
 
+{-| The lambda-set member of the second node's closure in the unswapped graph.
+-}
 m2 : Int
 m2 =
     77002
 
 
+{-| The module named in the closures' lambda ids.
+-}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "author", "proj" ) "M"
 
 
+{-| Returns the type `Int -> Int` with `anno` on its arrow.
+-}
 intFn : Mono.LambdaSetAnno -> Mono.MonoType
 intFn anno =
     Mono.mFunction anno [ Mono.MInt ] Mono.MInt
 
 
-{-| A node holding a closure of `member` (lambda `uid`, capturing `k`) and a
-call of `f` through `member`'s singleton set.
+{-| Builds a node that is a list of a closure of `member`, with lambda id `uid` and an `Int`
+capture `k`, and a call of `f`, whose type names `member` alone.
 -}
 node : Int -> Int -> Mono.MonoNode
 node member uid =
@@ -134,8 +143,8 @@ node member uid =
     Mono.MonoDefine (Mono.MonoList A.zero [ closure, call ] (Mono.mList Mono.MInt)) (Mono.mList Mono.MInt)
 
 
-{-| The kinds the calls of the graph were stamped with, by the member of their
-callee's set.
+{-| Returns the closure kind numbers that the calls in the graph's lists were stamped with, by the
+member that the callee's type names.
 -}
 kinds : Mono.MonoGraph -> Dict Int (List Int)
 kinds (Mono.MonoGraph g) =
@@ -167,11 +176,16 @@ kinds (Mono.MonoGraph g) =
         g.nodes
 
 
+{-| Runs the pass over `graph hashes nodes` and returns the rewritten graph.
+-}
 run : Dict Int Int -> List Mono.MonoNode -> Mono.MonoGraph
 run hashes nodes =
     Tuple.first (AbiCloning.abiCloningPass False False False (graph hashes nodes))
 
 
+{-| Builds a graph of `nodes`, in that order, with `hashes` as its `lssMemberHashes` and an empty
+registry.
+-}
 graph : Dict Int Int -> List Mono.MonoNode -> Mono.MonoGraph
 graph hashes nodes =
     Mono.MonoGraph

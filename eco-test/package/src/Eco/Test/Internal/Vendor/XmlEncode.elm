@@ -215,9 +215,9 @@ propToString value =
             ""
 
 
-{-| eco: an attribute value, escaped: the five reserved characters as entities, tab, line feed and carriage return
-as character references (so a parser keeps them), and the other control characters, which XML 1.0 cannot hold, as
-U+FFFD.
+{-| eco: an attribute value, escaped: the five reserved characters as entities, tab, line feed and
+carriage return as character references (so a parser keeps them), and the other characters below
+U+0020, which XML 1.0 cannot hold, as U+FFFD.
 -}
 escapeAttribute : String -> String
 escapeAttribute str =

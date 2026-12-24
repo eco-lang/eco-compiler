@@ -1,13 +1,19 @@
 module InternedTest exposing (main)
 
-{-| `Interned` (plans/kv-stores-and-interning.md E.2): `intern` gives equal values one id and distinct
-values distinct ids, numbered 0 upward in interning order; `value` and `byId` give the value back; `size`
-counts distinct values. Interning is hash-consing bottom-up: a tree interned node by node, each node keyed
-by its children's ids, gives a shared subtree one id however often it occurs. Equal values built
-separately (different objects) share an id, and values that differ in one field do not (the negative
-control: an interner that keyed by object, or that ignored a field, fails one of the two). `hashed` gives
-the interned copy itself: (1 + 2) + (1 + 2) built from `Hashed` children interns 4 nodes, and its two
-sides are the same `Hashed` value.
+{-| Checks `Interned`, which gives each distinct value a small number, its id. An interner that
+keyed values by object would give equal values several ids, and one that ignored a field would give
+different values the same id.
+
+  - `ids`: equal values get one id and distinct values distinct ids, numbered from 0 in the order
+    they were added, and `size` counts distinct values.
+  - `lookup`: `byId` finds a value and its id again, and gives `Nothing` for an id not yet used.
+  - `tree`: a tree interned from the bottom up, each node keyed by its children's ids, gives a
+    shared subtree one id however often it occurs. The tree has 4,096 leaves and 13 distinct
+    subtrees.
+  - `control`: equal records built separately, so that they are different objects, share an id, and
+    a record that differs in one field does not.
+  - `hashed`: `hashed` gives the interned copy, for use as a child of another node.
+    `(1 + 2) + (1 + 2)` built this way interns 4 nodes, and its two sides have the same id.
 
 -}
 
@@ -23,28 +29,36 @@ import System
 import Task
 
 
+{-| A plain tree, the input of `internTree`.
+-}
 type Tree
     = Leaf Int
     | Node Tree Tree
 
 
-{-| A tree node with its children as interned ids. -}
+{-| A tree node with its children as interned ids.
+-}
 type Row
     = RLeaf Int
     | RNode Int Int
 
 
-{-| An expression node with its children as the interned `Hashed` copies. -}
+{-| An expression node with its children as the interned `Hashed` copies.
+-}
 type Expr
     = Num Int
     | Add (Hashed Expr) (Hashed Expr)
 
 
+{-| Interns the number `n`.
+-}
 num : Int -> Interner Expr -> ( Interned Expr, Interner Expr )
 num n =
     Interned.intern (Num n)
 
 
+{-| Interns the sum of two interned expressions.
+-}
 add : Interned Expr -> Interned Expr -> Interner Expr -> ( Interned Expr, Interner Expr )
 add a b =
     Interned.intern (Add (Interned.hashed a) (Interned.hashed b))
@@ -55,6 +69,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Interns each value in order, and returns their ids in that order with the last interner.
+-}
 internAll : List comparable -> Interner comparable -> ( List Int, Interner comparable )
 internAll xs interner =
     List.foldl
@@ -69,6 +85,8 @@ internAll xs interner =
         xs
 
 
+{-| Interns `t` from the bottom up, and returns the id of its root.
+-}
 internTree : Tree -> Interner Row -> ( Int, Interner Row )
 internTree t interner =
     case t of
@@ -86,8 +104,8 @@ internTree t interner =
             Tuple.mapFirst Interned.id (Interned.intern (RNode ia ib) i2)
 
 
-{-| A complete tree of depth `d` whose leaves are all `Leaf 0`: 2^d leaves, but only d + 1 distinct
-subtrees.
+{-| Builds a complete tree of depth `d` whose leaves are all `Leaf 0`: `2 ^ d` leaves, but only
+`d + 1` distinct subtrees.
 -}
 full : Int -> Tree
 full d =
@@ -98,6 +116,8 @@ full d =
         Node (full (d - 1)) (full (d - 1))
 
 
+{-| Runs the checks and logs one line for each group.
+-}
 report : () -> ()
 report () =
     let

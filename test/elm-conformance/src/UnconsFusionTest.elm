@@ -1,13 +1,16 @@
 module UnconsFusionTest exposing (main)
 
-{-| `case String.uncons s of` at the sites eco compiles without building the `Maybe` and the tuple
-(plans/string-search-split-uncons.md F3b, `EcoUnconsFusion`), and at sites where the `Maybe` is used
-as a value, which keep the kernel call. Both must agree with elm/core's, recorded from the
-JavaScript backend.
+{-| eco compiles `case String.uncons s of` without building the `Maybe` and the tuple where the code
+only takes them apart again. Where the `Maybe` is used as a value, the kernel call stays. Both ways
+must give what elm/core gives, which is the expected output here.
 
-The text mixes ASCII, `é` and U+1F600 (a surrogate pair, one `Char`), and the walks run on a flat
-String, a slice of one (`String.dropLeft`), a String built by `++` past the rope threshold, and the
-empty String. Characters are logged as decimal codes.
+The four `walk` lines take a String apart to its end: a flat String, what `String.dropLeft` leaves
+of it, a rope (a String that eco keeps as a tree of its pieces, here one built by 40,000 appends)
+and the empty String. `nothing first`, `char only`, `rest only` and `literal pattern` are other
+shapes of the `case`. `as value`, `maybe map` and `alias` use the `Maybe` itself.
+
+The text mixes ASCII, `é` and U+1F600 (a surrogate pair, one `Char`). Characters are logged as
+decimal codes.
 
 -}
 
@@ -26,13 +29,15 @@ empty String. Characters are logged as decimal codes.
 import ConformanceHelp exposing (logAll, worker)
 
 
+{-| Nine `Char`s in ten units. The third is U+1F600.
+-}
 text : String
 text =
     "aé" ++ String.fromChar (Char.fromCode 0x0001F600) ++ "bcd" ++ "xyz"
 
 
-{-| The number of `Char`s in `s` and the sum of their codes, read by `uncons` one at a time: the
-shape that is fused.
+{-| Returns the number of `Char`s in `s` and the sum of their codes, read by `uncons` one at a time
+and added to the pair given: the shape that is fused.
 -}
 walk : String -> ( Int, Int ) -> ( Int, Int )
 walk s ( n, sum ) =
@@ -44,7 +49,7 @@ walk s ( n, sum ) =
             ( n, sum )
 
 
-{-| The codes of `s`, with the `Nothing` branch first.
+{-| Returns the codes of `s`. The `Nothing` branch comes first.
 -}
 codes : String -> List Int
 codes s =
@@ -56,6 +61,8 @@ codes s =
             Char.toCode c :: codes rest
 
 
+{-| Returns the code of the first `Char`, or -1. The rest is not used.
+-}
 charOnly : String -> Int
 charOnly s =
     case String.uncons s of
@@ -66,6 +73,8 @@ charOnly s =
             -1
 
 
+{-| Returns the length of the rest after the first `Char`, or -1. The `Char` is not used.
+-}
 restOnly : String -> Int
 restOnly s =
     case String.uncons s of
@@ -76,6 +85,8 @@ restOnly s =
             -1
 
 
+{-| Returns whether `s` starts with `a`, by a literal pattern inside the `Just`.
+-}
 startsWithA : String -> Bool
 startsWithA s =
     case String.uncons s of
@@ -86,18 +97,23 @@ startsWithA s =
             False
 
 
-{-| The `Maybe` kept as a value: not fused.
+{-| Returns the first code and the length of the rest of each String. The `Maybe` is kept as a
+value, so the `uncons` is not fused.
 -}
 asValue : List String -> List (Maybe ( Int, Int ))
 asValue =
     List.map (String.uncons >> Maybe.map (\( c, rest ) -> ( Char.toCode c, String.length rest )))
 
 
+{-| Returns the pair as text, without spaces.
+-}
 showPair : ( Int, Int ) -> String
 showPair ( a, b ) =
     "(" ++ String.fromInt a ++ "," ++ String.fromInt b ++ ")"
 
 
+{-| Returns the `Maybe` as text, with a pair as `showPair` gives it.
+-}
 showMaybe : Maybe ( Int, Int ) -> String
 showMaybe m =
     case m of
@@ -108,6 +124,8 @@ showMaybe m =
             "Nothing"
 
 
+{-| Logs one line for each check when it is evaluated.
+-}
 report : ()
 report =
     let
@@ -140,6 +158,8 @@ report =
         ]
 
 
+{-| Returns the name of the constructor.
+-}
 boolStr : Bool -> String
 boolStr b =
     if b then
@@ -149,6 +169,8 @@ boolStr b =
         "False"
 
 
+{-| Returns the `Maybe` as text.
+-}
 maybeInt : Maybe Int -> String
 maybeInt m =
     case m of

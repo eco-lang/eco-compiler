@@ -1,12 +1,17 @@
 module Compiler.GenerateMlir.ParserSpan exposing (isAsciiCode, chompBase10, consumeBase, consumeBase16, isSubString)
 
-{-| elm/parser's kernels that read a String's units, as sequences of `eco.span`
-ops (plans/eco-span-04-string.md P5). Each reproduces its kernel in
-`elm-kernel/src/parser/ParserExports.cpp` exactly, positions in UTF-16 units:
-a String is flattened (`eco.string.flat`, which caches a rope's copy, so a parser
-that passes the same source at every step copies it once), then read through a
-cursor of its width (`eco.string.width`). `isSubChar`, which calls a predicate, is
-the callback op `eco.parser.is_sub_char` instead.
+{-| The parsers of elm/parser read their source by calling `Parser` kernel functions,
+often for only a few units at a time. This module emits five of those functions as
+ops in the calling code instead.
+
+Each exposed function emits the ops for the kernel function of its name, binds the
+result to `resultVar`, and returns the ops in order with the context after them.
+Offsets count UTF-16 units.
+
+A String can be a rope, which has no single run of units, and a flat String holds
+its units in 8 or 16 bits. The ops therefore first take each String in a flat form,
+with `eco.string.flat`, and then test its width. A _cursor_, a typed position in a
+String, reads units of one width, so the reading code is emitted separately for each width.
 
 @docs isAsciiCode, chompBase10, consumeBase, consumeBase16, isSubString
 
@@ -24,8 +29,8 @@ import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirType(..))
 -- ====== THE KERNELS ======
 
 
-{-| `isAsciiCode code offset str`: whether `offset` is inside `str` and the unit
-there is `code`.
+{-| Emits `isAsciiCode code offset str`: whether `offset` is inside `str` and the unit
+there is `code`, as an `i1`.
 -}
 isAsciiCode : Ctx.Context -> String -> String -> String -> String -> ( Ctx.Context, List MlirOp )
 isAsciiCode ctx resultVar code offset str =
@@ -60,8 +65,9 @@ isAsciiCode ctx resultVar code offset str =
         |> E.done
 
 
-{-| `chompBase10 offset str`: the offset after the run of ASCII digits from
-`offset`.
+{-| Emits `chompBase10 offset str`: the offset after the run of digits `0` to `9` that
+starts at `offset`, which is `offset` itself when there is none. Nothing checks for
+a negative `offset`.
 -}
 chompBase10 : Ctx.Context -> String -> String -> String -> ( Ctx.Context, List MlirOp )
 chompBase10 ctx resultVar offset str =
@@ -89,16 +95,18 @@ chompBase10 ctx resultVar offset str =
         |> E.done
 
 
-{-| `consumeBase base offset str`: `(offset', value)` for the run of digits in
-base `base` from `offset`, the value wrapping to 64 bits.
+{-| Emits `consumeBase base offset str`: the pair of the offset after the run of digits
+that starts at `offset` and the number they spell in base `base`, 0 when there are
+none. A digit is a unit whose code less that of `0` is from 0 to `base - 1`. The
+number wraps to 64 bits. Nothing checks for a negative `offset`.
 -}
 consumeBase : Ctx.Context -> String -> String -> String -> String -> ( Ctx.Context, List MlirOp )
 consumeBase ctx resultVar base offset str =
     consumeWith ctx resultVar offset str base (inBase base)
 
 
-{-| `consumeBase16 offset str`: as `consumeBase` with the hexadecimal digits
-0-9, A-F, a-f.
+{-| Emits `consumeBase16 offset str`: what `consumeBase` gives, for base 16 with the
+digits `0` to `9`, `A` to `F` and `a` to `f`.
 -}
 consumeBase16 : Ctx.Context -> String -> String -> String -> ( Ctx.Context, List MlirOp )
 consumeBase16 ctx resultVar offset str =
@@ -109,13 +117,16 @@ consumeBase16 ctx resultVar offset str =
     consumeWithEmit e0 resultVar offset str sixteen hexDigit
 
 
-{-| `isSubString target offset row col str`: `(offset', row', col')`. When
-`target` fits at `offset`, its units are compared one by one; a newline moves to
-the next row's column 1, any other unit one column on, and after a surrogate the
-next unit is compared too, without a column of its own. `offset'` is the end of
-the match, or -1; `row'` and `col'` are the position after the units that
-matched before the first that did not, or `row` and `col` when `target` does not
-fit.
+{-| Emits `isSubString target offset row col str`: the triple of an offset, a row and
+a column that tells whether `target` is in `str` at `offset`.
+
+On a match the offset is the end of the match, and otherwise it is -1. When
+`offset` is negative or `target` does not fit there, the row and column are `row`
+and `col`. Otherwise they are the position after the units that matched before the
+first that did not. `target` is read from its start, a surrogate together with the
+unit after it, if there is one. A newline read by itself moves to column 1 of the
+next row, and any other unit or pair moves one column on.
+
 -}
 isSubString : Ctx.Context -> String -> String -> String -> String -> String -> String -> ( Ctx.Context, List MlirOp )
 isSubString ctx resultVar target offset row col str =
@@ -207,8 +218,10 @@ isSubString ctx resultVar target offset row col str =
 -- ====== PIECES ======
 
 
-{-| One step of `isSubString`'s loop: the loop values are the index in `target`,
-the offset in `str`, the row, the column and whether all matched so far.
+{-| Emits one step of the loop of `isSubString`, which compares one unit, or two when
+the first matches, is a surrogate and `target` has another after it. `args` are the index in
+`target`, the offset in `str`, the row, the column, and whether the units so far
+matched. The result is their next values.
 -}
 compareStep : String -> String -> String -> String -> MlirType -> MlirType -> String -> List String -> Emit -> ( List String, Emit )
 compareStep ft fb cs cb ctS ctB sl args e0 =
@@ -311,19 +324,24 @@ compareStep ft fb cs cb ctS ctB sl args e0 =
             ( args, e0 )
 
 
-{-| How a digit loop reads a unit: `decimal` (0-9), `inBase base` (a unit whose
-value minus '0' is below `base`) or `hexDigit`. Returns whether the unit is a
-digit and its value.
+{-| A way to read a digit: a function that takes a unit, an `i64`, and emits whether
+it is a digit, an `i1`, and its value, an `i64`. The value means nothing when the
+unit is not a digit.
 -}
 type alias Digit =
     String -> Emit -> ( ( String, String ), Emit )
 
 
+{-| Reads the digits `0` to `9`.
+-}
 decimal : Digit
 decimal =
     inRangeDigit 0x30 0x39 0x30
 
 
+{-| Reads the digits of base `base`, an `i64` variable: the units whose code less that
+of `0` is from 0 to `base - 1`.
+-}
 inBase : String -> Digit
 inBase base u e0 =
     let
@@ -348,6 +366,8 @@ inBase base u e0 =
     ( ( ok, d ), e6 )
 
 
+{-| Reads the digits `0` to `9`, `A` to `F` and `a` to `f`.
+-}
 hexDigit : Digit
 hexDigit u e0 =
     let
@@ -375,7 +395,8 @@ hexDigit u e0 =
     ( ( ok, d ), e7 )
 
 
-{-| Whether `lo <= u <= hi`, and `u - minus`.
+{-| Reads as a digit a unit from `lo` to `hi`, both included, with the value
+`u - minus`.
 -}
 inRangeDigit : Int -> Int -> Int -> Digit
 inRangeDigit lo hi minus u e0 =
@@ -404,9 +425,13 @@ inRangeDigit lo hi minus u e0 =
     ( ( ok, d ), e7 )
 
 
-{-| The loop of the digit kernels: from `offset` while units are digits, the
-offset after them and, with a `base`, the value `base * total + digit` they
-spell (wrapping). Returns the loop's offset, and the total when there is one.
+{-| Emits a loop over the String `f` from `offset` while units are digits. `c` is a
+cursor of type `ct` at the start of `f`, and `n` is the length of `f`.
+
+The result is the loop's values: the offset after the digits, an `i1` that only the
+loop uses, and, when there is a `base`, the number the digits spell in it, wrapped
+to 64 bits.
+
 -}
 digitLoop : String -> String -> MlirType -> String -> String -> Maybe String -> Digit -> Emit -> ( List String, Emit )
 digitLoop f c ct n offset base digit e0 =
@@ -484,11 +509,17 @@ digitLoop f c ct n offset base digit e0 =
         e2
 
 
+{-| Emits the ops of `consumeBase` for the given way to read a digit, from a new
+`Emit`.
+-}
 consumeWith : Ctx.Context -> String -> String -> String -> String -> Digit -> ( Ctx.Context, List MlirOp )
 consumeWith ctx resultVar offset str base digit =
     consumeWithEmit (E.begin ctx) resultVar offset str base digit
 
 
+{-| Emits the pair of the offset after the digits and the number they spell in `base`,
+an `i64` variable, following the ops already in `e0`.
+-}
 consumeWithEmit : Emit -> String -> String -> String -> String -> Digit -> ( Ctx.Context, List MlirOp )
 consumeWithEmit e0 resultVar offset str base digit =
     let
@@ -530,7 +561,8 @@ consumeWithEmit e0 resultVar offset str base digit =
         |> E.done
 
 
-{-| The `unboxed_bitmap` of a tuple of `n` Ints, all unboxed.
+{-| Returns the `unboxed_bitmap` of a pair of Ints when `n` is 2, and of a triple of
+Ints otherwise.
 -}
 intTupleBitmap : Int -> Int
 intTupleBitmap n =
@@ -541,7 +573,7 @@ intTupleBitmap n =
         (Types.computeTupleLayout (Mono.T3 Mono.MInt Mono.MInt Mono.MInt)).unboxedBitmap
 
 
-{-| Whether `u` is a surrogate unit, `(u & 0xF800) == 0xD800`.
+{-| Emits whether the unit `u` is a surrogate, high or low: `(u & 0xF800) == 0xD800`.
 -}
 isSurrogate : String -> Emit -> ( String, Emit )
 isSurrogate u e0 =
@@ -558,7 +590,7 @@ isSurrogate u e0 =
     E.cmpI 0 masked d800 e3
 
 
-{-| `0 <= i < n`.
+{-| Emits whether `0 <= i < n`.
 -}
 within : String -> String -> Emit -> ( String, Emit )
 within i n e0 =
@@ -575,8 +607,8 @@ within i n e0 =
     E.arith "arith.andi" nonNeg below I1 e3
 
 
-{-| The unit at position `pos` (i64) of the String `f`, through the cursor `c` at
-its start, as an i64.
+{-| Emits the read of the unit of the String `f` at `pos`, both the unit and `pos` as
+`i64`. `c` is a cursor of type `ct` at the start of `f`. Nothing checks `pos`.
 -}
 unitAt : String -> String -> String -> MlirType -> Emit -> ( String, Emit )
 unitAt f c pos ct e0 =
@@ -593,8 +625,9 @@ unitAt f c pos ct e0 =
     ( u, E.op "eco.span.read" [ ( f, Types.ecoValue ), ( c1, ct ) ] [ ( u, I64 ), ( rest, ct ) ] [] e3 )
 
 
-{-| Runs `body` with a cursor type of `f`'s width in each branch of an `scf.if`
-on `eco.span.width f`, each yielding one value of type `ty`.
+{-| Emits a branch on the width of the flat String `f`, with `body` in each arm. `body`
+is given the type of a cursor of that arm's width and returns a value of type
+`ty`.
 -}
 byWidth : String -> MlirType -> (MlirType -> Emit -> ( String, Emit )) -> Emit -> ( String, Emit )
 byWidth f ty body e0 =
@@ -605,7 +638,8 @@ byWidth f ty body e0 =
     E.ifThenElse isU16 ty (body (cursorType "u16")) (body (cursorType "u8")) e1
 
 
-{-| `byWidth` whose result is the given variable.
+{-| Emits what `byWidth` does, with the result bound to the given variable
+`resultVar`.
 -}
 byWidthTo : String -> String -> MlirType -> (MlirType -> Emit -> ( String, Emit )) -> Emit -> Emit
 byWidthTo resultVar f ty body e0 =
@@ -616,28 +650,38 @@ byWidthTo resultVar f ty body e0 =
     E.ifThenElseTo resultVar isU16 ty (body (cursorType "u16")) (body (cursorType "u8")) e1
 
 
-{-| Registers `t` in the type table (a tuple a sequence builds, for `Debug.toString`).
+{-| Registers `t`, the type of a tuple the ops build, in the context's type registry.
+It emits nothing.
 -}
 registerType : Mono.MonoType -> Emit -> Emit
 registerType t e =
     { e | ctx = Tuple.second (Ctx.getOrCreateTypeIdForMonoType t e.ctx) }
 
 
+{-| Emits a flat form of `s`: `s` itself, or a copy when it is a rope.
+-}
 flat : String -> Emit -> ( String, Emit )
 flat s =
     E.op1 "eco.string.flat" [ ( s, Types.ecoValue ) ] Types.ecoValue []
 
 
+{-| Emits the length of the String `s` in UTF-16 units, as an `i64`.
+-}
 lengthOf : String -> Emit -> ( String, Emit )
 lengthOf s =
     E.op1 "eco.span.length" [ ( s, Types.ecoValue ) ] I64 [ ( "family", IntAttr (Just I32) 1 ), ( "published", UnitAttr ) ]
 
 
+{-| Emits a cursor of type `ct` at the start of the flat String `s`.
+-}
 cursorOver : String -> MlirType -> Emit -> ( String, Emit )
 cursorOver s ct =
     E.op1 "eco.span.cursor" [ ( s, Types.ecoValue ) ] ct [ ( "published", UnitAttr ) ]
 
 
+{-| Returns the type of a String cursor over units of width `elem`, which is `"u8"` or
+`"u16"`.
+-}
 cursorType : String -> MlirType
 cursorType elem =
     NamedStruct ("eco.span.cursor<string, " ++ elem ++ ">")

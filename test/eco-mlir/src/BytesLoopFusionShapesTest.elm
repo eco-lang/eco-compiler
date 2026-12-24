@@ -1,6 +1,7 @@
 module BytesLoopFusionShapesTest exposing (main)
 
-{-| Count-based and sentinel-terminated `Bytes.Decode.loop` decoders give the expected lists, including the edge cases where the input runs out or the count is not positive.
+{-| Count-based and sentinel-terminated `Bytes.Decode.loop` decoders give the expected lists,
+including the edge cases where the input runs out or the count is not positive.
 
 The count loops take their count as a state and end with
 `Done (List.reverse acc)`, so they return items in read order:
@@ -21,12 +22,10 @@ The sentinel loops read unsigned bytes with `andThen` and stop at a `0`:
 
 ## eco
 
-Exercises the loop shapes `reifyLoop` in compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm fuses, including the
-failure and edge cases the fused code must reproduce. The CHECK-MLIR lines assert that the
-`unsignedInt8` loops (one count loop and the two sentinel loops) were fused. The
-`unsignedInt16 LE` and `float64 BE` loops are checked for their values only: the inliner turns
-those item decoders into a `Decoder` around a kernel read, which `reifyDecoder` in the same file
-does not recognise, so they are not fused.
+The loops have the two shapes that `reifyLoop` in
+`compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm` recognises, and the fused code must give
+the same results as the ordinary decoder, failures included. The CHECK-MLIR lines assert that the
+program has a fused read and a bounds check. They do not say which of the loops was fused.
 
 -}
 
@@ -48,11 +47,15 @@ import Bytes.Encode as E
 import Html exposing (text)
 
 
+{-| Encodes each number as one unsigned byte.
+-}
 bytesOf : List Int -> Bytes
 bytesOf xs =
     E.encode (E.sequence (List.map E.unsignedInt8 xs))
 
 
+{-| Writes a decoded list as `[1,2]`, and a failed decode as `Nothing`.
+-}
 showInts : Maybe (List Int) -> String
 showInts result =
     case result of
@@ -63,6 +66,8 @@ showInts result =
             "Nothing"
 
 
+{-| Writes a decoded list of floats as `showInts` writes one of integers.
+-}
 showFloats : Maybe (List Float) -> String
 showFloats result =
     case result of
@@ -73,6 +78,8 @@ showFloats result =
             "Nothing"
 
 
+{-| Decodes `n` unsigned bytes with a count loop, in read order.
+-}
 countU8 : Int -> Bytes -> Maybe (List Int)
 countU8 n bytes =
     D.decode
@@ -88,6 +95,8 @@ countU8 n bytes =
         bytes
 
 
+{-| Decodes two little-endian 16-bit integers with a count loop, in read order.
+-}
 countU16LE : Bytes -> Maybe (List Int)
 countU16LE bytes =
     D.decode
@@ -103,6 +112,8 @@ countU16LE bytes =
         bytes
 
 
+{-| Decodes two big-endian 64-bit floats with a count loop, in read order.
+-}
 countF64BE : Bytes -> Maybe (List Float)
 countF64BE bytes =
     D.decode
@@ -118,6 +129,8 @@ countF64BE bytes =
         bytes
 
 
+{-| Decodes the unsigned bytes before the first `0`, in read order.
+-}
 sentinelInOrder : Bytes -> Maybe (List Int)
 sentinelInOrder bytes =
     D.decode
@@ -137,6 +150,8 @@ sentinelInOrder bytes =
         bytes
 
 
+{-| Decodes the unsigned bytes before the first `0`, last one first.
+-}
 sentinelReversed : Bytes -> Maybe (List Int)
 sentinelReversed bytes =
     D.decode

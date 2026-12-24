@@ -12,9 +12,9 @@ through generic dispatch.
 A few terms. With lambda-set specialization (LSS) on, each arrow in a
 monomorphized type carries a `Mono.LambdaSetAnno`, and `LSet ms` lists the
 _member ids_ of the function values that can reach it. The solver engine
-gives a let-bound function that is not tail-recursive one _instance_ per
-distinct type it is used at: a separate binding named `f`, `f$1`, `f$2` and so
-on. A tail-recursive one is translated only once. When the binding's
+gives a let-bound function one _instance_ per distinct type it is used at,
+where uses that differ only in the functions they pass to it count as one type:
+a separate binding named `f`, `f$1`, `f$2` and so on. When the binding's
 right-hand side is a lambda, the instance's closure holds its member id in
 `lssMember`; when it is a partial application of a global, the member is a
 PAP member that `lssMemberOrigins` records as `OriginPap`. A _registry row_ is

@@ -1,8 +1,12 @@
 module WebGLTextureLoadTest exposing (main)
 
-{-| `WebGL.Texture.load` and `loadWith` fail with `LoadError` natively and on the JVM, and the program
-goes on (the two loads run in sequence in one task) (plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md, test 2; decision D2): there is no image
-decoder or GPU, and the kernel does no IO, so the file names need not exist.
+{-| `WebGL.Texture.load` and `loadWith` fail with `LoadError` natively and on the JVM, and the
+program goes on.
+
+These hosts have no image decoder, and the kernel fails the task without reading anything, so the
+files named here need not exist. The two loads are parts of one task, and the message that carries
+both results is what logs `after`.
+
 -}
 
 -- SKIP-JS: the package's Texture.js creates an Image, which is undefined under node, so the task throws a ReferenceError instead of failing
@@ -15,17 +19,22 @@ import Task
 import WebGL.Texture as Texture exposing (Texture)
 
 
+{-| The one message of the program, with the results of `load` and `loadWith`, in that order.
+-}
 type Msg
     = Loaded ( Result Texture.Error Texture, Result Texture.Error Texture )
 
 
-{-| The task's outcome as a result, so a failed load does not stop the sequence.
+{-| Turns a task into one that succeeds with its outcome, so a failed load
+does not stop the sequence.
 -}
 attempt : Task.Task Texture.Error Texture -> Task.Task Never (Result Texture.Error Texture)
 attempt task =
     Task.map Ok task |> Task.onError (Err >> Task.succeed)
 
 
+{-| Returns a result as text for the log, with the texture itself left out.
+-}
 describe : Result Texture.Error Texture -> String
 describe result =
     case result of

@@ -1,12 +1,15 @@
 module HashedParityTest exposing (main)
 
-{-| `Hash.hashed` follows `==` on JavaScript as it does natively, and its walk stops at the native
-bounds (src/Eco/Kernel/FNV.js; runtime/src/allocator/ValueHash.cpp).
+{-| Checks that the hash follows `==` and stops at the same limits on every host. The JavaScript
+kernel has a hash of its own, so it could differ from the native one in either without an error.
 
-  - Bytes: `==` and the hash read the bytes, through a window's own offset (`Bytes.Decode.bytes`).
-  - A list's elements count one level and one item each, so element 20 counts (the JavaScript walk
-    used to stop 16 cons cells down) and element 300 does not (256 items in all). A `Dict` and a
-    `SeqDict` stop after 256 entries too. Each line compares the hashes of two unequal values.
+  - The `bytes` lines log `==` on two Bytes and `==` on their `Hashed`, which must agree. In
+    `bytesWindow` one of them is a part of a larger buffer that does not start at its first byte.
+  - The other lines compare the hashes of two unequal values. A hash reads at most 256 list
+    elements or Dict or SeqDict entries, so a difference near element 20 changes it and one near
+    element 300 does not. Element 20 is also past the 16 levels of nesting at which a hash stops:
+    a hash that counted each list cell as a level would miss it. In `hashedInListSameHash` the
+    elements are `Hashed`.
 
 -}
 
@@ -37,19 +40,21 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
-{-| `==` on the two values, and `==` on their `Hashed`.
+{-| Returns the result of `==` on the two values, and of `==` on their `Hashed`.
 -}
 both : a -> a -> List Bool
 both a b =
     [ a == b, hashed a == hashed b ]
 
 
+{-| Returns Bytes with the given values.
+-}
 bytesOf : List Int -> Bytes
 bytesOf xs =
     Encode.encode (Encode.sequence (List.map Encode.unsignedInt8 xs))
 
 
-{-| The last `n` bytes of `bytes`, as a window on its buffer.
+{-| Returns the `n` bytes that follow the first `skip` of `bytes`, read with `Bytes.Decode.bytes`.
 -}
 dropBytes : Int -> Int -> Bytes -> Bytes
 dropBytes skip n bytes =
@@ -57,7 +62,7 @@ dropBytes skip n bytes =
         |> Maybe.withDefault bytes
 
 
-{-| `List.range 0 399` with element `i` replaced by -1.
+{-| Returns `List.range 0 399` with element `i` replaced by -1.
 -}
 changedAt : Int -> List Int
 changedAt i =
@@ -72,11 +77,15 @@ changedAt i =
         (List.range 0 399)
 
 
+{-| Returns whether the two values, which need not be equal, have the same hash.
+-}
 sameHash : a -> a -> Bool
 sameHash a b =
     TestHash.hash a == TestHash.hash b
 
 
+{-| Logs what the `CHECK` lines compare.
+-}
 report : () -> ()
 report () =
     let

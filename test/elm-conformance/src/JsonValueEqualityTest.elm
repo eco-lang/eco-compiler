@@ -1,11 +1,17 @@
 module JsonValueEqualityTest exposing (main)
 
-{-| `==` on `Json.Encode.Value`s gives JavaScript's answer whenever the two Values have the same shape (the
-same kinds, member names and lengths at every level), whichever of Json.Encode and the parser built them
-(plans/json-value-native-representation.md, Equality; HEAP_093). Natively `==` on Values is JSON's
-instance equality: numbers compare mathematically (`Encode.int 1 == Encode.float 1.0`, `0 == -0`), an
-object's members in any order. Where JavaScript's answer for Values of different shapes differs (a
-one-sided comparison), the native answer is in test/eco-divergence/src/JsonValueEqualityDivergenceTest.elm.
+{-| `==` on `Json.Encode.Value`s, for Values where JavaScript and eco give the same answer,
+whichever of `Json.Encode` and the parser built them.
+
+Natively two Values are equal when they are the same JSON: numbers compare mathematically
+(`Encode.int 1 == Encode.float 1.0`, `0 == -0`), and an object's members may be in any order. The
+risk is that a Value made by the encoder and one made by the parser are held differently and so
+compare as different. Many of the rows compare the one with the other, also inside a record, a list
+and a tuple, and some of the pairs are unequal.
+
+JavaScript compares objects from one side only, so it can answer differently for Values of different
+shapes (other kinds, member names or lengths). Such cases, and ones with NaN and an Int beyond
+2^53, are in test/eco-divergence/src/JsonValueEqualityDivergenceTest.elm.
 
 -}
 
@@ -38,11 +44,15 @@ import Json.Decode as D
 import Json.Encode as E
 
 
+{-| Returns the Value that `text` parses to, or a String Value saying that it did not parse.
+-}
 parse : String -> E.Value
 parse text =
     D.decodeString D.value text |> Result.withDefault (E.string "parse failed")
 
 
+{-| Returns `b` as text, as `logAll` takes Strings.
+-}
 yes : Bool -> String
 yes b =
     if b then
@@ -52,6 +62,8 @@ yes b =
         "False"
 
 
+{-| Logs the answer for each pair of Values.
+-}
 report : ()
 report =
     logAll

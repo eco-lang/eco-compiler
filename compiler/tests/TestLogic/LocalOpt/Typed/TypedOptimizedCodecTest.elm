@@ -13,11 +13,14 @@ distinct strings the rest of the encoding refers to by index (see
 to by id (see `Compiler.IR.Typed.TypeTable`), and then the graph itself.
 
 The fixture is the programs that `SourceIR.Suite.StandardTestSuites` hands to
-the check it is given. Each is compiled by `TestLogic.TestPipeline.runToTypedOpt`
-to a typed local graph, and its global graph is that local graph added to an
-empty global graph by `Builder.GraphAssembly.addTypedLocalGraph`. A program the
-pipeline rejects fails with the pipeline's message, and a graph that does not
-decode fails too.
+the check it is given, and those `SourceIR.MonoFailsCases.expectBeforeMonoSuite`
+hands to it, which monomorphization rejects: every stage this check looks at
+accepts them, and they hold what the standard catalogue cannot, such as
+polymorphic recursion over a non-regular type. Each is compiled by
+`TestLogic.TestPipeline.runToTypedOpt` to a typed local graph, and its global
+graph is that local graph added to an empty global graph by
+`Builder.GraphAssembly.addTypedLocalGraph`. A program the pipeline rejects
+fails with the pipeline's message, and a graph that does not decode fails too.
 
 For each program the test checks that:
 
@@ -41,11 +44,6 @@ Among what is not tested:
     compares encodings made in different runs;
   - a global graph built from more than one module;
   - that an encoding with the wrong format-version byte is rejected.
-
-It also runs over the programs of `SourceIR.MonoFailsCases`
-(`expectBeforeMonoSuite`), which monomorphization rejects: every stage this
-check looks at accepts them, and they hold what the standard catalogue cannot,
-such as polymorphic recursion over a non-regular type.
 
 -}
 
@@ -163,7 +161,8 @@ expectCodec srcModule =
 
 
 {-| The codec round-trip tests: `expectCodec` applied to the programs of
-`SourceIR.Suite.StandardTestSuites`.
+`SourceIR.Suite.StandardTestSuites.expectSuite` and of
+`SourceIR.MonoFailsCases.expectBeforeMonoSuite`.
 -}
 suite : Test
 suite =

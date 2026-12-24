@@ -13,19 +13,17 @@ works inside a `List.foldl` accumulator and when passed as a function value to
 
 ## eco
 
-Exercises the cons intrinsic (plans/kernel-opt-01-list-cons-construct-list.md):
-a saturated `x :: xs` lowers to `eco.construct.list` when
-`list.consIntrinsic` is set (compiler/src/Builder/Eco/Config.elm), and to
-an `Elm_Kernel_List_cons*` kernel call otherwise; behaviour must be identical
-either way. The CHECK-MLIR line holds in both modes, since list literals
-already emit `eco.construct.list`, so head-kind encoding is checked by
+Exercises the lowering of a saturated `x :: xs`: to `eco.construct.list` when the
+setting `list.consIntrinsic` is on (`Compiler.Config`), and to an
+`Elm_Kernel_List_cons*` kernel call otherwise. The printed results must be the same
+either way. The CHECK-MLIR line holds in both modes, since list literals also
+emit `eco.construct.list`, so the head kinds are checked by
 compiler/tests/Compiler/IR/Kernel/IntrinsicsListConsTest.elm rather than here.
 
-The shapes cover each head kind (boxed String, Int, Float, Char), the
-`foldl` accumulator loop that runtime/src/codegen/Passes/EcoListTemplate.cpp
-rewrites to scratch chunks, and `(::)` passed as a function value, which
-lambda-set specialization devirtualizes to a saturated kernel call that must
-then become the intrinsic too.
+The shapes cover each head kind (boxed String, Int, Float, Char), a cons in a
+`List.foldl` callback, and `(::)` passed as a function value. The last is meant to
+cover a cons whose call is made direct by specialization, which must then compile as
+a written-out `::` does.
 
 -}
 

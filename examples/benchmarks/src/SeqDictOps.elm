@@ -1,26 +1,21 @@
 module SeqDictOps exposing (benchChurn, benchEquality, benchIterate, benchSmall, benchUpdate)
 
-{-| Workloads for the parts of eco/system's `SeqDict` that `SeqDictKeys` does not reach: removal,
-in-place updates, iteration, many small dicts and equality. A `SeqDict` keeps its entries twice,
-in a hash trie for lookups and in an insertion-ordered array for iteration, so each workload says
-which of the two it stresses.
+{-| Times work on eco/system's `SeqDict` other than the inserts and lookups in one large dict that
+`SeqDictKeys` times: removal, updates of keys already present, iteration, many small dicts and
+equality.
 
-  - `benchChurn` (seqdict-churn): a sliding window of 1,024 live keys over `n` inserts, each
-    insert followed by the removal of the key that left the window and a lookup inside it. Trie
-    removal, and the order array's holes and its rebuilds once fewer than 80 % of its slots are
-    live. Checked by the hit count in closed form, and the final entries against the window's
-    keys in insertion order.
-  - `benchUpdate` (seqdict-update): `SeqDict.update` counts of `n` pseudo-random keys from a range
-    of `n / 16`, so most updates replace a value already present. Checked against counts kept in
-    an `Array Int` over a second copy of the sequence.
-  - `benchIterate` (seqdict-iterate): ten passes of `foldl`, `foldr`, `toList`, `keys`, `values`,
-    `map` and `filter` over one dict of `n` entries. The order array. Checked in closed form.
-  - `benchSmall` (seqdict-small): `n` dicts of 1 to 8 entries, each built with `fromList` and
-    probed with every key and one miss. Checked by a loop that counts the same without a
-    `SeqDict`.
-  - `benchEquality` (seqdict-equality): `==` and `unorderedEquals` on dicts of `n` entries built in
-    the same order, in reverse order and with one value changed, ten times. Checked by the known
-    answers.
+A `SeqDict` reaches its entries through two structures. A hash trie finds the entry of a key, and
+the order array holds the entries in insertion order. A removal leaves a hole in the order array,
+and a later removal compacts the array when fewer than half of its slots hold an entry.
+
+  - `benchChurn` (seqdict-churn): inserts and removals that keep a fixed number of the newest keys.
+    Both structures change at each step, and with enough steps the order array is compacted.
+  - `benchUpdate` (seqdict-update): `SeqDict.update` with few different keys.
+  - `benchIterate` (seqdict-iterate): folds, conversions to lists, `map` and `filter` over one dict.
+    The folds and the conversions read the order array; `map` and `filter` build a new dict.
+  - `benchSmall` (seqdict-small): many dicts of 1 to 8 entries, each built and then probed.
+  - `benchEquality` (seqdict-equality): `==`, which takes the insertion order into account, and
+    `unorderedEquals`, which does not.
 
 -}
 
@@ -32,11 +27,21 @@ import SeqDict exposing (SeqDict)
 -- CHURN
 
 
+{-| The number of keys `benchChurn` keeps in its dict once it has inserted that many.
+-}
 window : Int
 window =
     1024
 
 
+{-| Inserts the keys from 0 to `n - 1` in order, and returns whether the check passed. Each insert
+is followed by the removal of the key `window` places back, if there is one, and by a lookup of the
+key half a `window` back, which misses while there is none.
+
+The check compares the number of lookups that hit with the expected one, and the final entries, in
+order, with the last `window` keys inserted, or with all of them where `n` is smaller.
+
+-}
 benchChurn : Int -> Bool
 benchChurn n =
     let
@@ -77,12 +82,15 @@ benchChurn n =
 -- UPDATE
 
 
+{-| Returns the pseudo-random number that follows `seed`. For a `seed` from 1 to 2147483646 the
+result is in that range too.
+-}
 next : Int -> Int
 next seed =
     modBy 2147483647 (seed * 16807)
 
 
-{-| `n` pseudo-random values in `0 .. range - 1`, in the order they are drawn.
+{-| Returns `n` pseudo-random numbers from 0 to `range - 1`. The same arguments give the same list.
 -}
 draws : Int -> Int -> List Int
 draws n range =
@@ -101,6 +109,14 @@ draws n range =
     go n 1 []
 
 
+{-| Counts how often each of `n` pseudo-random keys occurs, with one `SeqDict.update` per key, and
+returns whether the check passed. There are at most `n // 16` different keys, or one where that is
+0, so for an `n` of 16 or more at least 15 updates out of 16 find their key present.
+
+The check compares each count and the number of keys with counts kept in an `Array`, and the sum of
+the counts with `n`.
+
+-}
 benchUpdate : Int -> Bool
 benchUpdate n =
     let
@@ -137,13 +153,19 @@ benchUpdate n =
 -- ITERATE
 
 
+{-| Goes ten times over a dict of `n` entries with each of `foldl`, `foldr`, `toList`, `keys`,
+`values`, `map` and `filter`, and returns whether the check passed. The check compares the length of
+the `toList` result, and sums of keys or values for the others, with closed forms. It does not look
+at the order.
+-}
 benchIterate : Int -> Bool
 benchIterate n =
     let
         d =
             SeqDict.fromList (List.map (\k -> ( k, 3 * k )) (List.range 0 (n - 1)))
 
-        -- 0 + 1 + ... + (n - 1), with the even factor halved first (see ListFold)
+        -- 0 + 1 + ... + (n - 1). The even factor is halved before multiplying: `//` gives a 32-bit
+        -- result in JavaScript.
         triangle =
             if modBy 2 n == 0 then
                 (n // 2) * (n - 1)
@@ -175,6 +197,10 @@ benchIterate n =
 -- SMALL
 
 
+{-| Builds `n` dicts of 1 to 8 entries with `fromList`, looks up every key of each and one key it
+does not hold, and returns whether the check passed. The check compares the number of hits and the
+sum of the values found with those that the sizes of the dicts give.
+-}
 benchSmall : Int -> Bool
 benchSmall n =
     let
@@ -216,10 +242,14 @@ benchSmall n =
 -- EQUALITY
 
 
+{-| Compares a dict of scattered keys, ten times over, with one built in the same order, one built
+in reverse order and one that differs in a single entry, and returns whether each answer was the
+expected one. The dicts have `n` entries, unless `n` is a multiple of 7919, where the keys repeat.
+-}
 benchEquality : Int -> Bool
 benchEquality n =
     let
-        -- a permutation of 0 .. n-1 unless n is a multiple of 7919 (see SeqDictKeys)
+        -- 7919 is prime, so these are the numbers 0 .. n-1, each once, unless n is a multiple of it.
         keys =
             List.map (\i -> modBy n (i * 7919 + 13)) (List.range 0 (n - 1))
 
@@ -235,7 +265,8 @@ benchEquality n =
         reversed =
             SeqDict.fromList (List.reverse pairs)
 
-        -- key 0 is always present, with value 0; inserting it again keeps its place
+        -- Key 0 has the value 0 in `same`, or is absent when n is a multiple of 7919. Either way the
+        -- insert makes a difference.
         changed =
             SeqDict.insert 0 -1 same
 

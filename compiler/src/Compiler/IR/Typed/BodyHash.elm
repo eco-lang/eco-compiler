@@ -3,85 +3,58 @@ module Compiler.IR.Typed.BodyHash exposing
     , Aliases, noAliases, Program, Definition, hashDefinition
     )
 
-{-| The normalised body hash of every definition the monomorphizer reads
-(`names.monoKeys`, NAME\_002): part K1 of the monomorphization keys
-experiment.
+{-| To know whether a definition is the same as in an earlier build,
+monomorphization needs a name for its content that does not contain any number
+handed out during the build. This module computes one: the _body hash_ of a
+definition, a hash of its node in the typed optimized graph.
 
-A definition's hash is a complete structural hash of its node in the graph
-after the pre-mono passes, the graph monomorphization consumes. Complete means
-every field that translation can read is folded in, at any size and depth: the
-hash is `Compiler.Core.StableHash`'s two-lane `Wide` form, folded node by node,
-never `Hash.hashed` or `FNV.hash`, which stop after 256 items and differ between
-hosts. Portable means it uses only that hash, so the JavaScript and native
-compilers agree.
+Type variables, lambdas and arrows carry ids that are counted across the whole
+program, or, for a solver root, across a module, so adding a definition can
+change the ids in another. The hash is _normalised_: each such id is written as
+its ordinal, its place in the order in which the walk over the node first meets
+the ids of that kind. Type variables, source lambdas, arrow ids and solver roots
+are four kinds, numbered separately. Two nodes that differ only in how these ids
+are numbered therefore have the same hash, while the hash still depends on which
+places in a node share an id. That an id is also used in another definition does
+not show in it.
 
-Normalised means no run-wide number reaches it. Inside one definition:
+A global is written by its name. A local variable is written by its name too, so
+renaming one changes the hash.
 
-  - every type-variable id (`MVarId`, in `TVar`, a record's extension and an
-    alias's arguments) is written as the ordinal of its first occurrence;
-  - every source-lambda id (`SrcLambdaId`) likewise, in its own numbering;
-  - every arrow id (`ArrowId`, and a `SolverRoot` index) likewise, each in its
-    own numbering;
-  - a global is written by its canonical name, never by an index.
+These parts of a node are left out:
 
-So two definitions get one hash exactly when their nodes are equal up to a
-renaming of those ids that keeps which occurrences share an id. Ids shared with
-other definitions (the solver roots of one module, retained by inliner copies)
-are renamed per definition: the hash says whether this body can be translated
-the same, given the same facts about the ids, which the read set of a future
-cache has to cover; it does not say that those facts are equal.
+  - source positions, so moving a definition within its file does not change its
+    hash;
+  - the dependency sets of definitions and recursive groups, and the solver
+    variables of the type checker other than the roots in arrows, neither of
+    which a graph read from a cache file has in full;
+  - the home and the optional name of a `VarDebug`.
 
-Fresh local names are not normalised here: with `names.monoKeys` on, the
-pre-mono passes number their `_eta<n>`, `_kv<n>` and `_pi<n>` binders per
-definition (`Compiler.PreMono.EtaExpand.runWith` and friends), so they are
-already local.
+Everything is hashed with the `Wide` form of `Compiler.Core.StableHash`, which
+gives the same number for the same input on every host. Unlike `Hash.hashed`,
+the walk has no size limit.
 
-Source positions are left out: no region, and no `Located` position of a
-parameter or field name, reaches the hash. A position never reaches what
-monomorphization and code generation emit for the native and JVM back ends:
-the regions the monomorphized nodes carry (`MonoVarGlobal`, `MonoCall`, kernel
-call sites and the rest) are only passed along, `Debug.todo` and `Debug.log`
-take only their message (`Compiler.GenerateMlir.Expr`), Elm has no run-time
-match failure, every MLIR op has an unknown location, and the passes that
-compare expressions (`Compiler.MonoOpt.Cse`, `CafHoist`, `CafDedupe`) zero the
-regions first. Positions reach only compile-time error messages, the
-inliner's report and the JavaScript back end, whose output is not cached. So a
-body moved by an edit above it in its module keeps its hash (step N7 of
-plans/incremental-front-end-01-stable-names.md); the test
-`Compiler.GenerateMlir.PositionFreeMlirTest` fails if a position ever reaches
-MLIR. The `tvar` solver points of `Meta` and `TailDef` are left out too: they
-are points of the home module's type-checker store, absent from a decoded
-graph, and monomorphization does not read them. So is the dependency set of a
-definition or a cycle: a module read from its cache file has none
-(`TOpt.nodeDecoderS`), and monomorphization does not read it either. The same
-holds of the home and the optional name of a `VarDebug`.
+A type alias is written as the hash of its _head_ (its home, name and arguments,
+and which form its `Can.AliasType` has) and the hash of its _expansion_, the
+type it stands for. One alias can occur in many types, so the hash of an
+expansion is kept in a memo under the hash of the head. That is done only for an
+expansion without type variables and without arrow identities, because the
+ordinals in any other depend on what the walk met before it.
 
-On request (`hashNodes True`, for the dump only) the same walk also folds every
-position it passes into a separate _position hash_, a diagnostic that tells an
-edit that only moved a body from one that left it where it was.
-
-An alias is hashed as the hash of its head (home, name and arguments) and the
-hash of its expansion. The expansion is a function of the head in one run, as
-long as it carries no arrow identity and no type variable: such an expansion's
-hash is memoized by its head's hash across the whole graph (the large record
-aliases recur in the type of nearly every node). An expansion can hold a type
-variable that its arguments do not, one the type checker left open, so having
-met no new variable in it is not enough: another definition may meet its first
-there.
-
-A `Cycle` is hashed as a whole. A `Link` is hashed as its target's name and
-the hash of its target's node, following links, so a link changes when its
-target does; a link chain longer than 8, or one that ends at no node, is
-written as such and counted as a fallback.
+A `Link`, a node that only leads to another global, is hashed by `hashNodes` and
+`hashDefinition` together with the node it leads to. Both follow a limited
+number of links in a row, and write a marker in place of the node where they do
+not reach one.
 
 @docs Result, hashNodes, hashNode, hashType, globalName
 
 
-# With the annotations a translation reads
+# With the annotations
 
-A body's own hash leaves two things out that a translation of the body reads:
-which ids the body shares with the annotations of the globals it names, and the
-super class of its type variables. `hashDefinition` has both.
+The body hash alone leaves out the annotations of the globals the body names,
+and with them which ids the body shares with those annotations. It also leaves
+out the super class of a type variable, such as `number`. `hashDefinition`
+covers them.
 
 @docs Aliases, noAliases, Program, Definition, hashDefinition
 
@@ -106,9 +79,13 @@ import Dict exposing (Dict)
 import Kv exposing (Kv)
 
 
-{-| The body hashes, by `globalName`; the position hashes of the nodes that are
-not links, when asked for (empty otherwise); and how many links could not be
-followed to a node (expected 0).
+{-| The hashes of the nodes of a graph, by `globalName`.
+
+`hashes` has the body hash of every node. `positions` has the position hashes,
+which cover only the source positions met in a node: it is empty unless they
+were asked for, and has no entry for a link. `fallbacks` counts the links that
+were not followed to a node.
+
 -}
 type alias Result =
     { hashes : Dict String ( Int, Int )
@@ -117,16 +94,22 @@ type alias Result =
     }
 
 
-{-| A global's name as the keys write it: `<author>/<project>/<Module>.<name>`.
+{-| Returns the name of a global as text: `<author>/<project>/<Module>.<name>`.
 -}
 globalName : TOpt.Global -> String
 globalName (TOpt.Global (ModuleName.Canonical ( author, project ) moduleName) name) =
     author ++ "/" ++ project ++ "/" ++ moduleName ++ "." ++ name
 
 
-{-| Returns the body hash of every node of the graph, and with `withPositions`
-the position hash of every node that is not a link (computed by the same walk;
-the dump's diagnostic column).
+{-| Returns the body hash of every node of the graph.
+
+With `withPositions` it also returns a hash of the source positions in each node
+that is not a link. When a definition was only moved, its body hash stays the
+same and its position hash normally changes.
+
+The hash of a link covers the names of the globals it leads through and, if it
+reaches a node that is not a link, the body hash of that node.
+
 -}
 hashNodes : Bool -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> Result
 hashNodes withPositions nodes =
@@ -201,16 +184,20 @@ hashNodes withPositions nodes =
 -- ====== THE WALK ======
 
 
-{-| The hash so far and the per-definition id numberings.
+{-| The state of the walk: the hash so far, and the numberings, notes and memo
+that go with it.
 -}
 type Acc
     = Acc SH.Wide Ids
 
 
-{-| The numberings, the alias memo, and the position hash: `positions` says
-whether it is kept, `pos` is the hash of the positions passed so far. `classes`,
-when given, is written at each type variable's first occurrence. `refs` and
-`kernels` are the globals and kernels the expressions passed so far name.
+{-| What the walk carries beside the body hash.
+
+`positions` says whether source positions are hashed, and `pos` is their hash so
+far. `classes`, when given, looks up the super class to write where a type
+variable is first met. `aliases` is the memo. `refs` and `kernels` are the
+globals and kernels that the expressions walked so far refer to.
+
 -}
 type alias Ids =
     { positions : Bool
@@ -219,8 +206,8 @@ type alias Ids =
     , lambdas : Numbering
     , arrows : Numbering
     , roots : Numbering
-    , slots : Int -- how many arrows with an identity were passed
-    , varsMet : Int -- how many occurrences of type variables were passed
+    , slots : Int -- arrows with an identity met so far, repeats included
+    , varsMet : Int -- occurrences of type variables met so far
     , aliases : Aliases
     , classes : Maybe (TypeIds.MVarId -> Maybe Vars.SuperType)
     , refs : Dict String TOpt.Global
@@ -228,9 +215,13 @@ type alias Ids =
     }
 
 
-{-| What the definitions of one run share: the hashes of the alias expansions met
-so far, by the hash of the alias's head, and those of the strings and the module
-names, which are most of what a body is made of.
+{-| A memo that can be passed from one definition to the next within a run:
+hashes of alias expansions by the hash of the alias's head, and hashes of
+strings and of module names.
+
+It must not outlive the run, because an alias's head says what the alias expands
+to only while the alias's declaration stays the same.
+
 -}
 type alias Aliases =
     { expansions : Dict ( Int, Int ) ( Int, Int )
@@ -239,22 +230,24 @@ type alias Aliases =
     }
 
 
-{-| Nothing met yet.
+{-| The empty memo.
 -}
 noAliases : Aliases
 noAliases =
     { expansions = Dict.empty, strings = Kv.empty, homes = Kv.empty }
 
 
-{-| No id numbered yet.
+{-| Returns the state for the start of a walk, with no id numbered and nothing
+noted. The arguments are whether to hash source positions, the lookup of super
+classes if they are to be written, and the memo to start from.
 -}
 freshIds : Bool -> Maybe (TypeIds.MVarId -> Maybe Vars.SuperType) -> Aliases -> Ids
 freshIds withPositions classes aliases =
     { positions = withPositions, pos = SH.initW, mvars = emptyNumbering, lambdas = emptyNumbering, arrows = emptyNumbering, roots = emptyNumbering, slots = 0, varsMet = 0, aliases = aliases, classes = classes, refs = Dict.empty, kernels = Dict.empty }
 
 
-{-| One numbering: the ordinals given so far, and the next one (kept apart
-because `Dict.size` walks the whole dictionary).
+{-| The ordinals given to the ids of one kind. `next` is the ordinal of the next
+new id, kept because `Dict.size` walks the whole dictionary.
 -}
 type alias Numbering =
     { map : Dict Int Int
@@ -262,22 +255,29 @@ type alias Numbering =
     }
 
 
+{-| A numbering in which no id has an ordinal yet.
+-}
 emptyNumbering : Numbering
 emptyNumbering =
     { map = Dict.empty, next = 0 }
 
 
+{-| Folds a number in [0, 2^52) into the hash.
+-}
 word : Int -> Acc -> Acc
 word n (Acc h ids) =
     Acc (SH.wordW n h) ids
 
 
+{-| Folds any `Int` into the hash.
+-}
 int : Int -> Acc -> Acc
 int n (Acc h ids) =
     Acc (SH.intW n h) ids
 
 
-{-| A string is written as its own finished hash, computed once per run.
+{-| Folds a string into the hash as its own finished hash, which is taken from
+the memo or added to it.
 -}
 str : String -> Acc -> Acc
 str s (Acc h ids) =
@@ -298,6 +298,8 @@ str s (Acc h ids) =
             Acc (SH.pairW k h) { ids | aliases = { shared | strings = Kv.insert s k shared.strings } }
 
 
+{-| Folds a `Bool` into the hash, as 1 or 0.
+-}
 bool : Bool -> Acc -> Acc
 bool b =
     word
@@ -309,11 +311,16 @@ bool b =
         )
 
 
+{-| Folds the length of a list into the hash, then each element with `f`.
+-}
 list : (a -> Acc -> Acc) -> List a -> Acc -> Acc
 list f xs acc =
     List.foldl f (word (List.length xs) acc) xs
 
 
+{-| Folds a `Maybe` into the hash: 0 for `Nothing`, or 1 and then the value with
+`f`.
+-}
 maybe : (a -> Acc -> Acc) -> Maybe a -> Acc -> Acc
 maybe f m acc =
     case m of
@@ -324,8 +331,9 @@ maybe f m acc =
             f x (word 1 acc)
 
 
-{-| Writes the ordinal of `id` in one of the numberings, assigning the next one
-on its first occurrence.
+{-| Folds the ordinal of `id` in one of the numberings into the hash, giving it
+the next ordinal if it has none. `get` and `set` read and replace that
+numbering.
 -}
 ordinal : (Ids -> Numbering) -> (Numbering -> Ids -> Ids) -> Int -> Acc -> Acc
 ordinal get set id (Acc h ids) =
@@ -341,6 +349,9 @@ ordinal get set id (Acc h ids) =
             Acc (SH.wordW table.next h) (set { map = Dict.insert id table.next table.map, next = table.next + 1 } ids)
 
 
+{-| Folds the ordinal of a type variable into the hash. Where the variable is
+first met, its super class follows, if the walk has a lookup for those.
+-}
 mvar : TypeIds.MVarId -> Acc -> Acc
 mvar id (Acc h0 ids0) =
     let
@@ -377,11 +388,17 @@ mvar id (Acc h0 ids0) =
                     numbered
 
 
+{-| Folds the ordinal of a lambda's id into the hash, or 0 for a lambda without
+one.
+-}
 srcLambda : Maybe TypeIds.SrcLambdaId -> Acc -> Acc
 srcLambda m =
     maybe (\id -> ordinal .lambdas (\t ids -> { ids | lambdas = t }) (Id.toComparable id)) m
 
 
+{-| Folds the identity of an arrow into the hash: its kind and, unless it is
+`NoArrow`, its ordinal among the identities of that kind.
+-}
 arrowSlot : TypeIds.ArrowSlot -> Acc -> Acc
 arrowSlot slot acc =
     case slot of
@@ -395,23 +412,29 @@ arrowSlot slot acc =
             ordinal .arrows (\t ids -> { ids | arrows = t }) (Id.toComparable a) (word 2 (countSlot acc))
 
 
+{-| Returns what the walk carries beside the hash.
+-}
 accIds : Acc -> Ids
 accIds (Acc _ ids) =
     ids
 
 
+{-| Returns the hash so far.
+-}
 accHash : Acc -> SH.Wide
 accHash (Acc h _) =
     h
 
 
+{-| Counts one more arrow with an identity.
+-}
 countSlot : Acc -> Acc
 countSlot (Acc h ids) =
     Acc h { ids | slots = ids.slots + 1 }
 
 
-{-| A source position: left out of the body hash; folded into the position
-hash when it is kept.
+{-| Folds a source position into the position hash, if the walk keeps one. The
+body hash does not change.
 -}
 region : A.Region -> Acc -> Acc
 region (A.Region (A.Position r1 c1) (A.Position r2 c2)) ((Acc h ids) as acc) =
@@ -422,11 +445,16 @@ region (A.Region (A.Position r1 c1) (A.Position r2 c2)) ((Acc h ids) as acc) =
         acc
 
 
+{-| Folds a value into the hash with `f`, and its position as `region` does.
+-}
 located : (a -> Acc -> Acc) -> A.Located a -> Acc -> Acc
 located f (A.At r x) acc =
     f x (region r acc)
 
 
+{-| Folds a module's full name into the hash as its own finished hash, which is
+taken from the memo or added to it.
+-}
 canonical : ModuleName.Canonical -> Acc -> Acc
 canonical ((ModuleName.Canonical ( author, project ) moduleName) as home) (Acc h ids) =
     case Kv.get home ids.aliases.homes of
@@ -446,12 +474,15 @@ canonical ((ModuleName.Canonical ( author, project ) moduleName) as home) (Acc h
             Acc (SH.pairW k h) { ids | aliases = { shared | homes = Kv.insert home k shared.homes } }
 
 
+{-| Folds the home and the name of a global into the hash.
+-}
 global : TOpt.Global -> Acc -> Acc
 global (TOpt.Global home name) acc =
     acc |> canonical home |> str name
 
 
-{-| A global an expression refers to: written like any other, and noted.
+{-| Folds a global that an expression refers to into the hash, and notes it in
+`refs`.
 -}
 reference : TOpt.Global -> Acc -> Acc
 reference g acc =
@@ -460,28 +491,31 @@ reference g acc =
             Acc h { ids | refs = Dict.insert (globalName g) g ids.refs }
 
 
-{-| Notes a kernel an expression refers to; its name is written by the caller.
+{-| Notes a kernel that an expression refers to. The hash does not change: the
+caller folds the name in.
 -}
 kernel : ( String, String, String ) -> Acc -> Acc
 kernel k (Acc h ids) =
     Acc h { ids | kernels = Dict.insert k () ids.kernels }
 
 
+{-| Folds a zero-based index into the hash.
+-}
 index : Index.ZeroBased -> Acc -> Acc
 index i =
     int (Index.toMachine i)
 
 
-{-| Returns the body hash of one node, a `Link` written as its target's name
-only (`hashNodes` adds the target's hash).
+{-| Returns the body hash of one node. A `Link` is not followed: its hash covers
+only the full name of its target.
 -}
 hashNode : TOpt.Node TypeIds.MVarId -> ( Int, Int )
 hashNode node =
     Tuple.first (Tuple.first (hashNodeWith False noAliases node))
 
 
-{-| Returns the hash of a type alone, its type variables and arrows by the
-order of their first occurrence in it.
+{-| Returns the hash of a type alone, with the ids in it numbered in the order
+in which they first occur in the type.
 -}
 hashType : Can.Type TypeIds.MVarId -> ( Int, Int )
 hashType t =
@@ -490,8 +524,9 @@ hashType t =
             SH.finishW h
 
 
-{-| Returns the body hash and the position hash (that of no position unless
-`withPositions`) of one node, and the alias memo grown by it.
+{-| Returns the body hash and the position hash of one node, and the memo with
+what the node added to it. Without `withPositions` the position hash is that of
+a node without positions.
 -}
 hashNodeWith : Bool -> Aliases -> TOpt.Node TypeIds.MVarId -> ( ( ( Int, Int ), ( Int, Int ) ), Aliases )
 hashNodeWith withPositions aliases node =
@@ -509,8 +544,8 @@ hashNodeWith withPositions aliases node =
 -- ====== A DEFINITION WITH ITS ANNOTATIONS ======
 
 
-{-| What `hashDefinition` looks up: a global's node, its annotation, and the
-super class the type checker gave a type variable.
+{-| The lookups `hashDefinition` needs: the node of a global, its annotation,
+and the super class of a type variable.
 -}
 type alias Program =
     { node : TOpt.Global -> Maybe (TOpt.Node TypeIds.MVarId)
@@ -519,19 +554,25 @@ type alias Program =
     }
 
 
-{-| A definition as a translation reads it.
+{-| A definition hashed together with the annotations of the globals it refers
+to.
 
-`hash` covers its node, links followed; its annotation, or those of every
-member when it is a recursive group; the annotation of every global its body
-refers to, in the order of their names; and the super class of every type
-variable in them. All share one numbering of ids, so the hash also says which
-ids the body and the annotations share.
+`hash` covers the definition's node, with links followed; its annotation; if the
+node is a recursive group, the annotations of the group's members; the
+annotations of the globals in `refs`; and the super classes of the type
+variables met. All of these share one numbering of ids, so the hash also depends
+on which ids the body and the annotations have in common.
 
-`extras` holds, for each further global `hashDefinition` was given, the hash of
-its annotation in the same numbering. `refs` are the globals the body refers
-to and the definition itself, by name; `nodes` the names of the definition and
-of the nodes its links lead to; `kernels` the kernels the body refers to.
-`vars` and `lambdas` are the ids that occur in all of these.
+`extras` pairs the name of each further global `hashDefinition` was given with a
+hash of its annotation, whose ids continue the same numbering.
+
+`refs` holds, by name, the globals the body refers to and the definition itself.
+`nodes` holds the names of the definition and of the globals its links were
+followed to, the last one first. `kernels` holds the kernels the body refers to,
+each as prefix, home and name.
+
+`vars` and `lambdas` give the ordinals of the type variables and the source
+lambdas met in the body, the annotations and `extras`.
 
 -}
 type alias Definition =
@@ -545,9 +586,12 @@ type alias Definition =
     }
 
 
-{-| Returns the definition of `g` in a program, with the annotations of the
-globals `extras` hashed after it, and the alias memo grown by it. A global with
-no node gives the hash of its annotation alone.
+{-| Returns `g` as a `Definition`, with the annotations of the globals in
+`extras` hashed after it, and the memo with what the walk added to it.
+
+A global without a node still has a hash, which covers its name, its annotation
+if it has one, and the lack of a node.
+
 -}
 hashDefinition : Program -> List TOpt.Global -> TOpt.Global -> Aliases -> ( Definition, Aliases )
 hashDefinition program extras g aliases =
@@ -617,7 +661,7 @@ hashDefinition program extras g aliases =
     )
 
 
-{-| The name a let-style definition binds.
+{-| Returns the name a `Def` binds.
 -}
 defName : TOpt.Def TypeIds.MVarId -> String
 defName d =
@@ -629,6 +673,9 @@ defName d =
             n
 
 
+{-| Folds a node into the hash: a number for its constructor, then its parts,
+except dependency sets. A `Link` is folded in as its target's name.
+-}
 nodeW : TOpt.Node TypeIds.MVarId -> Acc -> Acc
 nodeW node acc =
     case node of
@@ -667,11 +714,18 @@ nodeW node acc =
             acc |> word 10 |> meta m
 
 
+{-| Folds the type of a node's meta into the hash. Its solver variable is left
+out.
+-}
 meta : TOpt.Meta TypeIds.MVarId -> Acc -> Acc
 meta m =
     tipe m.tipe
 
 
+{-| Folds an expression into the hash: a number for its constructor, then its
+parts, without those the module docstring lists as left out. The globals and
+kernels its variables refer to are noted.
+-}
 expr : TOpt.Expr TypeIds.MVarId -> Acc -> Acc
 expr e acc =
     case e of
@@ -766,6 +820,8 @@ expr e acc =
             acc |> word 30 |> str src |> list str (EverySet.toList attrs) |> list str (EverySet.toList uniforms) |> meta m
 
 
+{-| Folds a `Def` into the hash. The solver variable of a `TailDef` is left out.
+-}
 def : TOpt.Def TypeIds.MVarId -> Acc -> Acc
 def d acc =
     case d of
@@ -776,11 +832,17 @@ def d acc =
             acc |> word 2 |> region r |> str n |> list (\( pn, pt ) a -> a |> located str pn |> tipe pt) params |> expr body |> tipe t
 
 
+{-| Folds one binding of a destructuring pattern into the hash: its name, path
+and type.
+-}
 destructor : TOpt.Destructor TypeIds.MVarId -> Acc -> Acc
 destructor (TOpt.Destructor n path m) acc =
     acc |> str n |> pathW path |> meta m
 
 
+{-| Folds a destructuring path into the hash, from its last step back to the
+root.
+-}
 pathW : TOpt.Path -> Acc -> Acc
 pathW path acc =
     case path of
@@ -797,6 +859,8 @@ pathW path acc =
             acc |> word 4 |> str n
 
 
+{-| Folds the container kind of a destructuring step into the hash.
+-}
 hintW : TOpt.ContainerHint -> Acc -> Acc
 hintW hint acc =
     case hint of
@@ -813,6 +877,8 @@ hintW hint acc =
             acc |> word 4 |> str n
 
 
+{-| Folds the container kind of a decision tree's path step into the hash.
+-}
 dtHintW : DPath.ContainerHint -> Acc -> Acc
 dtHintW hint acc =
     case hint of
@@ -829,6 +895,8 @@ dtHintW hint acc =
             acc |> word 4 |> str n
 
 
+{-| Folds the path to a value that a decision tree tests into the hash.
+-}
 dtPath : DPath.Path -> Acc -> Acc
 dtPath path acc =
     case path of
@@ -842,6 +910,9 @@ dtPath path acc =
             word 3 acc
 
 
+{-| Folds into the hash which of the three kinds of union a constructor belongs
+to.
+-}
 ctorOpts : Can.CtorOpts -> Acc -> Acc
 ctorOpts opts =
     word
@@ -857,6 +928,8 @@ ctorOpts opts =
         )
 
 
+{-| Folds a test of a decision tree's `Chain` into the hash.
+-}
 testW : DTest.Test -> Acc -> Acc
 testW test acc =
     case test of
@@ -882,6 +955,8 @@ testW test acc =
             acc |> word 7 |> bool b
 
 
+{-| Folds a test of a decision tree's `FanOut` into the hash.
+-}
 fanTestW : DTest.FanTest -> Acc -> Acc
 fanTestW test acc =
     case test of
@@ -898,11 +973,16 @@ fanTestW test acc =
             acc |> word 4 |> str s
 
 
+{-| Folds a non-empty list into the hash as `list` does.
+-}
 nonempty : (a -> Acc -> Acc) -> NE.Nonempty a -> Acc -> Acc
 nonempty f (NE.Nonempty x xs) =
     list f (x :: xs)
 
 
+{-| Folds the decision tree of a `case` into the hash, with the branches inlined
+in its leaves.
+-}
 deciderW : TOpt.Decider (TOpt.Choice TypeIds.MVarId) -> Acc -> Acc
 deciderW decider acc =
     case decider of
@@ -921,6 +1001,11 @@ deciderW decider acc =
             acc |> word 4 |> dtPath p |> nonempty (\( t, d ) a -> a |> fanTestW t |> deciderW d) edges |> deciderW fallback
 
 
+{-| Folds a type into the hash. An alias is folded in as the hash of its head
+and the hash of its expansion. The hash of the expansion comes from the memo if
+it is there, and is added to the memo if the expansion met no type variable and
+no arrow with an identity.
+-}
 tipe : Can.Type TypeIds.MVarId -> Acc -> Acc
 tipe t acc =
     case t of
@@ -990,6 +1075,9 @@ tipe t acc =
                                 )
 
 
+{-| Adds the hash of an alias's expansion to the memo, under the hash of its
+head.
+-}
 withExpansion : ( Int, Int ) -> ( Int, Int ) -> Ids -> Ids
 withExpansion head innerHash ids =
     let

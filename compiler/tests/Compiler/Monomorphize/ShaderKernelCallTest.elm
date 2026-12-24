@@ -1,29 +1,24 @@
 module Compiler.Monomorphize.ShaderKernelCallTest exposing (suite)
 
-{-| Tests that a GLSL shader monomorphizes to a call of the kernel
-`Elm.Kernel.WebGL.shader` (plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md,
-W1), under each monomorphization engine: the solver engine (the default), the
-substitution engine, and `EngineDiff`, which runs both and fails unless they
-agree.
+{-| Tests that a GLSL shader becomes a call of the kernel `Elm.Kernel.WebGL.shader`
+when it is monomorphized. The monomorphized graph has no form for a shader, so an
+engine that did not make this call would reject the program or lose the shader.
 
-The program is the source text of a module named `Test`, parsed as an
-application module, with the default imports of modules that
-`Compiler.Elm.Interface.Basic.testIfaces` lacks dropped. `withShader`,
-annotated `Int -> Fn` with `Fn` an alias of `Int -> Int` and written with one
-parameter, is a `let` around a local function whose body binds a shader and
-passes it to `keep`, so the shader is reached and η-expansion mints it. The
-shader's text spans several lines and has one attribute (`position`) and two
-uniforms (`scale`, `offset`).
+The program is parsed from source text as an application module, and the default
+imports of modules that the mock interfaces lack are dropped. Its shader is bound
+inside a local function of `withShader` and passed to `keep`. `withShader` is written
+with one parameter, though its type `Int -> Fn` has two arrows once the alias `Fn` is
+expanded. That is on purpose: `Compiler.PreMono.EtaExpand` then adds the missing
+parameter, and the walk that gives ids to the rebuilt definition meets the shader. The
+shader's text spans several lines and has one attribute (`position`) and two uniforms (`scale`,
+`offset`).
 
-Each engine's test passes when the graph holds exactly one call whose callee
-is `MonoVarKernel "Elm" "WebGL" "shader"`, of three arguments: the shader's
-source with its newlines restored (`Shader.unescape`), the attribute names and
-the uniform names, as `String` literals in name order; and the kernel's type
-has three parameters (MONO\_037: it has no alias).
-
-Before W1 the solver engine rejected the program with
-`MONOMORPHIZATION ERROR ... unsupported: shader`, and the substitution engine
-replaced the shader by a unit.
+Each test checks that the graph holds exactly one call of the kernel, with three
+arguments: the shader's source with its newlines restored, the attribute
+names, and the uniform names in alphabetical order. It also checks that the
+kernel's type has three parameters. The tests run the solver engine, the
+substitution engine, and `EngineDiff`, which runs both and fails when
+`Compiler.Monomorphize.Diff` finds a difference.
 
 -}
 
@@ -97,7 +92,7 @@ expectShaderCall engine =
             Expect.fail "fixture failed to parse"
 
 
-{-| Every call of `Elm.Kernel.WebGL.shader` in the graph's nodes.
+{-| Returns every call of `Elm.Kernel.WebGL.shader` in the graph's nodes.
 -}
 shaderCalls : Mono.MonoGraph -> List ShaderCall
 shaderCalls (Mono.MonoGraph data) =
@@ -107,7 +102,9 @@ shaderCalls (Mono.MonoGraph data) =
         |> List.concatMap (Traverse.foldExpr collect [])
 
 
-{-| Adds `expr` to `acc` when it is a shader call.
+{-| Adds `expr` to `acc` when it is a shader call. A call without exactly three
+arguments is added with no source or names, and with its number of arguments as
+`kernelParams`.
 -}
 collect : Mono.MonoExpr -> List ShaderCall -> List ShaderCall
 collect expr acc =
@@ -129,7 +126,7 @@ collect expr acc =
             acc
 
 
-{-| The text of a `String` literal.
+{-| Returns the text of a `String` literal, or `Nothing` for another expression.
 -}
 literalString : Mono.MonoExpr -> Maybe String
 literalString expr =
@@ -141,7 +138,8 @@ literalString expr =
             Nothing
 
 
-{-| The texts of a list of `String` literals.
+{-| Returns the texts of a list of `String` literals, or `Nothing` for another
+expression.
 -}
 stringList : Mono.MonoExpr -> Maybe (List String)
 stringList expr =
@@ -153,7 +151,7 @@ stringList expr =
             Nothing
 
 
-{-| The expressions a node holds.
+{-| Returns the expression a node holds, as a list, or an empty list when it has none.
 -}
 nodeExprs : Mono.MonoNode -> List Mono.MonoExpr
 nodeExprs node =
@@ -174,7 +172,7 @@ nodeExprs node =
             []
 
 
-{-| Whether an import names one of the mock interfaces.
+{-| Tells whether an import names one of the mock interfaces.
 -}
 isMockImport : Src.Import -> Bool
 isMockImport (Src.Import ( _, A.At _ name ) _ _) =

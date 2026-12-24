@@ -3,24 +3,24 @@ module Compiler.IR.Typed.FreeLocals exposing
     , lambdaTable, lambdaHolders
     )
 
-{-| Free local names of typed optimized (`TOpt`) expressions, and the table of
-every source lambda's free locals that monomorphization reads when it names a
-lambda.
+{-| A lambda in the typed optimized tree (`Compiler.IR.Typed.Optimized`) can
+carry an id, its _source lambda id_, which says neither what the lambda takes
+from its surroundings nor where it is in the program. This module works out
+both, in tables keyed by that id.
 
-`TOpt` has no free-variable function, so this module has its own: a walk that
-tracks bound names, where the binders are lambda parameters, `let` definition
-names, a `TailDef`'s label and arguments, and `Destruct` names, and the uses are
-local variables, a path's root, a `TailCall`'s label and a `Case`'s root.
+What a lambda takes from its surroundings is its _free locals_, the local names
+it uses that are bound outside it. `freeLocals` gives those of any one
+expression, by a walk that keeps track of the names in scope. The binders are
+lambda parameters, the names of `let` definitions, the parameters of a `TailDef`
+and the names `Destruct` binds. The uses are local variables, the variable a
+destructuring starts from, the label of a `TailCall` and the variable a `Case`
+inspects. `lambdaTable` holds the free locals of each lambda that has an id.
 
-`lambdaTable` maps each source lambda's id to the sorted names its body uses
-without binding them. The solver engine keys a lambda's member by the lambda
-sets of those names (`Compiler.Monomorphize.Solver.Engine.captureSigFor`,
-plans/lss-capture-qualified-members.md), and it needs them at mint sites that
-hold only the lambda's id, so they are computed once per run, here.
-
-`lambdaHolders` names each source lambda by its holder, the named `let`
-definitions around it and its position among their lambdas, for the stable
-emitted names of NAME\_001 (`Compiler.Monomorphize.Solver.MemberNames`).
+Where a lambda is, is given by a name made from the definitions around it and its
+position among their lambdas. The ids are handed out by one counter for the whole
+program, so an edit in one place can change them elsewhere, while the name depends
+only on the top-level definition, as the graph holds it, that contains the lambda.
+`lambdaHolders` holds these names.
 
 @docs freeLocals, children
 @docs lambdaTable, lambdaHolders
@@ -46,10 +46,10 @@ import Maybe.Extra as Maybe
 
 
 {-| Returns, for every `Function` and `TrackedFunction` with a source-lambda id
-in the bodies of `nodes`, the id (as `Id.toComparable`) mapped to the names the
-lambda uses without binding them, in ascending order. Its own parameters are
-bound, so they never appear. Lambdas nested in other lambdas get entries too.
-Nodes without a body (constructors, enums, boxes, links, managers) add nothing.
+in the bodies of `nodes`, the id (as `Id.toComparable`) mapped to the lambda's
+free locals, as `freeLocals` gives them, in ascending order. Lambdas nested in
+other lambdas get entries too. Nodes without a body, such as constructors and
+ports, add nothing.
 -}
 lambdaTable : Dict.Dict comparable TOpt.Global (TOpt.Node TypeIds.MVarId) -> CoreDict.Dict Int (List Name)
 lambdaTable nodes =
@@ -76,7 +76,8 @@ tableNode node acc =
             acc
 
 
-{-| Returns `acc` with every lambda in `expr`, `expr` included, added.
+{-| Returns `acc` with the lambdas in `expr` that have an id, `expr` included,
+added.
 -}
 tableExpr : TOpt.Expr TypeIds.MVarId -> CoreDict.Dict Int (List Name) -> CoreDict.Dict Int (List Name)
 tableExpr expr acc =
@@ -98,37 +99,32 @@ tableExpr expr acc =
 
 {-| Returns, for every `Function` and `TrackedFunction` with a source-lambda id
 in the bodies of `nodes`, the id (as `Id.toComparable`) mapped to a name that
-says where the lambda is in the source:
-`<author>/<project>/<Module>.<holder>#<path>:<k>`.
+says where the lambda is: `<author>/<project>/<Module>.<holder>#<path>:<k>`.
 
 The holder is the global whose node contains the lambda; in a `Cycle`, it is the
 cycle's own definition (value or function) that contains it, named by the
 definition's name in the module of the cycle's key.
 
-The path is the names of the `let` definitions (values, functions and tail
-functions) whose bound expression or loop body encloses the lambda, outermost
-first, joined by `/`; empty for a lambda outside every named `let` definition,
-the holder's own top-level lambda included. A name the compiler generated
-(it starts with `_`, which no Elm name can, and ends with a counter: `_v3`,
-`_eta12`) is not part of a path, so a destructuring `let` adds no step. `k` is
-the lambda's position, from 0, among the lambdas with the same path in the
-holder's pre-order walk (`lambdaTable`'s: a lambda before the lambdas inside it,
-children in `children` order), so `let go x = ...` is `#go:0` and the first
-anonymous lambda inside `go`'s body `#go:1`.
+The path is the names of the `let` definitions whose bound expression or loop
+body encloses the lambda, outermost first, joined by `/`. It is empty for a
+lambda that no such definition encloses, the holder's own lambda included. A
+name that starts with `_` adds no step to the path. No name in Elm source does;
+`_v3`, which the compiler makes, is one that does.
 
-So a lambda's name does not change when the holder's code outside its innermost
-named definition changes, when a lambda is added to or removed from another
-named definition, when a lambda is added after it in its own, or when its own
-body is edited (step N9 of plans/incremental-front-end-01-stable-names.md). It
-changes when a lambda is added before it within its innermost named definition,
-or when that definition or an enclosing one is renamed.
+`k` is the lambda's position, from 0, among the holder's lambdas with an id and
+the same path, a lambda coming before those inside it and the parts of an
+expression in the order of `children`. So if a holder has one definition
+`let go x = ...`, inside no other `let` definition and a `Def`, its function is
+`#go:0`, and a lambda in its body that no inner definition encloses is `#go:1`
+or higher. A `TailDef` is not a lambda and takes no position.
 
-The name depends only on the holder's own body, never on the run-wide
-source-lambda id supply, and two lambdas never share a name: a global, and a
-definition in a module, has one node, and within a holder a path's positions
-are distinct (two definitions of one name in different branches share the
-path, and their lambdas share its count). Should an id occur twice, its first
-occurrence in global order wins.
+A lambda's name is thus unaffected by an edit of its own body, by a lambda added
+after it, or by one added on another path. A lambda added before it on the same
+path changes it, and so does renaming the holder or a definition on the path.
+
+Within a holder no two lambdas get the same name: two definitions of one name in
+different branches share a path, but their lambdas share its count too. If an id
+occurs twice, the name of its first occurrence is kept.
 
 -}
 lambdaHolders : Dict.Dict comparable TOpt.Global (TOpt.Node TypeIds.MVarId) -> CoreDict.Dict Int String
@@ -178,8 +174,8 @@ holdersOf prefix exprs acc =
     Tuple.second (List.foldl (holderExpr prefix "") ( CoreDict.empty, acc ) exprs)
 
 
-{-| Returns the count of lambdas met so far per path, and `acc` with every
-lambda in `expr`, `expr` included, named in pre-order, `path` being the path of
+{-| Returns the count of lambdas with an id met so far per path, and `acc` with
+those in `expr`, `expr` included, named in pre-order, `path` being the path of
 `expr`'s position.
 -}
 holderExpr : String -> String -> TOpt.Expr TypeIds.MVarId -> ( CoreDict.Dict String Int, CoreDict.Dict Int String ) -> ( CoreDict.Dict String Int, CoreDict.Dict Int String )
@@ -245,22 +241,27 @@ holderExpr prefix path expr ( counts, acc ) =
 -- ============================================================================
 
 
-{-| Returns the local names `expr` uses without binding them. References to
-globals, kernels, cycle values and constructors are not local and never
-appear.
+{-| Returns the local names that `expr` uses outside the scope of any binding of
+them in `expr`. References to globals, kernels, cycle values and constructors are
+not local and never appear.
+
+A `let` definition that is a `Def` does not bind its own name in what it
+defines, so the function of a `Def` that refers to itself has its own name among
+its free locals.
+
 -}
 freeLocals : TOpt.Expr TypeIds.MVarId -> CoreDict.Dict String ()
 freeLocals expr =
     freeGo CoreDict.empty expr CoreDict.empty
 
 
-{-| Returns `acc` with every local name used in `expr` and bound neither in
-`expr` nor in `bound` added.
+{-| Returns `acc` with the free locals of `expr` added, leaving out those in
+`bound`.
 
-A `let` definition's name is bound in the `let` body only, not in its own
-definition. A `TailDef`'s label is bound in its loop body and in the `let`
-body, its arguments only in the loop body. A `Case`'s root is a use; its label
-is neither a use nor a binder.
+A `Def`'s name is bound in the `let` body only, not in its own definition. A
+`TailDef`'s label is bound in its loop body and in the `let` body, its arguments
+only in the loop body. A `Case`'s root is a use; its label is neither a use nor
+a binder.
 
 -}
 freeGo : CoreDict.Dict String () -> TOpt.Expr TypeIds.MVarId -> CoreDict.Dict String () -> CoreDict.Dict String ()

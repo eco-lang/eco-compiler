@@ -1,10 +1,15 @@
 module Compiler.MonoOpt.Representation exposing (run)
 
-{-| The node rewrite of the representation passes
-(plans/constructor-representation-levels.md §13, R3): `EraseWrappers` and
-`NullableMaybe` decide first (`EraseWrappers.plan`, `NullableMaybe.choose`),
-and this module then rewrites the graph's nodes for both in one loop, with one
-expression traversal per node, instead of a full pass for each.
+{-| Applies two changes to how custom types are represented, erasure and nullable
+types, so that they share one walk over the expressions of a node instead of
+taking one each.
+
+_Erasure_ (`Compiler.MonoOpt.EraseWrappers`) replaces a type that only wraps
+another by the type inside. A _nullable_ type
+(`Compiler.MonoOpt.NullableMaybe`) stores the field of one constructor in place
+of an object, and stands for the other constructor with a constant word. Those
+two modules decide which types change and supply the rewrite of an expression;
+the decisions are made before `run` and passed to it.
 
 @docs run
 
@@ -16,11 +21,14 @@ import Compiler.MonoOpt.NullableMaybe as NullableMaybe
 import Set
 
 
-{-| Applies the erasure `plan` and, if given, the nullable `choice` to `graph`,
-and returns the graph with what each did. The nullable choice must have been
-made on the erased graph's types (`plan.ctorShapes`); its decision-tree rewrite
-runs in the erasure's traversal and looks each tested type up through
-`EraseWrappers.eraseType`.
+{-| Applies the erasure `plan` and, if there is one, the nullable `choice` to
+`graph`. Returns the new graph with the statistics of the erasure and, when there
+was a choice, those of the choice.
+
+The choice must have been made on the constructors as they are after the
+erasure (`plan.ctorShapes`). The chosen types are recorded in the graph's
+representation information, where code generation finds them.
+
 -}
 run : EraseWrappers.Plan -> Maybe NullableMaybe.Choice -> Mono.MonoGraph -> ( Mono.MonoGraph, EraseWrappers.EraseStats, Maybe NullableMaybe.NullStats )
 run plan choice graph =

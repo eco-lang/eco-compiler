@@ -1,20 +1,30 @@
 module Compiler.Monomorphize.Solver.LoopCheckTest exposing (suite)
 
-{-| The checks of the solver's work loop (`Compiler.Monomorphize.Solver.LoopCheck`,
-`test.loopCheck`; plans/incremental-front-end-05-skip-global-phase.md, R1 to R3 and S1).
+{-| Runs the solver's own checks of its work loop
+(`Compiler.Monomorphize.Solver.LoopCheck`, turned on by `test.loopCheck`) on the
+programs of the standard catalogue. Reusing a specialization (_spec_) from an
+earlier build is sound only if its translation does not depend on the specs
+translated before it, and a dependence of that kind would not show in the output
+of a build that translates everything.
 
-On every program of the standard catalogue:
+Each program is monomorphized twice under `Pipeline.productionConfig`, without
+the checks and with them. When both runs succeed, the test requires that:
 
-  - the specs marked from the roots along the logged demands are the live ones;
-  - every spec translated again on its own, from its filing key, gives what the
-    loop gave, and reads nothing of the program that its record does not name
-    (`Compiler.Monomorphize.Solver.ReadSet`; such a read stops the compiler);
-  - every table the steps after the loop read is the union of what each live
-    spec contributes, also after specs are taken out and put back;
-  - the checks change nothing: the spec symbols are those of a run without them.
+  - no count of a difference that the checks report is above 0. Among other
+    things, they compare the specs marked from the roots along the recorded
+    demands with the live ones, each spec translated again on its own from its
+    key with what the loop gave, and tables that later steps read with the
+    tables rebuilt from what each live spec contributes, also after a sample of
+    the specs is taken out and put back;
+  - at least one spec was translated again, and all of those were under the guard
+    that stops the compiler at a guarded read of the program that the spec's read
+    set (`Compiler.Monomorphize.Solver.ReadSet`) does not cover;
+  - the sorted spec symbols are the same in both runs.
 
-`test/scripts/check-loop.sh` asks the same of the E2E programs and the compiler,
-in several work orders.
+A program that both runs reject passes, and one that a single run rejects fails.
+
+`test/scripts/check-loop.sh` runs the same checks on the E2E programs, and on
+request on the compiler, in several work orders.
 
 -}
 
@@ -29,6 +39,8 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The catalogue under `expectNoDifference`.
+-}
 suite : Test
 suite =
     Test.describe "work-loop checks (test.loopCheck, plans/incremental-front-end-05 R1-R3)"
@@ -36,6 +48,10 @@ suite =
         ]
 
 
+{-| Returns the production configuration with `test.loopCheck` set to `mask`. A
+mask of 0 runs no check. The tests use 23, which is the demand edges (1), specs
+translated alone (2), contributions (4) and guarded reads (16).
+-}
 checked : Int -> Config.EcoConfig
 checked mask =
     let
@@ -50,13 +66,18 @@ checked mask =
     { d | test = { t | loopCheck = mask } }
 
 
-{-| The counts that are no differences.
+{-| The `lc` counts that do not report a fault, so that they may be above 0.
+`isDifference` recognises some others by their names.
 -}
 measures : List String
 measures =
     [ "lcAlone", "lcTraced", "lcEdgeSpecs", "lcEdgeLive", "lcEdges", "lcNeverScheduled", "lcEdgeDropped", "lcEdgeDiscarded", "lcMarkAll", "lcRemoved", "lcExprs", "lcFacts", "lcFactsDistinct", "lcFactChars" ]
 
 
+{-| Tells whether the count `key`, with the value `n`, reports a difference: it
+is a count of these checks, it is not 0, and it is not a measure. A count that
+starts with `lcTable` is a measure unless its name ends in `Bad`.
+-}
 isDifference : String -> Int -> Bool
 isDifference key n =
     String.startsWith "lc" key
@@ -66,6 +87,11 @@ isDifference key n =
         && (not (String.startsWith "lcTable" key) || String.endsWith "Bad" key)
 
 
+{-| Passes when `srcModule` gives no difference with the checks on and the same
+spec symbols as without them, or is rejected both times. `lcTraced`, the specs
+translated again under the read guard, must equal `lcAlone`, all those
+translated again.
+-}
 expectNoDifference : Src.Module -> Expectation
 expectNoDifference srcModule =
     case ( Pipeline.runToMonoWith (checked 0) srcModule, Pipeline.runToMonoWith (checked 23) srcModule ) of
@@ -83,7 +109,7 @@ expectNoDifference srcModule =
                 )
 
         ( Err _, Err _ ) ->
-            -- A program the pipeline rejects is rejected with the checks on.
+            -- Some programs may be rejected; the checks must not change that.
             Expect.pass
 
         ( Err e, Ok _ ) ->
@@ -93,11 +119,15 @@ expectNoDifference srcModule =
             Expect.fail ("failed with the checks: " ++ e)
 
 
+{-| Returns the counts of the run by name, those of the checks among them.
+-}
 census : Mono.MonoGraph -> Dict String Int
 census (Mono.MonoGraph g) =
     g.nameCensus
 
 
+{-| Returns the symbols of the specs in the graph's registry, sorted.
+-}
 symbols : Mono.MonoGraph -> List String
 symbols (Mono.MonoGraph g) =
     List.sort (Array.toList g.registry.symbols)

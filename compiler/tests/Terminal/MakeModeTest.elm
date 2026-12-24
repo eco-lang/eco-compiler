@@ -1,34 +1,39 @@
 module Terminal.MakeModeTest exposing (suite)
 
-{-| Tests the build modes of `eco make` (plans/dev-and-optimized-modes.md,
-phase 1): how `--debug` and `--optimize` resolve for each kind of output, which
-defaults each mode starts from, and which cache folder each mode uses.
+{-| Tests the build modes of `eco make` and `eco run`: how `--debug` and
+`--optimize` resolve for each kind of output, which defaults each mode starts
+from, which cache folder each mode uses, and which level `eco run` hands over.
 
-Without these tests, `--optimize --debug` could be refused again for native
-output or accepted for JavaScript, a dev build could share the optimized
-build's cache folder (so switching modes would recompile the project), or
-JavaScript output could start using dev mode's defaults.
+Without these tests, `--optimize --debug` could be refused for native output or
+accepted for JavaScript, a dev build could share the optimized build's cache
+folder (so switching modes would recompile the project), or JavaScript output
+could start using dev mode's defaults.
 
 There is no fixture: outputs are made with `Terminal.Make.parseOutput` from
-file names.
+file names, and `eco run`'s with the constructor `Run`.
 
 What the tests establish:
 
-  - Every row of the flag table, for native, `.mlir`, `.js` and `.html` output,
-    for `eco run`'s output `Run` (plans/eco-run-jit-09-cli.md), and for no
-    `--output`: the `DesiredMode`, whether the pair is refused, and
-    the `SettingsMode`.
+  - The `DesiredMode` of each of the four combinations of the two flags. Then for
+    each combination, with native, `.mlir`, `.js` and `.html` output, `eco run`'s
+    output `Run`, and no `--output`: whether it is refused, and the
+    `SettingsMode`.
   - Dev mode starts from `Config.devDefaults` and optimized mode from
     `Config.default`.
   - Jar output is always in optimized mode, and allows `--optimize --debug`.
-  - `runLevel`: an optimized-mode build at the default level hands eco-run the
-    code `-2` (`--optimize`) and a dev-mode or debug-mode build at its default
-    level the code `-1` (no level); both tier (user ruling U8,
-    plans/eco-run-tiering-10-switch-on.md). Every other level is handed over
-    itself. Without it `eco run --optimize` could go back to plain `-O2`, plain
-    `eco run` to untiered `-O0`, or an explicit `-O<n>` could start tiering.
+  - `runLevel`: an optimized-mode build at the default level hands eco-run, the
+    program that runs the MLIR, the code `-2` (`--optimize`), and a dev-mode or
+    debug-mode build at its default level the code `-1` (no level). With either,
+    eco-run by default _tiers_: it starts the program at `-O0` and compiles its
+    hot parts again at `-O2`. Other levels are handed over as they are, and
+    eco-run does not tier by itself at such a level. With the wrong number,
+    `eco run --optimize` could run at plain `-O2`, `eco run` at untiered `-O0`,
+    or an explicit level such as `-O1` could tier.
   - Optimized mode keeps the build dir; dev mode uses `dev` inside it, with and
-    without `--builddir`; `--builddir dev` is refused.
+    without `--builddir`. `--builddir` refuses `dev` and `jit-cache`, the folder
+    of eco-run's cache, but accepts `devx`.
+
+Among what is not tested: the output `/dev/null`.
 
 -}
 
@@ -51,7 +56,7 @@ outputs =
     ]
 
 
-{-| Whether an output of the named kind is native code or MLIR, or `eco run`'s
+{-| Tells whether an output of the named kind is native code or MLIR, or `eco run`'s
 `Run`, which builds as native code does.
 -}
 isNative : String -> Bool
@@ -59,7 +64,7 @@ isNative kind =
     kind == "native" || kind == "mlir" || kind == "run"
 
 
-{-| One row of the flag table: `--debug`, `--optimize`, and the mode they give.
+{-| The four combinations of `--debug` and `--optimize`, each with the mode it gives.
 -}
 flagRows : List ( Bool, Bool, Make.DesiredMode )
 flagRows =
@@ -176,7 +181,7 @@ suite =
         ]
 
 
-{-| The default native settings at another level.
+{-| Returns the default native settings with `level` as their `optLevel`.
 -}
 nativeAt : Int -> Config.NativeConfig
 nativeAt level =
@@ -188,6 +193,9 @@ nativeAt level =
     { native | optLevel = level }
 
 
+{-| Returns `"1"` for a flag that is given and `"0"` for one that is not, for test
+names.
+-}
 boolStr : Bool -> String
 boolStr b =
     if b then

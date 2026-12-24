@@ -1,12 +1,14 @@
 module LetValueSpecializedAtTwoTypesTest exposing (main)
 
-{-| A polymorphic function whose let-bound values are compared with `==` must build each value once,
-at the instantiation's own types. Here `check` is used at `Int -> String` values on a large dict and
-at `Int -> Int` values on a one-entry dict; the `==` of `mapped` and `fresh` at the String instance
-must be `True`, as the lists they hold are equal. The String instance used to build both values a
-second time with the Int instance's specializations: the let took the number-per-use path because a
-variable of its type was `number` in the super table, although its type there, `Dict Int String`, held
-no unresolved `number` (`Translate.isNumberMultiEligible`).
+{-| A polymorphic function whose let-bound values are compared with `==` must build them at the
+types of the instance being compiled, also when another instance uses the same type variable as a
+number.
+
+`check` is used twice: with a function to `String` on a dict of 2,000 entries, and with a function
+to `Int` on a dict of one entry. In the `String` instance `mapped` has type `Dict Int String`, which
+holds no undecided `number`. If it were treated as a value to build once per numeric type it is used
+at, the comparisons would build `mapped` and `fresh` a second time with the `Int` instance's
+functions, and `mapped == fresh` would be `False` for equal contents.
 
 -}
 
@@ -17,6 +19,9 @@ import Dict exposing (Dict)
 import Html exposing (text)
 
 
+{-| Returns whether `Dict.map f d` agrees with the same mapping done on the list of entries: as
+lists, as dicts, and for the dict rebuilt from the list. Each should be `True`.
+-}
 check : (comparable -> a -> b) -> Dict comparable a -> List Bool
 check f d =
     let
@@ -35,6 +40,8 @@ check f d =
     ]
 
 
+{-| The keys 0 to 1999, each with three times itself as its value.
+-}
 big : Dict Int Int
 big =
     Dict.fromList (List.map (\k -> ( k, 3 * k )) (List.range 0 1999))

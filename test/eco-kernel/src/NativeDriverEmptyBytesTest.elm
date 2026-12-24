@@ -1,18 +1,12 @@
 module NativeDriverEmptyBytesTest exposing (main)
 
-{-| HEAP-02 (plans/kernel-lib-bug-fixes.md, group 10): `Eco.NativeDriver.lowerAndLinkBytes` with
-an empty `Bytes`.
+{-| `Eco.NativeDriver.lowerAndLinkBytes` given an empty `Bytes`, here the contents of an empty file.
 
-A 0-byte file read with `FileSystem.readFile` is the embedded empty-Bytes constant (HEAP_014).
-`lowerAndLinkBytesBody` (eco-kernel/src/eco-kernel/NativeDriver.cpp) passes it straight to
-`Allocator::resolve`, which must never see an embedded constant: an assertion abort (asserts on)
-or a wild read. Fixed, the Task fails cleanly (empty MLIR, or the weak stub's rc=-1). The JS
-backend always fails this Task ("not available in the JS bootstrap").
+Natively the empty `Bytes` is a constant word and not a heap object. A kernel that resolved it as a
+heap pointer would abort, or read memory it should not. The task must fail instead.
 
-Run it with the AOT runner (`TEST_FILTER=NativeDriverEmptyBytesTest cmake --build build --target
-run-aot-e2e`): the JIT `test` binary does not link EcoKernel_NativeDriver, so there the program
-fails to materialize `Eco_Kernel_NativeDriver_lowerAndLinkBytes` before it runs, an XFAIL for the
-wrong reason that stays one after the fix.
+The CHECK lines assert that the file was read as 0 bytes and that the task failed, not the message
+it failed with. A host without the native driver fails the task as well.
 
 -}
 
@@ -30,15 +24,22 @@ import Platform
 import Task exposing (Task)
 
 
+{-| The directory that the test makes and writes its empty file in.
+-}
 dir : String
 dir =
     "/tmp/eco-kernel-NativeDriverEmptyBytesTest"
 
 
+{-| Carries the lines to log once `run` has ended.
+-}
 type Msg
     = Done (List String)
 
 
+{-| Writes an empty file, reads it back and gives the contents to `lowerAndLinkBytes`. Succeeds with
+one line that says whether that worked, or `setup failed` when the file could not be made or read.
+-}
 run : Task Never (List String)
 run =
     FileSystem.makeDirectory { recursive = True } (Path.fromPosixString dir)
@@ -59,11 +60,15 @@ run =
         |> Task.onError (\e -> Task.succeed [ e ])
 
 
+{-| Starts `run`.
+-}
 init : () -> ( (), Cmd Msg )
 init _ =
     ( (), Task.perform Done run )
 
 
+{-| Logs the lines that `run` produced.
+-}
 update : Msg -> () -> ( (), Cmd Msg )
 update (Done lines) m =
     let

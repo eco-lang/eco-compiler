@@ -1,17 +1,16 @@
 module Compiler.GenerateMlir.ConstThunks exposing (build, report)
 
-{-| A top-level value with no arguments is compiled as a _thunk_: a function
-of no parameters that every reference calls. A call hides the value from LLVM,
-so a reference to a constant such as `pi` or `2 * 1024` is not folded. This
-module decides which thunks are simple and pure enough that the back end may
-emit the thunk's own body at each reference instead of the call. Such a thunk
-is a _constant thunk_.
+{-| A top-level value that is not a function is compiled as a _thunk_: a function
+of no parameters, which a reference to the value normally calls. Behind a call, the value
+of a constant such as `pi` or `2 * 1024` is not there to be folded into the code
+that uses it. This module decides which thunks are simple and pure enough that the
+back end may emit the thunk's own body at a reference instead of the call. Such a
+thunk is a _constant thunk_.
 
 `build` returns the bodies of the admitted thunks by SpecId, for the
 `ConstThunkRef` entries of `Compiler.GenerateMlir.Context`'s `arity0BySpec`.
 The graph is not changed, and the thunk's own function is still emitted, as
-`Context` describes for that table. Because the body emitted at a reference is the
-thunk's own body, the reference computes what a call would.
+`Context` describes for that table.
 
 A _candidate_ is a `MonoDefine` whose signature has no parameters, other than
 the program's static `main`. Which candidates are admitted depends on the
@@ -21,16 +20,18 @@ At phase 1 or above, a candidate is admitted when its body is a literal other
 than a String, `()`, a kernel float constant (`pi` or `e`), or a reference to
 another nullary spec that is a null-cons constant, a well-known constant such
 as `Nothing` (the `nullCons` and `constCtor` maps `build` is given), or itself
-an admitted thunk. A chain of such references is an _alias chain_; a chain
-that leads back to a thunk already being classified is refused.
+an admitted thunk.
 
 At phase 2 or above, a candidate is also admitted when its body is _closed_:
 built from those phase-1 shapes, references to locals its own `let`s bind,
 `let`s that bind with a plain definition, and saturated calls that lower to
 pure arithmetic, with at most `maxNodes` nodes in all. A call qualifies when
 its callee is a kernel function, or an elm/core global given all its
-arguments, that `Compiler.IR.Kernel.Intrinsics` maps to a pure
-intrinsic, or kernel `Basics.logBase` with two arguments.
+arguments, that `Compiler.IR.Kernel.Intrinsics` maps to an operation this module
+counts as pure arithmetic, or kernel `Basics.logBase` with two arguments.
+Integer power is among the operations that are not counted.
+
+A thunk whose classification leads back to itself crashes the compile.
 
 `report` runs the same analysis to produce a census of it.
 
@@ -74,8 +75,8 @@ type alias Env =
 `Admit` carries the shape that admitted it: `"literal"`, `"unit"`, `"kconst"`
 (a kernel float constant), `"alias"` or `"closed"`, and the admitted body.
 
-`Refuse` carries the reason, a short word the census counts, such as `"str"`,
-`"size"` or `"notThunk"`.
+`Refuse` carries the reason, a short word such as `"str"`, `"size"` or
+`"notThunk"`.
 
 -}
 type Verdict
@@ -153,10 +154,10 @@ mkEnv phase registry signatures nodes main nullCons constCtor =
     }
 
 
-{-| Returns the verdict for every candidate, classifying them in SpecId order.
+{-| Returns the verdict for every candidate, visiting the specs in SpecId order.
 
 The verdicts are memoised as they are found, because an alias or a closed body
-needs the verdict of each thunk it references.
+can need the verdict of a thunk it references.
 
 -}
 classifyAll : Env -> Dict.Dict Int Verdict
@@ -203,10 +204,9 @@ candidateBody env specId =
 
 A spec that is not a candidate is refused, and that refusal is not memoised.
 A spec in `inProgress` is already being classified further up, so reaching it
-again would be a cycle of values with no parameters referring to each other.
-Elm rejects such a recursive group, and inlining only copies bodies along
-existing references, so no such cycle reaches code generation: reaching one
-crashes the compile.
+again means that values with no parameters refer to each other in a cycle. Elm
+rejects such a recursive group in source code, so this is taken for a compiler
+bug and crashes the compile.
 
 -}
 verdictOf : Env -> Set.Set Int -> Int -> Dict.Dict Int Verdict -> ( Verdict, Dict.Dict Int Verdict )
@@ -421,9 +421,9 @@ pureCallee env callee args resultType =
 and Int, Float and Char comparison intrinsics this module treats as pure
 arithmetic.
 
-Integer power (`eco.int.pow`) is excluded because it lowers to a call to a
-runtime function. Array, String and List intrinsics, generic equality, generic
-`compare` and String ordering are excluded.
+Among those excluded are integer power (`eco.int.pow`), the Array, String and List
+intrinsics, the equality ones for types other than Int, Float and Char, and
+`compare`.
 
 -}
 pureIntrinsic : Maybe (KernelIntrinsics.Intrinsic a) -> Bool
@@ -514,16 +514,17 @@ refuseReason body =
 {-| Returns a census of the analysis, as lines of text.
 
 The first line gives the phase, the number of candidates and of admitted
-thunks, and the count of each class and refusal reason, with the not-a-thunk
-refusals counted under `other`. It ends with a count of the static
-references to admitted thunks that are found in define, tail-function and port
-bodies. Each further line shows a candidate whose name is one of `hashBase`,
-`branchFactor`, `shiftStep`, `bitMask` or `wordSize`, with its verdict and its
-body.
+thunks, and the count of each class and refusal reason. It ends with a count of
+the static references to admitted thunks that are found in define,
+tail-function and port bodies. Each further line shows a candidate whose name is
+one of `hashBase`, `branchFactor`, `shiftStep`, `bitMask` or `wordSize`, with its
+verdict and its body, abbreviated.
 
-The verdicts are computed at phase 2 or above whatever `phase` is; below phase
+The verdicts are computed at phase 2 or above whatever `phase` is. Below phase
 2, closed thunks are left out of the admitted count and the reference sites,
-but are still counted as `closed`.
+but are still counted as `closed`, and an alias of a closed thunk counts as
+admitted, which it is not in `build`. At phase 0 thunks are counted as admitted
+too, though `build` admits none.
 
 -}
 report :
@@ -679,8 +680,8 @@ nodeExprs node =
 
 {-| Counts the static references to admitted thunks in `exprs`.
 
-This approximates the references that are folded: it counts every reference,
-whatever position it is in, and does not look inside every kind of expression.
+The count is an approximation. The branches of a `case` that are held in its
+decision tree are not searched, for example.
 
 -}
 countRefs : Dict.Dict Int Verdict -> List Mono.MonoExpr -> Int
@@ -746,7 +747,8 @@ countRefsExpr admitted e =
 
 
 {-| Returns a short S-expression for an expression, down to `depth` levels,
-with `…` below that.
+with `…` below that. A long String is cut short, and a form that has no notation
+here is shown as `<expr>`.
 -}
 showExpr : Mono.SpecializationRegistry -> Int -> Mono.MonoExpr -> String
 showExpr registry depth e =

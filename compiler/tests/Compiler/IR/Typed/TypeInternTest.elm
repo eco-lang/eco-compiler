@@ -1,23 +1,29 @@
 module Compiler.IR.Typed.TypeInternTest exposing (suite)
 
-{-| Tests for `Compiler.IR.Typed.TypeIntern`, which hash-conses a module's types bottom-up so that the
-type table can find a type's row by its interned id. If two types the table must keep apart got one id,
-the table would merge them and a cached artifact would decode to the wrong types; if equal types got two
-ids, the table would hold duplicate rows and its bytes would change.
+{-| Tests for `Compiler.IR.Typed.TypeIntern`, which gives each distinct type of a
+module an id, the types inside it first, so that the type table can find a
+type's row by that id. If two types the table must keep apart got one id, the
+table would merge them and a cached artifact would decode to the wrong types. If
+equal types got two ids, the table would hold duplicate rows.
 
-The tests establish:
+What the tests establish:
 
-  - Merging: a type interned twice, the second time as a separately built copy, gets one id and adds no
-    row; the same holds for 100 types from a fuzzer.
-  - Keeping apart (the negative controls): each of seven `==`-distinct pairs gets two ids. The pairs are
-    arrows with `NoArrow` and with `Arrow`, which the type table writes as the same slot number, arrows
-    with `SolverRoot 0` and `SolverRoot 7`, an alias with a `Holey` and with a `Filled` body, one-field
-    records with field index 0 and 1, an empty closed record and one extending `r`, tuples of two and
-    three elements, and types that differ only in their home package's author.
-  - Bottom-up: interning `Int -> List Int` gives `Int`, `List Int` and the arrow ids 0 to 2, and the
-    arrow's row refers to its children by those ids.
+  - Merging: `Int -> List Int` interned twice, the second time as a separately
+    built copy, gets one id, and there are three rows. Interning a fuzzed list
+    of 1 to 100 types a second time gives the same ids and adds no row.
+  - Two fuzzed types interned into one interner get one id exactly when they are
+    `==`.
+  - Keeping apart: each of seven pairs gets two ids. The pairs are arrows with
+    `NoArrow` and with `Arrow`, which the type table writes as the same slot
+    number, arrows with `SolverRoot 0` and `SolverRoot 7`, an alias with a
+    `Holey` and with a `Filled` body, one-field records with field index 0 and
+    1, an empty closed record and one extending `r`, tuples of two and three
+    elements, and types that differ only in their home package's author.
+  - Children first: interning `Int -> List Int` gives the arrow id 2 and
+    `List Int` id 1, and their rows refer to the types inside them by id.
 
-Among what is not tested: the `Interned` interner itself (`test/eco-system/src/InternedTest.elm`).
+Among what is not tested: `emptyIds`; `internRow` on its own; and the
+`Interned` interner itself, which `test/eco-system/src/InternedTest.elm` tests.
 
 -}
 
@@ -32,18 +38,24 @@ import Fuzz exposing (Fuzzer)
 import Test exposing (Test)
 
 
+{-| The home of most fixture types: elm/core's `Basics` module.
+-}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "elm", "core" ) "Basics"
 
 
-{-| A fresh `Int` each call, so that two calls give equal types that are different objects.
+{-| Returns the type `Int`. It is a function, and builds the author's name from
+characters, so that two calls are meant to give equal types that are different
+objects.
 -}
 int : () -> Can.Type Name
 int () =
     Can.TType (ModuleName.Canonical ( String.fromList [ 'e', 'l', 'm' ], "core" ) "Basics") "Int" []
 
 
+{-| Returns the type `List t`, homed in elm/core's `List` module.
+-}
 listOf : Can.Type Name -> Can.Type Name
 listOf t =
     Can.TType (ModuleName.Canonical ( "elm", "core" ) "List") "List" [ t ]
@@ -77,11 +89,17 @@ apart a b =
             Expect.fail "two ids expected"
 
 
+{-| Returns a record type with one field, `x : Int`, whose field index is `index` and
+whose extension variable is `ext`.
+-}
 fieldRecord : Int -> Maybe Name -> Can.Type Name
 fieldRecord index ext =
     Can.TRecord (Dict.fromList [ ( "x", Can.FieldType index (int ()) ) ]) ext
 
 
+{-| Produces a fuzzer for types nested at most `depth` levels above the leaves, which
+are three type variables, unit and `Int`. Arrows carry one of four solver roots.
+-}
 typeFuzzer : Int -> Fuzzer (Can.Type Name)
 typeFuzzer depth =
     let
@@ -106,6 +124,8 @@ typeFuzzer depth =
             ]
 
 
+{-| The tests of `internType`, in the groups the module docstring lists.
+-}
 suite : Test
 suite =
     Test.describe "Compiler.IR.Typed.TypeIntern"

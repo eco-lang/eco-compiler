@@ -18,9 +18,9 @@ With the rule on it gives top; with it off, the members found. Either way, when
 the context holds a zonk accumulator, the store adds one to its `mixedFlex`,
 and one to `mixedFlexGc` as well when a member is registered as a standalone
 global (`Engine.SourceGlobal`, the `gc` class of `Engine.membersClass`). That
-class has its own counter because, as `Engine.memberClassOf` describes, a
-false set of globals can be turned into a direct call to the wrong function, a
-miscompile, where a false set of lambdas only loses precision.
+class has its own counter because a call through a one-member set of such a
+global can be turned into a direct call to it, so a false set can make the
+program call the wrong function.
 
 The fixtures build a small union-find store by hand, a few points holding
 `FlexVar`, member, top or source-carrying lambda-set content, and call
@@ -356,9 +356,8 @@ ctx table st =
 {-| The context record `Store.resolveSlotMembersWith` takes, written out field
 by field.
 
-`Store` does not expose a name for it, and Elm accepts any record with the
-same fields and types in its place, so this alias must list exactly the fields
-of the store's own.
+It is the same record type as `Store.ZonkCtx`, so it must list exactly the
+fields of that alias.
 
 -}
 type alias ZonkCtxShape =
@@ -376,9 +375,8 @@ type alias ZonkCtxShape =
     }
 
 
-{-| The zonk accumulator held in the context's `lss` field, written out for the
-same reason as `ZonkCtxShape`. The tests read only `mixedFlex` and
-`mixedFlexGc`.
+{-| The zonk accumulator held in the context's `lss` field, the same record
+type as `Store.LssZonkAcc`. The tests read only `mixedFlex` and `mixedFlexGc`.
 -}
 type alias LssAccShape =
     { zonked : Int

@@ -4,22 +4,21 @@ module Compiler.LocalOpt.Erased.Module exposing
     )
 
 {-| Turns one type-checked module into the graph of definitions that the
-JavaScript backend generates code from, without type information.
+JavaScript backend generates code from. Its expressions carry no types.
 
-That graph is an `Opt.LocalGraph`: one node per global of the module, each
-node holding its optimized code and the set of globals it depends on, together
-with the module's `main` if it has one and a count of how often each record
-field name is used. The dependency sets are what let later phases keep only
-what is reachable; the field counts are kept for the backend.
+That graph is an `Opt.LocalGraph`. It has nodes for the globals the module
+defines, the module's `main` if there is one, and a count of how often each
+record field name is used, from which short field names are chosen. A node that
+holds code also holds a set of globals, which the generator follows to find what
+a program needs.
 
-Every kind of declaration contributes nodes. A record type alias becomes a
-function that builds the record; any other alias contributes nothing. Each
-constructor of a custom type becomes a node saying how its values are
-represented. An effect manager contributes a `$fx$` manager node, with its
-`command` and `subscription` functions linked to it. A port becomes a node
-carrying the generated decoder or encoder for its payload. A value declaration
-becomes a definition node, and a group of mutually recursive declarations
-becomes a single cycle node that each member links to.
+A type alias of a record without an extension becomes a node that builds the
+record; any other alias adds nothing. Each constructor of a custom type becomes
+a node whose kind depends on the shape of the type. An effect manager becomes a
+node named `$fx$`, and the module's `command`, `subscription` or both are links
+to it. A port becomes a node with the decoder or encoder generated for its
+payload. A definition becomes a node with its code, and a recursive group
+becomes a single cycle node that each member's name links to.
 
 `main` is checked here rather than by the type checker. It must have type
 `VirtualDom.Node msg` or `Platform.Program flags model msg` after dealiasing,
@@ -29,7 +28,7 @@ environment decoder instead of decoded from JSON), and it may not be part of a
 recursive group. A violation is reported as an error from this phase.
 
 Expression bodies are optimized by `Compiler.LocalOpt.Erased.Expression`, and
-the dependencies and field counts are collected by the tracker in
+their dependencies and field counts are collected by the tracker in
 `Compiler.LocalOpt.Erased.Names`.
 
 
@@ -74,26 +73,26 @@ type alias MResult i w a =
     ReportingResult.RResult i w E.Error a
 
 
-{-| The type of each top-level definition of the module, keyed by name,
-whether it was written in the source or inferred.
+{-| The types of the module's top-level definitions, by name, whether written in
+the source or inferred.
 
-`optimize` looks up `main` and every unannotated definition outside a recursive
-group here, and crashes if one is missing.
+`optimize` reads only the type of `main`, and crashes if the module defines a
+`main` outside a recursive group that has no entry here.
 
 -}
 type alias Annotations =
     Dict Name.Name (Can.Annotation Name)
 
 
-{-| Builds the graph of the module from its aliases, custom types, effects and
-declarations, using `annotations` for the types of `main` and of unannotated
-definitions, and `env` for which integer literals are used at type `Int`
-(`Compiler.LocalOpt.Erased.Names.Env`).
+{-| Builds the graph of a module from its aliases, custom types, effects and
+definitions. `annotations` gives the type of `main`, and `env` lists the wide
+integer literals that are used at type `Int` (see
+`Compiler.LocalOpt.Erased.Names.Env`).
 
-The result is an error when
-`main` has a type other than `VirtualDom.Node msg` or `Platform.Program flags
-model msg` (after dealiasing), when its flags (other than `System.Environment`)
-cannot come from JavaScript, or when it is part of a recursive group.
+The result is an error when `main` has a type other than `VirtualDom.Node msg`
+or `Platform.Program flags model msg` after dealiasing, when its flags, other
+than `System.Environment`, cannot come from JavaScript, or when it is part of a
+recursive group.
 
 -}
 optimize : Annotations -> Names.Env -> Can.Module -> MResult i w Opt.LocalGraph
@@ -125,10 +124,10 @@ addUnion home (Can.Union unionData) nodes =
     List.foldl (addCtorNode home unionData.opts) nodes unionData.alts
 
 
-{-| Adds the node for one constructor, chosen by how the type's values are
-represented (`opts`): a `Ctor` with its index and argument count, a `Box` for
-a type whose values are represented by their single argument, or an `Enum`
-with its index.
+{-| Adds the node for one constructor, chosen by the shape of its type (`opts`):
+a `Ctor` with its index and argument count, an `Enum` with its index for a type
+whose constructors take no arguments, or a `Box` for a type with one constructor
+of one argument.
 -}
 addCtorNode : ModuleName.Canonical -> Can.CtorOpts -> Can.Ctor -> Nodes -> Nodes
 addCtorNode home opts (Can.Ctor c) nodes =
@@ -496,7 +495,7 @@ type State
 the members' names, and a `Link` to it under each member's name.
 
 References to the zero-argument members inside the group are compiled as
-cycle references; references to the function members stay global references.
+cycle references.
 
 -}
 addRecDefs : ModuleName.Canonical -> Names.Env -> List Can.Def -> Opt.LocalGraph -> Opt.LocalGraph
@@ -588,8 +587,8 @@ addRecDef cycle state def =
 
 {-| Optimizes one member of a recursive group, given its name, arguments and
 body, and adds it to `state`: a zero-argument member as a value, any other as
-a function, which becomes a tail-call loop when it calls itself with all its
-arguments in tail position.
+a function that may be a tail-call loop, as `Expr.optimizePotentialTailCall`
+decides.
 -}
 addRecDefHelp : EverySet String Name.Name -> A.Region -> State -> Name.Name -> List Can.Pattern -> Can.Expr -> Names.Tracker State
 addRecDefHelp cycle region (State { values, functions }) name args body =

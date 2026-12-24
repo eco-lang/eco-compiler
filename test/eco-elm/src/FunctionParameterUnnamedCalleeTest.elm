@@ -1,12 +1,17 @@
 module FunctionParameterUnnamedCalleeTest exposing (main)
 
-{-| A parameter called both by its name and through an expression.
+{-| A function parameter that is called twice, first by its name and then by its name or through
+another expression, gets the right function each time.
 
-In `(if k > 4 then pg else pg) (\x -> 8)` the callee is not a plain name, and the signature of the
-function around it did not record the argument. The caller then filed `pg` as a function that is
-given `dec` only, and the lambda was never run: 505 for 508 in `a`, `b` and `f`. What a callee passes
-to the functions it is given is now unknown in the type a call is filed with (LSS\_046). Found
-2026-12-23; see plans/incremental-front-end-05-skip-global-phase.md, "Parameter-set fix as landed".
+Each of the eight functions returns `pg pf * 100` plus the result of giving `pg` a lambda that
+returns 8. With `pf` as `dec` and `pg` as "apply to 6" that is 508.
+
+In `(if k > 4 then pg else pg) (\x -> 8)` the callee is not a plain name, and the signature the
+monomorphizer infers for the enclosing function does not record the lambda as something `pg` is
+given. What a callee passes to the functions it is given must therefore be treated as unknown at the
+call. If `pg` were specialized as a function that is given `dec` alone, the lambda would never run
+and the result would be 505. `a`, `b` and `f` are the shapes in which that would happen, and the
+other five reach `pg` in other ways.
 
 -}
 
@@ -22,18 +27,26 @@ to the functions it is given is now unknown in the type a call is filed with (LS
 import Html exposing (text)
 
 
+{-| Returns `x + 1`.
+-}
 inc x =
     x + 1
 
 
+{-| Returns `x - 1`.
+-}
 dec x =
     x - 1
 
 
+{-| Returns `f n`. Applied to 6 alone it is the `pg` of the tests.
+-}
 app2 n f =
     f n
 
 
+{-| Calls `pg` the second time through a `let` whose body is `pg`.
+-}
 a k pf pg =
     pg pf * 100
         + (let
@@ -45,6 +58,8 @@ a k pf pg =
             (\x5 -> 8)
 
 
+{-| Calls `pg` the second time through an `if` with `pg` in both branches.
+-}
 b k pf pg =
     pg pf * 100
         + (if k > 4 then
@@ -56,10 +71,14 @@ b k pf pg =
             (\x5 -> 8)
 
 
+{-| Calls `pg` by its name both times.
+-}
 c k pf pg =
     pg pf * 100 + pg (\x5 -> 8)
 
 
+{-| Calls `pg` the second time through a local function that returns it.
+-}
 d k pf pg =
     pg pf * 100
         + (let
@@ -70,6 +89,8 @@ d k pf pg =
           )
 
 
+{-| Calls `pg` the second time through a local name for it.
+-}
 e k pf pg =
     pg pf * 100
         + (let
@@ -80,6 +101,9 @@ e k pf pg =
           )
 
 
+{-| Calls `pg` the second time through a `case` with `pg` in both branches. Its result is logged as
+`f`.
+-}
 ff k pf pg =
     pg pf
         * 100
@@ -93,10 +117,14 @@ ff k pf pg =
             (\x5 -> 8)
 
 
+{-| Calls `pg` the second time through `Maybe.withDefault`.
+-}
 g k pf pg =
     pg pf * 100 + Maybe.withDefault pg (Just pg) (\x5 -> 8)
 
 
+{-| Calls `pg` the second time as an element of a list, in a lambda given to `List.map`.
+-}
 h k pf pg =
     pg pf * 100 + List.sum (List.map (\q -> q (\x5 -> 8)) [ pg ])
 

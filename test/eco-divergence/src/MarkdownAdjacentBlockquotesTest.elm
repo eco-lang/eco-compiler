@@ -1,8 +1,11 @@
 module MarkdownAdjacentBlockquotesTest exposing (main)
 
-{-| Two block quotes separated by a blank line (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, step 11): marked merges them into one block quote; CommonMark ends a block quote at the blank line, so eco has two.
-The DIVERGENCE line is the text `marked` gives inside the package's widget (test/scripts/marked-reference.js),
-in the same form as the CHECK line.
+{-| Two block quotes separated by a blank line stay two natively and on the JVM, because CommonMark
+ends a block quote at a blank line. `marked` merges them into one.
+
+The DIVERGENCE line is what `marked`, the package's JavaScript renderer, gives for the same text, in
+the form of the CHECK line. test/scripts/marked-reference.js prints it without the outer `<div>`.
+
 -}
 
 -- DIVERGENCE: marked gives <div><blockquote>\n<p>a</p>\n<p>b</p>\n</blockquote>\n</div>
@@ -16,6 +19,9 @@ import Stream
 import System
 
 
+{-| GitHub-flavoured Markdown without tables. A plain newline in a paragraph is not made a
+line break.
+-}
 options : Markdown.Options
 options =
     { githubFlavored = Just { tables = False, breaks = False }

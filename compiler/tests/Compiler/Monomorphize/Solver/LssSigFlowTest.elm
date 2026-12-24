@@ -20,8 +20,8 @@ are used below:
   - A _hub_ is the point where the branches of an `if` or `case` meet. Each
     branch flows into the hub in one direction, so a branch keeps its own set
     and the hub reads as the union of its branches.
-  - A hub is _poisoned_, set to `LTop`, when any branch is not known to carry
-    its complete set, such as a call result.
+  - A hub is _poisoned_, set to `LTop`, when a branch may be missing members
+    from its set, as the result of a call through a parameter may be.
   - Flow between two tuple, record or custom types is _degraded_: the whole
     subtree is joined in both directions instead. The solver's report counts,
     as `degraded=`, each degrade whose types contain an arrow.
@@ -73,8 +73,9 @@ The numbers in the test names are labels; there are no tests 2, 3 or 5.
     themselves. Flow in the wrong direction would put those members there.
 
 Among what is not tested: a `case` as a hub; degrades of record and custom
-types; which members a set holds, except in tests 8 and 9; `LPartial`
-annotations, which the size checks of tests 1a and 7 do not count as a match.
+types; which function a member id stands for, since the tests only count ids or
+compare them with one another; `LPartial` annotations, which the size checks of
+tests 1a and 7 do not count as a match.
 
 -}
 
@@ -190,9 +191,9 @@ suite =
                         Config.defaultLss
                 in
                 case
-                    -- NoPreMono (plans/staging-honesty-and-production-test-pipeline.md P1.4): this pins an LSS
-                    -- analysis rule on a hand-written shape that pre-mono alias forwarding / eta-expansion
-                    -- rewrite before the solver sees it.
+                    -- The pre-monomorphization passes are skipped, because alias forwarding and
+                    -- eta-expansion can rewrite the hand-written shape that the rule under test
+                    -- is checked on before the solver sees it.
                     Pipeline.runSolverMonoWithReportNoPreMono Config.defaultLimits
                         { defaults | enabled = True, maxSetSize = 1 }
                         mk2Module
@@ -366,9 +367,9 @@ run srcModule =
         defaults =
             Config.defaultLss
     in
-    -- NoPreMono (plans/staging-honesty-and-production-test-pipeline.md P1.4): this pins an LSS
-    -- analysis rule on a hand-written shape that pre-mono alias forwarding / eta-expansion
-    -- rewrite before the solver sees it.
+    -- The pre-monomorphization passes are skipped, because alias forwarding and
+    -- eta-expansion can rewrite the hand-written shape that the rule under test
+    -- is checked on before the solver sees it.
     Pipeline.runSolverMonoWithLimitsNoPreMono
         Config.defaultLimits
         -- `enabled` is already True in `defaultLss`.
@@ -381,9 +382,9 @@ the output graph and the report text, empty when the solver returned none.
 -}
 runWithReport : Src.Module -> Result String ( Mono.MonoGraph, String )
 runWithReport srcModule =
-    -- NoPreMono (plans/staging-honesty-and-production-test-pipeline.md P1.4): this pins an LSS
-    -- analysis rule on a hand-written shape that pre-mono alias forwarding / eta-expansion
-    -- rewrite before the solver sees it.
+    -- The pre-monomorphization passes are skipped, because alias forwarding and
+    -- eta-expansion can rewrite the hand-written shape that the rule under test
+    -- is checked on before the solver sees it.
     Pipeline.runSolverMonoWithReportNoPreMono Config.defaultLimits Config.defaultLss srcModule
         |> Result.map (Tuple.mapSecond (Maybe.withDefault ""))
 

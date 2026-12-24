@@ -1,35 +1,37 @@
 module Compiler.IR.Typed.LambdaHoldersTest exposing (suite)
 
-{-| Tests `Compiler.IR.Typed.FreeLocals.lambdaHolders`, the table that names
-each source lambda by its holder global, the named `let` definitions around
-it and its position among their lambdas, which the
-stable spec symbols of NAME\_001 write a lambda member with instead of its
-run-wide source-lambda id (`Compiler.Monomorphize.Solver.MemberNames`).
+{-| Tests `Compiler.IR.Typed.FreeLocals.lambdaHolders`, which names each source
+lambda by where it is in the program. Source-lambda ids are counted across the
+whole program, so an edit in one place can change them elsewhere. If two lambdas
+shared a name, or a name moved with an unrelated edit, the symbols the compiler
+builds from these names could clash or change.
 
-The fixtures are two modules given their ids by `TestPipeline.runToAssigned`:
+A name is `<author>/<project>/<Module>.<holder>#<path>:<k>`: the global that
+holds the lambda, the `let` definitions around it, and its position among the
+lambdas with that path. The fixtures are small modules named `Test`, given their
+ids by `TestPipeline.runToAssigned`. The first is
 
     f = \x -> \y -> [ x, y ]
     testValue = f 1 2
 
-and the same with `a = \z -> z` added. `a` sorts before `f`, so its lambda takes
-source-lambda ids before `f`'s, and every id of `f` moves.
+and the second adds `a = \z -> z`. `a` sorts before `f`, so its lambda takes a
+source-lambda id before `f`'s do, and the ids of `f`'s lambdas move. In
+the others, `g` holds the lambdas.
 
 What the tests establish:
 
-  - "every lambda has one name, and no two share one": the table has exactly
-    the ids of `FreeLocals.lambdaTable`, and its names are distinct.
-  - "the same program gives the same table": two runs agree.
-  - "adding a function keeps the other lambdas' names": the names of `f`'s
-    lambdas (`…Test.f#<shape>`) are the same in both modules, although their ids
-    differ.
-  - "adding a lambda to another let definition keeps the others' names"
-    (step N9): `g = let fa = \a -> [ a ]; fb = \b -> [ b, b ] in [ fa, fb ]`
-    names them `fa:0` and `fb:0`; adding `fc = \c -> [ c, c, c ]` first keeps
-    both and adds `fc:0`.
-  - "editing a lambda's body keeps its name": replacing `fb`'s lambda keeps
-    every name.
-  - "lambdas outside every let definition are numbered in order": `\a -> a`
-    twice in `g`'s list gives `:0` and `:1`.
+  - In the first module the table is not empty, has exactly the ids of
+    `FreeLocals.lambdaTable`, and has no name twice.
+  - Two runs on the first module agree.
+  - The names of `f`'s lambdas are the same in the first two modules.
+  - `g = let fa = \a -> [ a ]; fb = \b -> [ b, b ] in [ fa, fb ]` has the lambdas
+    `fa:0` and `fb:0`. Adding `fc = \c -> [ c, c, c ]` first keeps both and adds
+    `fc:0`.
+  - Replacing the lambda of `fb` by the one of `fc` keeps the names.
+  - In `g = [ \a -> a, \a -> a ]` the lambdas are `:0` and `:1`.
+
+Among what is not tested: nested `let` definitions, recursive groups, and names
+that start with `_`.
 
 -}
 
@@ -45,6 +47,8 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The tests of `lambdaHolders`, in the order the module docstring lists them.
+-}
 suite : Test
 suite =
     describe "Compiler.IR.Typed.FreeLocals.lambdaHolders"
@@ -127,7 +131,7 @@ suite =
         ]
 
 
-{-| The paths (`<path>:<k>`) of `g`'s lambdas.
+{-| Returns the part after `#`, `<path>:<k>`, of the names of `g`'s lambdas.
 -}
 gPaths : Dict.Dict Int String -> Set.Set String
 gPaths h =
@@ -137,7 +141,8 @@ gPaths h =
         |> Set.fromList
 
 
-{-| A module whose `g` is `let` the `defs` `in` the list of them.
+{-| Returns a module whose `g` is a `let` with the definitions `defs` and, as its
+body, the list of their names.
 -}
 lets : List ( String, Src.Expr ) -> Src.Module
 lets defs =
@@ -147,28 +152,36 @@ lets defs =
         ]
 
 
-{-| A module whose `g` is the list of `lambdas`.
+{-| Returns a module whose `g` is the list of `lambdas`.
 -}
 siblings : List Src.Expr -> Src.Module
 siblings lambdas =
     makeModuleWithDefs "Test" [ ( "g", [], listExpr lambdas ), ( "testValue", [], varExpr "g" ) ]
 
 
+{-| The lambda `\a -> [ a ]`.
+-}
 lamA : Src.Expr
 lamA =
     lambdaExpr [ pVar "a" ] (listExpr [ varExpr "a" ])
 
 
+{-| The lambda `\b -> [ b, b ]`.
+-}
 lamB : Src.Expr
 lamB =
     lambdaExpr [ pVar "b" ] (listExpr [ varExpr "b", varExpr "b" ])
 
 
+{-| The lambda `\c -> [ c, c, c ]`.
+-}
 lamC : Src.Expr
 lamC =
     lambdaExpr [ pVar "c" ] (listExpr [ varExpr "c", varExpr "c", varExpr "c" ])
 
 
+{-| Returns the `lambdaHolders` table of a program, from source-lambda id to name.
+-}
 holdersOf : EntryPrep.Assigned -> Dict.Dict Int String
 holdersOf assigned =
     let
@@ -178,21 +191,29 @@ holdersOf assigned =
     FreeLocals.lambdaHolders nodes
 
 
+{-| The definition `f = \x -> \y -> [ x, y ]`.
+-}
 f : ( String, List Src.Pattern, Src.Expr )
 f =
     ( "f", [], lambdaExpr [ pVar "x" ] (lambdaExpr [ pVar "y" ] (listExpr [ varExpr "x", varExpr "y" ])) )
 
 
+{-| The definition `testValue = f 1 2`, which the test pipeline requires.
+-}
 testValue : ( String, List Src.Pattern, Src.Expr )
 testValue =
     ( "testValue", [], callExpr (varExpr "f") [ intExpr 1, intExpr 2 ] )
 
 
+{-| The module with `f` and `testValue`.
+-}
 programA : Src.Module
 programA =
     makeModuleWithDefs "Test" [ f, testValue ]
 
 
+{-| The module of `programA` with `a = \z -> z` added.
+-}
 programB : Src.Module
 programB =
     makeModuleWithDefs "Test" [ ( "a", [], lambdaExpr [ pVar "z" ] (varExpr "z") ), f, testValue ]

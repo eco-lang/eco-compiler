@@ -1,20 +1,21 @@
 module Compiler.GenerateMlir.CompareSpan exposing (composite)
 
-{-| `compare`, `<`, `<=`, `>` and `>=` on two tuples or two lists of comparable
-values, inline (plans/eco-span-06-eta-expand.md, extension E1), instead of a
-call to the `Utils` kernel, which walks both values by their run-time tags.
+{-| The `Utils` kernel compares values of many types, so it has to find out as it goes
+what it is comparing. Where two tuples or two lists have a known type, the
+comparison can be emitted inline instead, and this module does that for `compare`,
+`<`, `<=`, `>` and `>=`.
 
-The two values are compared to an i64 whose sign is their order, part by part
-as elm-kernel's `Utils.cpp` compares them: Ints as signed numbers, Floats in
-Float's total order (CGEN_086: NaN equals NaN and is above every number, -0
-equals +0), Chars by code point, Strings by `eco.string.cmp3` (whose sign is
-not clamped to -1, 0 or 1), tuples field by field, and lists element by element,
-a list that is a proper prefix of the other being below it. A part is compared
-only when every part before it was equal.
+It works by computing the _sign_ of the two values: an `i64` that is negative,
+zero or positive as the first is below, equal to or above the second. Its
+magnitude means nothing. Ints are compared as signed numbers and Chars by code
+point. Floats are in a total order in which NaN equals NaN and is above every
+number, and -0 equals 0. Strings are compared by `eco.string.cmp3`. Tuples are compared
+field by field and lists element by element, up to the first part that differs,
+and a list that is a proper prefix of another is below it.
 
-A field or element is read at the ABI type of its static type
-(REP_BOUNDARY_003), so the type must have no type variable
-(`Compiler.IR.Kernel.Intrinsics.compositeComparable`).
+A field or element is read at the ABI type of its static type, so the type must
+have no type variable. `Compiler.IR.Kernel.Intrinsics` decides which types are
+admitted.
 
 @docs composite
 
@@ -33,11 +34,9 @@ import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirType(..))
 -- ====== THE OPERATION ======
 
 
-{-| `op a b` on two values of type `ty`, into `resultVar`: for `"compare"` an
-`Order` (`eco.int.cmp_order` of the sign against 0, which
-`EcoCompareCaseRewrite` turns back into tests of the sign when a `case`
-consumes it), and for `"lt"`, `"le"`, `"gt"` and `"ge"` a Bool, the sign tested
-against 0.
+{-| Emits the comparison `op` of `a` and `b`, two values of type `ty`, with its result
+in `resultVar`. For `"compare"` the result is an `Order`, and for `"lt"`, `"le"`,
+`"gt"` and `"ge"` it is an `i1`.
 -}
 composite : Ctx.Context -> String -> String -> Mono.MonoType -> String -> String -> ( Ctx.Context, List MlirOp )
 composite ctx resultVar op ty a b =
@@ -61,8 +60,7 @@ composite ctx resultVar op ty a b =
 -- ====== THE SIGN ======
 
 
-{-| An i64 that is negative, zero or positive as `a` is below, equal to or
-above `b`, two values of type `ty` at its ABI type.
+{-| Emits the sign of `a` and `b`, two values of type `ty` held at its ABI type.
 -}
 sign : Mono.MonoType -> String -> String -> Emit -> ( String, Emit )
 sign ty a b e =
@@ -90,12 +88,13 @@ sign ty a b e =
             listSign (Hash.value elt) a b e
 
         _ ->
-            -- Not reached: `compositeComparable` admits no other type.
+            -- `compositeComparable` admits no other type.
             E.constI64 0 e
 
 
-{-| `zext(a > b) - zext(a < b)` for two integers of type `ty`, with the
-`arith.cmpi` predicates `gt` and `lt` (signed for Int, unsigned for Char).
+{-| Emits the sign of two integers of type `ty`, given the `arith.cmpi` predicate
+numbers for greater and less than. They are signed for an Int and unsigned for a
+Char.
 -}
 orderSign : MlirType -> Int -> Int -> String -> String -> Emit -> ( String, Emit )
 orderSign ty gtPred ltPred a b e0 =
@@ -109,9 +108,8 @@ orderSign ty gtPred ltPred a b e0 =
     difference gt lt e2
 
 
-{-| The sign of two Floats in Float's total order, as `eco.float.cmp_order`
-lowers it: below is `a < b` or `b` NaN and `a` not; above is `a > b` or `a` NaN
-and `b` not.
+{-| Emits the sign of two Floats. `a` is below `b` when `a < b`, or when only `b` is
+NaN, and above it when `a > b`, or when only `a` is NaN.
 -}
 floatSign : String -> String -> Emit -> ( String, Emit )
 floatSign a b e0 =
@@ -149,9 +147,9 @@ floatSign a b e0 =
     difference gt lt e10
 
 
-{-| The sign of two tuples whose slot kinds are `kinds` (one per field), from
-field `index` on, whose types are `parts`: the first non-zero sign of a field,
-each compared only when the ones before it were equal.
+{-| Emits the sign of two tuples from field `index` on. `kinds` has the slot kinds of
+all the fields and `parts` the types of those still to compare. Later fields are
+read and compared only when this one is equal.
 -}
 fieldsSign : List Int -> Int -> List Mono.MonoType -> String -> String -> Emit -> ( String, Emit )
 fieldsSign kinds index parts a b e0 =
@@ -188,9 +186,9 @@ fieldsSign kinds index parts a b e0 =
                     e5
 
 
-{-| Field `index` of the heap tuple `t` whose slot kinds are `kinds` (two or
-three), at the ABI type of its type `part`; `kinds` is the projection's
-`layout` when the `projectionLayouts` switch is on (JVM\_CGEN\_009).
+{-| Emits the read of field `index` of the heap tuple `t`, at the ABI type of its type
+`part`. `kinds` has the slot kinds of the tuple's two or three fields. They choose
+the op, and are written on it as its layout where `Ops.layoutAttrs` gives one.
 -}
 project : List Int -> Int -> Mono.MonoType -> String -> Emit -> ( String, Emit )
 project kinds index part t e =
@@ -207,10 +205,9 @@ project kinds index part t e =
         e
 
 
-{-| The sign of two lists of `elt`: a loop over both while the sign so far is 0
-and both are cons cells, comparing the heads; then that sign when it is not 0,
-and otherwise `isCons x - isCons y` for what is left of each (a proper prefix
-is below). Reading a tail may allocate (a chunk view's successor, HEAP_037).
+{-| Emits the sign of two lists with elements of type `elt`. A loop compares the heads
+while both lists have one and they are equal. The sign is that of the heads that
+differ, or else of what is left: a list with elements left is above one without.
 -}
 listSign : Mono.MonoType -> String -> String -> Emit -> ( String, Emit )
 listSign elt a b e0 =
@@ -302,7 +299,7 @@ listSign elt a b e0 =
 -- ====== PIECES ======
 
 
-{-| `zext(gt) - zext(lt)` of two Bools, as an i64.
+{-| Emits `gt - lt`, two `i1`s taken as 0 or 1, as an `i64`.
 -}
 difference : String -> String -> Emit -> ( String, Emit )
 difference gt lt e0 =
@@ -316,8 +313,8 @@ difference gt lt e0 =
     E.arith "arith.subi" g l I64 e2
 
 
-{-| Whether the list `l` is a cons cell: its `eco.get_tag` is 1, as
-`Compiler.GenerateMlir.Patterns` tests it (a chunk view reports 1 too).
+{-| Emits the test whether the list `l` has an element, which is whether its
+`eco.get_tag` is 1.
 -}
 isCons : String -> Emit -> ( String, Emit )
 isCons l e0 =
@@ -331,16 +328,16 @@ isCons l e0 =
     cmpI I32 0 tag one e2
 
 
-{-| `arith.cmpi` of two integers of type `ty` by the predicate number `pred`
-(0 eq, 1 ne, 2 slt, 4 sgt, 6 ult, 8 ugt).
+{-| Emits an `arith.cmpi` of two integers of type `ty`. `pred` is the number
+`arith.cmpi` gives the predicate: 0 eq, 1 ne, 2 slt, 4 sgt, 6 ult, 8 ugt.
 -}
 cmpI : MlirType -> Int -> String -> String -> Emit -> ( String, Emit )
 cmpI ty pred a b =
     E.op1 "arith.cmpi" [ ( a, ty ), ( b, ty ) ] I1 [ ( "predicate", IntAttr (Just I64) pred ) ]
 
 
-{-| `arith.cmpf` of two Floats by the predicate number `pred` (2 ogt, 4 olt,
-7 ord, 14 uno).
+{-| Emits an `arith.cmpf` of two Floats. `pred` is the number `arith.cmpf` gives the
+predicate: 2 ogt, 4 olt, 7 ord (neither is NaN), 14 uno (at least one is NaN).
 -}
 cmpF : Int -> String -> String -> Emit -> ( String, Emit )
 cmpF pred a b =

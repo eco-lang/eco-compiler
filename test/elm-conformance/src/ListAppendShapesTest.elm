@@ -1,10 +1,20 @@
 module ListAppendShapesTest exposing (main)
 
-{-| `++` on lists, which plans/native-vs-js-gaps.md N1 sends through the list append template: left sides
-of 0-3, 4-9, 509-511 and 1021 elements; a left side of cons cells, a chunk (`List.reverse` builds chunks), a
-`List.drop` view inside a run, and a mix; a right side of cells and of a chunk; Int, Float, Char and String
-elements; nested `++` and `++` inside a fold; and `==` of each result against the same list built by
-`List.range`. Each result is checked by its length, a weighted checksum and `==`. Recorded from Elm on node.
+{-| `++` on lists, which compiled native code does with a loop of its own instead of a kernel call.
+
+eco holds a list as cons cells, as chunks of many elements, or as a mix. The loop has to walk any of
+these on its left side, and copies a left side of four or more elements into chunks of up to 510. An
+error at the end of a chunk would lose or repeat elements. The rows are:
+
+  - `small`, `medium` and `large`: a list of 0 to 9, 509 to 511 or 1021 elements, cut in half and
+    joined again, checked by its length, a weighted checksum and `==`;
+  - `shapes`: a left side of cons cells, of chunks (which `List.reverse` builds), of what
+    `List.drop` leaves of a chunk, of a mix, and empty, against a right side of cells, of chunks and
+    empty, each checked by `==`;
+  - `kinds`: Float, Char and String elements;
+  - `nested` and `folded`: `++` inside `++` and inside a fold, checked by length and sum.
+
+The expected values are recorded from Elm on node.
 
 -}
 
@@ -17,11 +27,16 @@ elements; nested `++` and `++` inside a fold; and `==` of each result against th
 -- CHECK: folded: (100,5050)
 
 
+{-| Returns the sum of each element times its position from 1, so that a change of order shows.
+-}
 checksum : List Int -> Int
 checksum xs =
     List.foldl (\x ( i, acc ) -> ( i + 1, acc + i * x )) ( 1, 0 ) xs |> Tuple.second
 
 
+{-| Joins the two halves of the numbers 1 to `n`, and returns the result's length, its checksum and
+whether it equals the whole list.
+-}
 case_ : Int -> ( Int, Int, Bool )
 case_ n =
     let

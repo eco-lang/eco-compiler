@@ -12,6 +12,8 @@ import System
 import Task exposing (Task)
 
 
+{-| Writes the lines from `line <i>` up to `line 1000000`, and fails at the first failed write.
+-}
 flood : Stream.Writable Bytes -> Int -> Task Stream.Error ()
 flood out i =
     if i > 1000000 then

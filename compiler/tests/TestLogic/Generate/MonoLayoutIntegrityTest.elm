@@ -1,39 +1,36 @@
 module TestLogic.Generate.MonoLayoutIntegrityTest exposing (suite)
 
-{-| Runs the four layout checks of `TestLogic.Generate.MonoLayoutIntegrity` on
+{-| Runs the three layout checks of `TestLogic.Generate.MonoLayoutIntegrity` on
 the standard catalogue of test programs, so that a monomorphized graph whose
 record and tuple constructions do not match their types, whose record accesses
-name fields their record types lack, whose constructor tags are out of step
-with constructor order, or whose record and tuple types carry stale hashes,
-fails a test on any of those programs, not only on a hand-picked few.
+name fields their record types lack, or whose constructor tags are out of step
+with constructor order, fails a test on any of those programs, not only on a
+hand-picked few.
 
 The programs are the ones `SourceIR.Suite.StandardTestSuites.expectSuite`
 gives to an expectation: the source programs built by each `SourceIR` case
-module it includes. Every checker compiles a program with
-`TestLogic.TestPipeline.runToMono`, the production pipeline, which stops
-before global optimization. A _layout_ here is the shape a record, tuple or custom
-type has in the graph; for a custom type it is the graph's `ctorShapes` entry,
-the list of its constructors with their tags and field types.
+module it includes. Each checker compiles a program with
+`TestLogic.TestPipeline.runToMono`, which runs the production pipeline, solver
+engine included, and stops before global optimization. A _layout_ here is the
+shape a record, tuple or custom type has in the graph; for a custom type it is
+the graph's `ctorShapes` entry, the list of its constructors with their tags and
+field types.
 
 What the tests establish, one group per checker, as
 `TestLogic.Generate.MonoLayoutIntegrity` states each check in full:
 
-  - `expectRecordTupleLayoutsComplete`: every record creation names exactly
-    its type's fields, every tuple creation matches its tuple type, every
-    record update keeps its record's type, and every tuple type has 2 or 3
-    elements.
+  - `expectRecordTupleLayoutsComplete`: a record creation names its type's
+    fields and no others, a tuple creation matches its tuple type, and a
+    record update keeps its record's type.
   - `expectRecordAccessMatchesLayout`: each record access and record update
     is applied to an expression whose type is a record with the named fields,
     and an access has its field's type.
   - `expectCtorLayoutsConsistent`: in every `ctorShapes` entry, each
     constructor's tag is the one `CtorTag.effective` gives its position.
 
-Every expression is visited, including those a case holds inline in its
-decision tree.
-
 Among what is not tested: programs from the `SourceIR` case modules that
-`StandardTestSuites` leaves out; graphs built by the solver engine or after
-global optimization; and constructor field counts and field types.
+`StandardTestSuites` leaves out; graphs built by the substitution engine or
+taken after global optimization; and constructor field counts and field types.
 
 -}
 

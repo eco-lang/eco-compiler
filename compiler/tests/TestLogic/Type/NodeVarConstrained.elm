@@ -37,7 +37,9 @@ A type-class variable is one whose name starts with `number`, `comparable`,
 `Compiler.Core.Name.isNumberType` and its siblings make.
 
 Only a node whose whole type is a bare type variable can fail. A structured
-type such as `List a` passes whatever variables it contains.
+type such as `List a` passes whatever variables it contains. The expression that
+is the whole body of an unannotated let-bound definition passes too, since the
+variables of its own type count as binders there.
 
 The kinds checked are `Int`, `Negate`, `Binop`, `If`, `Case`, `Access`,
 `Update`, and `Call` except a call whose function is a kernel reference. The
@@ -259,7 +261,8 @@ checkExpr funcName binders (A.At _ exprInfo) nodeTypes =
                     checkNodeType funcName binders nodeId "Binop" nodeTypes
 
                 Can.Call fn _ ->
-                    -- A direct kernel call is exempt, whatever its type.
+                    -- A direct kernel call is exempt, whatever its type: a kernel
+                    -- reference may have no declared type to bound the result.
                     case fn of
                         A.At _ fnInfo ->
                             case fnInfo.node of

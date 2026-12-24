@@ -1,13 +1,20 @@
 module StreamCodecGzipTest exposing (main)
 
-{-| The compression codecs (plans/eco-system-library.md Phase 6 step 6.3):
+{-| The compression codecs of `Stream.Transformation` must understand data that others compressed,
+work on data that comes in pieces, and report bad data. A codec that only read its own output could
+be wrong in both directions and still pass a round trip.
 
-  - node's zlib output for 1 MiB of text (`StreamCodecFixture`, written by
-    `system-kernel/scripts/gen-stream-codec-fixture.js`), fed in 1000-byte
-    chunks, decompresses to the same text with all three decompressors;
-  - the text written as one 1 MiB chunk round-trips through each compressor
-    and its decompressor (the compressed output arrives in several chunks);
-  - corrupt input and a truncated stream fail both streams (`Stream.Failed`).
+The data is 1 MiB of text. `StreamCodecFixture`, which
+`system-kernel/scripts/gen-stream-codec-fixture.js` writes, holds node's zlib output for it in three
+formats: gzip, deflate and raw deflate.
+
+  - `gzip fixture`, `deflate fixture`, `raw fixture`: node's output, fed in chunks of 1,000 bytes,
+    decompresses to the text.
+  - `gzip round trip`, `deflate round trip`, `raw round trip`: the text, written as one chunk, comes
+    back from each compressor and its decompressor, in more than one chunk.
+  - `gzip compresses`: the gzip output is not empty and is less than 100,000 bytes.
+  - `corrupt`, `truncated`: text that is not gzip data, and the first 1,000 bytes of the gzip
+    fixture, make the stream fail with `Stream.Failed`.
 
 -}
 
@@ -33,11 +40,15 @@ import System
 import Task exposing (Task)
 
 
+{-| The text that the fixtures hold in compressed form.
+-}
 data : String
 data =
     StreamCodecHelp.codecData StreamCodecFixture.dataSize
 
 
+{-| Returns "True" if `base64`, fed in small chunks, decompresses to `data`.
+-}
 decompressFixture : Task Stream.Error (Stream.Transformation Bytes Bytes) -> String -> Task Stream.Error String
 decompressFixture decompressor base64 =
     Stream.fromList (splitBytes 1000 (base64ToBytes base64))
@@ -46,6 +57,9 @@ decompressFixture decompressor base64 =
         |> Task.map (\chunks -> bool (bytesToString (concatBytes chunks) == data))
 
 
+{-| Returns "True" if `data` survives the compressor and then the decompressor, and comes out in
+more than one chunk.
+-}
 roundTrip : Task Stream.Error (Stream.Transformation Bytes Bytes) -> Task Stream.Error (Stream.Transformation Bytes Bytes) -> Task Stream.Error String
 roundTrip compressor decompressor =
     Stream.fromList [ Bytes.Encode.encode (Bytes.Encode.string data) ]
@@ -55,6 +69,8 @@ roundTrip compressor decompressor =
         |> Task.map (\chunks -> bool (List.length chunks > 1 && bytesToString (concatBytes chunks) == data))
 
 
+{-| The number of bytes that `gzip` makes of `data`.
+-}
 compressedSize : Task Stream.Error Int
 compressedSize =
     Stream.fromList [ Bytes.Encode.encode (Bytes.Encode.string data) ]
@@ -63,6 +79,8 @@ compressedSize =
         |> Task.map (\chunks -> List.sum (List.map Bytes.width chunks))
 
 
+{-| Returns "ok" if `gunzip` accepts `input`, or `err` and the reason it failed.
+-}
 failure : List Bytes -> Task x String
 failure input =
     Stream.fromList input
@@ -71,6 +89,8 @@ failure input =
         |> StreamTestHelp.describe
 
 
+{-| Returns the name of a Bool.
+-}
 bool : Bool -> String
 bool b =
     if b then

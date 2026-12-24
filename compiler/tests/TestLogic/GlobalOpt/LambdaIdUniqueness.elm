@@ -3,39 +3,41 @@ module TestLogic.GlobalOpt.LambdaIdUniqueness exposing
     , lambdaIdIssues
     )
 
-{-| `MONO_019` says that within one `MonoGraph` each `lambdaId` names one logical
-lambda: no two `MonoClosure` nodes share a `lambdaId`. Code generation emits a
-nested closure as a function named after its `lambdaId`
-(`Compiler.GenerateMlir.Expr.lambdaSymbolOf`, which looks the uid up in the
-stable lambda symbols of NAME\_001), so two closures sharing one would be two
-functions under one symbol. This module holds the check for that,
-run on the graphs a test program goes through.
+{-| Within one `MonoGraph` each `lambdaId` names one logical lambda: no two
+`MonoClosure` nodes share a `lambdaId`. Code generation emits a nested closure as
+a function whose symbol it finds from the index in the `lambdaId`
+(`Compiler.GenerateMlir.Expr.lambdaSymbolOf`), so two closures sharing one would
+be two functions under one symbol. This module holds the check for that, run on
+the graphs a test program goes through.
 
 `expectLambdaIdUniqueness` takes a source module and runs it through
 `TestLogic.TestPipeline.runToGlobalOpt`, failing if that run fails. It then
 checks three graphs from that one run:
 
-  - the graph straight after monomorphization (`monoGraph`);
-  - the graph after the global optimizer (`optimizedMonoGraph`), which is the
-    one the invariant is stated for, since the inliner copies closure bodies
-    and must give each copy a fresh `lambdaId`;
-  - that graph after `Compiler.MonoOpt.CafHoist.run` at the settings
-    `Compiler.Config.default` gives it, though hoisting is off by default,
-    because the pass moves closures into new specs.
+  - the graph after monomorphization and the representation passes, before the
+    inliner (`monoGraph`);
+  - the graph after the global optimizer (`optimizedMonoGraph`), the one that
+    matters most, since the inliner copies closure bodies and must give each
+    copy a fresh `lambdaId`;
+  - that graph after a further `Compiler.MonoOpt.CafHoist.run` in its full mode.
+    The default configuration hoists constant data only, but the full mode also
+    hoists computations, and so moves closures into new specs.
 
 It fails with one line per `lambdaId` found more than once in a graph, naming
-the graph, the `lambdaId`, and the `SpecId` of every node an occurrence is in.
+the graph, the `lambdaId`, and the `SpecId` of the node each occurrence is in.
 
-The closures looked at are every `MonoClosure` in the expression of a
+The closures looked at are the `MonoClosure`s in the expression of a
 `MonoDefine`, `MonoTailFunc` or port node, at any depth: in calls, closure
 captures and bodies, `let` definitions (both kinds), `if` and `case` branches
 (both the bodies a decision tree holds inline and those it jumps to),
 destructuring, records, tuples, lists and tail-call arguments.
 
-Among what is not checked: `ClosureInfo.srcLambda`, which `MONO_019` explicitly
-allows to repeat; `CallInfo.fastEvaluator`, which names a `lambdaId` rather than
-defining one; and whether a closure found twice is the same closure reached
-twice, since an expression tree reaches each node once.
+Among what is not checked: `ClosureInfo.srcLambda`, which may repeat by design,
+because several copies of a closure can come from one source lambda;
+`CallInfo.fastEvaluator`, which names a `lambdaId` rather than defining one; and
+whether two closures with one `lambdaId` are equal. The walk reaches each place in
+an expression once, so a repeat is two places, and is reported even when the
+closures there are the same.
 
 -}
 
@@ -135,7 +137,7 @@ lambdaIdIssues label (Mono.MonoGraph data) =
         occurrences
 
 
-{-| A comparable key for a `lambdaId`: its module's package author and name,
+{-| Returns a comparable key for a `lambdaId`: its module's package author and name,
 its module name, and its index.
 -}
 lambdaKey : Mono.LambdaId -> ( List String, Int )

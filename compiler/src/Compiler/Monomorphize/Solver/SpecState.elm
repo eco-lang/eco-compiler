@@ -7,42 +7,41 @@ module Compiler.Monomorphize.Solver.SpecState exposing
     , keepFacts
     )
 
-{-| The state file of an entry point: what the solver's work loop made of each
-specialization of the last build, in a form a later build can use
-(plans/incremental-front-end-05-skip-global-phase.md, S5 to S7;
-design\_docs/incremental-builds/stable-ids/m3-global-phase-reuse-design.md).
+{-| Lets a build reuse what the solver's work loop made of each specialization
+(_spec_) in an earlier build, so that a spec whose translation would read the
+same facts again need not be translated. This module makes, reads and checks the
+_state file_ that carries those results over.
 
-The file holds one record per live spec: its filing key, that is its global and
-the type it was demanded at; a hash of everything its translation read of the
-program (`Compiler.Monomorphize.Solver.ReadSet`); its node, its completed type
-and the writes it made to the run's tables, as
-`Compiler.Monomorphize.Solver.SpecCodec` writes them; and the specs its node
-references. It also names, with no record, the constructor specs that only a
-write names.
+The file has a _record_ for each live spec, a spec that the loop's nodes reach
+from the roots. A record holds:
 
-A record _holds_ in this program when the facts its translation read have the
-values they had, and everything it names still exists. A translation is a
-function of its filing key and those facts (MONO\_040, MONO\_042), so the stored
-item is then what the translation would give.
+  - the spec's _filing key_, its global and the type it was demanded at;
+  - hashes of the facts its translation read of the program
+    (`Compiler.Monomorphize.Solver.ReadSet`);
+  - its item: its node, the type it ended with and the writes it made to tables
+    of the run, in the form of `Compiler.Monomorphize.Solver.SpecCodec`;
+  - the specs its node references.
 
-**The warm loop** is the work loop itself: the same worklist, started from the
-same roots. Only the treatment of one work item differs: if the record filed
-under the item's key holds, the stored item is installed, and otherwise the spec
-is translated. Either way the specs its node references are scheduled next, so
-the loop marks what the roots reach over stored and new edges alike, reads no
-record nothing reaches, and drops what an edit made unreachable. The result is
-that of some order of translating every spec, and the output does not depend on
-the order (MONO\_039).
+The file also lists, with no record, the constructor specs that are named only
+by a write.
 
-**One file.** The tables, the facts and the nodes are in one file, written under
-a temporary name and renamed (`Compiler.GenerateMlir.Store`), so there is no
-second file it could disagree with. It is written only when it would change.
+A record _holds_ in a program when the facts its translation read have the
+values they had, and the types, lambda-set members and specs it names can be
+read into the run. The rest of this module rests on a rule of the solver: a
+translation depends on nothing but its filing key and those facts. The item of a
+record that holds is then what the translation would give.
 
-**Order.** Specs are written by the names of their globals, then by their filing
-keys, and the tables fill in that order (`SpecCodec`), so the file depends on the
-program alone: a build that installed records writes the bytes that a build from
-nothing does. `write` therefore copies an installed record's node without
-reading it, and only renumbers the lists that lead from it to the tables.
+**The warm loop** is the usual work loop, with the same worklist and the same
+roots. It differs in one step: when the record of a work item's spec holds,
+`install` puts the stored item in place of a translation. Either way the specs
+that the node references are scheduled next. A record that no root leads to is
+therefore not installed, and what an edit made unreachable gets no node.
+
+**The order of the file.** Specs are written by the name of their global and
+then by the hash of their filing key, and the tables are filled in that order.
+So a build that installed records can write the bytes that a build from nothing
+would. To do that, `write` copies the node of an installed record without
+decoding it, and renumbers only the lists that lead from it to the tables.
 
 @docs Input, noInput, Output, noOutput, outputLine, modeFor
 @docs keepFacts
@@ -104,15 +103,15 @@ type alias Input =
     }
 
 
-{-| No state file.
+{-| The input of a build that uses no state file.
 -}
 noInput : Input
 noInput =
     { mode = Config.CacheOff, bytes = Nothing }
 
 
-{-| What the monomorphizer gives back: the file to write, if it changed, and
-counts for the `STATE` line of `--stats`.
+{-| What the monomorphizer gives back: the state file to write, if there is one
+to write, and counts for the `STATE` line of `--stats`.
 -}
 type alias Output =
     { bytes : Maybe Bytes
@@ -120,28 +119,29 @@ type alias Output =
     }
 
 
-{-| Nothing to write or to report.
+{-| The output with nothing to write or report.
 -}
 noOutput : Output
 noOutput =
     { bytes = Nothing, counts = [] }
 
 
-{-| The counts as one line.
+{-| Returns the counts as one line, each as `name=count`.
 -}
 outputLine : Output -> String
 outputLine o =
     String.join " " (List.map (\( k, n ) -> k ++ "=" ++ String.fromInt n) o.counts)
 
 
-{-| What the state file does in a build: `names.specState`, but nothing where a
-record would not cover what the loop reads or a check needs the loop to run:
+{-| Returns what the state file does in a build. That is `names.specState`, or
+`CacheOff` where a record would not cover what the loop reads, or something else
+needs the specs to be translated:
 
-  - without the solver engine or stable names (NAME\_001), or on a host whose
-    compiler has no hash of itself, which the file's stamp needs;
+  - without the solver engine or without stable names, or when the compiler has
+    no hash of its own executable;
   - with a spec budget, which makes a filing key depend on the specs before it;
-  - with a check, probe or fault of `test`; `test.shuffle` may be on, since no
-    record depends on the order of the work;
+  - with a setting of `test` that is not the default, except for the two that
+    shuffle the work, since no record depends on its order;
   - with `lss.report`, `names.monoKeys` or `names.dump`, whose counts and rows
     come from translating.
 
@@ -173,9 +173,10 @@ modeFor ecoConfig =
         Config.CacheOff
 
 
-{-| The state with the facts of each item kept from here on: what it reads and
-writes (`Engine.StaleLog.facts`), and the filing types and member keys
-(`Engine.MonoKeys`), but no record hashes.
+{-| Returns the state set to keep, from here on, what `write` needs of each
+item: what it reads and writes (`Engine.StaleLog.facts`), and the filing types
+and stable keys (`Engine.MonoKeys`). If `MonoKeys` was off, it is turned on
+without record hashes.
 -}
 keepFacts : S -> S
 keepFacts s =
@@ -203,8 +204,8 @@ keepFacts s =
 -- ====== THE FILE ======
 
 
-{-| A state file. `specs` are in the file's order, and refer to `strings` and
-`rows` by index.
+{-| A state file. `entry` starts with the name of the entry module it is for. The
+`specs` are in the file's order and refer to `strings` and `rows` by index.
 -}
 type alias File =
     { entry : String
@@ -214,8 +215,9 @@ type alias File =
     }
 
 
-{-| A spec. `names` are the strings of its global: author, project, module and
-name, or the field of an accessor.
+{-| A spec of the file. `names` are the strings of its global: author, project,
+module and name, or the field of an accessor. `filing` is the row of its filing
+type and `key` the hash of its filing key. `body` is its record, if it has one.
 -}
 type alias Stored =
     { names : List Int
@@ -225,9 +227,13 @@ type alias Stored =
     }
 
 
-{-| A spec's record: the hash of its definition's facts; the names of the facts
-its translation logged, and their hash; and its item (`SpecCodec.Item`), whose
-`specs` are indexes into the file's.
+{-| A spec's record.
+
+`static` is the hash of the facts that follow from its definition. `reads` are
+the names of the facts its translation logged, and `logged` is their hash. The
+other fields are its item (`SpecCodec.Item`), whose `specs` are indexes into the
+file's.
+
 -}
 type alias Body =
     { static : ( Int, Int )
@@ -242,37 +248,51 @@ type alias Body =
     }
 
 
-{-| The version of the layout below.
+{-| The version of the file's layout, which includes the layout of `SpecCodec`.
+`parse` takes no other.
 -}
 formatVersion : Int
 formatVersion =
     1
 
 
-{-| A key's two parts are below 2^52, so a float holds each exactly.
+{-| Writes the two parts of a hash as floats. Each part is below 2^52, so a
+float holds it exactly.
 -}
 hashE : ( Int, Int ) -> BE.Encoder
 hashE ( a, b ) =
     BE.sequence [ BE.float64 Bytes.LE (toFloat a), BE.float64 Bytes.LE (toFloat b) ]
 
 
+{-| A decoder for a hash written by `hashE`.
+-}
 hashD : BD.Decoder ( Int, Int )
 hashD =
     BD.map2 (\a b -> ( floor a, floor b )) (BD.float64 Bytes.LE) (BD.float64 Bytes.LE)
 
 
+{-| Writes a string as its length in bytes and its UTF-8 bytes.
+-}
 stringE : String -> BE.Encoder
 stringE s =
     BE.sequence [ UE.uintV (BE.getStringWidth s), BE.string s ]
 
 
+{-| A decoder for a string written by `stringE`.
+-}
 stringD : BD.Decoder String
 stringD =
     Codec.tok |> BD.andThen BD.string
 
 
-{-| The bytes of a file. A spec's names and its static hash are left out where
-they are those of the spec before it, as they are for the specs of one global.
+{-| Returns the bytes of a file.
+
+Each spec starts with a number that adds up three flags: 1 when its names are
+those of the spec before it, 2 when it has a record, and 4 when it has no static
+hash other than that of the last record before it. The names and the static hash
+are left out where their flag is set. The logged hash is left out when the
+record has no logged facts.
+
 -}
 encode : File -> Bytes
 encode file =
@@ -351,7 +371,9 @@ encode file =
         )
 
 
-{-| Reads a file; `Nothing` for bytes that `encode` does not write.
+{-| Reads the bytes of a file. It returns `Nothing` for another format version
+and for bytes that are cut short or cannot be decoded. It does not check that
+the indexes are in range, nor that nothing follows the file.
 -}
 parse : Bytes -> Maybe File
 parse bytes =
@@ -425,9 +447,10 @@ parse bytes =
         bytes
 
 
-{-| What a file is for: the entry module, and whether the first type variable of
-the program is a `number`, which every boxed variable of a filing type then
-counts as (`SpecCodec.varRow`).
+{-| Returns the text that a file must have as its `entry` to be used. It names the
+entry module, and says whether the program's type variable 0 is a `number`: that
+variable also stands for the boxed variables of filing types
+(`SpecCodec.varRow`), which then have that class too.
 -}
 entryOf : S -> String
 entryOf s =
@@ -440,6 +463,9 @@ entryOf s =
            )
 
 
+{-| Returns the global with these names (`Stored`), or `Nothing` when they are
+neither four names nor one.
+-}
 globalOf : Array String -> List Int -> Maybe Mono.Global
 globalOf strings names =
     case List.filterMap (\i -> Array.get i strings) names of
@@ -457,10 +483,14 @@ globalOf strings names =
 -- ====== LOADING ======
 
 
-{-| A file as this run can use it. `vals` and `specOf` give what each row and
-each spec of the file is here (-1 for a spec whose type cannot be read);
-`filed` the index of the record filed under each spec that has one, and `usable`
-of those that hold.
+{-| A file as this run can use it.
+
+`vals` and `specOf` say what each row and each spec of the file is here, with -1
+for a spec whose global or type cannot be read. `filed` leads from the `SpecId`
+of a spec that has a record to its index in `specs`, and `usable` does so where
+the record holds. `rawOf` gives a source lambda's id by its holder name. `reader`
+and `table` are for hashing facts (`ReadSet`).
+
 -}
 type alias Warm =
     { file : File
@@ -478,9 +508,10 @@ type alias Warm =
     }
 
 
-{-| The records of a file: how many there are, and how many do not hold because
-of a fact of their definition, of a fact their translation logged, or of
-something they name that is gone.
+{-| How many records of a file were checked (`bodies`), and how many of those do
+not hold. The latter are counted under the first reason found: a fact of the
+definition, a fact the translation logged, or something named that cannot be
+read.
 -}
 type alias Counts =
     { bodies : Int
@@ -490,13 +521,13 @@ type alias Counts =
     }
 
 
-{-| Reads a file into the run `s`, whose signatures are all inferred, and tells
-which records hold. `Nothing` for the file of another entry point.
+{-| Reads a file into the run `s0`, whose signatures are all inferred, and finds
+which records hold. It returns `Nothing` when the file's `entry` is not what a
+file of this run would have.
 
-Every spec the file names is filed in the registry, so that a demand for it,
-from a stored item or a new one, finds it under its number. Nothing is
-scheduled: a spec that is filed but that no finished item references gets no
-node, like one that a discarded translation demanded (MONO\_041).
+Each spec of the file whose type and global can be read is filed in the
+registry, so that a demand for it finds it under its number. Filing schedules
+nothing.
 
 -}
 load : File -> S -> Maybe ( Warm, S )
@@ -557,6 +588,8 @@ load file s0 =
             )
 
 
+{-| Reads the rows of a file into the run, in order, and returns what each is.
+-}
 importRows : Dict String Int -> Array String -> List Row -> S -> ( Array Val, S )
 importRows rawOf strings rows s0 =
     List.foldl
@@ -569,7 +602,8 @@ importRows rawOf strings rows s0 =
         rows
 
 
-{-| Files one spec of the file in the registry, with its stored key.
+{-| Files one spec of the file in the registry and records its stored key. A
+spec whose global or type cannot be read gets the id -1.
 -}
 fileSpec : Dict String Int -> Array String -> Array Row -> Array Val -> Stored -> ( List Int, ( Int, Dict Int Int ), S ) -> ( List Int, ( Int, Dict Int Int ), S )
 fileSpec rawOf strings rows vals spec ( acc, ( index, filed ), s0 ) =
@@ -601,6 +635,9 @@ fileSpec rawOf strings rows vals spec ( acc, ( index, filed ), s0 ) =
             ( -1 :: acc, ( index + 1, filed ), s )
 
 
+{-| The progress of `checkRecord` through the specs of a file. `index` is that
+of the next spec, and `usable` has the records that hold, by their `SpecId`.
+-}
 type alias Checked =
     { index : Int
     , usable : Dict Int Int
@@ -609,6 +646,9 @@ type alias Checked =
     }
 
 
+{-| Decides whether the record of the next spec of a file holds, and counts it.
+A spec without a record, or whose global cannot be read, is passed over.
+-}
 checkRecord : Array String -> Array Val -> Array Int -> ReadSet.Reader -> Stored -> Checked -> Checked
 checkRecord strings vals specOf reader spec acc =
     let
@@ -667,17 +707,22 @@ checkRecord strings vals specOf reader spec acc =
 -- ====== INSTALLING A RECORD ======
 
 
-{-| Tells whether the spec's item is taken from the file.
+{-| Tells whether the spec has a record that holds, which is when `install` can
+take its item from the file.
 -}
 isTaken : Warm -> Mono.SpecId -> Bool
 isTaken warm specId =
     Dict.member specId warm.usable
 
 
-{-| Finishes the work item of a spec from its record instead of translating it:
-its node, its completed type, its writes, and the specs its node references are
-scheduled (`Engine.scheduleReferenced`). `Nothing` when no record of it holds;
-an error when the record cannot be read.
+{-| Finishes the work item of a spec from its record instead of translating it.
+It sets the spec's node and the type the registry has for it, makes the writes
+of the item, and schedules the specs its node references
+(`Engine.scheduleReferenced`).
+
+It returns `Nothing` when the spec has no record that holds, and an error when
+the record cannot be decoded.
+
 -}
 install : Warm -> Mono.SpecId -> S -> Maybe (Result String S)
 install warm specId s0 =
@@ -743,6 +788,8 @@ install warm specId s0 =
                     Just (Ok { s3 | itemAux = { aux3 | currentSpecId = Nothing } })
 
 
+{-| Makes a write of a stored item in this run.
+-}
 applyWrite : Engine.LoopWrite -> S -> S
 applyWrite w s =
     case w of
@@ -760,17 +807,19 @@ applyWrite w s =
 -- ====== WRITING ======
 
 
-{-| Tells whether the file the run started from is the one `write` would make:
-every live spec was installed, and every record was reached.
+{-| Tells whether `write` would only make the file the run started from again:
+the live specs are as many as its records, and each is taken from one.
 -}
 unchanged : Warm -> List Mono.SpecId -> Bool
 unchanged warm live =
     List.length live == warm.counts.bodies && List.all (isTaken warm) live
 
 
-{-| A file being made: the file; the tables as they were filled; what each of
-its specs is in the run; and the run's closure numbers and the number of type
-variables of each record that was encoded, by its spec.
+{-| A file being made. `tables` are the tables as they were filled, and
+`specIds` has the `SpecId` of each of the file's specs. `encoded` has an entry
+for each record that was made from this run's node: the run's numbers of its
+closures and how many type variables it has. `taken` counts the records copied
+from the old file.
 -}
 type alias Written =
     { file : File
@@ -781,6 +830,11 @@ type alias Written =
     }
 
 
+{-| The progress of `write` through the records. `rowMap` and `stringMap` give
+the new index of each row and string of the old file, with -1 for one not copied
+yet. `t` has the tables so far, and `table` is for hashing facts (`ReadSet`).
+`encoded` and `taken` are as in `Written`.
+-}
 type alias Filling =
     { t : Codec.Tables
     , table : ReadSet.Table
@@ -791,24 +845,30 @@ type alias Filling =
     }
 
 
+{-| Returns what the encoder reads of the run.
+-}
 ctxOf : S -> Codec.Ctx
 ctxOf s =
     { reg = s.registry, sources = s.lssMemberTable.sources, classes = s.env.superStatic }
 
 
+{-| Returns the names of the facts that the translation of a spec logged.
+-}
 readsOf : S -> Int -> List String
 readsOf s specId =
     Maybe.withDefault [] (Dict.get specId s.staleLog.readsOf)
 
 
+{-| Returns the writes that the translation of a spec made.
+-}
 writesOf : S -> Int -> List Engine.LoopWrite
 writesOf s specId =
     Maybe.withDefault [] (Dict.get specId s.staleLog.writes)
 
 
 {-| Makes the file of a drained run `s`, whose signatures are all inferred and
-whose reachable specs are `live`. The records of the specs that were installed
-from `warm` are taken from its file.
+whose reachable specs are `live`. The records of specs that were installed from
+the old file are copied from it.
 -}
 write : Maybe Warm -> List Mono.SpecId -> S -> Written
 write maybeWarm live s =
@@ -935,7 +995,7 @@ write maybeWarm live s =
     }
 
 
-{-| A spec without its record.
+{-| Adds a spec, without its record, to the list.
 -}
 headOf : Codec.Ctx -> S -> ( String, ( Int, Int ), Int ) -> ( List ( Int, Stored ), Codec.Tables ) -> ( List ( Int, Stored ), Codec.Tables )
 headOf ctx s ( _, key, sid ) ( acc, t ) =
@@ -974,6 +1034,8 @@ headOf ctx s ( _, key, sid ) ( acc, t ) =
                     ( ( sid, { names = [], filing = row, key = key, body = Nothing } ) :: acc, t1 )
 
 
+{-| Returns the indexes of the strings, adding those that are new to the tables.
+-}
 addStrings : List String -> Codec.Tables -> ( List Int, Codec.Tables )
 addStrings ss t0 =
     List.foldl
@@ -987,7 +1049,8 @@ addStrings ss t0 =
         |> Tuple.mapFirst List.reverse
 
 
-{-| The record of a spec this run translated.
+{-| Makes the record of a spec that this run translated. There is none when the
+spec has no node.
 -}
 newBody : Codec.Ctx -> ReadSet.Reader -> Dict Int Int -> S -> Int -> Filling -> ( Maybe Body, Filling )
 newBody ctx reader indexOf s sid f =
@@ -1028,7 +1091,8 @@ newBody ctx reader indexOf s sid f =
             ( Nothing, f )
 
 
-{-| The record of an installed spec, its lists renumbered for the new file.
+{-| Copies a record of the old file, with its lists renumbered for the new file.
+The blob stays as it is.
 -}
 copyBody : Warm -> Dict Int Int -> Body -> Filling -> ( Body, Filling )
 copyBody warm indexOf body f0 =
@@ -1051,6 +1115,8 @@ copyBody warm indexOf body f0 =
     ( { body | rows = rows, strings = strings, reads = reads, specs = List.map newSpec body.specs }, f3 )
 
 
+{-| Copies rows of the old file and returns their new indexes.
+-}
 copyRows : Warm -> List Int -> Filling -> ( List Int, Filling )
 copyRows warm is f0 =
     List.foldl
@@ -1064,6 +1130,8 @@ copyRows warm is f0 =
         |> Tuple.mapFirst List.reverse
 
 
+{-| Copies strings of the old file and returns their new indexes.
+-}
 copyStrings : Warm -> List Int -> Filling -> ( List Int, Filling )
 copyStrings warm is f0 =
     List.foldl
@@ -1077,6 +1145,9 @@ copyStrings warm is f0 =
         |> Tuple.mapFirst List.reverse
 
 
+{-| Copies a string of the old file, unless that is done, and returns its new
+index.
+-}
 copyString : Warm -> Int -> Filling -> ( Int, Filling )
 copyString warm i f =
     let
@@ -1093,8 +1164,9 @@ copyString warm i f =
                 ( j, { f | t = t1, stringMap = Array.set i j f.stringMap } )
 
 
-{-| A row after the rows it is made of, then its strings: the order in which
-encoding a type or a member adds them.
+{-| Copies a row of the old file, unless that is done, and returns its new
+index. The rows it is made of come first and then its strings, which is the
+order in which encoding a type or a member adds them.
 -}
 copyRow : Warm -> Int -> Filling -> ( Int, Filling )
 copyRow warm i f0 =
@@ -1129,11 +1201,15 @@ copyRow warm i f0 =
 -- ====== CHECKS ======
 
 
-{-| How the records of an old file stand against those a build from nothing
-made. `kept` hold and are what was made; `wrong` hold and are not, which must
-never be; `changed` do not hold and differ; `idle` do not hold and are the same;
-`fresh` were made and have none in the old file; `gone` are in the old file for
-specs that are no longer live. `examples` name the first wrong ones.
+{-| How the records of an old file stand against those that a build from nothing
+made.
+
+`kept` hold and are what was made. `wrong` hold and are not, which is an error.
+`changed` do not hold and differ. `idle` do not hold and are the same. `fresh`
+counts the records that were made and have none in the old file, and `gone` the
+rest of the old records, such as those of specs that are no longer live.
+`examples` describes up to ten of the wrong ones.
+
 -}
 type alias Verdict =
     { kept : Int
@@ -1147,8 +1223,8 @@ type alias Verdict =
 
 
 {-| Compares the records of `warm`, an old file loaded into a copy of the
-drained run, with those of the file `written` that the run made (`write` with
-no old file).
+drained run, with those of `written`, the file the run made without an old one.
+The old records are renumbered for the new file first.
 -}
 verify : Warm -> Written -> Verdict
 verify warm written =
@@ -1221,7 +1297,8 @@ verify warm written =
     { final | gone = warm.counts.bodies - final.kept - final.wrong - final.changed - final.idle }
 
 
-{-| The parts in which two records of one file differ.
+{-| Returns the names of the parts in which two records differ, both numbered
+for one file.
 -}
 differences : Body -> Body -> List String
 differences a b =
@@ -1243,15 +1320,22 @@ differences a b =
         ]
 
 
+{-| Returns the global and the key of a spec, for a message.
+-}
 nameOf : Written -> Stored -> String
 nameOf written spec =
     Maybe.withDefault "?" (Maybe.map MonoKeys.monoGlobalName (globalOf (Array.fromList written.file.strings) spec.names)) ++ " " ++ MonoKeys.showKey spec.key
 
 
-{-| The result of reading a written file back into the run that made it: `exact`
-nodes are `==` to the run's, source positions aside; `withVars` hold type
-variables, which get new ids, and were compared by encoding them again, as every
-node is; `differ` and `unread` must be 0. `nodeBytes` is the size of the blobs.
+{-| The result of reading a written file back into the run that made it.
+
+`exact` counts the nodes that are `==` to the run's, source positions aside.
+`withVars` counts those that hold type variables: these get new ids, so such a
+node is only encoded again and the result compared. `differ` counts the nodes
+that failed a comparison and `unread` the records that could not be decoded;
+both are errors. `nodeBytes` is the size of the blobs, and `examples` describes
+up to ten of the failures.
+
 -}
 type alias ReadBack =
     { exact : Int
@@ -1263,9 +1347,13 @@ type alias ReadBack =
     }
 
 
-{-| Checks the codec on every record of a file (S6): the file's rows are read
-into the run again, each blob is decoded, and the item is compared with the
-run's and encoded again, which must give the same lists and the same blob.
+{-| Checks that the records this run encoded can be read back. It reads the
+file's rows into the run again and decodes each blob. It compares the item with
+the run's node and type, unless the item has type variables, and encodes it
+again, which must give the same lists and the same blob.
+
+Records that were copied from an old file are skipped.
+
 -}
 readBack : Written -> File -> S -> ReadBack
 readBack written file s0 =
@@ -1381,7 +1469,7 @@ readBack written file s0 =
     ).r
 
 
-{-| A node with every source position the zero one.
+{-| Returns the node with its source positions set to `A.zero`.
 -}
 withoutPositions : Mono.MonoNode -> Mono.MonoNode
 withoutPositions node =
@@ -1402,6 +1490,8 @@ withoutPositions node =
             node
 
 
+{-| Returns the expression with the source positions in it set to `A.zero`.
+-}
 positionless : Mono.MonoExpr -> Mono.MonoExpr
 positionless expr =
     Traverse.mapExpr

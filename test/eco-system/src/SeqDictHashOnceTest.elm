@@ -1,28 +1,28 @@
 module SeqDictHashOnceTest exposing (main)
 
-{-| SeqDict and SeqSet operations that use one key several times in one function
-give the same results whether or not the compiler hashes the key once
-(plans/seqdict-hash-once-per-function.md): natively, the SeqDict and SeqSet
-wrappers are inlined and the hash mode of `Compiler.MonoOpt.Cse` merges the
-repeated hashes of one key in a function, seeing through the inliner's `let`
-aliases. A wrong merge would give a key another key's hash: a missed lookup, a
-duplicate entry, or a trie the validator rejects (`ECO_SEQDICT_VALIDATE=1`).
+{-| A function that uses one key in several SeqDict or SeqSet operations need hash it only once, and
+the compiler merges the repeated hashes (the hash mode of `Compiler.MonoOpt.Cse`, which looks
+through the `let` aliases that inlining the SeqDict wrappers leaves). A wrong merge would give a key
+another key's hash: a missed lookup, a duplicate entry, or an entry in the wrong place in the trie.
+The checks are of sizes, values and lookups. No SeqDict is compared by `==` here, so the native
+check of the trie that `ECO_SEQDICT_VALIDATE=1` turns on does not run.
 
-Every key shape is covered, since tuple and record keys are hashed by typed
-chains that the merge must handle before they are generated: custom-type trees,
-`( String, Int )` tuples with long Strings, records with a long String field,
-Strings, and three Strings that share a hash (as in SeqDictCollisionTest).
+The key shapes are custom-type trees, `( String, Int )` tuples with long Strings, records with a
+long String field, Strings, and among those three Strings that share a hash natively (as in
+SeqDictCollisionTest). Tuples and records are there because their hashes are generated from the
+type, and the merge must come before that.
 
-  - `probe`: `get`, then `insert` on a miss, of one key in one function; each
-    list holds every key twice, so the second pass finds every key.
-  - `inAll`: `member k d1 && member k d2 && member k d3`.
-  - `addThenHas`: `SeqSet.insert` then `SeqSet.member` of one key.
+  - `trees`, `tuples`, `records`, `strings`: `probe`, a `get` and then an `insert` on a miss, over a
+    list with repeated keys. The logged pair is the size and the sum of the values.
+  - `inAll`: `member` of one key in three SeqDicts.
+  - `sets`: `SeqSet.insert` and then `SeqSet.member` of one key.
+  - `absent`: a set holding one String does not have another.
 
-The checks are semantic only: that the merge happened is shown by the unit test
-`compiler/tests/Compiler/MonoOpt/CseTest.elm` and by the CSE report on the
-benchmarks. `-- ENV:` reaches only the run, not the compile, so an `off` twin of
-this test could not switch the merge off, and `CHECK-MLIR-NOT` is global over
-the module, where the SeqDict internals hash keys of the same types too.
+Among what is not tested: that hashes are merged at all.
+`compiler/tests/Compiler/MonoOpt/CseTest.elm` tests that, and the pass can print a report. A twin of
+this test with the merge off is not possible with an `ENV` line, which sets the environment of the
+run and not of the compile. Nor would a `CHECK-MLIR-NOT` line do, because it covers the whole
+module, and the SeqDict functions in it hash keys of the same types.
 
 -}
 
@@ -41,6 +41,8 @@ import System
 import Task
 
 
+{-| A key whose hash has to walk several objects.
+-}
 type Tree
     = Leaf Int
     | Node Tree Tree
@@ -51,7 +53,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
-{-| `get` then, on a miss, `insert` of one key: two hashes of `k` in one function.
+{-| Returns `d` with `k` mapped to `v` if `k` was absent, and otherwise `d` itself: two hashes of
+`k` in one function.
 -}
 probe : k -> Int -> SeqDict k Int -> SeqDict k Int
 probe k v d =
@@ -63,8 +66,8 @@ probe k v d =
             SeqDict.insert k v d
 
 
-{-| Each key of `keys` probed in turn, with its index as the value; returns the
-size and the sum of the values kept (each key keeps its first index).
+{-| Probes each key of `keys` in turn, with its index as the value, and returns the size and the sum
+of the values. Each key keeps the index of its first occurrence.
 -}
 probeAll : List k -> ( Int, Int )
 probeAll keys =
@@ -75,26 +78,37 @@ probeAll keys =
     ( SeqDict.size d, SeqDict.foldl (\_ v s -> s + v) 0 d )
 
 
+{-| Returns whether `k` is in all three dictionaries: up to three hashes of `k` in one function.
+-}
 inAll : k -> SeqDict k Int -> SeqDict k Int -> SeqDict k Int -> Bool
 inAll k d1 d2 d3 =
     SeqDict.member k d1 && SeqDict.member k d2 && SeqDict.member k d3
 
 
+{-| Returns whether a set that `k` was just inserted into has it, which must be `True`: two hashes
+of `k` in one function.
+-}
 addThenHas : comparable -> Bool
 addThenHas k =
     SeqSet.member k (SeqSet.insert k SeqSet.empty)
 
 
+{-| Returns a tree that differs for each `i`.
+-}
 tree : Int -> Tree
 tree i =
     Node (Leaf i) (Node (Leaf (i * 2)) (Leaf 7))
 
 
+{-| 3,000 characters, put before a number to make keys that differ only at the end.
+-}
 long : String
 long =
     String.repeat 3000 "x"
 
 
+{-| Logs one line for each group of checks.
+-}
 report : () -> ()
 report () =
     let

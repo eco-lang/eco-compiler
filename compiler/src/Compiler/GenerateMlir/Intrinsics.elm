@@ -1,36 +1,30 @@
 module Compiler.GenerateMlir.Intrinsics exposing (operationResultMlirType, unboxOperands, unboxToType, boxFromType, generateOperationOps, withValueEqType)
 
-{-| Emits the MLIR for an intrinsic `Operation`: a kernel call that the back
-end lowers to inline operations instead of a call to the kernel function.
+{-| Some calls, mostly of kernel functions, are compiled to inline operations
+instead. This module writes the MLIR for those that become an `Operation` of
+`Compiler.IR.Kernel.Intrinsics`, and first unboxes the operands that need it.
 
-Which calls are intrinsics, and which `Operation` each becomes, is decided by
-`Compiler.IR.Kernel.Intrinsics`, whose `Intrinsic` docstring says what each
-constructor stands for. The other kind of intrinsic, `ConstructList`, is
-emitted by `Compiler.GenerateMlir.Expr`, because its operands may need boxing.
-This module takes the decision as given and answers three questions about an
-`Operation`: what MLIR type its result has, how its operands are brought to the
-types the operation needs, and which operations compute it.
+The `Intrinsic` docstring of that module says what each constructor of
+`Operation` stands for. The one intrinsic that is not an `Operation`,
+`ConstructList`, is emitted by `Compiler.GenerateMlir.Expr`. For an `Operation`
+this module answers three questions: what MLIR type its result has
+(`operationResultMlirType`), how its operands are converted (`unboxOperands`), and
+which MLIR operations compute it (`generateOperationOps`).
 
-Operands arrive as SSA variables that may be boxed (`!eco.value`) where the
-operation wants a primitive (`i64`, `f64`, `i1` or the Char type).
-`unboxOperands` inserts an `eco.unbox` for each boxed operand in a primitive
-slot. It never boxes; a slot that wants `!eco.value` takes the operand as it
-is. Strings and Lists are always `!eco.value` operands.
+An operand is an SSA variable, which may be boxed, of type `!eco.value`, where the
+operation wants a primitive: an `i64`, an `f64`, an `i1` or a Char.
+`unboxOperands` inserts an `eco.unbox` there. It never boxes, so an operand for a
+slot of type `!eco.value`, such as a String or a List, must be boxed already.
 
-Most operations are one MLIR operation. Three need more: `StringOrderCompare`
-is a three-way compare followed by a test of its sign against zero; `ValueEq`
-with `negate` (`/=`) is `eco.value.eq` followed by `eco.bool.not`; `StringEq`
-is the same with `eco.string.eq`; and `BoolEq`
-without `negate` (`==`) is `eco.bool.xor` followed by `eco.bool.not`, since
-`eco.bool.xor` already computes `/=`. The operations of the extension of
-plans/eco-span-06-eta-expand.md are sequences with loops and a fallback kernel
-call: `CompositeCompare` (`Compiler.GenerateMlir.CompareSpan`), and
-`StringAffix`, `CharCase`, `StringCase`, `StringToInt` and `StringCons`
-(`Compiler.GenerateMlir.StringSpan`). `generateOperationOps` emits every
-operation, these included. `AppendString` is the span sequence of
-`StringSpan.append` while `spanIntrinsics` is on, and otherwise the plain
-`eco.string.append` (H13). `withValueEqType` records the operands' type on an
-`eco.value.eq` under `valueEqTypes`.
+Many operations become a single MLIR operation, or one followed by a negation,
+and are written here. Those on arrays, those of elm/parser, most of those on
+Strings, the case mapping of a Char and the ordering of tuples and lists are
+built by `Compiler.GenerateMlir.ArraySpan`, `ParserSpan`, `StringSpan` and
+`CompareSpan`, mostly as longer sequences.
+
+`unboxToType` and `boxFromType` convert a single variable. With the setting
+`valueEqTypes` on, `withValueEqType` records on an `eco.value.eq` the type of the
+values it compares.
 
 @docs operationResultMlirType, unboxOperands, unboxToType, boxFromType, generateOperationOps, withValueEqType
 
@@ -222,7 +216,7 @@ compareOperandType kind =
 -- ====== UNBOXING HELPERS ======
 
 
-{-| Returns one `eco.unbox` that reads the boxed `var` as a value of
+{-| Returns an `eco.unbox` that reads the boxed `var` as a value of
 `targetType`, together with the fresh variable holding the result.
 -}
 unboxToType : Ctx.Context -> String -> MlirType -> ( List MlirOp, String, Ctx.Context )
@@ -244,8 +238,8 @@ unboxToType ctx var targetType =
     ( [ unboxOp ], unboxedVar, ctx2 )
 
 
-{-| Returns the ops that box the primitive or `i1` value `var` of type
-`fromType` as an `!eco.value`, with the boxed variable.
+{-| Returns an `eco.box` that boxes `var`, a primitive of type `fromType`, as an
+`!eco.value`, together with the fresh variable holding the result.
 -}
 boxFromType : Ctx.Context -> String -> MlirType -> ( List MlirOp, String, Ctx.Context )
 boxFromType ctx var fromType =
@@ -424,7 +418,8 @@ unboxOperand ctx ( ( var, actualType ), expectedType ) =
         ( [], var, ctx )
 
 
-{-| `unboxOperands` for an operation of one operand, rebuilt with `make`.
+{-| Converts the operand of a one-operand operation as `unboxOperand` does, and
+returns the operation `make` builds from the result.
 -}
 unbox1 : Ctx.Context -> (String -> b) -> ( ( String, MlirType ), MlirType ) -> ( List MlirOp, b, Ctx.Context )
 unbox1 ctx make a =
@@ -435,7 +430,7 @@ unbox1 ctx make a =
     ( opsA, make varA, ctxA )
 
 
-{-| `unboxOperands` for an operation of two operands, rebuilt with `make`.
+{-| Does what `unbox1` does for an operation of two operands.
 -}
 unbox2 : Ctx.Context -> (String -> String -> b) -> ( ( String, MlirType ), MlirType ) -> ( ( String, MlirType ), MlirType ) -> ( List MlirOp, b, Ctx.Context )
 unbox2 ctx make a b =
@@ -449,7 +444,7 @@ unbox2 ctx make a b =
     ( opsA ++ opsB, make varA varB, ctxB )
 
 
-{-| `unboxOperands` for an operation of three operands, rebuilt with `make`.
+{-| Does what `unbox1` does for an operation of three operands.
 -}
 unbox3 :
     Ctx.Context
@@ -472,7 +467,7 @@ unbox3 ctx make a b c =
     ( opsA ++ opsB ++ opsC, make varA varB varC, ctxC )
 
 
-{-| `unboxOperands` for an operation of five operands, rebuilt with `make`.
+{-| Does what `unbox1` does for an operation of five operands.
 -}
 unbox5 :
     Ctx.Context
@@ -498,16 +493,20 @@ unbox5 ctx make a b c d e =
 -- ====== INTRINSIC OP GENERATION ======
 
 
-{-| Returns the operations that compute an operation into `resultVar` from its
-operands, which must already have the types the operation needs (see
-`unboxOperands`).
+{-| Returns the MLIR operations that compute `operation` into `resultVar`. Its
+operands must already have the types the operation needs (see `unboxOperands`).
 
-Most operations are one MLIR operation. `StringOrderCompare` is three: an
-`eco.string.cmp3` giving a signed Int, a zero constant, and the comparison
-`op` between the two. `ValueEq` and `BoolEq` with `negate` set are the equality
-into a fresh variable followed by `eco.bool.not`. Two Bools are compared with
-`eco.bool.xor`, which is true when they differ, so `BoolEq` without `negate` is
-the one that gets the `eco.bool.not`.
+`StringOrderCompare` compares the Strings with `eco.string.cmp3`, which gives a
+signed number, and then compares that number with zero by `op`. `ValueEq` and
+`StringEq` with `negate` set are the equality followed by `eco.bool.not`. Two
+Bools are compared with `eco.bool.xor`, which is true when they differ, so it is
+`BoolEq` without `negate` that gets the `eco.bool.not`.
+
+`StringAffix`, `CharCase`, `StringCase`, `StringToInt` and `StringCons` test
+whether they can handle the input inline, and call the kernel function when they
+cannot. `CompositeCompare` calls no kernel function. `AppendString` is one
+`eco.string.append`, or, with the setting `spanIntrinsics` on, the sequence
+`StringSpan.append` builds.
 
 -}
 generateOperationOps : Ctx.Context -> Operation String -> String -> ( Ctx.Context, List MlirOp )
@@ -614,8 +613,8 @@ generateOperationOps ctx operation resultVar =
                 single (Ops.ecoBinaryOp ctx "eco.string.append" resultVar ( a, Types.ecoValue ) ( b, Types.ecoValue ) Types.ecoValue)
 
         AppendList { elemKind } a b ->
-            -- With chunked lists the element kind lets the list template expand the append
-            -- (plans/native-vs-js-gaps.md N1); without, it keeps its C++ lowering (plan 05 D8).
+            -- `kind` lets the native lowering expand the append. Without it, the append is
+            -- a call of the runtime.
             let
                 kindAttrs =
                     if ctx.ecoConfig.list.chunks then
@@ -706,7 +705,7 @@ generateOperationOps ctx operation resultVar =
             StringSpan.cons ctx resultVar c str
 
 
-{-| Wraps the one operation of a single-operation intrinsic as a list.
+{-| Wraps the one operation a builder made as a list.
 -}
 single : ( Ctx.Context, MlirOp ) -> ( Ctx.Context, List MlirOp )
 single =
@@ -738,12 +737,17 @@ emitEqMaybeNegated ctx opName operandTy negate resultVar lhs rhs =
             |> single
 
 
-{-| `ops` with a `type_id` attribute on each `eco.value.eq` among them, the
-type table id of `operandType`, the Mono type both operands of the equality
-have, when the `valueEqTypes` switch is on (plans/jvm-phase5-05, H14); `ops`
-and `ctx` unchanged when it is off, so nothing is registered in the type table.
-With `names.typeDescs` on the attribute is `type`, the symbol of the type's
-descriptor, instead (CGEN\_109, JVM\_EQ\_002).
+{-| Records `operandType`, the type of both operands of an equality, on each
+`eco.value.eq` in `ops`, so that a back end can compare by type. Operations
+nested in a region of one of `ops` are not looked at.
+
+The type is given as a `type` attribute, a reference to the type's descriptor, when
+type descriptors are on (`Context.typeDescsOn`), and otherwise as a `type_id`
+attribute, its id in the type table.
+
+With the setting `valueEqTypes` off, `ops` and `ctx` are returned unchanged. With
+it on, the type is registered even when `ops` has no `eco.value.eq`.
+
 -}
 withValueEqType : Mono.MonoType -> Ctx.Context -> List MlirOp -> ( Ctx.Context, List MlirOp )
 withValueEqType operandType ctx ops =

@@ -1,14 +1,17 @@
 port module PortDirectBuildTest exposing (main)
 
-{-| A host answers each outgoing payload, inside the delivery, with a value built
-straight into the Elm heap (a direct builder, plans/native-port-values.md step 8):
-the name and the list shared from the payload, the bytes written reversed from
-the payload's own bytes, and a custom value. A minor collection runs at the start
-of every direct-builder call (and a major one every third, `ECO_TEST_DIRECT_COLLECT`),
-so every build runs with its values and the program's moving; the program keeps
-a large model across the port calls and checks it afterwards.
+{-| A host may answer a payload while it is being delivered, building the answer straight in the
+Elm heap (a direct build). A collection during the build can move or free objects, so if it misses
+a reference, to a value being built or to one of the program's own, that value can be corrupted.
 
-The host is test/support/DirectHarness.hpp (`directOut` -> `directIn`).
+The host, `directOut` in test/support/DirectHarness.hpp, shares the name and the list of the
+payload, writes the payload's bytes reversed, and adds a custom value. On the native targets it
+runs with collections forced during the direct-builder calls: a minor one before each allocation
+and after most calls, and a major one at every third of those (`ECO_TEST_DIRECT_COLLECT=3`). The
+JVM's host builds the same answer without forcing collections.
+
+The CHECK lines fix each answer, and that a large model held across the port calls is still intact
+when the last answer arrives.
 
 -}
 
@@ -26,31 +29,47 @@ import Dict exposing (Dict)
 import Platform
 
 
+{-| The custom value the host builds from the number of bytes: `Empty` for none, `Small` for up to
+eight, `Large` with a label for more.
+-}
 type Size
     = Empty
     | Small Int
     | Large Int String
 
 
+{-| What the program sends.
+-}
 type alias Out =
     { name : String, data : Bytes, items : List Int }
 
 
+{-| What the host answers: `name` and `items` shared from the payload, its bytes reversed, and
+their number as a `Size`.
+-}
 type alias In =
     { name : String, reversed : Bytes, items : List Int, size : Size }
 
 
+{-| Sends a payload to the host, which answers on `directIn`.
+-}
 port directOut : Out -> Cmd msg
 
 
+{-| Receives the host's answers.
+-}
 port directIn : (In -> msg) -> Sub msg
 
 
+{-| Encodes each number as one unsigned byte.
+-}
 bytesOf : List Int -> Bytes
 bytesOf ns =
     Encode.encode (Encode.sequence (List.map Encode.unsignedInt8 ns))
 
 
+{-| Returns the bytes as a list of unsigned 8-bit values.
+-}
 toList : Bytes -> List Int
 toList bytes =
     let
@@ -65,6 +84,8 @@ toList bytes =
         |> Maybe.withDefault []
 
 
+{-| The payloads sent, with 0, 5 and 100000 bytes, one for each constructor of `Size`.
+-}
 payloads : List Out
 payloads =
     [ { name = "none", data = bytesOf [], items = [] }
@@ -73,22 +94,27 @@ payloads =
     ]
 
 
-{-| A large live model, kept across every port call and checked at the end.
+{-| A dictionary of 20000 entries, held in the model during the port calls and compared at the
+end.
 -}
 bigModel : Dict Int String
 bigModel =
     Dict.fromList (List.map (\i -> ( i, "value " ++ String.fromInt i )) (List.range 1 20000))
 
 
+{-| The large value held across the port calls, and the number of answers still to come.
+-}
 type alias Model =
     { model : Dict Int String, left : Int }
 
 
+{-| An answer from the host.
+-}
 type Msg
     = Got In
 
 
-{-| The name, whether the bytes came back reversed and the list unchanged, and the size.
+{-| Returns the name, whether the bytes came back reversed and the list unchanged, and the size.
 -}
 check : In -> ( String, Bool, Size )
 check got =

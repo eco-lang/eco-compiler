@@ -1,21 +1,23 @@
 module Compiler.MonoOpt.InlineSimplifyWhitelistTest exposing (suite)
 
-{-| Tests that the post-mono inliner's whitelist and blacklist name functions
-by package (plans/seqdict-hash-once-per-function.md, A1), through
-`InlineSimplify.resolveInlineNames` and `InlineSimplify.isWhitelisted`, and
-that `InlineSimplify.unmatchedBareNames` warns about a bare name that matches
-only another package's definition.
+{-| The inliner's whitelist and blacklist name functions as `package:Module.name`, or as a bare
+`Module.name` for the program's own package. If a name matched a module of the same name in another
+package, the setting would silently apply to the wrong function. These tests call the functions of
+`Compiler.MonoOpt.InlineSimplify` that read the names: `resolveInlineNames`, `isWhitelisted` and
+`unmatchedBareNames`.
 
 The tests establish:
 
   - A qualified entry matches its package's definition and not a definition of
     the same `Module.name` in another package.
-  - A bare entry matches the root package's definition only.
-  - A record accessor never matches.
-  - An entry that does not parse matches nothing.
-  - `unmatchedBareNames` warns for a bare configured name that names no
-    definition of the program but one of another package, with the qualified
-    form, and not for a qualified name or a bare name of the program.
+  - A bare entry matches the root package's definition and not another
+    package's.
+  - A record accessor does not match an entry for a function of its name.
+  - An entry that does not parse adds nothing to the resolved names.
+  - `unmatchedBareNames` warns about a bare whitelist name that names no
+    definition of the program but one of another package, and suggests the
+    qualified form. It does not warn about a qualified name or a bare name of
+    the program.
 
 -}
 

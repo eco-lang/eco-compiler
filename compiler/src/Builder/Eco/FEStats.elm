@@ -6,24 +6,26 @@ module Builder.Eco.FEStats exposing
     , prettyPrint
     )
 
-{-| `eco make --stats` reports where the front end spent its time, and this
-module collects and prints those figures.
+{-| The `--stats` flag of a build asks where the front end spent its time, and
+this module collects and prints those figures.
 
 Two kinds of measurement are kept. A _phase_ is one of the whole steps of the
-pipeline, from the dependency check to MLIR generation, and gets one wall-clock
-duration each, and optionally detail lines for its own steps (`recordDetails`);
-the report also shows the time of the run that no phase covers. A _module stage_ is one of three per-module steps (crawl, check,
-build), and gets a histogram over the modules it ran for: how many
-samples fell in each duration bucket, their count, sum, minimum and maximum, and
-the five slowest modules. Each phase and module-stage measurement is wall-clock
-time between the start and the end of its task, so it includes any time the
-task spent waiting.
+pipeline, from the dependency check to MLIR generation, and gets one duration.
+It can also have _detail lines_, the times of its own steps, which its caller
+measures and hands to `recordDetails`. A _module stage_ is one of three
+per-module steps (crawl, check, build), and gets a histogram over the modules it
+ran for: how many samples fell in each duration bucket, their count, sum,
+minimum and maximum, and the five slowest modules. A phase or module stage is
+timed by the wall clock from the start of its task to its success, so the time
+includes any the task spent waiting, and a task that fails is not recorded.
 
-A `Handle` is either disabled, in which case every function here runs the given
-task unchanged and records nothing, or enabled, in which case the figures are
-kept in an `MVar` that each recording takes and puts back, so recordings made
-from concurrent threads do not overwrite one another. `prettyPrint` writes the
-report to stderr.
+A `Handle` says where the figures go. With a disabled one, tasks run untimed and
+nothing is recorded or printed. An enabled one keeps the figures in an `MVar`
+that each recording takes and puts back, so recordings made from concurrent
+threads do not overwrite one another.
+
+A run is timed from `init` to `finalize`, and `prettyPrint` then writes the
+report to stderr. The report also shows how much of that time no phase covers.
 
 @docs Handle
 @docs PhaseName, ModuleStage
@@ -53,8 +55,7 @@ import Utils.Task.Extra as Task
 {-| Where the timing figures of one run go, if anywhere.
 
 `Disabled` records and prints nothing; the wrappers run their task without
-timing it.
-`Enabled` holds the figures recorded so far.
+timing it. `Enabled` holds the figures recorded so far.
 
 -}
 type Handle
@@ -69,7 +70,8 @@ disabled =
     Disabled
 
 
-{-| Whether the handle records, that is, whether `--stats` is on.
+{-| Tells whether the handle records figures, so that a caller can skip work that
+only a report needs.
 -}
 isEnabled : Handle -> Bool
 isEnabled handle =
@@ -81,12 +83,16 @@ isEnabled handle =
             True
 
 
-{-| One of the front-end phases that are each timed as a whole. A phase
-appears in the report under the label it is given here: dependency check,
-parse / check / build, typed graph load, id assignment, pre-mono passes,
-monomorphization, representation, inline + simplify, global optimization,
-post-opt census and MLIR codegen. A phase can also carry detail lines, the
-times of its own steps (`recordDetails`).
+{-| One of the front-end phases that are each timed as a whole. A phase can also
+carry detail lines, the times of its own steps (`recordDetails`).
+
+Each has a label in the report: `PhaseDeps` is the dependency check, `PhaseLocal`
+is parse / check / build, `PhaseLoad` is typed graph load, `PhaseIds` is id
+assignment, `PhasePreMono` is pre-mono passes, `PhaseMono` is monomorphization,
+`PhaseRepresentation` is representation, `PhaseInlineSimplify` is inline +
+simplify, `PhaseGlobalOpt` is global optimization, `PhaseCensus` is post-opt
+census and `PhaseMlir` is MLIR codegen.
+
 -}
 type PhaseName
     = PhaseDeps
@@ -103,10 +109,16 @@ type PhaseName
 
 
 {-| One of the three per-module steps, each of which gets its own per-module
-histogram. In `Builder.Build`, `Crawl` times finding and crawling a module's
-source file, `Check` times checking a module from its crawl status, and `Build`
-times compiling a module, which happens only for modules not reused from the
-cache.
+histogram.
+
+In `Builder.Build`, `Crawl` times finding a module and crawling its source file,
+if it has one, including the wait for the imports whose crawl it starts. `Check`
+times getting a module's result from its crawl status, including any wait for its
+imports' results and any compilation of the module. `Build` times that
+compilation alone, so a module reused from the cache has no sample in it. A file
+given to the build that lies outside the source directories is not timed by any
+of the three.
+
 -}
 type ModuleStage
     = Crawl
@@ -118,10 +130,11 @@ type ModuleStage
 -- ====== INTERNAL STATE ======
 
 
-{-| Everything an enabled handle has recorded: the run's start and end times, one
-duration per phase that has run, and one histogram per module stage that has
-had a sample. Times are milliseconds since the epoch. `phases` and `modules`
-are keyed by `phaseOrd` and `stageOrd`.
+{-| Everything an enabled handle has recorded: the run's start and end times, the
+start and end of each phase that has succeeded, one histogram per module stage
+that has had a sample, and the detail lines given for a phase, each a label and a
+duration in milliseconds. `startMs` and `endMs` are milliseconds since the epoch.
+`phases` and `details` are keyed by `phaseOrd`, and `modules` by `stageOrd`.
 
 `endMs` equals `startMs` until `finalize` is called.
 
@@ -500,10 +513,14 @@ insertDescending (( _, ms ) as entry) list =
 -- ====== PRETTY-PRINT ======
 
 
-{-| Writes the report to stderr: each phase's duration, or `(not run)`, then a
-one-line summary of each module stage that has samples, the total from `init`
-to the last `finalize`, and then each stage's histogram in full with its
-slowest modules. Writes nothing with a disabled handle.
+{-| Writes the report to stderr, or nothing with a disabled handle.
+
+The report has a row for each phase, with its duration or `(not run)`, followed
+by the phase's detail lines. Then come a one-line summary of each module stage
+that has samples, the time no phase covers, and the total from `init` to the last
+`finalize`, which is 0 without a `finalize`. Last is each of those stages'
+histogram in full with its slowest modules.
+
 -}
 prettyPrint : Handle -> Task Never ()
 prettyPrint handle =
@@ -946,7 +963,7 @@ modifyState mvar f =
 -- ====== ENCODERS / DECODERS ======
 
 
-{-| Produces the encoder that writes `s` into the MVar.
+{-| Produces the encoder for `s` that the MVar functions of `Utils.Main` take.
 -}
 stateEncoder : State -> Bytes.Encode.Encoder
 stateEncoder s =

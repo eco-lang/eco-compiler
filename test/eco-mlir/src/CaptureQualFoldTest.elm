@@ -10,16 +10,14 @@ it the lambda `\x acc -> f x :: acc`. It is called with `double`, with
 
 ## eco
 
-Exercises capture-qualified lambda members (plans/lss-capture-qualified-members.md).
-The lambda `myMap` passes to `myFoldr` captures `f`, whose lambda set differs
-in each of the three specializations of `myMap`, so its three copies are three
-members and `myFoldr` is specialized once for each. Each copy of `myFoldr`
-then sees a one-member set and calls it directly. Before capture signatures
-the three copies shared one member, `myFoldr` had one specialization, and its
-call `fn y (...)` was declined (the copies' bodies and capture layouts differ)
-and compiled as a generic `segmentation_unknown` call, which the
-CHECK-MLIR-NOT lines rule out. The runtime twin is
-test/eco-elm/src/CaptureQualMapTest.elm.
+The lambda that `myMap` passes to `myFoldr` captures `f`, which is a different function in each of
+the three uses. The compiler must tell the three copies of the lambda apart by what they capture, so
+that `myFoldr` gets a specialization for each and calls it directly. If the copies counted as one
+function, `myFoldr` would have one specialization, whose call `fn y (...)` could not be resolved to
+one of them. The output would still be right, so the CHECK-MLIR-NOT lines assert that the program
+has no generic application.
+
+`test/eco-elm/src/CaptureQualMapTest.elm` checks the results of the same program.
 
 -}
 
@@ -33,6 +31,8 @@ test/eco-elm/src/CaptureQualMapTest.elm.
 import Html exposing (text)
 
 
+{-| Folds a list from the right. The call of `fn` is the one that must be direct.
+-}
 myFoldr : (a -> b -> b) -> b -> List a -> b
 myFoldr fn acc xs =
     case xs of
@@ -43,21 +43,29 @@ myFoldr fn acc xs =
             fn y (myFoldr fn acc ys)
 
 
+{-| Maps `f` over a list with `myFoldr`, through a lambda that captures `f`.
+-}
 myMap : (a -> b) -> List a -> List b
 myMap f xs =
     myFoldr (\x acc -> f x :: acc) [] xs
 
 
+{-| Doubles a number. It is one of the functions mapped.
+-}
 double : Int -> Int
 double x =
     x * 2
 
 
+{-| Squares a number. It is one of the functions mapped.
+-}
 square : Int -> Int
 square x =
     x * x
 
 
+{-| Adds `k` to each number, mapping a lambda that captures `k`.
+-}
 shiftAll : Int -> List Int -> List Int
 shiftAll k xs =
     myMap (\x -> x + k) xs

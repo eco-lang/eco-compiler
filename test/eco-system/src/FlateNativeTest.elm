@@ -1,11 +1,13 @@
 module FlateNativeTest exposing (main)
 
-{-| `folkertdev/elm-flate` inflates raw deflate, zlib and gzip data, and a stored (level 0)
-stream, to the same bytes on the native and JS backends. eco's native `Bitwise` is 64-bit
-where elm/core's is 32-bit (CGEN_085), and the eco compiler unpacks package archives with this
-package (plans/compiler-io-on-eco-system.md D4, P0). The fixtures are Python `zlib`/`gzip`
-output of 15537 bytes of Elm-like words; the check is the length and the byte sum modulo
-1000003.
+{-| Checks that `folkertdev/elm-flate`, with which the eco compiler unpacks downloaded packages,
+inflates correctly. The package works on 32-bit words with `Bitwise`, whose native integers have 64
+bits, so a bit left above the 32nd could give wrong bytes.
+
+The first three fixtures hold the same 15537 bytes of Elm-like words, as a raw deflate stream, a
+zlib stream and a gzip file. The fourth is one stored (uncompressed) block with the first 1000 of
+those bytes. The checks compare the length and the sum of the bytes, not the bytes themselves.
+
 -}
 
 -- CHECK: raw: 15537 321919
@@ -22,7 +24,7 @@ import Stream
 import System
 
 
-{-| The bytes the hexadecimal text spells.
+{-| Returns the bytes that lower-case hexadecimal text spells.
 -}
 fromHex : String -> Bytes
 fromHex text =
@@ -45,7 +47,7 @@ fromHex text =
     Encode.encode (Encode.sequence (pairs (String.toList text)))
 
 
-{-| The length and the byte sum modulo 1000003 of the inflated bytes, or "failed".
+{-| Returns the length of the inflated bytes and their sum modulo 1000003, or "failed".
 -}
 summary : Maybe Bytes -> String
 summary result =
@@ -91,6 +93,8 @@ main =
         )
 
 
+{-| The 15537 bytes as a raw deflate stream, with no header or checksum.
+-}
 rawDeflate : Bytes
 rawDeflate =
     fromHex
@@ -157,6 +161,8 @@ rawDeflate =
         )
 
 
+{-| The same bytes in a zlib stream.
+-}
 zlibWrapped : Bytes
 zlibWrapped =
     fromHex
@@ -223,6 +229,8 @@ zlibWrapped =
         )
 
 
+{-| The same bytes in a gzip file.
+-}
 gzipWrapped : Bytes
 gzipWrapped =
     fromHex
@@ -290,6 +298,8 @@ gzipWrapped =
         )
 
 
+{-| The first 1000 of the bytes in one stored block of a raw deflate stream.
+-}
 stored : Bytes
 stored =
     fromHex

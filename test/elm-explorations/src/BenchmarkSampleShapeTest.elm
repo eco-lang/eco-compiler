@@ -1,9 +1,10 @@
 module BenchmarkSampleShapeTest exposing (main)
 
-{-| `Benchmark.LowLevel.sample` succeeds with a Float time in milliseconds
-(plans/eco-0.3.0-elm-explorations-06-benchmark-kernel.md, test 2). Timings are checked for their
-shape only (decision D4): no run is negative, 100000 runs of real work take some time, and take
-at least as long as 1000 runs.
+{-| `Benchmark.LowLevel.sample` succeeds with a Float, the elapsed time in milliseconds.
+
+Timings vary from run to run, so only their shape is checked: 0 runs take no negative time, 100000
+runs of real work take some time, and they take at least as long as 1000 runs. That the unit is
+milliseconds is not checked.
 
 -}
 
@@ -15,15 +16,22 @@ import Benchmark.LowLevel as LowLevel
 import Task
 
 
+{-| The end of `run`, whether it succeeded or failed.
+-}
 type Msg
     = Done
 
 
+{-| An operation with real work to time: it sums the numbers from 1 to 100.
+-}
 op : LowLevel.Operation
 op =
     LowLevel.operation (\_ -> List.foldl (+) 0 (List.range 1 100))
 
 
+{-| Samples `op` 0, 1000 and 100000 times and logs the three comparisons. A sample that fails
+leaves them unlogged.
+-}
 run : Task.Task LowLevel.Error ()
 run =
     LowLevel.sample 0 op

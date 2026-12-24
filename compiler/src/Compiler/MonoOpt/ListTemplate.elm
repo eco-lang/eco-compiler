@@ -3,19 +3,21 @@ module Compiler.MonoOpt.ListTemplate exposing
     , derive, empty, lookup, report, blacklist
     )
 
-{-| Decides which specializations of elm/core's `List` functions code generation emits as one
-`eco.list.*` template op (plans/eco-span-05-list.md D6), and what each op needs: the slot kinds of its
-inputs and result, and, for an op with a callback, the code the callback can only be.
+{-| For some of elm/core's `List` functions, code generation can replace the whole body by one
+_template op_, an `eco.list.*` operation that does the work of the function. This module decides
+which specializations get one, and collects what each op has to be told.
 
-A specialization is recognized by origin (`ListCombinators`): the global it was made from is one of the
-twelve functions below in module `List` of elm/core. Nothing is recognized unless `list.chunks` is on (the
-templates build chunked lists, D8). Callback order is free except for folds (SPAN_014), so no callback is
-checked for `Debug`; the `List.map` licence of plans/list-map-mlir-template.md is gone.
+The functions are those with a constructor in `Op`. A specialization is recognized by the global it
+was made from, as `Compiler.MonoOpt.ListCombinators` describes, not by its body. Nothing gets a
+template unless the setting `list.chunks` is on.
 
-The callback is named by a stamp `Compiler.MonoOpt.AbiCloning` left in the specialization's body: on a call
-that applies the callback parameter to the template's number of arguments, on a call of a kernel template
-that receives it (`List.map2` in `indexedMap`), or, one level down, in an elm/core helper the callback is
-passed to (`foldrHelper` in `foldr`, `maybeCons` in `filterMap`). With no stamp the op applies the closure.
+An op is told two kinds of thing. The first is _slot kinds_, which say how a list element or another
+value is held: 1 for an Int, 2 for a Float, 3 for a Char and 0 for a boxed value. The second, for an
+op that takes a callback, is the code the callback can only be, if that is known, so that the op can
+call it directly. `Compiler.MonoOpt.AbiCloning` proves such facts and leaves them in the graph as
+_stamps_. The stamp the graph's `listCallbacks` holds for the specialization is used first. If there
+is none, the specialization's body is searched for a stamp on a use of the callback. If neither
+gives one, the op applies the callback as a function value.
 
 @docs Op, Info, Templates
 @docs derive, empty, lookup, report, blacklist
@@ -33,7 +35,8 @@ import Dict exposing (Dict)
 import Hash
 
 
-{-| The template op a specialization becomes.
+{-| The template op a specialization becomes. Each constructor stands for the elm/core `List`
+function of the same name without the `T`.
 -}
 type Op
     = TMap
@@ -52,9 +55,17 @@ type Op
     | TDrop
 
 
-{-| What code generation needs for one specialization: the op; the callback's code, when a stamp names it;
-the slot kind of the input list's elements (for a copying op, of the lists it copies); and the slot kind of
-the callback's result, or of a fold's accumulator, or of `filterMap`'s payload (0 for the others).
+{-| What code generation needs to know to emit the template op of one specialization.
+
+`callee` is the code the callback can only be. It is `Nothing` when that is not known, and for an op
+without a callback.
+
+`elemKind` is the slot kind of the elements of the input list, and for `TConcat` of the elements of
+the lists inside it.
+
+`resultKind` is the slot kind of the elements of the result for `TMap`, `TIndexedMap` and
+`TFilterMap`, and of the accumulator for `TFoldl` and `TFoldr`. It is 0 for the other ops.
+
 -}
 type alias Info =
     { op : Op
@@ -64,7 +75,11 @@ type alias Info =
     }
 
 
-{-| The templates of a graph, by spec id, with how many were found per op.
+{-| The templates of a graph.
+
+`bySpec` is keyed by SpecId. `counts` is keyed by the name of the `List` function, and holds the
+number of templates and, second, how many of those have a `callee`.
+
 -}
 type alias Templates =
     { bySpec : Dict Int Info
@@ -72,22 +87,23 @@ type alias Templates =
     }
 
 
-{-| No templates.
+{-| The table with no templates.
 -}
 empty : Templates
 empty =
     { bySpec = Dict.empty, counts = Dict.empty }
 
 
-{-| The template for `specId`, if it has one.
+{-| Returns the template for the specialization `specId`, if it has one.
 -}
 lookup : Int -> Templates -> Maybe Info
 lookup specId t =
     Dict.get specId t.bySpec
 
 
-{-| The elm/core functions whose specializations the templates replace, which inlining must leave alone
-(CGEN_071(a)): a body pasted into a caller would escape the replacement. Empty when `list.chunks` is off.
+{-| Returns the names, as `elm/core:List.map`, of the functions whose specializations can get a
+template. Inlining must leave them alone, because a body copied into a caller is not replaced by the
+op. The list is empty when `list.chunks` is off.
 -}
 blacklist : Config.EcoConfig -> List String
 blacklist cfg =
@@ -99,8 +115,8 @@ blacklist cfg =
         []
 
 
-{-| A one-line census: per op, the specializations made templates and how many of them call the callback
-directly.
+{-| Renders the counts as one line: for each op that has templates, `name=n/direct`, where `n` is
+the number of templates and `direct` how many of them have a known callback.
 -}
 report : Templates -> String
 report t =
@@ -111,7 +127,7 @@ report t =
             )
 
 
-{-| The templates of `graph` under `cfg`.
+{-| Finds the templates of `graph`. There are none when `list.chunks` is off in `cfg`.
 -}
 derive : Config.EcoConfig -> Mono.MonoGraph -> Templates
 derive cfg graph =
@@ -159,6 +175,11 @@ derive cfg graph =
                 empty
 
 
+{-| Returns the template op for a recognized `List` function, or `Nothing` when it has none.
+
+The functions with an op must be the ones `blacklist` names.
+
+-}
 opOf : ListCombinators.Combinator -> Maybe Op
 opOf comb =
     case comb of
@@ -208,6 +229,8 @@ opOf comb =
             Nothing
 
 
+{-| Returns the name of the `List` function an op stands for.
+-}
 opName : Op -> String
 opName op =
     case op of
@@ -254,7 +277,8 @@ opName op =
             "drop"
 
 
-{-| The parameters and body of a specialization's node, when it is a function.
+{-| Returns the parameters and body of a `MonoDefine` that holds a function literal or of a
+`MonoTailFunc`, and `Nothing` for any other node.
 -}
 paramsAndBody : Mono.MonoNode -> Maybe ( List ( Name, Mono.MonoType ), MonoExpr )
 paramsAndBody node =
@@ -269,9 +293,12 @@ paramsAndBody node =
             Nothing
 
 
-{-| The `Info` of a specialization of `op`, or `Nothing` when its parameters are not the shape the op takes.
-Its callee is `stamp`, what AbiCloning proved from the callback parameter's type (`listCallbacks`), or
-failing that what `findStamp` finds in the body.
+{-| Returns the `Info` of a specialization of `op`, or `Nothing` when its node is not a function or
+does not have the parameters the op takes.
+
+For an op with a callback, the callee is `stamp`, or what `findStamp` finds in the body when `stamp`
+is `Nothing`.
+
 -}
 infoOf : Array (Maybe Mono.MonoNode) -> Op -> Maybe Mono.CallbackStamp -> Mono.MonoNode -> Maybe Info
 infoOf nodes op stamp node =
@@ -366,7 +393,8 @@ infoOf nodes op stamp node =
                     Nothing
 
 
-{-| The result of a function type after all its stages.
+{-| Returns the result of a function type after all its stages, or the type itself when it is not a
+function.
 -}
 finalResult : Mono.MonoType -> Mono.MonoType
 finalResult t =
@@ -378,15 +406,14 @@ finalResult t =
             t
 
 
-{-| The slot kind of a value of type `t`: 1 Int (and a `number` variable), 2 Float, 3 Char, 0 anything
-else (REP_HEAP_002).
+{-| Returns the slot kind of a value of the given type, as `Compiler.IR.Mono.Abi.slotKind` does.
 -}
 kindOf : Mono.MonoType -> Int
 kindOf =
     MonoAbi.slotKind
 
 
-{-| The slot kind of the elements of the list type `t`, 0 when `t` is not a list.
+{-| Returns the slot kind of the elements of the list type `t`, or 0 when `t` is not a list.
 -}
 elemKindOf : Mono.MonoType -> Int
 elemKindOf t =
@@ -398,10 +425,15 @@ elemKindOf t =
             0
 
 
-{-| The code the local function `fName` can only be, from the first usable stamp in `root`: a call that
-applies `fName` to `arity` arguments with a lambda stamp and no partial-application prefix; a kernel
-template call that receives `fName` (its `callbackStamp`); or, `depth` levels down, the same in a global
-specialization `fName` is passed to, under that specialization's parameter name.
+{-| Returns the code that the local function `fName` can only be, from the first usable stamp found
+in `root`, or `Nothing`.
+
+Three kinds of call give a stamp. The first applies `fName` itself to `arity` arguments, and is
+stamped with the one closure it can reach; a partial application is not accepted. The second passes
+`fName` to a function and has a `callbackStamp`. The third passes `fName` to a global: that global's
+body is searched in the same way for the parameter that receives it. The search goes through at most
+`depth` such calls, one inside the other.
+
 -}
 findStamp : Array (Maybe Mono.MonoNode) -> Int -> Name -> Int -> MonoExpr -> Maybe Mono.CallbackStamp
 findStamp nodes depth fName arity root =
@@ -485,6 +517,8 @@ findStamp nodes depth fName arity root =
     go Nothing root
 
 
+{-| Returns the first `Just` the functions give, calling none after it.
+-}
 firstJust : List (() -> Maybe a) -> Maybe a
 firstJust fs =
     case fs of

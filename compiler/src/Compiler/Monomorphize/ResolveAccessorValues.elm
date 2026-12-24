@@ -11,15 +11,16 @@ surrounding types say what record they read.
 a placeholder in the first place. `rewriteNode` is the rewrite, applied to the
 body of one specialized node.
 
-The rewrite is a single forward pass over an expression. Alongside it, the pass
-records for each local which accessor it is believed to be, or that it is a
-record some of whose fields are accessors. Where branches join, a branch about
-which nothing is known does not count against the other. That knowledge
-allows two replacements:
+The rewrite walks forwards through an expression. As it goes, it records which
+locals are taken to be an accessor, or a record some of whose fields are
+accessors. Where the branches of an `if` or the jump bodies of a `case` join, a
+branch about which nothing is known does not count against the others: with `g`
+unknown, `if c then .a else g` is recorded as `.a`. Two replacements are made:
 
-  - A call whose callee is known to be `.field` and whose first argument has a
+  - A call whose callee is recorded as `.field` and whose first argument has a
     record type becomes a direct `MonoRecordAccess` of that argument. Any
-    further arguments become a call on the field's value.
+    further arguments become a call on the field's value. The callee expression
+    is dropped.
 
   - A placeholder whose expected type, the type its context demands, is a
     one-parameter function from a record to a field type, with no type
@@ -31,9 +32,9 @@ allows two replacements:
 A placeholder that fits neither case is left in place. List elements take the
 list's element type as their expected type, call arguments the callee's
 parameter types, tail-call arguments the types of the parameters they are
-passed to, and record update values the updated field's type; closure
-captures are rewritten with no expected type at all, so a placeholder can
-still survive this pass.
+passed to, and record update values the updated field's type. Some positions,
+such as a closure's captures and the body of a destructuring, are rewritten
+with no expected type at all, so a placeholder can still survive this pass.
 
 @docs accessorTypeNeedsDefer, rewriteNode
 
@@ -165,17 +166,19 @@ rewriteNode home lambdaCounter node =
 -- ============================================================================
 
 
-{-| Which accessor a value is known to be: `AO_Field` names the field it reads.
+{-| Which accessor a value is taken to be: `AO_Field` names the field it reads.
 -}
 type AccessorOrigin
     = AO_Field String
 
 
-{-| What the pass knows about the value of an expression.
+{-| What the pass has recorded about the value of an expression. Where branches
+were joined, it may hold for only some of them (see `joinValueInfo`).
 
-`VI_Unknown` means nothing is known. `VI_Accessor` means the value is the
-accessor for a field. `VI_Record` means the value is a record, and holds what is
-known about some of its fields; a field missing from the dictionary is unknown.
+`VI_Unknown` means nothing is known. `VI_Accessor` means the value is taken to
+be the accessor for a field. `VI_Record` means the value is a record, and holds
+what is recorded about some of its fields; a field missing from the dictionary
+is unknown.
 
 -}
 type ValueInfo
@@ -184,8 +187,8 @@ type ValueInfo
     | VI_Record (Dict String ValueInfo)
 
 
-{-| The context of an expression: in `locals`, what is known about each local
-in scope, by name, a local with nothing known being absent; in `tailParams`,
+{-| The context of an expression: in `locals`, what is recorded about each local
+in scope, by name, a local with nothing recorded being absent; in `tailParams`,
 the parameters of the innermost enclosing tail-recursive function, which a
 `MonoTailCall` passes its arguments to (empty outside one).
 -}
@@ -195,13 +198,16 @@ type alias Env =
     }
 
 
-{-| Combines what is known about the values of two branches into what is known
-about whichever one is taken.
+{-| Combines what is recorded about the values of two branches.
 
-Two different accessors, or an accessor and a record, combine to `VI_Unknown`,
-and two records keep only the fields known alike in both. `VI_Unknown` combined
-with anything gives the other side unchanged, so a branch about which nothing
-is known does not weaken what the other branch says.
+`VI_Unknown` combined with anything gives the other side unchanged. The result
+can therefore be false of the unknown branch: an accessor `.a` combined with an
+unknown function gives `.a`.
+
+Two different accessors, or an accessor and a record, combine to `VI_Unknown`.
+Two records keep the fields listed in both, each combined by these same rules,
+without those that come out as `VI_Unknown`; when none is left the result is
+`VI_Unknown`.
 
 -}
 joinValueInfo : ValueInfo -> ValueInfo -> ValueInfo
@@ -311,19 +317,18 @@ buildAccessorClosure home counter fieldName recordType fieldType expectedType =
     )
 
 
-{-| Rewrites `expr` given what `env` knows about the locals in scope and the
+{-| Rewrites `expr` given what `env` records about the locals in scope and the
 type its context expects, if any. Returns the rewritten expression, what is
-known about its value, and the advanced lambda counter.
+recorded about its value, and the advanced lambda counter.
 
-What is known about a value comes from a placeholder, a local, a record
+What is recorded about a value comes from a placeholder, a local, a record
 creation, a field access on a known record, a `let` body, and the branches of
 an `if`. A `case` reports only what its jump bodies say, not its inline leaves.
 Every other expression, a closure included, reports `VI_Unknown`.
 
 A placeholder reports the accessor it stands for, whether or not it was
-replaced by a closure. A rewritten call on a known accessor with more than one
-argument is rewritten again, so the call on the field's value is itself
-examined.
+replaced by a closure. When a call of a recorded accessor has more than one
+argument, the call on the field's value that replaces it is rewritten in turn.
 
 -}
 rewriteExpr : ModuleName.Canonical -> Int -> Env -> Maybe MonoType -> MonoExpr -> ( MonoExpr, ValueInfo, Int )
@@ -778,8 +783,9 @@ rewriteChoice home counter env maybeExpected choice =
             ( Jump i, counter )
 
 
-{-| The expected types of the first `count` arguments of a call on a function
-of type `funcType`, read through its stages; `Nothing` past the last one known.
+{-| Returns the expected types of the first `count` arguments of a call on a
+function of type `funcType`, read through its stages; `Nothing` past the last
+one known.
 -}
 paramTypes : Int -> MonoType -> List (Maybe MonoType)
 paramTypes count funcType =

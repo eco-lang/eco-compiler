@@ -35,8 +35,8 @@ The tests establish:
     300 entries the table is past the 256 that one-byte references can number,
     so its references are two bytes wide; the test checks the round trip, not
     the width. The string table is built from `TypeTable.collectStrings` alone,
-    so a string it failed to register would come back as a different string and
-    fail these comparisons.
+    so if it failed to register a string of these types, the encoding would
+    crash.
   - Children-first decoding: a hand-written table whose single row is an arrow
     referring to row 0, itself, fails to decode.
   - `refMaybe` returns `Nothing` for `List Int` against a table holding only
@@ -386,14 +386,17 @@ suite =
         ]
 
 
-{-| The stamped type of variable 1, `Int -> List Int`, and the `TypeIds` the stamping would hand the
-encoder for it: the type interned, and variable 1's entry pointing at it.
+{-| The stamped type of variable 1 in `stampedIds`: `Int -> List Int`, with a
+solver root on its arrow.
 -}
 stamped : Can.Type Name
 stamped =
     Can.TLambda (TypeIds.SolverRoot 1) int (listOf int)
 
 
+{-| A `TypeIds` with `stamped` interned and listed for variable 1. Variable 0 has
+no stamped type, and there are no other variables.
+-}
 stampedIds : TypeIntern.TypeIds
 stampedIds =
     let

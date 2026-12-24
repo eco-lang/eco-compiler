@@ -10,8 +10,8 @@ where they can be compared without running type inference again.
 
 `expectTypePreservation` takes the program as a source module, runs it through
 typed optimization with `TestLogic.TestPipeline.runToTypedOpt`, and walks the
-expressions of every definition, port and recursive group in the resulting
-local graph. As it goes it keeps an environment of the local names in scope,
+expressions of every definition and recursive group in the resulting local
+graph. As it goes it keeps an environment of the local names in scope,
 each with the type recorded where it is bound: function parameters,
 tail-recursive definitions and their parameters, `let` definitions (in their
 own bodies too, for a recursive one), destructured names, and the names a
@@ -36,7 +36,7 @@ The check reports:
   - a tail-recursive definition (`TailDef`), top-level or in a `let`, whose
     stored type is not the function type built from its parameters' types
     followed by its body's type, compared as one type so that a type variable
-    is renamed alike in every position (TOPT\_005). This catches a parameter
+    is renamed alike in every position. This catches a parameter
     with a type other than the definition's, a body whose type is not what is
     left of the definition's type after its parameters, and a stored type
     that holds only the result type;
@@ -46,9 +46,10 @@ The check reports:
 Among what is not checked: global references against their annotations, the
 type of a `Def` or of a function expression against its parameters and body,
 the result type of a call, and the types of `let`, `if`, destructuring and the
-remaining expressions, which are only walked into. A local variable with no entry in the environment,
-or a kernel with no entry in the kernel type environment, passes. Constructor,
-enum, box, link, kernel and effect manager nodes are not visited.
+remaining expressions, which are only walked into. A local variable with no
+entry in the environment, or a kernel with no entry in the kernel type
+environment, passes. Nodes that hold no expression, such as those of ports,
+constructors and effect managers, are not visited.
 
 -}
 
@@ -80,15 +81,18 @@ should agree with.
 
 `exprKind` names what disagreed: `"VarLocal"`, `"TrackedVarLocal"`,
 `"VarKernel"`, `"Inline"` for a case branch held in the decision tree,
-`"Jump target n"` for the jump target numbered `n`, `"VarCycle"`, or the
-kind of literal. `storedType` is the type on the expression and
-`expectedType` the type it was compared with; for `"TailDef"`, the
-definition's stored type is `expectedType` and the type built from its
-parameters and body is `storedType`, and for `"TailDef annotation"` the stored
-type is `storedType` and the annotation's type `expectedType`. `context` is the module and name of the
-global the expression is in, without the package, followed by `Def <name>` or
-`TailDef <name>` for each definition the walk entered on the way, whether in a
-`let` or in a recursive group, all separated by spaces.
+`"Jump target n"` for the jump target numbered `n`, `"VarCycle"`,
+`"TailDef"`, `"TailDef annotation"`, or the kind of literal.
+
+`storedType` is the type on the expression and `expectedType` the type it was
+compared with. `"TailDef"` is the other way round: the definition's stored type
+is `expectedType`, and the type built from its parameters and body is
+`storedType`.
+
+`context` is the module and name of the global the expression is in, without
+the package, followed by `Def <name>` or `TailDef <name>` for each definition
+the walk entered on the way, whether in a `let` or in a recursive group, all
+separated by spaces.
 
 -}
 type alias Violation =
@@ -183,7 +187,7 @@ globalToString (TOpt.Global home name) =
 
 {-| Returns the violations in one node.
 
-A definition or port has its expression checked. A recursive group has each of
+A definition has its expression checked. A recursive group has each of
 its values and definitions checked with every name the group defines added to
 the environment, a value with the type of its expression and a definition with
 its declared type, for the `VarCycle` references among them; and each of its
@@ -243,7 +247,8 @@ Five kinds of expression are compared with something: a local variable or a
 recursive-group reference with its type in `env`, a kernel reference with the
 kernel type environment, a case's branches with the case's type (through
 `checkDecider` and `checkJumps`), and a literal other than `Int` with its
-fixed type. A local variable, group reference or kernel with no entry passes.
+fixed type. A tail-recursive definition in a `let` is compared too, by
+`checkDef`. A local variable, group reference or kernel with no entry passes.
 Functions and destructuring add the names they bind to `env` for their
 bodies, and a `let` adds its name for its own body and the body that follows
 it. Every other expression is only walked into. References to globals, enums,
@@ -454,9 +459,9 @@ added to `context`.
 
 A tail-recursive definition's stored type is compared with the function type
 built from its parameters' types and its body's type, and its body is checked
-with its own name and its parameters added to `env`. A plain definition's body is checked with `env` as
-given; its callers have already added its own name, so that a recursive
-definition's references to itself are checked.
+with its own name and its parameters added to `env`. A plain definition's body
+is checked with `env` as given; the callers have already added its own name, so
+that a recursive definition's references to itself are checked.
 
 -}
 checkDef : TypeEnv -> String -> TOpt.Def Name -> List Violation

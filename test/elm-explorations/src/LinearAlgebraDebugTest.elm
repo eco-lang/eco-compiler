@@ -1,10 +1,15 @@
 module LinearAlgebraDebugTest exposing (main)
 
-{-| `Debug.toString` of elm-explorations/linear-algebra values. Elm prints a `Float64Array` through
-its plain-object branch: `{ 0 = 1, 1 = 2, 2 = 3 }`, the elements in storage order (a Mat4
-column-major), numbers as JavaScript prints them (-0 as `0`). eco prints its F64 tensors the same way
-for the four linear-algebra types (HEAP_099). Each type alone, `Just` a Mat4, a record holding a
-Vec3, a list of Vec2, a tuple, and NaN, infinite and -0 elements. The expected output is stock Elm's.
+{-| `Debug.toString` and `Debug.log` print elm-explorations/linear-algebra values as Elm does.
+
+In Elm these values are `Float64Array`s, printed as plain objects: `{ 0 = 1, 1 = 2, 2 = 3 }`, the
+elements in storage order (column by column for a Mat4) and each number as JavaScript prints it,
+with -0 as `0`. Natively eco stores them as tensors, which print another way for other types, so
+the four linear-algebra types need this form of their own.
+
+The program prints each of the four types alone, a Mat4 in a `Just`, vectors inside records, a
+list, a tuple and a custom type, and elements that are NaN, infinite, -0, very large or very
+small. The expected output is stock Elm's.
 
 -}
 
@@ -30,10 +35,14 @@ import Math.Vector3 as V3 exposing (Vec3, vec3)
 import Math.Vector4 as V4 exposing (vec4)
 
 
+{-| A record with a vector field, built through its alias constructor.
+-}
 type alias Body =
     { position : Vec3, mass : Float }
 
 
+{-| A custom type whose constructors hold one and two vectors.
+-}
 type Shape
     = Point Vec2
     | Segment Vec2 Vec2
@@ -48,6 +57,8 @@ main =
         }
 
 
+{-| Logs the values that the expected output lists.
+-}
 report : ()
 report =
     let

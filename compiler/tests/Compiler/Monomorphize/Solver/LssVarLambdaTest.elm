@@ -13,10 +13,11 @@ one specialization of a global; a lambda has no row of its own, so the set of
 the function it returns is recorded with its closure node, in the type of its
 body. The settle pass `settleVarLambda` of `Compiler.Monomorphize.Solver.Monomorphize`
 copies such sets from closure nodes into `LVar` positions of registry rows. It
-writes a position only when the merged evidence for it holds no `LTop` or
-`LVar`, every member of the enclosing set has a recorded closure, and those
-closures take as many parameters as the arrow at the use site; closures that
-share a member but differ in parameter count make the member unusable.
+writes a position only when the merged evidence for it holds a set and no
+`LTop`, `LVar` or `LPartial`, every member of the enclosing set has a recorded
+closure, and those closures take as many parameters as the arrow at the use
+site; closures that share a member but differ in parameter count make the member
+unusable.
 
 The fixture is one module, written here as Elm source:
 
@@ -37,6 +38,13 @@ its body is built as a call whose function is the call `f seed`.
 The function its parameter `f` returns is `mkAdder`'s inner lambda, so the set
 on that result arrow is found in the type of the outer lambda's body.
 
+The set can also come from `mkAdder`'s signature, from which a reference to
+`mkAdder` takes the sets of the functions it returns, as a call does
+(`LssInfer.connectRefSignature`). That gives the inner lambda's raw member, not
+the layout-qualified one its closure carries, so a call through it finds no
+instance and stays generic. A slot filled this way is no `LVar`, and leaves the
+settle pass nothing to write there.
+
 The tests establish:
 
   - Test 1 monomorphizes the fixture with the solver engine and takes, from
@@ -49,18 +57,12 @@ The tests establish:
     singletons: on the parameter's arrow the member the graph's
     `lssMemberOrigins` records as `mkAdder`, which is also a closure member of
     `mkAdder`'s specialization, and on the returned function's arrow a lambda's
-    member, one that `lssMemberOrigins` does not know. Since LSS\_045
-    (2026-12-23) a reference takes that member from `mkAdder`'s signature, as a
-    call does, so it is the inner lambda's raw member and not the
-    layout-qualified one its closure carries: a call through it finds no
-    instance and stays generic. Before, the reference wrote nothing there and
-    the settle pass filled in the closure's member.
+    member, one that `lssMemberOrigins` does not know.
 
-Among what is not tested: the write conditions above as the compiler applies
-them (the strict-cell rule of `varCellMerge` and the arity guard of
-`lambdaHomesOf`, which the module does not expose and no fixture here
-reaches), which stage wrote the sets, and the graph after global
-optimization.
+Among what is not tested: the settle pass's write conditions above, which this
+fixture is not made to reach; whether the inner lambda's member is the raw or the
+layout-qualified one, and so which stage wrote the sets; and the graph after
+global optimization.
 
 -}
 
@@ -213,9 +215,8 @@ runWith srcModule =
         defaults =
             Config.defaultLss
     in
-    -- NoPreMono (plans/staging-honesty-and-production-test-pipeline.md P1.4): this pins an LSS
-    -- analysis rule on a hand-written shape that pre-mono alias forwarding / eta-expansion
-    -- rewrite before the solver sees it.
+    -- Without the pre-monomorphization passes: the test needs this hand-written shape, which
+    -- alias forwarding and eta expansion would rewrite before the solver sees it.
     Pipeline.runSolverMonoWithLimitsNoPreMono Config.defaultLimits
         { defaults | enabled = True }
         srcModule
@@ -321,8 +322,8 @@ isGlobalMember name m (Mono.MonoGraph g) =
             False
 
 
-{-| Reports whether the graph knows no origin for the member `m`, which is so for
-lambdas only.
+{-| Reports whether the graph records no origin for the member `m`. The origins
+table is for members that are not lambdas, so such a member is taken for a lambda.
 -}
 isLambdaMember : Int -> Mono.MonoGraph -> Bool
 isLambdaMember m (Mono.MonoGraph g) =

@@ -1,7 +1,7 @@
 module PipeRun exposing (main)
 
-{-| Writes about 2 MB on stdout, more than a pipe holds, so a reader that closes early makes a
-write fail (plans/eco-run-jit-07-host-binary.md).
+{-| About 2 MB on stdout, more than a pipe usually holds, so that a reader which closes early makes
+a write fail. test/eco-run/run-eco-run-tests.sh checks that eco-run still exits with status 0.
 -}
 
 import Stream

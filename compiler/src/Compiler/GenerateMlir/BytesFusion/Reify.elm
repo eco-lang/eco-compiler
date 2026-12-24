@@ -15,21 +15,22 @@ To _reify_ an expression here is to recognise, purely from its syntax, which
 evaluated. A combinator is identified by looking its specialization up in the
 `SpecializationRegistry` and finding an `elm/bytes` global (`Bytes.Encode.*`,
 `Bytes.Decode.*`, the `Bytes` endianness constructors); a few `elm/core` list,
-comparison and arithmetic functions are recognised the same way, or as the
-kernels they alias.
+comparison and arithmetic functions are recognised the same way, some of them
+also as kernels, and the primitive decoders also as the `Bytes` kernel reads
+they wrap.
 
 The work comes in two halves, one for each direction, and each half has two
 steps: reify an expression into a tree of nodes (`EncoderNode`,
 `DecoderNode`), then flatten the nodes into Loop IR operations (`nodesToOps`,
 `decoderNodeToOps`).
 
-The program has been through the inliner by the time it is reified, so a
+The inliner may have rewritten the program before it is reified, so a
 combinator may appear in more than one form: as a call of the `elm/bytes`
 global, as a curried call `(f a) b`, as the encoder constructor it is defined
-by (`U8`, `I16`, `Utf8`, `Seq`, ...), or behind `let` bindings the inliner
-introduced. An _expression cache_ (`exprCache`, a `Dict` from a `let`-bound name
-to the expression bound to it) lets the reifier see through such bindings: it
-is supplied by the caller and extended with every `let` the reifier walks past.
+by (`U8`, `I16`, `Utf8`, `Seq`, ...), or behind `let` bindings. An
+_expression cache_ (`exprCache`, a `Dict` from a `let`-bound name to the
+expression bound to it) lets the reifier see through such bindings: it is
+supplied by the caller and extended with the `let`s the reifier walks past.
 
 The two halves differ in what happens to a piece they do not recognise. An
 encoder is reified _partially_: an unrecognised subtree becomes an `EOpaque`
@@ -37,7 +38,7 @@ node, written at run time by the ordinary encoder, while the rest is still
 fused. A decoder is all or nothing: one unrecognised piece makes the whole
 reification fail.
 
-Most of the decoder half is the recognition of two `Bytes.Decode.loop` idioms:
+Much of the decoder half is the recognition of two `Bytes.Decode.loop` idioms:
 a count loop, which reads a given number of items, and a sentinel loop, which
 reads integers until one equals a given literal. After inlining, `succeed`,
 `map` and `andThen` may appear as their inlined bodies, so the matchers look
@@ -78,11 +79,10 @@ import Dict exposing (Dict)
 {-| The parameters and body of named functions, keyed by specialization id,
 which the encoder reifier may look inside.
 
-It is used for one thing: when the function mapped over a length-prefixed list
-(see `EncoderNode`) is a named function rather than a lambda, its body is
-looked up here and reified in place of a lambda's. A function missing from the
-table is not looked inside, so an empty table is always safe; it only means
-that such a list is not fused as a loop.
+When the function `f` of a `sequence` over `List.map f xs` (the `ELoop` of
+`EncoderNode`) is a named function rather than a lambda, its body is looked up
+here and reified as a lambda's would be. A function missing from the table is not
+looked inside, and such a list is then not fused as a loop.
 
 -}
 type alias BodyLookup =
@@ -91,7 +91,8 @@ type alias BodyLookup =
 
 {-| One write in a recognised encoder. An encoder reifies to a flat list of
 these: a `sequence` contributes its elements' nodes in order, not a nested
-node.
+node. An expression in a node may have `let`s and destructurings put around it
+that were looked through to reach it.
 
 `EU8` to `EF64` write one fixed-width number, of the width and kind their names
 give. Signed and unsigned writes of the same width share a node, since they
@@ -104,13 +105,13 @@ widths are known only at run time.
 
     sequence (unsignedInt32 endian (List.length xs) :: List.map f xs)
 
-which reifies to an `EU32` followed by an `ELoop`. `itemWrites` are the writes
+which can reify to an `EU32` followed by an `ELoop`. `itemWrites` are the writes
 for one element, each of a constant width (see `FixedWrite`). `itemVar` is the
 name by which `itemWrites` refer to the current element, and `itemType` is its
 type. `iterExpr` is `xs`, and `countExpr` is the `List.length xs` call itself,
 also used to size the buffer.
 
-The same loop with no length before it, `sequence (List.map f xs)`, reifies to
+The same loop with no length before it, `sequence (List.map f xs)`, can reify to
 an `ELoop` alone whose `countExpr` is `Nothing`: the buffer is then sized by
 counting the list's elements at run time.
 
@@ -163,9 +164,10 @@ fails the decoder.
 `DMap` to `DMap5` run their decoders in order and apply the function
 expression to their results.
 
-`DLengthPrefixedString` and `DLengthPrefixedBytes` are the `andThen` shape
-that reads an integer and then a string or bytes value of that length.
-`DAndThen` is any other recognised `andThen`: the first decoder, the name of the
+`DLengthPrefixedString` and `DLengthPrefixedBytes` read an integer and then a
+string or bytes value of that length.
+
+`DAndThen` is an `andThen` in general form: the first decoder, the name of the
 callback's parameter, and the decoder the callback's body reifies to.
 
 `DCountLoop` is a `loop` that reads a given number of items; `DSentinelLoop`
@@ -214,9 +216,9 @@ type LengthDecoder
 {-| Where the number of items of a `DCountLoop` comes from.
 
 `CountConst` is an `Int` literal, written directly or bound by a `let`.
-`CountFromVar` names a local variable: either an `andThen` callback's
-parameter, whose value is an earlier read, or a variable in scope where the
-decoder is compiled.
+`CountFromVar` names any other local variable. The parameter of an enclosing
+`andThen` callback stands for the result of that `andThen`'s first decoder; any
+other variable is compiled as an expression where the loop is emitted.
 
 -}
 type CountSource
@@ -225,16 +227,15 @@ type CountSource
 
 
 {-| Reifies an encoder expression into the list of writes it performs, or
-returns `Nothing` when nothing of it was recognised.
+returns `Nothing` when that list would be a single `EOpaque`.
 
 Recognition is partial: a subtree that is not recognised becomes an `EOpaque`
-node and the rest is still reified. When the result would be a single
-`EOpaque` node, the result is `Nothing`, since a fused encoder that only hands its
-value to the run-time encoder gains nothing over calling it directly.
+node and the rest is still reified. A single `EOpaque` is refused because a fused
+encoder that only hands its value to the run-time encoder gains nothing over
+calling it directly.
 
-`bodyLookup` supplies the bodies of named functions mapped over a
-length-prefixed list (see `BodyLookup`), and `exprCache` the expressions bound
-to `let` names in scope.
+`bodyLookup` supplies the bodies of named functions mapped over a list (see
+`BodyLookup`), and `exprCache` the expressions bound to `let` names in scope.
 
 -}
 reifyEncoderWith : BodyLookup -> Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> Mono.MonoExpr -> Maybe (List EncoderNode)
@@ -264,13 +265,13 @@ reifyEncoderHelp bodyLookup registry exprCache expr =
 {-| Reifies an encoder expression, or returns `Nothing` when its outermost form
 is not recognised.
 
-Recognised forms are a call of a `Bytes.Encode` function, directly, curried,
-or through a local variable bound to a partial call; a `let`, whose binding is
-added to `exprCache` and put around every value under it that reads it (see
-`letInNode`); a destructuring, which is put around every value under
-it (see `destructInNode`); and a local variable bound in `exprCache`. The encoders
-inside a recognised `sequence` are reified with `reifyEncoderHelp`, so they may
-still be opaque.
+Recognised forms are a call that `reifyBytesEncodeCall` accepts, direct, curried,
+or through a local variable bound to a partial call; a `let` of a `MonoDef`, whose
+binding is added to `exprCache` and put around every value under it that reads it
+(see `letInNode`); a destructuring, which is put around every value under
+it (see `destructInNode`); and a local variable bound in `exprCache`. The elements
+of a list literal given to `sequence` are reified with `reifyEncoderHelp`, so they
+may still be opaque.
 
 -}
 reifyEncoderHelpStrict : BodyLookup -> Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> Mono.MonoExpr -> Maybe (List EncoderNode)
@@ -399,7 +400,7 @@ bindLoopLists nodes =
 
 {-| Returns every expression the nodes compute at run time: each write's
 value, and each loop's list, count and item values. A loop's item values may
-refer to its `itemVar`, which none of the other expressions can see.
+refer to its `itemVar`, which is bound only inside the loop.
 -}
 nodeExprs : List EncoderNode -> List Mono.MonoExpr
 nodeExprs nodes =
@@ -460,8 +461,7 @@ nodeExprs nodes =
 A function whose parameter is a pattern, such as `encode (Triangle t) = ...`,
 starts with a destructuring that binds `t`, and the values its writes take
 refer to `t`. Each of those values is compiled on its own, so each gets the
-destructuring that binds what it refers to; the repeated projections are
-pure and are merged later.
+destructuring that binds what it refers to.
 
 -}
 destructInNode : Mono.MonoDestructor -> EncoderNode -> EncoderNode
@@ -480,9 +480,9 @@ A `let` inside an encoder, such as `tile` in
         in
         sequence [ unsignedInt32 LE tile.left, ... ]
 
-is looked through to find the encoder, so nothing else compiles it. Each value
-that reads it gets the binding, as with `destructInNode`. That includes a
-destructuring of it, `let (Tri t) = f x`, which binds `_v0 = f x` and reads
+is looked through to find the encoder, and each value that reads it gets the
+binding, as with `destructInNode`. That includes a value under a destructuring
+of it, `let (Tri t) = f x`, which binds `_v0 = f x` and reads
 `_v0` in its path.
 
 -}
@@ -498,7 +498,10 @@ letInNode name bound =
         )
 
 
-{-| Whether `expr` reads the local variable `name`.
+{-| Returns whether `expr` refers to a local named `name`: as a variable, as the
+function of a tail call, as the value a `case` matches, or as the root of a
+destructuring's path. A binding of the same name inside `expr` is not taken into
+account.
 -}
 readsLocal : Name -> Mono.MonoExpr -> Bool
 readsLocal name expr =
@@ -526,7 +529,7 @@ readsLocal name expr =
         expr
 
 
-{-| Applies `f` to every expression in `node`.
+{-| Applies `wrap` to every expression in `node`.
 -}
 mapNodeExprs : (Mono.MonoExpr -> Mono.MonoExpr) -> EncoderNode -> EncoderNode
 mapNodeExprs wrap node =
@@ -585,12 +588,12 @@ mapNodeExprs wrap node =
 
 {-| Reifies a saturated call of the `Bytes.Encode` function or constructor
 `name` to `args`, or returns `Nothing` for any other name or argument count,
-or when an endianness or nested part is not recognised.
+or when an endianness or the list of a `sequence` is not recognised.
 
 The constructors (`U8`, `I16`, `F64`, `Bytes`, `Utf8`, `Seq`, ...) are the forms
 the encoder functions take once inlined; `Utf8` and `Seq` carry a precomputed
-width, which is ignored. `sequence` and `Seq` reify each element of their list
-(see `reifyEncoderList`).
+width, which is ignored. The list of a `sequence` or `Seq` is reified by
+`reifyEncoderList`.
 
 -}
 reifyBytesEncodeCall : BodyLookup -> Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> String -> List Mono.MonoExpr -> Maybe (List EncoderNode)
@@ -684,8 +687,8 @@ encoders, in order, or returns `Nothing` when the list's shape is not known.
 The list is recognised as a list literal, whose elements are each reified with
 `reifyEncoderHelp`, as the length-prefixed shape `header :: List.map f xs`
 (see `reifyLengthPrefixedLoop`), or as `List.map f xs` alone (see
-`reifyUncountedLoop`). A `let` around the list, or a local variable
-standing for it, is seen through with `exprCache`, which is how a list bound by
+`reifyUncountedLoop`). A `MonoDef` `let` around the list, or a local variable bound
+in `exprCache`, is seen through, which is how a list bound by
 an inlined helper's `let` is still recognised.
 
 -}
@@ -834,8 +837,7 @@ reifyLengthPrefixedLoop bodyLookup registry exprCache headerExpr tailExpr =
 before it, as an `ELoop` that counts `xs` at run time, or returns `Nothing` when
 it is not one.
 
-`xs` must be a local variable, because the loop reads it twice: once to count
-it and once to write it. `f` must be as `reifyMapBody` requires.
+`xs` must be a local variable, and `f` as `reifyMapBody` requires.
 
 -}
 reifyUncountedLoop : BodyLookup -> Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> Mono.MonoExpr -> Maybe (List EncoderNode)
@@ -886,8 +888,8 @@ matchLengthPrefixHeader registry headerExpr iterExpr =
 
 
 {-| Builds the `ELoop` for `List.map mapFn iterExpr`, with `countExpr` as its
-count (`Nothing` to count the list at run time), or returns `Nothing` when `mapFn`'s body is not known or not
-constant-width.
+count (`Nothing` to count the list at run time), or returns `Nothing` when
+`mapFn`'s body is not known or not constant-width.
 
 `mapFn` may be a lambda of one parameter, or a named function found in
 `bodyLookup` with one parameter. The function's parameter becomes the loop's
@@ -924,9 +926,9 @@ reifyMapBody bodyLookup registry exprCache mapFn iterExpr countExpr =
 {-| Views a lambda of one parameter as its parameter's name and type and its
 body, or returns `Nothing` for any other expression.
 
-Every lambda the reifier looks into (a mapped function, an `andThen` callback,
-a loop's step function) has a type whose result is a custom type (`Encoder`,
-`Decoder`, `Step`), so a lambda there has exactly one parameter.
+The functions it is used on (a mapped function, an `andThen` callback, a loop's
+step function) take one argument and return a custom type (`Encoder`, `Decoder`,
+`Step`), so a lambda standing for one has one parameter.
 
 -}
 viewUnaryClosure : MonoExpr -> Maybe ( Name, Mono.MonoType, MonoExpr )
@@ -952,14 +954,11 @@ constant width.
 are numeric but the element they read from may be of any type, a record for
 instance.
 
-The writes are compiled inside the loop, where only the item variable is bound.
-A name the item function's body binds with a `let` gets its binding through
-`letInNode`, wrapped around each write that reads it: its own `let` is the
-binding the name refers to, and a `let` of the same name anywhere else in the
-program is a different variable (plans/kv-stores-and-interning.md §2.6).
-Wrapping, unlike putting the bound expression at each use, leaves a closure in
-the body as written, so a lambda compiled here and from its own binding is the
-same lambda (MONO_019; plans/fused-encoder-item-bindings.md).
+A name that a `let` around an encoder in `body` binds gets its binding through
+`letInNode`, wrapped around each write that reads it, so it cannot be taken for a
+`let` of the same name elsewhere in the program. Wrapping, unlike putting the
+bound expression at each use, also leaves a closure in the body as written, so a
+lambda compiled here and from its own binding is the same lambda.
 
 -}
 buildLoopNode : BodyLookup -> Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> String -> Mono.MonoType -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe Mono.MonoExpr -> Maybe EncoderNode
@@ -1042,8 +1041,8 @@ traverseMaybe f xs =
 
 
 {-| Returns the byte order `expr` names when it is the `elm/bytes` constructor
-`Bytes.LE` or `Bytes.BE`, possibly applied to no arguments. An endianness
-computed at run time, such as a variable, gives `Nothing`.
+`Bytes.LE` or `Bytes.BE`. Any other expression, a local variable included,
+gives `Nothing`.
 -}
 reifyEndianness : Mono.SpecializationRegistry -> Mono.MonoExpr -> Maybe Endianness
 reifyEndianness registry expr =
@@ -1236,18 +1235,16 @@ when any part of it is not recognised; there is no partial result.
 
 Recognised forms are a call of a `Bytes.Decode` function, directly, curried, or
 through a local variable bound to a partial call; a bare `Bytes.Decode` value
-such as `unsignedInt8`; a `let`, whose binding is added to `exprCache`; and a
-local variable bound in `exprCache`. The recognised functions are the
+such as `unsignedInt8`; a `let` of a `MonoDef`, whose binding is added to
+`exprCache`; and a local variable bound in `exprCache`. The recognised functions are the
 fixed-width reads, `bytes`, `string`, `succeed`, `fail`, `map` to `map5`,
 `andThen`, and `loop` in two shapes only: a count loop, which reads a given
 number of items, and a sentinel loop, which reads integers until one equals an
 integer literal.
 
-Most of these reach the reifier already inlined, because the inliner's default
-whitelist holds the `Bytes.Decode` functions: a primitive that takes an argument
-becomes the `Decoder` constructor around a kernel read (`reifyKernelRead`), and
-`succeed`, `map` and `andThen` become the constructor around their closure
-(`reifyInlinedCombinator`). Both forms are recognised.
+Some are also recognised once inlined: a primitive as the `Decoder` constructor
+around a kernel read, and `succeed`, `map` and `andThen` as the constructor
+around the closure of their body.
 
 -}
 reifyDecoder : Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> Mono.MonoExpr -> Maybe DecoderNode
@@ -1261,8 +1258,8 @@ reifyDecoder registry exprCache expr =
 
 
 {-| Reifies `expr` when it is a `Bytes.Decode` call or value, a `let`, or a
-local variable, as `reifyDecoder` describes, without looking through inlined
-combinator bodies.
+local variable, as `reifyDecoder` describes. The inlined bodies of `succeed`,
+`map` and `andThen` are left to `reifyInlinedCombinator`.
 -}
 reifyDecoderCall : Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> Mono.MonoExpr -> Maybe DecoderNode
 reifyDecoderCall registry exprCache expr =
@@ -1360,8 +1357,9 @@ reifyDecoderCall registry exprCache expr =
 part is not recognised.
 
 Recognised are the fixed-width reads, `bytes` and `string` with a length
-expression, `succeed`, `fail`, `map` to `map5`, `andThen` (see `reifyAndThen`)
-and `loop` (see `reifyLoop`). The decoders among the arguments are reified with
+expression, `succeed`, `fail`, `map` to `map5`, `andThen` (see `reifyAndThen`),
+`loop` (see `reifyLoop`) and the `Decoder` constructor around a kernel read (see
+`reifyKernelRead`). The decoders among the arguments are reified with
 `reifyDecoder`.
 
 -}
@@ -1488,12 +1486,10 @@ reifyKernelRead registry exprCache runExpr =
         ordered toNode isLE =
             byteOrderOfIsLE registry env isLE |> Maybe.map toNode
 
-        -- The inliner binds `bytes n`'s argument to a fresh name, so a length
-        -- that is an `andThen` parameter arrives as a `let` alias of it; the
-        -- alias is followed so that `getParamBinding` sees the parameter. Any
-        -- other length stays as written, so that a `let` the program already
-        -- computed is reused rather than computed again; `residualMentions`
-        -- looks through the `let`s for a length computed from the parameter.
+        -- A length that is an `andThen` parameter can arrive as a `let` alias
+        -- of it, so an alias of a local is followed for `getParamBinding` to
+        -- see the parameter. Any other length stays as written, so that a
+        -- value a `let` already computed is not computed again.
         length lenExpr =
             case resolveLocal env lenExpr of
                 (Mono.MonoVarLocal _ _) as local ->
@@ -1543,7 +1539,7 @@ reifyKernelRead registry exprCache runExpr =
 {-| Returns the byte order a kernel read's `isLE` argument selects: the
 inlined `endianness == LE` of the elm/bytes primitives (in either operand
 order, through `Basics.eq` or the `Utils.equal` kernel), or a `Bool` literal.
-`Nothing` when it is not a compile-time constant.
+Any other expression gives `Nothing`.
 -}
 byteOrderOfIsLE : Mono.SpecializationRegistry -> LoopEnv -> Mono.MonoExpr -> Maybe Endianness
 byteOrderOfIsLE registry env isLE =
@@ -1587,12 +1583,11 @@ byteOrderOfIsLE registry env isLE =
 form, retyped from the inlined body's own application `fn a` when it is a
 kernel reference, and otherwise `asWritten`, the expression as the body has it.
 
-A kernel reference keeps the kernel's general type (`String.length` arrives
-as `a -> b`), but the fused decoder applies it on its own, and the expression
-generator takes the call's argument and result ABI from that type: an `Int`
-result read as `!eco.value` would be stored as a pointer. The application in
-the inlined body has the specialized types, so they are copied onto the
-reference. Any other function is returned as it is.
+The fused decoder applies the function on its own, and a call of a kernel is
+generated from the type on the reference, which can be more general than the
+types it is used at. The application in the inlined body has the specialized
+types, so they are copied onto the reference. When no such application is found,
+as when `expr` is a call of `map`, the result is `asWritten`.
 
 -}
 typedMapFunction : Mono.SpecializationRegistry -> LoopEnv -> Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr
@@ -1643,7 +1638,9 @@ typedMapFunction registry env expr fnExpr asWritten =
 {-| Reifies `expr` when it is the inlined body of `andThen`, `map` or
 `succeed`: the `Decoder` constructor around the combinator's closure, with the
 destructurings of its decoder arguments around it (see `viewAndThen`,
-`viewMap` and `viewSucceed`). Returns `Nothing` for any other expression.
+`viewMap` and `viewSucceed`). A call of one of the three under destructurings is
+recognised too. Returns `Nothing` when `expr` is neither, or is one that cannot be
+reified.
 -}
 reifyInlinedCombinator : Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> Mono.MonoExpr -> Maybe DecoderNode
 reifyInlinedCombinator registry exprCache expr =
@@ -1696,12 +1693,12 @@ reifyAndThen registry exprCache lambdaExpr firstDecoderExpr =
 {-| Reifies an `andThen` whose first decoder reifies to `firstDecoder` and whose
 callback is a lambda of the one parameter `paramName` with body `bodyExpr`.
 
-When the body is `string n` or `bytes n` on the parameter `n` itself, the result
+When the body is a direct call of `string` or `bytes` on the parameter itself, the result
 is a `DLengthPrefixedString` or `DLengthPrefixedBytes`, provided the first
 decoder is a single integer read; if it is not, the result is `Nothing`, and the
 general form is not tried. Otherwise the body is reified as a decoder and the
-result is a `DAndThen`, unless a residual expression of that decoder mentions
-the parameter (`residualMentions`), in which case the result is `Nothing`.
+result is a `DAndThen`, unless `residualMentions` finds the parameter in that
+decoder, in which case the result is `Nothing`.
 
 -}
 reifyAndThenBody :
@@ -1734,7 +1731,7 @@ reifyAndThenBody registry exprCache firstDecoder paramName bodyExpr =
                     Nothing
 
 
-{-| Returns the non-recursive `let` bindings anywhere in `expr`, by name.
+{-| Returns the expressions that `MonoDef` bindings in `expr` bind, by name.
 -}
 bodyLets : Mono.MonoExpr -> Dict String Mono.MonoExpr
 bodyLets expr =
@@ -1751,15 +1748,20 @@ bodyLets expr =
         expr
 
 
-{-| Returns whether a residual expression of `node`, one that the fused decoder
-compiles as an expression (a `succeed` value, a `map` function, or a length
-that is not the bare local `name`), mentions the local `name`.
+{-| Returns whether the variable `name` occurs in a residual expression of
+`node`, one that the fused decoder compiles as an expression: a `succeed` value,
+the function of a `map` to `map5`, or a length that is not the bare local `name`.
 
 `compileDecoderNode` binds an `andThen` parameter only for a length or a loop
-count that is that parameter itself; an expression mentioning it anywhere else
-would be compiled with the parameter unbound (finding F10). A local bound in
-`exprCache` mentions `name` when what it is bound to does, so a length the
-inliner bound to a fresh name, such as `n + 1`, is seen.
+count that is that parameter itself, so a residual expression that needs it
+would be compiled with the parameter unbound. A variable bound in `exprCache`
+counts as an occurrence of `name` when what it is bound to has one, so a length
+computed from the parameter in a `let` is seen. At most 16 such bindings are
+followed in a row.
+
+Only variable expressions are looked at. The value a `case` matches, the root of
+a destructuring's path, a name that a destructuring of the parameter bound
+outside the expression, and the count of a loop are among the uses not found.
 
 -}
 residualMentions : Dict String Mono.MonoExpr -> String -> DecoderNode -> Bool
@@ -1934,7 +1936,8 @@ order:
 Only two loop shapes are recognised, and only when the whole idiom matches,
 because the reified loop is not the step function run repeatedly but a fixed
 list-building loop that is correct only for these idioms; anything else gives
-`Nothing`. In both, the accumulator starts as `[]`, each item is prepended
+`Nothing`. The `count` of a count loop is an `Int` literal or a local variable.
+In both, the accumulator starts as `[]`, each item is prepended
 with `::`, the item decoder is one fixed-width primitive read, and the `Done`
 result is either the accumulator itself (the items in reverse read order) or
 `List.reverse` of it (in read order); any other `Done` result, condition or
@@ -1972,8 +1975,7 @@ state update is not fused.
 `succeed`, `map` and `andThen` are recognised both as calls and in the form the
 inliner leaves them in when it inlines them: the `Decoder` constructor applied
 to the closure of their `elm/bytes` body. `<=`, `==`, `-`, `::` and
-`List.reverse` are recognised as the elm/core globals or as the kernels they
-are aliases of.
+`List.reverse` are recognised as the elm/core globals or as kernels.
 
 -}
 reifyLoop : Mono.SpecializationRegistry -> Dict String Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe DecoderNode
@@ -2001,8 +2003,8 @@ reifyLoop registry exprCache initialStateExpr stepFnExpr =
                 Nothing
 
 
-{-| What is known about the names in scope where a loop is recognised: the
-expression each `let` binds, and the path each destructuring binds.
+{-| What is known about names in scope where an expression is matched: the
+expressions bound by `let`s, and the paths bound by destructurings.
 -}
 type alias LoopEnv =
     { lets : Dict String Mono.MonoExpr
@@ -2010,8 +2012,8 @@ type alias LoopEnv =
     }
 
 
-{-| Strips the `let`s and destructurings at the top of `expr`, recording what
-they bind in `env`, and returns the expression under them.
+{-| Strips destructurings and `MonoDef` `let`s from the top of `expr`, recording
+what they bind in `env`, and returns the expression under them.
 -}
 peelBindings : LoopEnv -> Mono.MonoExpr -> ( LoopEnv, Mono.MonoExpr )
 peelBindings env expr =
@@ -2505,14 +2507,15 @@ viewMap registry env0 expr =
             Nothing
 
 
-{-| The function an inlined `map` applies, for the fused decoder to apply to the
-value it reads (plans/eco-span-06 D6). A global or kernel stays itself, which the
-emitter calls directly. Otherwise the function is applied through the closure it
-names, generically, unless the reifier hands over something the emitter applies
-in place (`Emit.emitApplyNested` beta-reduces a lambda literal): the lambda
-literal the local is bound to, or, when AbiCloning stamped the original call
-`fn a` (a lambda instance, a partial application), a one-parameter lambda around
-that call, so the call keeps its stamp.
+{-| Returns the function that an inlined `map` applies, in the form in which the
+fused decoder is to apply it. `call` is the application in the inlined body, of
+`mapFn` to `arg`.
+
+A global or a kernel stays itself. A local bound to a lambda literal gives that
+literal, which the emitter can compile in place. When `call` has a
+`fastEvaluator`, the result is a one-parameter lambda around `call`, so that the
+call keeps it. Anything else is `mapFn` as it is.
+
 -}
 appliedFunction : LoopEnv -> Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr
 appliedFunction env call mapFn arg =
@@ -2823,8 +2826,8 @@ isBytesDecodeGlobal registry name fn =
             False
 
 
-{-| Returns whether `fn` is the elm/core global `( moduleName, name )` or one
-of the kernels `( kernelHome, kernelName )` it is an alias of.
+{-| Returns whether `fn` is the elm/core global `( moduleName, name )` or a
+kernel whose home and name are in `kernels`.
 -}
 isCoreFunction : Mono.SpecializationRegistry -> List ( String, String ) -> ( String, String ) -> Mono.MonoExpr -> Bool
 isCoreFunction registry kernels ( moduleName, name ) fn =
@@ -2923,8 +2926,8 @@ map5 fn ma mb mc md me =
 operations.
 
 `ops` holds the operations emitted so far, most recent first. `varCounter`
-numbers the next placeholder. `paramBindings` maps the parameter name of every
-`andThen` compiled so far to the placeholder of its first decoder's result.
+numbers the next placeholder. `paramBindings` maps the parameter name of a
+`DAndThen` to the placeholder of its first decoder's result.
 
 -}
 type alias DecoderCompileState =
@@ -3216,7 +3219,7 @@ compileDecoderNode node state =
                     freshVar "list" state
 
                 -- A variable bound by an enclosing andThen is the result of an
-                -- earlier read; any other variable is compiled where the loop
+                -- earlier decoder; any other variable is compiled where the loop
                 -- is emitted.
                 count =
                     case countSource of

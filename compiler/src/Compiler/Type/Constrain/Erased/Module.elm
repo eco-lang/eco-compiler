@@ -1,19 +1,18 @@
 module Compiler.Type.Constrain.Erased.Module exposing (constrain, constrainWithWideInts)
 
-{-| The front end's type check (`Compiler.Compile.typeCheck`) needs a module's
-constraint but never reads back the type of an individual expression, so it
-asks for the constraint without the bookkeeping that reading back requires.
-This module is that entry point.
+{-| A type check that leads to erased code (`Compiler.Compile.typeCheck`) wants
+the annotations of a module's top-level definitions, not the type of each
+expression, so it can do without the record that reading those types back
+requires. This module gives it the module's constraint without that record.
 
-It runs the one shared generator, `Compiler.Type.Constrain.Typed.Module`, with
-node recording off: no map from expression and pattern ids to solver
-variables is kept, and the placeholder variables for synthetic expressions are
-not made. The resulting tree is not identical to the recording one, since some
-extra variables and equalities are still emitted, but checking is
-equivalent. Solving it still yields the module's top-level
-annotations; only per-expression types are lost, except that
-`constrainWithWideInts` also returns the variables of the integer literals with
-a `Can.WideInt`, whose type decides their value in JavaScript output.
+The constraint comes from the generator that the typed path uses too,
+`Compiler.Type.Constrain.Typed.Module`, run with node recording off: no map from
+expression and pattern ids to solver variables is kept, and no placeholder
+variables are made for the expressions that have no variable of their own.
+
+One kind of expression is still wanted. The type of an integer literal with a
+`Can.WideInt` decides its value in JavaScript output, so `constrainWithWideInts`
+also returns the solver variables of those literals.
 
 @docs constrain, constrainWithWideInts
 

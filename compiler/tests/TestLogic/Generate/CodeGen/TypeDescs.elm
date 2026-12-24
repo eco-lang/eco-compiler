@@ -1,39 +1,52 @@
 module TestLogic.Generate.CodeGen.TypeDescs exposing (expectTypeDescs, typeDescsConfig, descsToTable)
 
-{-| The checks on a program compiled with `names.typeDescs` on (CGEN\_109): the
-`names.typeDescs` variants of the type-table uniqueness (CGEN\_035), dbg type id
-(CGEN\_036) and type metadata checks, and an oracle against the type table of
-the same program compiled with the switch off.
+{-| The runtime can print an Elm value with its field and constructor names only if
+the program describes the value's type to it correctly. By default the compiler does
+that with _type descriptors_: one `eco.type_desc` op per type, with a symbol made from
+the type itself, by which code and other descriptors refer to it. A
+descriptor that is missing, wrongly named or wrongly filled in is not caught by the
+types of `Mlir.Mlir`. This module checks the descriptors of a compiled program.
+
+There is an older form of the same information, the _type table_: one
+`eco.type_table` op that lists the types, which refer to each other by position. It
+is what the compiler emits with the setting `names.typeDescs` off. Both forms are
+laid out by `Compiler.GenerateMlir.TypeTable`. The table of the same program serves
+here as an oracle for its descriptors.
 
 `expectTypeDescs` compiles a source module twice with
-`TestLogic.TestPipeline.runToMlirWith`: under `typeDescsConfig` (the default
-since plans/incremental-front-end-02-type-descriptors.md T11) and under
-`TestLogic.TestPipeline.typeTableConfig` (`names.typeDescs` off). It passes
-when:
+`TestLogic.TestPipeline.runToMlirWith`: under `typeDescsConfig`, with descriptors,
+and under `TestLogic.TestPipeline.typeTableConfig`, with a table. It checks:
 
-  - uniqueness and no positions: the first module has no `eco.type_table`, no
-    `type_keys`, no `arith.constant` marked `eco.type_key`, no `eco.dbg`
-    carrying `arg_type_ids` and no `eco.value.eq` carrying `type_id`; its
-    descriptors' symbols are distinct, each is `StableNames.typeDescSymbol` of
-    its own `key`, and they come in strictly ascending key order;
-  - references: every symbol a descriptor holds (element, fields, constructor
+  - No positions. The first module has no top-level `eco.type_table`, no op with
+    an attribute `type_keys` or `eco.type_key`, no `eco.dbg` carrying
+    `arg_type_ids` and no `eco.value.eq` carrying `type_id`.
+  - Names. The descriptors' symbols are distinct, each is
+    `StableNames.typeDescSymbol` of its own `key`, and the descriptors come in
+    strictly ascending key order.
+  - References. Every symbol a descriptor holds (element, fields, constructor
     fields, arguments, result, type arguments, nullable field), every
-    `eco.type_id`'s `desc`, every `eco.dbg`'s `arg_types` entry (one per
-    operand), every `eco.value.eq`'s `type` and `@main`'s symbol-valued
-    `eco.flags_type` names a descriptor of the module;
-  - metadata: a custom-family descriptor (Custom, Wrapper, Nullable, Tagged)
-    has a `type_name`; any other has neither `type_name` nor `type_args`; a
-    record's `name_order` is a permutation of its slots whose field names are
-    in ascending order, and no field stored unboxed (an Int, Float or Char, or
-    an erased wrapper of one) comes after a boxed one;
-  - the oracle: the descriptors, turned into a table by `descsToTable` (the
-    ranks are their positions in key order, laid out as
-    `Compiler.GenerateMlir.TypeTable.generateTypeTable` lays out a table), equal
-    the second module's `eco.type_table` attribute by attribute (`types`,
-    `fields`, `ctors`, `func_args`, `strings`, `type_meta`), and the second
-    module's `type_keys` are 2^32 plus the descriptors' first lanes. So the
-    descriptors carry every fact the table carries and number the types the
-    same way (when no first lane clashes, which no catalogue program has).
+    `eco.type_id`'s `desc`, every entry of an `eco.dbg`'s `arg_types` (one per
+    operand), an `eco.value.eq`'s `type` and a top-level function's symbol-valued
+    `eco.flags_type` name a descriptor of the module.
+  - Metadata. A custom type's descriptor (Custom, Wrapper, Nullable or Tagged)
+    has a `type_name`; any other has neither `type_name` nor `type_args`. A
+    record's `name_order` is a permutation of its slots whose field names are in
+    ascending order, and no field stored unboxed (an Int, Float or Char, or an
+    erased wrapper of one) comes after a boxed one.
+  - The oracle. The descriptors, turned into a table by `descsToTable`, equal the
+    second module's `eco.type_table` in `types`, `fields`, `ctors`, `func_args`,
+    `strings`, `type_meta` and `type_keys`. So the descriptors carry the facts that
+    the table carries, and their key order numbers the types as the table does.
+
+A descriptor's key has two hashes, its _lanes_, and a table's type key is made from
+the first alone. Two types that share a first lane are therefore valid as
+descriptors, but the compile with a table crashes on them, so no such program can be
+checked here.
+
+Among what is not tested: a descriptor's `shape`; an `eco.dbg` or `eco.value.eq`
+that names no type at all, which is not reported; and that adding a type to a program
+leaves the other descriptors unchanged, which
+`Compiler.GenerateMlir.StableNamesLocalityTest` covers.
 
 @docs expectTypeDescs, typeDescsConfig, descsToTable
 
@@ -50,8 +63,9 @@ import TestLogic.Generate.CodeGen.Invariants exposing (Violation, getArrayAttr, 
 import TestLogic.TestPipeline exposing (runToMlirWith, typeTableConfig)
 
 
-{-| `Config.default` with `names.typeDescs` on, as it is by default; spelled
-out so that the check does not depend on the default.
+{-| The configuration that emits type descriptors: `Config.default` with
+`names.typeDescs` on, as it is by default. All of `names` is spelled out so that the
+check does not depend on the default.
 -}
 typeDescsConfig : Config.EcoConfig
 typeDescsConfig =
@@ -63,7 +77,8 @@ typeDescsConfig =
 
 
 {-| Returns an expectation that `srcModule` compiles both ways and passes the
-checks the module docs list.
+checks the module docstring lists. It fails with the compile error, or with every
+violation found.
 -}
 expectTypeDescs : Src.Module -> Expectation
 expectTypeDescs srcModule =
@@ -82,6 +97,12 @@ expectTypeDescs srcModule =
 -- ====== READING DESCRIPTORS ======
 
 
+{-| One `eco.type_desc` op, with the attributes the checks use most already read.
+
+`kind` is the tag of a `Compiler.GenerateMlir.TypeTable.TypeKind`. An attribute that is
+missing or malformed is read as `""` for `sym`, `( -1, -1 )` for `key` and -1 for `kind`.
+
+-}
 type alias Desc =
     { op : MlirOp
     , sym : String
@@ -90,6 +111,8 @@ type alias Desc =
     }
 
 
+{-| Returns the module's top-level type descriptors, in the order they are emitted.
+-}
 descsOf : MlirModule -> List Desc
 descsOf mlirModule =
     mlirModule.body
@@ -110,6 +133,9 @@ descsOf mlirModule =
             )
 
 
+{-| Returns the integer attribute `name` of `op`, or `Nothing` if it is absent or of
+another kind.
+-}
 int : String -> MlirOp -> Maybe Int
 int name op =
     case Dict.get name op.attrs of
@@ -120,6 +146,9 @@ int name op =
             Nothing
 
 
+{-| Returns the string attribute `name` of `op`, or `Nothing` if it is absent or of
+another kind.
+-}
 str : String -> MlirOp -> Maybe String
 str name op =
     case Dict.get name op.attrs of
@@ -130,6 +159,9 @@ str name op =
             Nothing
 
 
+{-| Returns the symbol that the attribute `name` of `op` refers to, or `Nothing` if the
+attribute is absent or of another kind.
+-}
 sym : String -> MlirOp -> Maybe String
 sym name op =
     case Dict.get name op.attrs of
@@ -140,11 +172,16 @@ sym name op =
             Nothing
 
 
+{-| Returns the integers in the array attribute `name` of `op`, leaving out its other
+elements. An absent attribute gives none.
+-}
 ints : String -> MlirOp -> List Int
 ints name op =
     getArrayAttr name op |> Maybe.withDefault [] |> List.filterMap intOf
 
 
+{-| Returns the value of an integer attribute.
+-}
 intOf : MlirAttr -> Maybe Int
 intOf a =
     case a of
@@ -155,11 +192,16 @@ intOf a =
             Nothing
 
 
+{-| Returns the symbols in the array attribute `name` of `op`, leaving out its other
+elements. An absent attribute gives none.
+-}
 syms : String -> MlirOp -> List String
 syms name op =
     getArrayAttr name op |> Maybe.withDefault [] |> List.filterMap symOf
 
 
+{-| Returns the symbol of a symbol reference attribute.
+-}
 symOf : MlirAttr -> Maybe String
 symOf a =
     case a of
@@ -170,7 +212,8 @@ symOf a =
             Nothing
 
 
-{-| `[[name, @type], ...]` as pairs.
+{-| Returns the pairs of an attribute of the form `[[name, @type], ...]`, leaving
+out any element of another form.
 -}
 namedList : MlirAttr -> List ( String, String )
 namedList a =
@@ -191,10 +234,17 @@ namedList a =
             []
 
 
+{-| One constructor in a descriptor's `ctors`. `bare` is 1 for a bare constructor of a
+tagged union and 0 otherwise, and `fields` pairs each field's name with the symbol of its
+type.
+-}
 type alias Ctor =
     { tag : Int, name : String, bare : Int, fields : List ( String, String ) }
 
 
+{-| Returns the constructors in a descriptor's `ctors`, leaving out any entry that does
+not have the expected form.
+-}
 ctorsOf : MlirOp -> List Ctor
 ctorsOf op =
     getArrayAttr "ctors" op
@@ -210,12 +260,15 @@ ctorsOf op =
             )
 
 
+{-| Returns a record descriptor's fields, in heap order, each name with the symbol of
+its type. A descriptor without `fields` gives none.
+-}
 fieldsOf : MlirOp -> List ( String, String )
 fieldsOf op =
     Dict.get "fields" op.attrs |> Maybe.map namedList |> Maybe.withDefault []
 
 
-{-| Every descriptor symbol a descriptor refers to.
+{-| Returns every descriptor symbol that a descriptor refers to, with repeats.
 -}
 refsOf : MlirOp -> List String
 refsOf op =
@@ -231,11 +284,17 @@ refsOf op =
 -- ====== CHECKS ON THE DESCRIPTOR MODULE ======
 
 
+{-| Returns a violation with no op id. `opName` says where the fault is:
+the name of an op, the symbol of a descriptor, or `eco.flags_type` for that attribute.
+-}
 violation : String -> String -> Violation
 violation opName message =
     { opId = "", opName = opName, message = message }
 
 
+{-| Returns the violations of the checks that need only the module compiled with
+descriptors, which are all but the oracle.
+-}
 checkDescModule : MlirModule -> List Violation
 checkDescModule mlirModule =
     let
@@ -333,6 +392,8 @@ checkDescModule mlirModule =
     noPositions ++ naming ++ references ++ List.concatMap (checkMeta bySym) descs
 
 
+{-| Returns whether each element is less than the next.
+-}
 strictlyAscending : List comparable -> Bool
 strictlyAscending xs =
     case xs of
@@ -343,18 +404,25 @@ strictlyAscending xs =
             True
 
 
+{-| Returns whether `kind` is the tag of a kind that an Elm custom type can have: Custom
+(4), Wrapper (7), Nullable (8) or Tagged (9).
+-}
 isCustomFamily : Int -> Bool
 isCustomFamily kind =
     kind == 4 || kind == 7 || kind == 8 || kind == 9
 
 
+{-| Returns the metadata violations of one descriptor. `bySym` holds the module's
+descriptors by symbol, which is how the type of a record's field is looked up.
+-}
 checkMeta : Dict String Desc -> Desc -> List Violation
 checkMeta bySym d =
     let
         where_ =
             d.sym
 
-        -- Whether a field of the type `s` is stored unboxed: an Int, Float or Char, or an erased wrapper of one.
+        -- Whether a field of the type `s` is stored unboxed: an Int, Float or Char, or an erased
+        -- wrapper of one. It looks through at most 10 wrappers.
         unboxable depth s =
             case Dict.get s bySym of
                 Just t ->
@@ -432,11 +500,19 @@ checkMeta bySym d =
 -- ====== THE ORACLE ======
 
 
-{-| The type table a module's descriptors stand for, as
+{-| Returns the type table a module's descriptors stand for, as
 `Compiler.GenerateMlir.TypeTable.generateTypeTable` writes the table of the
-same types under `names.stable`: each attribute's entries as lists of
-integers (`strings` as strings), and `type_keys` as 2^32 plus each
-descriptor's first lane.
+same types under `names.stable`. A type's id is the position of its descriptor in
+key order.
+
+Each attribute is given by its entries, as lists of integers (`strings` as
+strings). `typeKeys` is 2^32 plus each descriptor's first lane. A reference to a
+symbol with no descriptor becomes -1.
+
+The order in which names are added to `strings` is part of the format: a
+constructor's name comes before those of its fields, and a type's qualified name
+after all of these.
+
 -}
 descsToTable :
     MlirModule
@@ -628,6 +704,11 @@ descsToTable mlirModule =
     }
 
 
+{-| Returns a violation for each attribute in which the table that `onModule`'s
+descriptors stand for differs from the `eco.type_table` of `offModule`. When `offModule`
+has no table, `onModule` must have no descriptors. More than one table in `offModule` is
+itself a violation.
+-}
 checkOracle : MlirModule -> MlirModule -> List Violation
 checkOracle onModule offModule =
     case List.filter (\op -> op.name == "eco.type_table") offModule.body of

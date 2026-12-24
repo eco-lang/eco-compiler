@@ -1,8 +1,11 @@
 module SystemExitTaskAfterWriteTest exposing (main)
 
-{-| Output whose write has succeeded is on stdout and stderr when `System.exitWithCodeTask` ends
-the program at once, in the order it was written; the eco compiler relies on this
-(plans/compiler-io-on-eco-system.md P1.2, §6.5).
+{-| Output whose write has succeeded must not be lost when `System.exitWithCodeTask` ends the
+program at once. The eco compiler relies on this.
+
+The program writes 50,000 lines to standard output in one write, then a line to standard error, and
+exits with status 3. The last of those lines and the line on standard error must be there.
+
 -}
 
 -- CHECK: line 1

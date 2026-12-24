@@ -1,17 +1,30 @@
 module StringSpans exposing (benchFoldCons, benchFoldUnicode, benchMapFilter, benchParserChomp, benchReverse, benchRopeThrashAny, benchRopeThrashParse, benchSliceLarge, benchSliceSmall)
 
-{-| Workloads for plans/eco-span-04-string.md: String folds and maps over non-ASCII text, slices
-below and above the copy limit (128 units), `String.reverse`, and an elm/parser lexer dominated by
-`chompWhile`. Each checks its result against figures computed from the generator's `List Char`s
-without the String function under test.
+{-| Times the String functions that walk, copy or cut a String. Most of the workloads use Strings
+that are less simple to read than one flat run of ASCII: text with characters outside ASCII, long
+slices, or _ropes_, the trees of shorter Strings that eco's native and JVM runtimes make when `++`
+joins long ones.
+
+  - `benchFoldUnicode`, `benchMapFilter` and `benchReverse` work on short words, some with
+    characters outside ASCII.
+  - `benchSliceSmall` and `benchSliceLarge` cut one String into slices. Those two runtimes copy a
+    slice of up to 128 units, and make a longer one share the text of its source.
+  - `benchParserChomp` runs a lexer written with elm/parser that reads most characters with
+    `chompWhile`.
+  - `benchRopeThrashParse` and `benchRopeThrashAny` are decided by a few characters at the start of
+    two long ropes, taken in turn. Work that depended on the length of the whole String would
+    dominate their time.
+  - `benchFoldCons` folds three long Strings into lists of characters.
+
+Each workload checks its result against a figure worked out without the function being timed.
 
 -}
 
 import Parser exposing ((|.), (|=), Parser)
 
 
-{-| 400 words of 4 to 15 characters; every third word holds a non-ASCII letter, every seventh an
-astral one (two UTF-16 units).
+{-| 400 words of 4 to 15 characters. Every third word holds a letter outside ASCII, and every
+seventh an emoji, which is one character but two UTF-16 units.
 -}
 wordChars : List (List Char)
 wordChars =
@@ -33,17 +46,23 @@ wordChars =
         (List.range 0 399)
 
 
+{-| Returns the sum of the code points of `cs`.
+-}
 codeSum : List Char -> Int
 codeSum cs =
     List.foldl (\c acc -> acc + Char.toCode c) 0 cs
 
 
+{-| Returns a number that depends on the order of `cs` as well as on its characters: a fold from the
+right that multiplies by 3 and adds the code point, modulo 1,000,003.
+-}
 weighted : List Char -> Int
 weighted cs =
     List.foldr (\c acc -> acc * 3 + Char.toCode c |> modBy 1000003) 7 cs
 
 
-{-| `String.foldl` and `String.foldr` over the words, `n` passes.
+{-| Folds each word with `String.foldl` and `String.foldr`, in `n` passes. Checks each pass against
+the same folds over `wordChars`.
 -}
 benchFoldUnicode : Int -> Bool
 benchFoldUnicode n =
@@ -74,6 +93,8 @@ benchFoldUnicode n =
     go n True
 
 
+{-| Returns the character after `c` when `c` is `a` to `z`, and `c` itself otherwise.
+-}
 shift : Char -> Char
 shift c =
     if Char.isLower c then
@@ -83,12 +104,15 @@ shift c =
         c
 
 
+{-| Returns whether `c` is neither `e` nor `o`.
+-}
 keep : Char -> Bool
 keep c =
     Char.toCode c /= 0x65 && Char.toCode c /= 0x6F
 
 
-{-| `String.map` and `String.filter` over the words, `n` passes; checked by code-point sums.
+{-| Applies `String.map` and `String.filter` to each word, in `n` passes. Checks each pass by the
+sum of the code points in the results.
 -}
 benchMapFilter : Int -> Bool
 benchMapFilter n =
@@ -115,13 +139,16 @@ benchMapFilter n =
     go n True
 
 
+{-| Returns `len` lower-case ASCII letters. Their pattern repeats every 26 letters, and the letter
+at index `i` can be computed from `i`.
+-}
 text : Int -> String
 text len =
     String.fromList (List.map (\i -> Char.fromCode (97 + modBy 26 (i * 7))) (List.range 0 (len - 1)))
 
 
-{-| `String.slice` of `width` units at every offset step of a 64 Ki-unit ASCII String, `n` passes;
-checked by the sum of the slices' lengths and first characters.
+{-| Takes the slices of `width` units that start at the multiples of 97 in a String of 65,536 ASCII
+letters, in `n` passes. Checks each pass by the sum of the slices' lengths and first characters.
 -}
 benchSlices : Int -> Int -> Bool
 benchSlices width n =
@@ -154,22 +181,24 @@ benchSlices width n =
     go n True
 
 
-{-| Slices of 24 units, under the copy limit.
+{-| Runs `benchSlices` with slices of 24 units, short enough for eco's native and JVM runtimes to
+copy.
 -}
 benchSliceSmall : Int -> Bool
 benchSliceSmall n =
     benchSlices 24 n
 
 
-{-| Slices of 600 units, over the copy limit (views).
+{-| Runs `benchSlices` with slices of 600 units, long enough for eco's native and JVM runtimes to
+share the source's text.
 -}
 benchSliceLarge : Int -> Bool
 benchSliceLarge n =
     benchSlices 600 n
 
 
-{-| `String.reverse` of every word (non-ASCII and astral included), `n` passes; checked against
-the reversed `List Char`s.
+{-| Reverses each word with `String.reverse`, in `n` passes. Checks each pass by `weighted` sums,
+which depend on the order of the characters.
 -}
 benchReverse : Int -> Bool
 benchReverse n =
@@ -193,7 +222,9 @@ benchReverse n =
     go n True
 
 
-{-| A document of `count` tokens: identifiers, numbers and spaces. -}
+{-| Returns a document of `count` tokens with two spaces between them. Every third token is a
+number, and the others are identifiers of 4 to 11 lower-case letters.
+-}
 document : Int -> String
 document count =
     List.range 0 (count - 1)
@@ -208,11 +239,20 @@ document count =
         |> String.join "  "
 
 
+{-| A token of the document, reduced to its length in characters.
+
+`Ident` is a lower-case letter and the letters and digits that follow it.
+
+`Number` is a run of digits.
+
+-}
 type Token
     = Ident Int
     | Number Int
 
 
+{-| A parser for one token, without the spaces after it.
+-}
 token : Parser Token
 token =
     Parser.oneOf
@@ -223,6 +263,9 @@ token =
         ]
 
 
+{-| A parser for a whole document, giving the sum of its tokens' weights. It fails on text that is
+not tokens and spaces, and on spaces before the first token.
+-}
 tokens : Parser Int
 tokens =
     Parser.loop 0
@@ -234,6 +277,9 @@ tokens =
         )
 
 
+{-| Returns the length of a token, multiplied by 1,000 for a number so that numbers and identifiers
+count differently in a sum.
+-}
 weight : Token -> Int
 weight t =
     case t of
@@ -244,8 +290,8 @@ weight t =
             1000 * k
 
 
-{-| Lex a 600-token document with `chompWhile`, `n` times; checked by the token weights computed
-from the generator.
+{-| Parses a 600-token document with `tokens`, `n` times. Checks each result against the weights
+computed from the rule that `document` follows.
 -}
 benchParserChomp : Int -> Bool
 benchParserChomp n =
@@ -275,8 +321,9 @@ benchParserChomp n =
     go n True
 
 
-{-| Two Strings of 40,000 units each, built by `++` of two 20,000-unit halves, so that each is a rope
-(an operand of 16 Ki units or more makes `++` build one). `a` starts with "abc", `b` with "zyx".
+{-| Two Strings of 40,000 units, the first starting with `abc` and the second with `zyx`. Each is
+two halves of 20,000 units joined by `++`, long enough for eco's native and JVM runtimes to make a
+rope.
 -}
 ropePair : ( String, String )
 ropePair =
@@ -285,10 +332,9 @@ ropePair =
     )
 
 
-{-| `n` short parses that alternate between two rope sources: each `Parser.run` matches a symbol at
-the start of its source, so the parse itself is a few units; anything that copies or flattens the
-whole source on each run (a one-entry cache that the alternation keeps missing) shows here. Checked
-by the count of successful parses.
+{-| Runs `n` parsers, alternately on the two Strings of `ropePair`. Each matches three characters at
+the start, so copying or flattening the whole String for a run would cost far more than the parse,
+and keeping the last such copy would not help. Checks the number of parses that succeed.
 -}
 benchRopeThrashParse : Int -> Bool
 benchRopeThrashParse n =
@@ -320,9 +366,9 @@ benchRopeThrashParse n =
     go 0 0 == n
 
 
-{-| `n` calls of `String.any` that alternate between two ropes, each with a predicate that holds
-for the first Char, so the answer needs one Char; a template that flattens the whole rope per call
-(and a cache the alternation keeps missing) shows here. Checked by the count of True answers.
+{-| Calls `String.any` `n` times, alternately on the two Strings of `ropePair`. The first character
+satisfies the test, so a search from the front reads only that one, and flattening the whole String
+for a call would cost far more. Checks the number of `True` answers.
 -}
 benchRopeThrashAny : Int -> Bool
 benchRopeThrashAny n =
@@ -355,11 +401,10 @@ benchRopeThrashAny n =
 
 
 
-{-| `String.foldl (::) []` over three 90 000-unit Strings, size passes: a large UTF-16 String, a slice
-of it (a view, above the copy limit), and a large all-ASCII String. The callback allocates a cons cell,
-so it may collect, and the template rebuilds its cursor from the String around every call; each String
-is a form whose data pointer is not in the object itself (plans/eco-span-04, inline follow-ups). The
-lists' lengths and first codes are checked against the generators.
+{-| Folds three Strings into lists with `String.foldl (::) []`, in `size` passes: one of 90,000
+units with some `é`s in it, a slice of 89,990 units of that one, and one of 90,000 ASCII letters.
+The function given to the fold allocates a list cell for each character, so a garbage collection can
+happen in the middle of a String. Checks the sum of the lists' lengths and first characters.
 -}
 benchFoldCons : Int -> Bool
 benchFoldCons size =

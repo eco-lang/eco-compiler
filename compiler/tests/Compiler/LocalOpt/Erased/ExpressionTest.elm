@@ -1,22 +1,18 @@
 module Compiler.LocalOpt.Erased.ExpressionTest exposing (suite)
 
-{-| Regression test for a bug in
-`Compiler.LocalOpt.Erased.Expression.optimizeTail` (S2 list,
-LocalOpt/Erased/Expression.elm lines 672 and 709-710).
+{-| A function that calls itself in tail position must be lowered to a `TailCall`, or its stack use
+grows with the depth of the recursion while its results stay right. These tests check that
+`Compiler.LocalOpt.Erased.Expression` keeps the body of a `let` in tail position when the `let`
+holds recursive definitions.
 
-Fixed 2026-10-28 (plans/review-bug-triage-fixes.md, item 3.8); the text
-below describes the old behaviour.
+Each fixture is a module with one top-level function, `count`, whose body is such a `let` with a
+self call `count (n - 1)` in its last branch. The tests look for the text `TailCall` in the
+printed nodes of the erased graph:
 
-In `optimizeTail`, the `Can.LetRec` arm with two or more (mutually recursive)
-definitions folds the definitions around `optimize cycle body` instead of
-`optimizeTail cycle rootName argNames body`. A self call of the enclosing
-function in tail position inside that `let` body therefore comes out as an
-ordinary `Call`, not a `TailCall`, and stack use grows with recursion depth.
-The single-definition arm and the typed twin
-(`Compiler.LocalOpt.Typed.Expression`) keep tail position.
-
-The check: the erased-optimized node of `count` (below) contains a
-`TailCall`. A control case with a single-definition `let` does already.
+  - With two mutually recursive local functions, neither of which calls itself, the text is there.
+    Only the self call of `count` can put it there.
+  - With one self-recursive local function, the text is there. The local function's own self call
+    is enough for that, so this test does not show that the call of `count` is a tail call.
 
 -}
 
@@ -33,6 +29,8 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The two tests the module docstring lists, the single-definition one first.
+-}
 suite : Test
 suite =
     Test.describe "Regression: erased optimizeTail keeps tail position inside a multi-definition let rec"
@@ -45,6 +43,8 @@ suite =
         ]
 
 
+{-| A module whose `count` has a `let` with one local function, `go`, which calls itself.
+-}
 singleSource : String
 singleSource =
     """module Test exposing (..)
@@ -68,6 +68,9 @@ count n =
 """
 
 
+{-| A module whose `count` has a `let` with two local functions, `isEven` and `isOdd`, which call
+each other.
+-}
 mutualSource : String
 mutualSource =
     """module Test exposing (..)
@@ -98,6 +101,9 @@ count n =
 """
 
 
+{-| Parses a module, giving it the imports of a `Compiler.AST.SourceBuilder` module in place of its
+own.
+-}
 parse : String -> Result String Src.Module
 parse source =
     case M.fromByteString M.Application source of
@@ -112,6 +118,9 @@ parse source =
             Err "fixture failed to parse"
 
 
+{-| Passes when the erased graph of `source` has a node whose printed form mentions `count` and one
+such node contains `TailCall`.
+-}
 expectTailCall : String -> Expect.Expectation
 expectTailCall source =
     case parse source |> Result.andThen Pipeline.runToTypeCheck of

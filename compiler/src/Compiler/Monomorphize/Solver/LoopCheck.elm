@@ -5,16 +5,30 @@ module Compiler.Monomorphize.Solver.LoopCheck exposing
     , contributions, mergeInputs
     )
 
-{-| Checks and measurements of the solver's work loop
-(plans/incremental-front-end-05-skip-global-phase.md, steps R1 to R3 and S1).
-Test only: they run under `Config.TestConfig.loopCheck`, a bitmask, and change
-nothing in the output.
+{-| Checks what reusing a specialization (_spec_) from an earlier build rests
+on: that the translation of a spec does not depend on the specs translated
+before it, and that what later steps read of the solver's work loop can be put
+together from what each spec contributes. These checks are for tests. They run
+under `Config.TestConfig.loopCheck`, a bitmask.
 
-Every check compares things in the stable form of `names.monoKeys`
-(`Compiler.Monomorphize.Solver.MonoKeys`, NAME\_002), which holds no SpecId,
-member id or type-variable id, so the run turns the monomorphization keys on.
-Counts go to the `NAMES` line of `--stats` as `lc...`; rows to
-`test.loopDump`.
+A spec is filed under its _key_, its global and the type it was demanded at. The
+checks:
+
+  - `edges` compares the specs that the work loop's recorded references lead to
+    with those its nodes reach.
+  - `alone` translates specs again, each in a state that has translated nothing,
+    and compares the results.
+  - `contributions` rebuilds tables of the run from what each spec contributes,
+    and `mergeInputs` does the same for the merge of equal specs.
+
+Ids mean something only within one state. So where `alone` compares two states,
+it compares specs, types and members by their hashes in
+`Compiler.Monomorphize.Solver.MonoKeys`. The facts that `contributions` collects
+stay within one run and hold its ids.
+
+A check adds counts, for the `NAMES` line of `--stats`, whose names start with
+`lc`, and may add rows, for the file `test.loopDump`. A count of differences does
+not stop the compiler. A guard of `alone` can (`Translator`).
 
 
 # Results
@@ -22,17 +36,17 @@ Counts go to the `NAMES` line of `--stats` as `lc...`; rows to
 @docs Results, emptyResults, addCounts, addRows, bit
 
 
-# Demand edges (step R1)
+# Demand edges
 
 @docs edges
 
 
-# A spec translated alone (step R2)
+# A spec translated alone
 
 @docs Translator, alone
 
 
-# Contributions (step R3)
+# Contributions
 
 @docs contributions, mergeInputs
 
@@ -68,22 +82,29 @@ type alias Results =
     }
 
 
+{-| The results of no check.
+-}
 emptyResults : Results
 emptyResults =
     { counts = Dict.empty, rows = [] }
 
 
+{-| Adds counts to the results. A count replaces an earlier one of the same
+name.
+-}
 addCounts : List ( String, Int ) -> Results -> Results
 addCounts counts r =
     { r | counts = List.foldl (\( k, n ) acc -> Dict.insert k n acc) r.counts counts }
 
 
+{-| Adds rows to the results.
+-}
 addRows : List String -> Results -> Results
 addRows rows r =
     { r | rows = List.foldl (::) r.rows rows }
 
 
-{-| Tells whether bit `b` of a `loopCheck` mask is set.
+{-| Tells whether a `loopCheck` mask has any of the bits set in `b`.
 -}
 bit : Int -> Int -> Bool
 bit b mask =
@@ -94,27 +115,39 @@ bit b mask =
 -- ====== DEMAND EDGES ======
 
 
-{-| Marks the specs from the roots along the recorded demand edges and compares
-the marked set with `live`, the set the loop's nodes reach (step R1).
+{-| Marks specs from the roots along the recorded demand edges, and compares the
+marked set with `live`, the set the loop's nodes reach.
 
-A spec's edges are what its item scheduled from, the references of its node when
-the item finished (`Engine.scheduleReferenced`, `StaleLog.edgesOf`), taken as
-they stand; `live` is computed from the nodes after the loop. A spec is
-translated only when such an edge leads to it, so every translated spec is live:
-`lcEdgeDead` counts the others and must be 0 without a spec budget. Each edge
-must also be in the demand log, or the translation got a `SpecId` in a way the
-log does not know (`lcEdgeMissing`, expected 0). The demands that became no edge
-are counted (`lcEdgeDropped`, made by the item's last translation pass;
-`lcEdgeDiscarded`, only by a discarded one); a spec that has only such demands
-is never translated (`lcNeverScheduled`).
+A spec's edges are the references of its node when its item finished, from which
+the loop scheduled the next specs (`Engine.scheduleReferenced`,
+`StaleLog.edgesOf`). They are taken as they were recorded, while `live` is
+computed from the nodes after the loop. A spec that is not a root is translated
+only when such an edge leads to it, so a translated spec should be live.
 
-Counts: `lcMarkMissing`, live specs the mark does not reach, and `lcMarkExtra`,
-marked specs that are not live, both expected 0; `lcMarkAll`, the specs a mark
-along every demand reaches beyond `live`, translated or not.
+The counts that should be 0 are:
 
-Rows: `edge <key> <global> <live> <root> <edges> <dropped> <discarded> <missing>`,
-the last four lists of filing keys joined by commas.
-`test/scripts/check-loop.sh` marks from these rows again on its own.
+  - `lcEdgeDead`, the translated specs that are not live. It is set to 0 under a
+    spec budget;
+  - `lcEdgeMissing`, the edges that are not among the demands logged for the last
+    translation pass of the item, so that a `SpecId` came from elsewhere;
+  - `lcMarkMissing`, the live specs that the mark does not reach, and
+    `lcMarkExtra`, the marked specs that are not live.
+
+The others are:
+
+  - `lcEdgeSpecs`, the translated specs, `lcEdgeLive`, those that are live, and
+    `lcEdges`, their edges;
+  - `lcEdgeDropped`, the demands of last passes that became no edge, and
+    `lcEdgeDiscarded`, those made only by a discarded pass;
+  - `lcNeverScheduled`, the `SpecId`s without a node;
+  - `lcMarkAll`, the translated specs that a mark along edges and other demands
+    reaches and that are not live.
+
+The rows are `edge <key> <global> <live> <root> <edges> <dropped> <discarded>
+<missing>`, separated by tabs, where the last four are lists of specs joined by
+commas. A spec is written by its key, or as `?` and its `SpecId` when it has no
+record (`Engine.MonoKeys`). `test/scripts/check-loop.py` marks again from these
+rows.
 
 -}
 edges : List Mono.SpecId -> BitSet -> S -> Results -> Results
@@ -237,6 +270,10 @@ edges roots live s results =
         |> addRows (List.map (\( sid, r ) -> row sid r) (Dict.toList table))
 
 
+{-| What a spec demanded, as sets of `SpecId`s: the edges, the demands of its
+last pass that are no edge, those made only by a discarded pass, and the edges
+that are in no demand of the last pass.
+-}
 type alias EdgeRow =
     { edges : Dict Int ()
     , dropped : Dict Int ()
@@ -245,11 +282,16 @@ type alias EdgeRow =
     }
 
 
+{-| Returns the specs reached from `roots` by following `next`. A spec with no
+row in the table is marked and not followed.
+-}
 markFrom : List Int -> (EdgeRow -> List Int) -> Dict Int EdgeRow -> BitSet
 markFrom roots next table =
     markGo next table roots BitSet.empty
 
 
+{-| Does the work of `markFrom`, with the specs still to visit in `stack`.
+-}
 markGo : (EdgeRow -> List Int) -> Dict Int EdgeRow -> List Int -> BitSet -> BitSet
 markGo next table stack seen =
     case stack of
@@ -274,9 +316,13 @@ markGo next table stack seen =
 
 
 {-| What `alone` needs of `Compiler.Monomorphize.Solver.Monomorphize`, which
-imports this module: `seedSpec`, `processItem`, and how many specs to take
-(0 is all). With `guard`, the reads each translation makes of the program are
-checked against the record of its spec (`ReadSet.guardFor`, S1).
+imports this module.
+
+`seed` files a spec and `process` translates it. `sample` is about how many
+specs to take, where 0 is all. With `guard`, each translation runs under the
+guard of its spec (`ReadSet.guardFor`), and a guarded read that it does not cover
+stops the compiler.
+
 -}
 type alias Translator =
     { seed : Mono.Global -> Mono.MonoType -> S -> ( Mono.SpecId, S )
@@ -286,9 +332,10 @@ type alias Translator =
     }
 
 
-{-| What a translation gives, in stable form: the hash of its node, the specs
-the node names, the demands of its last pass and of its discarded passes, the
-type the registry holds for it afterwards, and its writes to run-wide tables.
+{-| What a translation gives, by the keys of `MonoKeys`: the hash of its record,
+the specs its node names, the demands of its last pass and of its discarded
+passes, the hash of the type the registry holds for it afterwards, and its
+writes to tables of the run.
 -}
 type alias ItemResult =
     { node : ( Int, Int )
@@ -300,22 +347,28 @@ type alias ItemResult =
     }
 
 
-{-| Translates each spec again in a state that has translated nothing, given only
-its filing key, and compares what comes out with what the loop got (step R2).
+{-| Translates specs again, each in a state that has translated nothing and
+given only its key, and compares what comes out with what the loop got.
 
-`fresh` is the state before the seeds, with every signature inferred. The key's
-type is carried over member by member (`importType`), each interned in `fresh`
-from its own key, so nothing of the run reaches the second translation but the
-key. A difference is a read of run-wide state the key does not determine.
+`fresh` is the state before the roots are filed, with every signature inferred.
+The type of the key is carried into it member by member (`importType`). A
+difference points to a read of something in the run that the key does not
+determine.
 
-Counts: `lcAlone`, the specs compared; `lcAloneDiffer`, those that differ in
-anything; `lcAloneNode`, `...Refs`, `...Demands`, `...Discarded`, `...Stored`,
-`...Writes`, by what differs; `lcAloneImport`, members of keys that could not be
-carried over; `lcAloneFailed`; `lcPartialKeys`, the specs filed under a type
-with an `LPartial`; and `lcTraced`, the specs whose reads of the program were
-checked: a read their record does not name stops the compiler. All but the first
-and `lcTraced` are expected 0. Rows:
-`alone <key> <global> <what differs>`.
+The counts are of specs:
+
+  - `lcAlone`, those translated again, and `lcTraced`, those of them whose reads
+    were checked, which is there only with a guard;
+  - `lcAloneDiffer`, those that differ in anything or fail, and by what differs
+    `lcAloneNode`, `lcAloneRefs`, `lcAloneDemands`, `lcAloneDiscarded`,
+    `lcAloneStored` and `lcAloneWrites`;
+  - `lcAloneFailed`, those whose second translation failed;
+  - `lcAloneImport`, those with a member in the key that could not be carried
+    over, or whose global or key type is not known;
+  - `lcPartialKeys`, those filed under a type with an `LPartial`.
+
+Apart from `lcAlone` and `lcTraced` they should be 0. The rows are `alone <key>
+<global> <what differs>`, separated by tabs.
 
 -}
 alone : Translator -> S -> S -> Results -> Results
@@ -361,6 +414,8 @@ alone tr fresh s results =
     Dict.foldl visit zero s.monoKeys.records
 
 
+{-| Does the work of `alone` for one spec, filed under `global` and `filed`.
+-}
 aloneOne : Translator -> S -> S -> Dict Int (List Int) -> Int -> Engine.MonoKeysRecord -> Mono.Global -> Mono.MonoType -> Results -> Results
 aloneOne tr fresh s discardedBy sid record global filed acc0 =
     let
@@ -419,8 +474,8 @@ aloneOne tr fresh s discardedBy sid record global filed acc0 =
                     |> row (what ++ explain what s sid done newId)
 
 
-{-| For the rows of `alone`: the stored types when they differ, and the demands
-only one of the two translations made.
+{-| Returns details for a row of `alone`: the stored types when they differ, and
+the demands that only one of the two translations made.
 -}
 explain : List String -> S -> Int -> S -> Int -> List String
 explain what s sid done newId =
@@ -465,7 +520,8 @@ explain what s sid done newId =
         ++ only "demand alone " byItself inLoop
 
 
-{-| A type and its members' keys as text.
+{-| Returns a type as text, with the keys of its members, each cut to 200
+characters.
 -}
 typeText : S -> Mono.MonoType -> String
 typeText s t =
@@ -477,6 +533,8 @@ typeText s t =
             )
 
 
+{-| Returns the name if `yes`.
+-}
 differs : String -> Bool -> Maybe String
 differs name yes =
     if yes then
@@ -486,11 +544,15 @@ differs name yes =
         Nothing
 
 
+{-| Adds 1 to a count.
+-}
 count : String -> Results -> Results
 count key r =
     { r | counts = Dict.insert key (1 + Maybe.withDefault 0 (Dict.get key r.counts)) r.counts }
 
 
+{-| Adds 1 to a count if `yes`.
+-}
 countIf : Bool -> String -> Results -> Results
 countIf yes key r =
     if yes then
@@ -500,6 +562,9 @@ countIf yes key r =
         r
 
 
+{-| Returns what the translation of a spec gave, read from the state `s` after
+it. `discardedBy` is `discardedDemands` of that state.
+-}
 itemResult : S -> Dict Int (List Int) -> Int -> ItemResult
 itemResult s discardedBy sid =
     let
@@ -529,6 +594,8 @@ itemResult s discardedBy sid =
     }
 
 
+{-| Returns a write as text, with the keys of `MonoKeys` in place of ids.
+-}
 stableWrite : S -> Engine.LoopWrite -> String
 stableWrite s w =
     case w of
@@ -542,12 +609,16 @@ stableWrite s w =
             portText s reg
 
 
+{-| Returns a port registration as text: `port`, its key and the hash of its
+payload type.
+-}
 portText : S -> Mono.PortRegistration -> String
 portText s reg =
     "port " ++ reg.key ++ " " ++ MonoKeys.showKey (Tuple.first (MonoKeys.keyTypeHash s.registry reg.payloadType s.monoKeys))
 
 
-{-| The demands of discarded saturation passes, by the spec that made them.
+{-| Returns the targets of the demands that discarded saturation passes made, by
+the spec that made them.
 -}
 discardedDemands : S -> Dict Int (List Int)
 discardedDemands s =
@@ -563,6 +634,8 @@ discardedDemands s =
         s.staleLog.all
 
 
+{-| Tells whether an arrow of the type has an `LPartial`.
+-}
 hasPartial : Mono.MonoType -> Bool
 hasPartial t =
     List.any
@@ -577,14 +650,14 @@ hasPartial t =
         (Mono.arrowAnnosInOrder t)
 
 
-{-| A state members are being carried into, and how many could not be.
+{-| A state that members are being carried into, and how many could not be.
 -}
 type alias Import =
     { s : S, bad : Int }
 
 
-{-| A type of the run `old`, its members interned again in another state from
-their keys.
+{-| Carries a type of the state `old` over into another state, with its members as
+`importMember` gives them.
 -}
 importType : S -> Mono.MonoType -> Import -> ( Mono.MonoType, Import )
 importType old t imp =
@@ -648,6 +721,8 @@ importType old t imp =
             ( t, imp )
 
 
+{-| Carries over each of the types.
+-}
 importTypes : S -> List Mono.MonoType -> Import -> ( List Mono.MonoType, Import )
 importTypes old ts imp =
     case ts of
@@ -665,6 +740,9 @@ importTypes old ts imp =
             ( t1 :: rest1, imp2 )
 
 
+{-| Carries over the members of a set and sorts their new ids. Another
+annotation stays as it is.
+-}
 importAnno : S -> Mono.LambdaSetAnno -> Import -> ( Mono.LambdaSetAnno, Import )
 importAnno old anno imp =
     case anno of
@@ -678,6 +756,8 @@ importAnno old anno imp =
             ( anno, imp )
 
 
+{-| Carries over each of the members.
+-}
 importMembers : S -> List Int -> Import -> ( List Int, Import )
 importMembers old ms imp =
     case ms of
@@ -695,6 +775,10 @@ importMembers old ms imp =
             ( m1 :: rest1, imp2 )
 
 
+{-| Interns a member of `old` in the other state from its key, and returns its
+new id. The id of a source lambda is the same in both, since the program numbers
+it. A member that cannot be carried over keeps its old id and is counted.
+-}
 importMember : S -> Int -> Import -> ( Int, Import )
 importMember old mid imp =
     let
@@ -755,8 +839,9 @@ importMember old mid imp =
                     importLambda old mid familyKey sig imp
 
 
-{-| A lambda member: its capture signature carried over, its family numbered, and
-the entries its first mint makes.
+{-| Interns a lambda instance, with its capture signature carried over. It
+records the instance's family and its raw key, with -1 in place of the spec that
+minted it first.
 -}
 importLambda : S -> Int -> Engine.FamilyKey -> String -> Import -> ( Int, Import )
 importLambda old mid familyKey sig imp =
@@ -789,6 +874,8 @@ importLambda old mid familyKey sig imp =
             ( mid, { imp | bad = imp.bad + 1 } )
 
 
+{-| Carries over the entries of a capture signature.
+-}
 importEntries : S -> List Engine.CaptureSigEntry -> Import -> ( List Engine.CaptureSigEntry, Import )
 importEntries old entries imp =
     case entries of
@@ -806,6 +893,8 @@ importEntries old entries imp =
             ( ( name, toks1 ) :: rest1, imp2 )
 
 
+{-| Carries over the tokens of one entry of a capture signature.
+-}
 importTokens : S -> List Engine.SigToken -> Import -> ( List Engine.SigToken, Import )
 importTokens old toks imp =
     case toks of
@@ -829,7 +918,8 @@ importTokens old toks imp =
             ( tok1 :: rest1, imp2 )
 
 
-{-| A set's members are written sorted by their text (`Engine.memberTokens`).
+{-| Returns the text a member has in a capture signature. `Engine.memberTokens`
+writes a set sorted by it.
 -}
 sigMemberText : Engine.SigMember -> String
 sigMemberText m =
@@ -841,6 +931,9 @@ sigMemberText m =
             String.fromInt id
 
 
+{-| Carries over the members of a set in a capture signature, giving a family
+its number in the other state.
+-}
 importSigMembers : S -> List Engine.SigMember -> Import -> ( List Engine.SigMember, Import )
 importSigMembers old ms imp =
     case ms of
@@ -886,11 +979,16 @@ type alias Facts =
     Dict String Int
 
 
+{-| Adds what one spec contributes to the store.
+-}
 addFacts : List String -> Facts -> Facts
 addFacts fs store =
     List.foldl (\f acc -> Dict.insert f (1 + Maybe.withDefault 0 (Dict.get f acc)) acc) store fs
 
 
+{-| Takes what one spec contributes out of the store. A fact that is not there
+leaves a `missing` fact behind, which the comparison then shows.
+-}
 removeFacts : List String -> Facts -> Facts
 removeFacts fs store =
     List.foldl
@@ -911,19 +1009,27 @@ removeFacts fs store =
         fs
 
 
-{-| One spec's contributions, by table. A fact is a line of text naming run ids:
+{-| Returns what one spec contributes, as facts. A fact is a line of text, and
+the ids in it are those of the run. Its first part says what it is:
 
-  - `m|<member>`: a member its node or stored type names;
-  - `u|<member>`: a member it μ-tied;
+  - `m|<member>`: a member that its node or stored type names;
+  - `u|<member>`: a member it added to `muTied`;
   - `f|<spec>`: a constructor spec it demanded with an unresolved arrow;
-  - `p|<port and payload>`: a port it registered;
-  - `ha|<member>|<count>`, `ht|<member>|<path>`, `hv|...`, `hs|...|<member>`: the
-    parameter count of a closure and what an arrow of its body's type holds;
-  - `r|<constructor>|<spec>`: that it is a row of a constructor;
-  - `ct|<name>|<path>`, `cp|...`, `cs|...|<member>`, `cl|...|<spec>`: what an arrow
-    of that row holds: ⊤, a lower bound, a set, a set variable. The last names
-    the row, because whether a set variable counts depends on another spec's
-    `f|` fact.
+  - `p|<port>`: a port it registered, as `portText` writes it;
+  - `ha|<member>|<count>`: the parameter count of the closures with that member
+    that `SettleInputs.ofNodes` finds in it, or `?` when they disagree;
+  - `ht|<member>|<path>`, `hv|<member>|<path>`, `hs|<member>|<path>|<member>`:
+    what an arrow of such a closure's body type holds, which is ⊤, an `LVar` or
+    `LPartial`, or a set;
+  - `r|<constructor>|<spec>`: that it is a row of a constructor
+    (`SettleInputs.ctorRowGlobal`);
+  - `c|<name>|<path>`: that the type of that row has an arrow there;
+  - `ct|<name>|<path>`, `cp|<name>|<path>`, `cs|<name>|<path>|<member>`,
+    `cl|<name>|<path>|<spec>`: what that arrow holds, which is ⊤, an `LPartial`,
+    a set, or an `LVar`.
+
+A `cl` fact names the row, because whether its `LVar` counts depends on the `f`
+fact of another spec.
 
 -}
 factsOf : S -> S -> Int -> Mono.MonoNode -> List String
@@ -983,6 +1089,8 @@ factsOf sDrained sLive sid node =
     members ++ writes ++ homes ++ rows
 
 
+{-| Returns the `ha`, `ht`, `hv` and `hs` facts of closures (`factsOf`).
+-}
 homeFacts : SettleInputs.Homes -> List String
 homeFacts homes =
     Dict.foldl
@@ -1023,6 +1131,8 @@ homeFacts homes =
         homes
 
 
+{-| Adds a fact to the list if `yes`.
+-}
 factIf : Bool -> String -> List String -> List String
 factIf yes f acc =
     if yes then
@@ -1032,7 +1142,8 @@ factIf yes f acc =
         acc
 
 
-{-| An empty set is a fact of its own: it is not the same as no set.
+{-| Adds a fact for each member of a set, and one with no member that says there
+is a set. So an empty set is not the same as no set.
 -}
 setFacts : String -> Maybe (List Int) -> List String -> List String
 setFacts at sets acc =
@@ -1044,8 +1155,9 @@ setFacts at sets acc =
             acc
 
 
-{-| The cell facts of a constructor row. Its cells are computed twice, with its
-set variables counted and not, to find where they are.
+{-| Returns the facts about the arrows of a constructor row (`factsOf`). The
+cells are computed twice, with the `LVar`s counted and not, to find where they
+are.
 -}
 rowFacts : String -> Int -> Mono.MonoType -> List String
 rowFacts name sid t =
@@ -1069,11 +1181,9 @@ rowFacts name sid t =
         plain
 
 
-{-| What the run's own tables say, in the form `summary` gives a store of facts.
-
-`contributed` are the live specs' facts. The tables are read as the settle
-passes and the naming read them: after the specs no root reaches are dropped.
-
+{-| Returns what the run's own tables say, in the form in which `summary`
+rebuilds them from facts. `sLive` is `sDrained` after the specs that no root
+reaches are dropped.
 -}
 tableSummary : BitSet -> S -> S -> Dict String (Dict String ())
 tableSummary live sDrained sLive =
@@ -1097,11 +1207,15 @@ tableSummary live sDrained sLive =
         ]
 
 
+{-| Returns a line of text for each constructor row.
+-}
 rowTexts : Dict String (List ( Mono.SpecId, Mono.MonoType )) -> List String
 rowTexts rows =
     Dict.foldl (\c ids acc -> List.foldl (\( i, _ ) a -> (c ++ "|" ++ String.fromInt i) :: a) acc ids) [] rows
 
 
+{-| Returns lines of text for what each constructor cell holds.
+-}
 cellTexts : Dict String SettleInputs.CtorCell -> List String
 cellTexts cells =
     Dict.foldl
@@ -1114,8 +1228,8 @@ cellTexts cells =
         cells
 
 
-{-| The tables rebuilt from a store of facts alone (and, for the members, from
-the member keys, which say what a member mentions).
+{-| Rebuilds the tables of `tableSummary` from a store of facts, the live specs,
+and the member keys, which say what a member mentions.
 -}
 summary : BitSet -> S -> Facts -> Dict String (Dict String ())
 summary live sDrained facts =
@@ -1210,23 +1324,29 @@ summary live sDrained facts =
         ]
 
 
-{-| Stores each live spec's contributions to the tables the steps after the loop
-read, rebuilds every such table from the stored contributions alone, and compares
-it with the run's (step R3). Then it takes a sample of specs out of the store
-and puts them back.
+{-| Stores what each live spec contributes to tables that steps after the loop
+read, rebuilds the tables from that store, and compares them with the run's.
+Then it takes a sample of the specs out of the store and puts them back.
 
-Counts: `lcTable<T>`, the entries of table T and `lcTable<T>Bad`, those in one
-of the two and not the other, for the tables of `tableSummary`; for `MemberFacts`,
-the members whose recorded source, provisional mark or lambda key is not the one
-their key gives; for `Signatures`, the globals whose signature differs from the
-one inferred with nothing translated. `lcRemoved`, the specs taken out one at a
-time and put back; `lcRemovedBad`, the facts wrong after that; `lcRemovedAllBad`,
-the facts wrong after the whole sample is taken out at once, against a store built
-from the other specs, and after it is put back. All `...Bad` are expected 0.
-`lcFacts...`: how many facts of each kind, their total characters, and the
-expressions of the same nodes.
+The counts whose names end in `Bad` are of differences and should be 0. The
+counts are:
 
-Rows: `size <key> <global> <expressions> <facts> <characters>`.
+  - `lcTable<T>`, the entries of the run's table T (`tableSummary`), and
+    `lcTable<T>Bad`, how it differs from the rebuilt one (`mismatches`);
+  - `lcTableMemberFacts`, the members with a key, and `lcTableMemberFactsBad`,
+    those whose entries in the member table are not what their key gives;
+  - `lcTableSignatures`, the globals with a node, and `lcTableSignaturesBad`,
+    those with a signature other than the one inferred with nothing translated;
+  - `lcRemoved`, the specs in the sample, and `lcRemovedBad`, how the store
+    differs after each was taken out and put back in turn;
+  - `lcRemovedAllBad`, how the store without the whole sample differs from one
+    built from the other specs, plus how it differs after the sample is put back;
+  - `lcFacts`, the facts of all specs, `lcFacts_<kind>`, those of one kind,
+    `lcFactsDistinct`, the different ones, `lcFactChars`, the length of all, and
+    `lcExprs`, the expressions in the nodes.
+
+The rows are `size <key> <global> <expressions> <facts> <characters>`, separated
+by tabs. The sample has about `sample` specs, or about 200 when that is 0.
 
 -}
 contributions : Int -> BitSet -> S -> S -> S -> Results -> Results
@@ -1376,14 +1496,17 @@ contributions sample live fresh sDrained sLive results =
             )
 
 
-{-| Makes the choice of the merge again from what each spec contributes to it
-(step R3): its global, its type after the settle passes, by the stable hash of
-that type as a key, and, for the choice of the spec kept, the rendering of the
-type it was filed under. `remap` is the merge's own choice, `s` the state it was
-made in.
+{-| Makes the choice of the merge of equal specs again from what each spec
+contributes to it, and compares the two choices.
 
-Counts: `lcTableMerge`, the specs merged away, and `lcTableMergeBad`, those for
-which the two choices differ, expected 0.
+Specs are merged when they have the same global and the same type after the
+settle passes; here types are compared by their stable hash. The one kept is the
+one whose filing type is first in the order of its text
+(`MemberNames.canonType`), and among equal texts the one with the lowest
+`SpecId`. `remap` is the merge's own choice, and `s0` the state it was made in.
+
+The counts are `lcTableMerge`, the specs merged away, and `lcTableMergeBad`, how
+the two choices differ (`mismatches`), which should be 0.
 
 -}
 mergeInputs : Dict Int String -> Dict Int Int -> S -> Results -> Results
@@ -1455,10 +1578,15 @@ mergeInputs holders remap s0 results =
     addCounts [ ( "lcTableMerge", Dict.size remap ), ( "lcTableMergeBad", mismatches mine theirs ) ] results
 
 
+{-| How large a spec's contribution is: the expressions in its node, its facts
+and their total length.
+-}
 type alias Size =
     { exprs : Int, facts : Int, chars : Int }
 
 
+{-| Returns the size of a spec's contribution, given its node and its facts.
+-}
 sizeOf : Maybe (Maybe Mono.MonoNode) -> List String -> Size
 sizeOf entry fs =
     let
@@ -1487,7 +1615,8 @@ sizeOf entry fs =
     { exprs = exprs, facts = List.length fs, chars = List.foldl (\f n -> n + String.length f) 0 fs }
 
 
-{-| How many keys have different values in two dictionaries, or are in one only.
+{-| Returns how far two dictionaries differ: 1 for each key that is in one only,
+and 2 for each that has different values.
 -}
 mismatches : Dict String v -> Dict String v -> Int
 mismatches a b =
@@ -1508,8 +1637,9 @@ mismatches a b =
     missing a b + missing b a
 
 
-{-| How many members have a recorded source, provisional mark or lambda key other
-than the one their member key gives.
+{-| Counts the members with a key whose entries in the member table are not what
+the key gives: their source, the mark that they are provisional, and their raw
+lambda key. For a `KeyGround` member the raw lambda key is not looked at.
 -}
 wrongMemberFacts : S -> Int
 wrongMemberFacts s =
@@ -1541,7 +1671,7 @@ wrongMemberFacts s =
                     source == Just (Engine.SourceGlobal g) && provisional && lambda == Nothing
 
                 Engine.KeyGround g _ ->
-                    -- Its own global reads it by the source, so the lambda key may be there or not.
+                    -- Minting a root lambda records a raw lambda key, grounding a reference does not.
                     source == Just (Engine.SourceGlobal g) && not provisional
 
                 Engine.KeyKernel home name ->
@@ -1573,8 +1703,8 @@ wrongMemberFacts s =
         s.monoKeys.keyOf
 
 
-{-| How many globals have a signature that the loop inferred and that is not the
-one inferred with nothing translated.
+{-| Counts the globals with a signature inferred in `s` that is not the one in
+`fresh`, where nothing was translated.
 -}
 wrongSignatures : S -> S -> Int
 wrongSignatures fresh s =

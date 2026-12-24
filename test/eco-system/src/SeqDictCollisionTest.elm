@@ -1,13 +1,18 @@
 module SeqDictCollisionTest exposing (main)
 
-{-| SeqDict with keys whose hashes collide in full, on either backend: natively, three Strings built
-to share a hash (HashIdentityTest checks that they do), lists equal in their first 256
-items, and values that differ only below nesting depth 16 (the native hash's bounds); on JS, Floats with the same integer part and the same
-deep nesting. Each group is mixed with 2,000 Int keys, so that collision nodes are pushed below
-branches that other keys share and are hoisted again when those keys go. For each group the checks
-are: every key found; replacing a value inside a collision; removing collision keys one by one down
-to none; removing all the Int keys first; the order kept throughout; and equality with a freshly
-built dict.
+{-| A SeqDict finds a key by its hash, and `==` must settle which of several keys with one hash is
+meant. Such keys are kept together in a collision node, which ordinary keys rarely reach, so a fault
+there could go unnoticed.
+
+Each group has three keys. Which groups collide depends on the backend's hash:
+
+  - `strings`: natively, three Strings built to share a hash (HashIdentityTest checks that they do).
+  - `lists`: lists equal in their first 256 items, where the hash stops reading.
+  - `deep`: values that differ only below nesting depth 16, where the hash stops too.
+  - `floats`: on JavaScript, Floats with the same integer part.
+
+The three keys are mixed with 2,000 Int keys, so that a collision node is pushed below branches it
+shares with other keys and moves up again when those keys go. `group` says what is checked.
 
 -}
 
@@ -22,11 +27,15 @@ import System
 import Task
 
 
+{-| A tower of `Wrap`s over an Int, for two values that differ only at the bottom.
+-}
 type Nest
     = Bottom Int
     | Wrap Nest
 
 
+{-| Returns `leaf` under `depth` wrappers.
+-}
 nest : Int -> Int -> Nest
 nest depth leaf =
     if depth <= 0 then
@@ -36,6 +45,8 @@ nest depth leaf =
         Wrap (nest (depth - 1) leaf)
 
 
+{-| A key of either kind: one of the colliding values, or one of the 2,000 Ints around them.
+-}
 type Key a
     = Colliding a
     | Plain Int
@@ -46,6 +57,17 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Returns the results of the checks for one group of colliding keys. In order:
+
+  - every key is found with its value;
+  - inserting a present colliding key replaces its value,
+  - and leaves the order of the keys as it was;
+  - as the colliding keys are removed one at a time, each is gone and the size drops by one,
+  - and the Int keys are left in order;
+  - with all the Int keys removed instead, the colliding ones are left, in order and found,
+  - and the SeqDict equals one built from them alone.
+
+-}
 group : List a -> List Bool
 group colliding =
     let
@@ -55,7 +77,6 @@ group colliding =
         coll =
             List.map Colliding colliding
 
-        -- the colliding keys go in between the plain ones
         keys =
             List.take 1000 plain ++ coll ++ List.drop 1000 plain
 
@@ -101,6 +122,8 @@ group colliding =
     ]
 
 
+{-| Logs one line for each group of checks.
+-}
 report : () -> ()
 report () =
     let

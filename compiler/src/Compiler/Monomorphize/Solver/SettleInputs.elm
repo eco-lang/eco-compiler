@@ -3,11 +3,21 @@ module Compiler.Monomorphize.Solver.SettleInputs exposing
     , CtorCell, emptyCtorCell, ctorRowGlobal, ctorRows, ctorCells, ctorCellsOf
     )
 
-{-| What the settle passes (`Compiler.Monomorphize.Solver.Monomorphize`) read of
-all specs at once: the closures of the translated nodes by lambda-set member,
-and the constructor rows of the registry with the cells of their arrows. Each
-is a union over the specs, so the part of one spec can be stored and added on
-its own (`Compiler.Monomorphize.Solver.LoopCheck.contributions`).
+{-| Gathers, over all specs, facts about lambda sets that some settle passes of
+`Compiler.Monomorphize.Solver.Monomorphize` use to fill in arrows whose set is
+not known.
+
+There are two kinds of fact: what the types of closure bodies hold, by the
+closure's lambda-set member, and what the types of constructors hold. Both are
+gathered spec by spec and then joined, so the part one spec adds can also be
+computed alone (`Compiler.Monomorphize.Solver.LoopCheck.contributions`).
+
+A _position path_ names an arrow inside a type by the steps that lead to it:
+`/aN` is argument N of a function, `/r` its result, `/l` the element of a list,
+`/tN` an element of a tuple, `/f:name` a record field and `/cN` an argument of a
+custom type. Numbers start at 0. A _cell_ is what several types hold at one
+position path. A _constructor row_ is the registry entry, at one type, of a
+constructor that `ctorRowGlobal` accepts.
 
 
 # Closures
@@ -33,20 +43,22 @@ import Dict exposing (Dict)
 import Hash
 
 
-{-| By member id, what is known of the closures with that member.
+{-| What is known of the closures with each lambda-set member, by member id.
 -}
 type alias Homes =
     Dict Int Home
 
 
-{-| The parameter count, `Nothing` when closures disagree on it, and the cells
-of the body's type by position path.
+{-| What is known of the closures that share one member. `arity` is their
+parameter count, or `Nothing` when they disagree on it. `cells` holds the cells
+of their bodies' types by position path, in which the body's type itself is at
+`/r`.
 -}
 type alias Home =
     { arity : Maybe Int, cells : Dict String VarCell }
 
 
-{-| Returns, by member id, every closure with an LSS member in the translated
+{-| Returns, by member id, every closure with a lambda-set member in the translated
 nodes, except closures inside a closure's captures: its parameter count and
 the cells of its body's type, keyed by position path relative to the closure's
 own arrow, so that `/r` is the body's type.
@@ -158,7 +170,7 @@ lambdaHomeDeciderExprs d acc =
 
 
 {-| Returns `acc` with the closure described by `info` and `body` recorded under
-its LSS member, as `ofNodes` describes. A closure without a member leaves
+its lambda-set member, as `ofNodes` describes. A closure without a member leaves
 `acc` unchanged.
 -}
 recordLambdaHome : Mono.ClosureInfo -> Mono.MonoExpr -> Homes -> Homes
@@ -305,8 +317,9 @@ walkCells path t acc =
 
 
 
-{-| Returns the home and name of a registry key that is a constructor row, a
-`Ctor` or `Box` node, or `Nothing` for any other key.
+{-| Returns the module and name of a global that is a constructor, or `Nothing`
+for any other. Only a constructor with a `Ctor` or `Box` node counts, not one
+with an `Enum` node.
 -}
 ctorRowGlobal : S -> Mono.Global -> Maybe ( ModuleName.Canonical, Name )
 ctorRowGlobal s key =
@@ -326,8 +339,8 @@ ctorRowGlobal s key =
             Nothing
 
 
-{-| Each constructor's rows, keyed by its comparable global, the latest spec
-first.
+{-| Returns the rows of each constructor, keyed by `Mono.toComparableGlobal`. The
+row with the highest SpecId comes first.
 -}
 ctorRows : S -> Dict String (List ( Mono.SpecId, Mono.MonoType ))
 ctorRows s =
@@ -346,21 +359,28 @@ ctorRows s =
         s.registry
 
 
-{-| What the arrows at one position of a constructor's rows hold: whether any
-carries ⊤, whether any may hold members it does not list (`flexVar`), and the
-union of the sets there, `Nothing` when there is none.
+{-| What the arrows at one position path hold, gathered over constructor rows.
+
+`top` is whether any carries ⊤, and `sets` is the union of the members of every
+`LSet` there, `Nothing` when there is none. `flexVar` is whether some arrow is an
+`LPartial`, or is an `LVar` in a row marked as `ctorCellsOf` describes. An `LVar`
+in a row without the mark sets none of the three.
+
 -}
 type alias CtorCell =
     { top : Bool, flexVar : Bool, sets : Maybe (List Int) }
 
 
+{-| The cell of a position at which nothing has been seen.
+-}
 emptyCtorCell : CtorCell
 emptyCtorCell =
     { top = False, flexVar = False, sets = Nothing }
 
 
-{-| The cells of all constructor rows, keyed by the constructor's name and the
-position path.
+{-| Returns the cells of all constructor rows. A key is the constructor's name, a
+`|` and the position path. The module is not in it, so constructors of the same
+name share cells.
 -}
 ctorCells : S -> Dict String CtorCell
 ctorCells s =
@@ -377,14 +397,22 @@ ctorCells s =
         s.registry
 
 
-{-| Adds the cells of one row of the constructor named `gname`; `marked` tells
-whether its spec is in `flexCtorSpecs`.
+{-| Returns the cells with those of one more row added, for the constructor named
+`gname`.
+
+`marked` is whether an `LVar` in the row sets `flexVar`. It is meant for a row
+whose spec is in `LssStats.flexCtorSpecs`, which holds the constructor specs that
+were applied to an argument with an unresolved arrow. An `LVar` in such a row may
+stand for functions that no set lists.
+
 -}
 ctorCellsOf : Bool -> String -> Mono.MonoType -> Dict String CtorCell -> Dict String CtorCell
 ctorCellsOf marked gname t acc =
     ctorCellsWalk marked gname "" t acc
 
 
+{-| Does the work of `ctorCellsOf` for the part of a row's type at `path`.
+-}
 ctorCellsWalk : Bool -> String -> String -> Mono.MonoType -> Dict String CtorCell -> Dict String CtorCell
 ctorCellsWalk marked gname path t acc =
     case t of
@@ -425,6 +453,9 @@ ctorCellsWalk marked gname path t acc =
             acc
 
 
+{-| Returns the cell with one more arrow's annotation added, as `CtorCell`
+describes.
+-}
 addToCtorCell : Bool -> Mono.LambdaSetAnno -> CtorCell -> CtorCell
 addToCtorCell marked anno cell =
     case anno of

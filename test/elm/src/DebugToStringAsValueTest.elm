@@ -15,9 +15,10 @@ when called directly.
 
 ## eco
 
-A `Debug` value is rewritten before monomorphization into a lambda around a
-saturated call (plans/constructor-representation-followups.md F3), so it prints
-through the type table.
+The kernel alone does not know the type of the value it prints; a call with all
+its arguments is compiled with that type. `Compiler.PreMono.TypedDebugValues`
+therefore rewrites these function values, before monomorphization, into lambdas
+around such a call. Without that, constructor and field names could be lost.
 
 -}
 
@@ -36,15 +37,22 @@ through the type table.
 import Html exposing (text)
 
 
+{-| A wrapper, whose constructor must appear in the output.
+-}
 type Box a
     = Box a
 
 
+{-| A type whose two constructors have payloads of different types.
+-}
 type Two
     = A Int
     | B String
 
 
+{-| Returns the printed `boxes`. Its own type variables `a` and `number` must not be confused with
+the one in the type of `Debug.toString`.
+-}
 scoped : a -> number -> List (Box Float) -> List String
 scoped _ _ boxes =
     List.map Debug.toString boxes

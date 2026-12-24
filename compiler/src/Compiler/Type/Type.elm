@@ -18,21 +18,22 @@ can read.
 
 Type inference works on type variables that are points of a union-find store
 (`Compiler.Type.UnionFind`), not on named variables as they appear in source.
-Two variables found to be equal are joined into one class, and what is known
-about the class is held in a descriptor on its root (`Compiler.IR.Typed.TypeVars`).
+Unification joins variables into classes, and what is known about a class is
+held in a descriptor on its root (`Compiler.IR.Typed.TypeVars`).
 A `Constraint` says what must hold, a `Type` is a type built over such
-variables, and the solver turns both into classes and joins them.
+variables, and the solver turns the types in a constraint into variables and
+unifies them.
 
 A descriptor carries two numbers the solver needs besides the content. Its
 _rank_ is the let-nesting depth the class belongs to, which generalization
-uses to decide what it may quantify; `noRank` and `outermostRank` are the two
-reserved values. Its _mark_ is a stamp a walk of the type graph leaves on the
+uses to decide what it may quantify; `noRank` and `outermostRank` name two
+particular ranks. Its _mark_ is a stamp a walk of the type graph leaves on the
 classes it visits, so that it can stop on a class it has already reached.
 
-The rest of the module, from `toAnnotation` on, converts a solved variable
-back into a `Can.Type` or an error type. A variable with no name is given one
-while it is converted, and the conversion is not read-only: see "Converting
-solved variables" below.
+Most of the rest of the module, from `toAnnotation` on, converts a solved
+variable back into a `Can.Type` or an error type. A variable with no name is
+given one while it is converted, so the conversion is not read-only: see
+"Converting solved variables" below.
 
 
 # Constraints
@@ -78,17 +79,24 @@ visited.
 
 # Converting solved variables
 
-Each conversion first collects the names the variables already carry, then
+Each conversion first collects names that variables already carry, then
 converts the variable under a naming scope (`Compiler.Type.State.IO.withFreshNames`)
-seeded with those names, in which every generated name is new. Converting
-changes the store in three ways. A variable without a name has the generated
-name written into its descriptor. A user's variable whose name another, distinct
-variable already holds is renamed by a numeric suffix (`a` to `a1`, `a2`, ...).
-And the collecting walk stamps every class it visits with a fixed mark that it
-never takes off, so a later conversion's collecting walk skips those classes and
-does not see their names.
+seeded with those names. A generated name is one not yet taken in the scope.
+
+Converting changes the store. A variable without a name has the generated name
+written into its descriptor. A variable whose name a distinct variable collected
+earlier already holds is renamed by a numeric suffix (`a` to `a1`, `a2`, ...).
+And the collecting walk stamps the classes it visits with a fixed mark that no
+conversion takes off, so the collecting walk of a later conversion skips a class
+that still has it, and does not collect the names there. `toAnnotation` finds
+such names by a walk of its own, `toCanTypeBatch` is given the names to avoid,
+and `toErrorType` does neither, so a name it generates can equal one that a
+skipped class carries.
 
 @docs toAnnotation, toErrorType, toCanTypeBatch
+
+This test converts nothing. It gives no names and leaves no marks:
+
 @docs isIntVariable
 
 -}
@@ -121,19 +129,22 @@ report when one cannot be.
 environment of names in scope at this point.
 
 `CEqual` requires a type to equal an expected type, and `CPattern` does the same
-for a pattern. `CLocal` requires the type of a name bound locally to equal the
-expected type; the name's type is copied from its scheme first. `CForeign` does
-the same for a name defined elsewhere, whose type is given as its annotation.
-Each carries the region and the expectation an error is reported with.
+for a pattern. `CLocal` requires the type of a name in the environment to equal
+the expected type, once the generalized variables in the name's type have been
+replaced by fresh ones. `CForeign` does the same for a name whose type is given
+beside it, as an annotation. Each of these four carries the region and the
+expectation an error is reported with.
 
 `CAnd` requires all of its constraints.
 
 `CLet rigids flexes header headerCon bodyCon` introduces the variables `rigids`
 and `flexes` and solves `headerCon`, then binds each name of `header` to its
-type and solves `bodyCon` with those names in scope. When it has variables to
-introduce, the header's types are solved one rank deeper and generalized, which
-is how let-polymorphism arises. A `CLet` with no rigids and a body of `CTrue`
-only introduces `flexes` for `headerCon`; `exists` builds that form.
+type and solves `bodyCon` with those names in scope. The header is solved one
+rank deeper, and what is left at that rank is then generalized, which is how
+let-polymorphism arises, except in two forms. A `CLet` with no rigids and a body
+of `CTrue` only introduces `flexes` for `headerCon`, and its `header` is ignored;
+`exists` builds that form. Any other `CLet` with neither rigids nor flexes binds
+the names of `header` without generalizing.
 
 -}
 type Constraint
@@ -162,7 +173,7 @@ exists flexVars constraint =
 {-| A type as constraint generation writes it, whose variables are points of the
 union-find store rather than names.
 
-The solver turns a `Type` into a class of the store before unifying it.
+The solver turns a `Type` into a variable of the store before unifying it.
 
 `AliasN` is a use of a type alias: the module and name of the alias, its
 arguments by parameter name, and the type it stands for. `VarN` is a solver
@@ -200,10 +211,11 @@ makeDescriptor content =
 
 {-| The rank that belongs to no let level.
 
-It is the rank of every variable this module makes, and of the descriptor
-`Compiler.Type.Unify` writes when a unification fails. The solver gives every
-generalized variable this rank. The solver's check that a variable can be
-generalized compares a rank against it.
+The solver gives this rank to a variable when it generalizes it, and checks that
+a rigid variable was generalized by comparing its rank with this one. The rank
+does not by itself mean that a variable was generalized: every variable this
+module makes starts with it, and so does the descriptor `Compiler.Type.Unify`
+writes when a unification fails.
 
 -}
 noRank : Int
@@ -222,9 +234,9 @@ outermostRank =
 -- ====== MARKS ======
 
 
-{-| The mark of a class that no walk has stamped.
+{-| The mark of a class that counts as not visited.
 
-Every variable this module makes carries it. It differs from the two marks the
+Every variable this module makes starts with it. It differs from the two marks the
 conversions below use, so a fresh variable is never mistaken for one they have
 visited.
 
@@ -242,7 +254,8 @@ occursMark =
     Mark 1
 
 
-{-| The mark `getVarNames` leaves on every class it visits. It is never removed.
+{-| The mark `getVarNames` leaves on every class it visits. No conversion removes
+it, but the solver can stamp another mark over it.
 -}
 getVarNamesMark : Mark
 getVarNamesMark =
@@ -462,24 +475,21 @@ toSuper name =
 
 {-| Converts the solved type of `variable` to an annotation.
 
-The annotation quantifies over every name taken in the naming scope, the names
-the type's variables already carried and those generated for it, and over every
-name the converted type mentions.
+The annotation quantifies over every name the converted type mentions and every
+name taken in the naming scope.
 
-An earlier conversion may have reached some of the same variables, as for the
-later members of a recursive group, which share their variables: the earlier
-walk marked them and named them, so this conversion's `getVarNames` walk skips
-them. Their names (`markedVarNames`) are therefore reserved in this naming
-scope, so that no variable of this type's own is given one of them, by renaming
-(`getVarNamesAvoiding`) or by generation; otherwise `g : a -> List c -> b`,
-sharing `a` and `b` with an earlier `f : a -> b`, would come out as
-`a -> List a -> b`. They are quantified over as names the type mentions. Stock
-Elm 0.19.1 neither reserves nor quantifies over them, so it gives such a member
-too few quantified variables, and crashes when another module uses it.
+An earlier conversion may have reached some of the same variables, as when the
+members of a recursive group share them. It named and marked them, so
+`getVarNames` skips them here. Their names (`markedVarNames`) are reserved
+in this naming scope, so that no other variable of the type is given one of them,
+by renaming (`getVarNamesAvoiding`) or by generation. Without that,
+`g : a -> List c -> b`, sharing `a` and `b` with an earlier `f : a -> b`, would
+come out as `a -> List a -> b`.
 
 Unnamed variables are named, and the store is changed, as "Converting solved
 variables" describes. Crashes on a class whose content is a unification error,
-and on a lambda set that is not in a function type's set slot.
+on a lambda set that is not in a function type's set slot, and on a record
+extension that is neither a record nor a variable.
 
 -}
 toAnnotation : Variable -> IO (Can.Annotation Name)
@@ -610,8 +620,9 @@ contentVarName content =
 {-| Returns `names` with the name of every type variable `tipe` mentions added,
 record extension variables and the arguments and body of an alias included.
 
-Every alias in `tipe` is `Filled`, as `variableToCanType` builds it; a `Holey`
-body, written in the alias's own parameter names, would add those names too.
+It is meant for a type whose aliases are `Filled`, as `variableToCanType` builds
+them. A `Holey` body is written in the alias's own parameter names, and would add
+those names too.
 
 -}
 addTypeVarNames : Can.Type Name -> Dict Name () -> Dict Name ()
@@ -666,15 +677,14 @@ All of them are converted in one naming scope, so a name generated for one
 variable is never generated again for another: two unnamed lambda parameters do
 not both become `a`.
 
-`annotationNames` are names to reserve: no generated name is one of them, and
-a variable reached here that already carries one of them, but is not one of
-the variables holding it, is renamed by a numeric suffix (`getVarNamesAvoiding`).
-Typically they are the names earlier `toAnnotation` calls gave, whose variables
-keep those names. They must be passed in rather than found by `getVarNames`:
-`toAnnotation`'s own `getVarNames` walk left `getVarNamesMark` on each of those
-variables, so the walk below skips them and would not see their names. Such a
-carried name is common: a variable instantiated from an annotation, such as a
-let-bound helper's `number` from `(*)`'s, carries that annotation's name.
+`annotationNames` are names to reserve, meant to be those of the annotations that
+earlier `toAnnotation` calls made. No generated name is one of them. A variable
+that already carries one is renamed by a numeric suffix, unless an earlier
+conversion marked it, as `toAnnotation` marks the variables of the annotations
+themselves; those keep their names. The names have to be passed in because the
+walk that collects names skips marked variables. A distinct variable can easily
+carry such a name: one instantiated from an annotation starts with the name
+written there, as a `number` from the annotation of `(*)` does.
 
 Crashes in the same cases as `toAnnotation`.
 
@@ -708,11 +718,11 @@ variables as it goes.
 
 The result is remembered by union-find root for the rest of the naming scope
 (`IO.withFreshNames`), for alias nodes and the structures `worthMemo` accepts,
-and a remembered root is not converted again. That is valid only while
-nothing is unified inside the scope: then the first visit writes every
-generated name back into the descriptors, so a second conversion of the same
-root would build an equal tree and call no fresh-name generator: skipping it leaves the name
-state and the output unchanged.
+and a remembered root is not converted again. That is valid only while nothing
+is unified inside the scope. The first visit writes the names it generates into
+the descriptors, so a second conversion of the same root would build an equal
+tree and generate no name; skipping it changes neither the result nor the name
+state.
 
 -}
 variableToCanType : Variable -> IO (Can.Type Name)
@@ -752,8 +762,7 @@ rememberCanType rootIdx t =
 
 
 {-| Tells whether the conversion of a structure is worth remembering: true for
-an applied type with arguments, a function, a record and a tuple. The others
-convert in constant time.
+an applied type with arguments, a function, a `Record1` and a tuple.
 -}
 worthMemo : FlatType -> Bool
 worthMemo term =
@@ -936,12 +945,19 @@ fieldToCanType variable =
 {-| Converts the solved type of `variable` to the type an error message shows.
 
 A class reached again from inside itself becomes `ET.Infinite`, and a class
-whose content is a unification error becomes `ET.Error`. Unnamed variables are
-named, and the store is changed, as "Converting solved variables" describes.
-A record whose extension is such an infinite or error class, which an earlier
-type error can leave behind (for `{ a | x : Int }` after `a` failed to unify),
-is shown closed, with its fields alone. Crashes on a lambda set outside a
-function type's set slot.
+whose content is a unification error becomes `ET.Error`. A record whose extension
+is such an infinite or error class, which an earlier type error can leave behind
+(for `{ a | x : Int }` after `a` failed to unify), is shown closed, with its
+fields alone.
+
+Unnamed variables are named, and the store is changed, as "Converting solved
+variables" describes. The names on classes that still carry the mark of an
+earlier conversion are not avoided, so a different variable of the same type can
+be given such a name too, and the two then look like one variable.
+
+Crashes on a lambda set outside a function type's set slot, and on a record
+extension other than a record, an infinite or error class, or a variable without
+a super-type.
 
 -}
 toErrorType : Variable -> IO ET.Type
@@ -1064,12 +1080,14 @@ superToSuper super =
 
 {-| Converts one structure to an error type.
 
-A function whose result is a function becomes one `ET.Lambda` with all the
-arguments. A function type with a lambda set is shown as a plain arrow.
+A function whose result converts to an `ET.Lambda` becomes one `ET.Lambda` with
+all the arguments; a result that is an alias of a function type stays an alias.
+A function type with a lambda set is shown as a plain arrow.
 A record's fields are merged with those of the record it extends, as in
-`termToCanType`. Crashes on a lambda set outside a function type's set slot,
-and on a record extension that is neither a record nor an unconstrained flex or
-rigid variable.
+`termToCanType`, and one whose extension is infinite or an error is closed.
+Crashes on a lambda set outside a function type's set slot, and on any other
+record extension that is neither a record nor an unconstrained flex or rigid
+variable.
 
 -}
 termToErrorType : FlatType -> IO ET.Type
@@ -1295,12 +1313,13 @@ getFreshSuperHelp prefix index taken =
 -- ====== GET ALL VARIABLE NAMES ======
 
 
-{-| Returns `takenNames` with the names of the variables reachable from `var`
-added, each mapped to the variable that holds it.
+{-| Returns `takenNames` with the names of the variables the walk from `var`
+reaches added, each mapped to the variable that holds it.
 
-Every class visited is stamped with `getVarNamesMark`, which stays, and a class
-already carrying that mark is skipped. A name another, distinct variable holds
-is changed by `addName`. The lambda sets of function types are not visited.
+Every class visited is stamped with `getVarNamesMark`, which stays, and the walk
+stops at a class that already carries it. A variable whose name is already taken
+is renamed by `addName`. Of an alias only the arguments are visited, and the
+lambda sets of function types are not.
 
 -}
 getVarNames : Variable -> Dict Name Variable -> IO (Dict Name Variable)
@@ -1308,14 +1327,13 @@ getVarNames =
     getVarNamesAvoiding Dict.empty
 
 
-{-| `getVarNames`, treating each name of `reserved` as held by a variable
-distinct from every one the walk reaches, so that a variable carrying such a
-name is renamed.
+{-| Returns what `getVarNames` returns, except that a variable carrying a name in
+`reserved` is renamed, as though another variable held that name. The reserved
+names are not added to the result.
 
-`toCanTypeBatch` reserves the annotations' names this way. The variables that
-hold them were marked by `toAnnotation`'s walk, so this walk skips them, and
-without the reservation a distinct variable carrying the same name, such as a
-let-bound helper's `number` instantiated from `(*)`'s annotation, would keep it.
+They are meant to be names held by variables that an earlier walk marked. This
+walk skips those variables, so without the reservation a distinct variable
+carrying the same name would keep it.
 
 -}
 getVarNamesAvoiding : Dict Name () -> Variable -> Dict Name Variable -> IO (Dict Name Variable)
@@ -1392,9 +1410,9 @@ getVarNamesAvoiding reserved var takenNames =
 -- ====== REGISTER NAME ======
 
 
-{-| Records `var` in `takenNames` under `givenName` with the numeric suffix
-`index`, or under the first larger suffix whose name is free. A name in
-`reserved` is never free.
+{-| Records `var` in `takenNames` under `givenName` numbered with `index`, or with
+the first larger number whose name is free. The number 0 gives `givenName`
+itself. A name in `reserved` is never free.
 
 A name already in `takenNames` is held by another class, never by `var`'s own:
 `getVarNamesAvoiding` calls this only for a class it has just marked, and every
@@ -1432,8 +1450,9 @@ addName reserved index givenName var makeContent takenNames =
             addName reserved (index + 1) givenName var makeContent takenNames
 
 
-{-| Whether the solved type of `variable` is `Int`, directly or through type
-aliases. A variable still flexible (such as an unresolved `number`) is not.
+{-| Tells whether the solved type of `variable` is `Int`, directly or through type
+aliases. The answer is `False` for a type variable, an unresolved `number`
+included.
 -}
 isIntVariable : Variable -> IO Bool
 isIntVariable variable =

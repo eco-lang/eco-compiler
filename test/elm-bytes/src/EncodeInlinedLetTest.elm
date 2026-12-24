@@ -9,9 +9,9 @@ rather than through `List.map`.
 
 ## eco
 
-Reification looks through an inlined encoder function's lets (`reifyEncoderHelpStrict`'s `MonoLet`
-case records them for reification only), so the write that reads `packed` must still get its
-binding (plans/fused-encoder-item-bindings.md).
+Fusion looks through the lets of an inlined encoder function to find its writes, so the write that
+reads `packed` must still get its binding (`letInNode` in
+compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm).
 
 -}
 
@@ -25,10 +25,14 @@ import Bytes.Encode as E
 import Html exposing (text)
 
 
+{-| The value to encode: `kind` and `flags` are packed into 16 bits, and `size` takes 32.
+-}
 type Header
     = Header { kind : Int, flags : Int, size : Int }
 
 
+{-| Encodes a header, with a `let` that one write reads.
+-}
 encodeHeader : Header -> E.Encoder
 encodeHeader (Header h) =
     let
@@ -38,11 +42,15 @@ encodeHeader (Header h) =
     E.sequence [ E.unsignedInt16 BE packed, E.unsignedInt32 BE h.size ]
 
 
+{-| Adds 1 to the size.
+-}
 bump : Header -> Header
 bump (Header h) =
     Header { h | size = h.size + 1 }
 
 
+{-| Encodes the bumped header, with a destructuring `let` before the one that the write reads.
+-}
 encodeBumped : Header -> E.Encoder
 encodeBumped header =
     let
@@ -55,6 +63,8 @@ encodeBumped header =
     E.sequence [ E.unsignedInt16 BE packed, E.unsignedInt32 BE h.size ]
 
 
+{-| Halves each number, through a Float `let` also named `packed`.
+-}
 halves : List Float -> List Float
 halves xs =
     List.map
@@ -68,6 +78,8 @@ halves xs =
         xs
 
 
+{-| Reads back the packed 16 bits and the size.
+-}
 decodeHeader : Bytes -> Maybe ( Int, Int )
 decodeHeader bytes =
     D.decode (D.map2 Tuple.pair (D.unsignedInt16 BE) (D.unsignedInt32 BE)) bytes

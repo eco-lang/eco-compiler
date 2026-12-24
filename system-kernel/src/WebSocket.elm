@@ -11,7 +11,7 @@ effect module WebSocket where { subscription = MySub } exposing
     , Error(..), errorToString, fromStreamFailure
     )
 
-{-| A WebSocket (RFC 6455) is a full-duplex connection that carries messages rather than bytes
+{-| A WebSocket is a full-duplex connection that carries messages rather than bytes
 and is opened by an HTTP request, and this module opens WebSockets as a client and answers them
 as a server.
 
@@ -44,40 +44,41 @@ the connection. In the _streamed_ mode ([`connectStreamed`](#connectStreamed),
 its end (`Closed`) or cancelled, because the connection delivers nothing after it until then. In
 both modes each value written to [`writable`](#writable) is one message, and
 [`sendText`](#sendText) and [`sendBinary`](#sendBinary) send one message whose content is read
-from a stream. While 1 MiB of received messages, or 1024 of them, wait unread, the connection
-stops reading from the network.
+from a stream. While about 1 MiB of received messages, or 1024 of them, wait unread, the
+connection stops reading from the network. An unread streamed message stops it too, once it has
+arrived whole or about 1 MiB of its content waits.
 
-**Ending.** A connection normally ends with a _closing handshake_: one end sends a Close frame
-carrying a [`CloseCode`](#CloseCode) and a reason, the other answers with its own, and the
+**Ending.** A connection normally ends with a _closing handshake_: one end sends a Close frame,
+which can carry a [`CloseCode`](#CloseCode) and a reason, the other answers with its own, and the
 connection is then gone. This end can also _fail_ a connection, for example on a protocol error,
-an invalid or oversized message, or a silent peer: it sends a Close frame with a code saying why
-and closes the connection without waiting for an answer. And the network connection can simply
-be lost. [`awaitClose`](#awaitClose) and [`onClose`](#onClose) report how a connection ended, as
-a [`CloseInfo`](#CloseInfo).
+an invalid or oversized message, or a silent peer: it sends a Close frame with a code saying why,
+unless it has sent one already, and closes the connection without waiting for an answer. And the
+network connection can simply be lost. [`awaitClose`](#awaitClose) and [`onClose`](#onClose)
+report how a connection ended, as a [`CloseInfo`](#CloseInfo).
 
 The tasks of this module that can fail fail with this module's [`Error`](#Error), which holds
 the failure of whichever layer failed: the connection underneath, TLS for `wss://`, or the
-WebSocket itself. Once a connection is open, a failure of the connection arrives on its streams
-instead, as the [`Stream`](Stream) module describes: a read of [`readable`](#readable) fails with
+WebSocket itself. The streams of an open connection fail as the [`Stream`](Stream) module
+describes instead: when the connection fails, a read of [`readable`](#readable) fails with
 `Stream.Failed`, and [`fromStreamFailure`](#fromStreamFailure) reads that failure back as an
 `Error`, such as [`ProtocolViolation`](#Error) when the peer broke the protocol.
 
 **Liveness.** By default this end checks that the peer is still there: when nothing has arrived
-for 30 seconds it sends a ping, and when still nothing at all has arrived 30 seconds later it
-fails the connection ([`Heartbeat`](#Heartbeat)). Pings from the peer are answered until this
-end starts closing.
+for 30 seconds on a connection that is not closing, it sends a ping, and when still nothing at
+all has arrived 30 seconds later it fails the connection ([`Heartbeat`](#Heartbeat)). Pings from
+the peer are answered as they are read, until this end starts closing. While the connection has
+stopped reading from the network, the check is suspended and the peer's pings are not answered.
 
-**Compression.** permessage-deflate (RFC 7692) compresses the content of each message. By
-default a client offers it and a server accepts the offer, both without _context takeover_: each
-message is compressed on its own, without referring back to earlier ones. With
+**Compression.** The permessage-deflate extension compresses the content of messages. By default
+a client offers it and a server accepts a valid offer, both without _context takeover_: a
+compressed message does not refer back to earlier ones. With
 `contextTakeover = True` in the compression options of both sides a message may refer back into
 earlier messages, which compresses a run of similar messages better. A message written to
 [`writable`](#writable) that is shorter than the compression options' `threshold` bytes is sent
-uncompressed, while a non-empty message sent with
-[`sendText`](#sendText) or [`sendBinary`](#sendBinary) is compressed whatever its size.
-[`compression`](#compression) tells what the handshake agreed. Do not send secrets and data an
-attacker controls on one compressed connection: the compressed sizes can reveal the secrets (the
-CRIME and BREACH attacks).
+uncompressed, while a non-empty message sent with [`sendText`](#sendText) or
+[`sendBinary`](#sendBinary) is compressed whatever its size. [`compression`](#compression) tells
+what the handshake agreed. Do not send secrets and data an attacker controls on one compressed
+connection: the compressed sizes can reveal the secrets.
 
 A connection keeps the program running while an [`onMessage`](#onMessage) subscription exists
 and the connection is open, while an [`onClose`](#onClose) subscription waits for its
@@ -85,13 +86,12 @@ and the connection is open, while an [`onClose`](#onClose) subscription waits fo
 started, and while an operation on it, such as a read, a write or a [`ping`](#ping), is waiting.
 
 **Client limits.** A client opens a new connection for every [`connect`](#connect), even to a
-host it is already connecting to, although RFC 6455 asks a client to wait for one opening
-handshake with a host to finish before it starts another. Redirects are not followed (a redirect
-status fails the handshake), and no proxy is used.
+host it is already connecting to, although the WebSocket protocol asks a client to wait for one
+opening handshake with a host to finish before it starts another. Redirects are not followed (a
+redirect status fails the handshake), and no proxy is used.
 
-On native Windows, WebSockets are not supported: connecting, receiving an opening request and
-accepting one fail with [`SocketError`](#Error) of kind
-[`Socket.NotSupported`](Socket#ErrorKind).
+On native Windows, WebSockets are not supported: [`connect`](#connect) looks up the host but then
+fails with [`SocketError`](#Error) of kind [`Socket.NotSupported`](Socket#ErrorKind).
 
 
 ## Connections
@@ -178,8 +178,8 @@ type Streamed
 received on one connection, in any order.
 
 A received `Text` has been checked to be valid UTF-8: a text message that is not fails the
-connection with `InvalidData`. On the native backend a lone surrogate in a sent `Text` goes out
-as bytes that are not valid UTF-8; the JavaScript backend sends U+FFFD in its place.
+connection with `InvalidData`. On the native and JVM backends a lone surrogate in a sent `Text`
+goes out as bytes that are not valid UTF-8; the JavaScript backend sends U+FFFD in its place.
 
 -}
 type Message
@@ -187,8 +187,9 @@ type Message
     | Binary Bytes
 
 
-{-| A message received in the streamed mode, whose content arrives as a stream, chunk by chunk,
-as the peer sends it, decompressed when the message was compressed.
+{-| A message received in the streamed mode, whose content can be read as a stream while the rest
+of it is still arriving, decompressed when the message was compressed. Its chunks need not be
+the pieces the peer sent.
 
 `StreamedText` carries a stream of text whose chunks always end on a whole character; text that
 is not valid UTF-8 fails the connection with `InvalidData`. `StreamedBinary` carries a stream of
@@ -196,9 +197,9 @@ bytes.
 
 The next message is delivered only once this one's stream has been read to `Closed`, or
 cancelled with `Stream.cancelReadable`, which drops the rest of the message. When the connection
-ends or fails before the message is complete, what had arrived can still be read, and then the
-stream fails with `Stream.Failed`, which [`fromStreamFailure`](#fromStreamFailure) reads as the
-[`Error`](#Error) that ended the connection.
+ends or fails before the message is complete, the chunks already received can still be read, and
+then the stream fails with `Stream.Failed`, which [`fromStreamFailure`](#fromStreamFailure) reads
+as an [`Error`](#Error).
 
 -}
 type StreamedMessage
@@ -211,10 +212,11 @@ type StreamedMessage
 Once the peer's Close frame has arrived, reads fail with `Closed` after the messages received
 before it. When the connection fails or is lost instead, reads fail with `Stream.Failed`, again
 after the messages received before it. [`fromStreamFailure`](#fromStreamFailure) reads the
-failure as an [`Error`](#Error): [`ProtocolViolation`](#Error) when the peer broke the protocol,
-[`MessageTooLarge`](#Error) for a message over `maxMessageSize`, [`HeartbeatTimedOut`](#Error)
-when the heartbeat found the peer silent, and [`SocketError`](#Error) when the connection
-underneath failed or was closed. [`awaitClose`](#awaitClose) gives the close code and reason.
+failure as an [`Error`](#Error), such as [`ProtocolViolation`](#Error) when the peer broke the
+protocol, [`MessageTooLarge`](#Error) for a message over `maxMessageSize`,
+[`HeartbeatTimedOut`](#Error) when the heartbeat found the peer silent, and [`SocketError`](#Error)
+when the connection underneath failed or was closed. [`awaitClose`](#awaitClose) gives the close
+code and reason.
 
 While the connection has an [`onMessage`](#onMessage) subscription, messages go to the
 subscription instead, and a read fails with `Locked`.
@@ -238,7 +240,11 @@ messages written or streamed before it.
 
 Closing it with `Stream.closeWritable` starts the closing handshake with `Normal` and no reason,
 as [`close`](#close) does. Cancelling it with `Stream.cancelWritable` fails the connection with
-`InternalError`. Once the connection is closing or has ended, writes fail with `Stream.Closed`.
+`InternalError`. After that, writes fail with `Stream.Closed` or `Stream.Cancelled`, as on any
+stream. When the connection is closing or has ended for another reason, such as
+[`close`](#close), a write fails with `Stream.Failed`, which
+[`fromStreamFailure`](#fromStreamFailure) usually reads as [`SocketError`](#Error) of kind
+[`Socket.Cancelled`](Socket#ErrorKind).
 
 -}
 writable : WebSocket mode -> Stream.Writable Message
@@ -252,16 +258,18 @@ message's last frame has been written.
 
 The message takes its place among the outgoing messages when the task starts: messages written
 to [`writable`](#writable), or sent with `sendText` or [`sendBinary`](#sendBinary), after that
-go out after it, while pings and pongs are not held up. Each chunk of `source` is sent as one or
-more pieces of the message, compressed when the connection uses compression. An empty `source`
+go out after it, while pings and pongs are not held up. The content is sent in pieces as it is
+read, compressed when the connection uses compression. An empty `source`
 sends an empty message.
 
 If `source` fails after part of the message has gone out, the message cannot be completed and
 the connection fails with `InternalError`; if nothing of it has gone out yet, nothing is sent.
-Either way the task fails with [`SocketError`](#Error) of kind
-[`Socket.Cancelled`](Socket#ErrorKind). It fails with `SocketError` of kind
-[`Socket.Busy`](Socket#ErrorKind) when `source` is locked, and of kind `Socket.Cancelled` when
-the connection is closing or has ended, or ends before the message is complete.
+Either way the task fails with the [`Error`](#Error) that
+[`fromStreamFailure`](#fromStreamFailure) reads from the failure of `source`, or, when it reads
+none or `source` was cancelled from its writing side, with [`SocketError`](#Error) of kind
+[`Socket.Cancelled`](Socket#ErrorKind). The task fails with `SocketError` of kind
+[`Socket.Busy`](Socket#ErrorKind) when `source` is locked, and usually of kind `Socket.Cancelled`
+when the connection is closing or has ended, or ends before the message is complete.
 
 -}
 sendText : Stream.Readable String -> WebSocket mode -> Task Error ()
@@ -300,7 +308,8 @@ sendStream kind source (Internal.WebSocket ws) =
 
 {-| Returns the `Error` for a failed pipe: a `SocketError` of kind `Cancelled` (`ECANCELED`)
 with the reason for `Cancelled`, and with `"socket closed"` for `Closed`; of kind `Busy`
-(`EBUSY`) for `Locked`; and for `Failed`, the failure as `fromStreamFailure` reads it.
+(`EBUSY`) for `Locked`; and for `Failed`, the failure as `fromStreamFailure` reads it, or a
+`SocketError` of kind `Cancelled` when it reads none.
 -}
 streamError : Stream.Error -> Error
 streamError error =
@@ -337,7 +346,7 @@ used:
 |---|---|---|
 | The connection: refused, reset, timed out, host not found | `SocketError` | `SocketError` |
 | TLS: certificate rejected, handshake failed | (cannot happen) | `TlsError` |
-| The opening handshake | `HandshakeRefused`, `HandshakeFailed` | `HandshakeRefused`, `HandshakeFailed` |
+| The opening handshake | `HandshakeRefused`, `HandshakeFailed` | the same two |
 
 So a refused connection is `SocketError` with kind
 [`Socket.ConnectionRefused`](Socket#ErrorKind) for both schemes, and one pattern handles it.
@@ -349,28 +358,31 @@ So a refused connection is `SocketError` with kind
   - `TlsError`: the TLS of a `wss://` connection failed, for example
     [`Socket.Tls.CertificateRejected`](Socket-Tls#Problem). A peer that goes away during the TLS
     handshake is a `SocketError`, since only failures made by TLS itself are a `TlsError`.
-    [`Socket.Tls.CertificateUnusable`](Socket-Tls#Problem) means the `TrustedCertificates` of the
-    connection's `verification` hold no certificate that can be read.
+    [`Socket.Tls.CertificateUnusable`](Socket-Tls#Problem) means that no certificate was read from
+    the `TrustedCertificates` of the connection's `verification`.
   - `HandshakeRefused status`: the server answered the opening request with an HTTP `status`
     other than 101, or other than 2xx over HTTP/2, for example `HandshakeRefused 403`.
-  - `HandshakeFailed`: the opening handshake failed for any other reason. A client gets it when
-    the server's answer has missing or wrong handshake headers or a subprotocol or extension
-    that was not offered, is not HTTP, or never comes because the server closes the connection.
-    A server gets it from [`receiveUpgrade`](#receiveUpgrade) and [`accept`](#accept) when the
-    client's request is not HTTP or not a valid opening request, or the client closes the
-    connection before sending one.
+  - `HandshakeFailed`: the HTTP exchange of the opening handshake failed in another way. A client
+    gets it, for example, when the server's answer has missing or wrong handshake headers or a
+    subprotocol or extension that was not offered, is not HTTP, or never comes because the server
+    closes the connection. A server gets it from [`receiveUpgrade`](#receiveUpgrade) and
+    [`accept`](#accept), for example when the client's request is not HTTP or not a valid opening
+    request, or the client closes the connection before sending one.
   - `HeartbeatTimedOut`: the [`Heartbeat`](#Heartbeat) found the peer silent and failed the
     connection.
   - `MessageTooLarge`: the peer sent a message larger than the `maxMessageSize` of the
     connection's options, and the connection was failed with the close code `MessageTooBig`.
-  - `ProtocolViolation details`: the peer broke the WebSocket protocol, for example with an
-    invalid frame, and the connection was failed; `details` says how.
+  - `ProtocolViolation details`: this end failed the connection for a reason other than those
+    two, which `details` describes. Usually the peer broke the WebSocket protocol, for example
+    with an invalid frame or a text message that is not valid UTF-8. A connection this end failed
+    with the close code `InternalError`, as cancelling its [`writable`](#writable) does, gives
+    this case too.
 
-The tasks of this module, and `Http.Server.upgradeRequest`, fail with `SocketError`, `TlsError`,
-`HandshakeRefused` and `HandshakeFailed`. A connection's message streams fail with `Stream.Failed`,
-which [`fromStreamFailure`](#fromStreamFailure) reads as `SocketError`, `HeartbeatTimedOut`,
-`MessageTooLarge` or `ProtocolViolation`. One type covers both, so a program can handle them in
-one place, at the cost that each can hold cases the other never produces.
+`HandshakeRefused` and `HandshakeFailed` come from the tasks that open a connection. When an open
+connection fails, its message streams fail with `Stream.Failed`, which
+[`fromStreamFailure`](#fromStreamFailure) reads as one of the other cases. One type covers both,
+so a program can handle them in one place, at the cost that a `case` on it has branches that
+cannot be reached.
 
 -}
 type Error
@@ -413,9 +425,12 @@ errorToString error =
             "the peer broke the WebSocket protocol: " ++ details
 
 
-{-| Reads a stream failure of a WebSocket's message streams, from [`readable`](#readable),
-[`readableStreamed`](#readableStreamed) or a [`StreamedMessage`](#StreamedMessage), as an
-[`Error`](#Error). Returns `Nothing` for a failure that another module's stream made.
+{-| Reads a failure of a WebSocket's streams, such as [`readable`](#readable),
+[`writable`](#writable) or a [`StreamedMessage`](#StreamedMessage), as an [`Error`](#Error).
+
+Returns `Nothing` for a failure that came from neither a WebSocket, a socket connection nor TLS,
+such as that of a file's stream. A failure of the streams of a plain
+[`Socket.Connection`](Socket#Connection) is read too, as a `SocketError` or a `TlsError`.
 
     case streamError of
         Stream.Failed failure ->
@@ -429,9 +444,10 @@ errorToString error =
         _ ->
             ...
 
-The result is `SocketError` when the connection underneath failed or was closed,
-`HeartbeatTimedOut`, `MessageTooLarge` or `ProtocolViolation` when this end failed the connection,
-and `TlsError` when the TLS of a `wss://` connection failed after the handshake.
+For a failed read of a WebSocket's stream, `HeartbeatTimedOut`, `MessageTooLarge` or
+`ProtocolViolation` means that this end failed the connection, and `TlsError` that the TLS of a
+`wss://` connection failed after the handshake. A failed write does not tell why this end failed the
+connection.
 
 -}
 fromStreamFailure : Stream.Failure -> Maybe Error
@@ -461,7 +477,8 @@ fromStreamFailure ((Stream.Internal.Failure f) as failure) =
             Nothing
 
 
-{-| The text of a WebSocket failure's message after its `"ERR_WS_<X>: "` code, or all of it.
+{-| Returns the text of `message` after its first `": "`, which ends the `ERR_WS_` code that a
+WebSocket failure's message starts with, or all of it when it has none.
 -}
 afterCode : String -> String
 afterCode message =
@@ -530,10 +547,10 @@ compression (Internal.WebSocket ws) =
 {-| The permessage-deflate settings the two ends of a connection have agreed on.
 
 `serverNoContextTakeover` and `clientNoContextTakeover` are `True` when that end, the server or
-the client, compresses every message on its own. `serverMaxWindowBits` and `clientMaxWindowBits`
-are the largest window that end compresses with, in window bits (as
-[`ClientCompression`](#ClientCompression) explains them); in the settings
-[`compression`](#compression) returns, they are from 8 to 15.
+the client, compresses its messages independently of one another. `serverMaxWindowBits` and
+`clientMaxWindowBits` limit, in window bits (as [`ClientCompression`](#ClientCompression) explains
+them), how far back what that end sends may refer. The window its compressor is set to can
+differ. In the settings [`compression`](#compression) returns, both are from 8 to 15.
 
 -}
 type alias Negotiated =
@@ -564,7 +581,7 @@ remoteEndpoint (Internal.WebSocket ws) =
 
 {-| Creates a subscription to the messages of a connection.
 
-While a connection has subscriptions, every message goes to all of them, in subscription order,
+While a connection has `onMessage` subscriptions, each message goes to all of them, in order,
 and reads of [`readable`](#readable) fail with `Locked`. Messages that arrive while it has none
 wait on the readable. A subscription does not start while a `Stream.read` of the readable is
 waiting.
@@ -581,8 +598,8 @@ onMessage (Internal.WebSocket ws) toMsg =
 delivered once, to every `onClose` subscription the connection has at that moment. A
 subscription made after it was delivered receives nothing. If no `onClose` subscription names
 the connection when it ends, the `CloseInfo` is kept and delivered once, to the `onClose`
-subscriptions of the first later update that has any. On the native backend it is kept only
-until more than 4096 other connections have ended, as for [`awaitClose`](#awaitClose).
+subscriptions of the first later update that has any. On the native and JVM backends it can be
+lost once 4096 other connections have ended after it, as for [`awaitClose`](#awaitClose).
 
 Until its `CloseInfo` has been delivered, an `onClose` subscription keeps the program running.
 
@@ -599,7 +616,7 @@ connection is closing or has ended, or ends before the pong arrives, and of kind
 [`Socket.TimedOut`](Socket#ErrorKind) when no pong arrives within the heartbeat's `timeout` (30
 seconds when `heartbeat` is `Nothing` or its `timeout` is 0 or less). While the connection has
 stopped reading because messages wait unread, that wait is suspended, and it starts again when
-reading resumes. A pong also answers every earlier ping still waiting.
+reading resumes. The pong for one `ping` also answers each earlier `ping` still waiting.
 
 -}
 ping : WebSocket mode -> Task Error Int
@@ -609,21 +626,20 @@ ping (Internal.WebSocket ws) =
 
 
 {-| Starts the closing handshake with `code` and `reason`: the messages already written or being
-streamed are sent first, then a Close frame. On the JavaScript backend the reason is cut to its
-longest start that is at most 123 bytes of UTF-8; on the native backend a character outside the
-Basic Multilingual Plane is counted as 6 bytes, so the reason can be cut shorter, and the cut
-can fall inside such a character. The task succeeds once the Close frame has been written. The
-connection ends when the peer's Close frame arrives, or 30 seconds after this end started
-closing if it does not, which is reported as `Abnormal`.
+streamed are sent first, then a Close frame. The reason is cut to its longest start that is at
+most 123 bytes of UTF-8. The task succeeds once the Close frame has been written, or when the
+connection ends before that. The connection normally ends when the peer's Close frame has been
+read. If the peer has not answered 30 seconds after this end started closing, the connection
+ends all the same, which is reported as `Abnormal`.
 
-From then on, messages that arrive are dropped (a streamed message being received fails with
-`Stream.Failed`), and writes to [`writable`](#writable) fail with `Stream.Closed`.
+Once this end has started closing, newly arriving messages are dropped, while those already
+received can still be read. A streamed message that is still arriving fails with `Stream.Failed`,
+and so do writes to [`writable`](#writable).
 
 Fails with [`SocketError`](#Error) of kind [`Socket.InvalidInput`](Socket#ErrorKind) for a code
 that cannot be sent: only 1000 to 1003, 1007 to 1014 and 3000 to 4999 can, so `NoStatus`,
-`Abnormal`, and `Other` with a code outside those ranges cannot.
-Closing a connection that is closing or has ended, with a code that can be sent, succeeds and
-sends nothing more.
+`Abnormal`, and `Other` with a code outside those ranges cannot. Closing a connection that is
+closing or has ended, with a code that can be sent, succeeds and sends nothing more.
 
 -}
 close : CloseCode -> String -> WebSocket mode -> Task Error ()
@@ -646,9 +662,9 @@ close code reason (Internal.WebSocket ws) =
 
 
 {-| Waits until the connection has ended and returns how it ended. Once it has ended, it returns
-at once. On the native backend, a connection that ended before more than 4096 other connections
-ended may be reported as `Abnormal`, with an empty reason and `clean` `False`, whatever its real
-end.
+at once. On the native and JVM backends, once 4096 other connections have ended after it, a
+connection may be reported as `Abnormal`, with an empty reason and `clean` `False`, whatever its
+real end.
 
 A waiting `awaitClose` keeps the program running.
 
@@ -660,8 +676,7 @@ awaitClose (Internal.WebSocket ws) =
         |> Task.mapError never
 
 
-{-| The code a Close frame carries to say why a connection is closing, from the codes RFC 6455
-defines.
+{-| Why a connection is closing or has ended, as the code of a Close frame says it.
 
 `Normal`, `GoingAway`, `ProtocolError` and `UnsupportedData` are the codes 1000 to 1003, and
 `InvalidData`, `PolicyViolation`, `MessageTooBig`, `MandatoryExtension` and `InternalError` the
@@ -693,11 +708,13 @@ type CloseCode
 
 {-| How a connection ended.
 
-When the peer's Close frame arrived, `code` and `reason` are the ones it carried and `clean` is
-`True`, whichever end started closing. When this end failed the connection, they are the code
-and reason of the failure, and `clean` is `False`; a heartbeat that found the peer silent
-is the exception, reported as `Abnormal` with an empty reason. When the connection ended in any
-other way, `code` is `Abnormal`, `reason` is empty and `clean` is `False`.
+When the closing handshake completed, `code` and `reason` are the ones the peer's Close frame
+carried and `clean` is `True`, whichever end started closing. When this end failed the connection
+before a valid Close frame arrived, they are the code and reason of the failure, the reason cut
+to at most 123 bytes of UTF-8, and `clean` is `False`; a heartbeat that found the peer silent is
+the exception, reported as `Abnormal` with an empty reason. When the connection was lost before a
+Close frame arrived, or the peer did not answer a Close frame in time, `code` is `Abnormal`,
+`reason` is empty and `clean` is `False`.
 
 -}
 type alias CloseInfo =
@@ -709,12 +726,13 @@ type alias CloseInfo =
 
 {-| The liveness check of a connection, both times in milliseconds.
 
-When nothing has arrived from the peer for `interval`, a ping is sent. If nothing at all
-arrives within a further `timeout`, the connection is failed: a Close frame with `GoingAway` is
-sent, the connection is closed, its end is reported as `Abnormal`, and reads fail with
-`Stream.Failed`, which [`fromStreamFailure`](#fromStreamFailure) reads as
-[`HeartbeatTimedOut`](#Error). Anything received counts, not only the pong. While the connection has
-stopped reading because messages wait unread, the check is suspended.
+When nothing has arrived from the peer for `interval`, and the connection is not closing, a ping
+is sent. If nothing at all arrives within a further `timeout`, the connection is failed: a Close
+frame with `GoingAway` is sent, unless one has been sent already, the connection is closed, its
+end is reported as `Abnormal`, and reads fail with `Stream.Failed`, which
+[`fromStreamFailure`](#fromStreamFailure) reads as
+[`HeartbeatTimedOut`](#Error). Anything received counts, not only the pong. While the connection
+has stopped reading because messages wait unread, the check is suspended.
 
 An `interval` of 0 or less turns the check off, as `heartbeat = Nothing` does, while a `timeout`
 of 0 or less means 30 seconds. Both are plain `Int`s, so the compiler accepts any value.
@@ -819,10 +837,8 @@ isSendable n =
     (n >= 1000 && n <= 1003) || (n >= 1007 && n <= 1014) || (n >= 3000 && n <= 4999)
 
 
-{-| Returns the longest start of `text` whose UTF-8 encoding has at most `limit` bytes, counting
-each `Char`. On the native backend a `Char` is a UTF-16 unit, so a character outside the Basic
-Multilingual Plane counts as two 3-byte halves: the result can be shorter and can end in half a
-character.
+{-| Returns the longest start of `text` whose UTF-8 encoding has at most `limit` bytes, never
+cutting inside a character.
 -}
 truncateUtf8 : Int -> String -> String
 truncateUtf8 limit text =
@@ -889,8 +905,8 @@ toCloseInfo ( code, reason, clean ) =
     messages. It does not apply to a streamed connection.
   - `heartbeat`: the [`Heartbeat`](#Heartbeat), or `Nothing` for none.
   - `compression`: the permessage-deflate offer, or `Nothing` to offer none.
-  - `http2`: for a `wss` URL, try a WebSocket over HTTP/2 (RFC 8441) first; a `ws` URL always
-    uses HTTP/1.1. The TLS handshake then offers `h2`. When the server chooses it and its
+  - `http2`: for a `wss` URL, try a WebSocket over HTTP/2 first; a `ws` URL always uses
+    HTTP/1.1. The TLS handshake then offers `h2`. When the server chooses it and its
     settings allow WebSockets (`SETTINGS_ENABLE_CONNECT_PROTOCOL`), the WebSocket runs on one
     stream of a new HTTP/2 connection. A server that chooses HTTP/1.1 gets the HTTP/1.1
     handshake on the same connection, and an HTTP/2 server whose settings do not allow
@@ -912,19 +928,18 @@ type alias ConnectOptions =
 
 {-| What a client offers for permessage-deflate.
 
-_Window bits_ is the size of a compressor's window, the distance back it may refer, as a power
-of two: from 8 (256 bytes) to 15 (32 KiB). A window size outside 8 to 15 is clamped into that
-range.
+_Window bits_ give a window, the distance back that compressed data may refer, as a power of two:
+from 8 (256 bytes) to 15 (32 KiB). A value outside 8 to 15 is clamped into that range.
 
-  - `clientMaxWindowBits`: `Just (Just n)` limits the client's own window to `n` window bits.
+  - `clientMaxWindowBits`: `Just (Just n)` sends `n` as the limit of the client's own window.
     `Just Nothing` sends the parameter without a value, which lets the server choose a limit
     for the client's window. `Nothing` leaves the parameter out, and a server that answers with
     a limit for the client's window then fails the handshake.
-  - `serverMaxWindowBits`: `Just n` asks the server to compress with at most `n` window bits; a
-    server that answers with more fails the handshake.
+  - `serverMaxWindowBits`: `Just n` asks the server to keep to a window of at most `n` window
+    bits; a server that answers with more fails the handshake.
   - `contextTakeover`: `False` offers `client_no_context_takeover` and
-    `server_no_context_takeover`, and the client then compresses every message on its own.
-    `True` offers neither, and the server may still answer with them.
+    `server_no_context_takeover`, and the client then compresses its messages independently of
+    one another. `True` offers neither, and the server may still answer with them.
   - `threshold`: a message written to [`writable`](#writable) that is shorter than this many
     bytes is sent uncompressed.
 
@@ -974,23 +989,23 @@ defaultHeartbeat =
 {-| Opens a connection in the whole mode to `options.url`.
 
 A host name is looked up first; an address written in the URL is used as it is. The addresses
-are tried in order until a connection is made, and the opening handshake then runs on that
-connection. When no connection can be made, the error of the last address tried is reported.
+are tried in order until a connection is made, and the opening handshake follows. When no
+connection can be made, the error of the last address tried is reported.
 
 Fails with:
 
   - [`SocketError`](#Error) of kind [`Socket.InvalidInput`](Socket#ErrorKind) for an invalid
     URL, header or subprotocol;
   - `SocketError` with the errors of [`Socket.lookup`](Socket#lookup), such as
-    [`Socket.HostNotFound`](Socket#ErrorKind), and of connecting, such as
+    [`Socket.HostNotFound`](Socket#ErrorKind), and of the connection, such as
     [`Socket.ConnectionRefused`](Socket#ErrorKind);
   - [`TlsError`](#Error) when the TLS of a `wss://` connection fails, for example
     [`Socket.Tls.CertificateRejected`](Socket-Tls#Problem) when the server's certificate is
     rejected;
   - `SocketError` of kind [`Socket.TimedOut`](Socket#ErrorKind) when the `timeout` runs out;
   - [`HandshakeRefused status`](#Error) when the server answers with an HTTP status other than
-    101 (over HTTP/2, other than 2xx), and [`HandshakeFailed`](#Error) when its answer is not an
-    acceptable opening handshake for another reason.
+    101 (over HTTP/2, other than 2xx), and [`HandshakeFailed`](#Error) when the HTTP exchange of
+    the opening handshake fails in another way.
 
 -}
 connect : ConnectOptions -> Task Error (WebSocket Whole)
@@ -1222,7 +1237,7 @@ closed; these leave the connection as it is. Otherwise it fails with `SocketErro
 [`Socket.TimedOut`](Socket#ErrorKind) when the request has not arrived within 30 seconds; with
 [`HandshakeFailed`](#Error) when what the client sends is not an HTTP request or has a head over
 64 KiB (both answered with 400), or the client closes the connection before sending a request;
-and with `SocketError` holding the connection's own error when reading fails. After any of these
+and with `SocketError` or [`TlsError`](#Error) when reading fails. After any of these
 the connection is closed.
 
 -}
@@ -1233,16 +1248,16 @@ receiveUpgrade (Socket.Internal.Connection c) =
         |> Task.mapError (Socket.Internal.toError >> fromSocketError)
 
 
-{-| Returns the request target, the path and the query, for example `"/chat?room=1"`, as the
-client sent it.
+{-| Returns the request target as the client sent it, normally the path and the query, for example
+`"/chat?room=1"`.
 -}
 upgradeTarget : Upgrade -> String
 upgradeTarget (Internal.Upgrade up) =
     up.target
 
 
-{-| Returns the request headers in the order they were received, with lower-case names and one
-entry for each occurrence of a repeated header.
+{-| Returns the request headers in the order they were received, with lower-case names. A repeated
+header can have several entries.
 -}
 upgradeHeaders : Upgrade -> List ( String, String )
 upgradeHeaders (Internal.Upgrade up) =
@@ -1296,13 +1311,13 @@ type alias AcceptOptions =
 {-| What a server agrees to for permessage-deflate. The first of the client's offers that is
 valid is accepted under it.
 
-  - `maxWindowBits`: the largest window the server compresses with, in window bits (as
-    [`ClientCompression`](#ClientCompression) explains them, clamped to 8 to 15), or the
-    client's limit when that is smaller.
+  - `maxWindowBits`: the largest window the server agrees to for what it sends, in window bits (as
+    [`ClientCompression`](#ClientCompression) explains them, clamped to 8 to 15). The client's
+    limit is used instead when it is smaller.
   - `contextTakeover`: `False` answers with `server_no_context_takeover` and
-    `client_no_context_takeover`, which ask both ends to compress every message on its own. `True`
-    keeps context takeover for each end whose no-context-takeover parameter the client did not
-    send.
+    `client_no_context_takeover`, so that both ends compress their messages independently of one
+    another. `True` keeps context takeover for each end whose no-context-takeover parameter the
+    client did not send.
   - `threshold`: a message written to [`writable`](#writable) that is shorter than this many
     bytes is sent uncompressed.
 
@@ -1342,7 +1357,8 @@ with [`HandshakeFailed`](#Error).
 
 A `protocol` the client did not offer, or a refused header in `headers`, fails with
 [`SocketError`](#Error) of kind [`Socket.InvalidInput`](Socket#ErrorKind) and leaves the request
-unanswered. Accepting an `Upgrade` that has already been answered fails.
+unanswered. Accepting an `Upgrade` that has already been answered fails, and so does accepting one
+whose connection is known to have gone away.
 
 -}
 accept : AcceptOptions -> Upgrade -> Task Error (WebSocket Whole)
@@ -1430,12 +1446,13 @@ acceptWith mode decode options ((Internal.Upgrade up) as upgrade) =
 
 
 {-| Refuses an opening request with an HTTP `status`, extra `headers` and a `body`, for example
-`reject 403 [] "Forbidden"`, and succeeds once the answer has been written. Over HTTP/1.1 the
-connection is closed afterwards; over HTTP/2 the request's stream is ended.
+`reject 403 [] "Forbidden"`, and succeeds once the answer has been written or cannot be, because
+the connection has gone away. Over HTTP/1.1 the connection is closed afterwards; over HTTP/2 the
+request's stream is ended.
 
-A `status` outside 100 to 999 is sent as 400, and over HTTP/2 on the JavaScript backend a
-`status` below 200 is sent as 500. An `Upgrade` that has already been answered is
-left as it is.
+A `status` outside 100 to 999 is sent as 400, and over HTTP/2 one from 100 to 199 is sent as 500.
+A `Content-Length`, `Transfer-Encoding` or `Connection` in `headers` is left out. An `Upgrade`
+that has already been answered is left as it is.
 
 -}
 reject : Int -> List ( String, String ) -> String -> Upgrade -> Task x ()
@@ -1506,15 +1523,16 @@ emptyBytes =
 -- EFFECT MANAGER
 --
 -- The native backend runs the C++ manager registered as "WebSocket"
--- (src/eco-system/WebSocket/WsManager.{hpp,cpp}) and ignores the Elm functions below.
--- WsManager.hpp mirrors the constructor layout of MySub: keep the two in sync. The JS backend
+-- (src/eco-system/WebSocket/WsManager.{hpp,cpp}), and the JVM backend its Java counterpart
+-- (jvm/src/eco/kernel/system/io/ws/WsManager.java); both ignore the Elm functions below. They
+-- rely on the constructors of MySub and their fields: keep them in sync. The JavaScript backend
 -- runs these functions: every connection with message subscriptions keeps one message-listener
 -- process, and every connection with close subscriptions one close-listener process (kernel
 -- bindings that never complete, killed when the last subscription of their kind goes away),
 -- which notify the manager through `Platform.sendToSelf`; the manager hands each event to every
 -- tagger of its kind. A close event that arrives after the last close subscription went away
--- goes back to the kernel (`kHoldClose`) for the next subscriber, while a message that arrives
--- after the last message subscription went away is dropped.
+-- goes back to the kernel (`kHoldClose`) for the next subscriber, while a message the listener
+-- had already sent to the manager by then is dropped.
 
 
 {-| A subscription to one connection, named by its WebSocket id: `OnMessage` to its messages,
@@ -1686,8 +1704,8 @@ onSelfMsg router event state =
 
 
 -- KERNELS
--- The annotations fix the kernel ABI: both kernels rely on exactly these argument and result
--- shapes.
+-- The annotations fix the kernel ABI: the C++, Java and JavaScript kernels rely on exactly these
+-- argument and result shapes.
 
 
 {-| A task giving a new random `Sec-WebSocket-Key` and the `Sec-WebSocket-Accept` value it calls
@@ -1705,8 +1723,9 @@ kAcceptFor =
     Eco.Kernel.WebSocket.acceptFor
 
 
-{-| Connects to the first of the addresses that accepts, does TLS and the HTTP exchange, and
-gives the handshake id, the status and whether HTTP/2 was used, and the response headers.
+{-| Tries the addresses in order until a connection is made, its TLS included, does the HTTP
+exchange, and gives the handshake id, the status and whether HTTP/2 was used, and the response
+headers.
 
 It takes `( addresses, port, timeout )`, `( ( tls, serverName ), ( verification, pem ),
 ( http2, _ ) )` and `( target, headers )`, where `verification` is 0 for the system's
@@ -1762,7 +1781,7 @@ kAbandon =
 
 
 {-| Starts the closing handshake of a WebSocket with a code and a reason, succeeding once the
-Close frame has been written, or at once on a connection that has ended.
+Close frame has been written or the connection has ended.
 -}
 kClose : Int -> Int -> String -> Task Never ()
 kClose =
@@ -1792,8 +1811,8 @@ kOpenOutgoing =
 
 
 
--- JS-only kernels, for the effect-manager bodies. The native backend ignores those bodies, so
--- these have no C++ counterpart.
+-- JavaScript-only kernels, for the effect-manager bodies. The native and JVM backends ignore
+-- those bodies, so these have no C++ or Java counterpart.
 
 
 {-| Hands every message of a WebSocket to the given function while it runs, as a task that never

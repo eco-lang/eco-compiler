@@ -1,19 +1,27 @@
 module Compiler.GenerateMlir.KernelVariantSelectionTest exposing (suite)
 
-{-| Tests that a kernel call whose boxed type-variable parameter is given an Int
-selects the kernel's `_Int` variant in code generation
-(plans/primitive-boxing-elimination.md step 3,
-`KernelAbi.callInstanceArgTypes`), under both engines.
+{-| A kernel's type can have a boxed type variable where a call passes an Int. Unless
+code generation then selects the kernel's `_Int` variant, the Int is boxed only to be
+passed. These tests check in a compiled program that the variant is called.
+`Compiler.GenerateMlir.KernelAbi.callInstanceArgTypes` selects it where the kernel's
+parameter is still a boxed type variable at code generation.
 
-The program passes an erased wrapper with a phantom type variable,
-`MyVar n : MyVar a`, to `Elm.Kernel.JsArray.singleton`. At monomorphization
-the argument's type is `MyVar a`, which is not fully monomorphic, so the kernel
-may keep its boxed root ABI; after `EraseWrappers` the argument is an Int. The
-call must then be `Elm_Kernel_JsArray_singleton_Int` with the Int raw, not the
-root with the Int boxed into it. (The plan's shape is `Task.map MyVar` over
-`Scheduler.succeed`; the test environment has no `Task`, and `JsArray.singleton`
-is an argument-selected kernel of the same kind. `List.cons` is not usable: it
-is an intrinsic, a list construction that stores the head raw.)
+The program passes `MyVar n`, of type `MyVar a`, to `Elm.Kernel.JsArray.singleton`,
+where `type MyVar a = MyVar Int` and nothing determines `a`. Monomorphization
+therefore does not find a fully concrete type for the kernel's argument, and may keep
+the kernel's parameter a boxed type variable. `Compiler.MonoOpt.EraseWrappers` then
+represents `MyVar n` as the Int `n`.
+
+The same shape arises in `Task.map MyVar`, which calls `Scheduler.succeed`. The
+interfaces that test programs are compiled against have no `Task`, so the program uses
+`JsArray.singleton`, whose variant is also chosen by its argument. `List.cons` would not
+do: a call of it with an Int head becomes a list construction that stores the head raw,
+and not a kernel call.
+
+The two tests make the same checks, one with the solver engine and one with the
+substitution engine: the MLIR text calls `Elm_Kernel_JsArray_singleton_Int`, it does
+not call `Elm_Kernel_JsArray_singleton`, and no line of it boxes an `i64` with
+`eco.box`.
 
 -}
 
@@ -37,6 +45,8 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| One test for each monomorphization engine, on the same program.
+-}
 suite : Test
 suite =
     describe "Compiler.GenerateMlir.KernelAbi.callInstanceArgTypes in a compiled program (step 3)"
@@ -47,6 +57,10 @@ suite =
         ]
 
 
+{-| Passes when `result` is a compiled program whose MLIR text calls the `_Int` variant
+of `JsArray.singleton` and not the kernel without a suffix, and has no `eco.box` of an
+`i64`.
+-}
 expectSingletonInt : Result String { a | mlirOutput : String } -> Expect.Expectation
 expectSingletonInt result =
     case result of
@@ -66,8 +80,14 @@ expectSingletonInt result =
                 ()
 
 
-{-| `type MyVar a = MyVar Int`; `testValue n = Elm.Kernel.JsArray.length
-(Elm.Kernel.JsArray.singleton (MyVar n))`, in which `a` is never determined.
+{-| A module with `type MyVar a = MyVar Int`,
+`mapS f x = Elm.Kernel.JsArray.length (Elm.Kernel.JsArray.singleton (f x))` and
+`testValue n = mapS MyVar n`.
+
+`mapS` has the type `(a -> b) -> a -> Int`, so the kernel's argument has the type that
+`b` stands for in the specialization: `MyVar` of a type variable that nothing
+determines.
+
 -}
 program : Src.Module
 program =
@@ -76,8 +96,6 @@ program =
         myVar =
             { name = "MyVar", args = [ "a" ], ctors = [ { name = "MyVar", args = [ tType "Int" [] ] } ] }
 
-        -- `mapS f x = Elm.Kernel.JsArray.length (Elm.Kernel.JsArray.singleton (f x))`: the kernel is called
-        -- inside a polymorphic function, so its argument's type is the specialization's `b`.
         mapS : TypedDef
         mapS =
             { name = "mapS"

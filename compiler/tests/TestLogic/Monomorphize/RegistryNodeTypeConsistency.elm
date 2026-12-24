@@ -13,8 +13,8 @@ writes and updates the two at different points, and nothing in their types
 keeps them equal.
 
 `expectRegistryNodeTypeConsistency` runs a source module through
-`TestLogic.TestPipeline.runToMono` (the production pipeline: the solver engine
-with lambda-set specialization) and checks the graph it returns:
+`TestLogic.TestPipeline.runToMono` (`Config.default`: the solver engine with
+lambda-set specialization) and checks the graph it returns:
 
   - A module that fails to compile fails the check, with the pipeline's
     message.
@@ -22,26 +22,26 @@ with lambda-set specialization) and checks the graph it returns:
     at the same `SpecId`. A missing node is reported.
   - Where both exist, the registry's type must have the node type's layout
     (`sameLayout`: `Mono.eqLayout` with type variables compared by constraint
-    only), including how a function type groups its parameters into stages. Lambda-set annotations are not compared: under the solver
-    engine a registry key records the set of the DEMAND that created the
-    specialization while the node records its own zonked type, which can be
-    ⊤ (seen: key `LSet [2]`, node `LTop 18`, for a partially applied
-    two-argument function). Whether MONO\_017 should also bind the
-    annotations is an open question
-    (plans/staging-honesty-and-production-test-pipeline.md §4).
+    only), including how a function type groups its parameters into stages.
+    Lambda-set annotations are not compared. Under the solver engine a registry
+    key records the set of the demand, the use that created the specialization,
+    while the node records its own type as solved, whose set can be ⊤ (not
+    known). A partially applied two-argument function can have the key
+    `LSet [2]` and the node `LTop 18`. Whether the two annotations should also
+    have to agree is an open question.
   - A constructor specialization (`MonoCtor` node) is registered at the
     function type it was requested at (`Int -> Box`) while its node holds the
-    constructed type (`Box`), as MONO\_017 states for constructors: the
-    registry type's parameters must have the layouts of the shape's field
-    types and its final result the node type's layout. Lambda-set analysis
-    reads a constructor's payload sets from those parameters.
+    constructed type (`Box`). The registry type's parameters must have the
+    layouts of the constructor's field types, and its final result the node
+    type's layout. Lambda-set analysis reads a constructor's payload sets from
+    those parameters.
 
 Empty `reverseMapping` slots, which pruning leaves for removed
 specializations, are skipped. Every violation found is reported in one
 failure, in `SpecId` order.
 
-Among what is not checked: a node with no registry entry, and the graph after
-global optimization.
+Among what is not checked: a node with no registry entry, the graph of the
+substitution engine, and the graph after global optimization.
 
 @docs expectRegistryNodeTypeConsistency, Violation
 
@@ -67,9 +67,10 @@ type alias Violation =
 
 
 {-| Compiles `srcModule` to a monomorphized graph and passes if every
-specialization in the registry has a node whose type is `==` to the registry's
-type for it. Otherwise it fails, with every violation found, or with the
-pipeline's message if the module does not compile.
+specialization in the registry has a node whose type agrees with the registry's
+type for it, as the module docstring defines agreement. Otherwise it fails, with
+every violation found, or with the pipeline's message if the module does not
+compile.
 -}
 expectRegistryNodeTypeConsistency : Src.Module -> Expectation
 expectRegistryNodeTypeConsistency srcModule =
@@ -90,8 +91,9 @@ expectRegistryNodeTypeConsistency srcModule =
 
 
 {-| Returns one violation for each registry entry that has no node at its
-`SpecId`, or whose type is not `==` to its node's type, in `SpecId` order.
-Empty registry slots are skipped.
+`SpecId`, or whose type does not agree with its node's, in `SpecId` order.
+Agreement is `ctorRowMatches` for a `MonoCtor` node and `sameLayout` for any
+other. Empty registry slots are skipped.
 -}
 checkRegistryNodeTypeConsistency : Mono.MonoGraph -> List Violation
 checkRegistryNodeTypeConsistency (Mono.MonoGraph data) =
@@ -153,10 +155,10 @@ checkRegistryNodeTypeConsistency (Mono.MonoGraph data) =
             []
 
 
-{-| A constructor's registry row is the function type it was requested at:
-its parameters, across however many stages, are the shape's field types, and
-its final result is the node's constructed type. A constructor without fields
-is registered at the constructed type itself.
+{-| Returns whether `regT`, a constructor's registry type, is a function from
+`fieldTypes` to `nodeT`, the constructed type, comparing with `sameLayout`. The
+parameters may be grouped into any number of stages. For a constructor without
+fields, `regT` must be the constructed type itself.
 -}
 ctorRowMatches : List Mono.MonoType -> Mono.MonoType -> Mono.MonoType -> Bool
 ctorRowMatches fieldTypes nodeT regT =
@@ -178,11 +180,11 @@ ctorRowMatches fieldTypes nodeT regT =
                     False
 
 
-{-| `Mono.eqLayout`, except that two type variables with the same constraint
-are the same whatever their ids: an unresolved (erased) variable has no layout
-of its own, and the solver engine numbers the one in a phantom argument
-differently in a registry key and in the node it keys (seen: `Box` keyed at
-`MVar 4`, its node at `MVar 124`).
+{-| Returns whether two types are equal as `Mono.eqLayout` decides it, except
+that two type variables with the same constraint are equal whatever their ids.
+An unresolved variable has no layout of its own, and the solver engine can
+number the one in a phantom type argument differently in a registry key and in
+the node it keys, such as `Box` keyed at `MVar 4` with its node at `MVar 124`.
 -}
 sameLayout : Mono.MonoType -> Mono.MonoType -> Bool
 sameLayout a b =
@@ -211,6 +213,9 @@ sameLayout a b =
             a == b
 
 
+{-| Returns whether two lists of types have the same length and are `sameLayout`
+at each position.
+-}
 sameLayoutList : List Mono.MonoType -> List Mono.MonoType -> Bool
 sameLayoutList xs ys =
     List.length xs == List.length ys && List.all identity (List.map2 sameLayout xs ys)

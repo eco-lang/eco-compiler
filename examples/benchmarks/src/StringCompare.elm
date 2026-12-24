@@ -1,51 +1,61 @@
 module StringCompare exposing (benchComparePrefix, benchEqPrefix, benchEqSame, prefixKey, prefixOf)
 
-{-| Comparisons of long Strings that share a long common prefix, so that every comparison has to
-read the whole prefix before it finds the first difference (or the end).
+{-| Times `==` and `compare` on long Strings that are equal or differ only near their ends, where a
+comparison that reads from the front has the most to read before it can answer.
 
-  - `benchEqPrefix` (string-eq-prefix) compares 2,000 distinct keys of 4,000 characters, each
-    with the next, `size` times over. The keys differ only in their last six characters, so every
-    `==` reads about 4,000 characters to answer `False`. A cached String hash would answer it at
-    once when both keys had been hashed before.
+The Strings are _keys_: a long prefix that all the keys of a workload share, then a number in six
+digits.
+
+  - `benchEqPrefix` (string-eq-prefix) takes 2,000 distinct keys of 4,000 characters and compares
+    each but the last with the next, `size` times over. Every answer is `False`. Eco's native and
+    JVM runtimes store a hash in such a key when `++` builds it, and `==` answers `False` from two
+    stored hashes that differ, without reading the characters.
   - `benchEqSame` (string-eq-same) compares each of the same keys with an equal copy built
-    separately, `size` times over: every `==` reads all of both Strings and answers `True`. No
-    hash can shorten that.
-  - `benchComparePrefix` (string-compare-prefix) sorts `size` keys of 2,000 characters that share
-    all but their last six, so every `compare` reads the prefix. Ordering cannot use a hash.
+    separately, `size` times over. Every answer is `True`, which equal hashes would not prove, so
+    the characters have to be read.
+  - `benchComparePrefix` (string-compare-prefix) sorts `size` keys of 2,000 characters. A hash says
+    nothing about order, so `compare` has to read the prefix. The check fails when `size` is a
+    positive multiple of 7,919, because the keys are then not distinct.
 
-Checked in closed form: the counts of equal and unequal pairs, and the sorted keys against the
-keys built in order.
+The two equality workloads check the number of pairs that gave the expected answer, and the sort is
+checked against the same keys built in order.
 
 -}
 
 
-{-| The shared part of every key of length `len`: all but its last seven characters.
+{-| Returns the prefix that makes keys of `len` characters with `prefixKey`. For a `len` of 7 or
+more it is seven characters shorter than `len`, which leaves room for what `prefixKey` adds.
 -}
 prefixOf : Int -> String
 prefixOf len =
     String.left (len - 7) (String.repeat (len // 10 + 1) "abcdefghij")
 
 
-{-| The key numbered `code` (0 to 999,999): `prefix`, then `#` and `code` as six digits, so keys
-order as their codes do.
+{-| Returns the key numbered `code`: `prefix`, then `#` and `code` in six digits. Keys with the same
+prefix order as their codes do, for codes from 0 to 999,999.
 -}
 prefixKey : String -> Int -> String
 prefixKey prefix code =
     prefix ++ "#" ++ String.padLeft 6 '0' (String.fromInt code)
 
 
-{-| A permutation of `0 .. n-1` (when `n` is not a multiple of 7,919).
+{-| Returns the code at position `i` of a shuffled order. Over `i` from 0 to `n - 1` the codes are a
+permutation of those numbers, unless `n` is a multiple of 7,919, a prime.
 -}
 codeAt : Int -> Int -> Int
 codeAt n i =
     modBy n (i * 7919 + 13)
 
 
+{-| The number of keys in each of the two equality workloads.
+-}
 keyCount : Int
 keyCount =
     2000
 
 
+{-| Returns how many times comparing a pair with `==` gave `want`, going over `pairs` `rounds` times.
+-}
 countPairs : Bool -> Int -> List ( String, String ) -> Int
 countPairs want rounds pairs =
     List.foldl
@@ -65,6 +75,9 @@ countPairs want rounds pairs =
         (List.range 1 rounds)
 
 
+{-| Compares each of the distinct keys but the last with the next, `rounds` times over, and returns
+whether every answer was `False`.
+-}
 benchEqPrefix : Int -> Bool
 benchEqPrefix rounds =
     let
@@ -77,6 +90,9 @@ benchEqPrefix rounds =
     countPairs False rounds (List.map2 Tuple.pair keys (List.drop 1 keys)) == rounds * (keyCount - 1)
 
 
+{-| Compares each key with an equal copy built separately, `rounds` times over, and returns whether
+every answer was `True`.
+-}
 benchEqSame : Int -> Bool
 benchEqSame rounds =
     let
@@ -95,6 +111,10 @@ benchEqSame rounds =
     countPairs True rounds (List.map2 Tuple.pair keys copies) == rounds * keyCount
 
 
+{-| Sorts `n` keys given in a shuffled order, and returns whether they came out in the order of their
+codes. The result is `False` when `n` is a positive multiple of 7,919, because the codes then
+repeat.
+-}
 benchComparePrefix : Int -> Bool
 benchComparePrefix n =
     let

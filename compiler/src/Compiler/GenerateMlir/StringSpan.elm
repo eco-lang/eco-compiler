@@ -1,27 +1,31 @@
 module Compiler.GenerateMlir.StringSpan exposing (length, sub, reverse, affix, stringCase, toInt, cons, charCase, append)
 
-{-| `String` kernel intrinsics as sequences of `eco.span` ops over the `string`
-family (plans/eco-span-04-string.md, P3). Each function emits the ops for one
-intrinsic, binding its result to the given variable, and returns them in order
-with the context after them.
+{-| Some of what the `String` kernel does to a short flat String can be done in compiled
+code, without a call into the runtime. This module emits ops for some of its
+functions, and for `Char.toUpper`, `Char.toLower` and `++` on Strings. Inputs that
+the ops do not handle inline are left to the runtime.
 
-A String cursor is a pair of pointers into a flat String's UTF-16 units (u16) or
-bytes (u8, the all-ASCII UTF-8 forms); its positions are UTF-16 units on both
-widths (plan D1). A template branches once on `eco.string.width` and makes a cursor
-of that width. A rope reports UTF-16 and has no data pointer: a cursor over a
-rope is used here only for `eco.span.extract` and `eco.span.view`, which pass
-unit offsets to the runtime, which slices ropes itself. Loops over a String's
-code points (`reverse`, and the callback templates) are ops that `EcoSpanTemplate`
-expands over a rope's leaves without flattening it.
+Each exposed function emits the ops for one operation, binds the result to
+`resultVar`, and returns the ops in order with the context after them.
+
+What can be done inline depends on how the String is held. It can be the Empty
+constant, a UTF-8 form, which holds only ASCII, a flat UTF-16 form, or a rope,
+which joins other Strings and has no units of its own. `eco.string.shape` gives
+these as 0, 1, 2 and 3. Lengths and positions count UTF-16 units, and in a UTF-8
+form a unit is one byte.
+
+A _cursor_ is a position in a String, typed by the width of the units it reads,
+`u8` or `u16`. Code that reads units of either width is emitted separately for each.
+A rope counts as `u16`. A cursor over one is used here only for `eco.span.extract`
+and `eco.span.view`, which have the runtime cut the range out.
+
+Allocating can start a collection, which can move a String. Where the ops here fill
+a new String, they make the cursor over the source after the allocation.
 
 @docs length, sub, reverse
 
-The extension of plans/eco-span-06-eta-expand.md adds kernels that handle their
-common inputs inline and call the kernel for the rest (ropes, non-ASCII, long
-inputs), each giving exactly the kernel's result (elm-kernel's
-`StringOps.hpp`): `affix` (`startsWith`, `endsWith`), `stringCase` (`toUpper`,
-`toLower`), `toInt`, `cons`, and `charCase` (`Char.toUpper`, `Char.toLower`).
-plans/native-vs-js-gaps-2.md adds `append` (`++`).
+The next functions test for the inputs they handle inline. The other inputs go to
+the kernel function, or for `append` to the op `eco.string.append`.
 
 @docs affix, stringCase, toInt, cons, charCase, append
 
@@ -38,7 +42,7 @@ import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirType(..))
 -- ====== THE INTRINSICS ======
 
 
-{-| `String.length`: the length of `s` in UTF-16 units, as an i64.
+{-| Emits `String.length s`: the length in UTF-16 units, as an `i64`.
 -}
 length : Ctx.Context -> String -> String -> ( Ctx.Context, List MlirOp )
 length ctx resultVar s =
@@ -50,19 +54,17 @@ length ctx resultVar s =
         |> E.done
 
 
-{-| `String.slice start end s` (D4): the indices normalised as `StringOps::slice`
-does (a negative one counts from the end and is then at least 0; both are clamped
-to `[0, length]`); the Empty constant for an empty range; `s` itself for the
-whole; otherwise the range copied (`eco.span.extract`) when it is at most
-`tinyLimit` units and shared (`eco.span.view`) when longer.
+{-| Emits `String.slice start end s`. A negative index counts from the end, and both are
+then kept within `0` and the length. An empty range gives the Empty constant, and
+the whole range gives `s` itself.
 
-From a flat String the result is built inline (plans/native-vs-js-gaps-2.md M5)
-as `StringOps::sliceMode` builds it: a shared range as `eco.string.rest_view`
-(a view of a UTF-8 form, a slice of a UTF-16 one, collapsed onto the root base),
-and a copy of at most 31 bytes from a UTF-8 form as a leaf allocated inline
-(`eco.small_u8`) with the hash slot `sliceMode`'s short copies get
-(`eco.hash_slot`, HEAP\_088). Other copies, and every range of a rope, are the
-runtime's.
+Any other range is copied when it is at most `tinyLimit` units long, and shares the
+units of `s` when it is longer. A shared range of a flat String is made inline. So
+is a copy of at most 31 units from a UTF-8 form, while UTF-8 Strings are enabled,
+and it has a slot to keep its hash in. A copy of one unit is then the runtime's
+shared String for that unit, if the runtime keeps one. The other cases are left to
+the runtime.
+
 -}
 sub : Int -> Ctx.Context -> String -> String -> String -> String -> ( Ctx.Context, List MlirOp )
 sub tinyLimit ctx resultVar start end s =
@@ -117,8 +119,7 @@ sub tinyLimit ctx resultVar start end s =
         restView e =
             E.op1 "eco.string.rest_view" [ ( s, Types.ecoValue ), ( st, I64 ), ( n, I64 ) ] Types.ecoValue [] e
 
-        -- `n` (1 to 31) bytes of the UTF-8 form `s` from `st` into a leaf allocated inline; the cursor
-        -- over `s` is made after the allocation, which may collect.
+        -- Copies `n` bytes, 1 to 31, of a UTF-8 form. `eco.small_u8` allocates the leaf inline.
         inlineCopy e =
             let
                 ct =
@@ -161,8 +162,6 @@ sub tinyLimit ctx resultVar start end s =
             in
             ( out, E.op "eco.span.finish" [ ( out, Types.ecoValue ), ( oc1, ct ) ] [] [] ei )
 
-        -- One unit of a UTF-8 form (an ASCII byte): the runtime's shared one-unit String when it has one
-        -- (eco.string.ascii_unit, plans/native-perf-gaps-from-jvm-study.md P8.2), else the inline copy.
         oneOrCopy oe =
             let
                 ( oneUnit, oa ) =
@@ -246,9 +245,7 @@ sub tinyLimit ctx resultVar start end s =
     E.done e13
 
 
-{-| `String.reverse s`: the op `eco.string.reverse`, which `EcoSpanTemplate` expands
-(a flat String into one String of its length and width; a rope backward over its
-leaves into the unit scratch, without flattening it).
+{-| Emits `String.reverse s`, as the one op `eco.string.reverse`.
 -}
 reverse : Ctx.Context -> String -> String -> ( Ctx.Context, List MlirOp )
 reverse ctx resultVar s =
@@ -261,12 +258,12 @@ reverse ctx resultVar s =
 -- ====== KERNELS WITH A FALLBACK ======
 
 
-{-| `String.startsWith p s`, or `String.endsWith p s` when `suffix`, as an i1:
-`p` is no longer than `s` and, when not empty, equal unit for unit to the units
-of `s` at offset 0 or `length s - length p`. The units are compared one at a
-time, which only pays for a short affix: when `p` is longer than
-`affixInlineLimit` units, or either String is a rope, the kernel (a `memcmp` on
-equal widths) is called instead.
+{-| Emits `String.startsWith p s`, or `String.endsWith p s` when `suffix`, as an `i1`.
+
+No unit is read when `p` is longer than `s` or empty. Otherwise the units are
+compared one at a time, which is meant for a short `p`: the kernel is called when
+`p` is longer than 32 units, or when either String is a rope.
+
 -}
 affix : Bool -> Ctx.Context -> String -> String -> String -> ( Ctx.Context, List MlirOp )
 affix suffix ctx resultVar p s =
@@ -403,17 +400,19 @@ affix suffix ctx resultVar p s =
         |> E.done
 
 
-{-| The longest affix `affix` compares inline, in units.
+{-| The length, in UTF-16 units, of the longest affix that `affix` compares inline.
 -}
 affixInlineLimit : Int
 affixInlineLimit =
     32
 
 
-{-| `String.toUpper s`, or `String.toLower s` when not `upper`. A non-empty UTF-8
-form is all ASCII (HEAP_032), so only `a` to `z` (or `A` to `Z`) change, as
-`StringOps::toUpper`'s UTF-8 branch maps them: a new UTF-8 String of the same
-length. Every other String calls the kernel.
+{-| Emits `String.toUpper s`, or `String.toLower s` when not `upper`.
+
+A UTF-8 form that is not empty is mapped inline to a new one of the same length. It
+holds only ASCII, so only the letters `a` to `z`, or `A` to `Z`, change. The kernel
+is called for any other String.
+
 -}
 stringCase : Bool -> Ctx.Context -> String -> String -> ( Ctx.Context, List MlirOp )
 stringCase upper ctx resultVar s =
@@ -523,11 +522,16 @@ stringCase upper ctx resultVar s =
         |> E.done
 
 
-{-| `String.toInt s`. A flat String of 1 to 18 units (so no value overflows 64
-bits) is read inline: an optional `+` or `-`, then at least one digit `0`-`9`
-and nothing else gives `Just` the value (an `Int` field unboxed, as
-`alloc::just`), anything else `Nothing`, as `StringOps::toInt` decides. A rope,
-the Empty constant and a longer String call the kernel.
+{-| Emits `String.toInt s`.
+
+A flat String of 1 to 18 units is read inline, a length at which no value can
+overflow 64 bits. It gives a `Just` when it is an optional `+` or `-` followed by at
+least one digit and nothing else, and `Nothing` otherwise. The kernel is called for
+the Empty constant, a rope and a longer String.
+
+The inline `Just` is a heap object with its Int unboxed. It carries no
+constructor-census id (`Compiler.GenerateMlir.CtorCensus`).
+
 -}
 toInt : Ctx.Context -> String -> String -> ( Ctx.Context, List MlirOp )
 toInt ctx resultVar s =
@@ -700,10 +704,13 @@ toInt ctx resultVar s =
         |> E.done
 
 
-{-| `String.cons c s`. When `c` is ASCII, `s` is the Empty constant or a UTF-8
-form, and the result is shorter than 32 units (so `StringOps::cons` composes no
-hash), a new UTF-8 String of `c` and the bytes of `s`, as `StringOps::cons`'s
-UTF-8 branch builds it; otherwise the kernel is called.
+{-| Emits `String.cons c s`.
+
+The result is built inline, as a UTF-8 form, when `c` is ASCII, `s` is the Empty
+constant or a UTF-8 form, the result has at most 31 units and UTF-8 Strings are
+enabled. When `s` is empty it is then the runtime's shared String for `c`, if the
+runtime keeps one. The kernel is called for other inputs.
+
 -}
 cons : Ctx.Context -> String -> String -> String -> ( Ctx.Context, List MlirOp )
 cons ctx resultVar c s =
@@ -738,7 +745,7 @@ cons ctx resultVar c s =
         ( ok2, e10a ) =
             E.arith "arith.andi" ok1 short I1 e9
 
-        -- A UTF-8 String is built only when UTF-8 Strings are enabled (plans/native-vs-js-gaps.md N6).
+        -- `eco.small_u8` and `eco.string.ascii_unit` may be used only with UTF-8 Strings enabled.
         ( utf8On, e10b ) =
             E.op1 "eco.string.utf8_enabled" [] I1 [] e10a
 
@@ -765,7 +772,7 @@ cons ctx resultVar c s =
                 ( oc, ee ) =
                     E.fresh ed
 
-                -- At most 31 bytes, UTF-8 Strings enabled: allocated inline (eco.small_u8, N6).
+                -- `eco.small_u8` allocates a leaf of 1 to 31 bytes inline.
                 ef =
                     E.op "eco.span.alloc" [ ( t32, I32 ) ] [ ( out, Types.ecoValue ), ( oc, ct ) ] [ ( "eco.small_u8", UnitAttr ) ] ee
 
@@ -781,8 +788,7 @@ cons ctx resultVar c s =
                 ( hasTail, ej ) =
                     E.cmpI 4 n zero ei
 
-                -- `s` is a UTF-8 form exactly when it is not empty: only then
-                -- is there a cursor to copy from.
+                -- An empty `s` has nothing to copy, and can be the Empty constant.
                 ( _, ek ) =
                     E.ifThenElse hasTail
                         Types.ecoValue
@@ -813,8 +819,6 @@ cons ctx resultVar c s =
             in
             ( out, el )
 
-        -- An ASCII Char consed onto the empty String (String.fromChar): the runtime's shared one-unit String
-        -- when it has one (P8.2), else `build`.
         buildOrShared be =
             let
                 ( noUnits, ba ) =
@@ -841,9 +845,8 @@ cons ctx resultVar c s =
         |> E.done
 
 
-{-| The runtime's shared one-unit String of the ASCII code `u` (an i64 below 128, `eco.string.ascii_unit`,
-plans/native-perf-gaps-from-jvm-study.md P8.2), or what `orElse` builds when the runtime keeps none (the op
-gives the Empty constant then).
+{-| Emits the String of one ASCII unit that the runtime keeps to share, for the code
+`u`, an `i64` below 128, or what `orElse` emits when the runtime keeps none.
 -}
 sharedOr : String -> (Emit -> ( String, Emit )) -> Emit -> ( String, Emit )
 sharedOr u orElse e0 =
@@ -861,12 +864,12 @@ sharedOr u orElse e0 =
     E.ifThenElse missing Types.ecoValue orElse (\e -> ( w, e )) eb
 
 
-{-| `a ++ b` on two Strings. When both are UTF-8 forms (`eco.string.shape` 1, so
-neither is empty) of at most 31 bytes together and UTF-8 Strings are enabled, a
-new UTF-8 leaf allocated inline (`eco.small_u8`) holding `a`'s bytes then `b`'s
-(plans/native-vs-js-gaps-2.md M3), as `StringOps::append` would build it: a
-UTF-8 copy, with no hash slot under 32 units (HEAP\_088). Anything else is
-`eco.string.append`, the runtime's `StringOps::append`.
+{-| Emits `a ++ b` on two Strings.
+
+When both are UTF-8 forms, of 1 to 31 units together, and UTF-8 Strings are
+enabled, the units of both are copied inline into a new UTF-8 form. Any other pair
+goes to `eco.string.append`.
+
 -}
 append : Ctx.Context -> String -> String -> String -> ( Ctx.Context, List MlirOp )
 append ctx resultVar a b =
@@ -982,8 +985,8 @@ append ctx resultVar a b =
         |> E.done
 
 
-{-| `Char.toUpper c`, or `Char.toLower c` when not `upper`: an ASCII Char by the
-ASCII map, as `Char::toUpper` maps it, and any other the kernel's.
+{-| Emits `Char.toUpper c`, or `Char.toLower c` when not `upper`. An ASCII Char is mapped
+inline, and the kernel is called for any other.
 -}
 charCase : Bool -> Ctx.Context -> String -> String -> ( Ctx.Context, List MlirOp )
 charCase upper ctx resultVar c =
@@ -1016,9 +1019,8 @@ charCase upper ctx resultVar c =
 -- ====== PIECES ======
 
 
-{-| The ASCII code `u`, an integer of type `ty`, in upper case (`a`-`z` less
-32) or, when not `upper`, in lower case (`A`-`Z` plus 32); any other code as it
-is.
+{-| Emits the ASCII code `u`, an integer of type `ty`, in upper case, or in lower case
+when not `upper`. A code that is not a letter of the other case stays as it is.
 -}
 asciiCase : Bool -> MlirType -> String -> Emit -> ( String, Emit )
 asciiCase upper ty u e0 =
@@ -1068,7 +1070,8 @@ asciiCase upper ty u e0 =
     E.select isLetter flipped u ty e6
 
 
-{-| A call of the kernel `name` on `operands`, giving a `resultType`.
+{-| Emits a call of the kernel function with the symbol `name` on `operands`, with a
+result of type `resultType`.
 -}
 kernelCall : String -> List ( String, MlirType ) -> MlirType -> Emit -> ( String, Emit )
 kernelCall name operands resultType e0 =
@@ -1082,7 +1085,7 @@ kernelCall name operands resultType e0 =
     ( v, { ctx = c, ops = o :: e1.ops } )
 
 
-{-| Whether `a` or `b` is a rope (`eco.string.shape` 3).
+{-| Emits whether `a` or `b` is a rope, or both.
 -}
 eitherRope : String -> String -> Emit -> ( String, Emit )
 eitherRope a b e0 =
@@ -1096,7 +1099,7 @@ eitherRope a b e0 =
     E.arith "arith.ori" ra rb I1 e2
 
 
-{-| Whether `eco.string.shape s` is `k`.
+{-| Emits whether the `eco.string.shape` of `s` is `k`.
 -}
 shapeIs : Int -> String -> Emit -> ( String, Emit )
 shapeIs k s e0 =
@@ -1110,13 +1113,15 @@ shapeIs k s e0 =
     E.op1 "arith.cmpi" [ ( shape, I32 ), ( kv, I32 ) ] I1 [ ( "predicate", IntAttr (Just I64) 0 ) ] e2
 
 
+{-| Emits an `i1` constant: 0 for false and 1 for true.
+-}
 boolConst : Int -> Emit -> ( String, Emit )
 boolConst v =
     E.op1 "arith.constant" [] I1 [ ( "value", IntAttr (Just I1) v ) ]
 
 
-{-| Runs `body` with a cursor type of `s`'s width in each branch of an `scf.if`
-on `eco.string.width s`, each yielding one value of type `ty`.
+{-| Emits a branch on the width of `s`, with `body` in each arm. `body` is given the
+type of a cursor of that arm's width and returns a value of type `ty`.
 -}
 byWidth : String -> MlirType -> (MlirType -> Emit -> ( String, Emit )) -> Emit -> ( String, Emit )
 byWidth s ty body e0 =
@@ -1127,8 +1132,8 @@ byWidth s ty body e0 =
     E.ifThenElse isU16 ty (body (cursorType "u16")) (body (cursorType "u8")) e1
 
 
-{-| The unit at position `pos` (i64) of the String `s`, through the cursor `c` at
-its start, as an i64.
+{-| Emits the read of the unit of the String `s` at `pos`, both the unit and `pos` as
+`i64`. `c` is a cursor of type `ct` at the start of `s`. Nothing checks `pos`.
 -}
 unitAt : String -> String -> String -> MlirType -> Emit -> ( String, Emit )
 unitAt s c pos ct e0 =
@@ -1147,8 +1152,8 @@ unitAt s c pos ct e0 =
 
 
 
-{-| Index `i` of `String.slice` normalised against `len`: `max(0, len + i)` when `i`
-is negative, then clamped to `[0, len]`.
+{-| Emits the index `i` of `String.slice` as a position from 0 to `len`. A negative `i`
+counts from the end, and `zero` is a variable holding 0.
 -}
 normalise : String -> String -> String -> Emit -> ( String, Emit )
 normalise i len zero e0 =
@@ -1171,6 +1176,9 @@ normalise i len zero e0 =
     E.arith "arith.minsi" i2 len I64 e5
 
 
+{-| Emits `opName`, which is `eco.span.extract` or `eco.span.view`, for the `n` units of
+`s` at the cursor `c`, and returns the String it makes.
+-}
 subRange : String -> String -> String -> String -> MlirType -> Emit -> ( String, Emit )
 subRange opName s c n cursorTy e0 =
     let
@@ -1189,6 +1197,8 @@ subRange opName s c n cursorTy e0 =
     )
 
 
+{-| Emits the Empty constant, which is the empty String.
+-}
 emptyString : Emit -> ( String, Emit )
 emptyString e0 =
     let
@@ -1201,28 +1211,38 @@ emptyString e0 =
     ( v, { ctx = c, ops = o :: e1.ops } )
 
 
+{-| Returns the type of a String cursor over units of width `elem`, which is `"u8"` or
+`"u16"`.
+-}
 cursorType : String -> MlirType
 cursorType elem =
     NamedStruct ("eco.span.cursor<string, " ++ elem ++ ">")
 
 
-{-| The `family` attribute of `eco.span.length`: the `i32` 1, `string`.
+{-| The `family` attribute that tells `eco.span.length` it is given a String.
 -}
 stringFamily : MlirAttr
 stringFamily =
     IntAttr (Just I32) 1
 
 
+{-| Emits the length of the String `s` in UTF-16 units, as an `i64`.
+-}
 lengthOf : String -> Emit -> ( String, Emit )
 lengthOf s =
     E.op1 "eco.span.length" [ ( s, Types.ecoValue ) ] I64 [ ( "family", stringFamily ), ( "published", UnitAttr ) ]
 
 
+{-| Emits the width of `s` as an `i1`: true for a flat UTF-16 form and for a rope, false
+for a UTF-8 form and for the Empty constant.
+-}
 widthOf : String -> Emit -> ( String, Emit )
 widthOf s =
     E.op1 "eco.string.width" [ ( s, Types.ecoValue ) ] I1 []
 
 
+{-| Emits a cursor of type `cursorTy` at the start of the String `s`.
+-}
 cursorOver : String -> MlirType -> Emit -> ( String, Emit )
 cursorOver s cursorTy =
     E.op1 "eco.span.cursor" [ ( s, Types.ecoValue ) ] cursorTy [ ( "published", UnitAttr ) ]

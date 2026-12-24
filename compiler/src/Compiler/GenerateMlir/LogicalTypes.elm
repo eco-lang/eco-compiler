@@ -6,22 +6,21 @@ module Compiler.GenerateMlir.LogicalTypes exposing
 {-| An emitted function's MLIR signature says how each value is passed, not what
 Elm type it has, and this module records the Elm-level shape alongside it.
 
-A function's ABI type for a parameter is `i64`, `f64`, `i32`, `i1` or
-`!eco.value`. A tuple, a record, a list and a custom value all pass as
-`!eco.value`, so the signature cannot say whether a parameter is, say, a pair
-of an `Int` and a `Float`. The _logical type_ of a parameter or result is that
-shape: which aggregate it is and what kind each of its elements has. This module
-attaches the logical types to a `func.func` op as two array attributes of
-strings, `eco.logical_param_types` with one entry per parameter and
-`eco.logical_result_types` with one entry for the result. Anything that reads
-them later can tell which functions take or return a small aggregate whose
-elements are primitive.
+The _ABI type_, the MLIR type a value is passed with, is `i64`, `f64` and `i32`
+for `Int`, `Float` and `Char`, and `!eco.value` for a tuple, a record, a list and
+a custom type alike (`Types.monoTypeToAbi`). So the signature cannot say whether
+a parameter is, say, a pair of an `Int` and a `Float`. The _logical type_ of a
+parameter or result is that shape: which aggregate it is and what kind each of
+its elements has. This module attaches the logical types to a function's op as
+two attributes, arrays of strings: `eco.logical_param_types`, with one entry for
+each parameter type it is given, and `eco.logical_result_types`, with one entry.
 
 An Elm type is first described as a `LogicalTypeDesc`, then rendered as a
 string, the _wire format_:
 
-  - `"i64"`, `"f64"`, `"i32"`, `"i1"` for a primitive.
-  - `"value"` for anything else, and for a type whose shape is not known.
+  - `"i64"`, `"f64"` and `"i32"` for an `Int`, a `Float` and a `Char`.
+  - `"value"` for a type that none of the other forms fits, such as `Bool`, and
+    for one whose shape is not known.
   - `"tuple2:K:K"` and `"tuple3:K:K:K"` for a tuple of two or three elements.
   - `"record:N:K..."` for a record of N fields, listed in the order
     `Types.computeRecordLayout` gives them.
@@ -50,17 +49,16 @@ import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirType(..))
 {-| The logical type of one parameter or result: its Elm-level shape, before it
 is rendered as a wire-format string.
 
-`LValue` is any type with no more specific description, including `Bool`,
-`String`, the unit type, functions, type variables, tuples of other sizes and
-most custom types.
+`LValue` is any type with no more specific description, such as `Bool`, `String`,
+the unit type, a function type or a custom type with several constructors.
 
 `LI64`, `LF64` and `LI32` are `Int`, `Float` and `Char`.
 
 `LTuple2` and `LTuple3` carry the kind of each element in order. `LRecord`
 carries the kind of each field in record layout order, and its field count is
 the length of that list. `LCustom` carries the constructor's tag and the kind of
-each of its fields. `LCons` carries the kind of the list's head and of its tail,
-which is always `AKValue` here.
+each of its fields. `LCons` is a list, with the kind of a cell's head and of its
+tail, and the tail's is `AKValue`.
 
 `LUnknown` means the logical type could not be determined. It renders as
 `"value"`, the same string as `LValue`, so nothing reading the attribute can
@@ -174,8 +172,7 @@ kindOf ty =
 
 
 {-| Returns the logical type that an ABI type alone shows: a primitive for
-`i64`, `f64` and `i32`, and `LUnknown` for any other. An ABI type is never
-`i1` (REP\_ABI\_001: Bool is `!eco.value` at the ABI).
+`i64`, `f64` and `i32`, and `LUnknown` for any other.
 -}
 mlirTypeToLogical : MlirType -> LogicalTypeDesc
 mlirTypeToLogical mlirType =
@@ -253,7 +250,7 @@ kindChar k =
             "v"
 
 
-{-| Returns `op`, a `func.func`, with the logical types of `argTypes` and
+{-| Returns the function op `op` with the logical types of `argTypes` and
 `resultType` attached, replacing any already there.
 
 `ctorShapes` supplies the constructors of each custom type, and a custom type
@@ -268,7 +265,7 @@ addLogicalTypesAttr customMaxFields ctorShapes argTypes resultType op =
         op
 
 
-{-| Returns `op`, a `func.func`, with logical types attached for a function
+{-| Returns the function op `op` with logical types attached for a function
 known only by its ABI types, replacing any already there. An `i64`, `f64` or
 `i32` is described as that primitive and any other type as `"value"`, because
 an `!eco.value` does not show which aggregate, if any, it holds.
@@ -282,7 +279,7 @@ addLogicalTypesAttrUnknown argMlirTypes resultMlirType op =
 
 
 {-| Returns `op` with `argDescs` and `resultDesc` rendered into its two
-logical-type attributes. Every caller passes a `func.func`.
+logical-type attributes, replacing any already there.
 -}
 addLogicalDescsAttr : List LogicalTypeDesc -> LogicalTypeDesc -> MlirOp -> MlirOp
 addLogicalDescsAttr argDescs resultDesc op =

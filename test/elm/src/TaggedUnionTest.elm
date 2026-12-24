@@ -1,19 +1,20 @@
 module TaggedUnionTest exposing (main)
 
-{-| Custom types with several constructors, one of which has a single boxed
-field: `Shape` (nullary, a String field, an Int field, two fields), `Result
-String Rec`, and a recursive `Expr`. Values are matched with `case`, compared
-with `==` (two constructors over one String are different), printed with
-`Debug.toString`, and held in records, lists, arrays, `Dict` values, closures
-and a top-level constant; constructors are used as functions. No `Maybe` of
-`Shape` appears, since a nullable `Maybe`'s payload is never tagged.
+{-| Some constructors of a custom type need no heap object. In a _tagged union_ each word carries
+the index of its constructor, so a constructor whose one field is boxed can be that field's own word
+with the index added. A mistake in adding, testing or removing the index would show as a wrong
+branch, a wrong field or a false equality, and a collection that dropped it would do the same later
+on.
 
-## eco
+In the types here that form is taken by `Named`, `Ok`, `Err` and `Var`. The other constructors are
+constant words when they have no field, and heap objects otherwise: `Neg` is one because its field
+is itself a tagged union. `Named ""` puts the index on a constant word, the empty string.
 
-Each constructor whose one field is boxed (`Named`, `Ok`, `Err`, `Var`)
-is represented without allocation, as its field's word tagged with the
-constructor's index (plans/constructor-representation-followups.md F1,
-HEAP_086); the others are null-cons words and heap objects as before.
+The values are matched with `case`, compared with `==`, printed, and held in a record, a list, an
+array, `Dict` values, a closure and a top-level constant. `Named` is also passed as a function.
+After a loop that allocates three million more, meant to run minor collections, two of the first
+values are read again. No `Maybe Shape` appears: a `Maybe` that needs no object for `Just` never has
+a tagged union as its payload.
 
 -}
 
@@ -39,6 +40,9 @@ import Dict
 import Html exposing (text)
 
 
+{-| A type with a constructor without fields, one with a boxed field, one with a raw `Int` field and
+one with two fields.
+-}
 type Shape
     = Empty
     | Named String
@@ -46,10 +50,14 @@ type Shape
     | Pair String Int
 
 
+{-| The payload of `Ok`, a record, so that both constructors of the `Result` have a boxed field.
+-}
 type alias Rec =
     { n : Int }
 
 
+{-| A recursive type. Of its constructors, `Var` alone is represented by the word of its field.
+-}
 type Expr
     = Lit Int
     | Var String
@@ -57,11 +65,15 @@ type Expr
     | Add Expr Expr
 
 
+{-| A tagged value held by a top-level constant.
+-}
 topLevel : Shape
 topLevel =
     Named "top"
 
 
+{-| Returns a text that names the constructor and shows its fields.
+-}
 describe : Shape -> String
 describe s =
     case s of
@@ -78,6 +90,8 @@ describe s =
             "pair " ++ a ++ " " ++ String.fromInt b
 
 
+{-| Returns the value of an expression, counting a variable as the length of its name.
+-}
 eval : Expr -> Int
 eval e =
     case e of
@@ -94,6 +108,8 @@ eval e =
             eval a + eval b
 
 
+{-| Returns the `n` of an `Ok`, and 0 for an `Err`.
+-}
 resultN : Result String Rec -> Int
 resultN r =
     case r of

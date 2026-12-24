@@ -1,39 +1,16 @@
 module ListMapTemplateGlobalHofTaintTest exposing (main)
 
-{-| Checks that `List.map` applies its callback to the elements from last to
-first when the callback hands a logging comparator, wrapped in a sorting
-function, to a top-level higher-order function.
+{-| `List.map` in eco's native code calls its callback on the first element first, even when the
+callback has a visible effect that it reaches through a top-level higher-order function.
 
-elm/core defines `List.map` with `List.foldr`, which, on a list this short,
-applies the callback to the last element first. The callback calls
-`applyTwice 1 sorter`, and with `k = 1` `applyTwice` applies `sorter` once.
-`sorter` sorts with `loggingCompare`, which logs its first argument. The inner
-lists are `[1, 1]` and `[2, 2]`, so the number logged names the list being
-sorted whichever way the comparator's arguments are ordered: the expected
-output is the log for `[2, 2]` immediately followed by the log for `[1, 1]`,
-then the unchanged sorted lists.
+The callback calls `applyTwice 1 sorter`, which applies `sorter` once, and `sorter` sorts with
+`loggingCompare`, which logs its first argument. The inner lists are `[ 1, 1 ]` and `[ 2, 2 ]`, so
+the number logged names the list being sorted whichever way round the comparator receives its
+arguments. The CHECK lines expect the log for `[ 1, 1 ]` with the log for `[ 2, 2 ]` on the next
+line, and the sorted lists.
 
-## eco
-
-Global-HOF variant of the argument-position taint rule of the `List.map`
-forward template (plans/list-map-mlir-template.md, item F-4): the tainted
-function value (a logging comparator) is routed through an Elm-source
-higher-order function instead of a kernel one. The taint check lives in
-compiler/src/Compiler/MonoOpt/MapTemplate.elm.
-
-`applyTwice` is constructor-free, so its spec passes
-compiler/src/Compiler/MonoOpt/CsePurity.elm and the callee position answers
-Clean; it carries enough branch bulk to survive threshold inlining. If it were
-inlined the shape would collapse to a direct application, which the existing
-higher-order check already catches, and the fixture would pin nothing new.
-`modBy` is a kernel reference, not a global spec, so it does not affect the
-purity answer. The CHECK lines only pin that the callback order is still
-`foldr`'s; acceptance was measured as one more `declinedArgTaint` than the same
-compile with a clean comparator.
-
-eco now calls a `List.map` callback first element first whatever it does (plans/eco-span-05 D1,
-SPAN_014): only folds keep elm/core's order, so the `Debug.log` lines below come in list order, the
-reverse of stock Elm's.
+The order differs from stock Elm, where `List.map` is a `List.foldr` and a list this short is
+mapped from its last element.
 
 -}
 
@@ -44,6 +21,8 @@ reverse of stock Elm's.
 import Html exposing (text)
 
 
+{-| Compares two Ints after logging the first.
+-}
 loggingCompare : Int -> Int -> Order
 loggingCompare a b =
     let

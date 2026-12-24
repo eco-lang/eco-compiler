@@ -1,16 +1,22 @@
 module HashedWorkerTest exposing (main)
 
-{-| `Hash.hashed (f args)` with `f` a function that builds its result (plans/hashed-result-workers.md,
-step 4): natively `f` gets a `$hashed` worker that builds its result with a hash slot and returns the
-view, and `Hash.hashed (f args)` calls the worker. Checks a recursive tree builder (one call away),
-two mutually recursive builders (the worker of one calls the other's), a tail-recursive builder, a
-builder that is also called plainly, and a builder of a tuple, which gets no worker:
+{-| Checks `Hash.hashed (f args)` where `f` is a function that builds its result. Natively `f` gets
+a second entry point, its `$hashed` _worker_, which builds the result with room for its own hash and
+returns the `Hashed`, and `Hash.hashed (f args)` calls the worker. A worker that built another value
+than `f`, or a plain call that reached the worker, would give a wrong value.
 
-  - the value is the plain value built without `Hash.hashed`, and the stored hash is the walker's;
-  - `==` with the same value hashed by the kernel (`wrapped`), and `/=` with a different value;
-  - a plain call of a builder with a worker still gives a plain value.
+The builders are a recursive one (`build`), two mutually recursive ones, where the worker of one
+calls the other's (`evens`, `odds`), and a tail-recursive one (`chain`). `pairBuild` returns a tuple
+and gets no worker, which `CHECK-MLIR-NOT` asserts.
 
-The Bools are the same on both backends.
+  - `workerValues`: the value is the plain value built without a worker.
+  - `workerHashes`: the stored hash is the runtime's hash of the plain value.
+  - `workerEquality`: the result is `==` to the same value hashed by the kernel (`wrapped`), and
+    `/=` to a different one.
+  - `plainCalls`: a plain call of `build` or `chain`, which have workers, still gives a plain value.
+  - `tupleBuilder`: hashing the tuple gives the right value and equality.
+
+The Bools are the same on every backend.
 
 -}
 
@@ -31,6 +37,8 @@ import Task
 import TestHash
 
 
+{-| The value the builders build. Its children are `Hashed`, so that hashing nests.
+-}
 type Tree
     = Leaf Int
     | Node (Hashed Tree) (Hashed Tree)
@@ -41,15 +49,16 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report (List.range 0 3)))
 
 
-{-| Built where the call cannot see the constructor: the kernel wraps it.
+{-| Returns the `Hashed` of a tree the caller built. The constructor is meant to be out of sight of
+the call, so that the kernel wraps the tree.
 -}
 wrapped : Tree -> Hashed Tree
 wrapped t =
     hashed t
 
 
-{-| A balanced tree of `2 ^ depth` leaves numbered from `first`, its children hashed through this
-function's worker.
+{-| Builds a balanced tree of `2 ^ depth` leaves numbered from `first`. Its children are hashed
+through this function's own worker.
 -}
 build : Int -> Int -> Tree
 build depth first =
@@ -60,7 +69,7 @@ build depth first =
         Node (hashed (build (depth - 1) first)) (hashed (build (depth - 1) (first + 2 ^ (depth - 1))))
 
 
-{-| The same tree built with the kernel wrapping every child, the reference.
+{-| Builds the same tree as `build`, with every child passed through `wrapped`.
 -}
 reference : Int -> Int -> Tree
 reference depth first =
@@ -71,6 +80,9 @@ reference depth first =
         Node (wrapped (reference (depth - 1) first)) (wrapped (reference (depth - 1) (first + 2 ^ (depth - 1))))
 
 
+{-| Returns, for `n` of 0 or more, a node of two zero leaves when `n` is even and `Leaf 1` when it
+is odd, in turns with `odds`.
+-}
 evens : Int -> Tree
 evens n =
     if n <= 0 then
@@ -80,6 +92,9 @@ evens n =
         odds (n - 1)
 
 
+{-| Returns, for `n` of 0 or more, `Leaf 1` when `n` is even and a node of two zero leaves when it
+is odd, in turns with `evens`.
+-}
 odds : Int -> Tree
 odds n =
     if n <= 0 then
@@ -89,7 +104,7 @@ odds n =
         evens (n - 1)
 
 
-{-| A tail-recursive builder: its loop's exit builds the result.
+{-| Wraps `acc` in `n + 1` nodes. It is tail-recursive, so the result is built where its loop ends.
 -}
 chain : Int -> Tree -> Tree
 chain n acc =
@@ -100,6 +115,8 @@ chain n acc =
         chain (n - 1) (Node (hashed acc) (hashed (Leaf n)))
 
 
+{-| Builds the same tree as `chain`, with every child passed through `wrapped`.
+-}
 chainReference : Int -> Tree -> Tree
 chainReference n acc =
     if n <= 0 then
@@ -109,6 +126,8 @@ chainReference n acc =
         chainReference (n - 1) (Node (wrapped acc) (wrapped (Leaf n)))
 
 
+{-| Builds a tuple, the type of result that gets no worker.
+-}
 pairBuild : Int -> ( Tree, Int )
 pairBuild n =
     if n <= 0 then
@@ -118,6 +137,9 @@ pairBuild n =
         ( Node (hashed (Leaf n)) (hashed (Leaf 0)), n )
 
 
+{-| Runs the checks with the length of `ns` as the depth and count, and logs one line for each
+group.
+-}
 report : List Int -> ()
 report ns =
     let

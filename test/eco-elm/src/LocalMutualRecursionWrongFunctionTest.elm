@@ -1,12 +1,11 @@
 module LocalMutualRecursionWrongFunctionTest exposing (main)
 
-{-| Two mutually recursive local functions that pass a function on: a silent wrong answer.
+{-| A known fault: this program, in which two mutually recursive local functions pass a function
+on, gives a wrong answer in native code, with no error.
 
-Prints 0 for 70. Right with lambda sets off (and so in development mode), so a lambda set is taken
-for complete that is not; which one is not known.
-Found by the generated programs of 2026-12-23, older than the parameter-set fix and not caused by
-lambda sets being read early; see plans/incremental-front-end-05-skip-global-phase.md,
-"Parameter-set fix as landed". The program is a reduced random one, so its names mean nothing.
+In `v14`, `ev2` passes `dec` to `od3`, which returns it. The CHECK line expects 70, the sum of 35
+for each of two list elements, and the test is marked as an expected failure. The names carry no
+meaning, and some helpers are not used.
 
 -}
 
@@ -17,22 +16,32 @@ lambda sets being read early; see plans/incremental-front-end-05-skip-global-pha
 import Html exposing (text)
 
 
+{-| Three function values, the second of which takes a function.
+-}
 type W
     = W (Int -> Int) ((Int -> Int) -> Int) (Int -> Int)
 
 
+{-| Adds 1.
+-}
 inc x =
     x + 1
 
 
+{-| Subtracts 1.
+-}
 dec x =
     x - 1
 
 
+{-| Doubles its argument, modulo 1000.
+-}
 dbl x =
     modBy 1000 (x * 2)
 
 
+{-| Triples its argument, modulo 1000. The condition holds, so `inc` is not chosen.
+-}
 thr =
     if String.length "abc" > 2 then
         \x -> modBy 1000 (x * 3)
@@ -41,50 +50,74 @@ thr =
         inc
 
 
+{-| Returns `a + b * 10`, modulo 100000.
+-}
 add a b =
     modBy 100000 (a + b * 10)
 
 
+{-| Subtracts `b` from `a`.
+-}
 sub a b =
     a - b
 
 
+{-| Applies `f` to 3.
+-}
 at3 f =
     f 3
 
 
+{-| Applies `f` to 10.
+-}
 at10 f =
     f 10
 
 
+{-| Applies `f` to `n`.
+-}
 app2 n f =
     f n
 
 
+{-| Applies `g` to `inc`.
+-}
 h1 g =
     g inc
 
 
+{-| Adds the results of applying `g` to `dec` and to `dbl`.
+-}
 h2 g =
     g dec + g dbl
 
 
+{-| Applies `g` and then `f` to `x`.
+-}
 comp f g x =
     f (g x)
 
 
+{-| Applies `f` to `x` two times.
+-}
 twice f x =
     f (f x)
 
 
+{-| Applies `f` to the sum of `a` and `b`.
+-}
 gf1 f a b =
     f (a + b)
 
 
+{-| Applies `k` to `x`.
+-}
 on x k =
     k x
 
 
+{-| Applies `k` to `x`, through a local name.
+-}
 onU x k =
     let
         r =
@@ -93,6 +126,9 @@ onU x k =
     r
 
 
+{-| Returns 35 for each of the two elements of a list, summed, for the arguments used here: `dec`
+applied to `pf (pg (add 5))`, which is 36.
+-}
 v14 k pf pg =
     List.sum
         (List.map

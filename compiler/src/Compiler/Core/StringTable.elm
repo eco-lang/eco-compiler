@@ -12,13 +12,13 @@ store each distinct string once and refer to it by number, which is called
 _interning_ the strings.
 
 A _string table_ is a list of distinct strings, each identified by its
-position, its _index_. An encoding that uses one writes the table first, as a
-_preamble_, and then writes each string field of its body as the index of that
-string rather than the string itself. The preamble is one byte giving the
-_index width_, the number of bytes each index takes in the body; an unsigned
-32-bit count of strings; and the strings in index order, each length-prefixed
-as `Utils.Bytes.Encode.string` writes it. Every number wider than a byte is
-big-endian.
+position, its _index_. An encoding that uses one writes the table, as a
+_preamble_, before its body, and in the body writes each string field as the
+index of that string rather than the string itself. The preamble is one byte
+giving the _index width_, the number of bytes each index takes in the body; an
+unsigned 32-bit count of strings; and the strings in index order, each
+length-prefixed as `Utils.Bytes.Encode.string` writes it. Every number wider
+than a byte is big-endian.
 
 `build` makes a table from a set of strings. Its indices follow ascending
 `String` order, so each string's index depends only on which strings are in the
@@ -205,10 +205,9 @@ collected (CollectAll set) =
 {-| Produces an encoder for the string `s` as `table` writes it: its index in
 the table's index width, or, with `disabled`, the string itself inline.
 
-Crashes on a string that is not in the table, since its index would belong to
-another string or to none, and the bytes would decode to the wrong string. A
-table read by `tableDecoder`, unless its width is 0, holds no index for any
-string, so it must not be used to encode.
+Unless the index width is 0, it crashes on a string that is not in the table,
+which has no index to write. A table read by `tableDecoder` holds no index for
+any string, so unless its width is 0 it must not be used to encode.
 
 -}
 string : StringTable -> String -> BE.Encoder
@@ -301,9 +300,9 @@ tableEncoder table =
 `stringDec` needs to read the body that follows.
 
 Unless its width is 0, the table it gives can decode but not encode: its
-`strToIdx` is empty, so `string` would crash on every string. The
-width byte is taken as it is, so a preamble written from `disabled` gives a
-table that reads strings inline.
+`strToIdx` is empty, so `string` would crash on every string. The width byte is
+taken as it is, so a preamble written from `disabled` gives a table that reads
+strings inline.
 
 -}
 tableDecoder : BD.Decoder StringTable

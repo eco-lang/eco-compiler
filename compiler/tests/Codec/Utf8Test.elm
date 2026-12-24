@@ -1,8 +1,19 @@
 module Codec.Utf8Test exposing (suite)
 
-{-| `Codec.Utf8.decodeLossy` replaces each maximal invalid subsequence with U+FFFD, as Node's
-`Buffer.toString('utf8')` does; the expected code points were recorded from
-`node -e 'Buffer.from([...]).toString("utf8")'` (v22).
+{-| Checks that `Codec.Utf8.decodeLossy` replaces each maximal invalid subsequence with one U+FFFD,
+as the module defines it. A decoder that replaced a different number of bytes at a time would still
+give a readable text, so the mistake would be easy to miss.
+
+Each `case_` decodes a list of bytes and compares the code points: valid ASCII and multi-byte text,
+a sequence cut short by the end of the input or by a byte that cannot continue it, a stray
+continuation byte, an overlong form, a surrogate, a code point above U+10FFFF and a lead byte that
+is never valid. The last test checks that `decode` gives back a text that `encode` wrote.
+
+The replacement is meant to be the one Node makes: the expected code points were recorded from
+`Buffer.from([...]).toString("utf8")`.
+
+Among what is not tested: `decode` on invalid input, whose result depends on the host.
+
 -}
 
 import Bytes.Encode as Encode
@@ -11,6 +22,8 @@ import Expect
 import Test exposing (Test)
 
 
+{-| Returns the code points of the text `decodeLossy` gives for `bytes`.
+-}
 codePoints : List Int -> List Int
 codePoints bytes =
     Encode.sequence (List.map Encode.unsignedInt8 bytes)
@@ -20,11 +33,15 @@ codePoints bytes =
         |> List.map Char.toCode
 
 
+{-| Makes a test that `bytes` decode lossily to the code points `expected`.
+-}
 case_ : String -> List Int -> List Int -> Test
 case_ name bytes expected =
     Test.test name <| \_ -> codePoints bytes |> Expect.equal expected
 
 
+{-| The decoding tests, and the round trip through `encode` and `decode`.
+-}
 suite : Test
 suite =
     Test.describe "Codec.Utf8"

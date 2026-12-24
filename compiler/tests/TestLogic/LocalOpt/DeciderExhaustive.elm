@@ -8,8 +8,8 @@ module TestLogic.LocalOpt.DeciderExhaustive exposing
 
 In the typed optimized IR (`Compiler.IR.Typed.Optimized`) a `case` holds a
 _decider_, a tree of tests on the value being matched, and a list of _jump
-targets_, branches kept beside the tree because more than one leaf leads to
-them. A `Leaf` holds the chosen branch, either inline or as `Jump i`, the
+targets_, branches kept beside the tree because the number of leaves that lead
+to them is not one. A `Leaf` holds the chosen branch, either inline or as `Jump i`, the
 number of a jump target. A `Chain` runs a list of tests, each at a _path_, and
 continues in one subtree if all of them pass and in the other if not. A
 `FanOut` switches on the value at one path, with a subtree per test and a
@@ -19,14 +19,14 @@ longer paths.
 
 Both expectations take one source module, run it to typed optimization, fail
 with the pipeline's message if that returns `Err`, and otherwise check every
-`case` in the module's local graph: in definition and port bodies, in the
-function definitions and the values of a recursive group (`Cycle`), and in
-branches held inline in a `Leaf` as well as in jump targets.
+`case` in the module's local graph: in definition bodies, in the function
+definitions and the values of a recursive group (`Cycle`), and in branches held
+inline in a `Leaf` as well as in jump targets. A port node holds no expression.
 
   - `expectDeciderComplete` checks that every `Jump i` in a decider names an
-    existing jump target of its `case`. It also checks that the tests of each `FanOut` are pairwise
-    different, and that an `IsCtor` test's constructor index is below the
-    number of constructors it records.
+    existing jump target of its `case`. It also checks that the tests of each
+    `FanOut` are pairwise different, and that an `IsCtor` test's constructor
+    index is below the number of constructors it records.
   - `expectDeciderPathsConsistent` checks that every test made at one path
     within a decider is of one kind: constructor tests of one type (same home
     module and constructor count), list tests, or literals of one
@@ -35,7 +35,7 @@ branches held inline in a `Leaf` as well as in jump targets.
 
 A jump target that no leaf names is allowed: the optimizer keeps a branch that
 no value reaches (a redundant pattern) as a jump target, and
-`TestLogic.TestPipeline` does not run the redundancy check
+`TestLogic.TestPipeline.runToTypedOpt` does not run the redundancy check
 (`Compiler.Nitpick.PatternMatches`) that rejects such programs in a build;
 several catalogue programs have one.
 
@@ -118,8 +118,8 @@ type alias CaseParts =
 
 
 {-| Returns the completeness problems of one `case`, each prefixed with `ctx`:
-a `Jump` to a missing target, two equal tests in one `FanOut`, and an `IsCtor` test whose index is not below its constructor
-count.
+a `Jump` to a missing target, two equal tests in one `FanOut`, and an `IsCtor`
+test whose index is not below its constructor count.
 -}
 completenessIssues : String -> CaseParts -> List String
 completenessIssues ctx { decider, jumps } =
@@ -305,9 +305,10 @@ testKind test =
             "Bool"
 
 
-{-| Returns a path as the scrutinee `$` followed by its steps, outermost last:
-`.i` for the field at position `i` and `.unbox` for an `Unbox`. Container hints
-are left out, since one sub-value can be reached with different hints.
+{-| Returns a path as the scrutinee `$` followed by its steps, in the order they
+are taken from it: `.i` for the field at position `i` and `.unbox` for an
+`Unbox`. Container hints are left out, since one sub-value can be reached with
+different hints.
 -}
 pathToString : DT.Path -> String
 pathToString path =
@@ -345,8 +346,9 @@ collectCases (TOpt.LocalGraph data) =
         data.nodes
 
 
-{-| Returns the expressions a node holds: the body of a definition or port,
-and the bodies of the function definitions and the values of a `Cycle`.
+{-| Returns the expressions a node holds: the body of a definition, and the
+values of a `Cycle` and the bodies of its function definitions. The other kinds
+of node, ports among them, hold none.
 -}
 nodeExprs : TOpt.Node Name -> List (TOpt.Expr Name)
 nodeExprs node =

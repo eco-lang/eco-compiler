@@ -5,54 +5,63 @@ module Compiler.GenerateMlir.Backend exposing
     )
 
 {-| The entry point of MLIR generation: it turns a whole monomorphized program
-into one MLIR module, as text or as bytecode.
+into MLIR, as text or as bytecode.
 
 Most of the work of generating code for one function is done elsewhere, in
 `Compiler.GenerateMlir.Functions` and `Compiler.GenerateMlir.Expr`. What
 belongs here is what no single function can decide: tables about the whole
-program that every function's code must agree on. They are computed once,
-before any code is generated, and put into the code generator context
-(`Compiler.GenerateMlir.Context`). Result and parameter promotion and the
-constant-constructor tables are decided in this module, and promotion takes up
-most of the file.
+program that the functions' code must agree on, and the order and grouping of
+the output.
 
-_Result promotion_ (sret) gives a function that returns a 2- or 3-tuple a
-`$sret` worker that returns the tuple's fields as separate results, so a caller
-that only takes the tuple apart never allocates it. _Parameter promotion_
-(psplit) gives a function a `$psplit` worker that takes a tuple or
-single-constructor parameter as its separate fields. Parameter promotion, and
-result promotion when `sretFresh` is on, are fixpoints over the whole program,
-computed to the end with no pass limit (plans/incremental-front-end-03-order-free-output.md
-B5), because whether one function qualifies can depend on whether the functions
-it calls or is called by qualify. Each is unique, so neither depends on the
-order the specs are visited in. The table the passes settle on must be
-self-consistent: code generation reads the same table, and a call emitted as
-a multi-result call to a function that has no worker is a miscompile. A
-function is never given both.
 
-The other tables say which nullary constructors are emitted as constants
-instead of calls: null-cons constructors (a nullary constructor whose value is
-an `eco.constant.null_cons` carrying its tag) and `Maybe`'s `Nothing`, whose
-value is a fixed constant word. `Compiler.IR.Runtime.CtorTag` owns which
-constructors are which.
+# The tables
 
-The streaming writers emit the module in the canonical unit order of
-`Compiler.GenerateMlir.Units` (plans/incremental-front-end-04-mlir-fragment-cache.md
-C1): unit by unit, each unit's specs' functions together with the lambdas they
-queued, sorted by symbol; then the shared unit, the kernel declarations
-collected along the way and the type information; and last the link unit, the
-main entry. The type information is built from the context as it stands after
-the lambdas, before the main entry and kernel declarations are generated.
-Between nodes, and between units, the function-local fields of the context are
-cleared. So the order of the output depends only on the program, not on the
-order its specs were discovered in.
+The tables are computed once, before any code is generated, and put into the
+code generator context (`Compiler.GenerateMlir.Context`). Some come from modules of
+their own, such as `Compiler.GenerateMlir.ConstThunks` and
+`Compiler.GenerateMlir.HashedSpine`. This module decides three:
 
-The two entry points generate the same ops (`streamUnits`).
-`streamMlirToWriter` writes the module's text a unit at a time, and
-`streamMlirBytecode` encodes it a unit at a time, so that the nodes already
-emitted can be garbage-collected while the rest are generated. Each step is
-timed for `--stats` (C0). The tests build a module in memory from
-`buildContext`, `generateNodeOps` and `generateTrailer`, in SpecId order.
+  - _Result promotion_ gives a function that returns a 2- or 3-tuple a `$sret`
+    worker, which returns the tuple's fields as separate results, so that a caller
+    that only takes the tuple apart need not allocate it. With `repr.sretCtors` on, a
+    custom type with one constructor of two or three fields counts as well.
+  - _Parameter promotion_ gives a function a `$psplit` worker, which takes a tuple or
+    single-constructor parameter as its separate fields.
+  - The constant constructors are the nullary constructors that are emitted as
+    constants instead of calls.
+
+Whether one function qualifies for a promotion can depend on whether the functions
+it calls, or is called by, qualify. So parameter promotion, and result promotion when
+`sretFresh` is on, are fixpoints over the whole program, which do not depend on the
+order the specs are visited in. The table must be self-consistent: code generation
+reads the same table, and a call emitted as a multi-result call to a function that
+has no worker is a miscompile. A function is not given both workers.
+
+
+# The output
+
+The streaming writers emit the program one _output unit_ at a time, a group of ops
+defined by `Compiler.GenerateMlir.Units`. First come the units of specs, each with
+functions of its specs and of lambdas they queued, sorted by symbol. What follows
+depends on `Config.bundleOn`, under which bytecode output is a _bundle_, with each unit
+a bytecode module of its own:
+
+  - With it on, each unit has the declarations of the kernel functions it uses. The
+    type descriptors follow in units of their own, and then the link unit, which
+    has the main entry.
+  - Otherwise the shared unit follows, with the kernel declarations and the type
+    information of the whole program, and then the link unit.
+
+The units share one type registry, and the type information is made from it after
+the lambdas of the last unit. With `names.stable` on, neither the order nor the names
+in the output are meant to depend on the order the specs were discovered in.
+
+The two streaming entry points generate the same ops. `streamMlirToWriter` writes the
+module's text a unit at a time, and `streamMlirBytecode` encodes it a unit at a time,
+so that the ops already emitted can be garbage-collected while the rest are
+generated. The second can also take units from the fragment cache
+(`Compiler.GenerateMlir.Store`) in place of generating them. `buildContext`,
+`generateNodeOps` and `generateTrailer` are the pieces for building a module in memory.
 
 @docs streamMlirToWriter, streamMlirBytecode
 @docs buildContext, generateNodeOps, Trailer, generateTrailer
@@ -107,11 +116,8 @@ import Utils.Main as Utils
 -- ====== GENERATE WHOLE PROGRAM ======
 
 
-{-| Builds the code generator context every entry point starts from: the
-functions' signatures, the bodies available for inlining, the configuration,
-and the whole-program tables (constructors by SpecId, null-cons constructors,
-constant constructors, constant thunks, result and parameter promotion, and
-`List.map` templates).
+{-| Builds the context that code generation starts from: the configuration, the
+functions' signatures, and the whole-program tables.
 -}
 buildContext : Config.EcoConfig -> Mono.MonoGraph -> Ctx.Context
 buildContext ecoConfig monoGraph0 =
@@ -147,8 +153,7 @@ buildContext ecoConfig monoGraph0 =
         }
 
 
-{-| The whole-program tables of code generation, each built once
-(`buildContext`, `buildContextTimed`).
+{-| The whole-program tables that `assembleContext` puts into the context.
 -}
 type alias Tables =
     { registry : Mono.SpecializationRegistry
@@ -165,8 +170,9 @@ type alias Tables =
     }
 
 
-{-| The constructor tables by SpecId: constructor shapes, null-cons tags,
-constant constructors and null words.
+{-| Four tables of constructor specs, by SpecId: the constructor's shape, the tag of a
+null-cons constant, the constant constructors, and the null word of a nullable
+type's nullary constructor.
 -}
 type alias CtorTables =
     { ctorBySpec : Kv Int Mono.CtorShape
@@ -176,6 +182,8 @@ type alias CtorTables =
     }
 
 
+{-| Builds the constructor tables of the graph.
+-}
 buildCtorTables : Mono.MonoGraph -> CtorTables
 buildCtorTables (Mono.MonoGraph { nodes, repr }) =
     { ctorBySpec = buildCtorBySpec nodes
@@ -185,12 +193,10 @@ buildCtorTables (Mono.MonoGraph { nodes, repr }) =
     }
 
 
-{-| The registry, checked: with `names.stable` on every emitted spec symbol is
-unique (NAME\_001), none falls back to its legacy SpecId name
-(plans/incremental-front-end-03-order-free-output.md B6; a graph built by hand
-has no symbols at all), and no closure is found under two different owners
-(plans/incremental-front-end-04-mlir-fragment-cache.md C1: its name would come
-from another spec's body, which no unit's inputs cover).
+{-| Returns the graph's registry. With `names.stable` on, it first checks that the
+symbols of the specs with a node are all different, and that none of them falls back
+to its legacy SpecId name, and crashes otherwise. The second check is skipped when the
+registry has no symbols at all, as in a graph built by hand.
 -}
 checkedRegistry : Config.EcoConfig -> Mono.MonoGraph -> Mono.SpecializationRegistry
 checkedRegistry ecoConfig (Mono.MonoGraph { nodes, registry }) =
@@ -205,9 +211,10 @@ checkedRegistry ecoConfig (Mono.MonoGraph { nodes, registry }) =
         registry
 
 
-{-| Every closure of the final graph, named once (NAME\_001), with `names.stable`
-on; with it off, none. Crashes on a closure found under two different owners
-(`crossOwners`, plans/incremental-front-end-04-mlir-fragment-cache.md C1).
+{-| Returns the names of the graph's closures with `names.stable` on, and no names
+with it off. Crashes when a closure is found under two different owners, because its
+name would then come from the body of another spec, which the key of its unit does not
+cover.
 -}
 lambdaNamingOf : Config.EcoConfig -> Mono.MonoGraph -> StableNames.LambdaNaming
 lambdaNamingOf ecoConfig (Mono.MonoGraph { nodes, registry }) =
@@ -226,10 +233,10 @@ lambdaNamingOf ecoConfig (Mono.MonoGraph { nodes, registry }) =
         { symbols = Dict.empty, dupOwners = 0, crossOwners = 0, owners = Dict.empty }
 
 
-{-| The context from the tables. A spec in several of the arity-0 tables gets
-the first `Ctx.Arity0Ref` alternative that applies: each table below
-overwrites the ones before it. Each fold writes every key once, so its order
-does not reach the result.
+{-| Builds the context from the tables. A spec in several of the arity-0 tables gets
+the first `Ctx.Arity0Ref` alternative that applies: each table below overwrites the
+ones before it. Each fold writes every key once, so its order does not reach the
+result.
 -}
 assembleContext : Config.EcoConfig -> Mono.MonoGraph -> Tables -> Ctx.Context
 assembleContext ecoConfig (Mono.MonoGraph { main, ctorShapes, repr }) t =
@@ -265,8 +272,8 @@ assembleContext ecoConfig (Mono.MonoGraph { main, ctorShapes, repr }) t =
 
 
 {-| What `buildContextTimed` gives the unit loop: the context, the unit plan,
-each closure's owner (`StableNames.LambdaNaming.owners`), and the time of each
-table, newest first.
+each closure's owner (`StableNames.LambdaNaming.owners`), and the times of the
+steps, newest first.
 -}
 type alias Prepared =
     { ctx : Ctx.Context
@@ -276,8 +283,8 @@ type alias Prepared =
     }
 
 
-{-| Builds the same context as `buildContext`, and the unit plan, one table per
-Task step, timing each (`--stats`, plans/incremental-front-end-04-mlir-fragment-cache.md C0).
+{-| Builds the same context as `buildContext`, and the unit plan, in several Task
+steps, timing each for `--stats`.
 -}
 buildContextTimed : Config.EcoConfig -> Mono.MonoGraph -> Task Never Prepared
 buildContextTimed ecoConfig monoGraph0 =
@@ -308,7 +315,9 @@ buildContextTimed ecoConfig monoGraph0 =
             )
 
 
-{-| The second half of `buildContextTimed`. -}
+{-| Does the second half of `buildContextTimed`, from the tables made so far and their
+times `t5`.
+-}
 buildContextTimedRest :
     Config.EcoConfig
     -> Mono.MonoGraph
@@ -406,8 +415,8 @@ timeTask f =
             )
 
 
-{-| The constructor census table of the program
-(`Compiler.GenerateMlir.CtorCensus`), empty unless `repr.census` is set.
+{-| Builds the constructor census table of the program
+(`Compiler.GenerateMlir.CtorCensus`), which is empty unless `repr.census` is set.
 -}
 ctorCensusTable : Config.EcoConfig -> Mono.MonoGraph -> CtorCensus.Table
 ctorCensusTable ecoConfig (Mono.MonoGraph { ctorShapes, repr }) =
@@ -415,9 +424,8 @@ ctorCensusTable ecoConfig (Mono.MonoGraph { ctorShapes, repr }) =
 
 
 {-| Generates the ops of the node `specId`, and returns them with the context
-for the next node, whose function-local fields, `decoderExprs` and
-`localEvaluatorParams`, are emptied, so that what one node recorded in them is
-not seen by the next.
+for the next node, whose fields `decoderExprs` and `localEvaluatorParams` are
+emptied, so that what one node recorded in them is not seen by the next.
 -}
 generateNodeOps : Ctx.Context -> Int -> Mono.MonoNode -> ( List MlirOp, Ctx.Context )
 generateNodeOps ctx specId node =
@@ -433,11 +441,13 @@ generateNodeOps ctx specId node =
     )
 
 
-{-| The ops that follow the nodes when a whole program is generated in one
-piece (`generateTrailer`, the tests' module builder): the lifted lambdas, the
-main entry, the kernel declarations collected along the way, and the type
-information, `typeOps`: the one `eco.type_table`, or with `names.typeDescs` on
-one `eco.type_desc` per type in key order (CGEN\_109).
+{-| The ops that follow the nodes when a whole program is generated in one piece
+(`generateTrailer`): the lifted lambdas, the main entry, the kernel declarations
+collected along the way, and the type information.
+
+`typeOps` is one `eco.type_table`, or with type descriptors on (`Config.typeDescsOn`)
+one `eco.type_desc` per type, in key order.
+
 -}
 type alias Trailer =
     { lambdaOps : List MlirOp
@@ -448,33 +458,36 @@ type alias Trailer =
     }
 
 
-{-| What code generation reports back. `typeKeys` and `typeKeyCollisions`, for
-the `NAMES` line of `--stats`, are the number of registered types and how many
-of them took a stable type key other than their own because another type held
-it (`Ctx.TypeRegistry`, expected 0). With `names.typeDescs` on nothing is
-probed, and the second count is the number of types whose descriptor key's
-first lane another type's also has (expected 0; the second lane tells them
-apart). With `names.dump` set, `dumpRows` holds the rows of the names dump only
-code generation knows (`NamesDump.trailerRows`); it is empty otherwise.
+{-| What code generation reports besides the program, for `--stats` and the dumps.
 
-The streaming writers also return `timings`, the time of each step of code
-generation in milliseconds, in order (the detail lines of the MLIR phase under
-`--stats`, plans/incremental-front-end-04-mlir-fragment-cache.md C0);
-`unitsLine`, the unit census (`Units.renderSizes`); and with `names.unitsDump`
-set, `unitsDump`, its rows (`<unit> <symbol> <source> <owner>`, in emission
-order, after one `module <home> <buckets>` row per home module); and with
-`names.slicesDump` set, `slicesDump`, the slice dump's rows
-(`Compiler.GenerateMlir.Slices`, plans/incremental-front-end-04-mlir-fragment-cache.md
-C3): per unit `unit <unit> <key> <ops>`, `op <unit> <symbol> <hash>` per
-top-level op, the `spec` rows of its specs, and `frag <unit> <hash>` with the
-hash of its fragment's bytes, and with the fragment cache on `cache <unit> <what
-was found>`. `cacheLine` holds the counts of the fragment cache, empty when it is off.
+  - `typeKeys` is the number of registered types.
+  - `typeKeyCollisions` is the number of types whose descriptor key has a first half
+    that another type's key had already. The second half tells them apart. Two types
+    with the same whole key crash the compile (`Ctx.TypeRegistry`).
+  - `repSwaps` is how often the probe of value 2 in `test.permutePicks` changed which
+    type stands for a class of types with one layout.
+  - `dumpRows` holds the rows of the names dump that only code generation knows
+    (`NamesDump.trailerRows`). It is empty unless `names.dump` is set.
+
+The other fields are filled in by the streaming writers only.
+
+  - `timings` is the time of each step in milliseconds, in order.
+  - `unitsLine` is the unit census (`Units.renderSizes`), in a bundle followed by
+    figures about the fragments.
+  - `unitsDump`, with `names.unitsDump` set, has a row `module <home> <buckets>` per
+    home module, then the units in emission order with a row
+    `<unit> <symbol> <source> <owner>` per op.
+  - `slicesDump`, with `names.slicesDump` set and a bundle, has the rows of the slice
+    dump. They are `unit <unit> <key> <ops>`, `op <unit> <symbol> <hash>`, the rows of
+    `Slices.unitSlices` for the unit's specs, `frag <unit> <hash>` with the hash of the
+    fragment's bytes, and with the fragment cache on `cache <unit> <what was found>`.
+  - `cacheLine` holds the counts of the fragment cache, and is empty when it is off.
 
 -}
 type alias TypeCensus =
     { typeKeys : Int
     , typeKeyCollisions : Int
-    , repSwaps : Int -- test.permutePicks bit 2
+    , repSwaps : Int -- under value 2 of `test.permutePicks`
     , dumpRows : List String
     , timings : List ( String, Int )
     , unitsLine : String
@@ -505,15 +518,12 @@ generateTrailer main ports flagsDecoder flagsType ctxAfterNodes =
 
 
 {-| Generates what follows the nodes and their lambdas, from the context after
-them; `lambdaSymbols` are the symbols of the lambdas' functions, for the names
-dump.
+them. `lambdaSymbols` are the symbols of the lambdas' functions, for the names dump.
 
-Every port's payload type and the host flags' type are registered in the type
-table first (`Ctx.getOrCreateTypeIdForMonoType`), since the registration
-preamble passes their ids to the runtime. The type table is built from the
-context as it stands then, after the lambdas, before the main entry and kernel
-declarations are generated, so every id the preamble uses names an entry of
-the table (CGEN\_099).
+The payload types of the ports and the type of the host flags are registered first,
+since the main entry passes their ids to the runtime. The type information is built
+from the context as it stands then, so it has an entry for each of those ids. That
+context is returned as `typedCtx`.
 
 -}
 generateTail :
@@ -562,11 +572,10 @@ generateTail main ports flagsDecoder flagsType lambdaSymbols finalCtx =
 
 
 
-{-| The kernel declarations recorded in `ctx`, by symbol. Each is generated
+{-| Generates the kernel declarations recorded in `ctx`, by symbol. Each is generated
 from the same context with its op counter at 0, so a declaration is the same op
-whichever other declarations are generated with it
-(plans/incremental-front-end-04-mlir-fragment-cache.md C2: two units declaring
-one kernel must write equal copies).
+whichever others are generated with it: two units that declare one kernel must write
+equal copies.
 -}
 kernelDeclOpsOf : Ctx.Context -> List MlirOp
 kernelDeclOpsOf ctx =
@@ -579,12 +588,14 @@ kernelDeclOpsOf ctx =
 -- ====== STREAMING ======
 
 
-{-| Writes the module's MLIR text through `writeChunk`: the header, then each
-unit's ops as one chunk, in the canonical order (`streamUnits`), then the
-footer, and returns the census. With output units that are fragments of their
-own (`Config.bundleOn`), a kernel declaration, type descriptor or re-queued
-lambda that several units carry is written once, where it first occurs, so the
-text is the module the back end's loader merges from the bundle.
+{-| Writes the module's MLIR text through `writeChunk`: the header, then the ops of each
+unit as one chunk, in the order the module docstring describes, then the footer.
+Returns the census.
+
+In a bundle a kernel declaration or a lambda can be in several units. Here it is
+written once, where it first occurs, as in the module that the back end merges from a
+bundle. The fragment cache is not used.
+
 -}
 streamMlirToWriter :
     Config.EcoConfig
@@ -597,7 +608,8 @@ streamMlirToWriter ecoConfig monoGraph0 writeChunk =
         |> Task.andThen (\( (), census ) -> writeChunk Pretty.ppModuleFooter |> Task.map (\_ -> census))
 
 
-{-| The writer of `streamMlirToWriter`. It makes no fragments. -}
+{-| Returns the writer of `streamMlirToWriter`. It makes no fragments.
+-}
 textWriter : (String -> Task Never ()) -> Writer ()
 textWriter writeChunk =
     { emit = \u () -> writeOps u.fresh writeChunk
@@ -624,16 +636,15 @@ writeOps ops writeChunk =
 
 {-| Generates the program as MLIR bytecode and writes it to the file `target`,
 creating its directory if it is missing, and returns the census. Each unit is
-encoded as soon as it is generated (`streamUnits`), so the nodes already
-emitted can be garbage-collected while the rest are generated.
+encoded as soon as it is generated, so the ops already emitted can be
+garbage-collected while the rest are generated.
 
-With `Config.bundleOn` (plans/incremental-front-end-04-mlir-fragment-cache.md
-C2) each unit is encoded as a module of its own, a _fragment_, with fresh
-encoder tables, and the file is a bundle of the fragments
-(`Compiler.GenerateMlir.Bundle`). Otherwise it is one module.
+With `Config.bundleOn` each unit is encoded as a module of its own, a _fragment_, and
+the file is a bundle of the fragments (`Compiler.GenerateMlir.Bundle`). Otherwise it is
+one module.
 
 `cacheRoot` is the directory of the fragment cache (`Compiler.GenerateMlir.Store`),
-which `names.unitCache` turns on.
+which `names.unitCache` turns on. Only a bundle uses it.
 
 -}
 streamMlirBytecode :
@@ -679,8 +690,8 @@ finishBytecode target ( tables, census ) =
         |> Task.andThen (writeOutput target census)
 
 
-{-| Assembles the bundle from the fragments, newest first, and writes it to
-`target` as `finishBytecode` does.
+{-| Assembles the bundle from the fragments, which are given newest first, and writes
+it to `target` as `finishBytecode` does. Adds the `frag` rows to a slice dump.
 -}
 finishBundle : String -> ( List Bundle.Fragment, TypeCensus ) -> Task Never TypeCensus
 finishBundle target ( revFrags, census ) =
@@ -729,10 +740,9 @@ type alias Writer s =
     }
 
 
-{-| One unit's output as the unit loop hands it to a writer: its top-level ops
-sorted by symbol (`ops`), and those of them no earlier unit emitted (`fresh`).
-They differ only with `Config.bundleOn`, where a kernel declaration, type
-descriptor or re-queued lambda can be in several units.
+{-| One unit's output as it is handed to a writer: its top-level ops (`ops`), and
+those of them no earlier unit emitted (`fresh`). The two differ only with
+`Config.bundleOn`, where a kernel declaration or a lambda can be in several units.
 -}
 type alias UnitOut =
     { unit : Units.UnitId
@@ -741,11 +751,14 @@ type alias UnitOut =
     }
 
 
-{-| What the unit loop knows about the ops emitted so far, for the front end's
-duplicate check (plans/incremental-front-end-04-mlir-fragment-cache.md C2):
-every symbol emitted, the hash (`Slices.opHash`) of the first copy of each kernel
-declaration and type descriptor (a later copy must have the same), and how many copies of each kind
-were emitted in all, for the duplication factor `--stats` reports.
+{-| What the duplicate check (`noteSymbols`) knows about the ops emitted so far: the
+symbols emitted, the hash (`Slices.opHash`) of the first copy of each kernel
+declaration, which a later copy must have too, and how many copies of declarations and
+repeats of lambdas were emitted in all, for `--stats`.
+
+The two fields for type descriptors stay empty, because descriptors are in units of
+their own and are not repeated.
+
 -}
 type alias Shared =
     { emitted : Set.Set String
@@ -757,17 +770,21 @@ type alias Shared =
     }
 
 
+{-| The state of the duplicate check before the first unit.
+-}
 emptyShared : Shared
 emptyShared =
     { emitted = Set.empty, firstDecls = Dict.empty, firstDescs = Dict.empty, declCopies = 0, descCopies = 0, lambdaCopies = 0 }
 
 
-{-| The state of the unit loop of `streamUnits`. `generated` holds every lambda
-generated so far (`Lambdas.processLambdasAfter`, `Lambdas.processLambdasUnit`);
-`out` is the writer's state; the four `Ms` fields add up the time of each step
-over the units, and `unitEmitMs` lists each unit's encoding time.
-`reusedLambdas` are the names of the lambdas in the units taken from the cache.
-`managers` are the eco/system effect managers the units reached; `ctx` holds one unit's.
+{-| The state of the unit loop of `streamUnits`.
+
+`generated` holds the lambdas generated so far, and `reusedLambdas` the names of those
+in the units taken from the cache. `out` is the writer's state. The four `Ms` fields add
+up the time of each step over the units, and `unitEmitMs` lists each generated unit's
+encoding time. `managers` are the eco/system effect managers the units reached, while in
+a bundle `ctx` holds those of one unit.
+
 -}
 type alias Loop s =
     { ctx : Ctx.Context
@@ -792,9 +809,9 @@ type alias Loop s =
     }
 
 
-{-| The slice computation's state across units, when `names.slicesDump` is
-set or the fragment cache is on (with `Config.bundleOn`): the stamp, the memo of type layouts, the dump
-rows so far (newest first) and the time spent on slices and on op hashes.
+{-| The slice computation's state across units, when `names.slicesDump` is set or the
+fragment cache is on (with `Config.bundleOn`): the stamp, the memo of type layouts, the
+dump rows so far, newest first, and the time spent on slices and on op hashes.
 -}
 type alias SliceState =
     { stamp : Slices.Stamp
@@ -805,21 +822,22 @@ type alias SliceState =
     }
 
 
-{-| Whether slices are computed: `names.slicesDump` set, and output units that
-are fragments of their own.
+{-| Tells whether the slice dump is written: `names.slicesDump` is set, and output
+units are fragments of their own.
 -}
 slicesOn : Config.EcoConfig -> Bool
 slicesOn ecoConfig =
     Config.bundleOn ecoConfig.names && not (String.isEmpty ecoConfig.names.slicesDump)
 
 
-{-| The fragment cache in use (plans/incremental-front-end-04-mlir-fragment-cache.md
-C4, C5): the open store and what came of the units so far. A unit is a `hit` when
-its record and fragment were both read, `noFragment` when only its record was,
-`damaged` when either failed its check and a miss when it has no record;
-`unwritten` counts the units that could not be written, and `unread` those that
-could not be read back. `replayMs` is the time spent on what follows a unit that
-is taken from the cache (`reuseUnit`).
+{-| The fragment cache in use: the open store and what came of the units so far.
+
+A unit is a `hit` when its record and fragment were both read, `noFragment` when its
+record was and the fragment is missing, `damaged` when either failed its check, and a
+miss when it has no record. `unwritten` counts the units that could not be written, and
+`unread` those that did not read back as they were written. `replayMs` is the time spent
+on what follows a unit that is taken from the cache (`reuseUnit`).
+
 -}
 type alias CacheState =
     { mode : Config.UnitCache
@@ -848,14 +866,13 @@ type alias Lookup =
     }
 
 
-{-| What the fragment cache does in this build: `names.unitCache`, but nothing
-where a unit's key does not cover its output, or where the reuse check has
-nothing to go on:
+{-| Returns what the fragment cache does in this build. That is `names.unitCache`,
+except that the cache is off where a unit's key does not cover its output, or where a
+reused unit would leave something out:
 
-  - without a bundle (stable names, type descriptors), a unit has no fragment;
-  - on a host with no executable to hash (JS, the JVM) the stamp does not name
-    the compiler;
-  - with the constructor census, code generation numbers every constructor of the
+  - without a bundle, a unit has no fragment;
+  - without a hash of the running executable, the stamp does not name the compiler;
+  - with the constructor census, code generation numbers the constructors of the
     program by position;
   - with `test.inject` the output can be wrong on purpose;
   - with `names.dump` or `names.unitsDump`, rows are written that only
@@ -879,7 +896,7 @@ unitCacheMode ecoConfig =
 
 
 {-| Opens the fragment cache in the directory `root`, or gives `Nothing` when it is
-off (`unitCacheMode`) or its directory cannot be made.
+off (`unitCacheMode`) or cannot be opened.
 -}
 openCache : Config.EcoConfig -> String -> Task Never (Maybe CacheState)
 openCache ecoConfig root =
@@ -987,14 +1004,12 @@ cacheLookupStep maybeCache unit maybeKey =
             Task.succeed ( maybeCache, Nothing )
 
 
-{-| After a unit was generated with the cache on: compares it with what was found
-under its key, writes it unless it was found whole, and with `CacheVerify`
-reads back what was written.
+{-| Writes a unit that was just generated to the cache, when it is on, unless it was
+found there whole. With `CacheVerify` it also reads back what was written.
 
-A record found under the key must be the one this build makes, fragment hash
-included, or the compile crashes: one key names one fragment (gate G9), and two
-mean that code generation reads something the unit's slices do not cover. Both
-fragments are left in the store.
+A record found under the unit's key must be the one this build makes, fragment hash
+included, or the compile crashes. Before the crash it tries to write the new fragment,
+so that the two can be compared when both are there.
 
 -}
 cacheStoreStep : Maybe CacheState -> Units.UnitId -> Maybe String -> Maybe Lookup -> Maybe ( UnitRecord, Bundle.Fragment ) -> Task Never (Maybe CacheState)
@@ -1061,7 +1076,8 @@ cacheStoreStep maybeCache unit maybeKey maybeLookup made =
                 |> Task.map (\( cache1, ms ) -> Just { cache1 | writeMs = cache1.writeMs + ms })
 
 
-{-| The message of the crash on two results under one unit key. -}
+{-| Returns the message of the crash on two results under one unit key.
+-}
 cacheMismatch : Store.Store -> Units.UnitId -> String -> UnitRecord -> UnitRecord -> String
 cacheMismatch store unit key stored made =
     let
@@ -1100,7 +1116,8 @@ cacheMismatch store unit key stored made =
         ]
 
 
-{-| The counts of the cache, as `--stats` prints them. -}
+{-| Renders the counts of the cache as `--stats` prints them.
+-}
 renderCache : CacheState -> String
 renderCache c =
     [ ( "hits", c.hits )
@@ -1115,8 +1132,8 @@ renderCache c =
         |> String.join " "
 
 
-{-| The dump rows of one unit's ops (`op <unit> <symbol> <hash>`) and its
-`unit` row with `key`, newest first, prepended to `rows`.
+{-| Returns `rows` with the dump rows of one unit put in front, newest first: a row
+`op <unit> <symbol> <hash>` for each op, and the unit's `unit` row with `key`.
 -}
 unitOpRows : Units.UnitId -> String -> List ( String, String ) -> List String -> List String
 unitOpRows unit key opHashes rows =
@@ -1128,28 +1145,25 @@ unitOpRows unit key opHashes rows =
         :: List.foldl (\( sym, h ) acc -> String.join "\t" [ "op", label, sym, h ] :: acc) rows opHashes
 
 
-{-| The hash of every op, under its symbol. -}
+{-| Returns each op's symbol and hash, in order.
+-}
 opHashesOf : List MlirOp -> List ( String, String )
 opHashesOf ops =
     List.map (\op -> ( Units.opSymbol op, Slices.opHash op )) ops
 
 
-{-| Generates the whole program unit by unit in the canonical order of
-`Compiler.GenerateMlir.Units` (plans/incremental-front-end-04-mlir-fragment-cache.md
-C1), and hands each unit's ops, sorted by symbol, to `emit`: for each unit its
-specs' nodes in symbol order, then the lambdas they queued; and last the link
-unit (the main entry). Returns the writer's final state and the census, with
-the time of every step.
+{-| Generates the whole program unit by unit in the order the module docstring
+describes, and hands each unit's ops to `writer`. Returns the writer's final state and
+the census, with the time of each step.
 
-With `Config.bundleOn` (C2) each unit also carries the kernel declarations and
-type descriptors its own code uses, and the accumulators that record them are
-emptied between units (`Ctx.resetUnitAccumulators`), so a unit's ops depend on
-its own specs only. Otherwise the kernel declarations and type information of
-the whole program are emitted once, as the shared unit, before the link unit.
+A unit's code is that of its specs' nodes and then of lambdas they queued
+(`unitLambdas`). With `Config.bundleOn` the unit also has the kernel declarations its own
+code uses, and the accumulators that record them are emptied between units
+(`nextUnitContext`).
 
-With `cache`, each unit is looked up in the fragment cache by its unit key and
-written to it (C4); with `CacheOn` one that is there is taken from it and not
-generated (C5).
+With `cache`, each unit of specs is looked up in the fragment cache by its unit key,
+and written to it if it is not there. With `CacheOn`, one that is found whole is taken
+from the cache and not generated.
 
 -}
 streamUnits : Config.EcoConfig -> Mono.MonoGraph -> Maybe CacheState -> Writer s -> s -> Task Never ( s, TypeCensus )
@@ -1203,7 +1217,8 @@ streamUnits ecoConfig monoGraph0 cache writer s0 =
         |> Task.andThen (finishUnits ecoConfig main ports flagsDecoder flagsType writer.emit)
 
 
-{-| Generates and emits the units left in `st.remaining`, one per Task step. -}
+{-| Emits the units left in `st.remaining`, one after the other.
+-}
 unitLoop : Config.EcoConfig -> Writer s -> Loop s -> Task Never (Loop s)
 unitLoop ecoConfig writer st =
     case st.remaining of
@@ -1236,7 +1251,7 @@ unitLoop ecoConfig writer st =
                 |> Task.andThen (unitLoop ecoConfig writer)
 
 
-{-| The unit's record and fragment, when the cache has both and is there to be
+{-| Returns the unit's record and fragment, when the cache has both and is there to be
 used (`CacheOn`).
 -}
 reusable : Maybe CacheState -> Maybe Lookup -> Maybe ( UnitRecord, Bytes.Bytes )
@@ -1249,19 +1264,18 @@ reusable maybeCache maybeLookup =
             Nothing
 
 
-{-| Takes the unit `unit` from the cache in place of generating it (C5): adds its
-fragment to the output, and does what generating it does for the rest of the
-build, from its record `record`:
+{-| Takes the unit `unit` from the cache in place of generating it: adds its fragment
+to the output, and passes on to the rest of the build what its record `record` holds,
+such as:
 
-  - the duplicate check over its symbols and kernel declarations;
-  - the types its code names are registered, so that the descriptor pool, which
-    every build generates, has their descriptors;
+  - its symbols and kernel declarations, for the duplicate check;
+  - its types, which are registered, so that the descriptor pool, which is generated
+    in every build, has their descriptors;
   - the effect managers it reaches, for the main entry;
   - its row of the census.
 
-A lambda that is generated in this build in one unit and taken from the cache in
-another is not compared here (MONO\_019): the loader compares the two functions
-(`eco::loadProgramModule`).
+A lambda that the unit shares with another is not compared here. The back end
+compares the two functions when it merges the bundle (`eco::loadProgramModule`).
 
 -}
 reuseUnit :
@@ -1310,7 +1324,7 @@ reuseUnit ecoConfig writer st unit rest record bytes =
     }
 
 
-{-| Whether a unit before this one has a lambda of the name `name`, generated or
+{-| Tells whether a unit before this one has a lambda of the name `name`, generated or
 from the cache.
 -}
 isLambdaOf : Loop s -> String -> Bool
@@ -1318,8 +1332,8 @@ isLambdaOf st name =
     Dict.member name st.generated || Set.member name st.reusedLambdas
 
 
-{-| Generates and emits the unit `unit` and writes it to the cache, and returns the
-loop's state after it, with `rest` left to do.
+{-| Generates and emits the unit `unit`, writes it to the cache when that is on, and
+returns the loop's state after it, with `rest` left to do.
 -}
 generateUnit :
     Config.EcoConfig
@@ -1361,7 +1375,8 @@ generateUnit ecoConfig writer st unit specs rest maybeKey maybeLookup =
             )
 
 
-{-| The key record of a generated unit. -}
+{-| Returns the record that the cache keeps of a generated unit.
+-}
 unitRecordOf : Units.UnitId -> List ( String, List MlirOp ) -> UnitLambdas -> UnitResult -> Bundle.Fragment -> UnitRecord
 unitRecordOf unit chunks lam uo fragment =
     let
@@ -1381,8 +1396,8 @@ unitRecordOf unit chunks lam uo fragment =
     }
 
 
-{-| With slices on, computes the slices of the unit's specs, timing it, and returns
-the unit's key. With `names.slicesDump` set it adds their dump rows.
+{-| Computes the slices of the unit's specs when there is slice state, timing it, and
+returns the unit's key. With `names.slicesDump` set it adds their dump rows.
 -}
 unitSliceStep : Config.EcoConfig -> Maybe SliceState -> Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> Task Never ( Maybe SliceState, Maybe String )
 unitSliceStep ecoConfig maybeState ctx unit specs =
@@ -1405,8 +1420,8 @@ unitSliceStep ecoConfig maybeState ctx unit specs =
                     )
 
 
-{-| With `names.slicesDump` set, hashes the unit's ops `ops`, timing it, and adds
-their dump rows and the unit's.
+{-| Hashes the unit's ops `ops` with `names.slicesDump` set, timing it, and adds their
+dump rows and the unit's.
 -}
 unitOpHashStep : Config.EcoConfig -> Maybe SliceState -> Units.UnitId -> Maybe String -> List MlirOp -> Task Never (Maybe SliceState)
 unitOpHashStep ecoConfig maybeState unit maybeKey ops =
@@ -1422,7 +1437,8 @@ unitOpHashStep ecoConfig maybeState unit maybeKey ops =
             Task.succeed maybeState
 
 
-{-| With `names.slicesDump` set, adds the row `cache <unit> <what was found>`. -}
+{-| Adds the row `cache <unit> <what was found>` with `names.slicesDump` set.
+-}
 noteLookup : Config.EcoConfig -> Units.UnitId -> Maybe Lookup -> Maybe SliceState -> Maybe SliceState
 noteLookup ecoConfig unit maybeLookup maybeState =
     case ( maybeLookup, maybeState, slicesOn ecoConfig ) of
@@ -1439,15 +1455,15 @@ type alias UnitLambdas =
     { ops : List MlirOp, ctx : Ctx.Context, generated : Dict.Dict String Ctx.PendingLambda, requeued : Int, own : List String }
 
 
-{-| One unit's output (`unitOutput`): the ops for the writer, the duplicate
-check's state after it, its kernel declarations, and with `Config.bundleOn` the
-hash of each of those under its symbol.
+{-| One unit's output (`unitOutput`): the ops for the writer and the duplicate check's
+state after it, and with `Config.bundleOn` its kernel declarations (`sharedOps`) and the
+hash of each of them under its symbol.
 -}
 type alias UnitResult =
     { out : UnitOut, shared : Shared, sharedOps : List MlirOp, declHashes : List ( String, String ) }
 
 
-{-| The lambdas one unit's nodes queued: with `Config.bundleOn` all of them
+{-| Generates the lambdas one unit's nodes queued: with `Config.bundleOn` all of them
 (`Lambdas.processLambdasUnit`), otherwise those no earlier unit generated
 (`Lambdas.processLambdasAfter`).
 -}
@@ -1460,10 +1476,10 @@ unitLambdas ecoConfig generated ctx =
         Lambdas.processLambdasAfter generated ctx
 
 
-{-| A unit's output from its code ops and the context after them: with
-`Config.bundleOn` the code ops together with the unit's own kernel declarations
-(`sharedOps`), checked against the copies earlier units emitted
-(`checkShared`); otherwise the code ops alone. Sorted by symbol.
+{-| Returns a unit's output from its code ops and the context after them, sorted by
+symbol. With `Config.bundleOn` that is the code ops together with the unit's own kernel
+declarations, after the duplicate check (`checkShared`), and otherwise the code ops
+alone.
 -}
 unitOutput :
     Config.EcoConfig
@@ -1497,15 +1513,8 @@ unitOutput ecoConfig st unit codeOps ctx =
         { out = { unit = unit, ops = ops, fresh = ops }, shared = st.shared, sharedOps = [], declHashes = [] }
 
 
-{-| The front end's duplicate check over one unit's ops `ops`, of which
-`decls` are its kernel declarations and `descs` its type descriptors, each with
-the hash of the op
-(plans/incremental-front-end-04-mlir-fragment-cache.md C2): a symbol an
-earlier unit emitted must be a kernel declaration or a type descriptor equal to
-the earlier copy, or a lambda an earlier unit has (`isLambda`, on its name; already
-checked to be the same lambda by `Lambdas.processLambdasUnit`); anything else
-crashes the compile. Returns the state with the unit's ops added and the ops no
-earlier unit emitted.
+{-| Runs the duplicate check of `noteSymbols` over one unit's ops `ops`, and returns
+the state with them added and the ops no earlier unit emitted.
 -}
 checkShared : (String -> Bool) -> Units.UnitId -> List ( String, String ) -> List ( String, String ) -> List MlirOp -> Shared -> ( Shared, List MlirOp )
 checkShared isLambda unit decls descs ops shared0 =
@@ -1514,8 +1523,16 @@ checkShared isLambda unit decls descs ops shared0 =
     )
 
 
-{-| The duplicate check of `checkShared` over the symbols `syms` of a unit's ops,
-and the state with them added.
+{-| Checks the symbols `syms` of one unit's ops against those of the units before it,
+and returns the state with them added. `decls` are the unit's kernel declarations and
+`descs` its type descriptors, each with the hash of the op.
+
+A kernel declaration or type descriptor must be equal to the first one with its symbol.
+A symbol that no declaration or descriptor so far has, and that an earlier unit emitted,
+must be that of a lambda an earlier unit has (`isLambda`, on the lambda's name).
+Otherwise the compile crashes. Whether two lambdas of one name are the same is not
+checked here.
+
 -}
 noteSymbols : (String -> Bool) -> Units.UnitId -> List ( String, String ) -> List ( String, String ) -> List String -> Shared -> Shared
 noteSymbols isLambda unit decls descs syms shared0 =
@@ -1597,14 +1614,16 @@ generateUnitNodes ctx0 specs =
     ( List.reverse revChunks, ctxOut )
 
 
-{-| The context for the next unit: `ctx` with every function-local field
-emptied, so that nothing one unit's last function recorded reaches the next
-unit's first, and with `Config.bundleOn` the unit's kernel declarations
-and effect managers emptied too, so that the next unit records only those its own
-code uses (`Loop.managers` has every unit's), as are the types asked for when
-they are collected. The registered types are kept: their descriptors go to the descriptor pool
-(`Units.typeDescUnit`), and a type's descriptor symbol does not depend on when
-it was registered.
+{-| Returns the context for the next unit: `ctx` with function-local fields emptied, so
+that what one unit's last function recorded in them does not reach the next unit.
+
+With `Config.bundleOn` the kernel declarations, the effect managers and, when they are
+collected, the types asked for are emptied too, so that the next unit records only
+those of its own code (`Loop.managers` has those of the units so far). The registered
+types are kept, since the units share one registry. That does not make a unit's code
+depend on the units before it, because a type's descriptor symbol does not depend on
+when it was registered.
+
 -}
 nextUnitContext : Config.EcoConfig -> Ctx.Context -> Ctx.Context
 nextUnitContext ecoConfig lctx =
@@ -1635,8 +1654,9 @@ nextUnitContext ecoConfig lctx =
         Ctx.collectUsedTypes { cleared | kernelDecls = Dict.empty, ecoSystemManagers = Set.empty }
 
 
-{-| The loop state after one unit: the next unit's context (`nextUnitContext`);
-the census and the dumps with the unit's rows added; the times added up.
+{-| Returns the loop state after one generated unit: the next unit's context
+(`nextUnitContext`), the census and the dumps with the unit's rows added, and the
+times added up.
 -}
 afterUnit :
     Config.EcoConfig
@@ -1722,7 +1742,8 @@ afterUnit ecoConfig st unit rest chunks lam uo out nodesMs lambdasMs sortMs emit
     }
 
 
-{-| A lambda's function symbol without the `$cap` suffix of a fast clone. -}
+{-| Returns a lambda's function symbol without the `$cap` suffix of a fast clone.
+-}
 dropCapSuffix : String -> String
 dropCapSuffix sym =
     if String.endsWith "$cap" sym then
@@ -1732,12 +1753,14 @@ dropCapSuffix sym =
         sym
 
 
-{-| Generates and emits what follows the units, and returns the writer's state
-and the census with every time. Without `Config.bundleOn` that is the shared
-unit (the kernel declarations, then the type information) and the link unit
-(the main entry). With it, the units of the type descriptor pool, each holding
-the descriptors whose symbol hashes to it (`Units.typeDescUnit`), and then the
-link unit, carrying its own kernel declarations as every unit does.
+{-| Generates and emits what follows the units of specs, and returns the writer's state
+and the census with the times.
+
+Without `Config.bundleOn` that is the shared unit (the kernel declarations, then the
+type information) and the link unit (the main entry), whose ops are not sorted. With it,
+that is the units of the type descriptor pool (`descPoolUnits`), and then the link unit
+with its own kernel declarations. The fragment cache is not used for any of them.
+
 -}
 finishUnits :
     Config.EcoConfig
@@ -1895,7 +1918,7 @@ finishUnits ecoConfig main ports flagsDecoder flagsType emit ( st, tableTimes ) 
             )
 
 
-{-| The units of the type descriptor pool (`Units.typeDescUnit`) that hold
+{-| Returns the units of the type descriptor pool (`Units.typeDescUnit`) that hold
 any of the descriptors `descOps`, in unit order, each with its descriptors by
 symbol.
 -}
@@ -1922,7 +1945,10 @@ descPoolUnits descOps =
             )
 
 
-{-| The `p`-th percentile of `xs` (0 for none), nearest rank. -}
+{-| Returns about the `p`-th percentile of `xs`: the element at index `p * n / 100`,
+rounded down, of the `n` elements in order, or the last one if that is past the end.
+Returns 0 for an empty list.
+-}
 percentile : Int -> List Int -> Int
 percentile p xs =
     let
@@ -1942,7 +1968,7 @@ percentile p xs =
 {-| What the result-promotion rules need to know about constructors: the
 program's constructor shapes, the constructor of each constructor spec, and
 whether a single-constructor custom result with two or three fields may be
-promoted too (`repr.sretCtors`, plans/constructor-representation-levels.md S1).
+promoted too (`repr.sretCtors`).
 -}
 type alias SretEnv =
     { ctorShapes : Mono.LayoutMap (List Mono.CtorShape)
@@ -1951,11 +1977,10 @@ type alias SretEnv =
     }
 
 
-{-| Returns the result promotion of a function whose result type is
-`resultType`: its tuple layout and slot types, when `resultType` is a tuple
-(of two or three elements), or, under `env.ctors`, a custom type with one
-constructor of two or three fields, whose fields are then laid out as a tuple's
-(S1); and `Nothing` for any other type.
+{-| Returns the result promotion of a function whose result type is `resultType`: its
+layout and slot types when `resultType` is a tuple or, under `env.ctors`, a custom type
+with one constructor of two or three fields, whose fields are then laid out as a
+tuple's. Returns `Nothing` for any other type.
 -}
 sretInfoOf : SretEnv -> Mono.MonoType -> Maybe Ctx.SretInfo
 sretInfoOf env resultType =
@@ -1999,9 +2024,9 @@ sretInfoOf env resultType =
             Nothing
 
 
-{-| What a result-spine leaf must be for a promotion: its slot types, the
-constructor it must call when the result is a custom type (S1), and the
-program's constructor specs to recognise the call.
+{-| What a leaf of a result spine must be for a promotion: its slot types, the
+constructor it must call when the result is a custom type, and the program's
+constructor specs to recognise the call.
 -}
 type alias SretKey =
     { slotTys : List MlirType
@@ -2010,6 +2035,8 @@ type alias SretKey =
     }
 
 
+{-| Returns what a leaf must be for the promotion `info`.
+-}
 keyOf : SretEnv -> Ctx.SretInfo -> SretKey
 keyOf env info =
     { slotTys = Mono.tupleToList info.slotTypes
@@ -2019,7 +2046,7 @@ keyOf env info =
 
 
 {-| Tells whether `e` is a saturated call of the constructor `key.ctor` whose
-fields have the slot types `key.slotTys` (S1).
+fields have the slot types `key.slotTys`.
 -}
 sretCtorLeafOk : SretKey -> Mono.MonoExpr -> Bool
 sretCtorLeafOk key e =
@@ -2050,25 +2077,26 @@ sretCtorLeafOk key e =
 
 
 {-| Returns the result-promotion table: the specs that get a `$sret` worker,
-by SpecId, each with its tuple layout and slot types. It is empty when
+by SpecId, each with the layout and slot types of its result. It is empty when
 `sretResults` is off.
 
 A spec is a base member when all of these hold:
 
-  - it is a function with at least one parameter, whose result
-    is a 2- or 3-tuple;
-  - every leaf of its _result spine_ is a tuple literal with the same slot types
-    as the result. The result spine is the body, followed through the bodies of
-    `let` and destructuring and into every branch of an `if` or `case`;
-  - somewhere in the graph a `let` binds the result of a direct call to it.
-    Without such a call the worker would only add a hop.
+  - it is a function with at least one parameter, whose result `sretInfoOf` accepts: a
+    2- or 3-tuple or, with `repr.sretCtors` on, a type with one constructor of two or
+    three fields;
+  - every leaf of its _result spine_ is a tuple literal, or for a custom type a call of
+    the constructor, with the same slot types as the result. The result spine is the
+    body, followed through the bodies of `let` and destructuring and into every branch
+    of an `if` or `case`;
+  - in some define or tail-recursive function, a `let` binds the result of a direct
+    call to it. Without such a call the worker would only add a hop.
 
-When `sretTailFuncs` is on, a tail-recursive function whose residual result is
-a 2- or 3-tuple qualifies on the leaf and call-site terms, with a tail call
-counting as a leaf.
+When `sretTailFuncs` is on, a tail-recursive function qualifies on the same terms,
+with a tail call counting as a leaf.
 
-When `sretFresh` is on, a leaf may also be a direct call to a member (itself
-included) with the same slot types. That table is the greatest fixpoint, computed by
+When `sretFresh` is on, a leaf of a define may also be a direct call to a member (itself
+included) with the same result. That table is the greatest fixpoint, computed by
 `sretFreshGreatest` from the base members and every define of the right shape
 that has a let-bound call site.
 
@@ -2187,23 +2215,23 @@ buildSretPromoted config ctorShapes ctorBySpec nodes =
 
 
 {-| Returns the greatest fixpoint of the `sretFresh` admission rule, starting
-from `table`, by a worklist with no pass limit
-(plans/incremental-front-end-03-order-free-output.md B5).
+from `table`, by a worklist with no pass limit.
 
 Every define in `table` is checked once; a define whose result spine fails
 `sretFreshTailOk` against the current table is dropped, and the members whose
 result spine calls it at a leaf (`sretLeafCallees`) are checked again. Whether a
 member passes is monotone in the table (a smaller table admits no more), so the
 greatest fixpoint is unique, the order of the checks does not matter, and each
-drop removes a member, so it ends. At the fixpoint every surviving member's
-call leaves are surviving members, which is the consistency code generation
-needs. Tail-recursive functions in `table` are never re-checked or dropped.
+drop removes a member, so it ends. At the fixpoint a surviving define's leaves are
+literals, constructor calls or calls to surviving members, which is the consistency
+code generation needs. Tail-recursive functions in `table` are not checked again,
+because their leaves do not depend on it.
 
 A least fixpoint cannot admit a group of functions whose result leaves are
 calls to each other, as in a recursive descent where each case calls the next:
 each waits for another to be admitted first. Starting from every candidate and
-removing failures admits them. It would also admit a cycle with no tuple
-literal anywhere in it, but such functions agree with each other, so the table
+removing failures admits them. It also admits a cycle that has no literal
+anywhere in it, but such functions agree with each other, so the table
 is still consistent.
 
 -}
@@ -2267,7 +2295,7 @@ sretFreshGreatest env nodes table =
     go checked table
 
 
-{-| The SpecIds that the result spine of `e` calls directly at a leaf, as
+{-| Returns the SpecIds that the result spine of `e` calls directly at a leaf, as
 `sretFreshTailOk` walks it, put in front of `acc`.
 -}
 sretLeafCallees : Mono.MonoExpr -> List Int -> List Int
@@ -2292,7 +2320,7 @@ sretLeafCallees e acc =
             acc
 
 
-{-| `sretLeafCallees` over the inline leaves of a `case` decision tree.
+{-| Applies `sretLeafCallees` to the inline leaves of a `case` decision tree.
 -}
 sretDeciderCallees : Mono.Decider Mono.MonoChoice -> List Int -> List Int
 sretDeciderCallees d acc =
@@ -2310,9 +2338,9 @@ sretDeciderCallees d acc =
             List.foldl (\( _, sub ) a -> sretDeciderCallees sub a) (sretDeciderCallees fb acc) (NE.toList edges)
 
 
-{-| Tells whether every leaf of the result spine of `e` is either a tuple literal
-with slot types `slotTys` or a direct call to a member of `table` with those
-slot types. Any other leaf fails.
+{-| Tells whether every leaf of the result spine of `e` fits `key` as a tuple literal
+or constructor call, or is a direct call to a member of `table` with the same slot types
+and constructor. Any other leaf fails.
 -}
 sretFreshTailOk : Kv Int Ctx.SretInfo -> SretKey -> Mono.MonoExpr -> Bool
 sretFreshTailOk table key e =
@@ -2391,7 +2419,7 @@ collectSretSites e acc =
 
 
 {-| Tells whether every leaf of the result spine of a tail-recursive function's
-body `e` is a tuple literal with slot types `slotTys` or a tail call. A tail
+body `e` is a tail call, or fits `key` as a tuple literal or constructor call. A tail
 call goes round the loop again rather than returning, so it passes.
 -}
 sretTailFuncOk : SretKey -> Mono.MonoExpr -> Bool
@@ -2461,8 +2489,9 @@ sretLeafMatches slotTys leafMonoType =
             False
 
 
-{-| Tells whether every leaf of the result spine of `e` is a tuple literal with
-slot types `slotTys`.
+{-| Tells whether every leaf of the result spine of `e` fits `key`: a tuple literal
+with its slot types when the result is a tuple, or a call that `sretCtorLeafOk` accepts
+when it is a custom type.
 -}
 sretTailOk : SretKey -> Mono.MonoExpr -> Bool
 sretTailOk key e =
@@ -2511,7 +2540,7 @@ sretDeciderTailOk key d =
 
 
 {-| Returns the parameter-promotion table: the specs that get a `$psplit` worker,
-by SpecId, each with a plan for every parameter. It is empty when
+by SpecId, each with the plans of the parameters it splits. It is empty when
 `psplitParams` is off.
 
 A spec is a member when all of these hold:
@@ -2520,10 +2549,10 @@ A spec is a member when all of these hold:
     parameter, and is not in `sretPromoted`;
   - at least one parameter is a 2- or 3-tuple, or a custom type with one
     constructor of 2 to 6 fields, and `Expr.paramSplitAdmissible` accepts every
-    use of it in the body, so the worker never has to rebuild it;
-  - somewhere in the graph a direct call to it passes, at such a position, an
-    argument already in pieces: a matching tuple literal or constructor call, a
-    variable `let`-bound to one, one of the caller's own split parameters, or,
+    use of it in the body;
+  - in some define or tail-recursive function, a direct call to it passes, at such a
+    position, an argument already in pieces: a matching tuple literal or constructor
+    call, a variable `let`-bound to one, one of the caller's own split parameters, or,
     at a tuple position, a call to a result-promoted function of the same
     arity or a variable `let`-bound to such a call.
     Without such a call the worker would only add a hop.
@@ -2557,20 +2586,20 @@ buildPsplitPromoted config ctorShapes ctorBySpec sretPromoted nodes =
 
 
 {-| Returns the parameter-promotion table, by repeating `psplitOnePass` from
-`prev` until a pass returns its input unchanged, with no pass limit
-(plans/incremental-front-end-03-order-free-output.md B5). Each pass judges the
-whole program against the table before it (Jacobi), so the result does not
-depend on the order specs are visited in.
+`prev` until a pass returns its input unchanged. Each pass judges the whole program
+against the table of the pass before it, so the result does not depend on the order
+specs are visited in.
 
-Each pass judges against the previous pass's table, which lets a parameter be
-passed whole to a member's split position without disqualifying it, and lets a
-call made inside a member's body, with one of the member's own split
-parameters, justify its callee. A larger previous table only admits more, so
-the table grows from pass to pass: every pass that changes it adds a member or
-a split parameter, so it ends. Code generation consults the same table, so it
-needs every member to qualify against the final one. More than `maxPasses`
-passes (one per parameter of a define, plus one) could only come from a table
-that does not grow monotonically, a compiler bug, and crash.
+Judging against a table lets a parameter be passed whole to a member's split position
+without disqualifying it, and lets a call made inside a member's body, with one of the
+member's own split parameters, justify its callee. A larger previous table only admits
+more, so the table grows from pass to pass: every pass that changes it adds a member or
+a split parameter, so it ends. Code generation consults the same table, so it needs
+every member to qualify against the final one.
+
+`maxPasses` is one more than the number of parameters of the program's defines, and
+`iter` counts the passes so far. Going past `maxPasses` could only come from a table that
+does not grow monotonically, a compiler bug, and is a crash.
 
 -}
 psplitFixpoint : Mono.LayoutMap (List Mono.CtorShape) -> Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Array (Maybe Mono.MonoNode) -> Int -> Int -> Dict.Dict Int Ctx.PsplitInfo -> Dict.Dict Int Ctx.PsplitInfo
@@ -2727,10 +2756,9 @@ updated shapes and justified set.
 `shapes` maps a variable name to the shape key of the value it is bound to.
 The walk is pre-order: a `let`'s value is scanned first, then its name is
 recorded, then its body is scanned, so the calls in the body see the binding.
-Otherwise scope is ignored, and a binding recorded in one branch stays visible
-after it. This can only over-count, which is safe because the scan only decides
-whether a worker is worth having; each call is checked exactly when it is
-generated.
+Scope is not followed exactly: a binding recorded in one branch stays visible after
+it. A wrong count is safe, because the scan only decides whether a worker is worth
+having; each call is checked exactly when it is generated.
 
 -}
 psplitScanExpr :
@@ -3030,8 +3058,8 @@ buildConstCtorBySpec nodes =
         )
 
 
-{-| The null word of each nullary constructor spec whose type is nullable
-(`repr.nullable`), by SpecId.
+{-| Returns the null word of each nullary constructor spec whose type is in `nullable`,
+by SpecId.
 -}
 buildNullWordBySpec : Mono.LayoutMap Mono.NullableInfo -> Array (Maybe Mono.MonoNode) -> Kv Int Mono.NullWord
 buildNullWordBySpec nullable nodes =
@@ -3066,7 +3094,7 @@ isMaybeNothing home ctorName =
     ctorName == "Nothing" && CtorTag.isEmbeddedConstantCtor home ctorName
 
 
-{-| Returns the tag of every spec that is a null-cons constant, by SpecId: each
+{-| Returns the tags for the null-cons constants, by SpecId: each
 nullary constructor node that `CtorTag.embedsAsNullCons` accepts, judged by
 the node's home module and the constructor's name, and each enum node
 (no enum is one of the embedded constants, see `Functions.generateEnum`). A
@@ -3102,7 +3130,7 @@ buildNullConsBySpec nodes =
         )
 
 
-{-| The constructor census table of the program as `CtorCensus.render`
+{-| Returns the constructor census table of the program as `CtorCensus.render`
 writes it, for the file named by `repr.census`.
 -}
 ctorCensusText : Config.EcoConfig -> Mono.MonoGraph -> String
@@ -3110,10 +3138,9 @@ ctorCensusText ecoConfig monoGraph =
     CtorCensus.render (ctorCensusTable ecoConfig monoGraph)
 
 
-{-| The `$hashed` worker promotion of the program
+{-| Returns the `$hashed` worker promotion of the program
 (`Compiler.GenerateMlir.HashedSpine.promote`), leaving out the specs that have a
-`$sret` or `$psplit` worker: their entry points do not take or return the plain
-ABI a worker copies.
+`$sret` or `$psplit` worker.
 -}
 hashedPromotion : Config.EcoConfig -> Array (Maybe Mono.MonoNode) -> Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Dict.Dict Int Ctx.PsplitInfo -> HashedSpine.Promotion
 hashedPromotion ecoConfig nodes ctorBySpec sretPromoted psplitPromoted =
@@ -3123,9 +3150,8 @@ hashedPromotion ecoConfig nodes ctorBySpec sretPromoted psplitPromoted =
         (\specId -> Kv.member specId sretPromoted || Dict.member specId psplitPromoted)
 
 
-{-| The census of the program's `Hash.hashed` call sites and `$hashed` workers
-(`Compiler.GenerateMlir.HashedSpine.census`), one line per count, for the
-`hashedCensus` report.
+{-| Returns the census of the program's `Hash.hashed` call sites and `$hashed` workers
+(`Compiler.GenerateMlir.HashedSpine.census`), for the `hashedCensus` report.
 -}
 hashedCensusReport : Config.EcoConfig -> Mono.MonoGraph -> String
 hashedCensusReport ecoConfig (Mono.MonoGraph { nodes, ctorShapes }) =

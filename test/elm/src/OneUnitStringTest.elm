@@ -1,8 +1,18 @@
 module OneUnitStringTest exposing (main)
 
-{-| One-unit Strings from `String.fromChar`, `String.left`, `String.right` and `String.slice`, of ASCII and other
-Chars, from UTF-8, UTF-16 and rope sources: their units, equality with literals, use as `Dict` keys, comparison
-and concatenation. ASCII ones are the runtime's shared Strings (plans/native-perf-gaps-from-jvm-study.md P8.2).
+{-| Strings of one unit are right whichever function makes them and whatever String they come from.
+
+They come from `String.fromChar`, `String.left`, `String.right` and `String.slice`, out of ASCII
+Strings, a String with a non-ASCII Char and a String built by repeated `++`. The lines check their
+units, equality with literals and with each other, comparison, use as `Dict` keys, and
+concatenation.
+
+
+## eco
+
+Native code normally takes a one-unit ASCII String from a table of shared Strings built at start-up
+instead of allocating one. A wrong entry would show in `allCodes`, which checks the 128 ASCII codes.
+That the Strings are shared is not tested.
 
 -}
 
@@ -18,6 +28,8 @@ import Dict
 -- CHECK: order: (LT,True,["a","b","c"])
 
 
+{-| Returns the units of `src` as Strings of length 1, made by `String.slice`.
+-}
 oneUnits : String -> List String
 oneUnits src =
     List.map (\i -> String.slice i (i + 1) src) (List.range 0 (String.length src - 1))

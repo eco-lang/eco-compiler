@@ -1,28 +1,25 @@
 module Compiler.Monomorphize.Prune exposing (pruneUnreachableSpecs, pruneAfterInline, restrictToSccEdges)
 
-{-| Monomorphization emits a specialization for everything it might need, and
-inlining later absorbs some of them, so the graph holds specializations that no
-code reaches. This module removes them.
+{-| Some specializations in a monomorphized graph are reached by no code: ones that
+monomorphization made without a use for them in the end, and ones whose uses inlining
+has absorbed. This module removes them, so that nothing later spends work on them.
 
 A _specialization_ (spec) is one node of the `MonoGraph`, identified by its
 `SpecId`. A spec is _live_ when it is reachable from a _root_ along spec
-references: the roots are `main`'s spec and the flags init's spec. The flags
-init is a root because the startup preamble that refers to it is generated
-after pruning. When the graph has no
-`main`, every existing node is kept.
+references. The roots are `main`'s spec and, if the program has one, the spec of its
+flags init, the function that makes the program's flags. The flags init is a root
+because the startup code that calls it is generated after pruning.
 
-A `SpecId` is an index into the graph's arrays, and other tables (the registry's
-`reverseMapping`, LSS member keys, ids minted by later passes) hold those
-indices. So a prune never renumbers: a dead spec's slot becomes `Nothing`, as
-for a spec that was never emitted.
+A `SpecId` is an index into the graph's arrays, and other parts of the graph hold
+SpecIds too. So a prune never renumbers: a dead spec's slot becomes `Nothing`.
 
-There are two entry points over one shared rebuild. `pruneUnreachableSpecs`
-runs right after monomorphization over the graph's own `callEdges`, and while
-copying the live nodes it also _closes_ them: every residual number variable
-(see `Compiler.IR.Mono.resolveNumberType`) becomes `MInt`, and
-`ctorShapes` is recomputed from the closed nodes. `pruneAfterInline` runs after
-inlining, re-collects the edges from the current bodies, does no closing, and
-leaves the graph's `callEdges` holding only the edges inside a strongly
+There are two entry points over one shared rebuild. `pruneUnreachableSpecs` is for a
+graph fresh from monomorphization. It follows the graph's own `callEdges`, and while
+copying the live nodes it also _closes_ them: a residual number variable
+(see `Compiler.IR.Mono.resolveNumberType`) becomes `MInt`, and `ctorShapes` is
+recomputed from the closed nodes. `pruneAfterInline` is for a graph whose bodies have
+been rewritten. It collects the edges again from the current bodies, does no closing,
+and leaves the graph's `callEdges` holding only the edges inside a strongly
 connected component (`restrictToSccEdges`).
 
 @docs pruneUnreachableSpecs, pruneAfterInline, restrictToSccEdges
@@ -44,7 +41,7 @@ import Kv
 spec and the flags init's spec.
 
 The edges must relate every spec to every spec its body refers to. A missing
-edge does not merely keep a dead spec; it can drop a live one.
+edge can drop a live spec.
 
 -}
 reachableFromMain : Array (Maybe (List Int)) -> Mono.MonoGraph -> BitSet
@@ -56,7 +53,7 @@ reachableFromMain edges (Mono.MonoGraph record) =
         (Mono.StaticMain mainSpecId) =
             record.main
 
-        -- The flags init is referenced only by the startup preamble, generated after pruning.
+        -- The code that calls the flags init is generated later, so no node need refer to it.
         flagsRoots =
             case record.flagsDecoder of
                 Just specId ->
@@ -68,9 +65,9 @@ reachableFromMain edges (Mono.MonoGraph record) =
     markReachable edges (mainSpecId :: flagsRoots) (BitSet.fromSize size)
 
 
-{-| The types the runtime reads and builds values of without any node
-mentioning them in full: every port's payload type and the host flags' type.
-Their constructor shapes are part of the graph's table.
+{-| Returns the payload type of every port and, if there is one, the type of the flags
+a host gives the program. Values of these types cross between Elm and the host, so the
+graph's table needs their constructor shapes whether or not a node mentions the types.
 -}
 runtimeRootTypes : { r | ports : List Mono.PortRegistration, flagsType : Maybe Mono.MonoType } -> List Mono.MonoType
 runtimeRootTypes record =
@@ -110,8 +107,8 @@ markReachable callEdges stack visited =
 {-| What a prune does to the entries it keeps: `node` and `tipe` transform a
 kept node and a kept `reverseMapping` type, `hasResidual` says whether a type
 needs `tipe` at all, and `ctorShapes` produces the new constructor-shape map
-from the old one and the kept nodes. The mono-time prune closes residual number
-variables through it; the post-inline prune passes identities.
+from the old one and the kept nodes. `pruneUnreachableSpecs` closes residual number
+variables through it; `pruneAfterInline` passes functions that change nothing.
 -}
 type alias Closer =
     { node : Mono.MonoNode -> Mono.MonoNode
@@ -141,9 +138,9 @@ use after inlining, which can leave a spec with no remaining reference.
 The edges are collected afresh from the current bodies
 (`Compiler.IR.Mono.Traverse.collectSpecEdges`), not taken from
 `callEdges`, which may be empty or stale once bodies have been rewritten. No
-type is closed, and `ctorShapes` is kept as it is: removing nodes only leaves
-the map with entries no live node looks up. The result's `callEdges` holds only
-the edges that `restrictToSccEdges` keeps.
+type is closed, and `ctorShapes` is kept as it is, so it can hold entries for types
+that no remaining node uses. The result's `callEdges` holds only the edges that
+`restrictToSccEdges` keeps.
 
 -}
 pruneAfterInline : Mono.MonoGraph -> Mono.MonoGraph
@@ -254,10 +251,10 @@ restrictToSccEdges edges =
 `callEdges` removed, and the kept entries closed.
 
 Closing replaces every `MVar _ CNumber`, and every variable `mvarEnv` marks as
-a number, with `MInt`, in each kept node and each kept `reverseMapping` type, so
-no kept node has a residual number variable (MONO\_002). `ctorShapes` is
-recomputed from the closed nodes and the port and flags types, so its layout
-keys and field types agree with the closed types.
+a number, with `MInt`. It covers each kept `reverseMapping` type and the types in each
+kept node that `Compiler.IR.Mono.Traverse.mapNodeTypes` maps, which leaves out a call's
+`printType` and `callbackStamp`. `ctorShapes` is recomputed from the closed nodes and the
+port and flags types, so its layout keys and field types agree with the closed types.
 
 -}
 pruneUnreachableSpecs : State.MVarEnv -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> Mono.MonoGraph
@@ -276,7 +273,7 @@ pruneUnreachableSpecs mvarEnv globalTypeEnv ((Mono.MonoGraph record) as graph) =
             Mono.typeHasResidualNumber isNum t
 
         -- `resolveNumberType` rewrites exactly the positions `typeHasResidualNumber` flags, and
-        -- `mapNodeTypes` walks the positions `anyNodeType` checks, so a closed node has no residual (MONO_002).
+        -- `mapNodeTypes` walks the positions `anyNodeType` checks, so none is left there.
         closeNode : Mono.MonoNode -> Mono.MonoNode
         closeNode node =
             if Traverse.anyNodeType hasResidualType node then
@@ -302,8 +299,8 @@ transformed by `closer`.
 
 Dead slots of `nodes`, `edges` (which becomes `callEdges`) and the registry's
 `reverseMapping` become `Nothing`. The registry's `mapping` and `countByGlobal`
-are emptied, not filtered. `nextId`, `main`, the ports, the flags init and
-type, the LSS tables, `specHasEffects` and `specValueUsed` are carried unchanged.
+are emptied, not filtered, so a spec can no longer be looked up by its key.
+`ctorShapes` is what `closer` makes of it. The rest of the graph is carried unchanged.
 
 -}
 rebuild : BitSet -> Array (Maybe (List Int)) -> Closer -> Mono.MonoGraph -> Mono.MonoGraph
@@ -369,7 +366,6 @@ rebuild live edges closer (Mono.MonoGraph record) =
                 )
                 oldReg.reverseMapping
 
-        -- The forward mapping is not rebuilt; later stages look specs up through reverseMapping.
         registry1 : Mono.SpecializationRegistry
         registry1 =
             { nextId = oldReg.nextId

@@ -1,7 +1,7 @@
 module EncodeMappedListTest exposing (main)
 
-{-| `Bytes.Encode.sequence (List.map f xs)`, with no length prefix, writes each element
-in order, for a list of any length.
+{-| `Bytes.Encode.sequence (List.map f xs)`, with no length prefix, must write each element
+in order. The lists have three elements and none.
 
 The mapped function takes a pattern, binds a `let` of its own and writes fixed-width
 numbers, so the encoder is fused into one loop that counts the list at run time. The
@@ -19,10 +19,14 @@ import Bytes.Encode as E
 import Html exposing (text)
 
 
+{-| The element of the encoded list, written in 12 bytes.
+-}
 type Point
     = Point { id : Int, x : Float, tag : Int }
 
 
+{-| Encodes a point as its `id`, 16 zero bits, `x` and its `tag`, in mixed byte orders.
+-}
 encodePoint : Point -> E.Encoder
 encodePoint (Point p) =
     let
@@ -32,11 +36,15 @@ encodePoint (Point p) =
     E.sequence [ E.unsignedInt16 BE p.id, E.unsignedInt16 LE 0, f p.x, E.unsignedInt32 LE p.tag ]
 
 
+{-| Encodes the points one after the other, with no length.
+-}
 encodeAll : List Point -> Bytes
 encodeAll points =
     E.encode (E.sequence (List.map encodePoint points))
 
 
+{-| A decoder of one point as `encodePoint` writes it, without the zero bits.
+-}
 decodePoint : D.Decoder ( Int, Float, Int )
 decodePoint =
     D.map4 (\id _ x tag -> ( id, x, tag ))

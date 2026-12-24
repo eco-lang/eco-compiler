@@ -1,10 +1,13 @@
 module NullableMaybeKernelTest exposing (main)
 
-{-| `Maybe` values made or read by kernels and elm/core: `String.toInt`,
-`List.head`, `String.uncons`, `Dict.get`, `Array.get`, the JSON `nullable` and
-`maybe` decoders, and `List.sortBy`.
+{-| `Maybe` values that come from elm/core and elm/json have the form that compiled code expects.
 
-Expected output from elm make + node.
+Kernel code and library code build and read `Maybe`s too, and must agree with the representation the
+compiler chose for the type. The values come from `String.toInt`, `List.head`, `String.uncons`,
+`Dict.get`, `Array.get`, the JSON decoders `nullable` and `maybe`, and a `List.sortBy` over
+`Maybe`s. Several are `Just ""` or `Just Nothing`, which are easily confused with `Nothing`.
+
+The expected output is that of `elm make` and node.
 
 -}
 
@@ -24,6 +27,8 @@ import Html exposing (text)
 import Json.Decode as D
 
 
+{-| Returns `"N"` for `Nothing`, and `"J"` followed by the String for a `Just`.
+-}
 describe : Maybe String -> String
 describe m =
     case m of

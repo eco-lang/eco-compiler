@@ -1,24 +1,25 @@
 module TestLogic.Monomorphize.ClosureSpecKeyConsistency exposing (expectClosureSpecKeyConsistency, Violation)
 
 {-| A check that the function a specialization implements has the types its
-registry entry says it has. Under the substitution engine the registry's type
-for a SpecId is normally the node's own type, written back after the node is
-built, so the check mostly catches a node whose declared function type
-disagrees with its closure's parameter types and body type.
+registry entry says it has. The registry's type for a SpecId is normally the
+node's own type, written back after the node is built, so the check mostly
+catches a node whose declared function type disagrees with its closure's
+parameter types and body type.
 
 Monomorphization numbers each specialization with a SpecId, and the
 specialization registry's `reverseMapping` records, for each SpecId, a global
 and a MonoType. That MonoType is called the _key type_ here. Monomorphization
-keeps function types curried (`Compiler.Monomorphize.TypeSubst` owns that
-rule), so the key type of a two-argument function is a function of one argument
-returning a function of one argument, while the closure implementing it may
-take both parameters at once. The check therefore compares in flattened form: a
-function type is flattened by collecting the parameters of each nested
-`MFunction` in order, down to the first result that is not a function.
+gives a source function type one argument for each arrow, so the key type of a
+two-argument function is a function of one argument returning a function of one
+argument, while the closure implementing it may take both parameters at once.
+The check therefore compares in flattened form: a function type is flattened by
+collecting the parameters of each nested `MFunction` in order, down to the
+first result that is not a function.
 
 `expectClosureSpecKeyConsistency` monomorphizes a source module with
-`TestLogic.TestPipeline.runToMono`, the production pipeline, and checks every SpecId whose registry entry is present and
-whose node exists. Only two kinds of node are checked: a `MonoDefine` whose
+`TestLogic.TestPipeline.runToMono`, which uses `Compiler.Config.default`, so
+the solver engine, and checks every SpecId whose registry entry is present
+and whose node exists. Only two kinds of node are checked: a `MonoDefine` whose
 body is a `MonoClosure`, and a `MonoTailFunc`. For each:
 
   - the closure may not have more parameters than the flattened key type, so
@@ -38,10 +39,10 @@ the lambda-set annotation of function types, and comparing type variables by id
 alone, without their constraint.
 
 Among what is not checked: closures nested inside a body; a `MonoDefine` whose
-body is not a closure literal; the MonoType stored on the closure itself, as
-opposed to its parameters and body. The node's own type is
-not read directly, though under the substitution engine it is normally what the
-key type is.
+body is not a closure literal; the body of a port; the MonoType stored on the
+closure itself, as opposed to its parameters and body; and programs compiled
+with the substitution engine. The node's own type is not read directly, though
+it is normally what the key type is.
 
 @docs expectClosureSpecKeyConsistency, Violation
 
@@ -173,11 +174,10 @@ type `bodyType` against the key type `keyMonoType`, labelled with `ctx`.
 A closure with more parameters than the flattened key gives one violation and
 nothing else is compared; this includes a closure with parameters whose key
 type is not a function. Otherwise a key type that flattens to no parameters
-gives no violations. Otherwise each parameter is compared
-with the key parameter at its position, and the body type with the flattened
-key result when the closure takes every key parameter, or, when it takes fewer,
-with a function of the remaining key parameters returning that result, both
-sides flattened.
+gives no violations. Otherwise each parameter is compared with the key parameter
+at its position, and the body type with the flattened key result when the closure
+takes every key parameter, or, when it takes fewer, with a function of the
+remaining key parameters returning that result, both sides flattened.
 
 -}
 checkClosureParams : String -> Mono.MonoType -> List ( String, Mono.MonoType ) -> Mono.MonoType -> List Violation

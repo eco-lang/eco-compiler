@@ -1,8 +1,17 @@
 module ProcessRunEnvCwdTest exposing (main)
 
-{-| Environment variables (inherit, merge, replace) and the working directory
-of `run` (plans/eco-system-library.md Phase 5 step 5.4). The replaced
-environment's exact order is ProcessRunEnvReplaceOrderTest, which the JVM skips.
+{-| Checks the environment variables and the working directory that `ChildProcess.run` gives a
+child. A wrong one would go unnoticed until a child misbehaved.
+
+  - `merge`: a merged variable is seen, and the program's own `HOME` or `PATH` is still there.
+  - `override`: a merged variable replaces the program's own.
+  - `inherit`: a variable set for the other runs is not set here.
+  - `cwd` and `cwd-shell`: the child starts in the given directory, without and with the default
+    shell.
+
+A replaced environment is checked in ProcessRunEnvReplaceOrderTest, which the JVM skips because it
+checks the exact order.
+
 -}
 
 -- CHECK: merge: ok stdout=merged|home-set| stderr=

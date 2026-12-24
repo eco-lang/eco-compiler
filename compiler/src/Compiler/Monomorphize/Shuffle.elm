@@ -1,32 +1,28 @@
 module Compiler.Monomorphize.Shuffle exposing (shuffleGraph, permuteList, permutation)
 
-{-| The order-shuffle switch (`Config.TestConfig.shuffle`,
-plans/incremental-front-end-03-order-free-output.md, step B1). Test only.
+{-| The compiler's output must not depend on the order in which it happens to
+discover work, and this module shuffles that order so that a test can tell. The
+seed is a test setting, `shuffle` in `Compiler.Config.TestConfig`.
 
-SpecIds and closure numbers are handed out in discovery order, so an edit
-anywhere renumbers specs and closures that it did not touch. A pass that decides
-something by those numbers (the first instance in SpecId order, the smallest
-SpecId, a fold over the node array that stops early) then makes output depend
-on the rest of the program. `shuffleGraph` renumbers both with a permutation
-drawn from a seed, right after monomorphization, so that a build under two
-seeds differs exactly where such a decision reaches output.
+SpecIds and closure numbers are handed out in discovery order, so an edit in
+one place can renumber specializations and closures it did not touch. A pass
+that decides something by those numbers, such as taking the smallest SpecId or
+stopping early in a fold over the node array, can then make the output depend
+on unrelated parts of the program. `shuffleGraph` renumbers both kinds with
+permutations drawn from a seed. With the setting `names.stable` on, a program
+built under two seeds should give the same output, and a difference can point to
+such a decision. With it off, emitted names contain these numbers.
 
-Every place a `MonoGraph` holds a SpecId is renumbered: the node array and the
-registry's arrays (moved to the new indices), `MonoVarGlobal`, the
-`fastEvaluatorSpec` and `callbackStamp` of a call, `main`, `flagsDecoder`,
-`callEdges` (indices and contents), the two spec bit sets and
-`listCallbacks`. Every closure number (`AnonymousLambda`'s `Int`, below
-`nextLambdaIndex`) is renumbered in `ClosureInfo.lambdaId`, a call's
-`fastEvaluator` and a `CallbackLambda`. Lambda-set member ids are not touched.
+A SpecId occurs in many places of a `MonoGraph`, and most of this module is the
+renumbering of each: the node array and the registry's arrays, whose entries
+move to their new indices; the registry's `mapping`; `MonoVarGlobal`; a call's
+`fastEvaluatorSpec` and `callbackStamp`; `main` and `flagsDecoder`; `callEdges`,
+both indices and contents; the two spec bit sets; and `listCallbacks`. A closure
+number is the `Int` of an `AnonymousLambda`. It is renumbered in
+`ClosureInfo.lambdaId`, a call's `fastEvaluator` and a `CallbackLambda`.
+Lambda-set member ids keep their values.
 
-`permuteList` gives code generation's lambda queue an order drawn from the
-same seed.
-
-The solver's own orders (which work item comes next, and so the member ids,
-the `$ka` counter, the μ-tie and which spec of a converged class is kept) are
-perturbed inside the solver under the same seed when `test.shuffleSolver` is
-also set (`Compiler.Monomorphize.Solver.Monomorphize.monomorphizeShuffled`,
-step B4).
+`permuteList` puts any other list of work in an order drawn from a seed.
 
 @docs shuffleGraph, permuteList, permutation
 
@@ -39,10 +35,12 @@ import Data.BitSet as BitSet exposing (BitSet)
 import Dict exposing (Dict)
 
 
-{-| A permutation of `0 .. n-1` drawn from `seed`, as an array: index `i` holds
-the new number of `i`. Fisher-Yates over the Park-Miller generator, so every
-intermediate product stays below 2^53 and the same seed gives the same
-permutation on both back ends.
+{-| Returns a permutation of `0 .. n-1` drawn from `seed`, as an array: index `i`
+holds the new number of `i`.
+
+It is a Fisher-Yates shuffle over the Park-Miller generator, whose products stay
+below 2^53, so its steps are exact also where an `Int` is a double.
+
 -}
 permutation : Int -> Int -> Array Int
 permutation seed n =
@@ -78,8 +76,8 @@ permutation seed n =
     go (n - 1) start (Array.initialize n identity)
 
 
-{-| `xs` in an order drawn from `seed` and the list's length. The identity when
-`seed` is 0.
+{-| Returns `xs` in an order drawn from `seed` and the list's length, or `xs`
+unchanged when `seed` is 0.
 -}
 permuteList : Int -> List a -> List a
 permuteList seed xs =
@@ -97,9 +95,10 @@ permuteList seed xs =
             |> List.map Tuple.second
 
 
-{-| The graph with every SpecId and every closure number renumbered by
-permutations drawn from `seed` (see the module comment). The identity when
-`seed` is 0.
+{-| Returns the graph with its SpecIds and closure numbers renumbered by two
+permutations drawn from `seed`, in the places the module docstring lists, or the
+graph unchanged when `seed` is 0. A closure number outside `0` to
+`nextLambdaIndex - 1` is kept.
 -}
 shuffleGraph : Int -> Mono.MonoGraph -> Mono.MonoGraph
 shuffleGraph seed ((Mono.MonoGraph g) as graph) =
@@ -184,7 +183,7 @@ shuffleGraph seed ((Mono.MonoGraph g) as graph) =
                     _ ->
                         n
 
-            -- Moves each element of `arr` to its new index; `fill` for an index nothing moves to.
+            -- An index that nothing moves to holds `fill`. An empty array stays empty.
             moveArray : a -> (a -> a) -> Array a -> Array a
             moveArray fill f arr =
                 Array.foldl

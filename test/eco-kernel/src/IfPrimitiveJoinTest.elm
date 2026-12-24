@@ -1,10 +1,10 @@
 module IfPrimitiveJoinTest exposing (main)
 
-{-| An `if` at Int, Float or Char whose then branch is a type-variable result,
-reached through a polymorphic helper `myCrash : String -> a`
-(plans/primitive-boxing-elimination.md step 2b). The `if` declares the Elm
-type's primitive as its result type, as a `case` does, so the else branch,
-taken every time here, is never boxed.
+{-| An `if` at Int, Float or Char whose `then` branch calls a polymorphic crash helper,
+`myCrash : String -> a`. If the `if` took a boxed result type from that branch, the `else` branch,
+the one taken here, would box its value every time.
+
+The `BOXES` line allows no boxed Int, Float or Char, and the CHECK lines give the results.
 
 -}
 
@@ -17,11 +17,15 @@ import Eco.Crash
 import Html
 
 
+{-| Ends the program through `Eco.Crash.crash`, with a prefix before `msg`.
+-}
 myCrash : String -> a
 myCrash msg =
     Eco.Crash.crash ("myCrash: " ++ msg)
 
 
+{-| Returns `n`, or crashes when it is over 1000.
+-}
 pickI : Int -> Int
 pickI n =
     if n > 1000 then
@@ -31,6 +35,8 @@ pickI n =
         n
 
 
+{-| Returns `x`, or crashes when it is over 1000.
+-}
 pickF : Float -> Float
 pickF x =
     if x > 1000 then
@@ -40,6 +46,8 @@ pickF x =
         x
 
 
+{-| Returns `c`, or crashes when it is `'#'`.
+-}
 pickC : Char -> Char
 pickC c =
     if c == '#' then

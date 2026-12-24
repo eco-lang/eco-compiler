@@ -1,22 +1,24 @@
 port module PortBytesLentTest exposing (main)
 
-{-| Bytes a host lends (plans/native-port-values.md step 9, HEAP_097): a large
-lent buffer is never copied into the heap; the program's Bytes value reads the
-host's memory, and the host's release comes once the program no longer holds it.
+{-| A host can lend a large buffer to the program instead of having it copied into the heap. The
+program's value then reads the host's memory, so releasing the buffer while the value is still
+reachable would leave the program reading freed memory, and never releasing it would leak. This
+program checks when the host's release function runs.
 
-The host is test/support/DirectHarness.hpp (`lendOut`): ops 0, 1 and 2 lend a
-64 KiB buffer to `lendIn` through `eco_port_send_buffer`, a direct builder's
-`eco_put_bytes_lent` and a snapshot builder's, sent as an owned value. Op 3 is a
-collection: its answer on `lendCount` is a direct build, and every direct-builder
-call collects (a minor and a major, `ECO_TEST_DIRECT_COLLECT=1`). Op 4 answers
-with the number of buffers released so far; each release checks its buffer is
-intact.
+The host is `lendOut` in test/support/DirectHarness.hpp. Ops 0, 1 and 2 each lend a 64 KiB buffer
+to `lendIn`, by three routes: `eco_port_send_buffer`, a direct builder's `eco_put_bytes_lent`, and
+a snapshot builder's `eco_put_bytes_lent` sent as an owned value. Op 3 answers on `lendCount` with
+a direct build, and `ECO_TEST_DIRECT_COLLECT=1` makes that build run minor and major collections.
+Op 4 answers with the number of buffers released so far. Op 5 lends a String of 20000 UTF-16 units
+to `lendText`.
 
-The program keeps all three values in its model across a collection (none is
-released), drops two and collects (two are), then drops the last (all three are).
-Last, op 5 lends a String of 20000 units to `lendText` (a direct builder's
-`eco_put_string_utf16_lent`), which compiled code and the String kernels read in
-place; dropped and collected, it is released too.
+The program keeps all three `Bytes` across a collection, and none may be released. It drops two
+and collects, and two must be released; it drops the last, and all three must be. The String must
+then read correctly through several `String` functions and be released once dropped. The contents
+of each `Bytes` are checked by width, first byte and sum.
+
+On release the host also checks that the buffer still holds what it lent, but a change is only
+printed to stderr, and no CHECK line looks for it.
 
 -}
 
@@ -37,26 +39,42 @@ import Dict exposing (Dict)
 import Platform
 
 
+{-| Asks the host to do the operation with this number; the module docstring lists them.
+-}
 port lendOut : Int -> Cmd msg
 
 
+{-| Receives the buffers lent by ops 0, 1 and 2.
+-}
 port lendIn : (Bytes -> msg) -> Sub msg
 
 
+{-| Receives the answers of ops 3 and 4: zero for op 3, the number of releases for op 4.
+-}
 port lendCount : (Int -> msg) -> Sub msg
 
 
+{-| Receives the String lent by op 5.
+-}
 port lendText : (String -> msg) -> Sub msg
 
 
+{-| An arrival on `lendIn`, `lendCount` or `lendText`.
+-}
 type Msg
     = Lent Bytes
     | Count Int
     | LentText String
 
 
-{-| Which collect-then-report round is running: 0 with all three kept, 1 with
-the second kept, 2 with none, 3 after the String.
+{-| Where the test is, from waiting for the three buffers to the end.
+
+`Collecting` waits for the answer of op 3 and `Reporting` for the answer of op 4. Both carry the
+round: 0 with all three buffers kept, 1 with only the second kept, 2 with none, 3 after the
+String.
+
+`Texting` waits for the lent String, and `Settling` for one extra collection after it.
+
 -}
 type Stage
     = Lending
@@ -67,11 +85,15 @@ type Stage
     | Done
 
 
+{-| The lent `Bytes` the program still holds, keyed by the op that lent them, and where the test
+is.
+-}
 type alias Model =
     { kept : Dict Int Bytes, stage : Stage }
 
 
-{-| The first byte (the op that lent it) and the sum of all bytes.
+{-| Returns the first byte, which is the number of the op that lent the buffer, and the sum of all
+bytes.
 -}
 summary : Bytes -> ( Int, Int )
 summary bytes =
@@ -99,6 +121,8 @@ summary bytes =
         |> Maybe.withDefault ( -1, -1 )
 
 
+{-| Returns the op, the width and the `summary` of each kept value.
+-}
 describe : Dict Int Bytes -> List ( Int, Int, ( Int, Int ) )
 describe kept =
     Dict.toList kept
@@ -106,6 +130,8 @@ describe kept =
             (\( op, b ) -> ( op, Bytes.width b, summary b ))
 
 
+{-| Moves the test to its next stage, logging a result where the stage has one.
+-}
 update : Msg -> Model -> ( Model, Cmd Msg )
 update msg model =
     case ( msg, model.stage ) of
@@ -165,8 +191,8 @@ update msg model =
                           )
                         )
             in
-            -- The message that carried the String is a root while it is dispatched, so the collection runs one
-            -- round later, once the String is out of reach.
+            -- The message that carried the String is a root while it is dispatched, so a second
+            -- collection runs one round later, once the String is out of reach.
             ( { model | stage = Settling }, lendOut 3 )
 
         ( Count _, Settling ) ->

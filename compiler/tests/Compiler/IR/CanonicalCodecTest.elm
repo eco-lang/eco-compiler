@@ -1,15 +1,13 @@
 module Compiler.IR.CanonicalCodecTest exposing (suite)
 
-{-| Reproduces the bug reported against src/Compiler/AST/Canonical.elm ~1143 /
-~1346 (recomment-bugs.txt): `exprEncoder` writes the field keys of `Update`
-(tag 23) and `Record` (tag 24) as bare names (`A.toValue >> BE.string`), but
-`exprDecoder` reads them as located names (`A.locatedDecoder BD.string`,
-region first). So a `FieldUpdate` whose value is a record literal, encoded with
-the public `Can.fieldUpdateEncoder` (used by the type-error codec in
-Compiler.Type.Error for RecordUpdateKeys), does not round-trip.
+{-| The field keys of a record literal are located names, so the codec of canonical expressions has
+to write the region of a key as well as its name. If the encoder wrote bare names while the decoder
+read located ones, an encoded type error that holds such an expression would not decode to the same
+value.
 
-Fixed 2026-10-28 (plans/review-bug-triage-fixes.md, Part 5); the tests pin
-the fix.
+The test encodes a `FieldUpdate` whose value is the record literal `{ x = 1, y = 2 }`, decodes it,
+and expects an equal value. All its regions are `A.zero`. Among what is not tested: an `Update`
+expression, whose keys are located names too.
 
 -}
 
@@ -22,11 +20,15 @@ import Expect
 import Test exposing (Test)
 
 
+{-| Builds the literal `n`, with `n` as its expression id too.
+-}
 intE : Int -> Can.Expr
 intE n =
     A.At A.zero { id = n, node = Can.Int n Nothing }
 
 
+{-| The expression `{ x = 1, y = 2 }`.
+-}
 recordLiteral : Can.Expr
 recordLiteral =
     A.At A.zero
@@ -39,12 +41,16 @@ recordLiteral =
         }
 
 
+{-| Encodes a field update and decodes the bytes.
+-}
 roundTrip : Can.FieldUpdate -> Maybe Can.FieldUpdate
 roundTrip fu =
     Bytes.Decode.decode Can.fieldUpdateDecoder
         (Bytes.Encode.encode (Can.fieldUpdateEncoder fu))
 
 
+{-| The round trip of a field update that holds a record literal.
+-}
 suite : Test
 suite =
     Test.describe "Regression: Canonical Record/Update field-key codec"

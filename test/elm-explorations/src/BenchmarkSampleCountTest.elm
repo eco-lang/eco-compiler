@@ -1,8 +1,10 @@
 module BenchmarkSampleCountTest exposing (main)
 
-{-| `Benchmark.LowLevel.sample n op` applies `op` exactly n times, and none for n = 0
-(plans/eco-0.3.0-elm-explorations-06-benchmark-kernel.md, test 1). The measured function logs
-"tick"; the CHECK-NEXT chain pins three ticks between the markers and none after `done-3`.
+{-| `Benchmark.LowLevel.sample n op` applies `op` exactly `n` times, and not at all for `n` = 0. A
+wrong count would only make the reported timings wrong.
+
+The measured function logs `tick`. The `CHECK-NEXT` lines require three ticks between `start-3`
+and `done-3`, and none between `done-3` and `done-0`.
 
 -}
 
@@ -17,15 +19,21 @@ import Benchmark.LowLevel as LowLevel
 import Task
 
 
+{-| The end of `run`, whether it succeeded or failed.
+-}
 type Msg
     = Done
 
 
+{-| An operation that logs `tick` each time it is applied.
+-}
 op : LowLevel.Operation
 op =
     LowLevel.operation (\_ -> Debug.log "tick" ())
 
 
+{-| Samples `op` 3 times and then 0 times, logging a marker before and after.
+-}
 run : Task.Task LowLevel.Error ()
 run =
     Task.succeed ()

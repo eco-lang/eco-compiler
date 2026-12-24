@@ -1,15 +1,18 @@
 module Codec.Utf8 exposing (encode, decode, decodeLossy)
 
-{-| Converts between `String` and UTF-8 `Bytes`, for the files and HTTP bodies
-the compiler reads and writes as text.
+{-| Bytes read as text may not be valid UTF-8, and `Bytes.Decode.string` then
+fails or misreads them. This module converts between `String` and UTF-8 `Bytes`,
+and decoding always gives a text.
 
-`decode` reads bytes that are not valid UTF-8 the way Node's
-`Buffer.toString('utf8')` and the WHATWG decoder read them: each maximal
-invalid subsequence becomes U+FFFD, and decoding goes on. Valid input, the
-usual case, is decoded by `Bytes.Decode.string`, which on eco's native backend
-gives an all-ASCII text as a view of the bytes, without copying them. On the
-JavaScript backends `Bytes.Decode.string` does not check its input, so there
-invalid input decodes as that function reads it.
+`decodeLossy` puts U+FFFD, the replacement character, in place of each _maximal
+invalid subsequence_ and goes on after it. Such a subsequence is either the
+start of a character's encoding, as far as it goes before a byte that cannot
+continue it or the end of the input, or a single byte that cannot start one.
+
+`decode` tries `Bytes.Decode.string` first and uses `decodeLossy` only when that
+fails. The native and JVM kernels fail on all invalid UTF-8. The JavaScript
+kernel does not check its input and fails only when it would read past the end of
+the bytes, so there most invalid input is misread without a U+FFFD.
 
 @docs encode, decode, decodeLossy
 
@@ -20,15 +23,19 @@ import Bytes.Decode as Decode exposing (Step(..))
 import Bytes.Encode as Encode
 
 
-{-| The UTF-8 encoding of the text.
+{-| Returns the UTF-8 encoding of the text.
 -}
 encode : String -> Bytes
 encode text =
     Encode.encode (Encode.string text)
 
 
-{-| The text the UTF-8 bytes spell, with U+FFFD for each maximal invalid
-subsequence.
+{-| Returns the text that UTF-8 bytes encode.
+
+In native and JVM programs invalid input is decoded as `decodeLossy` does. In
+JavaScript that is so only when `Bytes.Decode.string` would read past the end of
+the bytes. Other invalid input gives whatever that decoder makes of it.
+
 -}
 decode : Bytes -> String
 decode bytes =
@@ -44,7 +51,7 @@ decode bytes =
 -- ====== LOSSY DECODING ======
 
 
-{-| The bytes, in order.
+{-| Returns the bytes as numbers from 0 to 255, in order.
 -}
 toList : Bytes -> List Int
 toList bytes =
@@ -61,17 +68,16 @@ toList bytes =
         |> Maybe.withDefault []
 
 
-{-| Decodes the bytes, replacing each maximal invalid subsequence with U+FFFD
-(Unicode §3.9, "U+FFFD Substitution of Maximal Subparts"), whatever the backend.
-`decode` uses it for input `Bytes.Decode.string` refuses; it is exposed so that
-it can be tested on the JavaScript backend, where that never happens.
+{-| Returns the text that UTF-8 bytes encode, with one U+FFFD in place of each
+maximal invalid subsequence, on every backend.
 -}
 decodeLossy : Bytes -> String
 decodeLossy bytes =
     decodeHelp (toList bytes) []
 
 
-{-| Decodes `input` onto the characters decoded so far, `acc`, most recent first.
+{-| Returns the characters decoded so far, `acc`, which holds the most recent
+first, followed by the text decoded from `input`.
 -}
 decodeHelp : List Int -> List Char -> String
 decodeHelp input acc =
@@ -92,10 +98,13 @@ decodeHelp input acc =
                         decodeHelp rest (replacement :: acc)
 
 
-{-| Reads the `count` continuation bytes of a sequence whose code point so far
-is `cp`. The first must be within `lo`..`hi` and the others within 0x80..0xBF.
-At the first byte that does not fit, U+FFFD stands for the bytes read so far,
-and decoding resumes at that byte.
+{-| Reads the `count` continuation bytes still missing from a sequence whose code
+point so far is `cp`, then decodes the rest of `input` as `decodeHelp` does.
+
+The first of them must be within `lo`..`hi` and the others within 0x80..0xBF. At
+a byte that does not fit, or at the end of the input, one U+FFFD stands for the
+bytes of the sequence read so far, and decoding resumes at that byte.
+
 -}
 continue : Int -> Int -> Int -> Int -> List Int -> List Char -> String
 continue count lo hi cp input acc =
@@ -115,9 +124,13 @@ continue count lo hi cp input acc =
                 decodeHelp [] (replacement :: acc)
 
 
-{-| For a lead byte, the number of continuation bytes, and the range the first of
-them must lie in (which rules out overlong forms, surrogates and code points
-above U+10FFFF); `Nothing` for a byte that cannot start a sequence.
+{-| Returns, for the first byte of a sequence of two or more, the number of
+continuation bytes and the lowest and highest value the first of them may have.
+The result is `Nothing` for a byte that cannot start such a sequence.
+
+Together these rule out overlong forms, surrogates and code points above
+U+10FFFF.
+
 -}
 sequenceShape : Int -> Maybe ( Int, Int, Int )
 sequenceShape b =
@@ -146,8 +159,8 @@ sequenceShape b =
         Nothing
 
 
-{-| The code-point bits a lead byte carries, for a sequence with `count`
-continuation bytes.
+{-| Returns the code-point bits that the lead byte `b` carries in a sequence with
+`count` continuation bytes, where `count` is 1 to 3.
 -}
 lead : Int -> Int -> Int
 lead b count =
@@ -162,7 +175,7 @@ lead b count =
             b - 0xF0
 
 
-{-| U+FFFD REPLACEMENT CHARACTER.
+{-| U+FFFD, the character that stands for bytes that cannot be decoded.
 -}
 replacement : Char
 replacement =

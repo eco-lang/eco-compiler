@@ -1,21 +1,34 @@
 module Compiler.MonoOpt.TaggedUnionsTest exposing (suite)
 
-{-| Tests for `Compiler.MonoOpt.TaggedUnions` (plans/constructor-representation-followups.md
-F1.0), the tagged-word decision the constructor census reports.
+{-| Tests of `Compiler.MonoOpt.TaggedUnions`, which chooses the custom types whose
+constructor is held in spare bits of the value's word. A one-field constructor is
+_bare_, needing no heap object, when its field's words leave those bits free. Were a
+constructor whose field uses them called bare, two different values could get the same
+word.
 
-With no kernel-visible types and no meets, the tests establish:
+The tests read the choice as the labels `censusLabels` gives the constructors. The
+fixture is a table of constructor shapes, with no kernel-visible types and no meets.
+In it `Rec` is the record `{ n : Int }`.
 
   - `type T = A String | B Int | C | D Int Int`: `A` is `bare`, `B`
-    `alloc-unboxed`, `C` `nullary`, `D` `alloc-fields`;
-  - `type U = U1 Color | U2 Rec` with `Color` an enum-like type with a nullary
-    constructor: `U1` is `alloc-constant-type`, `U2` `bare`;
-  - `type V = V1 T | V2 Rec`: `V1` holds a tagged type, `alloc-nested`;
-  - `type W = W1 Int | W2 Int` has no bare constructor and is dropped
-    (`excluded-no-bare`); so is `type Tree = Leaf | Node Tree`, whose only field
-    is itself;
-  - a type that is the payload of a nullable type is `excluded-nullable-payload`;
-  - a kernel-owned type (`Dict`) is `excluded-kernel-owned`;
-  - `CtorCensus` writes the label in its `tagged` column.
+    `alloc-unboxed`, `C` `nullary` and `D` `alloc-fields`.
+  - `type U = U1 Color | U2 Rec`, where `Color` has a constructor without fields:
+    `U1` is `alloc-constant-type` and `U2` `bare`.
+  - `type V = V1 T | V2 Rec`: `V1` holds a tagged type, so it is `alloc-nested`,
+    and `V2` is `bare`.
+  - `type W = W1 Int | W2 Int` has no bare constructor, and is
+    `excluded-no-bare`. So is `type Tree = Leaf | Node Tree`, whose only field is of
+    the type itself.
+  - `type P = P1 String | P2 Rec` is the payload of the nullable type
+    `type Opt = None | Some P`, and is `excluded-nullable-payload`.
+  - The first constructor of `Dict`, a kernel-owned type, is
+    `excluded-kernel-owned`.
+  - The table `CtorCensus.render` writes has one row for the constructor `A`, and
+    its last column, `tagged`, holds `bare`.
+
+Among what is not tested: types excluded because of a meet, because kernel code sees
+into them, or because they have too many constructors; `Maybe`; and `taggedForms`,
+which gives the choice to code generation.
 
 -}
 
@@ -29,31 +42,43 @@ import Expect
 import Test exposing (Test, describe, test)
 
 
+{-| The module `Main` of an application, home of the fixture's own types.
+-}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "author", "project" ) "Main"
 
 
+{-| Returns the custom type `name` of `home`, without type arguments.
+-}
 custom : String -> Mono.MonoType
 custom name =
     Mono.mCustom home name []
 
 
+{-| The record type `{ n : Int }`, a field type that allows a bare constructor.
+-}
 rec : Mono.MonoType
 rec =
     Mono.mRecord (Dict.fromList [ ( "n", Mono.MInt ) ])
 
 
+{-| Returns the shape of a constructor from its name, tag and field types.
+-}
 ctor : String -> Int -> List Mono.MonoType -> Mono.CtorShape
 ctor name tag fields =
     { name = name, tag = tag, fieldTypes = fields }
 
 
+{-| The type `Dict Int Int` of elm/core, which is kernel-owned.
+-}
 dict : Mono.MonoType
 dict =
     Mono.mCustom ModuleName.dict "Dict" [ Mono.MInt, Mono.MInt ]
 
 
+{-| The constructors of the fixture's types. Those given for `Dict` have simplified fields.
+-}
 shapes : Mono.LayoutMap (List Mono.CtorShape)
 shapes =
     [ ( custom "T", [ ctor "A" 0 [ Mono.MString ], ctor "B" 1 [ Mono.MInt ], ctor "C" 2 [], ctor "D" 3 [ Mono.MInt, Mono.MInt ] ] )
@@ -69,21 +94,29 @@ shapes =
         |> List.foldl (\( k, s ) acc -> Mono.layoutMapInsert k s acc) Mono.layoutMapEmpty
 
 
+{-| The nullable types of the fixture: `Opt`, whose `None` is a null word.
+-}
 nullable : Mono.LayoutMap Mono.NullableInfo
 nullable =
     Mono.layoutMapInsert (custom "Opt") { nullCtor = "None", valueCtor = "Some", nullWord = { nullCons = True, index = 0 } } Mono.layoutMapEmpty
 
 
+{-| The census labels of the types in `shapes`, from the choice made on them.
+-}
 labels : Mono.LayoutMap (List ( String, String ))
 labels =
     TaggedUnions.censusLabels shapes (TaggedUnions.choose KernelVisible.empty [] nullable shapes)
 
 
+{-| Returns the constructors of the fixture type `name` with their labels.
+-}
 labelsOf : String -> Maybe (List ( String, String ))
 labelsOf name =
     Mono.layoutMapGet (custom name) labels
 
 
+{-| The tests that the module docstring lists.
+-}
 suite : Test
 suite =
     describe "Compiler.MonoOpt.TaggedUnions"

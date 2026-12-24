@@ -1,16 +1,20 @@
 module Compiler.Canonicalize.LimitErrorsTest exposing (suite)
 
-{-| Pins the numbers that the size limits of canonicalization are written
-against: `Compiler.IR.Runtime.HeapLimits.maxCtorFields` is 2040 and
-`maxRecordFields` is 2047 (HEAP_019).
+{-| Pins three size limits of `Compiler.IR.Runtime.HeapLimits`: the most fields a
+constructor may have, the most fields a record may have, and the largest
+constructor index.
 
-The programs this module once held moved to the catalogues: those one over a
-limit are cases of `SourceIR.LimitFailsCases`, whose `TOO MANY …` reports
-`TestLogic.Reporting.ExpectedRejectionTest` checks, and those exactly at a
-limit are `SourceIR.LimitBoundaryCases`. The size-limit oracle
-(`TestLogic.Canonicalize.SizeLimitsTest`) runs on both, reading the sizes from
-each program and the limits from `HeapLimits`, so it would follow a change of
-the limits; this test is what fails when they change.
+The runtime defines the same limits in C++, and nothing in the compiler checks
+that the two agree, so a limit must not change here by accident.
+`TestLogic.Canonicalize.SizeLimitsTest`, which checks that canonicalization
+enforces size limits, reads them from `HeapLimits` and so would follow a change
+of them.
+
+The largest constructor index is one below the runtime's `CTOR_RESERVED_MIN`,
+the first of the constructor tags that the runtime keeps for itself.
+
+Among what is not tested: `maxStageArity`, `maxNullaryCtorIndex`, and the
+runtime's own values.
 
 -}
 
@@ -19,7 +23,7 @@ import Expect
 import Test exposing (Test)
 
 
-{-| The whole suite.
+{-| The tests of the pinned numbers.
 -}
 suite : Test
 suite =

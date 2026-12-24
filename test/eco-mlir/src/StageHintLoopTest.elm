@@ -1,20 +1,18 @@
 module StageHintLoopTest exposing (main)
 
-{-| A loop that applies a callback to its state and then applies the result to
-the input, the shape of `Parser.Advanced.loopHelp`. The callback is `stepA` or
-`stepB`, chosen per round, so the callback's lambda set has two members, each
-taking one argument, and the call cannot be stamped. Expected output from elm
-make + node.
+{-| A loop applies a callback to its state and then applies the result to the input, the shape of
+`loopHelp` in elm/parser's `Parser.Advanced`. The callback is `stepA` or `stepB`, chosen per round,
+so the call cannot be compiled for one known function. The CHECK lines give the result of each round
+and their total.
 
 ## eco
 
-Pins CGEN_094 (plans/staging-from-lambda-sets.md, P2). `P` wraps a function and
-is erased, so `callback s` and `f input` are two generic applies in a row, and
-EcoPAPSimplify used to fuse them into one generic apply of two arguments on a
-one-argument closure: an over-application, which cannot take the guarded
-`sat[N]` fast edge. The callback's set says its members take one argument, so
-the front end writes `_stage_hint = 1` on the first apply, and EcoPAPSimplify
-does not fuse past it (test/codegen/pap_extend_stage_hint_fusion.mlir).
+`P` only wraps a function and is erased, so `callback s` and `f input` are two generic applies in a
+row. Fused into one apply of two arguments they would over-apply a closure that takes one, which the
+guarded fast path for a saturated call cannot take. Both possible callbacks take one argument, so
+the front end can write `_stage_hint = 1` on the first apply, and the pass EcoPAPSimplify does not
+fuse past a hint. The CHECK-MLIR line checks that the front end writes such a hint. What the pass
+does with it is tested by `test/codegen/pap_extend_stage_hint_fusion.mlir`.
 
 -}
 
@@ -29,15 +27,21 @@ does not fuse past it (test/codegen/pap_extend_stage_hint_fusion.mlir).
 import Html exposing (text)
 
 
+{-| A wrapped function, standing for a parser. `callback s` returns one.
+-}
 type P
     = P (Int -> Step)
 
 
+{-| What one application to the input gives: a new state to go on with, or the final result.
+-}
 type Step
     = Loop Int
     | Done Int
 
 
+{-| The callback of the even rounds. `k` is computed before the inner function is made.
+-}
 stepA : Int -> P
 stepA s =
     let
@@ -54,6 +58,8 @@ stepA s =
         )
 
 
+{-| The callback of the odd rounds. `k` is computed before the inner function is made.
+-}
 stepB : Int -> P
 stepB s =
     let
@@ -70,6 +76,8 @@ stepB s =
         )
 
 
+{-| Applies `callback` to the state and the result to `input`, counting `input` down, until `Done`.
+-}
 loop : (Int -> P) -> Int -> Int -> Int
 loop callback s input =
     case callback s of
@@ -82,6 +90,8 @@ loop callback s input =
                     r
 
 
+{-| Runs rounds `i` to 3, logging each result, and returns `acc` plus their sum.
+-}
 rounds : Int -> Int -> Int
 rounds i acc =
     if i > 3 then

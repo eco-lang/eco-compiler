@@ -5,46 +5,53 @@ module Compiler.MonoOpt.CafHoist exposing
 
 {-| A function body that evaluates the same closed expression on every call
 does the same work every time, and this pass moves such an expression out so
-that it is evaluated once.
+that it can be evaluated once.
 
 A _closed_ subexpression is one that mentions no local variable bound outside
 itself, so its value does not depend on where it sits. A _CAF_ (constant
-applicative form) is a nullary top-level `MonoDefine`, a value with no
-arguments, which the back end evaluates once and keeps. To _hoist_ a closed
-subexpression is to mint a new CAF whose body is that subexpression, verbatim,
-and to replace the subexpression where it stood with a `MonoVarGlobal`
-referring to the new spec. Everything attached to the moved nodes, such as a
-call's `CallInfo`, moves with them unchanged.
+applicative form) is a top-level value with no arguments. While
+`cafMemo.enabled` is on, the back end can keep the value of one after its
+first evaluation. To _hoist_ a closed subexpression is to mint a new CAF, a
+`MonoDefine` spec whose body is that subexpression, verbatim, and to replace the
+subexpression where it stood with a `MonoVarGlobal` referring to the new spec.
+Everything attached to the moved nodes, such as a call's `CallInfo`, moves with
+them unchanged.
 
-`run` is the pass. It looks inside the bodies of top-level closures, their
-capture expressions, and the bodies of top-level tail functions; the bodies of
-other nodes are left alone. Each body is handled in two walks.
+The pass has two modes. Full hoisting takes computations as well as data.
+_Data-only_ mode takes only constant data, and is described below. The setting
+`cafMemo.hoist.enabled` selects the first and `cafMemo.hoist.constData`, while
+the other is off, the second. `Compiler.Config.default` selects data-only mode.
+
+`run` is the pass. It looks inside the body and the capture expressions of each
+`MonoDefine` that is a closure, and inside the body of each `MonoTailFunc`; other
+nodes are left alone. Each of these expressions is handled in two walks.
 
 The first walk, bottom-up, finds the body's _eligible-maximal candidates_. A
-node is a candidate when it is closed, is one of the kinds worth moving (a
-call, `let`, `if`, `case`, destructuring, record creation or update, tuple, or
-non-empty list), has at least `minNodes` nodes, and passes the exclusions
-below. A candidate is taken whole and nothing inside it is taken as well. A
-closed node that fails a test is not taken, but the candidates found inside it
-still are.
+node is a candidate when the walk finds it closed, it is one of the kinds worth
+moving (a call, `let`, `if`, `case`, destructuring, record creation or update,
+tuple, or non-empty list), it has at least `minNodes` nodes, and it passes the
+exclusions below. A candidate is taken whole and nothing inside it is taken as
+well. When a node fails a test, the candidates found inside it can still be taken.
+
+The walk does not recognise every closed node. A `case`, for one, carries a
+label beside the variable it matches, and the walk takes the label for a
+variable that is mentioned.
 
 The exclusions are these. A result of scalar type (`Int`, `Float`, `Char`, or
 a `number` variable) is not hoisted. Neither is a result of function type,
 because a call's `CallInfo` describes the shape of its callee expression, and
 replacing that expression with a global would leave the `CallInfo` describing
-a shape that is no longer there. A subtree that transitively reaches a kernel
-whose home is `Debug` is not hoisted: moving a `Debug` call would change how
-many times, and when, it logs (OPT\_DEBUG\_ORDER\_001). The subtree reaches one
-when it references a `Debug` kernel directly, or references a global spec that
-is not in `CsePurity.analyze`'s `safeSpecs`, the specs from which no `Debug`
-kernel is reachable through the global specs they mention. That oracle is
-computed once, on the graph `run` is given; a spec id outside it, such as a
-`MonoExtern`, counts as reaching `Debug`. A result whose type contains a type from the
-`elm/bytes` package, other than inside a function type, is not hoisted either,
-and nor is a call whose callee is a `Bytes` kernel.
+a shape that is no longer there. A subtree found to use a `Debug` kernel is not
+hoisted, because moving a call of one would change how many times, and when, it
+logs. That is judged by the names in the subtree: it is refused when it
+references a kernel whose home is `Debug`, or a global spec that is not in the
+`safeSpecs` of `CsePurity.analyze`, whose docstring says what that set misses.
+The set is computed once, on the graph `run` is given. Neither a result for whose
+type `typeTouchesBytes` answers `True`, such as an `elm/bytes` encoder, nor a call
+whose callee is a `Bytes` kernel is hoisted.
 
-The second walk, top-down, replaces every subtree equal under `==` to one of
-the body's candidates and does not look inside a subtree it has replaced, nor
+The second walk, top-down, replaces the subtrees it finds equal under `==` to one
+of the body's candidates and does not look inside a subtree it has replaced, nor
 where the first walk takes nothing (see data-only mode below). `==` compares
 source positions too, but no choice may rest on them: a node read from the state
 file has none (`Compiler.Monomorphize.Solver.SpecState`), so two equal
@@ -60,28 +67,27 @@ identifying it. `zeroRegions` and `kindTagOf`, which build the key for this
 sharing, are exposed for the other passes that compare expressions the same
 way.
 
-In _data-only_ mode (`dataOnly`, which `cafMemo.hoist.constData` turns on
-while full hoisting is off) a candidate must also be constant data: a non-empty
-list, a tuple, a record or a constructor application, built only from
-literals, unit, constructors and further such data, that contains at least one
-list, tuple or record. It never moves a call, a `let`, an `if`, a `case`, a
-closure or a reference to another global, so it moves no computation, only the
-allocation of the same data on every call. A constructor applied to literals
-alone is not taken: under the representation passes it may be a tagged word
-that allocates nothing, and the reference would then cost more than it saves
-(plans/caf-hoist-closed-expressions.md, Run V). Nothing inside the arguments
-of a call of an `elm/bytes` function is taken either: bytes fusion
-(`Compiler.GenerateMlir.BytesFusion.Reify`) reads those arguments as written,
-such as the literal initial state of `Bytes.Decode.loop`, and would not fuse a
-loop whose state had become a reference.
+In data-only mode (`dataOnly`) a candidate must also be constant data: a
+non-empty list, a tuple, a record or a constructor application, built only from
+literals, unit, constructors and lists, tuples and records of those, that
+contains at least one non-empty list, tuple or record. The only calls it moves
+are applications of constructors, so it moves no computation, only the building
+of the same data on every call. A constructor applied to literals alone is not
+taken: its value may be a tagged word that allocates nothing, and a reference to
+a CAF would then save nothing. Nothing inside the arguments of a call of an
+`elm/bytes` function is taken either, because bytes fusion
+(`Compiler.GenerateMlir.BytesFusion.Reify`) recognises some of those arguments
+by their form, such as the literal initial state of `Bytes.Decode.loop`.
 
 Once `maxHoists` specs have been minted, a candidate that would need a new
 spec is left where it is and counted in `skippedBudget`; which candidates those
 are depends on SpecId order, so the pipeline treats any such count as an error
 (`Compiler.Pipeline.Steps.hoist`). Minted specs are appended after the existing
 nodes, registered as `hoist_0`, `hoist_1`, ... in the module `CafHoist` of the
-package `eco/hoisted`, in the order they were minted; their emitted symbols do
-not depend on that order (`hoistSymbols`).
+package `eco/hoisted`, in the order they were minted. When the registry has
+stable symbols, a minted spec's symbol is not made from that number but from a
+hash of its body, which in data-only mode it always is, or from the stable symbol
+of a spec that refers to it, if that has one.
 
 @docs run, Stats, emptyStats, renderStats
 @docs zeroRegions, kindTagOf, typeTouchesBytes
@@ -173,10 +179,10 @@ renderStats s =
 
 {-| What the first walk has learned about one subtree.
 
-`free` holds the local names the subtree uses without binding them; the
-subtree is closed when it is empty. `size` is the number of nodes in the
-subtree. `hasDebug` is set when it references a `Debug` kernel, or a global
-spec outside `Ctx.debugFree`.
+`free` holds the local names that `collectChildren` counts as free in the
+subtree, which is taken to be closed when there are none. `size` is the number of
+expression nodes in the subtree. `hasDebug` is set when it references a `Debug`
+kernel, or a global spec outside `Ctx.debugFree`.
 
 -}
 type alias Info =
@@ -223,8 +229,9 @@ type alias Candidate =
 bodies and types of the specs minted so far, the most recent first. `dedupe`
 finds the spec already minted for a closure-free candidate: it is keyed by
 `kindTagOf` and then by type, and holds each region-zeroed body with its
-SpecId. `debugFree` is `CsePurity.analyze`'s `safeSpecs` for the input graph,
-the specs from which no `Debug` kernel is reachable.
+SpecId. `debugFree` is `CsePurity.analyze`'s `safeSpecs` for the input graph.
+`ctorSpecs` holds the constructor specs and `bytesSpecs` the specs of `elm/bytes`
+globals; both are filled in data-only mode and empty otherwise.
 
 -}
 type alias Ctx =
@@ -249,9 +256,9 @@ CAF specs, as the module documentation describes, and counts of what was done.
 
 The graph's registry must have `nextId` equal to the number of nodes and a
 `reverseMapping` of the same length, because new specs are numbered from
-`nextId` and appended to both; otherwise this crashes. The new specs get
-entries in `nodes` and `reverseMapping` only: the forward `mapping`,
-`countByGlobal` and `callEdges` are not extended.
+`nextId` and appended to both; otherwise this crashes. The registry's `symbols`
+are extended too unless they are empty. The forward `mapping`, `countByGlobal`
+and `callEdges` are not extended.
 
 -}
 run : { minNodes : Int, maxHoists : Int, dataOnly : Bool } -> Mono.MonoGraph -> ( Mono.MonoGraph, Stats )
@@ -367,29 +374,26 @@ runAligned cfg (Mono.MonoGraph g) =
     )
 
 
-{-| Returns the registry's symbols with a stable symbol (NAME\_001) for each
-hoisted spec, `firstHoist` up to `endHoist`, given `nodes`, the graph's nodes
-after hoisting and before the hoisted nodes are appended, and `minted`, the
-hoisted bodies with their types in SpecId order.
+{-| Returns the registry's symbols with those of the hoisted specs added. The
+hoisted specs are those from `firstHoist` up to but not including `endHoist`.
+`nodes` are the graph's nodes after hoisting, without the hoisted ones, and
+`minted` the hoisted bodies with their types in SpecId order.
 
-A hoisted body that is constant data (`dataContentKey`, every hoist in
-data-only mode) is named by its content: `CafHoist_hoist_$_<H>`, `H` the
-`StableHash` of the body and its type rendered with spec symbols instead of
-SpecIds (plans/incremental-front-end-03-order-free-output.md B5). A new sharer,
-or another hoist in the same body, then renames nothing. Two hoists with equal
-renders, which only lambda sets in the type of an empty list can tell apart, get
-`_<k>` appended in the order of their owner names below; two different renders
-under one hash are a hash clash, and crash.
+A hoisted body that has a content key (`dataContentKey`), as every one minted in
+data-only mode has, is named by its content: `CafHoist_hoist_$_<H>`, where `H` is
+the `StableHash` of the key. Hoists that share a key get `_<k>` appended,
+numbered in the order of the names they would have by owner.
+Two different keys with one hash crash.
 
-Any other body (full hoisting, off by default) is named by its _owner_: the
-spec, among those referring to it, with the least symbol
-(`StableNames.symbolOf`), which does not depend on SpecId order. Its symbol is
-`<owner's symbol>_hoist_<k>`, where `k` counts the hoisted specs the owner owns
-in the order the owner's body first refers to them (`MonoTraverse.foldExpr`),
-from 0; when the owner has no stable symbol, it has none either
-(`StableNames.derivedSymbol`). A hoisted body never refers to another hoisted
-spec (a candidate swallows the candidates inside it), so every hoisted spec is
-referred to by an original one; one that is not crashes.
+Any other body is named by its _owner_: the spec, among those referring to it,
+with the least symbol (`StableNames.symbolOf`). Its symbol is
+`<owner's symbol>_hoist_<k>`, where `k` counts, from 0, the hoisted specs the
+owner owns, in the order `MonoTraverse.foldExpr` first meets them in the owner's
+body; when the owner has no stable symbol, it has none either. Those named by
+content are counted too, so the numbers can have gaps.
+
+A hoisted body never refers to another hoisted spec, since nothing is replaced
+inside a candidate. A hoisted spec that no spec in `nodes` refers to crashes.
 
 -}
 hoistSymbols : Int -> Int -> Array.Array (Maybe Mono.MonoNode) -> List ( Mono.MonoExpr, Mono.MonoType ) -> Mono.SpecializationRegistry -> Array.Array String
@@ -443,18 +447,21 @@ hoistSymbols firstHoist endHoist nodes minted registry =
         groups
 
 
-{-| The global the content-named hoists are named after (`StableNames.specSymbol`).
+{-| The global whose `StableNames.specSymbol` is the symbol of a hoist named by
+its content. It names no spec.
 -}
 hoistGlobal : Mono.Global
 hoistGlobal =
     Mono.Global (ModuleName.Canonical ( "eco", "hoisted" ) "CafHoist") "hoist"
 
 
-{-| The content key of a hoisted body that is constant data (literals, unit,
-constructors, and lists, tuples and records of those; `isConstData`): its type's
-layout key (`Mono.toComparableLayoutType`) and the body, with each constructor
-written by its spec symbol, which carries the constructor's type with its lambda
-sets. `Nothing` for any other body.
+{-| Returns the content key of a hoisted body: the layout key of its type
+(`Mono.toComparableLayoutType`) and the body as `renderData` writes it. Returns
+`Nothing` when `renderData` does.
+
+Constant data has a key, but having one is no proof of constant data: in full
+hoisting a call of an ordinary function on such arguments has one as well.
+
 -}
 dataContentKey : Mono.SpecializationRegistry -> Mono.MonoExpr -> Mono.MonoType -> Maybe String
 dataContentKey registry body ty =
@@ -462,6 +469,15 @@ dataContentKey registry body ty =
         |> Maybe.map (\frags -> String.concat (Mono.toComparableLayoutType ty :: "=" :: List.reverse frags))
 
 
+{-| Returns `acc`, a list of text fragments with the last one first, with the
+fragments for `expr` added, writing each global by its symbol
+(`StableNames.symbolOf`) instead of its SpecId.
+
+Returns `Nothing` when `expr` holds anything but literals, unit, references to
+globals, calls of globals, lists, tuples and record creations. The types in
+`expr` are not written, nor is a call's `CallInfo`.
+
+-}
 renderData : Mono.SpecializationRegistry -> Mono.MonoExpr -> List String -> Maybe (List String)
 renderData registry expr acc =
     let
@@ -521,8 +537,9 @@ renderData registry expr acc =
             Nothing
 
 
-{-| The owner-based symbols of `hoistSymbols` for every hoist, in the registry's
-symbols.
+{-| Returns the registry's symbols with every hoist named by its owner, as
+`hoistSymbols` describes, whether or not it has a content key. Crashes when no
+spec in `nodes` refers to one of the hoists.
 -}
 hoistSymbolsByOwnerAll : Int -> Int -> Array.Array (Maybe Mono.MonoNode) -> Mono.SpecializationRegistry -> Array.Array String
 hoistSymbolsByOwnerAll firstHoist endHoist nodes registry =
@@ -604,7 +621,9 @@ hoistSymbolsByOwnerAll firstHoist endHoist nodes registry =
             hoistSymbolsByOwner ownerOf refsInOrder registry
 
 
-{-| Numbers each owner's hoisted specs, as `hoistSymbols` describes.
+{-| Returns the registry's symbols with the hoists of each owner numbered and
+named, as `hoistSymbols` describes. `ownerOf` gives each hoist its owner's symbol
+and SpecId, and `refsInOrder` each spec's hoists in the order they are met.
 -}
 hoistSymbolsByOwner : Dict Int ( String, Int ) -> List ( Int, List Int ) -> Mono.SpecializationRegistry -> Array.Array String
 hoistSymbolsByOwner ownerOf refsInOrder registry =
@@ -623,7 +642,8 @@ hoistSymbolsByOwner ownerOf refsInOrder registry =
         refsInOrder
 
 
-{-| The expression of a node with a body: a define, a tail function or a port.
+{-| Returns the expression of a define, a tail function or a port, and `Nothing`
+for any other node.
 -}
 nodeBody : Mono.MonoNode -> Maybe Mono.MonoExpr
 nodeBody node =
@@ -647,7 +667,7 @@ nodeBody node =
 {-| Returns `node` with candidates hoisted from the body and capture
 expressions of a closure-valued `MonoDefine`, or from the body of a
 `MonoTailFunc`. Any other node is returned unchanged; a `MonoDefine` whose body
-is not a closure is already a CAF and is evaluated once anyway.
+is not a closure is already a CAF.
 -}
 hoistNode : Int -> Ctx -> Mono.MonoNode -> ( Mono.MonoNode, Ctx )
 hoistNode minNodes ctx node =
@@ -716,7 +736,7 @@ with the skip counts raised for any closed subexpression an exclusion
 rejected.
 
 If `expr` itself is a candidate it is the only one returned; otherwise the
-candidates found among its children are returned.
+candidates are those `collectChildren` returns.
 
 -}
 collectExpr : Int -> Ctx -> Mono.MonoExpr -> ( Info, List Candidate, Ctx )
@@ -761,14 +781,17 @@ collectExpr minNodes ctx expr =
         ( info, childCands, ctx1 )
 
 
-{-| Returns the combined facts and candidates of the children of `expr`, not
-counting `expr` itself in the size.
+{-| Returns the combined facts of the children of `expr`, not counting `expr`
+itself in the size, and the candidates to take from them. There are none to take
+from a call for which `callsBytesPackage` holds.
 
-A name bound inside `expr` (a closure's parameters and captures, a `let`, a
-destructured name) is removed from its scope's free names. A tail call's own
-function name, a destructuring's source variable, and both names of a `case`
-are counted as free, so an expression containing them is closed only if an
-enclosing binding inside the candidate binds them.
+A name bound by `expr` (a closure's parameters and captures, a `let`, a
+destructured name) is removed from the free names of the part it scopes over. The
+name of a `MonoDef` is removed from the `let`'s body but not from its own
+definition, so a `let` of a local function that refers to itself, other than a
+`MonoTailDef`, is not closed. A tail call's function name, a destructuring's source
+variable, and both names of a `case` are counted as free, so an expression
+containing them is closed only if a binding inside it binds them.
 
 -}
 collectChildren : Int -> Ctx -> Mono.MonoExpr -> ( Info, List Candidate, Ctx )
@@ -797,8 +820,8 @@ collectChildren minNodes ctx expr =
             ( { leafInfo | free = Set.singleton n }, [], ctx )
 
         Mono.MonoVarGlobal _ sid _ ->
-            -- OPT_DEBUG_ORDER_001: a global that transitively reaches a Debug
-            -- kernel poisons the subtree just as a direct Debug reference does.
+            -- A global that may reach a Debug kernel bars the subtree just as a
+            -- direct reference to one does.
             ( { leafInfo | hasDebug = not (BitSet.member sid ctx.debugFree) }, [], ctx )
 
         Mono.MonoVarKernel _ _ home _ _ ->
@@ -834,9 +857,8 @@ collectChildren minNodes ctx expr =
 
         Mono.MonoCall _ func args _ _ ->
             if callsBytesPackage ctx func then
-                -- Data-only mode: nothing inside the arguments of an elm/bytes
-                -- function is hoisted, since bytes fusion reads them as written
-                -- (the initial state of Bytes.Decode.loop, for one).
+                -- Bytes fusion recognises some of these arguments by their form, such
+                -- as the initial state of Bytes.Decode.loop, so none is hoisted from.
                 let
                     ( i, _, ctx1 ) =
                         goList ctx (func :: args)
@@ -990,10 +1012,10 @@ collectDecider minNodes ctx decider =
 -- ====== PHASE 2: REPLACE (top-down; stop at a replaced site) ======
 
 
-{-| Returns `expr` with every subtree equal to one of `cands` replaced by a
-reference to a spec for it, unless the budget is spent and it is left as it
-is, and `ctx` updated with any new spec. A matching subtree is not looked
-inside.
+{-| Returns `expr` with the subtrees found equal to one of `cands` replaced by
+references to specs, unless the budget is spent and they are left as they are,
+and `ctx` updated with any new spec. A matching subtree is not looked inside,
+and neither are the arguments of a call for which `callsBytesPackage` holds.
 -}
 replaceExpr : List Candidate -> Ctx -> Mono.MonoExpr -> ( Mono.MonoExpr, Ctx )
 replaceExpr cands ctx expr =
@@ -1109,8 +1131,9 @@ mintOrBudget ctx cand ty maybeKey =
         )
 
 
-{-| Returns `expr` with `replaceExpr` applied to each of its children, threading
-`ctx` through them in order.
+{-| Returns `expr` with `replaceExpr` applied to its children, threading `ctx`
+through them in order. The arguments of a call for which `callsBytesPackage`
+holds are left as they are.
 -}
 replaceChildren : List Candidate -> Ctx -> Mono.MonoExpr -> ( Mono.MonoExpr, Ctx )
 replaceChildren cands ctx expr =
@@ -1385,7 +1408,7 @@ replaceDecider cands ctx decider =
 
 
 {-| Tells whether `expr` is of a kind `run` may hoist in the mode of `ctx`:
-`candidateKind` normally, constant data (`isConstData`) in data-only mode.
+`isConstDataCandidate` in data-only mode, and `candidateKind` otherwise.
 -}
 candidateIn : Ctx -> Mono.MonoExpr -> Bool
 candidateIn ctx expr =
@@ -1396,8 +1419,8 @@ candidateIn ctx expr =
         candidateKind expr
 
 
-{-| The specs that are constructors (`MonoCtor`, `MonoEnum`): a call of one, or a
-reference to a nullary one, builds data and runs no code.
+{-| Returns the SpecIds of the constructor nodes, `MonoCtor` and `MonoEnum`. A
+call of one builds data and computes nothing else.
 -}
 constructorSpecs : Array.Array (Maybe Mono.MonoNode) -> BitSet
 constructorSpecs nodes =
@@ -1420,7 +1443,7 @@ constructorSpecs nodes =
 
 {-| Tells whether `expr` is a data-only candidate: a non-empty list, a tuple, a
 record or a constructor application that is constant data (`isConstData`) and
-holds at least one list, tuple or record (`hasContainer`).
+holds at least one non-empty list, tuple or record (`hasContainer`).
 -}
 isConstDataCandidate : BitSet -> Mono.MonoExpr -> Bool
 isConstDataCandidate ctors expr =
@@ -1445,8 +1468,8 @@ isConstDataCandidate ctors expr =
     rootKind && isConstData ctors expr && hasContainer expr
 
 
-{-| Tells whether `expr` is built only from literals, unit, constructors (`ctors`)
-and lists, tuples and records of those.
+{-| Tells whether `expr` is built only from literals, unit, the constructors in
+`ctors`, applied or not, and lists, tuples and records of those.
 -}
 isConstData : BitSet -> Mono.MonoExpr -> Bool
 isConstData ctors expr =
@@ -1476,8 +1499,8 @@ isConstData ctors expr =
             False
 
 
-{-| Tells whether constant data `expr` holds a non-empty list, a tuple or a
-record, which always allocate.
+{-| Tells whether `expr`, which is constant data, holds a non-empty list, a tuple
+or a record.
 -}
 hasContainer : Mono.MonoExpr -> Bool
 hasContainer expr =
@@ -1608,7 +1631,8 @@ callsBytesPackage ctx func =
 
 {-| Tells whether `t` contains a custom type from the `elm/bytes` package,
 looking through custom type arguments, lists, tuples and records, but not into
-function types: a function returning an encoder does not count.
+function types: a function returning an encoder does not count. Neither does a
+custom type that has a value of such a type only in a constructor's field.
 -}
 typeTouchesBytes : Mono.MonoType -> Bool
 typeTouchesBytes t =

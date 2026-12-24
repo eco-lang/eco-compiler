@@ -1,36 +1,35 @@
 module Compiler.MonoOpt.CafCensus exposing (report)
 
-{-| Reports how many closed subexpressions inside function bodies
-`Compiler.MonoOpt.CafHoist` could move out into CAFs (constant applicative
-forms: nullary top-level values evaluated once), and why it would skip the
-rest, without changing the graph.
+{-| `Compiler.MonoOpt.CafHoist` can move work out of function bodies, so that it is
+not repeated on each call. This module estimates how much there is to move, and what
+stands in the way of the rest. `report` returns the counts as text. The graph is not
+changed.
 
-The terms are those of `CafHoist`'s module docstring: a _closed_
-subexpression mentions no local variable bound outside itself, and hoisting
-one turns it into a new top-level value evaluated once. This module counts
-the opportunity; `report` returns its counts as text and the graph it is given
-is not modified.
+The terms are those of `CafHoist`'s module docstring. A _closed_ subexpression mentions
+no local variable bound outside itself. Hoisting one turns it into a _CAF_ (constant
+applicative form), a top-level value without arguments.
 
-The walk looks where `CafHoist` looks: the body and capture expressions of a
-`MonoDefine` whose value is a closure, and the body of a `MonoTailFunc`. It
-collects _maximal_ candidates: a closed node of a candidate kind (a call,
-`let`, `if`, `case`, destructuring, record creation or update, tuple, or
-non-empty list) is taken whole and the candidates inside it are not counted
-separately. The _layered_ count is the other measure: every closed node of a
-candidate kind, including those nested inside another.
+The walk looks at the body and capture expressions of a `MonoDefine` whose value is a
+closure, and at the body of a `MonoTailFunc`. It collects _maximal_ candidates: a
+closed node of a candidate kind (a call, `let`, `if`, `case`, destructuring, record
+creation or update, tuple, or non-empty list) is taken whole, and the candidates inside
+it are not counted separately. The _layered_ count is the other measure: it counts the
+nested ones as well.
 
-Each candidate records whether its result is of scalar type, whether it is of
-function type, whether it touches `elm/bytes`, whether it references a `Debug`
-kernel, and its size in nodes. The _eligible_ count is the candidates that are
-of none of these kinds and have at least `minNodes` nodes. Each candidate also
-records whether it contains a closure; the eligible count does not test it.
+The walk does not recognise every closed expression. A `case`, for one, carries a label
+beside the variable it matches, and the walk takes the label for a variable that is
+mentioned. When nothing binds the label, the `case` does not count as closed.
 
-This walk is separate code from `CafHoist`'s and does not give the same
-answer. A `Debug` reference counts here only when a `Debug` kernel appears in
-the subtree itself, whereas `CafHoist` also rejects a subtree referencing a
-global spec from which `Debug` is reachable, so the eligible count here can be
-higher. It can also be lower, because a maximal candidate that fails a test
-hides any eligible candidates inside it, which `CafHoist` would still take.
+A candidate is _eligible_ when it has at least `minNodes` nodes, its result is neither
+of scalar type nor of function type, its result type does not touch `elm/bytes`, it is
+not itself a call of a `Bytes` kernel, and no `Debug` kernel appears in it. Whether it
+contains a closure is counted too, but does not matter to eligibility.
+
+The census stands for `CafHoist`'s full mode, not for its data-only mode, which moves
+constant data alone. Even for the full mode it is an estimate, since this walk is
+separate code. It can count more: `CafHoist` also rejects a subtree that references a
+global spec from which `Debug` may be reached. It can count less: a maximal candidate
+that fails a test hides the eligible ones inside it, which `CafHoist` would still take.
 
 @docs report
 
@@ -73,8 +72,8 @@ type alias Cand =
 
 {-| What the walk knows about one subexpression once it has been visited.
 
-`free` is the set of local names it mentions that are bound outside it; it is
-closed when `free` is empty. `cands` are the maximal candidates found in it,
+`free` is the set of names that `walkExpr` counts as free in it, and the walk takes it
+for closed when `free` is empty. `cands` are the maximal candidates found in it,
 and `layered` counts every closed candidate node in it, nested ones included.
 `size` is its size in nodes, and `hasClosure` and `hasDebug` say whether it
 contains a closure or a reference to a `Debug` kernel.
@@ -119,8 +118,8 @@ mergeAll =
 
 
 {-| Returns the kind name and callee head of `expr` if its top node is of a
-candidate kind, or `Nothing` if it is not. Closures, literals, empty lists,
-variable references and accessors are not candidate kinds.
+candidate kind, or `Nothing` if it is not. Among the kinds that are not are closures,
+literals, empty lists, variables, and record accesses.
 -}
 candKind : Mono.MonoExpr -> Maybe ( String, String )
 candKind expr =
@@ -263,8 +262,10 @@ walkDecider decider =
 
 When `expr` is closed and of a candidate kind, its `cands` is that one
 candidate, replacing whatever was found inside it, while `layered` still adds
-the nested ones. Names bound by a closure, `let` or destructuring are removed
-from the free set of the part they scope over.
+the nested ones. The names bound by a closure, a `let` or a destructuring are removed
+from the free set of its body. A `MonoTailDef`'s name and parameters are also removed
+from that of its definition. A `case` adds its label to the free set as well as the
+variable it matches, and a tail call adds the name of the function it calls.
 
 -}
 walkExpr : Mono.MonoExpr -> Walk
@@ -492,16 +493,16 @@ with `prefix`. `minNodes` is the size floor used for the below-minimum and
 eligible counts.
 
 The first line gives the number of node slots in the graph, the number of
-candidates, how many have a non-scalar ABI, and their total size in nodes. The
-second gives the eligible count, the number of distinct shapes among eligible
-candidates without a closure, the layered count, how many candidates contain a
-closure, and how many have each excluded attribute (including being below
-`minNodes`). A candidate can have several attributes, so those
+candidates, how many have a result that is not of scalar type, and the total size of
+all candidates in nodes. The second gives the eligible count, the number of distinct
+shapes among eligible candidates without a closure, the layered count, how many
+candidates contain a closure, and how many have each excluded attribute (including
+being below `minNodes`). A candidate can have several attributes, so those
 counts overlap. Two candidates have the same shape when their kind tags and
 types are equal and their expressions are equal once source regions are
 erased, as `CafHoist.zeroRegions` describes. The remaining lines give counts
-by kind and by size bucket, the 25 most common call heads, and the 20 specs
-with the most candidates.
+by kind and by size bucket, the call heads with the highest counts, up to 25, and
+the specs with the most candidates, up to 20.
 
 -}
 report : String -> { minNodes : Int } -> Mono.MonoGraph -> String

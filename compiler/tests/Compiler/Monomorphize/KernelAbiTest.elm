@@ -7,11 +7,10 @@ decisions `Compiler.Monomorphize.KernelAbi` makes about a kernel's type.
 `Compiler.Monomorphize.KernelAbi` describes the two kernel ABI modes and how
 `deriveKernelAbiMode` chooses between them. A kernel whose home is `Debug`
 gets `PreserveVars`; any other gets `UseSubstitution` when no type variable
-appears in its type and `PreserveVars` otherwise. The tests expect
-`UseSubstitution` for every kernel type here that has no type variable, and
-`PreserveVars` for every one that has. `canTypeToMonoType_preserveVars` is the
-conversion of a kernel's type for `PreserveVars` mode. It turns every type
-variable into `MVar id CEcoValue`, a value that is always boxed; it turns the
+appears in its type and `PreserveVars` otherwise.
+`canTypeToMonoType_preserveVars` is the conversion of a kernel's type for
+`PreserveVars` mode. It turns every type variable into `MVar id CEcoValue`, a
+value that is always boxed; it turns the
 `elm/core` types `Int`, `Float`, `Bool`, `String` and `List` into `MInt`,
 `MFloat`, `MBool`, `MString` and `mList`; and it turns each arrow into a
 function of one parameter annotated `topAbi`.
@@ -262,10 +261,12 @@ superConstraintExportTests =
 -- ============================================================================
 
 
-{-| Tests of `deriveKernelAbiMode` on four kernels. `Basics.modBy` with
-`Int -> Int -> Int` gives `UseSubstitution`. `List.cons` with
-`a -> List a -> List a`, `Basics.add` with `number -> number -> number` and
-`Debug.log` with `String -> a -> a` give `PreserveVars`.
+{-| Tests of `deriveKernelAbiMode`. `Basics.modBy` with `Int -> Int -> Int` gives
+`UseSubstitution`. `List.cons` with `a -> List a -> List a`, `Basics.add` with
+`number -> number -> number` and `Debug.log` with `String -> a -> a` give
+`PreserveVars`. The last test gives one type without a variable,
+`String -> String`, to two homes: `Debug` gives `PreserveVars` and `String` gives
+`UseSubstitution`.
 -}
 abiModeTests : Test
 abiModeTests =
@@ -785,10 +786,9 @@ not a `CNumber` variable, while the side table records it as a number variable.
 
 The last checks that `List.cons` with `a -> List a -> List a` has mode
 `PreserveVars` and that its own converted type has no `MInt` inside a function
-or list type. This is not a property of every use: `List.cons` selects a
-kernel variant by its argument types, so `Specialize.deriveKernelAbiType`
-(not exposed, and not tested here) gives a fully `Int` call site the concrete
-`MInt` type.
+or list type. This is not a property of every use: `List.cons` is one of
+`Compiler.IR.Kernel.Abi.suffixSelectingKernels`, whose references may keep the
+concrete types of the call site, such as `MInt`. That is not tested here.
 
 -}
 kernelAbiPreservationTests : Test

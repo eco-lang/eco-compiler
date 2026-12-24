@@ -1,7 +1,12 @@
 module ParserSpanSequencesTest exposing (main)
 
-{-| elm/parser's String kernels compile to span sequences and its `isSubChar` to the callback op
-`eco.parser.is_sub_char` (plans/eco-span-04 P5): no call of those kernels is left.
+{-| The compiler emits several of elm/parser's String kernels as span operations in place of kernel
+calls, and `isSubChar` as the callback op `eco.parser.is_sub_char`. A parser gives the same result
+either way, so a return to the calls would go unnoticed.
+
+The program parses one text that needs a symbol, a decimal and a hexadecimal number and
+`chompWhile`, and logs the result. The compiled code must read a span and hold no reference to the
+kernels `isSubChar`, `isSubString`, `chompBase10` and `consumeBase16`.
 
 -}
 
@@ -15,6 +20,8 @@ module ParserSpanSequencesTest exposing (main)
 import Parser exposing ((|.), (|=), Parser)
 
 
+{-| A parser for two numbers in parentheses, the second of which may be hexadecimal.
+-}
 pair : Parser ( Int, Int )
 pair =
     Parser.succeed Tuple.pair

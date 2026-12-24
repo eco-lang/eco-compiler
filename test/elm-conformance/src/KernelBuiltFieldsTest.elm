@@ -1,13 +1,17 @@
 module KernelBuiltFieldsTest exposing (main)
 
-{-| Maybe, tuple and Result values built by kernels (concrete ones such as `String.toInt`, and
-polymorphic ones such as `Bytes.Decode.decode` and `Json.Decode.decodeString`) taken apart by
-compiled code and put into lists through `List.filterMap` and `List.unzip` (plans/eco-span-02,
-G1 findings). Compiled code reads such a field by its static layout (HEAP_046), so a boxed Int in a
-field the layout says is raw would show as a wrong value. The Bytes decoders are chosen at run time,
-so the kernel decode path runs rather than a fused one.
+{-| Maybe, tuple and Result values that kernels build and compiled code takes apart.
 
-Recorded from Elm on node.
+Compiled code reads a field where and how its static type says, raw for Int, Float and Char, and
+does not check. A kernel that stored a boxed Int in such a field would therefore give a wrong
+number, not an error. The values here come from concrete kernels such as `String.toInt` and
+polymorphic ones such as `Bytes.Decode.decode` and `Json.Decode.decodeString`, along with some that
+elm/core builds, and go through functions such as `List.filterMap` and `List.unzip`.
+
+The Bytes decoders are chosen at run time, so that the kernel decodes and not the fused read that
+eco compiles for a decoder it can see.
+
+The expected values are recorded from Elm on node.
 
 -}
 
@@ -46,21 +50,29 @@ import Json.Encode as JE
 import Regex
 
 
+{-| Returns `x` when `n` is even and `y` when it is odd, a choice made at run time.
+-}
 pick : Int -> a -> a -> a
 pick n x y =
     if modBy 2 n == 0 then x else y
 
 
+{-| Three buffers of one byte each. The last is negative when read as signed.
+-}
 u8s : List Bytes.Bytes
 u8s =
     List.map (\n -> BE.encode (BE.unsignedInt8 n)) [ 7, 11, 200 ]
 
 
+{-| Two buffers holding a little-endian 32-bit float each.
+-}
 f32s : List Bytes.Bytes
 f32s =
     List.map (\f -> BE.encode (BE.float32 LE f)) [ 1.5, 2.25 ]
 
 
+{-| Logs `v` under `label`.
+-}
 log : String -> a -> ()
 log label v =
     let

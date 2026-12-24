@@ -1,8 +1,12 @@
 module MarkdownEntityTest exposing (main)
 
-{-| Entity and numeric character references (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, step 11): marked leaves references as they are in the output (the browser decodes them); eco decodes them into the text node, which the writer escapes only where needed (`&amp;` stays, `&copy;` is written as the character).
-The DIVERGENCE line is the text `marked` gives inside the package's widget (test/scripts/marked-reference.js),
-in the same form as the CHECK line.
+{-| eco's native and JVM renderers decode entity and numeric character references into the text
+node, and writing the HTML escapes only what needs it: `&copy;` comes out as the character, `&amp;`
+as `&amp;` again. `marked` leaves references as they are, for the browser to decode.
+
+The DIVERGENCE line is what `marked`, the package's JavaScript renderer, gives for the same text, in
+the form of the CHECK line. test/scripts/marked-reference.js prints it without the outer `<div>`.
+
 -}
 
 -- DIVERGENCE: marked gives <div><p>&copy; &amp; &#65;</p>\n</div>
@@ -16,6 +20,9 @@ import Stream
 import System
 
 
+{-| GitHub-flavoured Markdown without tables. A plain newline in a paragraph is not made a
+line break.
+-}
 options : Markdown.Options
 options =
     { githubFlavored = Just { tables = False, breaks = False }

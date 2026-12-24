@@ -1,11 +1,11 @@
 module EraseWrapperNullableDebugTest exposing (main)
 
-{-| `Debug.log` and `Debug.toString` of an erased wrapper whose field is a
-`Maybe` with its own representation print the constructor. `W` is erased
-(`EraseWrappers`) and `Maybe String` is made nullable (`NullableMaybe`), or
-tagged (`TaggedUnions`) with the nullable pass off. The debug type table used to
-describe `W` by its erased form, so the printer dropped the `W` (`Just Nothing`
-for `Just (W Nothing)`). Expected output from elm make + node.
+{-| `Debug.log` and `Debug.toString` print the constructor of a wrapper that is held as its bare
+field, also when that field is a `Maybe` with a representation of its own.
+
+`W` wraps a `Maybe String`. The compiler can hold a `W` as the `Maybe` inside it, and a `Just x` as
+`x` itself. A printer that is told only the erased type loses the constructor and shows
+`Just Nothing` for `Just (W Nothing)`. The expected lines are what stock Elm prints.
 
 -}
 
@@ -16,10 +16,15 @@ for `Just (W Nothing)`). Expected output from elm make + node.
 import Html exposing (text)
 
 
+{-| A wrapper whose field is itself a `Maybe`.
+-}
 type W
     = W (Maybe String)
 
 
+{-| Returns `Nothing` for 0, `Just (W Nothing)` for 1, and `Just (W (Just s))` for any other `n`,
+where `s` is its decimal form.
+-}
 mk : Int -> Maybe W
 mk n =
     if n == 0 then

@@ -56,8 +56,7 @@ The tests establish:
 Among what is not tested:
 
   - That the stamp leaves an existing `LSet` unchanged.
-  - The substitution engine, which `TestPipeline.runSubstMonoWithLimits` runs
-    with no LSS configuration at all.
+  - The substitution engine.
 
 -}
 
@@ -348,9 +347,9 @@ runWith srcModule =
         defaults =
             Config.defaultLss
     in
-    -- NoPreMono (plans/staging-honesty-and-production-test-pipeline.md P1.4): this pins an LSS
-    -- analysis rule on a hand-written shape that pre-mono alias forwarding / eta-expansion
-    -- rewrite before the solver sees it.
+    -- The pre-monomorphization passes are skipped, because alias forwarding and
+    -- eta-expansion can rewrite the hand-written shape that the rule under test
+    -- is checked on before the solver sees it.
     Pipeline.runSolverMonoWithLimitsNoPreMono Config.defaultLimits
         { defaults | enabled = True }
         srcModule

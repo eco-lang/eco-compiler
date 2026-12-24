@@ -1,32 +1,37 @@
 module TestLogic.Generate.CodeGen.JoinpointUniqueId exposing (expectJoinpointUniqueId)
 
-{-| Checks how tail recursion appears in generated MLIR. The `eco` dialect has
-an `eco.joinpoint` op (a loop head, identified within its function by an
-integer `id`) and an `eco.jump` that re-enters one by `id`; two joinpoints with
-the same `id` would make a jump ambiguous. The code generator does not use that
-pair for tail recursion: `Compiler.GenerateMlir.TailRec` lowers every
-self-tail-recursive function (a `MonoTailFunc`) to an `scf.while` loop. So a
-check of joinpoint ids alone finds nothing to check on generated MLIR; this
-module checks the lowering that is generated, and keeps the id check for any
-joinpoint that does appear.
+{-| A self-tail-recursive function must become a loop in the generated MLIR, and
+nothing in `Mlir.Mlir` says that it did. This module checks it.
+
+The `eco` dialect has an `eco.joinpoint` op (a loop head, identified within its
+function by an integer `id`) and an `eco.jump` that re-enters one by `id`; two
+joinpoints with the same `id` would make a jump ambiguous. The code generator
+does not use that pair for tail recursion: `Compiler.GenerateMlir.TailRec`
+lowers a self-tail-recursive function (a `MonoTailFunc`) to an `scf.while` loop.
+A check of joinpoint ids alone would therefore find nothing to check on
+generated MLIR. This module checks the lowering that is generated, and keeps the
+id check for any joinpoint that does appear.
 
 `expectJoinpointUniqueId` compiles a source module to MLIR with
 `TestLogic.TestPipeline.runToMlir` and reports:
 
   - for each `MonoTailFunc` node of the monomorphized graph whose body holds a
-    `MonoTailCall`, when the module has a top-level `func.func` named for it
-    (`sym_name` the spec's symbol in the registry, `StableNames.symbolOf`, or, for a function whose result is
-    promoted, its `$sret` worker, since the function so named is then a shim
-    that calls the worker): that function holds no `scf.while`
-    (the tail call was not lowered to a loop), or holds an `eco.jump` (the
-    code generator emits none: `Compiler.GenerateMlir.Expr.generateExpr`
-    crashes on a `MonoTailCall` that `TailRec` did not lower);
+    `MonoTailCall`, when the module has a top-level `func.func` for it: that
+    function holds no `scf.while` (the tail call was not lowered to a loop), or
+    holds an `eco.jump` (the code generator emits none:
+    `Compiler.GenerateMlir.Expr.generateExpr` crashes on a `MonoTailCall` that
+    `TailRec` did not lower). The function is the one whose `sym_name` is the
+    spec's symbol, `StableNames.symbolOf`. When a function returns the fields of
+    its result separately, that one is a shim which calls a worker with `$sret`
+    added to the name, and the worker is checked instead;
   - within any top-level `func.func`, an `eco.joinpoint` with no integer `id`,
     or one whose `id` an earlier joinpoint of the same function already has.
 
-Not checked: tail calls of let-bound tail functions (`MonoTailDef`), and
-whether the loop computes the right thing. `TestLogic.Generate.CodeGen.JumpTarget`
-checks every `eco.jump` against its enclosing joinpoints.
+Among what is not checked: tail calls of let-bound tail functions
+(`MonoTailDef`), a tail-recursive function with no `func.func` of its name in the
+module, and whether the loop computes the right thing.
+`TestLogic.Generate.CodeGen.JumpTarget` checks each `eco.jump` in a top-level
+`func.func` against its enclosing joinpoints.
 
 @docs expectJoinpointUniqueId
 
@@ -53,10 +58,8 @@ import TestLogic.TestPipeline exposing (runToMlir)
 
 
 {-| Returns an expectation that compiles `srcModule` to MLIR and passes when
-every tail-recursive function is lowered to an `scf.while` with no `eco.jump`,
-and no top-level `func.func` contains an `eco.joinpoint` without an integer
-`id` or two `eco.joinpoint` ops with the same `id`. It fails when compilation
-fails, and otherwise with the violations.
+no `func.func` breaks a rule listed in the module docstring. It fails with the
+compiler's message when compilation fails, and otherwise with the violations.
 -}
 expectJoinpointUniqueId : Src.Module -> Expectation
 expectJoinpointUniqueId srcModule =
@@ -80,8 +83,8 @@ checkTailLoops (Mono.MonoGraph data) mlirModule =
                 |> List.filterMap (\op -> getStringAttr "sym_name" op |> Maybe.map (\name -> ( name, op )))
                 |> Dict.fromList
 
-        -- A tail function whose result is promoted is a shim named for the
-        -- spec that calls its `$sret` worker, and the worker holds the loop.
+        -- Where there is a `$sret` worker, the function named for the spec is
+        -- a shim that calls it, and the worker holds the loop.
         funcOfSpec specId =
             let
                 name =

@@ -1,11 +1,23 @@
 module ListWalkShapesTest exposing (main)
 
-{-| Hand-written two-list walks (`x :: xs` / `y :: ys` in one tail-recursive loop, as a dot product) over every
-pair of list shapes, which plans/native-vs-js-gaps.md N2 compiles to fused cursor reads: cons cells, a chunk
-(`List.take` and `List.reverse` build chunks), a `List.drop` view with a non-zero offset, chains crossing 509,
-510, 511 and 1021 elements (`List.concat`), cells followed by a chunk, and a short last chunk; Int, Float, Char
-and String elements; and `dropWhile`, whose loop returns the rest of the list (an escape slot). Each walk's
-result is checked by a closed form. Recorded from Elm on node.
+{-| Hand-written recursive walks over lists, over the shapes a list can have in memory.
+
+eco holds a list as cons cells, as chunks of many elements, or as a mix. Compiled native code walks
+one in a loop with a position inside the current chunk, and `dot` walks two lists at a time in one
+loop. A position moved wrongly at the end of a chunk would skip or repeat an element. The rows are:
+
+  - `dots`: 1 to 100 in six shapes, each multiplied with the same list of cons cells: cells, the
+    chunks that `List.take` and `List.reverse` build, what `List.drop` leaves, and a list of cells
+    joined to a chunk by `++` and by `List.concat`;
+  - `lengths` and `crossing`: 509, 510, 511, 1021 and 1030 elements, on both sides of the 510 that
+    compiled code puts in one chunk, joined from a long and a short part;
+  - `floats`, `chars` and `strings`: other kinds of element;
+  - `dropWhile`: a loop whose result is the rest of the list, so that its position has to be turned
+    back into a list.
+
+The sums in `dots` and `crossing` can be checked by hand: each is that of the first n squares.
+
+The expected values are recorded from Elm on node.
 
 -}
 
@@ -18,6 +30,9 @@ result is checked by a closed form. Recorded from Elm on node.
 -- CHECK: dropWhile: (105,[6,7,8])
 
 
+{-| Returns `acc` plus the products of the elements at the same place, up to the end of the shorter
+list.
+-}
 dot : List Int -> List Int -> Int -> Int
 dot xs ys acc =
     case xs of
@@ -33,6 +48,8 @@ dot xs ys acc =
             acc
 
 
+{-| Returns what `dot` does, for Floats.
+-}
 dotF : List Float -> List Float -> Float -> Float
 dotF xs ys acc =
     case xs of
@@ -48,6 +65,8 @@ dotF xs ys acc =
             acc
 
 
+{-| Returns `acc` plus the code points of the characters.
+-}
 codes : List Char -> Int -> Int
 codes cs acc =
     case cs of
@@ -58,6 +77,8 @@ codes cs acc =
             acc
 
 
+{-| Returns `acc` plus the lengths of the Strings.
+-}
 lens : List String -> Int -> Int
 lens ss acc =
     case ss of
@@ -68,6 +89,8 @@ lens ss acc =
             acc
 
 
+{-| Returns `xs` from the first element that `p` rejects.
+-}
 dropWhile : (a -> Bool) -> List a -> List a
 dropWhile p xs =
     case xs of

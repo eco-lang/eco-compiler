@@ -1,9 +1,19 @@
 module Stage1.KvTest exposing (suite)
 
-{-| eco/system's `Kv` in the stock-Elm (JavaScript) bundle, where its keys are hashed by the linked FNV
-kernel: a model run against `Dict`, and keys whose hashes collide in full on JavaScript (Floats with
-the same integer part). The native backend runs the same checks in
-test/eco-system/src/KvRandomizedTest.elm and KvCollisionTest.elm.
+{-| Checks eco/system's `Kv` in a JavaScript program built by stock Elm, with
+eco's JavaScript kernels linked in, as this test bundle is. Its keys are hashed
+there by the JavaScript FNV kernel, which gives other numbers than the native
+one, so tests of the native backend would not notice a fault with these hashes.
+
+  - The first test applies 2,000 pseudo-random inserts, updates and removes to a
+    `Kv` and to a `Dict`, and compares entries and size at the end.
+  - The second uses Float keys. The JavaScript hash counts only the integer part,
+    so 1.25, 1.5 and 1.75 collide in full. Replacing one of them and removing the
+    other two must not disturb each other, and the size counts the removals.
+
+`test/eco-system/src/KvRandomizedTest.elm` and `KvCollisionTest.elm` make checks
+of the same kind, with more kinds of key, as end-to-end tests.
+
 -}
 
 import Dict exposing (Dict)
@@ -12,6 +22,8 @@ import Kv exposing (Kv)
 import Test exposing (Test)
 
 
+{-| The model run and the collision test.
+-}
 suite : Test
 suite =
     Test.describe "Kv on the JavaScript backend"
@@ -45,6 +57,10 @@ suite =
         ]
 
 
+{-| Applies the insert, remove or update that the number `i` selects to both the
+`Kv` and its model. The key is one of at most 257, so operations often meet a
+key that is present.
+-}
 step : Int -> ( Kv String Int, Dict String Int ) -> ( Kv String Int, Dict String Int )
 step i ( kv, model ) =
     let

@@ -1,8 +1,15 @@
 module TensorEqualityTest exposing (main)
 
-{-| `==` on tensors (HEAP_099): element type, shape and elements, NaN never equal, -0 equal to 0; tensors
-inside records, lists and Maybe; `Debug.toString` of each element type
-(plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md).
+{-| The declaration of `Tensor` says nothing about its contents, so `==` and `Debug.toString` need
+code of their own for it, and a gap there could give a wrong answer. These tests check:
+
+  - `==` comparing element type, shape and elements, with -0 equal to 0 and two separately built
+    NaN tensors unequal;
+  - `==` on the results of `reshape` and `transpose`;
+  - `==` on a record and a list that hold a tensor, and `/=` on a `Maybe` that holds one;
+  - the text `Debug.toString` gives for each element type, for an empty tensor and for a tensor in
+    a record.
+
 -}
 
 -- CHECK: same: True
@@ -31,11 +38,16 @@ import Tensor exposing (DType(..), Tensor)
 import TensorTestHelp exposing (run)
 
 
+{-| Returns the tensor `Tensor.fromList` makes, or an empty `F64` tensor when it refuses the
+arguments.
+-}
 t : DType -> List Int -> List Float -> Tensor
 t d s xs =
     Maybe.withDefault (Tensor.fromFloatList []) (Tensor.fromList d s xs)
 
 
+{-| Returns a line with the name of a comparison and its result.
+-}
 eq : String -> Bool -> String
 eq name b =
     name ++ ": " ++ Debug.toString b

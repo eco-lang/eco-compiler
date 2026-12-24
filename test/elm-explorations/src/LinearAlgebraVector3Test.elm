@@ -1,13 +1,17 @@
 module LinearAlgebraVector3Test exposing (main)
 
-{-| Every function of elm-explorations/linear-algebra's `Math.Vector3`, on fixed inputs, including
-`normalize` and `direction` of a zero vector (NaN), sums that are -0 (printed through `1 / x`, so -0
-shows as `-Infinity`), and huge and tiny magnitudes.
+{-| The functions of elm-explorations/linear-algebra's `Math.Vector3` give the same numbers as in
+stock Elm, to the last digit.
 
-`i`, `j` and `k` are `Elm.Kernel.MJS.v3 1 0 0` and so on in the package: integer literals passed
-straight to a kernel whose type is `Float -> Float -> Float -> Vec3`, so they must reach it as Floats
-(plans/eco-0.3.0-elm-explorations-03-linear-algebra-on-tensor.md, Unverified). The expected output is
-stock Elm's.
+Each is called on fixed inputs. Beyond ordinary values these include `normalize` of a zero vector
+and `direction` between equal vectors (NaN), results that are 0 or -0 (told apart by logging
+`1 / x`, so -0 shows as `-Infinity`), and huge and tiny magnitudes.
+
+The package defines `i`, `j` and `k` as `Elm.Kernel.MJS.v3 1 0 0` and so on: integer literals
+passed straight to a kernel of type `Float -> Float -> Float -> Vec3`. They must reach it as
+Floats, which the first checks establish.
+
+The expected output is stock Elm's.
 
 -}
 
@@ -60,26 +64,36 @@ stock Elm's.
 import Math.Vector3 as V3 exposing (Vec3, vec3)
 
 
+{-| The main operand, with elements that are exact in binary.
+-}
 a : Vec3
 a =
     vec3 1.5 -2.25 3.125
 
 
+{-| The second operand, with elements that are not exact in binary, so results show rounding.
+-}
 b : Vec3
 b =
     vec3 0.1 0.7 -0.3
 
 
+{-| The zero vector.
+-}
 zero : Vec3
 zero =
     vec3 0 0 0
 
 
+{-| A vector whose elements are all -0.
+-}
 negZero : Vec3
 negZero =
     vec3 -0 -0 -0
 
 
+{-| Returns `1 / x`, which is `-Infinity` for -0 and `Infinity` for 0.
+-}
 inv : Float -> Float
 inv x =
     1 / x
@@ -94,6 +108,8 @@ main =
         }
 
 
+{-| Logs the values that the expected output lists.
+-}
 report : ()
 report =
     let

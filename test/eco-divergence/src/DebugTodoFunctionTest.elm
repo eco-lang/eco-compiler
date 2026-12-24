@@ -1,10 +1,12 @@
 module DebugTodoFunctionTest exposing (main)
 
-{-| `Debug.todo "fn" : Int -> Int`, bound and never applied, crashes when the
-binding is evaluated, as Elm's does (plans/primitive-boxing-elimination.md step
-7b, F6). Before the fix it became a partial application of arity 2 over the
-one-parameter kernel, and the crash waited until the function was applied (here,
-never), so the program finished.
+{-| `Debug.todo "fn"` at the type `Int -> Int`, bound to `f` and never applied, crashes when the
+binding is evaluated, as it does in Elm. The text of the crash differs from Elm's.
+
+The kernel function takes one argument, the message, but the type makes the call look as if an `Int`
+were still missing. Compiled as a partial application it would crash only when `f` is applied, which
+does not happen here, so the program would log `after todo` and finish. The checks are that
+`after todo` is not logged and that the exit status is 1.
 
 -}
 

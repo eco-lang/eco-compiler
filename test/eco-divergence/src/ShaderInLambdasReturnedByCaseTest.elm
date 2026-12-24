@@ -1,12 +1,16 @@
 module ShaderInLambdasReturnedByCaseTest exposing (..)
 
-{-| Lambdas returned by `case` branches, each building a pair holding a GLSL shader.
+{-| Lambdas returned by the branches of a `case`, each building a pair that holds a GLSL shader.
+On the typed path (native and JVM output) a shader is compiled to a call of the kernel
+`Elm.Kernel.WebGL.shader`; this program checks that one in such a place compiles, and that the
+number paired with it comes out right. The shader itself is not looked at.
 
-From `Compiler.LocalOpt.Typed.ShaderCoverageTest`, an elm-test unit test. eco rejected it with
-`MONOMORPHIZATION ERROR ... unsupported: shader` until a shader became a call of the kernel
-`Elm.Kernel.WebGL.shader` (plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md); it is now a plain
-compile-and-run test, with no divergence from Elm. The shaders are written without importing `WebGL`:
-the program builds because this project depends on elm-explorations/webgl.
+The module does not import `WebGL`: it builds because the project depends on
+elm-explorations/webgl.
+
+`pick` and `testValue` are the program of `Compiler.LocalOpt.Typed.ShaderCoverageTest`, a compiler
+unit test that stops after the typed optimizer; here it is compiled and run. Its result does not
+diverge from Elm's.
 
 -}
 
@@ -23,10 +27,14 @@ import String exposing (String)
 import Tuple
 
 
+{-| The number from the pair that `pick 0` builds for 1, which is 2.
+-}
 testValue =
     Tuple.second (pick 0 1)
 
 
+{-| Returns a function that pairs a shader with its argument, plus one when `n` is 0.
+-}
 pick n =
     case n of
         0 ->

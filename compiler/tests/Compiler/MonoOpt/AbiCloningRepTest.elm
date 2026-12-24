@@ -1,25 +1,31 @@
 module Compiler.MonoOpt.AbiCloningRepTest exposing (suite)
 
-{-| The representative a layout group stamps does not depend on SpecId order
-(plans/incremental-front-end-03-order-free-output.md, step B3).
+{-| Tests which closure `Compiler.MonoOpt.AbiCloning` names in a stamp when several
+would do. If the choice followed SpecIds, which are handed out in discovery order,
+an edit in one place could change the code generated for another.
 
-`AbiCloning.abiCloningPass` groups the instances of a lambda-set member by
-layout and stamps every singleton call site of the member with one instance of
-the group, its representative (`_fast_evaluator`). The representative is the
-instance with the least (owner symbol, closure ordinal within the owner): the
-spec symbol of the node holding the closure (`StableNames.symbolOf`), then the
-closure's position among that node's closures in the order the pass walks them.
+A _lambda-set member_ stands for one function value, and a graph can hold several
+closures that are instances of it. A call whose callee can only be that member can
+be stamped with one of them, the _representative_: its lambda id goes in the call's
+`fastEvaluator`. Among instances of one layout the representative is the one whose
+holding spec has the least symbol, and within one spec the closure walked first.
 
-The tests run the pass over a hand-built graph of three `MonoDefine` nodes, each
-a list of a closure of member `m` (capturing an `Int`, the same body in each)
-and a call of a local `f` whose arrow carries `m`'s singleton set. The nodes'
-symbols sort in another order than their SpecIds (`M_c` at 0, `M_a` at 1, `M_b`
-at 2). The graph is not a runnable program. They establish:
+The fixture, `graph`, has three definitions. Each is a list of a closure of the
+member `m` and a call of a local `f` whose type carries `m`'s singleton set. The
+closures differ only in lambda number. The specs' symbols sort in another order
+than their SpecIds: `M_c_$_1` is at 0, `M_a_$_2` at 1 and `M_b_$_3` at 2. The
+graph is not a runnable program.
 
-  - every call is stamped with the closure of the node whose symbol is least
-    (`M_a`), not with the first in SpecId order;
-  - the stamps are the same after `Compiler.Monomorphize.Shuffle.shuffleGraph`
-    renumbers the SpecIds and closures of the whole graph, for several seeds.
+The tests establish:
+
+  - The call in each of the three nodes is stamped with the closure held by
+    `M_a_$_2`, which is not the first in SpecId order.
+  - After `Compiler.Monomorphize.Shuffle.shuffleGraph` has renumbered SpecIds and
+    closures, for the seeds 1 to 5, the stamps name closures of the same nodes, by
+    symbol, as without renumbering.
+
+Among what is not tested: two instances in one spec, instances of different
+layouts, and specs without a stable symbol.
 
 -}
 
@@ -36,6 +42,8 @@ import Kv
 import Test exposing (Test)
 
 
+{-| The two tests, in the order the module docstring lists them.
+-}
 suite : Test
 suite =
     Test.describe "AbiCloning representative: least (owner symbol, ordinal) (B3)"
@@ -54,23 +62,31 @@ suite =
 -- ====== FIXTURE MACHINERY ======
 
 
+{-| The lambda-set member that the three closures are instances of.
+-}
 m : Int
 m =
     77001
 
 
+{-| The module the closures' lambda ids are named in.
+-}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "author", "proj" ) "M"
 
 
+{-| The type `Int -> Int` with the singleton set of `m` on its arrow, given to the
+closures and to the callee `f`.
+-}
 intFn : Mono.MonoType
 intFn =
     Mono.mFunction (Mono.LSet [ m ]) [ Mono.MInt ] Mono.MInt
 
 
-{-| A node holding a closure of `m` (lambda `uid`, capturing `k`) and a call of
-`f` through `m`'s singleton set.
+{-| Builds a definition of a list of two items: a closure of `m` with lambda number
+`uid`, which captures an `Int` as `k` and returns its parameter, and a call of the
+local variable `f`.
 -}
 node : Int -> Mono.MonoNode
 node uid =
@@ -98,13 +114,17 @@ node uid =
     Mono.MonoDefine (Mono.MonoList A.zero [ closure, call ] (Mono.mList Mono.MInt)) (Mono.mList Mono.MInt)
 
 
-{-| The graph under `test.shuffle` `seed`, through the pass.
+{-| Returns `graph` after renumbering by `seed` and then the pass. Seed 0
+renumbers nothing.
 -}
 run : Int -> Mono.MonoGraph
 run seed =
     Tuple.first (AbiCloning.abiCloningPass False False False (Shuffle.shuffleGraph seed graph))
 
 
+{-| The three definitions, with stable symbols whose order differs from that of the
+SpecIds. The registry has no other entries.
+-}
 graph : Mono.MonoGraph
 graph =
     Mono.MonoGraph
@@ -135,8 +155,8 @@ graph =
         }
 
 
-{-| For each node, by symbol, the symbols of the nodes holding the closures its
-calls are stamped with (`fastEvaluator`).
+{-| Returns, for each node by symbol, the symbols of the nodes holding the closures
+its calls are stamped with, or `"unstamped"` for a call without a `fastEvaluator`.
 -}
 stampOwners : Mono.MonoGraph -> Dict String (List String)
 stampOwners (Mono.MonoGraph g) =

@@ -19,17 +19,16 @@ the current op. It reports each jump that:
   - has a `target` that no enclosing joinpoint has as its `id`;
   - has a different number of operands from that joinpoint's parameters
     (the innermost enclosing one with the `id`);
-  - has an operand whose defined type (from the op result or block argument
-    that introduces it in the function,
-    `TestLogic.Generate.CodeGen.Invariants.typeEnvOfOp`) differs from the
+  - has an operand that no op result or block argument in the function
+    defines, or whose defined type
+    (`TestLogic.Generate.CodeGen.Invariants.typeEnvOfOp`) differs from the
     joinpoint's parameter type at the same position.
 
 The code generator lowers tail recursion to `scf.while` loops
-(`Compiler.GenerateMlir.TailRec`) and emits no `eco.joinpoint`, so on generated
-MLIR every `eco.jump` is reported. No code generator code emits one:
+(`Compiler.GenerateMlir.TailRec`) and emits no `eco.joinpoint`, so an
+`eco.jump` in a function it generates would be reported. It emits none:
 `Compiler.GenerateMlir.Expr.generateExpr` crashes on a `MonoTailCall` that
-`TailRec` did not lower (SD-12), rather than jumping to a joinpoint that does
-not exist.
+`TailRec` did not lower, rather than jumping to a joinpoint that does not exist.
 
 Among what is not checked: jumps and joinpoints outside a top-level
 `func.func`, and whether a joinpoint id is unique.

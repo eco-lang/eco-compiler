@@ -38,10 +38,9 @@ The tests:
     `/a0/r` found is a singleton. That arrow is the second stage of `add3 10`.
   - Test 2 asserts that every singleton id found at `useIt`'s `/a0/r` and at
     `useOne`'s `/a0` is one and the same id, and fails if either side has
-    none. Both positions hold `add3` with two arguments
-    supplied, reached once as the second stage of `add3 10` and once built
-    directly as `(add3 10) 1`, so the assertion is that the two routes give
-    that value one member id.
+    none. Both positions hold `add3` with two arguments supplied, reached once
+    as the second stage of `add3 10` and once built directly as `(add3 10) 1`,
+    so the assertion is that the two routes give that value one member id.
   - Test 3 asserts that at least one `useF` row has an `/a0`, and that every
     `/a0` found is a singleton whose member the graph's `lssMemberOrigins`
     records as the accessor `.name`, the argument there.

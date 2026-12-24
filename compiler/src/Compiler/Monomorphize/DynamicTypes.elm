@@ -1,34 +1,35 @@
 module Compiler.Monomorphize.DynamicTypes exposing (run, findFunction, typeName)
 
-{-| Gives eco/system's Dynamic kernels the types they are used at, and rejects the
-uses that cannot be supported (plans/dynamic.md, step 4).
+{-| A `Dynamic` value carries the run-time id of its type, and the kernel that
+makes one of an Elm value must be told that id. This module finds the type at
+each call that needs an id, and rejects the uses that cannot be supported.
 
-`Dynamic.from : a -> Dynamic` and `Dynamic.witness : Witness a` need the id
-of `a` in the type table at run time. They reach the kernel through
-`Dynamic.Internal`'s wrappers `from v = Eco.Kernel.Dynamic.from v` and
-`witnessFor u = Eco.Kernel.Dynamic.witnessFor u`, which monomorphization
-specializes per type like any Elm definition, so inside each specialization the
-kernel call has a concrete type: its argument's for `from`, its result's
-`Witness a` for `witnessFor`. `run` records that type, before wrapper erasure,
-in the call's `CallInfo.printType`, which every later pass keeps and compares
-(so two calls at different source types are never merged), and code generation
-passes its type id to the kernel's `_typed` symbol, as for `Debug.toString`.
+It handles two kernels: `Eco.Kernel.Dynamic.from`, which makes a `Dynamic`
+of a value, and `Eco.Kernel.Dynamic.witnessFor`, which makes a `Witness a`, a
+value that stands for the type `a`. Each is called in a polymorphic Elm wrapper,
+in the module `Dynamic.Internal`. Monomorphization makes a copy of the wrapper
+for each type it is used at, so the kernel call in a copy shows that type: in
+its argument for `from`, and in its result for `witnessFor`.
+`run` records it in the call's `CallInfo.printType`. Code generation passes the
+kernel the id of that type.
 
-It runs right after monomorphization, on pruned and closed types (Prune closes
-`number` variables, but not inside `printType`, so the field must be set after
-it).
+The types must be closed before `run` sees them. Pruning, which turns open
+`number` variables into `Int`, leaves the types in `printType` as they are.
 
-It also rejects a witness of a type a Dynamic value cannot be soundly recovered
-at: one containing a function, anywhere, or a type whose values hold functions
-(`Visibility.functionBearingTypes`: `Cmd`, `Task`, `Decoder`, ...), since
-lambda-set specialization assumes it knows every closure a call site receives
-and type ids ignore lambda sets; and one with a type variable nothing fixed,
-whose id is shared with every other such variable. `from` accepts every type: a
-value only goes into a Dynamic there. The error names each use outside
-eco/system that leads to the rejected witness.
+A witness allows a value to be taken out of a `Dynamic` at the witnessed type.
+For two kinds of type that can be unsound, and `run` rejects the witness:
 
-`findFunction` and `typeName` are shared with `Compiler.Monomorphize.PortTypes`,
-which rejects port and flags types by the same rule.
+  - A type with a function in it, or with a type whose values hold functions,
+    such as `Cmd`, `Task` or a `Decoder`
+    (`Compiler.IR.Kernel.Visibility.functionBearingTypes`). Type ids ignore
+    lambda sets, so a function could reach a call that was compiled for a known
+    set of functions that leaves it out.
+  - A type with a type variable that nothing fixed. Different unfixed variables
+    have one type id, so the id does not tell what the value is.
+
+`from` accepts any type, since it only puts a value in.
+
+`findFunction` and `typeName` also serve `Compiler.Monomorphize.PortTypes`.
 
 @docs run, findFunction, typeName
 
@@ -46,9 +47,19 @@ import Set exposing (Set)
 import System.Crash
 
 
-{-| Returns `graph` with `printType` set on every call of the Dynamic kernels
-`from` and `witnessFor`, or `Err` with a `DYNAMIC TYPE` message listing each
-rejected witness.
+{-| Returns `graph` with `printType` set on the calls of the Dynamic kernels
+`from` and `witnessFor`, or `Err` when a witness is rejected.
+
+The error starts with the line `DYNAMIC TYPE`. Each line after it names a
+specialization, a position, the type and the reason. The specialization
+named is one outside the package eco/system that refers to a rejected witness,
+directly or through specializations of eco/system, if there is one. It can be
+from eco/experimental, the package of `Dynamic`. If there is none, the line names
+the specialization that holds the witness, and the position is not a real one.
+
+It crashes when either kernel is used other than as a call's callee, or when the
+result of `witnessFor` is not a `Witness`.
+
 -}
 run : Mono.MonoGraph -> Result String Mono.MonoGraph
 run (Mono.MonoGraph graph) =
@@ -87,7 +98,7 @@ run (Mono.MonoGraph graph) =
 
 
 {-| Returns `node` with `printType` set on its Dynamic kernel calls, and crashes
-when a typed Dynamic kernel is referred to other than as a call's callee.
+when `from` or `witnessFor` is referred to other than as a call's callee.
 -}
 setPrintTypes : Mono.MonoNode -> Mono.MonoNode
 setPrintTypes node =
@@ -110,6 +121,10 @@ setPrintTypes node =
             node
 
 
+{-| Returns the call `expr` with `printType` set when it calls the Dynamic kernel
+`from` with one argument, or `witnessFor`, and `Nothing` for any other
+expression. Crashes when the result of `witnessFor` is not a `Witness`.
+-}
 setPrintType : Mono.MonoExpr -> Maybe Mono.MonoExpr
 setPrintType expr =
     case expr of
@@ -133,6 +148,10 @@ setPrintType expr =
             Nothing
 
 
+{-| Counts `expr` in a pair: the calls of `from` and `witnessFor`, then the
+references to them. A fold over an expression visits the callee of a call too,
+so the two numbers are equal when each reference is a callee.
+-}
 countTyped : Mono.MonoExpr -> ( Int, Int ) -> ( Int, Int )
 countTyped expr ( calls, refs ) =
     case expr of
@@ -154,6 +173,8 @@ countTyped expr ( calls, refs ) =
             ( calls, refs )
 
 
+{-| Tells whether the Dynamic kernel `name` is `from` or `witnessFor`.
+-}
 isTyped : String -> Bool
 isTyped name =
     name == "from" || name == "witnessFor"
@@ -163,7 +184,8 @@ isTyped name =
 -- CHECKING WITNESSES
 
 
-{-| Adds to `acc` the reason a `witnessFor` call in `expr` is rejected, if it is.
+{-| Adds to `acc` why `expr` is rejected, if it is a `witnessFor` call at a type
+that cannot have a witness. The expressions inside `expr` are not looked at.
 -}
 checkExpr : Mono.LayoutMap (List Mono.CtorShape) -> Mono.MonoExpr -> List String -> List String
 checkExpr shapes expr acc =
@@ -185,7 +207,7 @@ checkExpr shapes expr acc =
             acc
 
 
-{-| Why a witness of `t` is rejected, or `Nothing`.
+{-| Returns why a witness of `t` is rejected, or `Nothing` when it is not.
 -}
 rejection : Mono.LayoutMap (List Mono.CtorShape) -> Mono.MonoType -> Maybe String
 rejection shapes t =
@@ -201,10 +223,15 @@ rejection shapes t =
                 Nothing
 
 
-{-| Looks through the types in `stack` (and the constructors of the custom types
-among them, once each, as `shapes` gives them) for a function, or a type whose
-values hold functions (`Visibility.functionBearingTypes`), and says which it
-found. `seen` holds the custom types already entered; start it empty.
+{-| Looks through the types in `stack` for a function type, or a type whose values
+hold functions (`Compiler.IR.Kernel.Visibility.functionBearingTypes`). Returns
+text that names the first one found, or `Nothing`.
+
+A custom type is searched through its type arguments, used in a field or not,
+and through the constructor fields that `shapes` gives for it; one missing from
+`shapes` is searched through its arguments alone. `seen` holds the custom types
+already entered, and should be empty at first.
+
 -}
 findFunction : Mono.LayoutMap (List Mono.CtorShape) -> List Mono.MonoType -> Mono.LayoutMap () -> Maybe String
 findFunction shapes stack seen =
@@ -246,13 +273,17 @@ findFunction shapes stack seen =
                     findFunction shapes rest seen
 
 
-{-| An Elm-like name of `t`, for messages.
+{-| Returns `t` written much as in Elm source, for messages. A custom type has its
+module's name in front, and every type variable is written `a`.
 -}
 typeName : Mono.MonoType -> String
 typeName t =
     typeNameHelp False t
 
 
+{-| Does what `typeName` does, in parentheses when `nested` is `True` and the text
+is a function type or a type applied to arguments.
+-}
 typeNameHelp : Bool -> Mono.MonoType -> String
 typeNameHelp nested t =
     let
@@ -311,9 +342,16 @@ typeNameHelp nested t =
 -- LOCATING THE USES
 
 
-{-| One message per use outside eco/system of a specialization that leads to a
-rejected witness, each naming the user's specialization and position; the
-eco/system specializations themselves when no outside use is found.
+{-| Returns the lines of the error message for the rejected witnesses in
+`reasonsBySpec`, which maps a SpecId to the reasons found in it.
+
+A specialization _leads to_ a rejected witness when it is in `reasonsBySpec`, or
+when it is from eco/system and refers to one that leads to a rejected witness.
+There is a line for each reference to such a specialization, and each of its
+reasons, from a specialization of any other package, with equal lines given
+once. When there is no such reference, the lines name the specializations in
+`reasonsBySpec` themselves, with no real position.
+
 -}
 locate : Mono.SpecializationRegistry -> Array.Array (Maybe Mono.MonoNode) -> Dict Int (List String) -> List String
 locate registry nodes reasonsBySpec =
@@ -341,7 +379,7 @@ locate registry nodes reasonsBySpec =
         allRefs =
             List.map (\i -> ( i, refsOf i )) (List.range 0 (Array.length nodes - 1))
 
-        -- eco/system specializations that reach a rejected witness, with the reasons, to a fixed point.
+        -- Adds the eco/system specializations that refer to one in `reach`, until none is new.
         spread : Dict Int (List String) -> Dict Int (List String)
         spread reach =
             let
@@ -399,6 +437,8 @@ locate registry nodes reasonsBySpec =
         unique outside
 
 
+{-| Returns `xs` without repeats, each string at the place where it first occurs.
+-}
 unique : List String -> List String
 unique xs =
     List.foldl
@@ -415,6 +455,9 @@ unique xs =
         |> List.reverse
 
 
+{-| Returns one line of the error message: the specialization `where_`, the start
+of the region, and the reason.
+-}
 message : String -> A.Region -> String -> String
 message where_ (A.Region (A.Position line col) _) reason =
     where_
@@ -427,6 +470,9 @@ message where_ (A.Region (A.Position line col) _) reason =
         ++ "."
 
 
+{-| Tells whether the specialization `specId` is of a global defined in the package
+eco/system.
+-}
 isEcoSystem : Mono.SpecializationRegistry -> Int -> Bool
 isEcoSystem registry specId =
     case Array.get specId registry.reverseMapping |> Maybe.andThen identity of
@@ -437,8 +483,8 @@ isEcoSystem registry specId =
             False
 
 
-{-| The name of the specialization `specId` as `Module.name`, as
-`Compiler.Monomorphize.ValidateLimits` names it.
+{-| Returns the name of the specialization `specId` as `Module.name`, an accessor
+as `.field`, or `<spec N>` when the registry has no entry for it.
 -}
 specName : Mono.SpecializationRegistry -> Int -> String
 specName registry specId =
@@ -457,6 +503,9 @@ specName registry specId =
 -- NODES
 
 
+{-| Returns the expression a node holds: the body of a definition, of a
+tail-recursive function or of a port. Other nodes have none.
+-}
 nodeExpr : Mono.MonoNode -> Maybe Mono.MonoExpr
 nodeExpr node =
     case node of
@@ -476,6 +525,9 @@ nodeExpr node =
             Nothing
 
 
+{-| Returns `node` with the expression that `nodeExpr` gives replaced by `e`, or
+`node` unchanged when it has none.
+-}
 withNodeExpr : Mono.MonoNode -> Mono.MonoExpr -> Mono.MonoNode
 withNodeExpr node e =
     case node of

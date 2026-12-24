@@ -15,28 +15,28 @@ others are naturally statements. A literal or a call is an expression; a `let`,
 a tail call or a `case` needs variable declarations, loops and `break`s. So
 `generate` returns `Code`, which is either one expression or a block of
 statements, and the caller converts it to whichever form its context needs.
-`codeToExpr` turns a block into an immediately called function, and
-`codeToStmtList` turns an expression into a `return`.
+`codeToExpr` gives it as one expression, and `codeToStmtList` as a list of
+statements.
 
 The second is that the data representation depends on the `Mode`, whose meaning
-`Compiler.GenerateJs.Mode` states. In a development build, constructors are
-objects tagged with their name in the `$` property, an enumeration constructor
-or a single-field wrapper ("box") is referred to by its global name, `()` is
-`_Utils_Tuple0`, and a `Char` is wrapped by `_Utils_chr`. In a production build,
-constructors are tagged with an integer, an enumeration constructor is that bare
-integer, a box is the wrapped value itself, `()` is `0`, a `Char` is a plain
-string, and record fields are renamed to their short names. Code that builds
-or inspects constructors, `Char`s, `()` and record fields therefore branches on
-the mode.
+`Compiler.GenerateJs.Mode` states. A `Bool` is a JavaScript Boolean in both.
+Otherwise, in a development build, a constructor usually builds an object tagged
+with its name in the `$` property, an enumeration constructor or a single-field
+wrapper ("box") is referred to by its global name, `()` is `_Utils_Tuple0`, and a
+`Char` is wrapped by `_Utils_chr`. In a production build, the usual tag is an
+integer, an enumeration constructor is that bare integer, a box is the wrapped
+value itself, `()` is `0`, a `Char` is a plain
+string, and record fields are renamed to their short names. Several functions
+here branch on the mode for this reason.
 
 Functions are curried in Elm. A function of two to nine parameters is wrapped
 in one of the runtime helpers `F2` to `F9`, and a call with two to nine
 arguments goes through `A2` to `A9`; other arities are curried and applied one
-argument at a time. Calls to some `elm/core` functions are written inline:
-arithmetic, Boolean and `Bitwise` operators as JavaScript operators,
-`Tuple.first` and `Tuple.second` as property accesses, `<|` and `|>` as a direct
-call, `++` as a `+` chain when a string literal is involved, and comparisons as
-operators when a literal is involved.
+argument at a time. Calls to some `elm/core` functions are written inline, such
+as `+` as the JavaScript operator, `Tuple.first` as a property access, and `++`
+as a `+` chain when a string literal is involved. A comparison operator such as
+`==` or `<` calls no kernel function when one side is written as a JavaScript
+literal, which a negative `Int` and a development build's `Char` are not.
 
 A tail call becomes a `continue` of a `while (true)` loop labelled with the
 function's name. A `case` becomes a decision tree of `if` and `switch`
@@ -90,8 +90,8 @@ import System.Crash exposing (crash)
 import Utils.Main as Utils
 
 
-{-| Generates `expression` as a single JavaScript expression, wrapping a
-statement block in an immediately called function.
+{-| Generates `expression` as a single JavaScript expression, turning a
+statement block into one as `codeToExpr` does.
 -}
 generateJsExpr : Mode.Mode -> ModuleName.Canonical -> Opt.Expr -> JS.Expr
 generateJsExpr mode parentModule expression =
@@ -126,11 +126,11 @@ generate mode parentModule expression =
 
         Opt.Int (A.Region start _) int ->
             if int < 0 then
-                -- A negative literal value (a hex literal at or above 2^63, or a
-                -- folded negation) is written as a negation of its magnitude, so
+                -- A negative value is written as a negation of its magnitude, so
                 -- it is parenthesized where it must be: an atomic `-1` after a
                 -- prefix `-` would print `--1`, which is not JS. The magnitude
-                -- is taken from the text, which is exact even for `-2^63`.
+                -- is taken from the text, because negating `-2^63` overflows
+                -- where `Int` has 64 bits.
                 JS.ExprTrackedFloat parentModule start (String.dropLeft 1 (String.fromInt int))
                     |> JS.ExprPrefix JS.PrefixNegate
                     |> JsExpr
@@ -143,9 +143,9 @@ generate mode parentModule expression =
                 text =
                     String.fromFloat float
             in
-            -- From 1e21 on the text is in exponent form ("1e+21"), where ".0" is not JS.
-            -- Infinity and NaN print as JS identifiers, which take no ".0" either;
-            -- testing them first also keeps `floor` away from them.
+            -- Text in exponent form ("1e+21") takes no ".0". Infinity and NaN print as
+            -- JS identifiers, which take none either; testing them first also keeps
+            -- `floor` away from them.
             (if not (isInfinite float) && not (isNaN float) && float == toFloat (floor float) && not (String.contains "e" text) && not (String.contains "." text) then
                 text ++ ".0"
 
@@ -380,7 +380,7 @@ codeToStmt code =
 
 
 {-| A reference to the runtime function `_Utils_chr`, which a development build
-wraps around every `Char` value.
+wraps around each `Char` literal.
 -}
 toChar : JS.Expr
 toChar =
@@ -395,8 +395,9 @@ toChar =
 fields: a function of the fields (wrapped as `generateFunction` does) returning
 an object whose `$` property is the tag and whose fields are named `a`, `b`, and
 so on. The tag is the constructor's name in development and an integer in
-production, which is its index except for `Dict`'s two red-black constructors,
-tagged `-1` and `-2`. With arity 0 the result is the object itself.
+production. The integer is `index`, except that `Dict`'s two red-black
+constructors have `-1` and `-2` and the constructor of eco/system's `SeqDict` has
+`-3`. With arity 0 the result is the object itself.
 -}
 generateCtor : Mode.Mode -> Opt.Global -> Index.ZeroBased -> Int -> Code
 generateCtor mode (Opt.Global home name) index arity =
@@ -424,10 +425,8 @@ generateCtor mode (Opt.Global home name) index arity =
 except for the reserved negative tags. `Dict`'s `RBNode_elm_builtin` and
 `RBEmpty_elm_builtin` get the negative of their one-based index (`-1` and
 `-2`), which elm/core's `_Utils_eqHelp` relies on. eco/system's
-`SeqDict.SeqDict_elm_builtin` (`CtorTag.seqDictModule`) gets `-3`, so that
-eco/system's FNV kernel (`_FNV_isSeqDict`) and the kernel override
-`compiler/kernel-overrides/SeqDictEquality.js` can tell a SeqDict from every
-other one-constructor value, which is `0` (plans/js-kernel-overrides.md §5).
+`SeqDict.SeqDict_elm_builtin` (`CtorTag.seqDictModule`) gets `-3`, by which
+eco/system's FNV kernel (`_FNV_isSeqDict`) recognises a SeqDict.
 The tag is used where a constructor is built and in `case` tests alike.
 -}
 ctorToInt : ModuleName.Canonical -> Name.Name -> Index.ZeroBased -> Int
@@ -471,8 +470,8 @@ generateTrackedRecord mode parentModule region fields =
     JS.ExprTrackedObject parentModule region (List.map toPair (EveryDict.toList fields))
 
 
-{-| Returns the JavaScript property name of a record field: the field's own name
-in development, and its short name in production. Crashes in production for a
+{-| Returns the JavaScript property name of a record field: `JsName.fromLocal` of
+its name in development, and its short name in production. Crashes in production for a
 field missing from the short-name table.
 -}
 generateField : Mode.Mode -> Name.Name -> JsName.Name
@@ -498,8 +497,8 @@ generateField mode name =
 
 `Debug.todo` becomes a call of the kernel's `todo` with the module name and
 `region`, so that the crash can say where it came from. When
-`unhandledValueName` is present the `todo` stands for an unhandled `case`
-branch, and the kernel's `todoCase` also receives the value being matched.
+`unhandledValueName` is present it is a call of the kernel's `todoCase` instead,
+which also receives the variable of that name.
 Any other `Debug` function is a plain reference.
 
 -}
@@ -550,7 +549,7 @@ positionToJsExpr (A.Position line column) =
 
 {-| Generates a function of `args` returning `body`: wrapped in `F2` to `F9` for
 two to nine parameters, and otherwise written as nested one-parameter
-functions.
+functions. With no parameters the result is `body` itself.
 -}
 generateFunction : List JsName.Name -> Code -> Code
 generateFunction args body =
@@ -650,7 +649,7 @@ generateCallHelp mode parentModule pos func args =
 
 {-| Generates an ordinary call of the global `home.name` on already generated
 `args`. The reference is tracked for the source map unless `pos` is line 0,
-column 0, the position of synthesized code.
+column 0, the start of `A.zero`, which stands for a value with no source location.
 -}
 generateGlobalCall : ModuleName.Canonical -> A.Position -> ModuleName.Canonical -> Name.Name -> List JS.Expr -> JS.Expr
 generateGlobalCall parentModule ((A.Position line col) as pos) home name args =
@@ -690,9 +689,9 @@ callHelpers =
 -- ====== CORE CALLS ======
 
 
-{-| Generates a call of a global from `elm/core`, writing it inline where the
-module's helper knows how: `Basics`, `Bitwise`, `Tuple` and `Elm.JsArray`
-(`Name.jsArray`). Any other call is an ordinary call.
+{-| Generates a call of a global from `elm/core`. `Basics`, `Bitwise`, `Tuple`
+and `Elm.JsArray` (`Name.jsArray`) each have a helper that writes some calls
+inline. Any other call is an ordinary call.
 -}
 generateCoreCall : Mode.Mode -> ModuleName.Canonical -> A.Position -> Opt.Global -> List Opt.Expr -> JS.Expr
 generateCoreCall mode parentModule pos (Opt.Global ((ModuleName.Canonical _ moduleName) as home) name) args =
@@ -796,10 +795,10 @@ generateBitwiseCall parentModule pos home name args =
 
 With one argument, `not` and `negate` become prefix operators, `toFloat` is the
 argument itself, and `truncate` is `| 0`. With two, `++` goes to `append`, `<|`
-and `|>` become a call of the function on the value, arithmetic and the
-Boolean operators become JavaScript operators, `//` is a division followed by
-`| 0`, `remainderBy` is `%` with its arguments swapped, and equality and
-ordering go through `equal`, `notEqual` and `cmp`. `<<` and `>>` are not
+and `|>` go to `apply`, `+`, `-`, `*`, `/`, `&&`, `||` and `xor` become
+JavaScript operators, `//` is a division followed by
+`| 0`, `remainderBy` is `%` with its arguments swapped, and `==`, `/=`, `<`, `>`,
+`<=` and `>=` go through `equal`, `notEqual` and `cmp`. `<<` and `>>` are not
 inlined. Any other call, or another argument count, is an ordinary call.
 
 -}
@@ -904,8 +903,8 @@ generateBasicsCall mode parentModule pos home name args =
             List.map (generateJsExpr mode parentModule) args |> generateGlobalCall parentModule pos home name
 
 
-{-| Generates `left == right`: a JavaScript comparison when either side is a
-literal, and otherwise the structural `_Utils_eq`.
+{-| Generates `left == right`: with `strictEq` when either side is a literal, and
+otherwise as a call of the structural `_Utils_eq`.
 -}
 equal : JS.Expr -> JS.Expr -> JS.Expr
 equal left right =
@@ -916,8 +915,8 @@ equal left right =
         JS.ExprCall (JS.ExprRef (JsName.fromKernel Name.utils "eq")) [ left, right ]
 
 
-{-| Generates `left /= right`: a JavaScript comparison when either side is a
-literal, and otherwise the negation of `_Utils_eq`.
+{-| Generates `left /= right`: with `strictNEq` when either side is a literal, and
+otherwise as the negation of `_Utils_eq`.
 -}
 notEqual : JS.Expr -> JS.Expr -> JS.Expr
 notEqual left right =
@@ -943,8 +942,9 @@ cmp idealOp backupOp backupInt left right =
             (JS.ExprInt backupInt)
 
 
-{-| Returns `True` for a string, number or Bool literal, the values a JavaScript
-comparison operator compares correctly.
+{-| Returns `True` for a string, number or Bool literal. `equal`, `notEqual` and
+`cmp` call no kernel function when either side is one. A negative `Int` gives
+`False`, since it is generated as a negation.
 -}
 isLiteral : JS.Expr -> Bool
 isLiteral expr =
@@ -988,10 +988,9 @@ apply func value =
             Opt.Call (Maybe.withDefault A.zero (exprRegion func)) func [ value ]
 
 
-{-| Returns the source region of a function-typed expression that `apply`
-calls, if its constructor carries one. Only the constructors an expression of a
-function type can have (other than the accessor and call `apply` handles itself)
-are inspected; any other expression gives `Nothing`.
+{-| Returns the source region of a function that `apply` calls, if its
+constructor carries one. The accessor and the call, which `apply` handles itself,
+and constructors that cannot be a function, such as literals, give `Nothing`.
 -}
 exprRegion : Opt.Expr -> Maybe A.Region
 exprRegion expr =
@@ -1211,7 +1210,7 @@ generateDef mode parentModule def =
 
 
 {-| Generates the tail-recursive function `name` of `argNames`: its body runs in
-a `while (true)` loop labelled `name`, which each tail call in the body
+a `while (true)` loop labelled `name`, which a tail call of `name` in the body
 `continue`s.
 -}
 generateTailDef : Mode.Mode -> ModuleName.Canonical -> Name.Name -> List (A.Located Name.Name) -> Opt.Expr -> Code
@@ -1409,7 +1408,7 @@ generateDecider mode parentModule label root decisionTree =
             ]
 
 
-{-| Generates one test of a test chain as a Boolean expression on the value at
+{-| Generates one test of a test chain as an `if` condition on the value at
 `path`.
 
 A constructor test compares the tag: the `$` property in development, and in
@@ -1586,8 +1585,9 @@ pathToJsExpr mode root path =
 
 A `Static` main (a plain view) is passed to `_VirtualDom_init` with the
 arguments `0` and `0`. A `Dynamic` main (a program) is called with the flags
-decoder and then the debugger metadata, which is a JSON description of the
-message type in a debug build and `0` otherwise.
+decoder and then the debugger metadata, which in a debug build is a JSON object
+with the version of Elm and a description of the message type, and is `0`
+otherwise.
 
 -}
 generateMain : Mode.Mode -> ModuleName.Canonical -> Opt.Main -> JS.Expr
@@ -1613,9 +1613,9 @@ call arg func =
     JS.ExprCall func [ arg ]
 
 
-{-| Generates the debugger metadata passed to `main`: a JSON object of the
-compiler version and the types reachable from the message type in a debug
-build, and `0` otherwise.
+{-| Generates the debugger metadata passed to `main`: in a debug build a JSON
+object of the version of Elm this compiler implements and the types
+`Extract.fromMsg` finds for the message type, and `0` otherwise.
 -}
 toDebugMetadata : Mode.Mode -> Can.Type Name -> JS.Expr
 toDebugMetadata mode msgType =

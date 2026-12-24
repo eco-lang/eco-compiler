@@ -1,9 +1,16 @@
 module SeqSetTest exposing (main)
 
-{-| The SeqSet API keeps insertion order (eco/system's `SeqSet`, a SeqDict of `True`s): duplicates
-keep their first position, a removed and re-inserted value goes to the end, `union` keeps the second
-set's order, `map` keeps the first position of values that collapse, and `==` compares insertion
-order while `unorderedEquals` does not.
+{-| The order of a SeqSet's values is part of what its functions promise, and a wrong order is easy
+to miss, since `member` still works. The test calls the functions on small sets and logs what they
+give. The rules it checks:
+
+  - a duplicate keeps the place of its first occurrence;
+  - a value that was removed and is inserted again goes to the end;
+  - `union` gives the second set's values first, in their order, then those that only the first has;
+  - `intersect` and `diff` keep the first set's order;
+  - values that `map` makes equal keep the place of the first;
+  - `==` compares the order, and `unorderedEquals` does not;
+  - values that are not `comparable`, here a custom type with a record inside, can be members.
 
 -}
 
@@ -28,11 +35,15 @@ import System
 import Task
 
 
+{-| The values 3, 1 and 2, in that order; the list it is made from repeats 1.
+-}
 s : SeqSet Int
 s =
     SeqSet.fromList [ 3, 1, 2, 1 ]
 
 
+{-| A type whose values are not `comparable`.
+-}
 type Shape
     = Circle Float
     | Rect { w : Int, h : Int }
@@ -43,6 +54,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Logs one line for each group of checks.
+-}
 report : () -> ()
 report () =
     let
@@ -89,7 +102,6 @@ report () =
                 , SeqSet.fromList [ 1, 2 ] == SeqSet.insert 2 (SeqSet.singleton 1)
                 ]
 
-        -- Values that are not `comparable`: a custom type holding a record.
         shapes =
             SeqSet.fromList [ Circle 1.5, Rect { w = 2, h = 3 } ]
 

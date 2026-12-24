@@ -1,9 +1,22 @@
 module ListScratchNestedTest exposing (main)
 
-{-| The list scratch stack is pushed to inline (plans/native-perf-gaps-from-jvm-study.md P4.1): each push
-re-reads the stack's arrays, so a nested accumulation that grows them (a `List.range` of up to 2,999 elements,
-past the first 1,024 entries) leaves the outer loop nothing stale, and the boxed entries (Strings allocated
-every iteration, across many minor collections) are kept current by the root scanner.
+{-| A list built while another list is still being built does not disturb it.
+
+
+## eco
+
+Native code collects the elements of a list that a loop builds on a per-thread stack, the list
+scratch stack, and makes the list from them at the end. The code that pushes an element is inline
+and reads the addresses of the stack's arrays again at each push. Had it kept them, a nested build
+that makes the arrays grow would leave the outer loop writing to freed memory.
+
+Here `label` builds a list of up to 2,999 elements for each element of the outer list, while the
+arrays start with room for 1,024. The outer elements are Strings, allocated at every step, so there
+is enough allocation for many minor collections while they wait on the stack, where the root scanner
+has to keep them current. The `nested` line does the inner build in the callback of a `List.map`.
+
+The lines check the length of the list, its first and last elements, the total length of its
+Strings, and the sum of the inner lengths.
 
 -}
 
@@ -13,11 +26,15 @@ every iteration, across many minor collections) are kept current by the root sca
 -- CHECK: nested: 89970000
 
 
+{-| Returns `i` and the length of a list of `modBy 3000 i` elements, which it builds, as in `"1:1"`.
+-}
 label : Int -> String
 label i =
     String.fromInt i ++ ":" ++ String.fromInt (List.length (List.range 1 (modBy 3000 i)))
 
 
+{-| Returns the labels of `i` to `n` after the reverse of `acc`, in a loop that conses each label.
+-}
 build : Int -> Int -> List String -> List String
 build i n acc =
     if i > n then

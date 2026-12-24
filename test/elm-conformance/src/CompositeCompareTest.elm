@@ -1,12 +1,25 @@
 module CompositeCompareTest exposing (main)
 
-{-| `compare`, `<`, `<=`, `>` and `>=` on tuples and lists of comparables, compared inline since
-plans/eco-span-06-eta-expand.md E1. The values reach the comparison as function arguments (through
-`List.map2` and the `Dict` and `Set` functions), so each is a heap value, the case the inline sequence
-handles. Covered: pairs and triples of Int, Float, Char and String (`""` against non-empty), nested tuples,
-lists (empty, a proper prefix, equal, a long one chunked through `List.reverse` twice), lists of pairs, lists
-of lists and of Strings, every operation, `Dict` and `Set` with pair and list keys, and `List.sortWith
-compare`. No NaN: eco orders Floats totally (CGEN_086), which JavaScript does not. Recorded from Elm on node.
+{-| `compare`, `<`, `<=`, `>` and `>=` on tuples and lists of comparables, which compiled native
+code compares inline, part by part, where the type is known.
+
+The operands reach the comparison as function arguments, through `List.map2` and the `Dict` and
+`Set` functions, so that each is a heap value, the case the inline sequence is for. The `compare`
+rows cover:
+
+  - pairs and triples of Int, Float, Char and String, with `""` against non-empty Strings, and
+    nested pairs;
+  - lists: empty, a proper prefix, equal, and long ones, where `List.reverse` applied twice gives
+    the chunked form of a list;
+  - lists of pairs, of lists and of Strings.
+
+`ops` and `listOps` check the four operators, on pairs of Ints and on lists of Ints. The last rows
+use pairs and lists as `Dict` keys, pairs of Floats in a `Set`, and `List.sortWith compare`.
+
+There is no NaN here: eco's `compare` puts NaN above every number and equal to itself, which
+JavaScript does not.
+
+The expected values are recorded from Elm on node.
 
 -}
 
@@ -32,11 +45,16 @@ import Dict
 import Set
 
 
+{-| Returns the results of `<`, `<=`, `>` and `>=`, in that order, for each two pairs at the same
+place.
+-}
 ops : List ( Int, Int ) -> List ( Int, Int ) -> List (List Bool)
 ops xs ys =
     List.map2 (\x y -> [ x < y, x <= y, x > y, x >= y ]) xs ys
 
 
+{-| Returns what `ops` does, for lists of Ints instead of pairs.
+-}
 listOps : List (List Int) -> List (List Int) -> List (List Bool)
 listOps xs ys =
     List.map2 (\x y -> [ x < y, x <= y, x > y, x >= y ]) xs ys

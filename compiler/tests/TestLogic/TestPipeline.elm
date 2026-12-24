@@ -67,59 +67,67 @@ no node.
 
 `runToCanonical`, `runToTypeCheck`, `runToPostSolve`, `runToTypedOpt`,
 `runToMono`, `runToGlobalOpt` and `runToMlir` (and their `Stage5` and
-`NoPreMono` variants) return the _cumulative artifacts_ of their stage: one
-record holding that stage's output together with the outputs of the earlier
-stages it ran, so that a test can inspect any of them. `runToAssigned` and the
-three `run*MonoWith*` functions return only their own stage's result. A stage
-that fails gives `Err` with a message; for canonicalization and type checking
+`NoPreMono` variants, and the variants that take a configuration) return the
+_cumulative artifacts_ of their stage: one record holding that stage's output
+together with the outputs of the earlier stages it ran, so that a test can
+inspect any of them. `runToAssigned` and the `runSolver*` and `runSubst*`
+functions return only their own stage's result. In these runners a stage that
+fails gives `Err` with a message; for canonicalization and type checking
 it carries only a count of errors, and for typed optimization nothing about
 the error. A stage that crashes is not caught.
 
 From `runToTypedOpt` on, the program is first given a _synthetic main_:
 `wrapWithMain` appends a `main` that returns
-`Html.text (Elm.Kernel.Debug.toString testValue)`. That `main` is a valid entry point for the typed
-optimizer, and it makes `testValue` reachable from the entry point that
-monomorphization starts at. A program run through these stages must define
-`testValue`, or the test run crashes. `runToCanonical`, `runToTypeCheck` and
-`runToPostSolve` do not add a `main`.
+`Html.text (Elm.Kernel.Debug.toString testValue)`. That `main` is a valid entry
+point for the typed optimizer, and it makes `testValue` reachable from the
+entry point that monomorphization starts at. A program run through these stages
+must define `testValue`, or the test run crashes. `runToCanonical`,
+`runToTypeCheck` and `runToPostSolve` do not add a `main`, and `runToReports`
+adds one only where `testValue` is defined and `main` is not.
 
-**Tests compile the way production compiles**
-(plans/staging-honesty-and-production-test-pipeline.md P1). From typed
-optimization on, every runner calls the build's own steps,
+**Tests compile the way production compiles.** If the harness put the passes
+together itself, a test could pass on a pipeline that no build runs. So after
+typed optimization the runners call the build's own steps,
 `Compiler.Pipeline.Steps`, which `Builder.Generate` also calls, under a whole
 `EcoConfig`:
 
   - `runToMono`, `runToGlobalOpt`, `runToMlir` use `productionConfig`
     (`Config.default`): the solver engine with lambda-set specialization,
     alias forwarding and η-expansion before monomorphization, the
-    post-inline prune, and global optimization with its CSE / CAF steps as
-    configured. MLIR is generated with the build's code generator context.
-    `Config.default` is optimized mode's defaults, as `eco make --optimize`
-    starts from for native output (plans/dev-and-optimized-modes.md).
+    representation passes, the post-inline prune, and global optimization
+    with its CSE / CAF steps as configured. MLIR is generated with the build's
+    code generator context. `Config.default` holds optimized mode's defaults,
+    which `eco make --optimize` starts from for native output; without
+    `--optimize` a native build starts from `Config.devDefaults`, which none of
+    the runners picks. `mono.validate` is off in `Config.default`, so the steps
+    that check only under it, such as `Steps.checkLayout`, check nothing here.
   - the `Stage5` variants use `stage5Config`, the substitution engine, which
     is how bootstrap Stage 5 compiles.
   - the `NoPreMono` variants skip the pre-monomorphization passes. They are
     not a production pipeline; a test uses one only to exercise a later pass
-    on input those passes would have rewritten, and says why.
+    on input those passes would have rewritten, and should say why.
   - `runSolverMonoWithLimits`, `runSolverMonoWithReport` and
-    `runSubstMonoWithLimits` stop after monomorphization under the given
-    watchdog limits.
+    `runSubstMonoWithLimits` stop after monomorphization and the
+    representation passes, under the given watchdog limits.
 
-What remains different from a build is the input, not the pipeline: the
-program is compiled against mock package interfaces rather than real
-packages, and MLIR is generated as one module rather than streamed. One step
-is left out of the `runTo*` runners above: the pattern-match checker
-(`Compiler.Nitpick.PatternMatches`), which `Compiler.Compile` runs between type
-checking and typed optimization, so a program with a missing pattern gets
-through them although `eco make` rejects it.
+Among what remains different from a build: the program is compiled against
+mock package interfaces rather than real packages, and MLIR is generated as
+one module rather than streamed. The runners above leave out the pattern-match
+checker (`Compiler.Nitpick.PatternMatches`), which `Compiler.Compile` runs
+between type checking and typed optimization, so a program with a missing
+pattern gets through them although `eco make` rejects it. No runner here makes
+the check by which `eco make --optimize` without `--debug` refuses a program
+that uses `Debug`.
 
 `runToReports` and `runToReportsThrough` are the runners for a program that
-may be rejected. They run every stage a build runs, in its order and with the
-pattern-match checker, and give the `Stage` that rejected the program with its
-reports as the production reporters render them (`Outcome`, `Reports`), so a
-test can check which error a user would see. `test/scripts/check-test-pipeline-production.sh`
-fails the `elm-tests` target if this module ever calls a compiler pass other
-than through `Compiler.Pipeline.Steps`.
+may be rejected. They run a build's stages up to global optimization, in its
+order and with the pattern-match checker, and give the `Stage` that rejected the
+program with its reports as the production reporters render them (`Outcome`,
+`Reports`), so a test can check which error a user would see.
+
+`test/scripts/check-test-pipeline-production.sh` fails the `elm-tests` target if
+this module imports one of the middle-end pass modules the script lists, since
+those passes are to be run through `Compiler.Pipeline.Steps`.
 
 -}
 
@@ -191,10 +199,11 @@ module and what `Compiler.Type.Solve.runWithIds` returns for it.
 `annotations` and `annotationVars` have no entries for let-bound names.
 `nodeTypes` and `nodeVars` are indexed by node id, and `nodeTypes` is as the
 solver left it, before PostSolve. `solverState` is a snapshot of the solver's
-point store, taken when solving finished; it is what later resolves a
-variable in `nodeVars` or `annotationVars` to its union-find root.
-`schemeBinderVars` is what `constrainWithIds` records for each annotated
-definition: the solver variable of each type variable its annotation binds.
+point store, taken after the solved types were read from it; it is what later
+resolves a variable in `nodeVars` or `annotationVars` to its union-find root.
+`schemeBinderVars` is what `constrainWithIds` records for annotated
+definitions, keyed by the definition's name: the solver variable of each type
+variable its annotation binds.
 
 -}
 type alias TypeCheckArtifacts =
@@ -252,7 +261,8 @@ the mock interfaces, and the monomorphized graph.
 `globalGraph` is the input monomorphization was given: the program's local
 graph plus an annotation for every mock-interface value, operator and
 constructor and a node for each kernel alias in `aliasedKernels`. `monoGraph`
-comes from the engine of the runner's configuration.
+comes from the engine of the runner's configuration, and is the graph after the
+representation passes (`Compiler.Pipeline.Steps.representation`).
 
 -}
 type alias MonoArtifacts =
@@ -269,11 +279,10 @@ type alias MonoArtifacts =
 
 {-| The cumulative artifacts of global optimization: the monomorphization
 artifacts plus `optimizedMonoGraph`, the result of running the
-post-monomorphization inliner and then
-`Compiler.MonoOpt.GlobalOptimize.globalOptimizeWithStats` on `monoGraph`.
+post-monomorphization inliner, the folding of `case`s on known constructors,
+the prune and then `globalOpt` on `monoGraph`.
 
-`monoGraph` is the graph before both passes, from the engine of the runner's
-configuration.
+`monoGraph` is the graph before those passes, as in `MonoArtifacts`.
 
 -}
 type alias GlobalOptArtifacts =
@@ -406,9 +415,9 @@ Between PostSolve and the typed optimizer it does what `Compiler.Compile`
 does at that point, through `stampLikeCompile`: it resolves the node and
 annotation variables to their union-find roots, stamps solver roots into the
 arrows of the node types and annotations, and gives the typed optimizer the
-normalized scheme roots of every definition. Without this step every arrow in
-a test program would carry `NoArrow`, and the solver engine, which gives
-arrows that share a solver root one identity, would find none to share.
+scheme roots it finds. Without this step every arrow in a test program would
+carry `NoArrow`, and the solver engine, which gives arrows that share a solver
+root one identity, would find none to share.
 
 Any error from the typed optimizer gives the same `Err` message.
 
@@ -549,11 +558,10 @@ stampLikeCompile input =
     }
 
 
-{-| The configuration of an optimized `eco make --optimize` with no config file:
-`Compiler.Config.default`
-(the solver engine with lambda-set specialization, the pre-monomorphization
-passes, the post-inline prune). `runToMono`, `runToGlobalOpt` and `runToMlir`
-compile under it.
+{-| The configuration `eco make --optimize` starts from for native output:
+`Compiler.Config.default` (the solver engine with lambda-set specialization, the
+pre-monomorphization passes, the post-inline prune). `runToMono`,
+`runToGlobalOpt` and `runToMlir` compile under it.
 -}
 productionConfig : Config.EcoConfig
 productionConfig =
@@ -561,9 +569,8 @@ productionConfig =
 
 
 {-| `productionConfig` with `names.typeDescs` off: the program's types as one
-`eco.type_table` (CGEN\_099) instead of one `eco.type_desc` per type (CGEN\_109,
-the default since plans/incremental-front-end-02-type-descriptors.md T11). For
-the checks of the table form, while the front end still emits it.
+`eco.type_table` instead of one `eco.type_desc` per type, which is the default.
+For the checks of the table form, while the front end still emits it.
 -}
 typeTableConfig : Config.EcoConfig
 typeTableConfig =
@@ -577,9 +584,9 @@ typeTableConfig =
     { d | names = { n | typeDescs = False } }
 
 
-{-| The configuration of bootstrap Stage 5, the other pipeline the project
-runs (`compiler/CMakeLists.txt`, `ECO_MONO_ENGINE=subst`): the default with
-the substitution engine. The `*Stage5` runners compile under it.
+{-| The configuration under which bootstrap Stage 5 compiles the compiler
+(`compiler/CMakeLists.txt`, `ECO_MONO_ENGINE=subst`): the default with the
+substitution engine. The `*Stage5` runners compile under it.
 -}
 stage5Config : Config.EcoConfig
 stage5Config =
@@ -601,7 +608,7 @@ type PreMonoPasses
     | WithoutPreMono
 
 
-{-| The name of a canonical module, the root module a test program's `main` is
+{-| Returns the name of a canonical module, the root module a test program's `main` is
 looked up in.
 -}
 moduleHome : Can.Module -> ModuleName.Canonical
@@ -610,8 +617,9 @@ moduleHome (Can.Module m) =
 
 
 {-| Runs `runToTypedOpt` on `srcModule` and then the build's steps up to and
-including monomorphization (`Compiler.Pipeline.Steps`: `prepareRoot`, `preMono`,
-`checkMinted`, `monomorphize`, `checkStageArity`, `checkLayout`) under
+including the representation passes (`Compiler.Pipeline.Steps`: `prepareRoot`,
+`preMono`, `checkMinted`, `monomorphize`, `checkStageArity`, `checkDynamic`,
+`checkPortTypes`, `checkLayout`, `representation`) under
 `ecoConfig`. The `Maybe String` is the LSS report, when the configuration asks
 for one.
 -}
@@ -624,7 +632,7 @@ monoWith ecoConfig passes srcModule =
             )
 
 
-{-| The steps of `monoWith` after typed optimization, giving a failed step's
+{-| Runs the steps of `monoWith` after typed optimization, giving a failed step's
 message as the step returned it.
 -}
 monoStepsFrom : Config.EcoConfig -> PreMonoPasses -> TypedOptArtifacts -> Result String ( MonoArtifacts, Maybe String )
@@ -674,9 +682,9 @@ monoStepsFrom ecoConfig passes { canonical, annotations, nodeTypes, kernelEnv, l
             )
 
 
-{-| `monoWith`, then the build's post-monomorphization steps
-(`Steps.inline`, `Steps.prune`, `Steps.checkPruned`, `globalOpt`,
-`Steps.checkStageArity`, `Steps.checkClosureStaging`).
+{-| Runs `monoWith`, then the build's post-monomorphization steps
+(`Steps.inline`, `Steps.knownCtorCase`, `Steps.prune`, `Steps.checkPruned`,
+`globalOpt`, `Steps.checkStageArity`, `Steps.checkClosureStaging`).
 -}
 globalOptWith : Config.EcoConfig -> PreMonoPasses -> Src.Module -> Result String GlobalOptArtifacts
 globalOptWith ecoConfig passes srcModule =
@@ -696,7 +704,7 @@ globalOpt ecoConfig g =
         |> Steps.hoist ecoConfig
 
 
-{-| The steps of `globalOptWith` after monomorphization.
+{-| Runs the steps of `globalOptWith` after monomorphization.
 -}
 globalOptStepsFrom : Config.EcoConfig -> MonoArtifacts -> Result String GlobalOptArtifacts
 globalOptStepsFrom ecoConfig a =
@@ -722,7 +730,7 @@ globalOptStepsFrom ecoConfig a =
             )
 
 
-{-| `globalOptWith`, then MLIR generation through the build's code generator
+{-| Runs `globalOptWith`, then MLIR generation through the build's code generator
 context (`Compiler.GenerateMlir.BackendModule.generateMlirModule ecoConfig`).
 -}
 mlirWith : Config.EcoConfig -> PreMonoPasses -> Src.Module -> Result String MlirArtifacts
@@ -748,8 +756,9 @@ mlirWith ecoConfig passes srcModule =
             )
 
 
-{-| Compiles `srcModule` the way a default `eco make` does, up to and including
-monomorphization: `productionConfig`, pre-monomorphization passes included.
+{-| Compiles `srcModule` the way `eco make --optimize` does for native output, up
+to and including monomorphization and the representation passes:
+`productionConfig`, pre-monomorphization passes included.
 -}
 runToMono : Src.Module -> Result String MonoArtifacts
 runToMono =
@@ -757,15 +766,15 @@ runToMono =
 
 
 {-| `runToMono`, then the post-monomorphization inliner, the post-inline prune
-and global optimization, as a default build runs them.
+and global optimization, as an optimized build runs them.
 -}
 runToGlobalOpt : Src.Module -> Result String GlobalOptArtifacts
 runToGlobalOpt =
     globalOptWith productionConfig WithPreMono
 
 
-{-| `runToGlobalOpt`, then MLIR generation in development mode. `mlirOutput`
-is the printed text of `mlirModule`.
+{-| `runToGlobalOpt`, then MLIR generation. `mlirOutput` is the printed text of
+`mlirModule`.
 -}
 runToMlir : Src.Module -> Result String MlirArtifacts
 runToMlir =
@@ -787,10 +796,10 @@ runToMonoWith ecoConfig =
     monoWith ecoConfig WithPreMono >> Result.map Tuple.first
 
 
-{-| `cfg` with every representation pass of plans/constructor-representation-levels.md
-switched off, for a test of what those passes remove: the unbox path of a
-wrapper, the shape of a wrapper type, a `case` on a constructor built in the
-same function.
+{-| Returns `cfg` with the optimizations of constructor representation switched off (the
+switches of `Config.ReprConfig`), for a test of what they remove: the unbox path
+of a wrapper, the shape of a wrapper type, a `case` on a constructor built in
+the same function.
 -}
 withoutReprPasses : Config.EcoConfig -> Config.EcoConfig
 withoutReprPasses cfg =
@@ -850,8 +859,8 @@ runToMlirStage5 =
 
 {-| `runToMono` WITHOUT the pre-monomorphization passes. Not a production
 pipeline: a test may use it only to exercise a later pass on input that alias
-forwarding or η-expansion would have rewritten first, and each caller says why
-in a comment. It also skips `Compiler.PreMono.TypedDebugValues`, so a `Debug`
+forwarding or η-expansion would have rewritten first, and should say why in a
+comment. It also skips `Compiler.PreMono.TypedDebugValues`, so a `Debug`
 function used as a value stays a kernel closure here.
 -}
 runToMonoNoPreMono : Src.Module -> Result String MonoArtifacts
@@ -875,9 +884,10 @@ runToMlirNoPreMono =
     mlirWith productionConfig WithoutPreMono
 
 
-{-| The global graph of `srcModule` after `Compiler.Pipeline.Steps.prepareRoot`
-has given it its ids under `productionConfig`, which is the kind of graph the
-pre-monomorphization passes work on in a build.
+{-| Returns the global graph of `srcModule` after
+`Compiler.Pipeline.Steps.prepareRoot` has given it its ids under
+`productionConfig`, which is the kind of graph the pre-monomorphization passes
+work on in a build.
 -}
 runToAssigned : Src.Module -> Result String EntryPrep.Assigned
 runToAssigned srcModule =
@@ -924,11 +934,12 @@ runSolverMonoWithReportNoPreMono limits lssConfig =
         >> Result.map (Tuple.mapFirst .monoGraph)
 
 
-{-| The solver engine's monomorphization (after the pre-monomorphization
-passes) under `productionConfig` with the given `names` settings, returning the
-graph as the engine gives it (before the representation passes) and the
-monomorphization keys dump (`names.monoKeys` with a non-empty
-`names.monoKeysDump`, NAME\_002).
+{-| Runs the solver engine (after the pre-monomorphization passes) under
+`productionConfig` with the given `names` settings, and returns the graph as the
+engine gives it, before the representation passes, with the dump of the
+monomorphization keys. There is a dump only with `names.monoKeys` on and
+`names.monoKeysDump` not empty. `names.monoKeys` with `names.stable` off gives
+`Err`.
 -}
 runSolverMonoKeys : Config.NamesConfig -> Src.Module -> Result String ( Mono.MonoGraph, Maybe String )
 runSolverMonoKeys names srcModule =
@@ -951,9 +962,10 @@ runSolverMonoKeys names srcModule =
             )
 
 
-{-| Runs the solver engine with the state file `state` of an earlier run
-(`names.specState`), and returns the graph and what the run gives back about the
-file.
+{-| Runs the solver engine (after the pre-monomorphization passes) under
+`productionConfig` with `state`: what to do with the state file, and the file of
+an earlier run if there is one. Returns the graph as the engine gives it, before
+the representation passes, and what the run gives back about the file.
 -}
 runSolverWithState : SpecState.Input -> Src.Module -> Result String ( Mono.MonoGraph, SpecState.Output )
 runSolverWithState state srcModule =
@@ -978,7 +990,7 @@ runSubstMonoWithLimits limits =
         >> Result.map (Tuple.first >> .monoGraph)
 
 
-{-| `productionConfig` with the given engine, watchdog limits and LSS
+{-| Returns `productionConfig` with the given engine, watchdog limits and LSS
 configuration.
 -}
 withMono : Config.MonoEngine -> Config.SpecLimits -> Config.LssConfig -> Config.EcoConfig
@@ -1008,8 +1020,8 @@ reaches them. The first four are the phases of `Compiler.Compile.compileTyped`:
     (`BadPatterns`);
   - `TypedOptimize`: the typed optimizer, which checks `main` (`BadMains`).
 
-`Monomorphize` is every step of the build after `Compiler.Compile`, from
-`Compiler.Pipeline.Steps.prepareRoot` to `checkClosureStaging`, whose failures
+`Monomorphize` is the steps of `Compiler.Pipeline.Steps` that the build runs after
+`Compiler.Compile`, from `prepareRoot` to `checkClosureStaging`, whose failures
 `Builder.Generate` reports as `Builder.Reporting.Exit.GenerateMonomorphizationError`.
 
 -}
@@ -1040,7 +1052,7 @@ type alias Reports =
     }
 
 
-{-| The name of a stage, for failure messages.
+{-| Returns the name of a stage, for failure messages.
 -}
 stageName : Stage -> String
 stageName stage =
@@ -1061,7 +1073,7 @@ stageName stage =
             "monomorphization"
 
 
-{-| Compiles `srcModule` as far as it gets, the way `eco make` does: the
+{-| Compiles `srcModule` as far as it gets, the way `eco make --optimize` does: the
 phases of `Compiler.Compile.compileTyped` in its order (canonicalization, type
 checking, pattern-match checking, typed optimization), then the build's steps
 after it, as `runToGlobalOpt` runs them under `productionConfig`. It gives the
@@ -1072,11 +1084,11 @@ and wording a user sees. A phase of `Compiler.Compile` fails with a
 `Compiler.Error.Error`, which `Builder.Reporting.ModuleError.toDoc` lays out
 for the module `src/Test.elm` of the project `/project`; a later step fails
 with a message that `Builder.Reporting.Exit.makeToReport` turns into a
-`GenerateMonomorphizationError` report (`MONOMORPHIZATION ERROR`, or `STAGE
-ARITY LIMIT` for a message that starts so). A test program has no source text,
-so the module's source is given as blank lines, as many as the module's
-definitions span: a report quotes blank lines where it would quote code, and
-the rest of its text is unchanged.
+`GenerateMonomorphizationError` report. Its title is `STAGE ARITY LIMIT`,
+`DYNAMIC TYPE` or `PORT TYPE` for a message that starts so, and
+`MONOMORPHIZATION ERROR` otherwise. A test program has no source text, so the
+module's source is given as blank lines (`blankSource`): a report quotes blank
+lines where it would quote code, and the rest of its text is unchanged.
 
 The program gets the synthetic `main` of `wrapWithMain` only when it defines
 `testValue` and no `main`; a program with a `main` of its own keeps it, so
@@ -1139,7 +1151,7 @@ runToReportsThrough last srcModule0 =
                                                     typedOptimizeForReports last localizer srcModule canonical tc
 
 
-{-| The stages of `runToReportsThrough` from typed optimization on.
+{-| Runs the stages of `runToReportsThrough` from typed optimization on.
 -}
 typedOptimizeForReports :
     Stage
@@ -1194,7 +1206,7 @@ hasMain (TOpt.LocalGraph data) =
     data.main /= Nothing
 
 
-{-| `srcModule` with the synthetic `main` of `wrapWithMain` when it defines
+{-| Returns `srcModule` with the synthetic `main` of `wrapWithMain` when it defines
 `testValue` and no `main`, and as it is otherwise.
 -}
 withEntryPoint : Src.Module -> Src.Module
@@ -1218,7 +1230,7 @@ withEntryPoint ((Src.Module data) as srcModule) =
         srcModule
 
 
-{-| The reports of `error`, a failure of one of the phases of
+{-| Renders the reports of `error`, a failure of one of the phases of
 `Compiler.Compile`, as `Builder.Reporting.ModuleError.toDoc` lays them out.
 -}
 renderModuleError : Stage -> Src.Module -> E.Error -> Reports
@@ -1238,7 +1250,7 @@ renderModuleError stage srcModule error =
     { stage = stage, titles = reportTitles text, text = text }
 
 
-{-| The report of a failed step after `Compiler.Compile`, whose message is
+{-| Renders the report of a failed step after `Compiler.Compile`, whose message is
 `message`, as `Builder.Generate` reports it.
 -}
 renderGenerateError : String -> Reports
@@ -1252,9 +1264,9 @@ renderGenerateError message =
     { stage = Monomorphize, titles = reportTitles text, text = text }
 
 
-{-| Source text of blank lines standing in for the text of `srcModule`, one
+{-| Returns source text of blank lines standing in for the text of `srcModule`, one
 more than the last row any of its values, custom types and aliases reaches, so
-that every region a report quotes is within it.
+that a region a report quotes from one of those is within it.
 -}
 blankSource : Src.Module -> String
 blankSource (Src.Module data) =
@@ -1273,7 +1285,7 @@ blankSource (Src.Module data) =
     String.repeat (lastRow + 1) "\n"
 
 
-{-| The titles of the reports in `text`, in order: the title in each report's
+{-| Returns the titles of the reports in `text`, in order: the title in each report's
 heading bar, a line `-- TITLE ----- path` (the path is left out of a report
 that is about no file).
 -}
@@ -1282,7 +1294,7 @@ reportTitles text =
     List.filterMap barTitle (String.lines text)
 
 
-{-| The title in `line` when it is a report's heading bar: `--`, the title,
+{-| Returns the title in `line` when it is a report's heading bar: `--`, the title,
 and a run of dashes, then nothing or a space and a path.
 -}
 barTitle : String -> Maybe String
@@ -1314,14 +1326,14 @@ barTitle line =
         Nothing
 
 
-{-| The number of times `c` repeats at the start of `s`.
+{-| Returns the number of times `c` repeats at the start of `s`.
 -}
 countLeading : Char -> String -> Int
 countLeading c s =
     String.length s - String.length (dropWhileChar c s)
 
 
-{-| `s` without the copies of `c` at its start.
+{-| Returns `s` without the copies of `c` at its start.
 -}
 dropWhileChar : Char -> String -> String
 dropWhileChar c s =
@@ -1381,8 +1393,8 @@ code, so the graph is the program's own local graph, merged in as
 `Builder.GraphAssembly.addTypedLocalGraph` merges any local graph, plus an
 annotation for every interface value, operator and constructor, and a node
 for each kernel alias in `aliasedKernels`. Where a synthesized entry and a
-program entry have the same global, the synthesized one is kept. Fields,
-scheme roots and variable supers come from the program alone.
+program entry have the same global, the synthesized one is kept. The field
+counts and scheme roots come from the program alone.
 
 -}
 localGraphToGlobalGraph : TOpt.LocalGraph Name -> TOpt.GlobalGraph Name
@@ -1401,11 +1413,11 @@ localGraphToGlobalGraph localGraph =
 the mock global graph: each is an eta-free alias of a kernel function, such as
 `cons = Elm.Kernel.List.cons`.
 
-A dependency global with no node is not specialized from code; the
-substitution engine makes it a `MonoExtern`. The solver engine recognizes a
-global as a kernel alias only from such a node
-(`Compiler.Monomorphize.Solver.LssInfer.kernelAliasOf`), so these values get the node
-a build would have. `List.map2` gives tests a kernel alias one of whose
+A dependency global with no node is not specialized from code; either engine
+makes it a `MonoExtern`. The solver engine recognizes a global as a kernel alias
+only from such a definition
+(`Compiler.Monomorphize.Solver.LssInfer.kernelAliasOf`), so these values get the
+node a build would have. `List.map2` gives tests a kernel alias one of whose
 arguments is a function.
 
 The list should name only values that elm/core's own source defines as such
@@ -1603,14 +1615,13 @@ buildGlobalTypeEnv canModule =
 `main` USES `testValue`, as a real program uses what it computes. An unused
 binding would be dead code: the inliner drops it, and the post-inline prune
 then removes `testValue` and everything only it reaches, so the program under
-test would never reach code generation
-(plans/staging-honesty-and-production-test-pipeline.md P1.4).
+test would never reach code generation.
 
 It also appends `import Html exposing (text)` unless the module already has an
 import of `Html`; when that import has an alias, `main` calls `text` through
-the alias instead of `Html`. The `main` has no annotation; its type is that of the mock
-`Html.text`'s result, a `VirtualDom.Node`, which the typed optimizer accepts as
-a static `main`.
+the alias instead of `Html`. The `main` has no annotation; its type is that of
+the mock `Html.text`'s result, a `VirtualDom.Node`, which the typed optimizer
+accepts as a static `main`.
 
 A module with no `testValue` crashes the test run (`Debug.todo`). A module
 that already defines `main` gets a second one, so canonicalization fails.
@@ -1743,7 +1754,7 @@ expectCoverageRun srcModule =
 
 
 {-| Creates an expectation that `runToMono` succeeds on `srcModule` and gives a
-graph with a `main` and a node array that is not empty.
+graph whose node array is not empty.
 -}
 expectMonomorphization : Src.Module -> Expect.Expectation
 expectMonomorphization srcModule =
@@ -1780,7 +1791,7 @@ verifyMonoGraph (Mono.MonoGraph data) =
 
 
 {-| Creates an expectation that `output` is not empty and contains `func.func`
-or `eco.` somewhere. The graph argument is not used.
+or `eco.` somewhere.
 -}
 verifyMLIROutput : String -> Expect.Expectation
 verifyMLIROutput output =

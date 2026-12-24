@@ -4,40 +4,47 @@ module Compiler.LocalOpt.Typed.NormalizeLambdaBoundaries exposing
     , normalizeLocalGraph
     )
 
-{-| A function written as a lambda whose body computes something and then
-returns another lambda is, to everything downstream, a function of fewer
-parameters that returns a closure. This module merges such lambdas into one
-wider lambda where that is safe, so that later staging sees fewer curried stages
-and the native back end builds fewer intermediate closures.
+{-| A function written as a lambda whose body computes something and then returns
+another lambda is a function of fewer parameters that returns a closure. This
+module merges two such lambdas into one wider lambda in the cases described
+here, so that a call that gives all the arguments need not build the closure in
+between.
 
 A _lambda boundary_ is a `let` or a `case` sitting between two layers of
 lambda. The pass removes two kinds:
 
 1.  A let boundary. `\x -> let t = e in \y -> body` becomes
-    `\x y -> let t = e in body`. Any chain of nested `let`s may sit between the
-    two lambdas.
+    `\x y -> let t = e in body`. Several nested `let`s may sit between the two
+    lambdas, if the definitions of all of them are cheap to evaluate again.
 2.  A case boundary. `\x -> case s of A -> \a -> e1; B -> \b -> e2` becomes
     `\x a_hl_0 -> case s of A -> e1[a := a_hl_0]; B -> e2[b := a_hl_0]`. This
     happens only when every branch of the `case` is a lambda, all with the same
     number of parameters and equal parameter types. The new parameters are named
-    after the first branch's, with `_hl_` and a counter appended, and every
-    branch body is renamed to use them. The counter is one supply per graph
-    node, threaded through all of the node's expressions, so no two case
-    boundaries of a node mint the same name. The `case`'s result type loses that
-    many argument types; its type variable is left as it was.
+    after those of one branch, with `_hl_` and a counter appended, and every
+    branch body is renamed to use them. The counter runs through all of a
+    graph node's expressions, so no two case boundaries of a node make the same
+    name. The `case`'s result type must show that many argument types without
+    an alias being expanded, and loses them; its solver variable stays as it
+    was.
 
-Both rewrites move the `let` bindings and the `case` test under the merged
-lambda, so they run once per full application instead of once per partial
-application. Elm is pure, so only the cost changes, not the result; and so a let
-boundary is removed only when its bindings are cheap (no call, branch or nested
-`let`), since a partial application reused many times would otherwise redo the
-work on every call.
+`\x -> \y -> body` has no boundary, and on its own it is left as it is.
 
-The pass runs bottom-up over every expression in a module's local graph: the
-body of a lambda is normalized first, then both rewrites are retried on the
-lambda until neither applies. A merged lambda keeps the outer lambda's metadata,
-whose type is unchanged, and has no lambda id. A merged `TrackedFunction` gives
-every parameter the region of the outer lambda's first parameter.
+Both rewrites move the `let` definitions or the test of the `case` under the
+merged lambda, so they are evaluated at each full application instead of once
+for a partial application that is then used many times. Elm is pure, so this
+changes the cost and not the result. For the definitions of a `let` the cost
+could be large, which is why they must be cheap. A definition with parameters is
+cheap. One without is not if its expression has a call, a branch or a `let`
+outside a lambda. A `case` is moved without such a check.
+
+The pass works from the inside out. The body of a lambda is normalized first,
+and then both rewrites are tried on the lambda until neither applies. Lambdas in
+the arguments of a `TailCall` are not reached. A lambda keeps its own metadata
+when an inner one is merged into it, since its type does not change.
+
+The pass drops the lambda ids of the lambdas it visits, and gives all parameters
+of a `TrackedFunction` the region of the first one, whether or not anything was
+merged.
 
 
 # Lambda Kind
@@ -69,11 +76,12 @@ import Dict exposing (Dict)
 -- LAMBDA KIND
 
 
-{-| The form a merged lambda is rebuilt in, matching the outer lambda it
-replaces.
+{-| The form in which a lambda is rebuilt.
 
-`PlainLambda` rebuilds a `TOpt.Function`. `TrackedLambda` rebuilds a
-`TOpt.TrackedFunction`, and its region is given to every parameter.
+`PlainLambda` gives a `TOpt.Function`.
+
+`TrackedLambda` gives a `TOpt.TrackedFunction`. Its region becomes the region of
+every parameter.
 
 -}
 type LambdaKind
@@ -179,12 +187,13 @@ lookupRename env name =
 {-| Returns `expr` with names renamed by `env`.
 
 Renamed are local variable uses, a `case`'s label and inspected variable, and
-the root variable of a destructuring's path. Binders are never renamed (lambda
+the root variable of a destructuring's path. Binders are not renamed (lambda
 parameters, `let` and tail-definition names and parameters, destructured
-names), and each one stops the renaming of its name below it: a use that refers
-to a binder inside the renamed scope keeps its name. `VarCycle` and `VarDebug`
-name globals (a cycle member, a `Debug` function), and `TailCall` names a
-tail definition, so they are left alone too.
+names). A binder stops the renaming of its name in its scope, so that a use of
+it keeps its name; the one exception is that the name of a `Def` does not stop
+it in the definition's own body. `VarCycle` and `VarDebug` name globals (a cycle
+member, a `Debug` function), and `TailCall` names a tail definition, so those
+names are left alone too.
 
 -}
 renameExpr : RenameEnv -> TOpt.Expr Name -> TOpt.Expr Name
@@ -310,8 +319,9 @@ renameExpr env expr =
             TOpt.Shader src attrs uniforms meta
 
 
-{-| Returns `def` with its body renamed by `env`; a plain definition's own name
-is renamed too, a tail definition's name and parameters are not.
+{-| Returns `def` with its body renamed by `env`. The names it binds are not
+renamed. In a tail definition, uses of its own name and of its parameters keep
+their names too.
 -}
 renameDef : RenameEnv -> TOpt.Def Name -> TOpt.Def Name
 renameDef env def =
@@ -323,7 +333,7 @@ renameDef env def =
             TOpt.TailDef region name args (renameExpr (removeNames (name :: List.map (\( A.At _ n, _ ) -> n) args) env) body) tipe tvar
 
 
-{-| The name a definition binds.
+{-| Returns the name a definition binds.
 -}
 defName : TOpt.Def Name -> Name.Name
 defName def =
@@ -335,16 +345,16 @@ defName def =
             name
 
 
-{-| `env` without renamings of `names`: they are rebound, so uses below the
-binder refer to the new binding.
+{-| Returns `env` without the renamings of `names`, for use in the scope of a
+binder that binds those names again.
 -}
 removeNames : List Name.Name -> RenameEnv -> RenameEnv
 removeNames names env =
     List.foldl Dict.remove env names
 
 
-{-| Returns the destructuring with its bound name and the root of its path
-renamed by `env`.
+{-| Returns the destructuring with the variable at the root of its path renamed
+by `env`. The name it binds is unchanged.
 -}
 renameDestructor : RenameEnv -> TOpt.Destructor Name -> TOpt.Destructor Name
 renameDestructor env (TOpt.Destructor name path meta) =
@@ -408,10 +418,10 @@ renameChoice env choice =
 -- NORMALIZE LOCAL GRAPH
 
 
-{-| Returns the graph with lambda boundaries removed from the expressions of
-every definition and cycle node. Each node gets one fresh-name supply,
-threaded through all of its expressions, so no two case boundaries of a node
-mint the same parameter name.
+{-| Returns the graph with the expressions of its definition and cycle nodes
+normalized as the module docstring describes. Each node gets one fresh-name
+supply, threaded through all of its expressions, so no two case boundaries of a
+node mint the same parameter name.
 -}
 normalizeLocalGraph : TOpt.LocalGraph Name -> TOpt.LocalGraph Name
 normalizeLocalGraph (TOpt.LocalGraph data) =
@@ -483,12 +493,11 @@ normalizeDef def ctx =
 -- NORMALIZE EXPR
 
 
-{-| Returns `expr` with every lambda in it normalized, innermost first, and
-the fresh-name supply after it.
+{-| Returns `expr` with the lambdas in it normalized, innermost first, and the
+fresh-name supply after it. Lambdas in the arguments of a `TailCall` are left as
+they are.
 
-Each lambda's body is normalized before the lambda itself has its boundaries
-removed. A `TrackedFunction` with no parameters is rebuilt as a plain
-`Function`.
+A `TrackedFunction` with no parameters is rebuilt as a plain `Function`.
 
 -}
 normalizeExpr : TOpt.Expr Name -> RenameCtx -> ( TOpt.Expr Name, RenameCtx )
@@ -635,7 +644,7 @@ normalizeExpr expr ctx =
         TOpt.Destruct destructor body destMeta ->
             Tuple.mapFirst (\b -> TOpt.Destruct destructor b destMeta) (norm body ctx)
 
-        -- Var*, literals, Accessor, TailCall and Shader hold no lambda.
+        -- A `TailCall` ends up here too, though its arguments can hold a lambda.
         _ ->
             ( expr, ctx )
 
@@ -762,9 +771,10 @@ rebuildLets defs innerBody =
 
 {-| Removes one let boundary from `\outerParams -> body`.
 
-Returns `Nothing` unless `body` is one or more `let`s around a lambda, every one
-of them cheap (`isCheapDef`). Otherwise returns the outer parameters followed by
-the inner lambda's, and the `let`s around the inner lambda's body.
+Returns `Nothing` unless `body` is one or more `let`s around a
+`TrackedFunction`, with every definition cheap (`isCheapDef`). Otherwise returns
+the outer parameters followed by the inner lambda's, and the `let`s around the
+inner lambda's body.
 
 A binding that does work must keep its boundary: in `makeLookup n = let t =
 expensive n in \i -> ...`, a caller that applies `makeLookup n` once and calls
@@ -797,8 +807,9 @@ tryNormalizeLetBoundary outerParams body =
 
 
 
-{-| Returns whether evaluating a `let` definition costs no more than building a
-few values: a local function, or a bound expression that `isCheapExpr` accepts.
+{-| Returns whether a `let` definition is cheap to evaluate again: a
+tail-recursive local function, or a definition whose expression `isCheapExpr`
+accepts.
 -}
 isCheapDef : TOpt.Def Name -> Bool
 isCheapDef def =
@@ -810,9 +821,13 @@ isCheapDef def =
             True
 
 
-{-| Returns whether an expression only reads variables and literals and builds
-values from them: no call, branch or nested `let`. A lambda is cheap whatever
-its body, which does not run.
+{-| Returns whether an expression is taken to be cheap to evaluate again.
+
+Literals, references, accessors and lambdas are cheap, and so are a field
+access, tuple, list or record whose parts are. Any other expression is not. A
+lambda is cheap whatever its body, since the body does not run, and a reference
+to a global is cheap whatever the global is.
+
 -}
 isCheapExpr : TOpt.Expr Name -> Bool
 isCheapExpr expr =
@@ -891,12 +906,12 @@ isCheapExpr expr =
 -- CASE-BOUNDARY NORMALIZATION
 
 
-{-| Moves every lambda held inline in a leaf of the decision tree into the jump
-list, and returns the new tree and jump list.
+{-| Moves every `TrackedFunction` held inline in a leaf of the decision tree into
+the jump list, and returns the new tree and jump list.
 
 Each such leaf becomes a `Jump` to a new index, numbered upwards from one above
 the largest existing index, and the lambda is appended to `jumps0` under that
-index. Inline leaves that are not lambdas are left in place.
+index. Other inline leaves are left in place.
 
 -}
 hoistInlineLambdaChoicesToJumps :
@@ -994,9 +1009,10 @@ hasAnyInline decider =
 
 {-| Removes one case boundary from `\outerParams -> body`.
 
-Returns `Nothing` unless `body` is a `case` whose every branch, inline or in the
-jump list, is a lambda, all with the same parameter count and equal parameter
-types, and whose result type has at least that many argument types. Otherwise
+Returns `Nothing` unless `body` is a `case` whose branches are all lambdas, with
+the same parameter count and equal parameter types, and whose result type has at
+least that many argument types. A branch held inline must be a
+`TrackedFunction`; one in the jump list may be a `Function` too. Otherwise
 returns the outer parameters followed by fresh ones, and the `case` with every
 branch moved to the jump list and replaced by its body, renamed to the fresh
 parameters, and with that many argument types removed from the result type.
@@ -1014,8 +1030,8 @@ tryNormalizeCaseBoundary outerParams body ctx =
                 ( deciderWithJumps, allJumps ) =
                     hoistInlineLambdaChoicesToJumps decider jumps
             in
-            -- An inline branch left here is not a lambda; changing the case's
-            -- type would leave it with a type that no longer matches.
+            -- An inline branch left here was not peeled of its parameters; changing
+            -- the case's type would leave it with a type that no longer matches.
             if hasAnyInline deciderWithJumps then
                 Nothing
 
@@ -1046,8 +1062,8 @@ branches' bodies renamed to use them, and the parameter count.
 
 Returns `Nothing` when `jumps` is empty, or when any branch is not a lambda or
 differs from the first in parameter count or parameter types. The fresh
-parameters are the first branch's names with `_hl_` and their position
-appended, and keep its types.
+parameters are named after the first branch's by `freshName`, and have the
+first branch's types.
 
 -}
 extractAndUnifyBranchParams :

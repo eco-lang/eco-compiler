@@ -1,10 +1,9 @@
 module TierExitRun exposing (main)
 
-{-| A program for the exit tests of eco-run's tiering
-(plans/eco-run-tiering-06-tier-scheduler.md): it folds a list whose length is its first argument,
-prints the sum, then ends by the arguments that follow: `now <n>` exits with `n` at once through
-`System.exitWithCodeTask`; `set <n>` sets the exit code and returns; `crash` crashes; anything else
-returns from main with status 0.
+{-| A program for the tests that eco-run can exit while hot code is still being recompiled. It
+folds a list whose length is its first argument, prints the sum, then ends by the arguments that
+follow: `now <n>` exits with `n` at once through `System.exitWithCodeTask`, `set <n>` sets the exit
+code and lets the program finish, `crash` crashes, and anything else finishes with status 0.
 -}
 
 import Stream
@@ -12,6 +11,8 @@ import System
 import Task
 
 
+{-| Mixes `x` into the checksum `acc`.
+-}
 step : Int -> Int -> Int
 step x acc =
     modBy 1000003 (acc * 31 + x)

@@ -1,22 +1,33 @@
 module Compiler.Monomorphize.ShuffleTest exposing (suite)
 
-{-| The order-shuffle switch (`Compiler.Monomorphize.Shuffle`, `test.shuffle`;
-plans/incremental-front-end-03-order-free-output.md, step B1).
+{-| Tests of the order-shuffle switch: the setting `test.shuffle`, which renumbers a monomorphized
+graph (`Compiler.Monomorphize.Shuffle`), and `test.shuffleSolver`, which makes the solver engine
+take its work items in another order.
 
-  - `permutation` is a bijection of `0 .. n-1`, and the same seed gives the
-    same permutation; `permuteList` with seed 0 is the identity and otherwise
-    a reordering.
-  - On every program of the standard catalogue, the monomorphized graph under
-    a seed is the graph under seed 0 renumbered: written with every SpecId as
-    its spec's symbol and every closure number by its order of first
-    appearance in its node, the two graphs are equal spec by spec, and `main`
-    names the same symbol. So the switch renumbers consistently and changes
-    nothing else.
-  - On every program of the standard catalogue, the pipeline under seed 7 with
-    `shuffleSolver`, whose solver also takes its work in a drawn order (step
-    B4), gives the same spec symbols as under seed 0. Its bodies may differ in
-    member ids and type variable ids, which the solver hands out in the order
-    it meets them.
+The switch exists so that a test can tell whether the compiler's output depends on the order in
+which work is discovered. If the renumbering missed a reference, or changed more than numbers, a
+difference between two seeds would say nothing about that.
+
+The graph tests run each program of `StandardTestSuites` twice under
+`TestLogic.TestPipeline.productionConfig`, with seed 0, which changes nothing, and with seed 7. Both
+runs go up to and including monomorphization and the representation passes. A program that both runs
+reject passes.
+
+What the tests establish:
+
+  - `permutation` gives a bijection of `0 .. n-1`, and the same one when called again, for three
+    seeds and six sizes.
+  - `permuteList` with seed 0 returns the list 1 to 50 as it is, and with seed 3 a different order
+    of the same elements.
+  - "the shuffled graph is the graph renumbered": with `shuffle` alone, the two graphs have the same
+    `main` symbol and the same node under each spec symbol, once `normalize` has replaced the
+    SpecIds of global references and the closure numbers by numbers that do not depend on the seed.
+  - "the solver shuffle keeps the spec symbols": with `shuffleSolver` as well, the two graphs have
+    the same set of spec symbols. The bodies are not compared, because they may differ in the member
+    ids and type variable ids that the solver hands out in the order it meets them.
+
+Among what is not tested: the parts of the graph outside `main` and the nodes, such as `callEdges`
+and the spec bit sets; seeds other than 7 on whole programs; and the MLIR generated under a seed.
 
 -}
 
@@ -34,6 +45,8 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The tests of the two permutation functions, and the two checks run on the standard catalogue.
+-}
 suite : Test
 suite =
     Test.describe "order-shuffle switch (test.shuffle, plans/incremental-front-end-03 B1)"
@@ -66,7 +79,8 @@ suite =
         ]
 
 
-{-| `test.shuffle` set to `seed`, and `test.shuffleSolver` to `solver`.
+{-| Returns `productionConfig` with `test.shuffle` set to `seed` and `test.shuffleSolver` to
+`solver`.
 -}
 shuffledWith : Bool -> Int -> Config.EcoConfig
 shuffledWith solver seed =
@@ -80,13 +94,16 @@ shuffledWith solver seed =
     { d | test = { t | shuffle = seed, shuffleSolver = solver } }
 
 
-{-| `test.shuffle` set to `seed`, the solver not shuffled.
+{-| Returns `productionConfig` with `test.shuffle` set to `seed` and the solver not shuffled.
 -}
 shuffled : Int -> Config.EcoConfig
 shuffled =
     shuffledWith False
 
 
+{-| Passes when the graphs of `srcModule` under seeds 0 and 7 are equal once normalized, or when
+both runs fail.
+-}
 expectRenumbered : Src.Module -> Expectation
 expectRenumbered srcModule =
     case ( Pipeline.runToMonoWith (shuffled 0) srcModule, Pipeline.runToMonoWith (shuffled 7) srcModule ) of
@@ -115,6 +132,9 @@ expectRenumbered srcModule =
             Expect.fail ("seed 7 failed: " ++ e)
 
 
+{-| Passes when the graphs of `srcModule` under seed 0 and under seed 7 with the solver shuffled
+have the same spec symbols, or when both runs fail.
+-}
 expectSameSymbols : Src.Module -> Expectation
 expectSameSymbols srcModule =
     case ( Pipeline.runToMonoWith (shuffled 0) srcModule, Pipeline.runToMonoWith (shuffledWith True 7) srcModule ) of
@@ -132,15 +152,18 @@ expectSameSymbols srcModule =
             Expect.fail ("seed 7 failed: " ++ e)
 
 
+{-| The part of a monomorphized graph that the tests compare, free of SpecIds: the symbol of
+`main`'s spec, and each node under its spec's symbol.
+-}
 type alias Normalized =
     { main : String
     , specs : Dict String Mono.MonoNode
     }
 
 
-{-| The graph keyed by spec symbol, every SpecId inside written as the rank of
-its symbol, and every closure number as its order of first appearance in its
-node.
+{-| Returns the graph's nodes keyed by spec symbol. Inside them, the SpecId of a global reference is
+replaced by the rank of its symbol among those of the graph's nodes, or by -1 when it has no node,
+and a closure's number by its order of first appearance in the node.
 -}
 normalize : Mono.MonoGraph -> Normalized
 normalize (Mono.MonoGraph g) =
@@ -229,6 +252,9 @@ normalize (Mono.MonoGraph g) =
     }
 
 
+{-| Describes one difference between two normalized graphs, for the failure message: `main`, then
+the set of symbols, then the first symbol whose nodes differ.
+-}
 firstDifference : Normalized -> Normalized -> String
 firstDifference a b =
     if a.main /= b.main then

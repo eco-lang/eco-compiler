@@ -1,9 +1,12 @@
 module JsonEncodeIntListNoBoxTest exposing (main)
 
-{-| `Json.Encode.list` over Ints, Floats and Chars (plans/primitive-boxing-elimination.md
-step 7, found by the corpus box census: 106,133 boxes in DecodeLargeArrayTest):
-each `addEntry` call selects `Elm_Kernel_Json_addEntry_Int` (`_Float`, `_Char`),
-which applies the encoder to the entry raw. Nothing is boxed.
+{-| `Json.Encode.list` over `Int`s, `Float`s and `Char`s encodes the right values and allocates no
+boxed primitive.
+
+`Json.Encode.list` hands each entry to the kernel function `addEntry`, which has a variant for each
+of the three types that takes the entry as a raw number and applies the encoder to it. The `BOXES`
+line would fail if entries were boxed on the way, and the MLIR check requires the `Int` variant. The
+last line encodes 10,000 `Int`s, decodes them again and checks their sum.
 
 -}
 

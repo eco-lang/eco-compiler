@@ -1,10 +1,9 @@
 module MarkdownJsWidgetTest exposing (main)
 
-{-| On the JS target the package's own kernel stays in place
-(plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, M8): `Markdown.toHtml` is a virtual-dom widget
-that renders with `marked` into its `div` only in a browser, so `Html.Dom.htmlToString` writes the empty
-`div` with the caller's attributes. Natively and on the JVM the node is an ordinary tree
-(MarkdownBlocksTest and the others).
+{-| On the JavaScript target, `Markdown.toHtml` is a widget that fills its `div` only when a
+browser renders it. `Html.Dom.htmlToString` therefore writes an empty `div`, and the program
+checks that this `div` has the caller's class. Natively and on the JVM the node is an ordinary
+tree, which `MarkdownBlocksTest` and its neighbours test.
 -}
 
 -- JS-ONLY: the JS target keeps the package's widget kernel; natively and on the JVM the node is a real tree (MarkdownBlocksTest)

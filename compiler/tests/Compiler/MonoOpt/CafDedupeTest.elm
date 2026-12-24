@@ -9,10 +9,12 @@ equal.
 
 A spec is one node of a `MonoGraph`, numbered by its position in the node
 array. When the pass finds a group of equal `MonoDefine` specs, it keeps the one
-with the least symbol (`StableNames.symbolOf`; the fixtures' legacy symbols sort
-as their numbers), the canonical spec, and removes the others, the victims, by setting their node to `Nothing`. References to a victim written as
-`MonoVarGlobal` in expressions, and the graph's flags init (`flagsDecoder`) and
-`main`, are redirected to the canonical spec.
+with the least symbol (`StableNames.symbolOf`), the _canonical_ spec, and removes
+the others, the _victims_, by setting their node to `Nothing`. References to a
+victim written as `MonoVarGlobal` in expressions, and the graph's flags init
+(`flagsDecoder`) and `main`, are redirected to the canonical spec. The fixtures
+have no stable symbols, except in one test, and the symbols they get instead sort
+as their spec numbers.
 
 The fixtures are small graphs built by hand with `mkGraph`. Most of their specs
 are thunks: definitions of type `String` whose body calls the kernel
@@ -40,7 +42,7 @@ The tests establish:
     least two rounds, and specs 1 and 3 are `Nothing`.
   - On `testGraph` with stable symbols under which spec 2's sorts before spec
     0's, spec 2 is kept and spec 0 removed: the choice follows the symbols,
-    not the SpecIds (plans/incremental-front-end-03-order-free-output.md B4).
+    not the SpecIds.
 
 Among what is not tested: the redirection of `main`;
 references inside closure captures, `let`s, `case`s and other expression forms
@@ -304,8 +306,8 @@ mkGraph nodes ports =
 
 {-| A graph of four specs and one port. Specs 0 and 2 are equal thunks, spec 1
 is a thunk with a different literal, and spec 3 is a closure whose body refers
-to spec 2. The flags init is spec 2. The dedupe pass is expected to make spec 0
-canonical and spec 2 its victim.
+to spec 2. The flags init is spec 2. With the symbols the graph has here, spec 0
+is canonical and spec 2 its victim.
 -}
 testGraph : Mono.MonoGraph
 testGraph =

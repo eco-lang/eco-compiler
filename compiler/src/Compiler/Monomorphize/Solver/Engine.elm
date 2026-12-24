@@ -11,73 +11,78 @@ module Compiler.Monomorphize.Solver.Engine exposing
     , AliasKey, AliasVerdict(..), ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey(..), KeyQualifier(..), MemberKey(..), MemberSource(..), MonoMemo, NumberInstance, NumberMultiEntry, QEntry(..), QPre(..), QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, consS, consDeepS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, insertVar, markDirty, rootTieKey, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, markFlexCtorSpec, memberIdFor, memberKeyToString, memberTokens, parseCaptureSig, printCaptureSig, CaptureSigEntry, SigToken(..), SigMember(..), membersClass, memoizedSignatureTrivial, mixTag, qualifiedRawKey, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordMuTied, widenConsumed, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
     )
 
-{-| The state the solver-based monomorphizer threads through all of its work,
-and the primitives over that state which the other `Compiler.MonoSolver`
-modules share.
+{-| Translating one specialization of a program reads and extends facts that
+belong to the whole run: which specializations exist, which function values an
+arrow's type can hold, how a type was classified. This module defines the one
+state value, `S`, in which the solver-based monomorphizer keeps those facts, and
+the primitives over it that the other `Compiler.Monomorphize.Solver` modules
+share.
 
-Monomorphization turns a polymorphic program into one in which every function
-is used at one concrete type. The solver engine does it one _work item_ at a
-time. A work item is one specialization, or _spec_: one global definition at
-one concrete `MonoType`, named by a `SpecId`. Translating a work item loads the
+Monomorphization turns a polymorphic program into one in which every function is
+used at one concrete type. The solver engine does it one _work item_ at a time.
+A work item is one specialization, or _spec_: one global definition at one
+concrete `MonoType`, named by a `SpecId`. Translating a work item loads the
 definition's types into a union-find _point store_ (an `IO.State` from
 `Compiler.Type.State.IO`), unifies them with the demanded type, and reads the
-results back as `MonoType`s. Each work item starts with a fresh store, and every
+results back as `MonoType`s. A work item starts with a fresh store, and every
 store numbers its Points from 0, so a Point means nothing outside the store that
 minted it.
 
-That fact divides `S` in two. The run-global fields live for the whole run: the
-worklist, the specialization registry, the translated nodes,
-the lambda-set signatures and member table, the classification memos and the
-hash-cons table `intern`. The per-item fields are replaced by `resetItem`
-before each work item: the store, `memo` (MVarId to Point), `revMemo` (Point to
-the first MVarId that minted it), the local variable environment, the
-multi-instance stacks and `itemAux`. The `itemAux` fields that `clearedAux`
-empties are _store-scoped_: `withScratchStore` runs a step against a separate
-store, so it clears those fields on the way in and restores them on the way out.
-`lssRootAnn` also holds a Point but is carried across the swap unchanged.
+That fact divides `S` in two. The run-global fields outlive a work item: among
+them are the worklist, the specialization registry, the translated nodes, the
+lambda-set signatures and member table, the classification memos and the
+hash-cons table `intern`. The per-item fields are replaced by `resetItem`; among
+them are the store, `memo` (MVarId to Point), `revMemo` (Point to the first
+MVarId that minted it), the local variable environment, the multi-instance
+stacks and `itemAux`. `resetItem` also resets some state that sits among the
+run-global fields, as its docstring says. The `itemAux` fields that `clearedAux` empties are
+_store-scoped_: `withScratchStore` runs a step against a separate store, so it
+clears those fields on the way in and restores them on the way out.
 
 `Step a` is `S -> ( a, S )`: plain state passing, with no failure channel. A
-broken internal invariant aborts the process through `crashFailure`. A spec watchdog trip in `enqueueSpec` is instead
-recorded in `ItemAux.pendingFailure`, for the driver in
-`Compiler.Monomorphize.Solver.Monomorphize` to report once the item finishes. The few
-combinators kept (`traverse`, `traverseNonempty`, `foldlS`, `scoped`,
-`withScratchStore`, `liftIO`) take the state directly, and callers write their
-sequencing as explicit `case ... of ( a, s1 )` chains: a function whose results
-are tuple literals can have its multi-result return promoted by the native
-backend (`Backend.buildSretPromoted`), and one written as a combinator chain
-cannot.
+broken internal invariant goes to `crashFailure`. A program that needs too many
+or too large specs is not a compiler fault: `scheduleReferenced` records that
+failure in `ItemAux.pendingFailure`, and the driver in
+`Compiler.Monomorphize.Solver.Monomorphize` reports it once the item finishes.
+There are few combinators (`traverse`, `foldlS`, `scoped` and the like), and
+they take the state directly; most sequencing is written out as
+`case ... of ( a, s1 )` chains.
 
-**Lambda-set specialization (LSS).** With `env.lss.enabled` on, every function
-type carries a _lambda set_: the function values that can reach that position.
-Each such value is a _member_, named by an integer _member id_. Member ids come
-from one supply, `nextMemberId`, and one key table, `LssMemberTable.byKey`, so
-minting a member is get-or-create on its key, a `MemberKey`. The key forms,
-written as the strings `memberKeyToString` renders them, are:
+**Lambda-set specialization (LSS).** With `env.lss.enabled` on, a function type
+carries a _lambda set_: what is known about the function values that can reach
+that position (`Mono.LambdaSetAnno`). A value listed in a set is a _member_,
+named by an integer _member id_. An _interned_ id comes from the supply
+`nextMemberId` through the key table `LssMemberTable.byKey`, by get-or-create on
+the member's key, a `MemberKey`. The key forms, written as the strings
+`memberKeyToString` renders them, are:
 
-  - `g|<global>`, a reference to a global function, and `c|<global>`, a
-    constructor used as a value. These are _provisional_: when a set is read
+  - `g|<global>` and `c|<global>`, a global used as a function value. Only a
+    constructor has the `c|` form, and a reference to one can also have the
+    `g|` form. These are _provisional_: when a set is read
     back at a concrete arrow, `groundSetMembers` rewrites them to _ground_
     members `g|<global>|<typeKey>`, one per global and instantiation layout.
   - `k|<home>.<name>`, a kernel function, and `a|<field>`, a record accessor.
   - `p|<global>|<n>`, a partial application of a global with `n` arguments
     supplied. It is never grounded and never treated as the global itself,
     because a direct call to the global would drop the supplied arguments.
-  - `l|<raw>|<qualifier>`, one instance of a source lambda, where `raw` is the
-    lambda's id from `AssignMVarIds` and the qualifier names the spec it was
-    translated in (see `lambdaInstanceMemberId`). A definition's root lambda
-    uses its global's `g|<global>|<qualifier>` key instead, so that it is the
-    same member a grounded reference to the global gives.
+  - `l|<raw>|<qualifier>`, a source lambda, where `raw` is the lambda's id from
+    `AssignMVarIds` and the qualifier comes from the spec it was translated in
+    (`KeyQualifier`). An instance tag and a capture signature can follow (see
+    `lambdaInstanceMemberId`). A definition's root lambda uses its global's
+    `g|<global>|<qualifier>` key instead, so that it is the same member a
+    grounded reference to the global gives.
 
 The supply is seeded above the source lambda ids, so a raw lambda id and an
 interned id never collide. A raw lambda id is used un-interned in signatures,
 and wherever LSS is off or no spec is being translated.
 
-Much of the file is census: `LssStats` and its sub-records, and the `bump*`
-functions, which count events for the LSS report (`lss.report`). Some count
-only when the report is on, and their docstrings say so; the others count
-always. Two fields of `LssStats` are also read by the engine (see `LssStats`).
+A large part of the file is census: `LssStats` and its sub-records, and most of
+the `bump*` functions, which count events for the LSS report (`lss.report`).
+Some count only when the report is on, and their docstrings say so. A few fields
+of `LssStats` do more than count (see its docstring).
 
 @docs S, Step, Failure, WorkItem
+@docs MonoKeys, MonoKeysRecord, MonoKeysCensus, disabledMonoKeys, recordFilingType
 @docs traverse, traverseNonempty, foldlS, liftIO
 @docs freshVar, enqueueSpec, scheduleReferenced
 @docs StaleLog, StaleDemand, emptyStaleLog, recordDemand, LoopWrite, recordWrite, familyNumber
@@ -121,21 +126,27 @@ import System.Crash as Crash
 -- ====== STATE ======
 
 
-{-| What the stale-demand check of `Compiler.Monomorphize.Solver.StaleCheck`
-(`test.staleCheck`) records of the run; empty and untouched when `on` is
-`False`. `cur` holds the demands (target spec, demanded type) of the item being translated;
-`last` the demands of each spec's latest finished translation; `serialOf` that translation's
-serial; `all` every demand ever made, newest first (root demands have `from` -1);
-`actuals` every node type each spec's translations produced, newest first, and
-`ins` every stored type they started from. `grew` lists the joins that made a
-scheduled spec dirty. `reads` holds the facts the item being translated has read
-beside those its definition names (`noteRead`), in every one of its passes, and
-`readsOf` those of each spec's latest finished translation; `edgesOf` is the
-references of each finished node, as `scheduleReferenced` was given them. The
-rest are counts.
+{-| A log of what the translations of the run demanded, read and wrote, by spec.
+Two switches turn it on. With `on`, set for the checks `test.staleCheck` and
+`test.loopCheck`, all of it is kept. With `facts` alone, only what the state
+file needs of each finished item is (`Compiler.Monomorphize.Solver.SpecState`):
+the fields `reads`, `readsOf`, `curWrites` and `writes`. With neither, the log
+stays empty.
 
-`facts` keeps, with `on` or without it, only what the state file needs of each
-finished item (`Compiler.Monomorphize.Solver.SpecState`): `readsOf` and `writes`.
+`cur` holds the demands (target spec, demanded type) of the item being
+translated, `last` those of each spec's latest finished translation, and
+`serialOf` the serial number of that translation. `all` holds the demands logged
+so far, newest first, those of discarded translation passes included. `actuals`
+holds the node types each spec's translations produced, newest first, and `ins`
+the stored types they started from. `grew` lists the joins that widened the
+stored type of a spec already scheduled.
+
+`reads` holds the facts that the item being translated has read beside those its
+definition names (`noteRead`), over all its passes, and `readsOf` those of each
+spec's latest finished translation. `curWrites` and `writes` do the same for the
+writes that `recordWrite` logs. The other fields are counts and example rows of
+the check.
+
 -}
 type alias StaleLog =
     { on : Bool
@@ -159,15 +170,17 @@ type alias StaleLog =
     , writes : CoreDict.Dict Int (List LoopWrite)
     , reads : CoreDict.Dict String ()
     , readsOf : CoreDict.Dict Int (List String)
-    , edgesOf : CoreDict.Dict Int (List Int) -- the specs each finished node references, with repeats: what `scheduleReferenced` was given
+    , edgesOf : CoreDict.Dict Int (List Int) -- the specs each finished node references, with repeats
     }
 
 
-{-| A write a translation makes to a run-wide table that a step after the work
-loop reads, other than its node, its registry entry and the members it interns:
-a μ-tied member (`LssMemberTable.muTied`), a constructor spec demanded with an
-unresolved arrow (`LssStats.flexCtorSpecs`), a port (`S.ports`). Logged by item
-while the demand log is on (`Compiler.Monomorphize.Solver.LoopCheck`).
+{-| A write that a translation makes to a run-wide table which a step after the
+work loop reads, beside its node, its registry entry and the members it interns.
+
+`WroteMuTied` is a member id added to `LssMemberTable.muTied`. `WroteFlexCtor`
+is a constructor spec added to `LssStats.flexCtorSpecs`. `WrotePort` is a port
+added to `S.ports`.
+
 -}
 type LoopWrite
     = WroteMuTied Int
@@ -175,8 +188,7 @@ type LoopWrite
     | WrotePort Mono.PortRegistration
 
 
-{-| Logs a write of the current item, when its facts are kept
-(`StaleLog.facts`).
+{-| Logs a write of the current item, while facts are kept (`StaleLog.facts`).
 -}
 recordWrite : LoopWrite -> S -> S
 recordWrite w s =
@@ -191,14 +203,16 @@ recordWrite w s =
         s
 
 
-{-| One demand: the demanding spec (-1 for a root), the serial of its translation, the
-demanded spec and type.
+{-| One demand for spec `target` at type `tipe`. `from` is the spec whose
+translation made it, or -1 for a root. `serial` is the serial number of that
+translation, 0 for a root demand, and negative for a demand logged as belonging
+to no finished translation.
 -}
 type alias StaleDemand =
     { from : Int, serial : Int, target : Int, tipe : Mono.MonoType }
 
 
-{-| An empty stale-demand log, recording when `on`.
+{-| Creates an empty log, with both `on` and `facts` set to the argument.
 -}
 emptyStaleLog : Bool -> StaleLog
 emptyStaleLog on =
@@ -210,20 +224,20 @@ emptyStaleLog on =
 -- ====== READS OF THE PROGRAM ======
 
 
-{-| What one spec's translation may read of the program beside its filing key:
-the facts its record names (`Compiler.Monomorphize.Solver.ReadSet`,
-plans/incremental-front-end-05-skip-global-phase.md, S1). Set in `Env.guard`
-only while `LoopCheck.alone` translates a spec again (`test.loopCheck` bit 16).
+{-| The facts about the program that one spec's translation may read beside its
+filing key: those its record names (`Compiler.Monomorphize.Solver.ReadSet`).
 
-Every read of a program table by a translation goes through a function of this
-module, which with a guard set stops the compiler, naming the spec and the
-read, when the record has no fact for it.
+While `Env.guard` holds one, a read of the program through the functions of this
+module that check it stops the compiler when the guard has no fact for that
+read, and the message names the spec and the read. It is a check that the record
+is complete, and is used when a spec is translated again by itself
+(`test.loopCheck`). `linkedNodeOf` does not check.
 
-`nodes` are the definitions read whole: the spec's own, and what it links to.
-`globals` are those of which it reads the annotation, the signature and what
-`ifaceNodeOf` is for. `vars` and `lambdas` are the ids its record's hashes
-cover; a type variable numbered from `firstFresh` on was made by the solver and
-has no class.
+`spec` names the spec in that message. `nodes` are the definitions that may be
+read whole. `globals` are those whose annotation, signature and interface
+(`ifaceNodeOf`) may be read. `vars` and `lambdas` are the ids the record's
+hashes cover. A type variable numbered from `firstFresh` on was made by the
+solver, and asking for its class is allowed.
 
 -}
 type alias ReadGuard =
@@ -238,8 +252,8 @@ type alias ReadGuard =
     }
 
 
-{-| The state with the reads of the program checked against `guard`, or with
-no check.
+{-| Sets the guard that reads of the program are checked against, or removes it
+when given `Nothing`.
 -}
 withGuard : Maybe ReadGuard -> S -> S
 withGuard guard s =
@@ -251,8 +265,8 @@ withGuard guard s =
     { s | env = { env | guard = guard } }
 
 
-{-| `value`, read from a program table; crashes when the guard has no fact for
-the read.
+{-| Returns `value`, read from a program table, when `known` is true, and stops
+the compiler otherwise: the guard has no fact for the read `what`.
 -}
 allowed : ReadGuard -> Bool -> String -> a -> a
 allowed guard known what value =
@@ -263,9 +277,12 @@ allowed guard known what value =
         crashFailure (EngineBug ("read set: the translation of " ++ guard.spec ++ " reads " ++ what ++ ", which its record does not name"))
 
 
-{-| Notes, while facts are kept (`StaleLog.facts`), that the item being translated reads the
-fact `fact`, which its definition does not name (`unionFact`, `targetFact`,
-`kernelFact`).
+{-| Notes that the item being translated reads the fact `fact`, which its
+definition does not name (`unionFact`, `targetFact`, `kernelFact`).
+
+It does nothing unless facts are kept (`StaleLog.facts`). Bit 4 of `test.inject`
+also turns it off, as a fault for the read check to find.
+
 -}
 noteRead : String -> S -> S
 noteRead fact s =
@@ -281,29 +298,31 @@ noteRead fact s =
         s
 
 
-{-| The fact that is the declaration of a custom type, or that there is none.
+{-| Returns the name of a fact: the declaration of a custom type, or that there
+is none.
 -}
 unionFact : ModuleName.Canonical -> String -> String
 unionFact home name =
     "union " ++ BodyHash.globalName (TOpt.Global home name)
 
 
-{-| The fact that is what a translation reads of a global that a lambda-set
-member named: its annotation, its signature and its interface.
+{-| Returns the name of a fact: what a translation reads of a global that a
+lambda-set member named, which is its annotation, its signature and its
+interface.
 -}
 targetFact : TOpt.Global -> String
 targetFact g =
     "target " ++ BodyHash.globalName g
 
 
-{-| The fact that is the arity a kernel's aliases declare.
+{-| Returns the name of a fact: the arities that a kernel's aliases declare.
 -}
 kernelFact : ( String, String, String ) -> String
 kernelFact k =
     "karity " ++ kernelText k
 
 
-{-| A kernel's name as the facts write it.
+{-| Renders a kernel, given as its prefix, home and name, as the facts write it.
 -}
 kernelText : ( String, String, String ) -> String
 kernelText ( prefix, home, name ) =
@@ -347,13 +366,16 @@ classOf mid env =
             allowed guard (classKnown guard mid) ("the class of type variable " ++ String.fromInt (mvarIdKey mid)) class
 
 
+{-| Tells whether the guard allows asking for the class of a type variable: the
+record covers it, or the solver made it.
+-}
 classKnown : ReadGuard -> TypeIds.MVarId -> Bool
 classKnown guard mid =
     mvarIdKey mid >= guard.firstFresh || CoreDict.member (mvarIdKey mid) guard.vars
 
 
-{-| Returns the table of super classes, for a walk of `t` that looks up the
-variables of `t` in it.
+{-| Returns the whole table of super classes, for a walk of `t` that looks up
+only the variables of `t` in it. A guard is checked for the variables of `t`.
 -}
 classesFor : Can.Type TypeIds.MVarId -> Env -> Dict Int Vars.SuperType
 classesFor t env =
@@ -365,6 +387,9 @@ classesFor t env =
             allowed guard (typeVarsKnown guard t) "the class of a type variable of a type it loads" env.superStatic
 
 
+{-| Tells whether the guard allows asking for the class of every type variable
+in `t`.
+-}
 typeVarsKnown : ReadGuard -> Can.Type TypeIds.MVarId -> Bool
 typeVarsKnown guard t =
     case t of
@@ -399,8 +424,8 @@ typeVarsKnown guard t =
                     )
 
 
-{-| Returns each alias of a kernel among the program's definitions, with the
-arity it declares; `Nothing` for a kernel with no alias.
+{-| Returns the program's aliases of a kernel, each with the arity it declares,
+or `Nothing` for a kernel with no alias.
 -}
 kernelAliasesOf : ( String, String, String ) -> Env -> Maybe (List ( String, Int ))
 kernelAliasesOf k env =
@@ -417,8 +442,9 @@ kernelAliasesOf k env =
             allowed guard (CoreDict.member (kernelText k) guard.kernels) (kernelFact k) aliases
 
 
-{-| Records a demand for spec `target` at `tipe`: into the current item's list while a spec is
-being translated, otherwise as a root demand.
+{-| Records a demand for spec `target` at `tipe` when `StaleLog.on` is set: in
+the current item's list while a spec is being translated, and as a root demand
+otherwise.
 -}
 recordDemand : Int -> Mono.MonoType -> S -> S
 recordDemand target tipe s =
@@ -438,8 +464,8 @@ recordDemand target tipe s =
         s
 
 
-{-| Gives every boxed variable occurrence of a type its own id, from `next` on
-(`test.freshVars`).
+{-| Gives each occurrence of a boxed type variable in a type an id of its own,
+from `next` on, and returns the next unused id.
 -}
 freshBoxedVars : Mono.MonoType -> TypeIds.MVarId -> ( Mono.MonoType, TypeIds.MVarId )
 freshBoxedVars t next =
@@ -502,7 +528,9 @@ freshBoxedVars t next =
             ( t, next )
 
 
-{-| Records the join of demand `tipe` that made spec `target` dirty between `before` and `after`.
+{-| Records in `StaleLog.grew` that the join of demand `tipe` widened the stored
+type of `target`, when the state went from `before` to `after` by such a join
+and `target` was already scheduled.
 -}
 recordGrowth : Int -> Mono.MonoType -> S -> S -> S
 recordGrowth target tipe before after =
@@ -529,8 +557,9 @@ type WorkItem
     = SpecializeGlobal Mono.SpecId
 
 
-{-| The specs created so far for one global under LSS: how many, for the
-per-global spec budget, and their ids, newest first.
+{-| The specs that `enqueueSpec` has created so far for one global under LSS:
+how many, for the per-global spec budget, and their ids, newest first. A root
+spec is not in it.
 -}
 type alias SpecTally =
     { count : Int
@@ -545,9 +574,9 @@ emptySpecTally =
     { count = 0, ids = [] }
 
 
-{-| Returns the ids of the specs created for `global`, newest first. The list is
-empty when LSS is off, because the tally is kept only by the LSS path of
-`enqueueSpec`.
+{-| Returns the ids of the specs `enqueueSpec` has created for `global`, newest
+first. The list is empty when LSS is off, because the tally is kept only with
+LSS on.
 -}
 specIdsForGlobal : Mono.Global -> S -> List Int
 specIdsForGlobal global s =
@@ -593,9 +622,8 @@ arrows of a fresh instantiation of the definition's annotation.
 the slot array that `Store.loadTypeWithArrows` or
 `Store.loadTypeIsolatedWithArrows` mints for that same annotation. `trivial`
 means every fact is the default one (`trivialSignature`). `residual` restates
-the `members` of each arrow as pairs of the arrow's representative ordinal
-(`rep`) and its member ids, for a
-caller to apply as constraints against a fresh instantiation.
+`members` from the facts as pairs of a representative ordinal (`rep`) and member
+ids. Only the LSS report reads it.
 
 -}
 type alias LssSignature =
@@ -605,22 +633,25 @@ type alias LssSignature =
     }
 
 
-{-| The run's LSS counters and histograms, printed by the LSS report.
+{-| The run's LSS counters and histograms. Most of them only feed the LSS
+report, and some are filled only under `lss.report`.
 
-Most of them are census only. Two are also read by the engine.
-`flexCtorSpecs` holds the constructor specs demanded by a construction whose
-translated argument carried an unresolved arrow, and the settle pass
-`settleVarCtorRows` reads it. `joinRounds` counts the rounds, after the
-worklist drains, that re-translate dirty specs, and the driver stops with an
-error when it reaches its cap; `retranslations` counts the specs those rounds
-re-translate. Both stay 0 without a spec budget (MONO\_040). `kernelMissHist` is filled only under `lss.report`.
+Some are used for more. `flexCtorSpecs` holds the constructor specs demanded by
+a construction whose translated argument carried an unresolved arrow, and a pass
+after the work loop reads it. `joinRounds` counts the rounds, after the worklist
+drains, that take up dirty specs again: the driver stops with an error when one
+more round than its cap would be needed. `retranslations` counts the times a
+finished spec was taken up again, and a failed unification reports it together
+with `joinRounds`. A spec becomes dirty
+through a join past a spec budget (`lss.maxSpecsPerGlobal`), so without one both
+stay 0, unless a test injects dirty specs.
 
 -}
 type alias LssStats =
     { setsZonked : Int
-    , mergedSpecs : Int -- specs `mergeConvergedSpecs` merged into another
-    , mergeBodiesDiffer : Int -- of those, the ones whose body differs from the kept one's once SpecIds are merged and closures renumbered (B6)
-    , mergeTies : Int -- classes whose kept spec SpecIds had to decide (`Monomorphize.canonicalMergeRemap`), expected 0
+    , mergedSpecs : Int -- specs merged into another after the work loop
+    , mergeBodiesDiffer : Int -- of those, those whose body differs from the kept one's
+    , mergeTies : Int -- merge classes whose kept spec was chosen by SpecId
     , flexCtorSpecs : CoreDict.Dict Int ()
     , joinRounds : Int
     , retranslations : Int
@@ -634,7 +665,7 @@ type alias LssStats =
 
     -- Why a one-kernel set was not turned into a direct kernel call
     , declinedKernelShape : Int -- the call site's type is not the kernel's expected shape
-    , declinedKernelCNumber : Int -- an unresolved number variable remains at the site
+    , declinedKernelCNumber : Int -- `List.cons` calls (`Translate.bumpKernelDeclineEmission`)
     , declinedKernelEmission : Int
     , declinedKernelArity : Int -- the call's arity is not the one the kernel is listed with
     , kernelUnsolvedHist : CoreDict.Dict String Int -- licensed kernels whose check at an occurrence failed -> count
@@ -645,7 +676,7 @@ type alias LssStats =
     , setWriteFlex : Int
     , setWriteTopJoin : Int
     , setWriteUnion : Int
-    , joinIdenticalHit : Int -- registry hit with a demand identical to the stored type
+    , joinIdenticalHit : Int -- registry hit for which no join was made
     , joinNoop : Int -- registry hit whose join changed nothing
     , joinChanged : Int -- registry hit whose join widened the stored type
     , completionJoins : Int
@@ -661,26 +692,30 @@ type alias LssStats =
 {-| Census counters for minting lambda-instance members (see
 `lambdaInstanceMemberId`).
 
-`mints` counts every qualified lambda mint, including a definition's root
-lambda. `shared` counts mints whose id was first minted under a different spec.
-`fallback` counts mints whose spec had no recorded widened key and so were
-qualified by `SpecId`. `tieBypass` counts mints where the spec's demand already
-carried the very id the key gives, so no μ-tie was recorded. `instApplied`
-counts mints that carried an instance tag, `instCapped` the instance tags
-refused at the `maxInstances` cap, and `instRootSkip` the tags refused because
-the lambda is a definition's root lambda.
+`mints` counts the first mints of a lambda instance in a spec, a definition's
+root lambda included. A mint answered from `LssMemberTable.firstMint`, or by a
+μ-tie, is not in it. Of those mints, `shared` counts the ones whose id was first
+minted under a different spec, `fallback` the ones qualified by `SpecId` because
+their spec had no recorded widened key, `instApplied` the ones that carried an
+instance tag, and `capQualified` the ones whose key carries a capture signature.
+`memoHit` counts the mints answered from `firstMint`. `tieBypass` counts mints
+of either kind where the spec's demand carried the very id the mint gives, so
+that no μ-tie was recorded.
 
-The capture counters (plans/lss-capture-qualified-members.md):
-`capQualified` counts plain mints whose key carries a capture signature
-(`captureSigFor`); `capOpaque` the free locals left out of a signature because
-they are local-multi functions or have no `varEnv` entry; `capMissing` the
-mints of a lambda with no `Env.lambdaFreeLocals` entry; `memoHit` the mints
-answered from `LssMemberTable.firstMint`; and `sigDrift`, under `lss.report`
-only, the memo hits whose freshly rendered key differs from the one the id was
-minted under. `tieChoice` counts the work items whose demand carries two or
-more member ids for one lambda key, where the μ-tie takes the one with the
-least stable token, and `tieEqual` those choices in which two ids had that
-token, so that the smaller id was taken. It must be 0 (MONO\_039).
+`instCapped` counts the instance tags refused at the `maxInstances` cap, and
+`instRootSkip` those refused because the lambda is a definition's root lambda.
+`capOpaque` counts the free locals left out of a capture signature because they
+are local-multi functions or have no `varEnv` entry, and `capMissing` the
+signatures left empty because the lambda has no `Env.lambdaFreeLocals` entry.
+`sigDrift` is counted under `lss.report`, where some memo hits have their key
+rendered afresh: it counts those whose new key differs from the one the id was
+minted under.
+
+`tieChoice` counts the work items whose demand carried two or more member ids for
+one lambda key, where the μ-tie takes the one with the least stable token.
+`tieEqual` counts the lambda keys for which two ids had that token, so that the
+smaller id was taken. It is expected to be 0, because member ids depend on the
+work order.
 
 -}
 type alias LayoutQualStats =
@@ -712,21 +747,21 @@ type alias GroundingStats =
 
 
 {-| Census counters about how lambda sets flow through signatures, kernel
-boundaries and call arguments, plus the two nested census records
-`QShadowStats` and `SettledStats`.
+boundaries and call arguments, plus the nested census records `QShadowStats` and
+`SettledStats`.
 
-`widenedBySigSize`, `topMixedFlexSig` and `topMixedFlexDemand` are policy
-counters, bumped whether or not the report is on: the first counts signature
-arrows whose member list exceeded `maxSetSize` and became ⊤, the other two
-count sets resolved to ⊤ because a source they drew from was never written.
-The other counters, and the dictionaries, are filled only under `lss.report`
-(`qShadow` and `qInfer` follow the census settings their writers check).
-`kernelFactHits` counts kernel boundaries handled by a positional fact row and
-`kernelLicensed` those passed through by a license. `multiSetsByArrow` maps an
-arrow's `ArrowId` to the union of every set of two or more members read back
-there, and `appliedArrows` counts how often each arrow was applied to an
-argument. Both are keyed by `ArrowId` and survive `resetItem`, so they gather
-across specs.
+`widenedBySigSize` counts signature arrows whose member list exceeded
+`maxSetSize` and became ⊤, and `topMixedFlexSig` signature sets resolved to ⊤
+because a source they drew from was never written. Those two count whether or
+not the report is on. `qShadow` and `qInfer` are filled under `lss.qCensus`, and
+the other fields under `lss.report`.
+
+`topMixedFlexDemand` counts read-backs of sets with members that drew on a
+source never written. `kernelFactHits` counts kernel boundaries handled by a
+positional fact row and `kernelLicensed` those passed through by a license.
+`multiSetsByArrow` maps an arrow's key to the union of the sets of two or more
+members read back there, and `appliedArrows` counts how often each arrow was
+applied to an argument. Both outlive `resetItem`, so they gather across specs.
 
 -}
 type alias SigFlowStats =
@@ -747,20 +782,20 @@ type alias SigFlowStats =
     }
 
 
-{-| A census that compares two ways of computing lambda sets, accumulated
-across work items.
+{-| A census that compares two ways of computing lambda sets, accumulated across
+work items.
 
-The store computes each set eagerly, joining members into a slot as they are
-written. Alongside that, each write can be recorded as an inclusion constraint
-(a `QEntry` in `ItemAux.qLog`), and at the end of an item the least solution of
-those constraints is compared, slot class by slot class, with what the store
-holds. A slot class is the set of slots the solver unified into one. `agree`
-counts classes where the two answers are equal, and the `diverge*` counters
-count the ways they differ. `unresolved` counts classes the store still holds
-as unconstrained at the end of the item. `reaching` and `internal` split the
-constrained classes by whether the definition's root type reaches them, and
-are zero for an item without a root (`sigRoots` counts items with one).
-`subMerged` and `subUnseen` classify the `divergeSub` classes by whether the
+The store joins members into a slot as they are written. Alongside that, under
+`lss.qCensus`, set writes are recorded as inclusion constraints (each a `QEntry`
+in `ItemAux.qLog`), and at the end of an item the least solution of those
+constraints is compared, slot class by slot class, with what the store holds. A
+slot class is the set of slots the solver unified into one. `agree` counts
+classes where the two answers are equal, and the `diverge*` counters count the
+ways they differ. `unresolved` counts classes the store still holds as
+unconstrained at the end of the item. `reaching` and `internal` split the
+classes by whether the definition's root type reaches them. In an item without a
+root every class counts as `internal`, and `sigRoots` counts the items with one.
+`subMerged` and `subUnseen` split the `divergeSub` classes by whether every
 missing member appears elsewhere in the item's constraints. `divergeSamples`
 holds a capped list of diverging classes for a person to read.
 
@@ -781,7 +816,7 @@ type alias QShadowStats =
     , sigRoots : Int
     , reaching : Int
     , internal : Int
-    , scratchDropped : Int -- constraints recorded inside a scratch store and dropped with it
+    , scratchDropped : Int -- constraints recorded inside `withScratchStore` and dropped with it
     , subMerged : Int
     , subUnseen : Int
     , internAgree : Int -- `agree`, restricted to the `internal` classes
@@ -797,17 +832,17 @@ emptyQShadowStats =
     { items = 0, members = 0, tops = 0, edges = 0, classes = 0, agree = 0, divergeSuper = 0, divergeSub = 0, divergeTop = 0, divergeOther = 0, unresolved = 0, edgeClasses = 0, sigRoots = 0, reaching = 0, internal = 0, scratchDropped = 0, subMerged = 0, subUnseen = 0, internAgree = 0, internDiverge = 0, divergeSamples = [] }
 
 
-{-| A census of the same set read-backs made during translation, repeated when
-the item finishes, against the same store after every write in the item has
-landed. It is filled only under `lss.report`.
+{-| A census of an item's set read-backs, repeated when the item finishes
+against the same store, which by then holds every write of the item. It is
+filled only under `lss.report`.
 
-`zonked` should equal the `setsZonked` counted during translation, less the
-read-backs made inside scratch stores (`scratchDropped`), which cannot be
-repeated because their store is gone. `causeTop` counts read-backs that are
-still ⊤ and `causeVar` those that are still unresolved. `varArrows` and
-`setArrows` count, per `ArrowId`, the read-backs that came out unresolved and
-the ones that came out as a concrete set; they are empty unless arrow identity
-is recorded (`ItemAux.arrowOfSlot`).
+`zonked` counts the sets read back in the repeat. `causeTop` counts those that
+are ⊤ for another reason than their size, and `causeVar` those that are still
+unresolved. `varArrows` and
+`setArrows` count, by arrow, the read-backs that came out unresolved and those
+that came out as a set of members; an arrow with no `ArrowId` is in neither.
+`scratchDropped` counts the types read back inside `withScratchStore`, which
+cannot be repeated because their store is gone.
 
 -}
 type alias SettledStats =
@@ -830,11 +865,12 @@ emptySettledStats =
     { items = 0, zonked = 0, hist = CoreDict.empty, widenedBySize = 0, causeTop = 0, causeVar = 0, varArrows = CoreDict.empty, setArrows = CoreDict.empty, scratchDropped = 0 }
 
 
-{-| What a non-lambda member stands for, recorded in `LssMemberTable.sources`.
+{-| What a member stands for, recorded in `LssMemberTable.sources`. A member can
+have no entry there: an `l|` lambda instance has none.
 
-`SourceGlobal` is a global function or constructor. It is recorded for `g|`
-and `c|` members, for ground `g|<global>|<typeKey>` members, and for a
-definition's root lambda (see `lambdaInstanceMemberId`).
+`SourceGlobal` is a global function or constructor. It is recorded for `g|` and
+`c|` members, for ground `g|<global>|<typeKey>` members, and for a definition's
+root lambda (see `lambdaInstanceMemberId`).
 
 `SourceKernel` is a kernel function, as its prefix, home and name.
 
@@ -883,11 +919,10 @@ type FamilyKey
     = FamilyKey Int KeyQualifier Int
 
 
-{-| What qualifies a lambda or ground member by the spec or arrow it belongs
-to: `QualType`, an annotation-widened type, as `specWidenedKeyOf` builds it;
-or `QualSpecId`, the `SpecId` of a spec with no recorded widened key. A
-rendered type never starts with a digit, so the two forms never shared a
-string either.
+{-| What qualifies a lambda or ground member by the spec or arrow it belongs to:
+`QualType`, an annotation-widened type, as `specWidenedKeyOf` builds it, or
+`QualSpecId`, the `SpecId` of a spec with no recorded widened key. A rendered
+type does not start with a digit, so the two forms render differently.
 -}
 type KeyQualifier
     = QualType (Hashed Mono.MonoType)
@@ -958,36 +993,37 @@ keyQualifierToString qualifier =
 
 {-| The run's table of member keys and what is known about each member id.
 
-`byKey` is the interning table: `MemberKey` to member id. Only `internMemberKey`
-writes it, giving each new key a fresh id, so the table is injective and its
-inversions (key by member id) do not depend on its fold order. `sources` says
-what a non-lambda member stands for. `lambdaQualified` maps a qualified lambda
-member to the lambda key it was minted from (the raw id, or the raw id mixed
-with an instance tag) and the first spec that minted it; several specs can
-share the id, so the spec is only the first. `muTied` holds the ids a μ-tie has
-reused (see `lambdaInstanceMemberId`). `provisionalStandalone` holds exactly the
-provisional `g|`/`c|` ids, with their global, and is what `groundSetMembers`
-rewrites; ground ids are never in it. `specWidenedKeys` holds, at the index of
-a `SpecId`, the key of its annotation-widened creation type (`specWidenedKeyOf`), recorded
-once when the spec is created; a spec with none recorded is `Nothing` or past
-the end. `rootLamOf` maps a raw lambda id to the global whose definition it is
-the root lambda of; a lambda absent from it mints an `l|` key.
+`byKey` is the interning table: `MemberKey` to member id. `internMemberKey`
+gives each new key a fresh id, so no two keys share one. `sources` says what a
+member stands for, where that is recorded (`MemberSource`). `lambdaQualified` maps a
+qualified lambda member to the lambda key it was minted from (`qualifiedRawKey`)
+and the first spec that minted it, which is -1 for a member that was imported
+and not minted by a translation. Several specs can share the id. `muTied` holds
+the ids a μ-tie has reused (see `lambdaInstanceMemberId`).
+`provisionalStandalone` holds the provisional `g|` and `c|` ids, with their
+global, and is what `groundSetMembers` rewrites. `specWidenedKeys` holds, at the
+index of a `SpecId`, the key of the annotation-widened type the spec was created
+at (`recordSpecWidenedKey`). A spec with none recorded is `Nothing` or past the
+end.
 
-`firstMint` maps `( specId, lambda key )` to the id and key of that lambda
-instance's first plain mint in that spec, so that every later mint of the
-instance in the spec, at any mint site, in any saturation pass and in any
-re-translation, returns the same id (see `lambdaMemberLayoutQualified`).
-`familyOf` maps an `l|` member to the number of its _family key_, the key
-`layoutQualKey` gives (the key without its capture signature), and `families`
-interns family keys to those numbers in order of first use, `familyCount` being
-the size of `families`; a capture signature names a captured lambda member by
-its family number (`memberTokens`).
+Two tables serve the item being translated, and `resetItem` empties them.
+`rootLamOf` maps a raw lambda id to the global whose definition it is the root
+lambda of. `firstMint` maps `( specId, lambda key )` to the id and key of that
+lambda instance's first mint in that spec, so that a later mint of the instance
+in the spec, at another mint site or in another pass, returns the same id. With
+a spec budget (`lss.maxSpecsPerGlobal`) a spec can be translated twice, and
+`firstMint` is then kept for the whole run.
+
+`familyOf` maps an `l|` member to the number of its _family key_, which is its
+key without the capture signature (`layoutQualKey`). `families` numbers the
+family keys in order of first use, and `familyCount` is the size of `families`.
+A capture signature names a captured lambda member by its family number
+(`memberTokens`).
 
 `internLog` and `familyLog` list the members and families interned since they
-were last emptied, newest first, with their keys: `byKey` and `families` are
-not cheap to invert, and `names.monoKeys` (`Compiler.Monomorphize.Solver.MonoKeys`)
-reads the inversions at the end of every work item, so it drains the logs
-there. Nothing else reads them; with the experiment off they only grow.
+were last emptied, newest first, with their keys, because `byKey` and `families`
+are not cheap to invert. `Compiler.Monomorphize.Solver.MonoKeys` empties them
+when stable keys are kept (`MonoKeys.enabled`); otherwise they only grow.
 
 -}
 type alias LssMemberTable =
@@ -1011,8 +1047,8 @@ type alias LssMemberTable =
 item, so they survive `resetItem`.
 
 `schemeMono` holds the mono type of a callee whose type scheme has no type
-variables, at the callee's global id (`S.globalIds`). `callMemo` holds, for a call
-to a polymorphic callee at ground argument types, the callee's mono type, the
+variables, at the callee's global id (`S.globalIds`). `callMemo` holds, for some
+calls at argument and result types without variables, the callee's mono type, the
 result's mono type and the `SpecId` it was enqueued as, keyed by a
 `Mono.SpecKey`. `aliasMemo` holds what is known about an instantiation of a
 type alias (see `AliasKey`).
@@ -1263,14 +1299,31 @@ while translating a spec.
 
 One source lambda is translated once per spec of its enclosing definition, and
 those copies can capture values of different layouts, so they must not all be
-one member. With LSS on and a spec being translated
-(`ItemAux.currentSpecId`), the id is interned under a key qualified by that
-spec, as `lambdaMemberLayoutQualified` describes: by the spec's
-annotation-widened creation key, so that specs differing only in lambda sets
-the lambda does not capture share the id, by the instance tag when the lambda
-is inside an instance of a let-bound function, and by its capture signature.
-A definition's root lambda uses its global's `g|` key instead. One lambda
-instance in one spec always gets one id, the id of its first mint there.
+one member. With LSS on and a spec being translated (`ItemAux.currentSpecId`),
+the id is interned under a key qualified by that spec. The key starts with the
+_family key_ that `layoutQualKey` builds: the raw lambda id, the key of the
+annotation-widened type the spec was created at, and the instance tag when the
+lambda is inside an instance of a let-bound function. The _capture signature_
+follows: the lambda sets of the function values that the body uses without
+binding them (`renderCaptureSig`). Two specs that differ only in lambda sets the
+lambda does not capture therefore share one id, and two copies whose capture
+signatures differ get two.
+
+A definition's root lambda gets its global's `g|<global>|<qualifier>` key
+instead, with no tag and no signature, so that its id is the one grounding gives
+a reference to that global at the same layout. The id is recorded as a
+`SourceGlobal`.
+
+The first such mint of a lambda instance in a spec is recorded in
+`LssMemberTable.firstMint`, and later mints return the recorded id, whatever the
+variable environment holds by then. So a closure and the arrows it flows through
+get one id.
+
+The demand takes precedence over that. When the spec's stored type already
+carries a different id for this lambda (`ItemAux.demandQualified`), that id is
+returned and recorded in `LssMemberTable.muTied`: this is the _μ-tie_. Without
+it, a recursive function whose specs feed their own lambda back into their
+demand could mint another id for that lambda, and so need another spec.
 
 With LSS off the raw id (`srcLambdaKey`) is returned. With LSS on and no spec
 being translated the raw id is returned too, and `unqualifiedLambdaMints` is
@@ -1302,56 +1355,28 @@ lambdaInstanceMemberId lamId s0 =
 
 
 {-| Returns the member id for lambda `raw` under instance tag `instTag` in spec
-`specId`; it is `lambdaMemberLayoutQualified`.
+`specId`, by calling `lambdaMemberLayoutQualified`.
 -}
 lambdaInstanceMemberGo : Int -> Int -> Int -> S -> ( Int, S )
 lambdaInstanceMemberGo raw instTag specId s0 =
     lambdaMemberLayoutQualified raw instTag specId s0
 
 
-{-| Returns the member id for lambda `raw`, under instance tag `instTag`,
-minted while translating spec `specId`.
+{-| Returns the member id for lambda `raw`, under instance tag `instTag`, minted
+while translating spec `specId`, as `lambdaInstanceMemberId` describes.
 
-The key starts with the lambda's _family key_, `layoutQualKey`'s:
-`l|<raw>|<widened key>` from the spec's annotation-widened creation key in
-`specWidenedKeys`, or `l|<raw>|<specId>` when none was recorded, with the
-instance tag appended when it is not 0. A lambda that is not a root lambda then
-adds its _capture signature_ (`captureSigFor`, `withCaptureSig`): the lambda
-sets of the function values its body uses without binding them, with a
-captured lambda member named by its family. Two specs whose types differ only
-in lambda sets that the lambda does not capture therefore give it one id, while
-two copies of the lambda capturing functions with different sets get two ids,
-and whatever receives them is specialized once for each
-(plans/lss-capture-qualified-members.md). When `raw` is a definition's root
-lambda (`rootLamOf`), the `l|<raw>` head of the family key is replaced by
-`g|<global>`, so the id is the one grounding gives a reference to that global
-at the same layout, and the id is recorded as a `SourceGlobal`.
+The id this spec's mint gives is the recorded first mint, or else the id of the
+key `mintKeyFor` builds. When the demand carries that same id, nothing is
+recorded in `muTied` and the mint is counted as a `tieBypass`. When it carries
+another, the demand's id is returned and `muTied` records it. A tie is not
+recorded as a first mint, so a later translation of the spec looks its tie up
+afresh.
 
-The first plain mint of a lambda instance in a spec is recorded in
-`LssMemberTable.firstMint`, and every later mint of that instance in that spec
-returns the recorded id without rendering a signature again. Every mint site
-(`classifyLambdaHead`, argument injection, a local-multi use, a recursive
-self-reference) therefore gives the closure and the arrows it flows through one
-id, whatever the variable environment held at each, and so does every
-saturation pass and every re-translation of the spec.
-
-Before minting, the spec's stored demand is consulted (`ItemAux.demandQualified`,
-keyed by `qualifiedRawKey`). If the demand already carries an id for this
-lambda and that id differs from the id this spec's mint gives (the recorded
-first mint, or else the id the key has interned), the demand's id is returned
-instead and recorded in `muTied`: this is the _μ-tie_. It stops a recursive
-function whose specs keep feeding their own lambda back into their demand from
-minting a new id, and so a new spec, at every step. A tie is never recorded as
-a first mint, so a later re-translation ties afresh. When the demand's id is
-the one the mint gives, nothing is recorded in `muTied` and the mint is counted
-as a `tieBypass`. So one lambda in two same-layout specs can still get two ids,
-when a demand carries a different one.
-
-A definition's root lambda looks its tie up under `rootTieKey` instead, where
-`Monomorphize.demandQualifiedFor` files the ground members of the spec's own
-global that the demand carries, minted before or not. Whether the root lambda
-is tied is then read from the demand alone, not from which specs were
-translated earlier (LSS\_018, MONO\_039).
+The tie is looked up in `ItemAux.demandQualified` under `qualifiedRawKey`, but
+under `rootTieKey` for the root lambda of the global being translated. The
+ground members of that global are filed there whether or not a spec has minted
+them yet, so whether the root lambda is tied is read from the demand alone and
+does not depend on which specs were translated earlier.
 
 -}
 lambdaMemberLayoutQualified : Int -> Int -> Int -> S -> ( Int, S )
@@ -1532,8 +1557,8 @@ recordFirstMint mk qrk specId ( mid, s ) =
 
 {-| Counts a mint answered from `firstMint` as `memoHit`. Under `lss.report` it
 also renders the key afresh and counts `sigDrift` when the key differs from
-`mintedKey`, the key the recorded id was minted under; the capture counters the
-fresh rendering bumps are restored, so they count each instance once.
+`mintedKey`, the key the recorded id was minted under. The capture counters that
+the fresh rendering bumps are put back.
 -}
 noteMemoHit : Int -> Int -> Int -> MemberKey -> S -> S
 noteMemoHit raw instTag specId mintedKey s0 =
@@ -1562,11 +1587,8 @@ noteMemoHit raw instTag specId mintedKey s0 =
 
 
 {-| Returns the member key of a lambda with family key `familyKey` and capture
-signature `sig`. It is written `familyKey` followed by `|c:<sig>`, or
-`familyKey` alone when `sig` is empty, so that a lambda that captures no
-function value keeps the key it had before capture signatures. A family key
-never contains `|c:` (it is `l|`, digits, a type rendering and an optional
-`|#<tag>`), so a signed key never equals another lambda's family key.
+signature `sig`. `memberKeyToString` writes it as the family key followed by
+`|c:<sig>`, or as the family key alone when `sig` is empty.
 -}
 withCaptureSig : FamilyKey -> String -> MemberKey
 withCaptureSig familyKey sig =
@@ -1574,14 +1596,13 @@ withCaptureSig familyKey sig =
 
 
 {-| Returns the capture signature of source lambda `raw`, from its free locals
-in `Env.lambdaFreeLocals` and their types in the variable environment
-(plans/lss-capture-qualified-members.md §3.2).
+in `Env.lambdaFreeLocals` and their types in the variable environment.
 
 A free local that is a local-multi function, or has no `varEnv` entry, is
 _opaque_: which instance or type it has is not known before the body is
-translated, so it is left out and counted in `capOpaque`. A lambda with no
-table entry gets the empty signature and is counted in `capMissing`. The rest
-are rendered by `renderCaptureSig`.
+translated, so it is left out and counted in `capOpaque`. A lambda with no table
+entry gets the empty signature and is counted in `capMissing`. The rest are
+rendered by `renderCaptureSig`.
 
 -}
 captureSigFor : Int -> S -> ( String, S )
@@ -1667,9 +1688,8 @@ renderCaptureSig familyOf pairs =
 
 {-| Renders one arrow annotation for a capture signature: `[m1,m2]` for an
 `LSet`, `~[m1,m2]` for an `LPartial`, and `?` for both `LTop` and `LVar`. A set
-variable is numbered per zonk, so the same unknown could otherwise render two
-ways, and neither ⊤ nor an unknown licenses a stamp. Members are rendered by
-`memberTokens`.
+variable is numbered per read-back, so its number would make the same unknown
+render two ways. Members are rendered by `memberTokens`.
 -}
 annoToken : Kv Int Int -> Mono.LambdaSetAnno -> String
 annoToken familyOf anno =
@@ -1687,16 +1707,14 @@ annoToken familyOf anno =
             "?"
 
 
-{-| Renders the members of a set for a capture signature, sorted and without
-duplicates, joined with `,`. A lambda member with a family in `familyOf` is
-rendered `f<family>`, not by its own id; any other member by its id.
+{-| Renders the members of a set for a capture signature, sorted as strings and
+without duplicates, joined with `,`. A lambda member with a family in `familyOf`
+is rendered `f<family>`, not by its own id; any other member by its id.
 
 Naming a captured lambda by its family bounds a key's nesting at one level: a
-lambda's key names the families of the lambdas it captures, never their
-capture signatures. That is what keeps the set of keys finite, and so
-monomorphization terminating, when recursion wraps lambdas inside lambdas that
-alternate between recursion levels, which the μ-tie alone does not stop
-(plans/lss-capture-qualified-members.md §3.2).
+lambda's key names the families of the lambdas it captures, not their capture
+signatures. Without that bound, recursion that wraps lambdas inside lambdas
+could mint new keys, and so new specs, without end.
 
 -}
 memberTokens : Kv Int Int -> List Int -> String
@@ -1742,15 +1760,10 @@ type SigMember
 
 
 {-| Parses a capture signature as `renderCaptureSig` writes it:
-`name=tok,tok;name=tok`, where each `tok` is `?`, `[ms]` or `~[ms]` and `ms`
-is `f<family>` or `<member id>` items joined by `,`. The empty string is the
-empty signature. Returns `Nothing` for a string not of that form.
-`printCaptureSig` writes a parsed signature back as the same string.
-
-The stable names of NAME\_001 (`Compiler.Monomorphize.Solver.MemberNames`)
-read a lambda member's signature through this, to name its members by their
-keys instead of by their ids.
-
+`name=tok,tok;name=tok`, where each `tok` is `?`, `[ms]` or `~[ms]` and `ms` is
+`f<family>` or `<member id>` items joined by `,`. The empty string is the empty
+signature. Returns `Nothing` when an entry has no `=` or one of its tokens does
+not parse; names are not checked.
 -}
 parseCaptureSig : String -> Maybe (List CaptureSigEntry)
 parseCaptureSig sig =
@@ -1763,6 +1776,8 @@ parseCaptureSig sig =
             |> List.foldr (Maybe.map2 (::)) (Just [])
 
 
+{-| Parses one `name=tok,tok` entry, whose name ends at the first `=`.
+-}
 parseSigEntry : String -> Maybe CaptureSigEntry
 parseSigEntry entry =
     case String.indexes "=" entry of
@@ -1774,6 +1789,9 @@ parseSigEntry entry =
             Nothing
 
 
+{-| Parses the tokens of one entry, joined by `,`, after those already in `acc`,
+which is newest first. At least one token is required.
+-}
 parseSigTokens : String -> List SigToken -> Maybe (List SigToken)
 parseSigTokens rest acc =
     let
@@ -1809,6 +1827,9 @@ parseSigTokens rest acc =
         Nothing
 
 
+{-| Parses what stands between the brackets of a set: `f<family>` and
+`<member id>` items joined by `,`, or nothing.
+-}
 parseSigMembers : String -> Maybe (List SigMember)
 parseSigMembers body =
     if body == "" then
@@ -2011,10 +2032,9 @@ mintLayoutQualified key raw instTag specId isFallback isTieBypass s0 =
                 ( mid, { s2 | lssMemberTable = { table | lambdaQualified = Kv.insert mid ( qualifiedRawKey raw instTag, specId ) table.lambdaQualified } } )
 
 
-{-| Records `wkey` as the annotation-widened creation key of spec `specId`, as
-`specWidenedKeyOf` builds it from the widened creation type. It is called once
-per spec, when the spec is created (a seed, or a new spec in
-`enqueueSpecKeyed`).
+{-| Records `wkey` as the key of the annotation-widened type that spec `specId`
+was created at, replacing any earlier one. `specWidenedKeyOf` builds such a key
+from the widened type.
 -}
 recordSpecWidenedKey : Int -> Hashed Mono.MonoType -> S -> S
 recordSpecWidenedKey specId wkey s =
@@ -2043,8 +2063,9 @@ recordMuTied tiedId s0 =
         { s | lssMemberTable = { table | muTied = CoreDict.insert tiedId () table.muTied } }
 
 
-{-| Counts one kernel boundary that forced a lambda set to ⊤ in
-`widenedByKernel`. A policy counter: it counts whether or not the report is on.
+{-| Counts in `widenedByKernel` one use of a kernel, or one port, at which lambda
+sets are made ⊤. It counts even when the types there have no set, and whether or
+not the report is on.
 -}
 bumpWidenedByKernel : S -> S
 bumpWidenedByKernel s =
@@ -2056,7 +2077,7 @@ bumpWidenedByKernel s =
 
 
 {-| Counts one signature arrow whose member list exceeded `maxSetSize` and
-became ⊤. A policy counter: it counts whether or not the report is on.
+became ⊤. It counts whether or not the report is on.
 -}
 bumpWidenedBySigSize : S -> S
 bumpWidenedBySigSize s =
@@ -2070,8 +2091,10 @@ bumpWidenedBySigSize s =
     { s | lssStats = { stats | sigStats = { sig | widenedBySigSize = sig.widenedBySigSize + 1 } } }
 
 
-{-| Counts, under `lss.report`, one lambda set forced to ⊤ while joining sets
-along a signature's flow.
+{-| Counts, under `lss.report`, one place where a signature's flow makes arrows
+⊤: a join of two types that stop matching there, or the result of an `if` or
+`case` with a branch whose functions may not be known. A mismatch counts even
+when neither side has an arrow.
 -}
 bumpWidenedByCf : S -> S
 bumpWidenedByCf s =
@@ -2166,8 +2189,8 @@ bumpKernelLicensed s =
 
 
 {-| Counts one signature-side set that drew on a source never written and so
-was resolved to ⊤ rather than to its known members. A policy counter: it counts
-whether or not the report is on.
+was resolved to ⊤ rather than to its known members. It counts whether or not the
+report is on.
 -}
 bumpTopMixedFlexSig : S -> S
 bumpTopMixedFlexSig s =
@@ -2183,8 +2206,8 @@ bumpTopMixedFlexSig s =
 
 {-| Records constructor spec `specId` in `LssStats.flexCtorSpecs`: a
 construction whose translated argument carried an unresolved arrow demanded it.
-Unlike the census counters this is recorded whether or not the report is on,
-because the settle pass `settleVarCtorRows` reads it.
+This is recorded whether or not the report is on, because a pass after the work
+loop reads it.
 -}
 markFlexCtorSpec : Int -> S -> S
 markFlexCtorSpec specId s0 =
@@ -2326,12 +2349,11 @@ membersClass members table =
         "l"
 
 
-{-| Records a failure that reaches the user as an error, a spec watchdog trip,
-in `ItemAux.pendingFailure`, unless one is already recorded, which is kept.
+{-| Records failure `f` in `ItemAux.pendingFailure`, for the driver to return as
+an error, unless a failure is already recorded, which is kept.
 
-The failure does not stop the current item: the spec that tripped the
-watchdog is still scheduled, and the driver reads the failure after the item
-finishes.
+Recording it does not stop the current item: the driver reads the failure after
+the item finishes.
 
 -}
 notePendingFailure : Failure -> S -> S
@@ -2379,26 +2401,23 @@ checkScheduledSpec global monoType specId s =
 
 
 {-| Returns a `LimitExceeded` failure when the spec of `global` at `monoType`
-being scheduled shows polymorphic recursion whose types grow without end (F13).
+being scheduled shows polymorphic recursion whose types keep growing.
 
-The specs that led to this one are followed back through `specParent`, from
-the spec just translated, collecting those of `global` itself. The failure
-is reported when two of them, `T0` and `T1`, nest strictly with the new
-type: `T0` is strictly embedded in `T1` and `T1` in `monoType`
-(`strictlyContains`, lambda sets ignored), so that the type grew twice along
-calls that lead back to `global`. A chain from a spec of `global` back to
-`global` is a cycle of calls, and the calls' type arguments are fixed
-expressions over the callers' type variables, so a cycle that made the type
-strictly larger makes it larger again on every further turn: the program
-needs infinitely many specs, which no limit could allow. Finite polymorphism
-never nests like this. A global used at several unrelated types gets specs
-whose creating chains do not pass through one another, and recursion at one
-type requests a spec that already exists, which is never checked. Two nested
-growths are required, rather than one, as a margin.
+The specs that led to this one are followed back through `specParent`, from the
+spec just translated, collecting those of `global` itself. The failure is
+reported when two of them, `T0` and `T1`, nest strictly with the new type: `T0`
+is strictly embedded in `T1` and `T1` in `monoType` (`strictlyContains`, lambda
+sets ignored), so that the type grew twice along references that lead back to
+`global`. Such a chain is a cycle in the program, and the types at which its
+definitions use each other are fixed expressions over their own type variables,
+so a cycle that has made the type larger is taken to do so on every further
+turn. Two nested growths are required, rather than one, as a margin.
 
-Without this check such a program reaches the breadth watchdog only after a
-time that grows about cubically with the number of specs, which at the
-default limits is no answer at all.
+A global used at several unrelated types does not look like this, because the
+specs that led to one of its specs need not include another. Nor does recursion
+at one type, because the type does not grow. The
+breadth watchdog would stop a growing program too, but only after far more
+specs.
 
 -}
 polymorphicRecursionFailure : Mono.Global -> Mono.MonoType -> Int -> S -> Maybe Failure
@@ -2431,7 +2450,8 @@ polymorphicRecursionFailure global monoType count s =
 
 
 {-| Returns the lambda-set-widened types of the specs of `global` among `specId`
-and its creators (`specParent`), nearest first, with at most `fuel` steps.
+and the specs found by following `specParent` from it, nearest first, with at
+most `fuel` steps.
 -}
 sameGlobalAncestors : Mono.Global -> Mono.SpecializationRegistry -> Array (Maybe Mono.SpecId) -> Mono.SpecId -> Int -> List Mono.MonoType -> List Mono.MonoType
 sameGlobalAncestors global reg parents specId fuel acc =
@@ -2516,9 +2536,9 @@ sameShape a b =
             a == b
 
 
-{-| Tells whether two types have the same head constructor, with the same name
-and number of parts, and each part of `small` is embedded in the matching part
-of `big`.
+{-| Tells whether two lists, tuples, records, custom types or functions have the
+same head constructor, with the same name and number of parts, and each part of
+`small` is embedded in the matching part of `big`. It is `False` for other types.
 -}
 couples : Mono.MonoType -> Mono.MonoType -> Bool
 couples small big =
@@ -2586,15 +2606,16 @@ polymorphicRecursionMessage global count =
         ++ " for example by wrapping the growing value in a custom type."
 
 
-{-| Checks a newly created spec of `global` at `monoType` against the spec
+{-| Checks a newly scheduled spec of `global` at `monoType` against the spec
 watchdogs in `env.limits`, returning a `LimitExceeded` failure when one trips.
 
-The breadth watchdog trips when more than `specBreadth` specs of the global have
-been scheduled (`count`, the new one included); the size watchdog trips when `monoType` has
-more than `specTypeNodes` nodes. A limit of 0 or less disables its check. The
-watchdogs exist because polymorphic recursion through annotated mutually
-recursive definitions is legal Elm and can demand ever larger types without
-end. The message names the global being specialized when there is one.
+The breadth watchdog trips when `count`, the global's count in
+`S.scheduledByGlobal` with this spec included, is above `specBreadth`. The size
+watchdog trips when `monoType` has more than `specTypeNodes` nodes. A limit of 0
+or less disables its check. The watchdogs exist because polymorphic recursion
+through annotated mutually recursive definitions is legal Elm and can demand
+ever larger types without end. The message names the global being specialized
+when there is one.
 
 -}
 checkSpecWatchdogs : Mono.Global -> Mono.MonoType -> Int -> S -> Maybe Failure
@@ -2624,33 +2645,36 @@ checkSpecWatchdogs global monoType count s =
         Nothing
 
 
-{-| The run's fixed inputs and settings, kept in `S.env` and never changed
-after the initial state is built.
+{-| The run's inputs and settings, kept in `S.env`. Most of them stay as they
+were set up. `withGuard` changes `guard`, and `superStatic` gains the class of a
+type variable that the state file's decoder makes.
 
-`currentModule` is the entry module, the home given to every anonymous lambda.
+`currentModule` is the entry module.
 `globalIds` numbers the program's globals for the run (see
 `Compiler.Monomorphize.Solver.GlobalIds`): the globals that have a node first,
 in sorted order, so that a global's id is its index in `nodesById`, then the
 globals that have only an annotation, also in sorted order. `annotationsById`
 holds each global's annotation at its id, `Nothing` for a global with none.
 Globals met later in the run are numbered in `S.globalIds`, which extends this
-one and gives every global here the same id; `nodeOf` and `annotationOf` read
-these tables, and a global numbered only later has neither.
-`superStatic` holds the type checker's constraints on type variables
-(`number`, `comparable` and so on). It is the only table of them: a `number`
-that a work item's store learns is a fact of that spec and dies with the store
-(MONO\_028). The `lambdaTotal`, `arrowTotal` and `stamp*`
-counts are read only by the LSS report: they describe the source lambdas and
-arrows that `AssignMVarIds` gave ids to. `limits` holds the spec watchdog limits.
-`lambdaFreeLocals` holds, at the index of each source lambda's id
-(`srcLambdaKey`), the sorted local names its body uses without binding them
-(`Compiler.IR.Typed.FreeLocals.lambdaTable`), `Nothing` for an id with no
-entry; it is empty with LSS off, and `captureSigFor` reads it. `lambdaHolders`
-is `FreeLocals.lambdaHolders` of the program, which member tokens
-(`MemberNames`) name a source lambda by. A translation reads it only to order
-members of its own filing key by their tokens, which that key holds
-(`Monomorphize.demandQualifiedFor`). `test` holds the checks and probes of
-`Config.TestConfig`. `guard` is `Nothing` except in a check (`ReadGuard`).
+one and gives every global here the same id. A global numbered only later has
+neither a node nor an annotation.
+
+`superStatic` holds the type checker's constraints on type variables (`number`,
+`comparable` and so on). A constraint that a work item's store learns is not
+added to it: it is a fact of that spec and goes with the store.
+
+`lambdaTotal`, `arrowTotal` and the `stamp*` counts are for the LSS report: they
+describe the source lambdas and arrows that `AssignMVarIds` gave ids to.
+`limits` holds the spec watchdog limits. `lambdaFreeLocals` holds, at the index
+of each source lambda's id (`srcLambdaKey`), the sorted local names its body
+uses without binding them (`Compiler.IR.Typed.FreeLocals.lambdaTable`),
+`Nothing` for an id with no entry. It is empty with LSS off, and capture
+signatures are built from it. `lambdaHolders` gives a source lambda a name
+derived from the program's content (`FreeLocals.lambdaHolders`), which orders
+members in a way that does not depend on their ids. `test` holds the checks and
+probes of `Config.TestConfig`. `kernelAliasArities` holds the aliases of each
+kernel that has any, each with the arity it declares. `guard` is `Nothing`
+except in a check (`ReadGuard`).
 
 -}
 type alias Env =
@@ -2670,8 +2694,8 @@ type alias Env =
     , stampArrowsUnstampedInPartial : Int
     , limits : Config.SpecLimits
     , lambdaFreeLocals : Array (Maybe (List String))
-    , kernelAliasArities : Dict ( String, String, String ) (List ( String, Int )) -- kernel -> (alias, its declared arity) per kernel alias (MONO_037)
-    , shuffleSeed : Int -- test.shuffle with test.shuffleSolver: not 0 takes work items in another order (Monomorphize.pickWork)
+    , kernelAliasArities : Dict ( String, String, String ) (List ( String, Int ))
+    , shuffleSeed : Int -- not 0 takes work items in another order, a test of order independence
     , test : Config.TestConfig
     , lambdaHolders : CoreDict.Dict Int String -- source lambda id -> its content-derived name
     , guard : Maybe ReadGuard
@@ -2680,20 +2704,21 @@ type alias Env =
 
 {-| The whole state of a monomorphization run, threaded through every `Step`.
 
-The fields above `store` are run-global and survive `resetItem`, except
-`kernelArgCounter`, which `resetItem` zeroes; `store` and
-the fields after it belong to the current work item and are replaced by
-`resetItem` (see the module docstring). `dirtySpecs` holds the
-scheduled specs whose stored type a later demand widened, which must be
-translated again (only with a spec budget, see `enqueueSpecKeyed`); `dirtyList` holds the same specs as a list, because a
-`BitSet` cannot be enumerated. `specCountByGlobal` is kept only with LSS on.
-`globalIds` numbers every global the run has met, extending `env.globalIds`
-(see `mintGlobalId`); `specCountByGlobal`, `lssSignatures`, `lssInProgress`
-and `MonoMemo.schemeMono` are indexed by those ids, and are
-only ever read and written by id, never listed in id order.
-`intern` is the hash-cons table for `MonoType`s, so that equal types built
-anywhere in the run share one value. `currentGlobal` is the global whose spec
-is being translated.
+`store` and the fields after it belong to the current work item, and `resetItem`
+replaces them. Most of the state above `store` outlives a work item; `resetItem`
+resets some of it, as its docstring says.
+
+`dirtySpecs` holds the scheduled specs whose stored type a later demand widened,
+to be taken up again; `dirtyList` lists specs as they are marked, for the next
+flush round, because a `BitSet` cannot be enumerated. A demand widens a stored
+type only past a spec budget (`lss.maxSpecsPerGlobal`). `specCountByGlobal` is kept only with
+LSS on, and neither it nor `scheduledByGlobal` counts the root specs.
+`globalIds` numbers the globals the run has met, extending `env.globalIds` (see
+`mintGlobalId`), and `specCountByGlobal`, `lssSignatures`, `lssInProgress` and
+`MonoMemo.schemeMono` are indexed by those ids. An id says nothing about the
+order of globals, so those tables are read and written by id and not listed.
+`intern` is the hash-cons table for `MonoType`s: equal types interned in it
+share one value. `currentGlobal` is the global whose spec is being translated.
 
 -}
 type alias S =
@@ -2706,11 +2731,11 @@ type alias S =
     , globalIds : GlobalIds
     , specCountByGlobal : Array (Maybe SpecTally) -- by global id
     , scheduledByGlobal : Kv Mono.Global Int -- how many specs of each global were scheduled, for the breadth watchdog
-    , specParent : Array (Maybe Mono.SpecId) -- the spec whose node each spec was scheduled for (by SpecId), for `polymorphicRecursionFailure`
+    , specParent : Array (Maybe Mono.SpecId) -- by SpecId: the spec whose node led to it
     , registry : Mono.SpecializationRegistry
     , ports : List Mono.PortRegistration
     , lambdaCounter : Int
-    , kernelArgCounter : Int -- names the locals an over-applied kernel call's arguments are bound to (MONO_037); per item: `resetItem` zeroes it
+    , kernelArgCounter : Int -- names the locals an over-applied kernel call's arguments are bound to
     , nextMVarId : TypeIds.MVarId
     , lssSignatures : Array (Maybe LssSignature) -- by global id
     , lssInProgress : BitSet -- ids of the globals whose signature is being inferred
@@ -2721,8 +2746,8 @@ type alias S =
     , intern : Intern
     , env : Env
     , currentGlobal : Maybe Mono.Global
-    , monoKeys : MonoKeys -- names.monoKeys (NAME_002); `disabledMonoKeys` when off
-    , staleLog : StaleLog -- test.staleCheck (Compiler.Monomorphize.Solver.StaleCheck)
+    , monoKeys : MonoKeys -- `disabledMonoKeys` when stable keys are not kept
+    , staleLog : StaleLog -- for the checks of the work loop and the state file
 
     -- Per work item
     , store : IO.State
@@ -2770,27 +2795,25 @@ The store-scoped fields are the ones `clearedAux` empties, which hold Points or
 Point indices of the item's store: `ecoResidualReads`, `ecoResidualKeyReads`,
 `arrowMemo`, `groundLoads`, `arrowOfSlot`, `zonkLog`, `qLog` and `qSigRoot`.
 `withScratchStore` clears them for the scratch store and restores them
-afterwards (`clearedAux`, `restoredAux`). A Point leaking across that swap names
-an unrelated Point of the other store, and can end up in a signature, which is
-run-global. `lssRootAnn` also holds a Point, but is not in that list: it is
-carried across the swap unchanged.
+afterwards. A Point leaking across that swap names an unrelated Point of the
+other store, and can end up in a signature, which is run-global. `lssRootAnn`
+also holds a Point, but is carried across the swap unchanged.
 
 `lssRootAnn` is the annotation of a definition whose body is a lambda, with the
 Point it was loaded as, consumed by the translation of that root lambda.
 `ecoResidualReads` and `ecoResidualKeyReads` record what each read-back that
-produced an erased residual type read; when one of those has since been bound,
-the read-back was stale and the item is translated again against the same
-store. `loopParams` holds the parameter types of the innermost enclosing
-tail-recursive function. `currentSpecId` is the spec being translated.
-`demandQualified` maps a lambda key (`qualifiedRawKey`, or `rootTieKey`) to the
-member id the spec's stored demand carries for it, for the μ-tie
-(`Monomorphize.demandQualifiedFor`). `currentLocalInstance`
-is the instance tag of the code being translated, 0 outside any instance.
-`retranslating` names the let-bound function whose instance is being
-re-translated, with its lambda id and arity. `arrowMemo` maps an arrow's id to
-its lambda-set slot. `arrowOfSlot`, `zonkLog`, `qLog` and `qSigRoot` are census
-logs, filled only when their census is on. `pendingFailure` is a spec watchdog
-failure waiting for the driver.
+produced an erased residual type read; one that has since been bound can mean
+that the item must be translated again against the same store.
+`loopParams` holds the parameter types of the innermost enclosing tail-recursive
+function. `currentSpecId` is the spec being translated. `demandQualified` maps a
+lambda key (`qualifiedRawKey`, or `rootTieKey`) to the member id the spec's
+stored demand carries for it, for the μ-tie of `lambdaInstanceMemberId`.
+`currentLocalInstance` is the instance tag of the code being translated, 0
+outside any instance. `retranslating` names the let-bound function whose
+instance is being re-translated, with its lambda id and arity. `arrowMemo` maps
+an arrow's id to its lambda-set slot. `arrowOfSlot`, `zonkLog`, `qLog` and
+`qSigRoot` are census logs, filled only when their census is on.
+`pendingFailure` is the first failure `notePendingFailure` recorded in the item.
 
 -}
 type alias ItemAux =
@@ -2805,7 +2828,7 @@ type alias ItemAux =
     , arrowMemo : CoreDict.Dict Int Vars.Variable
     , groundLoads : Kv AliasKey Vars.FlatType
     , arrowOfSlot : CoreDict.Dict Int Int -- set slot's pointKey -> the ArrowId that minted it
-    , zonkLog : List Vars.Variable -- every type read back in this item, newest first
+    , zonkLog : List Vars.Variable -- types read back from the current store, newest first
     , qLog : List QEntry -- newest first
     , qSigRoot : Maybe Vars.Variable -- the definition's root type, unified with the demand
     , pendingFailure : Maybe Failure
@@ -2859,10 +2882,10 @@ clearResidualReads s =
 {-| A let-bound definition being translated once per type it is used at, with
 the instances found so far.
 
-The same record serves both stacks of `S`. On `numberMulti` it is a let-bound
-value whose type involves `number`; on `localMulti` it is a let-bound function.
-The body of the `let` is translated first, and each use records the type it
-needs (`recordNumberInstance`, `recordLocalInstance`). `instances` is keyed by
+The same record serves both stacks of `S`. `numberMulti` is for a value whose
+type involves `number`, and `localMulti` mainly for a let-bound function. While
+the body of the `let` is translated, uses record the types they need
+(`recordNumberInstance`, `recordLocalInstance`). `instances` is keyed by
 that `MonoType`, lambda sets included, and is iterated in insertion order. The
 first instance keeps the definition's name.
 
@@ -2894,16 +2917,16 @@ type alias NumberInstance =
 
 {-| A reason monomorphization cannot go on.
 
-`UnifyMismatch` is a unification that had to succeed and failed.
-`EngineBug` is a broken internal invariant. Inside a `Step` the last two abort
-the process through `crashFailure`; the driver in
-`Compiler.Monomorphize.Solver.Monomorphize` also returns some `EngineBug`s as an
-`Err`.
+`UnifyMismatch` is a unification that had to succeed and failed. `EngineBug` is
+a broken internal invariant. Inside a `Step` either one goes to `crashFailure`;
+the driver in `Compiler.Monomorphize.Solver.Monomorphize` also returns some
+`EngineBug`s as an `Err`.
 
-`LimitExceeded` is a spec watchdog trip (see `checkSpecWatchdogs`). It is not
-a compiler bug, so it does not go through `crashFailure`: it is recorded in
-`ItemAux.pendingFailure`, and the driver returns it as an `Err` once the
-current item finishes.
+`LimitExceeded` is a program that needs more or larger specs than the limits in
+`Env.limits` allow, or whose polymorphic recursion keeps growing. It is not a
+compiler fault, so it does not go through `crashFailure`: it is recorded in
+`ItemAux.pendingFailure`, and the driver returns it as an `Err` once the current
+item finishes.
 
 -}
 type Failure
@@ -2956,9 +2979,9 @@ globalRef ((TOpt.Global home name) as g) s =
             ( { g = g, id = id }, s1 )
 
 
-{-| Returns a global's node, if it has one, to be read whole: a translation may
-ask only for its own definition's. For what it reads of another global's node
-see `ifaceNodeOf`.
+{-| Returns a global's node, if it has one, to be read whole. A guard allows
+that for the spec's own definition and what it links to. For what a translation
+reads of another global's node see `ifaceNodeOf`.
 -}
 nodeOf : TOpt.Global -> Env -> Maybe (TOpt.Node TypeIds.MVarId)
 nodeOf g env =
@@ -2971,8 +2994,8 @@ nodeOf g env =
 
 
 {-| Returns a global's node, for a caller that reads no more of it, links
-followed, than `ReadSet.interfaceHash` covers: what kind of node it is, its
-declared arity, and the kernel it is an alias of.
+followed, than its interface: what kind of node it is, its declared arity, and
+the kernel it is an alias of. `ReadSet.interfaceHash` hashes that interface.
 -}
 ifaceNodeOf : TOpt.Global -> Env -> Maybe (TOpt.Node TypeIds.MVarId)
 ifaceNodeOf g env =
@@ -2984,7 +3007,8 @@ ifaceNodeOf g env =
             allowed guard (CoreDict.member (BodyHash.globalName g) guard.globals) ("the interface of " ++ BodyHash.globalName g) (linkedNodeOf g env)
 
 
-{-| Does what `ifaceNodeOf` does for the global with id `id`.
+{-| Returns the node of the global with id `id`, to be read no further than
+`ifaceNodeOf` allows.
 -}
 ifaceNodeOfId : Int -> Env -> Maybe (TOpt.Node TypeIds.MVarId)
 ifaceNodeOfId id env =
@@ -2996,8 +3020,9 @@ ifaceNodeOfId id env =
             allowed guard (knownId guard id env) ("the interface of global " ++ idText id env) (Array.get id env.nodesById)
 
 
-{-| Returns a global's node with no check: for the target of a link whose own
-node was read through `nodeOf` or `ifaceNodeOf`, whose fact covers it.
+{-| Returns a global's node without checking the guard. It is meant for the
+target of a link whose own node was read through `nodeOf` or `ifaceNodeOf`,
+whose fact covers the target too.
 -}
 linkedNodeOf : TOpt.Global -> Env -> Maybe (TOpt.Node TypeIds.MVarId)
 linkedNodeOf (TOpt.Global home name) env =
@@ -3023,6 +3048,9 @@ knownId guard id env =
             True
 
 
+{-| Renders the global with id `id` for a message, or the id itself when the
+program's numbering does not have it.
+-}
 idText : Int -> Env -> String
 idText id env =
     Maybe.withDefault (String.fromInt id) (Maybe.map Mono.toComparableGlobal (GlobalIds.globalAt id env.globalIds))
@@ -3042,7 +3070,8 @@ nodeOfMono global env =
 
 
 {-| Returns the node of the global with id `id`, if it has one, to be read
-whole; no translation does (signature inference reads nodes, with no guard).
+whole. With a guard set it always stops the compiler, so it is for signature
+inference, which runs without one.
 -}
 nodeOfId : Int -> Env -> Maybe (TOpt.Node TypeIds.MVarId)
 nodeOfId id env =
@@ -3153,12 +3182,12 @@ renderFailure failure =
             msg
 
 
-{-| Aborts the process with the `renderFailure` message of `f`. Its result type
-is free, so it can stand wherever a value or a `Step` is expected.
+{-| Crashes the compiler with the `renderFailure` message of `f`. Its result
+type is free, so it can stand wherever a value or a `Step` is expected.
 
-It is for `UnifyMismatch` and `EngineBug`. A `LimitExceeded` failure is
-recorded with `ItemAux.pendingFailure` instead, so that it reaches the user as
-an ordinary error.
+It is for `UnifyMismatch` and `EngineBug`. A `LimitExceeded` failure is recorded
+with `notePendingFailure` instead, so that it reaches the user as an ordinary
+error.
 
 -}
 crashFailure : Failure -> a
@@ -3246,13 +3275,13 @@ freshVar content =
     liftIO (UF.fresh (IO.makeDescriptor content Type.outermostRank Type.noMark Nothing))
 
 
-{-| Returns the member id for `key`, with the table and next free id to
-continue with. A key already in the table gives its id with the table and
-`nextId` unchanged, so a caller can tell a new key by the returned next id
-differing from `nextId`. A new key is given `nextId`.
+{-| Returns the member id for `key`, with the table and next free id to continue
+with. A key already in the table gives its id with the table and `nextId`
+unchanged, so a caller can tell a new key by the returned next id differing from
+`nextId`. A new key is given `nextId`.
 
-Every member is interned through this function. It takes the table and supply
-rather than `S` so that read-back code holding them outside `S` can use it.
+It takes the table and supply rather than `S` so that read-back code holding
+them outside `S` can use it.
 
 -}
 internMemberKey : MemberKey -> LssMemberTable -> Int -> ( Int, LssMemberTable, Int )
@@ -3265,9 +3294,9 @@ internMemberKey key table nextId =
             ( nextId, insertMemberKey key nextId table, nextId + 1 )
 
 
-{-| Returns the member id for `key`, interning it in `S.lssMemberTable` if it
-is new. The key forms are listed in the module docstring. This records nothing
-about what the member stands for; the `*MemberIdFor` functions below add that.
+{-| Returns the member id for `key`, interning it in `S.lssMemberTable` if it is
+new. This records nothing about what the member stands for;
+`standaloneMemberIdFor`, `kernelMemberIdFor` and `papMemberIdFor` add that.
 -}
 memberIdFor : MemberKey -> S -> ( Int, S )
 memberIdFor key s =
@@ -3282,9 +3311,8 @@ memberIdFor key s =
         ( mid, { s | lssMemberTable = table1, nextMemberId = next1 } )
 
 
-{-| Returns the member key for a partial application of `global` with
-`argCount` arguments supplied, `p|<global>|<argCount>`. Every place that names
-such a member builds the key here, so that they all agree.
+{-| Returns the member key for a partial application of `global` with `argCount`
+arguments supplied, `p|<global>|<argCount>`.
 -}
 papMemberKey : TOpt.Global -> Int -> MemberKey
 papMemberKey global argCount =
@@ -3353,10 +3381,9 @@ standaloneMemberGlobal mid s =
 table and next free id to continue with, recording a newly interned id as a
 `SourceGlobal` of `g`.
 
-Ground ids are never marked provisional, so grounding a set a second time
-leaves them as they are. `typeKey` is expected to be the key of the
-annotation-widened arrow type (`specWidenedKeyOf`; `groundSetMembers` builds
-it that way), so that the lambda set of the arrow is not part of its own
+The id is not marked provisional, so grounding a set a second time leaves it as
+it is. `typeKey` is expected to be the key of the annotation-widened arrow type
+(`specWidenedKeyOf`), so that the lambda set of the arrow is not part of its own
 members' identity.
 
 -}
@@ -3567,19 +3594,25 @@ withScratchStore step s0 =
 {-| Returns the `SpecId` for `global` at `monoType`, creating the spec in the
 registry if it is new.
 
-The spec is not scheduled here: what a translation demands is work only if its
-finished node still references it, which `scheduleReferenced` sees to. A demand
-that comes to nothing, one of a discarded translation
-(`Monomorphize.specializeNodeSaturating`) or of a kernel that is called directly
-in the end, leaves a registry entry and nothing else. With LSS on the work is
-done by `enqueueSpecKeyed`, whose docstring says how lambda sets take part in
-the key; with LSS off the registry is keyed on the type as given.
+The spec is not scheduled here: `scheduleReferenced` does that when a finished
+node references it. A demand that comes to nothing, one of a discarded
+translation pass or of a kernel that is called directly in the end, can
+therefore leave a spec that is never translated.
 
-The demand's open numbers are closed to `Int` before it is keyed and stored.
-The key reads an open number as `Int` and `Prune` closes the stored type to
-`Int` anyway, so the spec's ABI is the same either way; but a spec translated
-at an open number and one translated at `Int` can demand different specs, so
-which of the two demands came first would show (MONO\_039).
+The demand's open numbers are closed to `Int` before it is keyed and stored. The
+key reads an open number as `Int` and `Prune` closes the stored type to `Int`
+anyway, so the spec's ABI is the same either way. But a spec translated at an
+open number and one translated at `Int` can demand different specs, so the
+output would depend on which of the two demands came first.
+
+With LSS off the registry is keyed on that type. With LSS on the key includes
+the type's lambda sets, so that demands differing only in them get separate
+specs. That holds until the global has `lss.maxSpecsPerGlobal` specs, when that
+budget is above 0. Past it the lambda sets are widened in the key, and the
+demand's own are joined into the stored type. When that widens the type of a
+spec already scheduled, the spec is marked dirty (`enqueueSpecCommit`). A new
+spec has the key of its annotation-widened type recorded
+(`recordSpecWidenedKey`).
 
 -}
 enqueueSpec : Mono.Global -> Mono.MonoType -> S -> ( Mono.SpecId, S )
@@ -3631,10 +3664,10 @@ For a spec not yet scheduled `reg1` is installed, and its translation will start
 from the type stored there. A scheduled spec whose stored type was widened is
 marked dirty (`markDirty`) rather than pushed again. Its translation may have
 started from a narrower type, so its lambda sets could leave out values this
-demand brings, and it must be translated again; the dirty specs are
-re-translated together after the worklist drains, once per round instead of
-once per widening. A scheduled spec whose type did not change is returned with
-`s` unchanged, so `reg1` is not installed in that case.
+demand brings. The dirty specs are taken up again together after the worklist
+drains, once per round instead of once per widening. For a scheduled spec whose
+type did not change `s` is returned as
+it is, since the probe changed nothing.
 
 -}
 enqueueSpecCommit : Mono.SpecId -> Mono.SpecializationRegistry -> Bool -> S -> ( Mono.SpecId, S )
@@ -3653,16 +3686,14 @@ enqueueSpecCommit specId reg1 storedChanged s =
 {-| Schedules the specs that the finished node of the current item references
 (`refs`, in any order and with repeats) and that are not scheduled yet.
 
-This is the only place a spec becomes work, apart from the roots
-(`Monomorphize.seedSpec`), so without a spec budget the translated specs are
-exactly the ones the roots reach over the references of finished nodes
-(MONO\_041). Each is counted for its global and checked against the spec
-watchdogs here, with the current item as the spec that led to it, so a demand
-that comes to nothing cannot trip a limit either. A trip is recorded with
-`ItemAux.pendingFailure`.
+A spec is translated because a root or a finished node needs it, not because a
+translation asked for it on the way. Each newly scheduled spec is counted for
+its global and checked against the spec watchdogs here, with the current item as
+the spec that led to it, so a demand that comes to nothing cannot trip a limit
+either. A trip is recorded with `notePendingFailure`.
 
-They are pushed in the order they were created, so the worklist is last in,
-first out, and `scheduled` keeps a spec from being pushed twice.
+They are pushed in the order they were created, so the one created last is on
+top of the worklist, and `scheduled` keeps a spec from being pushed twice.
 
 -}
 scheduleReferenced : List Mono.SpecId -> S -> S
@@ -3672,8 +3703,8 @@ scheduleReferenced refs s0 =
         (List.sort (List.filter (\specId -> not (BitSet.member specId s0.scheduled)) refs))
 
 
-{-| Keeps the references of the current item's finished node in the log
-(`StaleLog.edgesOf`): the demand edges of its record, as they stand.
+{-| Keeps the references of the current item's finished node in
+`StaleLog.edgesOf`, as they stand, when `StaleLog.on` is set.
 -}
 recordEdges : List Mono.SpecId -> S -> S
 recordEdges refs s =
@@ -3689,7 +3720,8 @@ recordEdges refs s =
             s
 
 
-{-| Does `scheduleReferenced` for one spec.
+{-| Pushes one spec onto the worklist and checks it with `checkScheduledSpec`,
+recording a failure as pending. A spec already scheduled is left alone.
 -}
 scheduleSpec : Mono.SpecId -> S -> S
 scheduleSpec specId s =
@@ -3790,39 +3822,26 @@ markDirty specId reg1 s =
         }
 
 
-{-| Does `enqueueSpec` with LSS on.
-
-The registry key depends on how many specs the global already has. While the
-global is under its budget, `lss.maxSpecsPerGlobal` (0 or less means no
-limit, the default), the key is `monoType` with its lambda sets, so demands
-that differ only in lambda sets get separate specs and each body sees only
-the functions that can reach it. Past the budget the key is `monoType` with
-its lambda sets widened, and the demand is counted in `widenedByBudget`. A
-widened key does not match a spec created under the budget unless every set
-in that spec's type was ⊤, so the first demand past the budget can still
-create a new spec.
+{-| Returns the `SpecId` for `global` at `monoType` with LSS on, as
+`enqueueSpec` describes, creating the spec if it is new. The numbers of
+`monoType` are already closed.
 
 Under the budget, so always when there is none, a demand that hits an existing
 spec is neither joined into it nor makes it dirty
-(`Registry.getOrCreateSpecIdExact`): equal keys mean equal demanded types, up
-to the ids of boxed variables and the provenance codes of ⊤s, so the demand
-brings nothing that the type the spec was filed under did not. Each spec is
-then translated exactly once, from its filing key (MONO\_040). A join would be
-wrong as well as idle: completing a spec rewrites its stored type
-(`Translate.stampSelfSpine` drops other functions' members from the global's own
-arrows, the body can add a ⊤), so a later demand at the same key would look
-like growth and the spec would be translated again from a type that depends on
-the work order.
+(`Registry.getOrCreateSpecIdExact`): equal keys mean equal demanded types, up to
+the ids of boxed variables and the provenance codes of ⊤s, so the demand brings
+nothing that the type the spec was filed under did not. A join would be wrong as
+well as idle: completing a spec rewrites its stored type, so a later demand at
+the same key would look like growth, and the spec would be translated again from
+a type that depends on the work order.
 
-Past the budget demands with different lambda sets share a key, and the probe
-joins each into the spec's stored type (`Registry.getOrCreateSpecIdKeyed`,
-LSS\_010); a join that widens the stored type of a scheduled spec marks it dirty
-(see `enqueueSpecCommit`). That path, the number join in it, the dirty list and
-the flush rounds of `Monomorphize.drain` are reachable only with a budget, and
-with one the result does depend on the work order. Only creation
-counts against the budget. A newly created spec has its annotation-widened
-key recorded (`recordSpecWidenedKey`), which is what its lambda mints are
-qualified by.
+Past the budget the key is `monoType` with its lambda sets widened, and the
+demand is counted in `widenedByBudget`. Demands with different lambda sets then
+share a key, and the probe joins each into the spec's stored type
+(`Registry.getOrCreateSpecIdKeyed`), so the result does depend on the work
+order. A widened key does not match a spec created under the budget unless every
+set in that spec's type was ⊤, so the first demand past the budget can still
+create a new spec. Only creation counts against the budget.
 
 -}
 enqueueSpecKeyed : Mono.Global -> Mono.MonoType -> S -> ( Mono.SpecId, S )
@@ -3942,11 +3961,12 @@ freshStore =
 translated: an empty store, empty memos, an empty variable environment and
 multi-instance stacks, and an empty `ItemAux`, which also clears any pending
 failure. Anything still needed from the previous item's store must have been
-read out before this. The counter of the `$ka<n>` locals (`kernelArgCounter`)
-starts again at 0, so an item's local names do not depend on the items
-translated before it (plans/incremental-front-end-03-order-free-output.md B2).
-`LssMemberTable.rootLamOf` and `firstMint` are emptied for the same reason: they
-serve one item, `firstMint` one spec when there is a spec budget (MONO\_040).
+read out before this.
+
+Some state outside those fields is reset too. `kernelArgCounter`, which numbers
+the `$ka<n>` locals, starts again at 0. `LssMemberTable.rootLamOf` is emptied, and so is
+`firstMint`, except with a spec budget (`lss.maxSpecsPerGlobal`).
+
 -}
 resetItem : S -> S
 resetItem s =
@@ -3959,7 +3979,7 @@ resetItem s =
             { table
                 | rootLamOf = Kv.empty
 
-                -- Only a spec budget translates a spec twice (MONO_040), and its second
+                -- With a spec budget a spec can be translated twice, and its second
                 -- translation must mint the same members as its first.
                 , firstMint =
                     if s.env.lss.maxSpecsPerGlobal > 0 then
@@ -4024,10 +4044,11 @@ numberMultiRootType name s =
     )
 
 
-{-| Returns the name and type of the instance of the `numberMulti` entry `name`
-at `monoType`, recording a new instance if there is none: the first instance
-is named `name`, later ones `name$v1`, `name$v2` and so on. See
-`recordMultiInstance` for the case where `name` has no entry.
+{-| Returns the name and type of the instance of the innermost `numberMulti`
+entry for `name` at `monoType`, recording a new instance if there is none: the
+first instance is named `name`, later ones `name$v1`, `name$v2` and so on. When
+`name` has no entry, the result is `name` and `monoType`, and nothing is
+recorded.
 -}
 recordNumberInstance : String -> Mono.MonoType -> S -> ( ( String, Mono.MonoType ), S )
 recordNumberInstance name monoType s =
@@ -4036,7 +4057,8 @@ recordNumberInstance name monoType s =
             ( ( freshName, instType ), s1 )
 
 
-{-| Does `recordNumberInstance`, also returning the instance's ordinal.
+{-| Returns what `recordNumberInstance` does, with the instance's ordinal,
+recording a new instance if there is none.
 -}
 recordNumberInstanceOrd : String -> Mono.MonoType -> S -> ( ( String, Mono.MonoType, Int ), S )
 recordNumberInstanceOrd name monoType s =
@@ -4086,26 +4108,31 @@ localVarInfo name s =
     )
 
 
-{-| Returns the name, type and ordinal of the instance of the `localMulti` entry
-`name` at `monoType`, recording a new instance if there is none: the first
-instance is named `name`, later ones `name$1`, `name$2` and so on. The instance's
-type has ⊤ for the functions its uses pass it (`widenConsumed`), since later uses,
-and calls inside the function itself, can pass others (LSS\_046). See
-`recordMultiInstance` for the case where `name` has no entry.
+{-| Returns the name, type and ordinal of the instance of the innermost
+`localMulti` entry for `name` at `monoType`, recording a new instance if there
+is none: the first instance is named `name`, later ones `name$1`, `name$2` and
+so on. When `name` has no entry, the result is `name`, the type and ordinal 0,
+and nothing is recorded.
+
+The type used and returned is `monoType` with ⊤ for the functions that uses pass
+to the instance (`widenConsumed`), since later uses, and calls inside the
+function itself, can pass others.
+
 -}
 recordLocalInstance : String -> Mono.MonoType -> S -> ( ( String, Mono.MonoType, Int ), S )
 recordLocalInstance name monoType s =
     recordMultiInstance .localMulti (\stk st -> { st | localMulti = stk }) "$" name (widenConsumed True monoType) s
 
 
-{-| Returns a function type with every lambda set ⊤ at the arrows its callers
-write, those `LssInfer.sealProduced` calls consumed; `produced` is the polarity
-of the type itself.
+{-| Returns a type with ⊤ in place of each `LSet` at an arrow whose
+functions the value's users supply, those `LssInfer.sealProduced` calls
+consumed. `produced` is the polarity of the type itself. Other annotations are
+kept.
 
 A reference is read when it is translated, and a caller of the value it becomes
 may be translated later and pass a function that is not in the set yet: in
-`List.map (\g -> g dec) [ o4 ]` the list comes first. The spec would then be
-made for the functions seen so far only.
+`List.map (\g -> g dec) [ o4 ]` the function comes before the list. The spec
+would then be made for the functions seen so far only.
 
 -}
 widenConsumed : Bool -> Mono.MonoType -> Mono.MonoType
@@ -4276,7 +4303,7 @@ if it is new.
 
 Only the top node is looked up, so this is for a type whose children are
 already canonical, such as one built from a single constructor over canonical
-parts. Code that builds whole types interns each node as it builds it.
+parts. For other types there is `consDeepS`.
 
 -}
 consS : Mono.MonoType -> S -> ( Mono.MonoType, S )
@@ -4290,9 +4317,8 @@ consS mt s =
 
 {-| Returns the canonical copy of `mt`, whose parts need not be canonical, from
 `S.intern`, adding it and its parts to the table where they are new
-(`Intern.hashConsDeep`). For a type an annotation pass rebuilt with the plain
-constructors: without it every reference holds a copy of its own, and the later
-passes that walk every type of the graph pay for each copy.
+(`Intern.hashConsDeep`). It is for a type rebuilt with the plain constructors,
+whose parts would otherwise be copies of their own.
 -}
 consDeepS : Mono.MonoType -> S -> ( Mono.MonoType, S )
 consDeepS mt s =
@@ -4388,22 +4414,25 @@ arraySetGrowing index value arr =
 -- ====== MONOMORPHIZATION KEYS (names.monoKeys, NAME_002) ======
 
 
-{-| The state of the monomorphization keys experiment
-(`Compiler.Monomorphize.Solver.MonoKeys`, NAME\_002), kept in `S` so that it
-can be updated at the end of every work item.
+{-| The state from which `Compiler.Monomorphize.Solver.MonoKeys` computes
+_stable keys_: names for specs, members and lambda families meant to hold no
+number handed out during the run, so that they can be compared between builds.
+It is kept in `S` so that it can be updated as work items finish.
 
-`parts` chooses what runs (`Config.NamesConfig.monoKeysParts`). `holders` names
-each source lambda by its holder (`FreeLocals.lambdaHolders`). `filing` holds,
-at each `SpecId`, the type the registry filed the spec under when it was
-created (`recordFilingType`). `keyOf` and `familyKeyOf` invert the member
-table, drained from its logs. `memberKeys`, `familyKeys` and `specKeys` memoize
-the member, family and filing keys (two-lane hashes); `keyTypes` and
-`nodeTypes` memoize the hashes of hash-consed types, as spec keys and, for a
-type with no type variable, exactly. `visiting` holds the members whose key is
-being computed. `memberOwner` and `specOwner` map a key back to the first id
-that had it, to count collisions. `records` holds each spec's record. `bodies`
-holds the definitions' body hashes (no source position in them), and
-`bodyPositions` their position hashes, kept only for the dump.
+`enabled` says whether it is kept up at all, and `parts` which of the optional
+computations run (`Config.NamesConfig.monoKeysParts`). `holders` names each
+source lambda by its holder (`FreeLocals.lambdaHolders`). `filing` holds, at
+each `SpecId`, the type the registry filed the spec under when it was created
+(`recordFilingType`). `keyOf` and `familyKeyOf` invert the member table, filled
+from its logs. `memberKeys`, `familyKeys` and `specKeys` memoize the member,
+family and filing keys (two-lane hashes); `keyTypes` and `nodeTypes` memoize the
+hashes of hash-consed types, as spec keys and, for a type with no type variable,
+exactly. `visiting` holds the members whose key is being computed. `memberOwner`
+and `specOwner` map a key back to the first id that had it, to count collisions.
+`records` holds each spec's record. `bodies` holds the definitions' body hashes
+(no source position in them), and `bodyPositions` their position hashes, kept
+only for the dump.
+
 -}
 type alias MonoKeys =
     { enabled : Bool
@@ -4427,9 +4456,9 @@ type alias MonoKeys =
     }
 
 
-{-| One spec's stable record (NAME\_002): its global's name, its filing key,
-the hash of its record form and the filing keys of the specs its node
-references, sorted and without repeats.
+{-| One spec's stable record: its global's name, its filing key, the hash of its
+node with the run's numbers replaced by stable keys, and the filing keys of the
+specs its node references, sorted and without repeats.
 -}
 type alias MonoKeysRecord =
     { global : String
@@ -4439,7 +4468,11 @@ type alias MonoKeysRecord =
     }
 
 
-{-| The counts of the experiment (`MonoKeys.finish`).
+{-| The counts that `Compiler.Monomorphize.Solver.MonoKeys` keeps: definitions,
+members, specs and records keyed. `retranslated` counts records that replaced an
+earlier one of the same spec, `collisions` different ids that got one key,
+`fallbacks` ids that could not be written by a key, and `memberCycles` members
+reached again while their own key was being computed.
 -}
 type alias MonoKeysCensus =
     { defs : Int
@@ -4454,7 +4487,8 @@ type alias MonoKeysCensus =
     }
 
 
-{-| The experiment's state when it is off.
+{-| The `MonoKeys` of a run that keeps no stable keys: switched off, with every
+table empty.
 -}
 disabledMonoKeys : MonoKeys
 disabledMonoKeys =
@@ -4479,10 +4513,9 @@ disabledMonoKeys =
     }
 
 
-{-| Records `keyType` as the type spec `specId` was filed under at its
-creation, when the experiment is on: the K2 filing key is its global and this
-type. Every creation goes through here: `enqueueSpec` (with the key the
-registry probe used) and the seeds.
+{-| Records `keyType` as the type spec `specId` was filed under at its creation,
+while `MonoKeys.enabled` is set. The spec's filing key is made from its global
+and this type.
 -}
 recordFilingType : Mono.SpecId -> Mono.MonoType -> S -> S
 recordFilingType specId keyType s =

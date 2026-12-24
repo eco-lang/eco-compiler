@@ -87,7 +87,8 @@ import Utils.Bytes.Encode as BE
 
 {-| A version number: the major, minor and patch numbers, in that order.
 
-Nothing stops a component from being negative.
+The type sets no limits: a number may be negative, or larger than the 65535 that
+`parser` accepts.
 
 -}
 type Version
@@ -163,9 +164,10 @@ one =
 {-| A version whose major number is the largest 32-bit signed integer, and whose
 minor and patch numbers are zero.
 
-It is later than every version with a smaller major number. It is not the
-largest possible `Version`: one with the same major number and a non-zero minor
-or patch number is later still, and an `Int` may exceed 32 bits.
+It is later than every version `parser` can read, and `parser` refuses the
+written form of this one, since the major number is above 65535. It is not the
+largest possible `Version`: one with the same major number and a minor or patch
+number above zero, for example, is later still.
 
 -}
 maxVersion : Version
@@ -182,9 +184,11 @@ compiler writes its cached build artifacts.
 behind at once, and everything that was cached, packages included, has to be
 downloaded or built again.
 
-It must change whenever the format of anything cached changes. An artifact
-written in an older format is not reliably rejected when it is read back: it
-can decode with no error and fail only later in compilation.
+Interfaces, optimized graphs and project details also start with a format number
+of their own, and one with another number fails to decode. A file without such a
+number, like the package registry `registry.dat`, has only this version to keep
+the compiler from reading one in an older format, so it must change when the
+format of such a file does.
 
 This is not the version Eco reports to its users, which is
 `Compiler.Elm.Version_Build.userFacing`. The two change independently.
@@ -202,10 +206,8 @@ elmCompiler =
     Version 0 19 1
 
 
-{-| Whether this compiler builds a project that names Elm `version`: true for
-every 0.19.x. The language is the same across the 0.19 patch releases, so an
-`elm.json` written for Elm 0.19.2 or 0.19.3 builds as well as one written for
-`elmCompiler`.
+{-| Returns whether this compiler accepts a project that names this version of
+Elm: any 0.19.x, not only `elmCompiler`.
 -}
 isSupportedElm : Version -> Bool
 isSupportedElm (Version major_ minor _) =
@@ -258,9 +260,9 @@ toChars (Version major_ minor patch) =
 
 {-| A decoder for a version written as a JSON string, read by `parser`.
 
-The whole string must be a version. When the string is not a version, the
-failure carries the row and column at which reading stopped, as
-`Compiler.Json.Decode.customString` reports it.
+The whole string must be a version. When it is not, the failure carries the row
+and column of `parser`'s error or, if text is left over after a version, of the
+start of that text.
 
 -}
 decoder : D.Decoder ( Row, Col ) Version
@@ -285,11 +287,11 @@ separated by single dots.
 A number that starts with `0` is read as just that `0`, and reading stops after
 it. So `01.0.0` fails, because a dot is expected after the `0`, but in
 `1.0.01` the parser reads `1.0.0` and leaves the final `1` for whatever
-follows. The parser does not check what comes after the patch number. Nothing
-limits how many digits a number has, or how large it is.
+follows. The parser does not check what comes after the patch number. A number
+above 65535 is an error.
 
 On failure the error is the row and column at which a digit or a dot was
-expected.
+expected, or at which a number that is too large starts.
 
 -}
 parser : P.Parser ( Row, Col ) Version
@@ -314,8 +316,9 @@ parser =
 {-| A parser for one number of a version: either a single `0`, or a run of
 digits that starts with any other digit.
 
-It reads as many digits as follow. It fails, having read input, when the value is above `maxComponent`, and at the
-current position, when the next character is not a digit or there is none.
+It fails without consuming input when the next character is not a digit or there
+is none. A number above `maxComponent` is a failure that counts as having
+consumed input, reported at the number's first digit.
 
 -}
 numberParser : P.Parser ( Row, Col ) Int
@@ -361,8 +364,9 @@ numberParser =
 {-| Returns `total` extended by the decimal digits of `src` from `pos` onwards,
 with the position just past the last digit.
 
-It stops at the first character that is not a digit, or at `end`. Despite the
-name, the total is capped at `maxComponent + 1` so a long run cannot overflow.
+It stops at the first character that is not a digit, or at `end`. After each
+digit the total is cut down to at most `maxComponent + 1`, so a long run of
+digits cannot overflow and still gives a total that is too large.
 
 -}
 chompWord16 : String -> Int -> Int -> Int -> ( Int, Int )
@@ -383,8 +387,8 @@ chompWord16 src pos end total =
             ( total, pos )
 
 
-{-| The largest number a version component may be: 65535, a 16-bit word, as
-in the reference compiler.
+{-| The largest number `parser` accepts as a part of a version, which is the
+largest unsigned 16-bit integer.
 -}
 maxComponent : Int
 maxComponent =

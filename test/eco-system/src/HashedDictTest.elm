@@ -1,8 +1,12 @@
 module HashedDictTest exposing (main)
 
-{-| `HashedDict` (plans/hashed-values-and-hash-consing.md H6) behaves as a `SeqDict` of the unwrapped
-keys: every operation is checked against `SeqDict` on the same keys, in order. `SeqDict.lookup` and
-`HashedDict.lookup` return the stored key and its value on a hit and `Nothing` on a miss.
+{-| Checks that a `HashedDict` behaves as a `SeqDict` with the same keys unwrapped, entry order
+included. Most checks run one operation on both and compare the results. The keys are records with a
+list and a String.
+
+`lookup` checks the function of that name in both modules: it returns the stored key and its value,
+or `Nothing` for a key that is absent. The key is compared by `==`, so a copy of the stored one
+would pass too. `HashedDict.singleton` is not tested.
 
 -}
 
@@ -19,6 +23,8 @@ import System
 import Task
 
 
+{-| A record key, with a list and a String.
+-}
 type alias Key =
     { path : List Int, name : String }
 
@@ -28,31 +34,43 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Builds key number `i`. Different numbers give different keys, although names repeat.
+-}
 key : Int -> Key
 key i =
     { path = List.range i (i + 20), name = "key-" ++ String.fromInt (modBy 7 i) }
 
 
+{-| Returns the entries for keys `from` to `to`, each with ten times its number as the value.
+-}
 pairs : Int -> Int -> List ( Key, Int )
 pairs from to =
     List.map (\i -> ( key i, i * 10 )) (List.range from to)
 
 
+{-| Builds a `HashedDict` from entries with plain keys.
+-}
 hdict : List ( Key, v ) -> HashedDict Key v
 hdict ps =
     HashedDict.fromList (List.map (\( k, v ) -> ( hashed k, v )) ps)
 
 
+{-| Returns the entries in order, with plain keys.
+-}
 unwrap : HashedDict Key v -> List ( Key, v )
 unwrap d =
     List.map (\( k, v ) -> ( value k, v )) (HashedDict.toList d)
 
 
+{-| Returns whether the two dictionaries have the same entries in the same order.
+-}
 same : HashedDict Key v -> SeqDict Key v -> Bool
 same h s =
     unwrap h == SeqDict.toList s
 
 
+{-| Logs what the `CHECK` lines compare.
+-}
 report : () -> ()
 report () =
     let

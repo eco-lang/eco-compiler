@@ -4,18 +4,18 @@ module Compiler.GenerateMlir.Names exposing (canonicalToMLIRName, sanitizeName)
 for that place: dots in module names become underscores, and fourteen
 punctuation characters are spelled out as words.
 
-An MLIR symbol is the name of a function or global, written after `@` where it
-is referred to. This compiler prints those references without quoting, so a
-symbol name has to be a bare MLIR identifier, which cannot hold punctuation such
-as `+` or `<`.
+An MLIR symbol is the name of a function or global. In MLIR text a reference to
+one is an `@` followed by the name, and this compiler writes the name without
+quotes. It therefore has to be a bare MLIR identifier, which cannot hold
+punctuation such as `+` or `<`.
 
-The two functions here rewrite the two Elm parts that go into such a name: the
-module it belongs to, and the name within it. Neither mapping is one to one.
-Underscores already in a name are kept, so `a+b` and `a_plus_b` give the same
-string, and the package a module belongs to is dropped.
+`canonicalToMLIRName` rewrites the name of a module, and `sanitizeName` a name
+within one. Neither mapping is one to one. Underscores already in a name are
+kept, so `a+b` and `a_plus_b` give the same string, and the package a module
+belongs to is dropped.
 
-Both are defined in `Compiler.IR.Mono.StableNames`, with the other naming
-rules of emitted symbols, and are exposed here under their old names.
+Both are defined in `Compiler.IR.Mono.StableNames`, which uses them to name
+specializations and must not import `Compiler.GenerateMlir`.
 
 @docs canonicalToMLIRName, sanitizeName
 

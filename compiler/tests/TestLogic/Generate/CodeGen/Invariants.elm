@@ -539,13 +539,21 @@ typeEnvOfOp op =
 -- TYPE IDS
 
 
-{-| Returns how to read a type id written outside the module's first top-level
-`eco.type_table` (CGEN\_099): with `names.stable` on the table carries
-`type_keys`, one stable key per entry of `types`, and an id is a key, mapped to
-the position of its entry (`Nothing` for a key the table lacks), as the backend's
-`EcoDensifyTypeIds` maps it; without `type_keys` an id is the position itself.
-`Err` when `type_keys` is present but is not an array of integers as long as
-`types`, or does not hold its keys in ascending order, each at least 2^32.
+{-| Returns a function from a type id, as ops outside the type table write it,
+to the position of its entry in the `types` of the module's first top-level
+`eco.type_table`.
+
+When the table has a `type_keys` array, which holds one stable key per entry of
+`types`, an id is a key. The function gives the position of that key, or
+`Nothing` for a key the table lacks. The backend's `EcoDensifyTypeIds` pass maps
+keys to positions in the same way. When there is no `type_keys` array, or no
+table, an id is taken to be the position itself and is returned unchanged, with
+no check that the table has such an entry.
+
+The result is `Err` when `type_keys` holds something other than an integer, is
+not as long as `types`, is not in strictly ascending order, or holds a key below
+2^32.
+
 -}
 typeTableIndexOf : MlirModule -> Result String (Int -> Maybe Int)
 typeTableIndexOf mlirModule =

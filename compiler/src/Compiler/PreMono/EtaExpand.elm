@@ -3,71 +3,73 @@ module Compiler.PreMono.EtaExpand exposing
     , run, runWith
     )
 
-{-| Rewrites definitions and callback lambdas written at a type alias's arity
-into their full declared arity before monomorphization, so the calls they make
-are saturated rather than partial applications.
+{-| A definition can be written with fewer parameters than its type has arrows,
+and so can a lambda passed to a function. The body then returns a function, often
+as a _partial application_ (PAP), a call with fewer arguments than the function
+called takes parameters, and that makes it harder for later passes to see which
+function is applied to what. This pass, which works before monomorphization, adds
+the missing parameters where the work this could repeat is cheap.
 
 The motivating case is a state monad. With `IO a` an alias for
-`State -> ( State, a )`, `andThen` and `map` are defined with all three
-parameters, but a caller writes `prog = tick |> IO.andThen k` at the alias's
-arity. Its body is then a call of `andThen` with two of three arguments, a
-partial application (PAP), and every bind in the chain is finally applied
-through one generic dispatch on a call result. Written at declared arity, the
-same program has a lambda literal in the callback position and a global in the
-action position of a saturated call, which later passes can resolve statically.
+`State -> ( State, a )`, `andThen` is defined with all three parameters, the
+callback, the action and the state, but a caller writes
+`prog = tick |> IO.andThen (\x -> ...)` at the alias's arity. Its body is a call
+of `andThen` with two of three arguments. With the state added to `prog` and to
+the callback, the same program is a saturated call of `andThen`, with a lambda in
+the callback position and a global in the action position.
 
 Three terms are used throughout. The _declared arity_ of a type is the number
-of arrows in its spine once aliases are expanded; it is read off the alias's
-structure, so a type variable in result position does not change it. The
+of arrows along its result side, its _spine_, once aliases are expanded. The
 _syntactic arity_ of a body is the number of parameters it actually writes. The
 _deficit_ is declared minus syntactic.
 
 There are two rules.
 
-  - The definition rule: a `Define`, `TrackedDefine` or Cycle `Def` whose node
-    type has a deficit gains that many fresh `_eta<n>` parameters (appended to
-    its lambda, or in a new wrapper lambda around a bare value), and its body is
-    applied to them.
-  - The continuation rule: inside every body, bottom up, a lambda literal in
-    argument position of a call to a global, cycle member or kernel gains the
-    deficit between its own parameters and the parameter type the callee's
-    reference type expects at that position. The lambda keeps its
-    `SrcLambdaId`.
+  - The definition rule: a `Define`, a `TrackedDefine` or a `Def` of a `Cycle`
+    whose type has a deficit gains that many fresh `_eta<n>` parameters,
+    appended to its lambda, or in a new wrapper lambda around a body that is not
+    a lambda. Its body is applied to them.
+  - The continuation rule: a lambda literal that is an argument in a call of a
+    `VarGlobal`, a `VarCycle` or a kernel gains the deficit between its own
+    parameters and the type that the callee's reference expects at that
+    position. It is applied inside the bodies of definitions, `let` definitions
+    included.
 
 The new application is then normalised by `apply`: merged into an
-under-applied call to a known global, pushed through `Let`, `Destruct`, `If`
-and `Case`, and beta-reduced into a lambda head by let-binding.
+under-applied call of a global whose arity is known, pushed through `Let`,
+`Destruct`, `If` and `Case`, and beta-reduced into a lambda by let-binding.
 
 Both rules are guarded by a cheapness gate, `cheap`. Expansion moves the work
-done before the new binders from once (a CAF's evaluation, or one closure
-creation) to once per call. That is harmless when the work only builds the PAP
-or closure that would be applied anyway, and costly for
-`d = let big = expensive in \s -> ...`, so only bodies whose pre-binder work is
-construction, a PAP, or a cheap call are expanded.
+done before the new parameters from the making of the function value to each call
+of it. That is harmless when the work only builds the PAP or closure that would
+be applied anyway, and costly for `d = let big = expensive in \s -> ...`. The
+gate does not look inside a lambda, so making a closure passes. A PAP of a global
+whose arity is known passes when its arguments do. A call of a global with all its
+arguments passes only when the callee's body is no larger than `etaThreshold`.
 
-Some definitions are never expanded. A body that is a bare `VarKernel` is a
-kernel alias, and later passes recognise a kernel alias by exactly that shape.
-A body that is a bare constructor reference is a constructor alias, and
-expanding it would hide the global's name from later passes that match on it.
-Also left alone are the flags init (`EntryPrep.flagsDecoderName`),
-`TailDef`s and Cycle values (both only counted), ports and other non-definition
-nodes, globals outside the `etaOnly` allow-list, and any expansion whose
-declared arity exceeds `HeapLimits.maxStageArity`.
+Some definitions are left alone by the definition rule whatever their deficit. A
+body that is a bare `VarKernel` is a kernel alias, and later passes recognise a
+kernel alias by that shape. A body that is a bare constructor reference is a
+constructor alias, and expanding it would let later inlining put the constructor
+in place of the global, whose name later passes may look for. `TailDef`s and the
+values of a `Cycle` are only counted, and `let` definitions are not considered.
+The flags init (`EntryPrep.flagsDecoderName`) and, when the `etaOnly` list is not
+empty, the globals it does not cover are not walked at all. Neither rule makes a
+function of more than `HeapLimits.maxStageArity` parameters.
 
 How far new arguments may be merged into a call is the subtle part. A callee's
-type cannot say where its first stage ends, because an arrow chain also counts
-the arrows of the result. So the bound is the callee's parameter count in the
-graph after this pass (`Gate`), computed once before rewriting, capped by the
-arity of the reference's own type.
+type cannot say how many parameters the callee itself takes, because its arrows
+also include those of the function it may return. So the bound is the parameter
+count the callee is predicted to have after this pass (`Gate`), worked out once
+before rewriting and capped by the declared arity of the reference's own type.
 
-Every node this pass builds is passed through `Fresh.mintNewNode`. An
-`ArrowId` names one syntactic occurrence of an arrow, so a type this pass puts
-at a new position has its arrow slots cleared first and is given fresh ids;
-new wrapper lambdas get a fresh lambda id, and rebuilt existing lambdas keep
-theirs.
+The code this pass builds is given its ids by `Fresh.mintNewNode`. The types of
+the new parameters and of the new application have their arrow slots cleared
+first, so that they get arrow ids of their own. A new wrapper lambda gets a fresh
+lambda id, and a lambda that gains parameters keeps its id.
 
-`run` returns the original graph when `etaExpand` is off, but still walks it
-and returns the metrics.
+With `etaExpand` off, `run` returns the graph it was given, but still does the
+rewrite for its metrics.
 
 @docs Metrics, emptyMetrics
 @docs run, runWith
@@ -105,12 +107,19 @@ or not the rewrite is kept.
 
 `bodiesSeen` counts the bodies walked, so a zero there means the pass reached
 nothing, as distinct from refusing everything. `defs` and `cycleDefs` count
-definition-rule expansions at top level and in cycles, `conts` continuation
-expansions, `merged` and `pushed` the normalisation steps of `apply`, and the
-most of the remaining plain counters the reasons a site was declined. `byName` and
-`notCheapByName` are keyed by the definition being expanded (its comparable
-global, or its bare name for a cycle member) or, for a continuation, by the
-callee whose argument it is; both are filled only with `report` on.
+definition-rule expansions at top level and in cycles, and `conts` continuation
+expansions. `merged` counts the calls that took new arguments, and `pushed` the
+`let`s, destructurings, `if`s, `case`s and lambdas that the arguments were moved
+into. `tailDef` and `cycleValue` count tail-recursive functions and values of a
+cycle that have a deficit, which is never filled.
+
+`notCheap` counts the definitions and lambda arguments that the cheapness gate
+refused. `noDeficit`, `noSpine` (a type that is not a function), `kernelAlias` and
+`ctorAlias` count definitions only, by the reason they were declined. `byName`
+(expansions) and `notCheapByName` are keyed by the definition being expanded (its
+comparable global, or its bare name for a function of a cycle) or, for a
+continuation, by the callee whose argument it is. Both are filled only with
+`report` on.
 
 -}
 type alias Metrics =
@@ -189,9 +198,9 @@ type alias Ctx =
     { state : AssignMVarIds.GlobalMVarState
     , metrics : Metrics
     , fresh : Int
-    , perDefinition : Bool -- `_eta<n>` counted per definition (names.stable) rather than per run
+    , perDefinition : Bool -- `_eta<n>` counted per node rather than per run
 
-    -- A global with no entry here is neither judged cheap nor merged into.
+    -- A call of a global with no arity here is neither judged cheap nor merged into.
     , gate : Gate
     , who : String
     , only : List String
@@ -205,9 +214,9 @@ type alias Ctx =
 -- ============================================================================
 
 
-{-| Eta-expands the definitions and continuation lambdas of `graph` to their
-declared arity, returning the rewritten graph, the advanced id-minting state
-and the metrics.
+{-| Eta-expands the definitions and lambda arguments of `graph` that the two
+rules admit, returning the rewritten graph, the advanced id-minting state and the
+metrics. The `_eta<n>` parameters are numbered through the whole graph.
 
 When `etaExpand` is off the rewrite is still computed for its metrics, but the
 original `graph` and `state` are returned.
@@ -222,12 +231,10 @@ run =
     runWith False
 
 
-{-| `run`, with the `_eta<n>` counter restarted at 0 for every node when
-`perDefinition` is set (`names.stable`, NAME\_001; plans/incremental-front-end-03-order-free-output.md
-B2), so that a definition's
-fresh binders do not depend on the definitions before it. A node is rewritten
-once, so its binders are still distinct within it; they need not be distinct
-across definitions, whose bodies nothing here merges.
+{-| Does what `run` does, but restarts the `_eta<n>` numbers at 0 in each node
+when `perDefinition` is set, so that the names in a node do not depend on the
+nodes before it. The names made for one node are still distinct, but the same
+names can occur in different nodes.
 -}
 runWith :
     Bool
@@ -251,7 +258,7 @@ runWith perDefinition cfg state graph =
             , ctors = buildCtorSet graph
             }
 
-        -- The arity each definition will have once this pass is done.
+        -- The arity each definition is predicted to have after this pass.
         gate1 : Gate
         gate1 =
             { gate0 | arity = buildPostArity gate0 graph }
@@ -334,8 +341,8 @@ rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
 {-| Rewrites one node. `Define` and `TrackedDefine` bodies and Cycle `Def`s get
 both rules. Cycle values and `TailDef`s get only the continuation rule inside
 them, and a deficit there is counted (`cycleValue`, `tailDef`) but not
-expanded. The flags init and every other kind of node are returned as they
-are.
+expanded. The flags init and the other kinds of node, which hold no expression,
+are returned as they are.
 -}
 rewriteNode : Ctx -> TOpt.Global -> TOpt.Node TypeIds.MVarId -> ( TOpt.Node TypeIds.MVarId, Ctx )
 rewriteNode ctx (TOpt.Global _ nodeName) node =
@@ -403,10 +410,10 @@ rewriteNode ctx (TOpt.Global _ nodeName) node =
                 ( node, ctx )
 
 
-{-| Rewrites one function definition of a cycle. A `Def` gets both rules,
-attributed to its bare name. A `TailDef` gets only the continuation rule, and
-a deficit is counted as `tailDef`: its `TailCall`s carry exactly the written
-parameters, so adding one would mean changing every jump.
+{-| Rewrites one function definition of a cycle. A `Def` gets both rules, its own
+expansion being tallied under its bare name. A `TailDef` gets only the
+continuation rule, and a deficit is counted as `tailDef`: its `TailCall`s carry
+exactly the written parameters, so adding one would mean changing every jump.
 -}
 rewriteCycleDef : Ctx -> TOpt.Def TypeIds.MVarId -> ( TOpt.Def TypeIds.MVarId, Ctx )
 rewriteCycleDef ctx def =
@@ -546,10 +553,10 @@ expandDefinition ctx site maybeRegion declType body =
                                         meta
 
                                 _ ->
-                                    -- The wrapped body stays in the tree, so
-                                    -- the wrapper's copy of its type is a
-                                    -- second occurrence and gets fresh arrow
-                                    -- ids. The node's own meta is untouched.
+                                    -- The wrapped body can stay in the tree
+                                    -- with its own type, so the wrapper's copy
+                                    -- of that type gets fresh arrow ids. The
+                                    -- node's own meta is untouched.
                                     let
                                         wrapperMeta =
                                             { tipe = clearArrows (TOpt.typeOf body)
@@ -663,11 +670,8 @@ hasDeficit declType body =
 
 {-| Returns an expression with the continuation rule applied throughout it.
 
-The walk is bottom up, and that matters. In
-`andThen (\x -> andThen (\xs -> ...) (sequence rest)) m` the inner continuation
-is expanded first, so when the outer one is expanded its body is already an
-under-applied call of `andThen`, and the parameter added to the outer lambda
-merges into it.
+The walk is bottom up: the function and the arguments of a call are rewritten
+before the lambdas among the arguments are expanded.
 
 -}
 rewriteExpr : Ctx -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
@@ -838,7 +842,8 @@ rewriteExpr ctx expr =
             ( expr, ctx )
 
 
-{-| Applies the continuation rule inside a `let` definition.
+{-| Applies the continuation rule inside a `let` definition. The definition itself
+gains no parameters.
 -}
 rewriteDef : Ctx -> TOpt.Def TypeIds.MVarId -> ( TOpt.Def TypeIds.MVarId, Ctx )
 rewriteDef ctx def =
@@ -897,10 +902,9 @@ The expected type at each position is read off the spine of the callee
 reference's own type, with aliases expanded: `andThen`'s first parameter
 `a -> IO b` expands to `a -> State -> ( State, b )`, so a one-parameter callback
 has a deficit of 1. Here the full arrow spine is the right measure, unlike in
-`calleeArity`: adding parameters to a lambda is type-safe at any depth, while
-merging arguments into a call changes its staging. Arguments past the spine,
-arguments that are not lambda literals (a PAP such as `add 5` included), and
-calls whose head is not a global, cycle member or kernel are left alone.
+`calleeArity`, which bounds how many arguments one call may carry. Arguments past
+the spine, arguments that are not lambda literals (a PAP such as `add 5`
+included), and calls whose head `isNamedCallee` refuses are left alone.
 
 -}
 expandArgLambdas : Ctx -> TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> ( List (TOpt.Expr TypeIds.MVarId), Ctx )
@@ -1037,21 +1041,21 @@ expandOneLambda ctx callee expected arg =
 that was under-applied instead of being stacked on top of the PAP it builds.
 
 `args` are references to the fresh `_eta<n>` parameters. Being variables, they
-can be copied into several branches at no cost.
+can be copied into several branches without repeating work.
 
-  - A `Call` of a global or cycle member takes the arguments into its own
-    argument list while `calleeArity` has room. Past that bound the callee is
-    given exactly its arity and the remaining arguments are applied to the
-    result by an outer `Call`. With no known arity, or no room, an outer `Call`
-    is built.
+  - A `Call` whose callee has a `calleeArity` takes the arguments into its own
+    argument list while there is room. Past that bound the callee is given as
+    many as it takes and the remaining arguments are applied to the result by an
+    outer `Call`. With no known arity, or no room, an outer `Call` is built.
   - `Let`, `Destruct`, every `If` branch, and both the `Inline` leaves and the
     `jumps` of a `Case` have the application pushed inside them.
   - A lambda with no more parameters than there are arguments is
     beta-reduced by `betaLambda`; any other lambda gets an outer `Call`.
   - Anything else gets an outer `Call`.
 
-`resultType` is the type after all of `args` have been applied, and the
-outermost node returned is given it. An inner saturated call built for an
+`resultType` is the type after all of `args` have been applied. The nodes built
+around the result are given it, except that a beta-reduced lambda keeps the type
+of its body when no arguments are left over. An inner saturated call built for an
 over-application gets the callee's type peeled by its arity.
 
 -}
@@ -1202,10 +1206,10 @@ applyDecider ctx decider args resultType =
 
 {-| Returns a lambda with parameters `params` and body `body` applied to `args`,
 by let-binding each parameter to its argument and applying the body to any
-arguments left over. No substitution is done, so no capture can occur.
+arguments left over.
 
-There must be at least as many arguments as parameters; `apply` calls it only
-then.
+There must be at least as many arguments as parameters; a parameter without one
+would be left unbound.
 
 -}
 betaLambda : Ctx -> List ( Name, Can.Type TypeIds.MVarId ) -> TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
@@ -1246,12 +1250,11 @@ cheap to repeat on every call.
 Literals, variables, accessors and lambdas (whose bodies are not examined) are
 cheap. Lists, tuples, records, updates, accesses, `let`, `Destruct`, `if` and
 `case` are cheap when all their parts are. A call is cheap when its arguments
-are and `cheapCallee` admits it. `TailCall`, `Shader`, `VarDebug` and anything
-else are not.
+are and `cheapCallee` admits it. `TailCall`, `Shader` and `VarDebug` are not.
 
-The gate does let a `crash` or `Debug.log` in the body of a saturated callee
-admitted under `etaThreshold` move from one evaluation of the definition to
-every application.
+A saturated call of a global is judged by the size of the callee's body, not by
+what it does. A `Debug.log` or a crash in the callee can therefore move from the
+making of the function value to each call of it.
 
 -}
 cheap : Gate -> TOpt.Expr TypeIds.MVarId -> Bool
@@ -1342,10 +1345,11 @@ cheap ctx expr =
             False
 
 
-{-| Tells whether a call of `func` with `argCount` arguments builds rather than
-works. A kernel is admitted only when `KernelFacts` gives it cost class
-`CGcLeaf`; a global or cycle member is judged by `cheapGlobalCall`; any other
-head is refused.
+{-| Tells whether a call of `func` with `argCount` arguments is cheap, leaving its
+arguments aside. A kernel is admitted only when `KernelFacts` gives it cost class
+`CGcLeaf`, a `VarGlobal` or `VarCycle` is judged by `cheapGlobalCall`, and any
+other head is refused. A `VarCycle` names a value of a cycle, for which `Gate` has
+no arity, so it is refused too.
 -}
 cheapCallee : Gate -> TOpt.Expr TypeIds.MVarId -> Int -> Bool
 cheapCallee ctx func argCount =
@@ -1382,7 +1386,8 @@ cheapGlobalCall ctx global argCount =
 
         Just arity ->
             if arity <= 0 then
-                -- `x :: xs` reaches the kernel alias `List.cons` this way.
+                -- A kernel alias, such as `List.cons`, that alias forwarding has
+                -- not replaced by the kernel.
                 case Kv.get global ctx.aliasCost of
                     Just c ->
                         c <= ctx.threshold
@@ -1412,7 +1417,8 @@ cheapDef ctx def =
             cheap ctx body
 
 
-{-| Tells whether every `Inline` leaf of a decision tree is cheap; a `Jump` leaf is.
+{-| Tells whether every `Inline` leaf of a decision tree is cheap. `Jump` leaves
+are not looked into.
 -}
 cheapDecider : Gate -> TOpt.Decider (TOpt.Choice TypeIds.MVarId) -> Bool
 cheapDecider ctx decider =
@@ -1436,9 +1442,9 @@ cheapDecider ctx decider =
 -- ============================================================================
 
 
-{-| What the merge and the cheapness gate need to know about a global before
-rewriting: its syntactic parameter count, which is where its first stage ends,
-and the size of its body as `cost` measures it.
+{-| What the cheapness gate needs to know about a global before rewriting: the
+number of parameters it is written with, or of arguments for a constructor, and
+the size of its body as `cost` measures it.
 -}
 type alias Callee =
     { arity : Int
@@ -1452,7 +1458,7 @@ too. `threshold` is the `etaThreshold` body-cost budget.
 
 `arity` answers two questions: whether a call builds a PAP or does work (the
 gate), and how many arguments one call may carry (the merge). Both want the
-callee's arity after this pass, which the pass itself decides. `run` settles
+callee's arity after this pass, which the pass itself decides. `runWith` settles
 this in one step. It first fills `arity` with syntactic counts, then replaces
 them with `buildPostArity`'s prediction under those counts: the declared arity
 for a definition predicted to expand, the syntactic count otherwise. The rewrite
@@ -1460,21 +1466,17 @@ uses the second table.
 
 `cheap` only gains verdicts as arities grow (a saturated call becomes a PAP, an
 over-applied one becomes saturated), so a definition predicted to expand under
-the first table also passes the gate under the second. A definition the
-prediction misses costs only an unmerged call. A prediction that is too high is
-what must not happen, because the merge would then carry more arguments than
-the callee's first stage takes; `willExpand` must therefore refuse whatever
-`expandDefinition` refuses. It currently omits the constructor-alias, flags
-decoder and `etaOnly` refusals.
+the first table also passes the gate under the second. A prediction that is too
+low can leave a call unmerged. One that is too high is worse, because the merge
+could then give a call more arguments than the callee has parameters.
+`willExpand` leaves out the constructor-alias, flags-init and `etaOnly` refusals,
+so for those definitions the arity can be too high.
 
 `aliasCost` holds the body cost of kernel-alias globals only. Their arity is 0
 in both tables, since they are never expanded; a bare-value definition's arity
 can grow between the tables, and judging it by cost at arity 0 could break the
 growth property above. `ctors` is the set of `Ctor` globals, used to recognise
 constructor aliases.
-
-The tables are `Kv`s keyed by global and are only looked up, never iterated,
-so their hash order cannot reach the output.
 
 -}
 type alias Gate =
@@ -1487,8 +1489,8 @@ type alias Gate =
 
 
 {-| Returns the `Callee` of every `Define`, `TrackedDefine`, `Ctor` and cycle
-function definition, keyed by global. A cycle member is keyed by its own name
-in the cycle's home module, so it is found by the same lookup as a plain
+function definition, keyed by global. A function of a cycle is keyed by its own
+name in the cycle's home module, so it is found by the same lookup as a plain
 definition. Cycle values are not indexed.
 -}
 buildIndex : TOpt.GlobalGraph TypeIds.MVarId -> Kv TOpt.Global Callee
@@ -1799,8 +1801,8 @@ sumBy f =
 -- ============================================================================
 
 
-{-| Returns the parameter types of a type's arrow chain, with aliases expanded at
-every step, and the type left after them.
+{-| Returns the parameter types along a type's result side, with an alias met
+there expanded, and the type left after them.
 
 Expanding aliases is the point: `IO Int` is `State -> ( State, Int )` and has
 one parameter, which the alias name hides. The count follows structure, so
@@ -1897,9 +1899,8 @@ peelType n tipe =
 
 {-| Returns a type with every arrow slot, including those inside alias
 arguments and bodies, set to `Can.noArrow`, so that `Fresh.mintNewNode` gives
-each a fresh `ArrowId`. A type placed at a new position is a new occurrence,
-and keeping the old ids would put one id at two occurrences, which
-`Fresh.assertMinted` rejects.
+each a fresh `ArrowId`. A copied type is a second occurrence, and keeping the
+old ids would put one id at two occurrences, which `Fresh.assertMinted` rejects.
 -}
 clearArrows : Can.Type TypeIds.MVarId -> Can.Type TypeIds.MVarId
 clearArrows tipe =
@@ -1948,11 +1949,11 @@ it is not a global (a cycle's function included) with a positive arity in
 The bound is the callee's predicted arity after this pass, capped by the
 declared arity of the reference's own type. It is not the type's arrow count
 alone: an arrow chain also counts the arrows of its result, so at
-`b = s (k s) k` the reference to `s` has six arrows while `s bf uf x` takes
-three, and merging six arguments into that call is a miscompile. It is not the
-pre-pass count either: a definition written at an alias's arity, such as a
-recursive `sequence`, takes one more parameter once expanded, and merging only
-to the old count would leave a PAP behind.
+`b = s (k s) k` the reference to `s` has five arrows while `s bf uf x` takes
+three, and merging five arguments into that call would be wrong. It is not the
+pre-pass count either: a definition written at an alias's arity can take more
+parameters once expanded, and merging only to the old count would leave a PAP
+behind.
 
 -}
 calleeArity : Ctx -> TOpt.Expr TypeIds.MVarId -> Maybe Int
@@ -1975,14 +1976,14 @@ calleeArity ctx func =
             capped g meta
 
         _ ->
-            -- Kernels included: with no graph node, nothing says where a
-            -- kernel's first stage ends. A `VarCycle` names a cycle value,
-            -- which `Gate.arity` does not hold.
+            -- `Gate.arity` has no entry for a kernel, nor for the value of a
+            -- cycle, which is what a `VarCycle` names.
             Nothing
 
 
-{-| Tells whether a call head is a global, a cycle member or a kernel, the heads
-whose lambda arguments the continuation rule expands.
+{-| Tells whether a call head is a `VarGlobal`, a `VarCycle` or a `VarKernel`, the
+heads whose lambda arguments the continuation rule expands. A constructor that is
+a `VarBox` is not among them.
 -}
 isNamedCallee : TOpt.Expr TypeIds.MVarId -> Bool
 isNamedCallee func =
@@ -2000,9 +2001,9 @@ isNamedCallee func =
             False
 
 
-{-| Returns the attribution key of a call head: the comparable global of a global
-or cycle member, `home.name` for a kernel, or the empty string for any other
-head, which `isNamedCallee` turns away first.
+{-| Returns the attribution key of a call head: the comparable global of a
+`VarGlobal` or `VarCycle`, `home.name` for a kernel, or the empty string for any
+other head.
 -}
 calleeName : TOpt.Expr TypeIds.MVarId -> String
 calleeName func =
@@ -2023,9 +2024,9 @@ calleeName func =
 {-| Returns one fresh `_eta<n>` binder for each of the given types, with the
 types' arrow slots cleared, and the counter advanced.
 
-Elm source identifiers cannot begin with `_`, and the counter runs through the
-whole pass, so these names collide with no source binder and with no other
-binder this run makes.
+An Elm source name cannot begin with `_`, so these names differ from the names
+written in the source. The counter makes them distinct within a node; whether it
+goes on from one node to the next is `Ctx.perDefinition`.
 
 -}
 freshBinders : Ctx -> List (Can.Type TypeIds.MVarId) -> ( List ( Name, Can.Type TypeIds.MVarId ), Ctx )
@@ -2049,9 +2050,8 @@ binderRef ( name, tipe ) =
     TOpt.VarLocal name { tipe = tipe, tvar = Nothing }
 
 
-{-| Returns the region of a global, cycle reference or tracked local, or
-`A.zero` for any other expression. A call never reaches it: `apply` handles
-calls itself.
+{-| Returns the region of a `VarGlobal`, `VarCycle` or `TrackedVarLocal`, or
+`A.zero` for any other expression.
 -}
 regionOf : TOpt.Expr TypeIds.MVarId -> A.Region
 regionOf expr =

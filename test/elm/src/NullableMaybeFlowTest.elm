@@ -1,11 +1,12 @@
 module NullableMaybeFlowTest exposing (main)
 
-{-| `Maybe` values flowing where `NullableMaybe`
-(plans/constructor-representation-levels.md N1) must keep them consistent: a
-`Maybe Rec` passed to a polymorphic helper, a `Maybe` in a `Dict` value and
-from `Dict.get`, from `List.head` and `List.filterMap`, a `Maybe` in a record
-field and a tuple, nested `case` on a pair of `Maybe`s, `Maybe.andThen`
-chains, and a `Maybe` returned from a recursive function.
+{-| A `Maybe` means the same wherever it is built and wherever it is read.
+
+`Compiler.MonoOpt.NullableMaybe` can represent `Just x` as `x` itself. It chooses this for a type,
+so the code that builds a value and the code that reads it must agree. The program sends `Maybe`s
+through places where they could disagree: a polymorphic helper, the results of `Dict.get`,
+`List.head` and `List.filterMap`'s callback, a record field, a pair of `Maybe`s under one `case`,
+`Maybe.andThen`, and a recursive function that returns a `Maybe`.
 
 -}
 
@@ -23,15 +24,21 @@ import Dict
 import Html exposing (text)
 
 
+{-| The payload of most of the `Maybe`s here: a record, so that `Just` need not allocate.
+-}
 type alias Rec =
     { v : Int }
 
 
+{-| Returns how many of `xs` are not `Nothing`, whatever their payload type is.
+-}
 count : List (Maybe a) -> Int
 count xs =
     List.length (List.filter (\x -> x /= Nothing) xs)
 
 
+{-| Returns the first of `items` whose `k` is the given one.
+-}
 find : Int -> List { k : Int, v : String } -> Maybe { k : Int, v : String }
 find k items =
     case items of
@@ -46,6 +53,8 @@ find k items =
                 find k rest
 
 
+{-| Returns which of the two values are there, and their sum when both are.
+-}
 describe : ( Maybe Rec, Maybe Rec ) -> String
 describe pair =
     case pair of

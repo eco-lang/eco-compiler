@@ -1,20 +1,26 @@
 module Compiler.GenerateMlir.UnitsTest exposing (suite)
 
-{-| Tests the output units of `Compiler.GenerateMlir.Units`
-(plans/incremental-front-end-04-mlir-fragment-cache.md, step C1).
+{-| A cached piece of generated code is found again only if the next build divides the program in
+the same way. These tests check the division that `Compiler.GenerateMlir.Units` makes.
+
+The fixture is `entries`: 300 specs of module `A` and one constant split off one of them, 3 specs of
+module `B`, a record accessor and a hoisted constant. A _spec_ is one global at one type.
 
 What the tests establish:
 
-  - "bucketCount": the least power of two `k` with `k * 256` at least the
-    module's spec count.
-  - "plan: units by home module, bucket and pools": 300 specs of one module get
-    two buckets, three of another one; a record accessor goes to the synthetic
-    pool, a hoisted constant to the hoist pool; a GO CAF (`X_caf_$_H`) goes with
-    its owner `X_$_H` and is not counted; units come in `UnitId` order and
-    each unit's specs in symbol order.
-  - "plan: independent of SpecId order": the same specs registered in reverse
-    order give the same units, with the same symbols in the same order.
-  - "sortOps": a unit's ops sorted by `sym_name`.
+  - "bucketCount": the number of buckets for eight spec counts from 0 to 1025, on both sides of 256,
+    512 and 1024.
+  - "plan: units by home module, bucket and pools": `A` gets two buckets and `B` one, and each
+    spec of `A` is in bucket 0 or 1. The accessor is in the synthetic pool and the hoisted constant
+    in the hoist pool. `A_a7_caf_$_7` is in the unit of `A_a7_$_7`. The units are in `UnitId`
+    order, the specs of a unit in the order of their symbols, and the units hold as many specs as
+    there are entries.
+  - "plan: independent of SpecId order": the same specs registered in reverse order give the same
+    units, with the same symbols in the same order.
+  - "sortOps": three ops come back in the order of their `sym_name`s.
+
+Among what is not tested: that a constant split off a spec is not counted among its module's specs
+(`A` has two buckets either way), and the units that hold no specs.
 
 -}
 
@@ -30,6 +36,8 @@ import Mlir.Loc as Loc
 import Test exposing (Test, describe, test)
 
 
+{-| The tests listed in the module docstring.
+-}
 suite : Test
 suite =
     describe "Compiler.GenerateMlir.Units"
@@ -86,8 +94,8 @@ suite =
         ]
 
 
-{-| Specs as (global, symbol): 300 of module A (one with a GO CAF), 3 of B,
-an accessor and a hoisted constant.
+{-| The specs of the fixture, each a global and its symbol. `A_a7_caf_$_7` is named as a constant
+that global optimization split off `A_a7_$_7`.
 -}
 entries : List ( Mono.Global, String )
 entries =
@@ -99,11 +107,16 @@ entries =
            ]
 
 
+{-| Returns the module `name` of the package `author/proj`.
+-}
 modu : String -> ModuleName.Canonical
 modu name =
     ModuleName.Canonical ( "author", "proj" ) name
 
 
+{-| Plans the specs `es`, which get their SpecIds in list order. Each has the type `Int` and an
+extern node.
+-}
 planOf : List ( Mono.Global, String ) -> Units.Plan
 planOf es =
     let
@@ -114,16 +127,23 @@ planOf es =
         (Array.fromList (List.map (\_ -> Just (Mono.MonoExtern Mono.MInt)) es))
 
 
+{-| Returns the symbol of a planned spec, given the entries `es` that were planned.
+-}
 symbolOfSpec : List ( Mono.Global, String ) -> ( Int, Mono.MonoNode ) -> String
 symbolOfSpec es ( i, _ ) =
     Array.get i (Array.fromList (List.map Tuple.second es)) |> Maybe.withDefault "?"
 
 
+{-| Returns the unit of each spec of the plan `p` by its symbol, given the entries `es` that were
+planned.
+-}
 symbolUnits : List ( Mono.Global, String ) -> Units.Plan -> Dict.Dict String Units.UnitId
 symbolUnits es p =
     List.foldl (\( u, specs ) acc -> List.foldl (\s a -> Dict.insert (symbolOfSpec es s) u a) acc specs) Dict.empty p.units
 
 
+{-| Builds a `func.func` op with the `sym_name` `sym` and nothing in it.
+-}
 op : String -> MlirOp
 op sym =
     { name = "func.func"

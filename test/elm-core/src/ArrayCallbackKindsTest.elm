@@ -1,15 +1,14 @@
 module ArrayCallbackKindsTest exposing (main)
 
-{-| `Array.map`, `Array.indexedMap`, `Array.foldl` and `Array.foldr` over arrays of
-`Int`, `Float` and `Char` (40 elements, so both the tree and the tail are
-visited), with closures typed at the element, with the cons kernel `(::)` and
-with a function value polymorphic in the element, which take the element boxed.
+{-| An `Array` of `Int`, `Float` or `Char` holds its elements raw, and a callback may take its
+element raw or boxed. An element passed in the wrong form would be read as a pointer, or a pointer
+as a number. This program runs `Array.map`, `Array.indexedMap`, `Array.foldl` and `Array.foldr` over
+arrays of the three types, though not each function over each type. The callbacks are closures typed
+at the element, the cons function `(::)` and a function passed through a polymorphic helper. The
+last two are meant to cover a callback that takes the element boxed.
 
-## eco
-
-The `JsArray` kernels pass each element to the closure in the array's own slot
-kind; the runtime boxes it only for a closure that takes it boxed
-(plans/constructor-representation-followups.md F5c).
+The arrays have 40 elements, so that both parts of an `Array`, the tree and the tail, are visited:
+the tree holds the first 32.
 
 -}
 
@@ -28,6 +27,8 @@ import Array exposing (Array)
 import Html exposing (text)
 
 
+{-| Returns `Array.foldl step 0 arr`, for an element type it does not know.
+-}
 countAll : (a -> Int -> Int) -> Array a -> Int
 countAll step arr =
     Array.foldl step 0 arr

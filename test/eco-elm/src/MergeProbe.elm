@@ -1,21 +1,19 @@
 module MergeProbe exposing (main)
 
-{-| A two-argument function applied to one argument and then, with `<|`, to a second computed argument gives the same result whether the function is `Bitwise.and` itself or a top-level value defined as `Bitwise.and` without parameters.
+{-| A two-argument function applied to one argument and then, with `<|`, to a second computed
+argument gives the same result whether the function is `Bitwise.and` itself or a top-level value
+defined as `Bitwise.and` without parameters.
 
-`kernelStyled 22` computes `Bitwise.and 7 <| Bitwise.shiftRightZfBy 1 22`,
-which is `11` masked to `3`. `userStyled 44` does the same through `userAnd`
-with mask `15`: `22` masked to `6`.
+`kernelStyled 22` computes `Bitwise.and 7 <| Bitwise.shiftRightZfBy 1 22`, which is `11` masked to
+`3`. `userStyled 44` does the same through `userAnd` with mask `15`: `22` masked to `6`.
 
 ## eco
 
-Exercises partial-application merging in the inliner
-(compiler/src/Compiler/MonoOpt/InlineSimplify.elm). A `<|`-style partial application of a
-point-free alias, the kernel `Bitwise.and` or a user alias of it, must merge into a saturated
-call and become the `eco.int.and` intrinsic, as the direct call does. Before `specArities` covered
-point-free defines, `calleeArity` found no arity for these and each call emitted `papCreate`
-followed by two `papExtend`s, the shape of `Array.setHelp`. Kernel types are stored staged, so the
-merge bound is the flat arity. With `ECO_REPORT_INLINE` this module reports `partialMerges=2`
-(compiler/src/Builder/Generate.elm).
+The inliner (`Compiler.MonoOpt.InlineSimplify`) merges a partial application and the call that
+completes it into one call when it knows how many arguments the function takes. For a function
+defined without parameters, as here, it has to find that number through the definition. The CHECK
+line covers the results, not the merge; `ECO_REPORT_INLINE=1` prints a count that includes
+such merges, as `partialMerges`.
 
 -}
 
@@ -32,11 +30,15 @@ userAnd =
     Bitwise.and
 
 
+{-| Masks half of `x` with 7, calling `Bitwise.and` by its own name.
+-}
 kernelStyled : Int -> Int
 kernelStyled x =
     Bitwise.and 7 <| Bitwise.shiftRightZfBy 1 x
 
 
+{-| Masks half of `x` with 15, calling `Bitwise.and` through `userAnd`.
+-}
 userStyled : Int -> Int
 userStyled x =
     userAnd 15 <| Bitwise.shiftRightZfBy 1 x

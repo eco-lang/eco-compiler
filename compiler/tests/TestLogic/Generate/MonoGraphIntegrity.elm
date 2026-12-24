@@ -11,10 +11,11 @@ expectations over a source module. They exist so that a graph with a dangling
 reference, or with a function-typed definition that is not callable, fails a
 test of its own.
 
-Each exposed function compiles a `Src.Module` with `TestLogic.TestPipeline`
+Each `expect` function compiles a `Src.Module` with `TestLogic.TestPipeline`
 and, if the pipeline returns an error, fails with that error's message.
 Otherwise it walks the resulting `Mono.MonoGraph` and fails if a check finds a
-problem. The graph's `nodes` array holds one optional node per _SpecId_, the
+problem. `localVarScopingChecks` takes a graph a test has already built. The
+graph's `nodes` array holds one optional node per _SpecId_, the
 number of a specialization (one definition at one concrete type); an index
 holding `Nothing` has no node. Three of the checks read the graph that
 `Pipeline.runToMono` builds, and the callability check reads the one
@@ -25,7 +26,7 @@ What the checks establish:
   - `expectCallableMonoNodes`: in the globally optimized graph, a `MonoDefine`
     with a function type has an expression the check counts as callable, and
     a `MonoTailFunc` has a function type.
-  - `expectSpecRegistryComplete` (MONO\_005): the nodes and the
+  - `expectSpecRegistryComplete`: the nodes and the
     specialization registry agree. Every SpecId with an entry in the
     registry's `reverseMapping` has a node, and every node has an entry; no
     two entries are the same specialization (the same global, at types with
@@ -34,12 +35,15 @@ What the checks establish:
   - `expectMonoGraphClosed`: every SpecId named by a `MonoVarGlobal` in a node
     body has a node, and every `MonoVarLocal` is in scope where it occurs,
     under the scope rules that function's docstring gives.
-  - `expectMonoGraphComplete`: every custom type the graph uses has an entry
-    in its `ctorShapes` table, and so does every custom type in the field
+  - `localVarScopingChecks`: the local variable half of
+    `expectMonoGraphClosed`, on the graph it is given.
+  - `expectMonoGraphComplete`: each custom type in the types the graph's nodes
+    store, as far as `MonoTraverse.anyNodeType` reaches, has an entry in the
+    graph's `ctorShapes` table, and so does each custom type in the field
     types of those entries.
 
-The failures a check finds are combined with `Expect.all`, so a failing test
-reports only the first of them.
+An `expect` function combines the failures it finds with `Expect.all`, so a
+failing test reports only the first of them.
 
 Among what is not checked: SpecIds named
 by the graph's `main`, `flagsDecoder` or `ports` fields; the paths in a case's
@@ -94,9 +98,9 @@ expectCallableMonoNodes srcModule =
 
 
 {-| Runs `srcModule` through monomorphization and checks the graph's type
-completeness (MONO\_010): every custom type used by a node, and every custom
-type in a constructor field of the `ctorShapes` table, has an entry in that
-table, as `collectCompletenessChecks` describes.
+completeness: every custom type used by a node, and every custom type in a
+constructor field of the `ctorShapes` table, has an entry in that table, as
+`collectCompletenessChecks` describes.
 -}
 expectMonoGraphComplete : Src.Module -> Expect.Expectation
 expectMonoGraphComplete srcModule =
@@ -158,7 +162,7 @@ expectMonoGraphClosed srcModule =
 
 
 {-| Runs `srcModule` through monomorphization and checks that the graph's
-nodes and its specialization registry agree (MONO\_005), as
+nodes and its specialization registry agree, as
 `collectRegistryChecks` lists.
 
 The graph is the one `runToMono` returns, after the mono-time prune. That
@@ -350,9 +354,11 @@ isFunctionType monoType =
 -- ============================================================================
 
 
-{-| Returns one failing check for each custom type the graph uses that has no
-entry in its `ctorShapes` table. (An entry may be empty: a type implemented by
-the runtime, such as `Html`, declares no constructors.)
+{-| Returns failing checks for the custom types the graph uses that have no
+entry in its `ctorShapes` table: one for each node that uses such a type, which
+names the node and not the type, and one for each place such a type occurs in a
+constructor field. (An entry may be empty: a type implemented by the runtime,
+such as `Html`, declares no constructors.)
 
 A custom type is used when it occurs, at any depth (inside lists, tuples,
 records, functions and other custom types' arguments), in a type stored in a
@@ -506,10 +512,10 @@ collectClosureChecks (Mono.MonoGraph data) =
     specIdIssues ++ localVarIssues
 
 
-{-| Returns one failing check for each out-of-scope local reference in any
-node of `graph`, as `checkNodeLocalVarScoping` finds them: the local-variable
-half of `expectMonoGraphClosed`, for a graph a test has already built (for
-example the output of a post-monomorphization pass), with no SpecId check.
+{-| Returns the failing checks `checkNodeLocalVarScoping` gives for the nodes
+of the graph, in SpecId order: the local-variable half of
+`expectMonoGraphClosed`, for a graph a test has already built (for example the
+output of a post-monomorphization pass), with no SpecId check.
 -}
 localVarScopingChecks : Mono.MonoGraph -> List (() -> Expect.Expectation)
 localVarScopingChecks (Mono.MonoGraph data) =
@@ -527,8 +533,8 @@ localVarScopingChecks (Mono.MonoGraph data) =
         |> Tuple.second
 
 
-{-| Returns one failing check, labelled with `specId`, for each `MonoVarLocal`
-in `node` that is out of scope. A `MonoTailFunc` body starts with its
+{-| Returns the failing checks `checkExprLocalVarScoping` gives for the body of
+`node`, labelled with `specId`. A `MonoTailFunc` body starts with its
 parameters in scope, and a `MonoDefine` or port body with nothing. Other nodes
 have no body and give no checks.
 -}
@@ -561,9 +567,10 @@ checkNodeLocalVarScoping specId node =
 
 
 {-| Returns one failing check for each `MonoVarLocal` in `expr` that is
-neither in `inScope` nor bound around it inside `expr`, and for each
-destructuring path whose root is out of scope. `context` names the node in the
-failure messages.
+not in scope where it occurs, for each destructuring path or case whose root
+variable is not, and for each forward reference in a `let` chain that
+`checkLetChainOrder` rejects. `inScope` holds the names in scope around `expr`.
+`context` names the node in the failure messages.
 
 A closure body sees only the closure's parameters and captures, while the
 capture expressions themselves are checked against `inScope`. The definitions
@@ -764,9 +771,9 @@ collectLetChain firstDef firstBody =
 a later definition of the chain which does not, directly or through others,
 name it back.
 
-The typed optimizer orders local definitions by dependency, so a definition
-may name a later one only when the two are mutually recursive, that is, when
-the later one leads back to it.
+The canonicalizer orders local definitions by dependency, so a definition may
+name a later one only when the two are mutually recursive, that is, when the
+later one leads back to it.
 
 -}
 checkLetChainOrder : String -> List Mono.MonoDef -> List (() -> Expect.Expectation)
@@ -871,7 +878,7 @@ defBody def =
             expr
 
 
-{-| Returns the out-of-scope failures `checkExprLocalVarScoping` gives for
+{-| Returns the failing checks `checkExprLocalVarScoping` gives for
 the body of `def`, with the name `def` binds, and for a tail-recursive
 definition its parameters, added to `inScope`.
 -}
@@ -897,9 +904,9 @@ checkDefLocalVarScoping context inScope def =
             checkExprLocalVarScoping context defScope expr
 
 
-{-| Returns the out-of-scope failures of the expressions `decider` holds
-inline in its leaves. `Jump` leaves and the paths the tree tests are not
-checked.
+{-| Returns the failing checks `checkExprLocalVarScoping` gives for the
+expressions `decider` holds inline in its leaves. `Jump` leaves and the paths
+the tree tests are not checked.
 -}
 checkDeciderLocalVarScoping : String -> Set.EverySet String String -> Mono.Decider Mono.MonoChoice -> List (() -> Expect.Expectation)
 checkDeciderLocalVarScoping context inScope decider =
@@ -978,7 +985,7 @@ collectSpecIdRefsFromExpr expr =
 
 
 {-| Returns one failing check for each way the graph's nodes and its
-specialization registry disagree (MONO\_005), in this order:
+specialization registry disagree, in this order:
 
   - each SpecId with an entry in `reverseMapping` and no node;
   - each SpecId with a node and no entry in `reverseMapping` (an orphan node);
@@ -1128,7 +1135,7 @@ collectDuplicateKeyChecks registry =
 `mapping` (key to SpecId) and its `reverseMapping` (SpecId to global and type).
 
 A finished graph may carry an empty `mapping`: both engines and `Prune` clear it
-once monomorphization is over, keeping only `reverseMapping`, as the
+once monomorphization is over and keep `reverseMapping`, as the
 `Mono.SpecializationRegistry` docs allow. An empty `mapping` therefore passes.
 A non-empty one must agree with `reverseMapping` both ways:
 

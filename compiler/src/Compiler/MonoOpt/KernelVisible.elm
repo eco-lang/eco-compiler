@@ -5,42 +5,48 @@ module Compiler.MonoOpt.KernelVisible exposing
     , mapInstances
     )
 
-{-| The kernel-visibility set of a program (plans/constructor-representation-levels.md
-§4, invariant MONO_032): the custom type constructors whose values a C++ kernel
-builds, reads, or receives in a known shape, so that no representation pass may
-change them.
+{-| Some kernels build custom values, or read the ones they are given, and rely on
+how those are laid out. A pass that changes how a custom type is represented must
+leave such a type alone. This module works out which types those are in one program.
 
-The set is the closure of a set of root types, computed once after
-monomorphization from the table in `Compiler.IR.Kernel.Visibility`:
+A _kernel_ is a function or value implemented outside Elm, and a type is
+_kernel-visible_ when a kernel is taken to depend on its layout. The compiler cannot
+read a kernel, so the answer rests on the tables in `Compiler.IR.Kernel.Visibility`,
+and is no better than they are.
 
-  - every argument and result type of a call to a kernel the table does not
-    list, and the type of such a kernel used as a value, closed **deny-all**
-    (a listed kernel used as a value is treated as a call of it): every
-    type argument, every constructor field, list element, tuple element,
-    record field, function parameter and function result is followed;
-  - for a kernel the table lists as `Inspects ts`, and for an effect manager's
-    leaf (`MonoManagerLeaf`) with the types `managerUses` gives, the listed
-    types found in the call's argument and result types, closed **declared**:
-    only the fields whose declared type is not a bare type variable are
-    followed, and of a function only the parameters are followed (the kernel builds those; it passes the
-    results on without looking at them);
-  - the types of ports, the host flags' type and the type of the flags init,
-    closed deny-all;
-  - every kernel-owned type (`Visibility.kernelOwned`) the program reaches;
-  - a reference to a kernel alias (a global whose node is
-    `MonoDefine (MonoVarKernel …)`, the shared specialization AliasForward
-    keeps, with type variables where the kernel's types are) is taken as a
-    reference to that kernel at the use site's type, so the table's rule applies
-    to the types the kernel really receives and returns
-    (plans/constructor-representation-followups.md F2).
+`compute` collects _root_ types from the program, and then closes the set over what
+the roots contain. How far that goes depends on what is known about the code that
+gets the values.
 
-A `Transparent` kernel adds nothing. The closure needs no fixed point with
-erasure: it already holds every type nested in a root, and erasure only removes
-types outside the set.
+  - _Deny-all_ is for code about which nothing is known. Type arguments, constructor
+    fields, list and tuple elements, record fields, and function parameters and
+    results are all followed.
+  - _Declared_ is for code that is listed with types it handles. Only the listed
+    types found in the root are marked, together with what their constructor fields
+    hold. A field declared as a bare type variable is not followed, so `Maybe a`
+    can be visible without what it holds. Of a function in a field only the
+    parameters are followed.
+
+The roots are these.
+
+  - The argument and result types of a kernel call: deny-all for a kernel that
+    `Visibility.kernelUse` does not list, declared for one it lists as `Inspects`. A
+    `Transparent` kernel gives none. A kernel used as a value is treated by the same
+    rule, with its type as the root.
+  - The type at each use of a _kernel alias_, a global whose whole definition is a
+    reference to a kernel. It is treated as a use of that kernel, because the alias's
+    own type can have variables where the use has types.
+  - The type of an effect manager's leaf: declared with the types that
+    `Visibility.managerUses` lists for the manager, and deny-all if it lists none.
+  - The types of ports, of the flags a host gives the program, and of the function
+    that makes the flags: deny-all.
+  - Each kernel-owned type (`Visibility.kernelOwned`) in the graph's table of
+    constructor shapes: declared, with itself as the listed type.
 
 @docs KvSet, compute, empty
 @docs isVisible, isVisibleCtor, isVisibleInstance
-@docs size, ctorList
+@docs size, ctorList, rootCount
+@docs mapInstances
 
 -}
 
@@ -57,57 +63,65 @@ import Hash
 import Set exposing (Set)
 
 
-{-| The kernel-visible type constructors, each as its home module
-(`ModuleName.toComparableCanonical`) and type name, and the kernel-visible
-custom types themselves, under the layout key (`Mono.LayoutSet`). A pass that decides
-per type constructor (`EraseWrappers`) reads the first; one that decides per
-instantiation (`NullableMaybe`) reads the second, so that `String.toInt`'s
-`Maybe Int` does not make every `Maybe` visible. `roots` counts the root types
-the closure started from, for the report.
+{-| The custom types of one program that are taken to be kernel-visible. `compute`
+makes one from a program, and `empty` holds none.
+
+It answers for a type constructor, such as `Maybe`, and for a custom type at its
+type arguments, such as `Maybe Int`. The second answer is finer: a call of
+`String.toInt` makes the constructor `Maybe` visible and the type `Maybe Int`, but
+not every other `Maybe`. Two types with the same layout key (`Mono.layoutKeyOf`)
+count as the same type.
+
 -}
 type KvSet
     = KvSet { ctors : Set ( String, String ), instances : Mono.LayoutSet, roots : Int }
 
 
-{-| The set with nothing in it.
+{-| The set in which no type is visible.
 -}
 empty : KvSet
 empty =
     KvSet { ctors = Set.empty, instances = Mono.layoutSetEmpty, roots = 0 }
 
 
-{-| The number of type constructors in the set.
+{-| Returns the number of type constructors in the set.
 -}
 size : KvSet -> Int
 size (KvSet kv) =
     Set.size kv.ctors
 
 
-{-| The set with each instance type replaced by `f` of it, the type
-constructors unchanged. A representation pass that rewrites types
-(`Compiler.MonoOpt.EraseWrappers`) carries the set over this way instead of
-computing it again on the rewritten graph.
+{-| Returns the set with `f` applied to each custom type at its type arguments. The
+type constructors stay as they were, so `isVisible` and `isVisibleCtor` give the
+same answers as before.
+
+It carries a set over a rewrite of the program's types without computing it again.
+A set computed again on the rewritten program can be larger.
+
 -}
 mapInstances : (Mono.MonoType -> Mono.MonoType) -> KvSet -> KvSet
 mapInstances f (KvSet kv) =
     KvSet { kv | instances = Mono.layoutMapFoldl (\t () acc -> Mono.layoutSetInsert (f t) acc) Mono.layoutSetEmpty kv.instances }
 
 
-{-| The number of root types the set was computed from.
+{-| Returns the number of roots the set was computed from. A type that several
+places of the program make a root is counted once for each.
 -}
 rootCount : KvSet -> Int
 rootCount (KvSet kv) =
     kv.roots
 
 
-{-| The type constructors in the set, as ( home, name ) pairs.
+{-| Returns the type constructors in the set, each as its home module, written as
+`ModuleName.toComparableCanonical` writes it, and its name.
 -}
 ctorList : KvSet -> List ( String, String )
 ctorList (KvSet kv) =
     Set.toList kv.ctors
 
 
-{-| Returns whether `t` is a custom type whose type constructor is in the set.
+{-| Returns whether `t` is a custom type whose type constructor is in the set,
+whatever its type arguments are.
 -}
 isVisible : KvSet -> Mono.MonoType -> Bool
 isVisible kv t =
@@ -134,11 +148,23 @@ isVisibleInstance (KvSet kv) t =
     Mono.layoutSetMember t kv.instances
 
 
+{-| How a root type is closed.
+
+`DenyAll` marks every custom type that `denyAll` reaches from the root.
+
+`Declared` carries a set of types. Those of them found in the root are marked, with
+what `fieldClosure` reaches from each.
+
+-}
 type Mode
     = DenyAll
     | Declared (Set Visibility.TypeRef)
 
 
+{-| The set as built so far: the marked type constructors (`ctors`) and custom types
+(`instances`). `seenDeny` and `seenField` hold the types that `denyAll` and
+`fieldClosure` have already entered, which is what ends the walk of a recursive type.
+-}
 type alias Acc =
     { ctors : Set ( String, String )
     , instances : Mono.LayoutSet
@@ -147,7 +173,8 @@ type alias Acc =
     }
 
 
-{-| Computes the kernel-visibility set of `graph`.
+{-| Returns the kernel-visible types of `graph`. `typeEnv` supplies the declarations
+of the custom types.
 -}
 compute : TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> KvSet
 compute typeEnv ((Mono.MonoGraph g) as graph) =
@@ -223,15 +250,18 @@ compute typeEnv ((Mono.MonoGraph g) as graph) =
     KvSet { ctors = final.ctors, instances = final.instances, roots = List.length ownedRoots + List.length roots }
 
 
+{-| What the closure looks types up in: the declarations, and the graph's table of
+constructor shapes.
+-}
 type alias Env =
     { typeEnv : TypeEnv.GlobalTypeEnv
     , ctorShapes : Mono.LayoutMap (List Mono.CtorShape)
     }
 
 
-{-| The constructors of the custom type `t`: from the graph's table, or else
-from its declaration (an effect manager's command type is only in a
-`MonoManagerLeaf` node's type, which the table does not collect).
+{-| Returns the constructor shapes of the custom type `t`, from the graph's table if
+it holds `t`, and otherwise worked out from the declaration. It is `Nothing` when
+there is no declaration either.
 -}
 shapesOf : Env -> Mono.MonoType -> Maybe (List Mono.CtorShape)
 shapesOf env t =
@@ -243,9 +273,9 @@ shapesOf env t =
             Analysis.ctorShapesOf env.typeEnv t
 
 
-{-| The deny-all roots of a program's flags: the type of the flags a host gives
-(`flagsType`), which the runtime builds, and the type of the flags init
-(`flagsDecoder`), a function the runtime calls.
+{-| Returns the roots of a program's flags, closed deny-all: the type of the flags a
+host gives the program (`flagsType`) and the type of the flags init
+(`flagsDecoder`), each if the graph has one.
 -}
 flagsRoots : Mono.MonoGraph -> List ( Mode, Mono.MonoType )
 flagsRoots (Mono.MonoGraph g) =
@@ -269,6 +299,10 @@ flagsRoots (Mono.MonoGraph g) =
     hostRoots ++ initRoots
 
 
+{-| Returns the roots of one node: those of its body, if it has one, the type of a
+port, and the type of an effect manager's leaf. `aliases` gives the kernel that each
+kernel alias stands for, by SpecId.
+-}
 nodeRoots : Dict.Dict Int ( String, String ) -> Mono.MonoNode -> List ( Mode, Mono.MonoType )
 nodeRoots aliases node =
     case node of
@@ -302,6 +336,9 @@ nodeRoots aliases node =
             []
 
 
+{-| Returns `acc` with the roots added that the kernel uses in `expr` give: calls of a
+kernel, kernels used as values, and uses of the kernel aliases in `aliases`.
+-}
 exprRoots : Dict.Dict Int ( String, String ) -> Mono.MonoExpr -> List ( Mode, Mono.MonoType ) -> List ( Mode, Mono.MonoType )
 exprRoots aliases expr acc =
     case expr of
@@ -324,12 +361,10 @@ exprRoots aliases expr acc =
             List.foldl (exprRoots aliases) acc1 args
 
         Mono.MonoVarKernel _ _ home name t ->
-            -- A kernel used as a value: its table entry applies to its own type as to a call's.
             kernelValueRoots home name t acc
 
         Mono.MonoVarGlobal _ specId t ->
-            -- A kernel alias, at this use's type (a call of it closes over the same parameter and
-            -- result types as the function type does).
+            -- The alias's own node may have type variables where this use has types.
             case Dict.get specId aliases of
                 Just ( home, name ) ->
                     kernelValueRoots home name t acc
@@ -341,7 +376,8 @@ exprRoots aliases expr acc =
             List.foldl (exprRoots aliases) acc (Traverse.childrenOf expr)
 
 
-{-| The roots of the kernel `home.name` used as a value of type `t`.
+{-| Returns `acc` with the root added for the kernel `home.name` used as a value of
+type `t`. A `Transparent` kernel adds none.
 -}
 kernelValueRoots : String -> String -> Mono.MonoType -> List ( Mode, Mono.MonoType ) -> List ( Mode, Mono.MonoType )
 kernelValueRoots home name t acc =
@@ -356,6 +392,9 @@ kernelValueRoots home name t acc =
             ( DenyAll, t ) :: acc
 
 
+{-| Marks the custom type `t`, whose type constructor is `home`.`name`, without looking
+inside it.
+-}
 addCtor : ModuleName.Canonical -> String -> Mono.MonoType -> Acc -> Acc
 addCtor home name t acc =
     { acc
@@ -364,7 +403,9 @@ addCtor home name t acc =
     }
 
 
-{-| Marks every custom type reachable from `t` by any path.
+{-| Marks the custom types in `t` and in the constructor fields of each one marked. It
+follows type arguments, list elements, tuples, record fields, and the parameters and
+results of functions.
 -}
 denyAll : Env -> Mono.MonoType -> Acc -> Acc
 denyAll env t acc =
@@ -404,8 +445,9 @@ denyAll env t acc =
             acc
 
 
-{-| Marks the types of `refs` found anywhere in `t`, each closed by
-`fieldClosure`.
+{-| Marks the types of `refs` that `t` mentions, each with what `fieldClosure` reaches
+from it. Type arguments and function parameters and results are searched, but not the
+constructor fields of a type that is not in `refs`.
 -}
 declared : Env -> Set Visibility.TypeRef -> Mono.MonoType -> Acc -> Acc
 declared env refs t acc =
@@ -437,13 +479,10 @@ declared env refs t acc =
             acc
 
 
-{-| Marks `t` and what a kernel that builds or reads `t` can see of it: the
+{-| Marks `t` and what a kernel that builds or reads `t` is taken to see of it: the
 fields of a custom type whose declared type is not a bare type variable, the
-parts of a list, tuple or record, and the parameters of a function. A
-kernel-owned type is looked into like any other: an effect manager's command
-type is kernel-owned and the kernel reads its fields, while an opaque type
-(`type Bytes = Bytes`, `type JsArray a = JsArray a`) has no field that is not a
-type variable.
+parts of a list, tuple or record, and the parameters of a function. The result
+of a function is left out. A kernel-owned type is looked into like any other.
 -}
 fieldClosure : Env -> Mono.MonoType -> Acc -> Acc
 fieldClosure env t acc =
@@ -498,8 +537,9 @@ fieldClosure env t acc =
             acc
 
 
-{-| The ( constructor name, field index ) pairs of the custom type
-`home`.`name` whose declared type is a bare type variable.
+{-| Returns the constructor fields of the custom type `home`.`name` whose declared type
+is a bare type variable, each as the constructor's name and the field's index. The set
+is empty when there is no declaration.
 -}
 declaredVarFields : Env -> ModuleName.Canonical -> String -> Set ( String, Int )
 declaredVarFields env home name =

@@ -3,65 +3,80 @@ module Compiler.MonoOpt.AbiCloning exposing
     , Fingerprint, instanceFingerprint, peelStages
     )
 
-{-| Lets a call through a closure value jump straight to the closure's code when
-the pass can prove which closure arrives there, and leaves every other call on
-generic dispatch.
+{-| Lets a call through a function value jump straight to that function's code
+when the pass can prove which function arrives there. A call it proves nothing
+about is left as it was.
 
-Each arrow in a monomorphized type carries a lambda-set annotation naming the
-functions, called _members_, that may flow through it (see
-`Compiler.IR.Mono`). When the outermost arrow of a call's callee type
-is annotated with an `LSet` of exactly one member, the call is a _singleton
-site_: only that member can arrive there. Knowing the member is not yet enough
-to call its code. One source lambda becomes many closures in the graph, its
-_instances_, one per specialization or inlined copy, and they may differ in the
+Each arrow in a monomorphized type carries a lambda-set annotation, which says
+what is known about the functions, called _members_, that may flow through it
+(see `Compiler.IR.Mono`). Where the outermost arrow of a function value's type
+has an `LSet` of exactly one member, only that member can arrive. A call whose
+callee has such a type is a _singleton site_.
+
+Knowing the member is not yet enough to call its code. One source lambda can
+become many closures in the graph, its _instances_, and they may differ in the
 types of their parameters, return value and captures. The pass looks for an
-instance that whatever arrives at the site must be interchangeable with, and
-_stamps_ the call's `CallInfo` with it: `closureKind`, `captureAbi`,
-`fastEvaluator`, `fastEvaluatorSpec` and, for a partial application,
-`fastPapPrefix`, with the meanings `Mono.CallInfo` gives them. A stamp is
-trusted, not checked when the program runs, so a wrong one is a silent
-miscompile. Each rule below makes the pass decline when interchangeability is
-not proven, and a declined call keeps its `CallInfo` as it was.
+instance that whatever arrives must be interchangeable with, and _stamps_ the
+call: it writes what it proved into the fields of the call's `CallInfo` that
+`Compiler.IR.Mono` describes. Code generation trusts a stamp without a check
+when the program runs, so a wrong one calls the wrong code. The pass therefore
+declines where its rules do not prove that the instances are interchangeable.
 
-The pass works in two halves.
 
-The first builds an index of instances by member. A closure counts against the
-member in its `lssMember`, or else its source lambda's id. A closure with
-neither, whose own type names a single member, has an _adopted_ identity: it
-claims the member without being a copy of the member's code, so it _blocks_
-the member, and so does being listed in the graph's `lssBlockedMembers`. A
-blocked member's sites are never stamped or rewritten. A member's instances are
-divided into _layout groups_, whose instances have the same parameter and
-return types apart from arrow annotations (`Mono.eqLayout`). The first instance
-of a group in node order is its _representative_, the one a stamp names. A
-group is stamped only while every instance in it has the representative's
-capture types, apart from arrow annotations, there is no `Char` capture, and
-every instance with another lambda id has the representative's
-_fingerprint_. The fingerprint (`instanceFingerprint`) is a rendering of a
-closure, as text with its types held apart, in which the details that differ
-between copies of the same code are left out or renumbered.
+# The index
 
-The second half walks the graph and decides each call. Only nodes that contain
-a singleton site are walked; the others are kept as they are. At a singleton
-site whose member has instances, the argument count is compared with the
-callee type. A call that supplies exactly the parameters of a group is stamped
-with its representative, directly or after flattening a curried callee type. A
-call that supplies more is stamped for the first stage alone when only that
-matches, and a callee that is an instance partially applied to some arguments
-is stamped as such. At a singleton site whose member has no instance, the
-member's origin in the graph's `lssMemberOrigins` can still name a target. A
-call through a local variable to a global function or a constructor, supplying
-all of its arguments, is rewritten to call the one specialization of that
-global whose type matches, and a call through a partial application of a global
-is stamped with that global's specialization. The match must be unique: two
-specializations of one global with the same layout can compute different
-functions. Sites whose annotation is any other `LSet`, an `LTop`, an `LVar` or
-an `LPartial` are never stamped.
+The first part of the module files the instances by member. A closure counts
+against the member in its `lssMember`, or else its source lambda's id. A
+closure with neither, whose own type names a single member, has an _adopted_
+identity: nothing says that it is a copy of the member's code, so it _blocks_
+the member. The graph can also list a member as blocked. The index keeps no
+instances of a blocked member, so its sites cannot be given one.
 
-Most of the rest of the module is the census: the counts in `AbiCloningStats`,
-and, when the pass runs with `census` on, tallies keyed by text that attribute
-each outcome to the specialization containing the site. The census changes no
-decision.
+A member's instances are divided into _layout groups_, whose instances have the
+same parameter and return types apart from arrow annotations (`Mono.eqLayout`).
+A stamp made from the index names a group's _representative_, the instance with
+the least `owner` (see `Instance`). A group
+is good for a stamp only while its instances agree with the representative on
+their capture types, apart from arrow annotations, and on their _fingerprint_,
+a rendering of the closure that leaves out or renumbers details in which copies
+of the same code differ (`instanceFingerprint`). For a call, unlike a callback,
+the representative must also have no `Char` capture.
+
+
+# The decisions
+
+The part after it walks the graph. At a singleton site whose member is in the
+index, the argument count is compared with the callee's type. A call that
+supplies exactly the parameters of a group can be stamped with its representative,
+directly or after flattening a curried callee type. A call that supplies more
+can be stamped for its first stage alone, and a callee that is an instance
+partially applied can be stamped as such.
+
+A member that is not in the index can have an origin in the graph's
+`lssMemberOrigins`, which says what it stands for, and _post-settle_ resolution
+works from that. A call through a local variable to a global function, a
+constructor, a record accessor or a kernel function can be rewritten to call a
+specialization directly. For a kernel function that is a _forwarder_, a
+specialization that only passes its own parameters on to the kernel. A call
+through a partial application of a global can be stamped with the global's
+specialization. Except for a kernel, one specialization must be singled out by
+its type, since two specializations of one global with the same layout can
+compute different functions.
+
+
+# Callbacks
+
+Code generation can replace a call of some kernel functions, and the body of
+some elm/core `List` functions, by a _template_: code that calls the function
+argument directly. Where the pass can prove which code that is, it names it, with a
+`Mono.CallbackStamp` in the kernel call's `CallInfo`, or in the graph's
+`listCallbacks` for a `List` function.
+
+
+# The census
+
+A good part of the module counts what the pass decided, in `AbiCloningStats`.
+The counts change no decision.
 
 
 # API
@@ -94,11 +109,11 @@ import System.Crash exposing (crash)
 -- ============================================================================
 
 
-{-| The counts the pass reports about the calls it saw and what it did with each.
+{-| The counts the pass reports about the calls it saw and what it did with them.
 
-Only calls in nodes that contain at least one singleton site are seen, and none
-at all when the graph has no closure, no member listed as blocked and no member
-origin, in which case every count is zero.
+A definition with no singleton site and no call that is given a function with a
+one-member set is not looked at, so its calls are not counted. Every count is
+zero when `abiCloningPass` returns the graph unchanged for want of members.
 
 Stamps: `dispatchUpgraded` counts sites stamped with an instance whose
 parameters the call supplies exactly, either as the callee type's first stage
@@ -106,53 +121,55 @@ or after flattening a curried callee type (the latter also counted in
 `instQual.flatStamped`). `stampedStaged` counts sites supplying more arguments
 than the first stage, stamped for that stage. `stampedPapPrefix` counts sites
 whose callee is an instance partially applied, and `stampedPapGlobal` sites
-whose callee is a global function partially applied.
+whose callee is a global partially applied.
 
 Declines at a member in the index (one with instances, or one that is blocked):
-`declinedBlocked` for a blocked member. `declinedShape` for a site no layout
-group fits, or whose fitting group has a `Char` capture or `Char` prefix, split
-into `declinedShapeArity` (itself split into `Under` and `Over` by how
-the argument count compares with the callee type's first stage),
-`declinedShapeBucketMiss`, `declinedShapeLayout` and `declinedShapeChar`, so
-that the parts add up to the whole.
-`declinedAbiMismatch` counts sites whose group's capture types disagree, and
-`declinedBodyMismatch` sites whose group's fingerprints disagree.
+`declinedBlocked` for a blocked member. `declinedShape` for a site that supplies
+too few arguments, that no layout group fits, or that a `Char` capture or a
+`Char` held by a partial application rules out. It is split into `declinedShapeArity` (itself
+split into `Under` and `Over` by how the argument count compares with the callee
+type's first stage), `declinedShapeBucketMiss`, `declinedShapeLayout` and
+`declinedShapeChar`, which add up to the whole. `declinedAbiMismatch` counts
+sites whose group's capture types disagree, and `declinedBodyMismatch` sites
+whose group's fingerprints disagree.
 
-Sites whose member is not in the index (it has no instance and is not blocked):
-`devirtPost.fn` and `devirtPost.ctor` count calls rewritten to call a function
-or constructor specialization directly. `declinedNoInstance` counts the others
-that were not stamped, among them `devirtPost.noSpec`, where no specialization
-matched, and `devirtPost.ambiguous`, where no single one did.
-`devirtPost.partialDeclined` counts `LPartial` sites, which are never stamped.
+Sites whose member is not in the index: `devirtPost.fn` and `devirtPost.ctor`
+count calls rewritten to call a specialization directly, `ctor` those of a
+constructor. `declinedNoInstance` counts the others that were not stamped.
+Among them, `devirtPost.noSpec` and `devirtPost.ambiguous` count the `PsNoSpec`
+and `PsAmbiguous` verdicts of `postSettleTarget`, and `siteDeclines` its
+`PsNotCandidate` ones, by reason (`reasonKey`).
 
-`multiInstanceGroups` counts layout groups holding two or more distinct lambda
-ids. `blockedMembers` lists the blocked members in ascending order, each with
-the adopted closure that blocked it, or `Nothing` when the graph listed it as
+`devirtPost.partialDeclined` counts calls whose callee type has an `LPartial` as
+its head annotation.
+
+`multiInstanceGroups` counts layout groups with more than one instance.
+`blockedMembers` lists the blocked members in ascending order, each with an
+adopted closure that blocked it, or `Nothing` when the graph listed it as
 blocked.
 
-Collected only when the pass runs with `report`: `declineByMember` counts the declines at each member
-in the index (one with instances, or one that is blocked), and `memberReps`
-gives the group representatives of the members appearing there or in a set of
-several members. `multiSetSiteHist` counts sites by the size of a set that is
+Collected only when the pass runs with `report`: `declineByMember` counts the
+declines at each member in the index, and `memberReps` gives the group
+representatives of the members in the index that appear there or in
+`multiSetMembers`. `multiSetSiteHist` counts sites by the size of a set that is
 not a singleton, and `multiSetMembers` counts each member's appearances in such
 sets. `topSiteShapes` and `varSiteShapes` count `LTop` and `LVar` sites by the
 form of the callee expression.
 
 `instQual` holds tallies keyed by text, filled only when the pass runs with
 `census`: `byHost` counts outcomes by the global containing the site, `shape`
-the over-applying declines, `niGuard` the reasons sites without an instance were
-turned away, `absentL` rows per site and per member, and `multiSites` the
-make-up of sets of other than one member. `flatStamped` is counted whether or
-not `census` is on.
+the declines, at a member in the index, of calls that supply more than the first
+stage, `niGuard` the
+reasons for `siteDeclines` by global, `absentL` rows about single sites and
+members, and `multiSites` the make-up of sets of other than one member. Its
+`flatStamped` is counted whether or not `census` is on.
 
-Callback arguments of the JsArray template kernels (`stampCallbackArg`):
-`callbackStamped` counts those stamped with a lambda instance, `callbackSpec`
-those stamped with a global's specialization, and `callbackDeclined` the rest.
-
-`templateCallbacks` counts every template callback, call-site and List spec-body
-alike, by `<template>|<outcome>` (`callbackOutcome`), and `siteDeclines` the
-singleton call sites `postSettleTarget` turned away, by reason (`reasonKey`).
-Both are counted whether or not `census` is on (plans/eco-span-06 phase 0).
+Callback arguments of template kernel calls (`stampCallbackArg`):
+`callbackStamped` counts those stamped with a closure instance, `callbackSpec`
+those stamped with a global's specialization, partially applied or not, and
+`callbackDeclined` the rest. `templateCallbacks` counts the same callbacks, and
+those of the `List` functions of `listCallbackStamps`, by
+`<template>|<outcome>` (`callbackOutcome`).
 
 -}
 type alias AbiCloningStats =
@@ -242,7 +259,7 @@ buckets.
 -}
 type alias MemberInfo =
     { blocked : Bool
-    , blockedBy : Maybe Mono.LambdaId -- the adopted closure that blocked it; Nothing when the graph lists it
+    , blockedBy : Maybe Mono.LambdaId -- an adopted closure; Nothing when the graph lists the member
     , buckets : Dict String (List LayoutGroup)
     }
 
@@ -250,14 +267,13 @@ type alias MemberInfo =
 {-| The instances of one member that share a parameter and return layout, with what
 is known about whether a stamp naming `rep` is right for all of them.
 
-`rep` is the instance with the least `owner` and is the one a stamp names
-(plans/incremental-front-end-03-order-free-output.md B3).
+`rep` is the instance with the least `owner` (`compareInstances`) and is the one
+a stamp names. `paramCount` is the number of its parameters.
 `unanimous` is whether every instance's capture types equal `rep`'s apart from
 arrow annotations, and `charFree` whether `rep` has no `Char` capture.
-`fpUnanimous` is whether every instance with a lambda id other than `rep`'s has
-`rep`'s fingerprint; it is kept up to date only while it and `unanimous` are
-both `True`, and once either is `False` the group is never stamped.
-`paramCount` is the number of `rep`'s parameters.
+`fpUnanimous` is whether every instance has `rep`'s fingerprint; it is kept up
+to date only while it and `unanimous` are both `True`, and once either is
+`False` the group is not used for a stamp.
 
 -}
 type alias LayoutGroup =
@@ -273,16 +289,16 @@ type alias LayoutGroup =
 
 
 {-| One closure as the index records it: its lambda id, its capture, parameter and
-return types, its header and body for the fingerprint, and `topLevelSpec`.
+return types, its header and body for the fingerprint, and where it is.
 
 `topLevelSpec` is the SpecId whose function this closure is emitted as, set
 when the closure is the capture-free top-level expression of a definition or
 port node, and `Nothing` otherwise (see `fastEvaluatorSpec` on `Mono.CallInfo`).
 
-`owner` is the spec symbol of the node that holds the closure
-(`StableNames.symbolOf`) and the closure's ordinal among that node's closures in
-the order `collectNode` walks them. The least `owner` of a layout group is its
-representative; neither part depends on SpecId or lambda numbering.
+`owner` is the symbol of the specialization that holds the closure
+(`ownerSymbol`) and the closure's ordinal among that node's closures in the
+order `collectNode` walks them. With `names.stable` off, a symbol ends in the
+SpecId, and the choice of a representative can then depend on SpecIds.
 
 -}
 type alias Instance =
@@ -316,15 +332,15 @@ siteFingerprint params ret =
         ++ Mono.shallowLayoutKey fingerprintDepth ret
 
 
-{-| Builds the instance index of a graph, by member id. Nodes are walked in SpecId
-order; each layout group's representative is its instance with the least
-`Instance.owner`, so the walk's order does not decide it
-(plans/incremental-front-end-03-order-free-output.md B3). Members the graph
-lists as blocked are not added here.
+{-| Builds the instance index of a graph, by member id. The graph's own list of
+blocked members is not read here.
+
+`reverseWalk` walks the nodes from the last to the first. It is a probe: the
+representatives should come out the same either way.
+
 -}
 collectInstances : Bool -> Mono.MonoGraph -> Dict Int MemberInfo
 collectInstances reverseWalk (Mono.MonoGraph record) =
-    -- `reverseWalk` is a probe (test.permutePicks bit 4): the index must not depend on the walk order.
     Tuple.second
         ((if reverseWalk then
             Array.foldr
@@ -348,9 +364,8 @@ collectInstances reverseWalk (Mono.MonoGraph record) =
         |> Dict.map (\_ mi -> { mi | buckets = Dict.map (\_ gs -> sortGroups gs) mi.buckets })
 
 
-{-| The groups of a bucket in the order of their representatives
-(`compareInstances`), not of creation: `papScan` takes the first group that
-matches.
+{-| Sorts the groups of a bucket by their representatives (`compareInstances`). The
+order matters because `papScan` takes the first group that matches.
 -}
 sortGroups : List LayoutGroup -> List LayoutGroup
 sortGroups groups =
@@ -362,13 +377,13 @@ sortGroups groups =
             groups
 
 
-{-| The order in which a representative is elected: by `owner`, and between equal
-owners by the layouts of the parameter, return and capture types.
+{-| Compares two instances by `owner`, and where those are equal by the layouts of
+their return, parameter and capture types. The least instance of a layout group
+is its representative.
 
-Owners are equal only when two specs have one symbol, which `names.stable`
-makes a hard failure (NAME\_001), or when the registry does not know the specs,
-as in graphs built by hand. Instances still equal after the layouts are of one
-group and interchangeable for a stamp up to the checks `LayoutGroup` keeps.
+Owners can be equal where `ownerSymbol` gives `""`, as it does for each
+specialization the registry does not know.
+
 -}
 compareInstances : Instance -> Instance -> Order
 compareInstances a b =
@@ -394,11 +409,9 @@ layoutString t =
     Mono.toComparableMonoType (Hash.value (Mono.layoutKeyOf t))
 
 
-{-| The spec symbol of `specId` (`StableNames.symbolOf`), the first part of an
-instance's `owner`. A SpecId the registry knows nothing of gives `""`, never its
-number, so that no choice follows SpecIds: `assembleRawGraph` registers every
-node, so this happens only in graphs built by hand in tests, and there
-`compareInstances` decides by layout.
+{-| Returns the symbol of `specId` (`StableNames.symbolOf`), the first part of an
+instance's `owner`. A SpecId the registry knows nothing of gives `""`, where
+`symbolOf` would crash.
 -}
 ownerSymbol : Mono.SpecializationRegistry -> Mono.SpecId -> String
 ownerSymbol registry specId =
@@ -514,7 +527,7 @@ nodeExprs node =
             []
 
 
-{-| Adds every closure in `expr`, at any depth, to the index as a nested closure.
+{-| Runs `collectClosure` on the closures in `expr`, at any depth, as nested ones.
 -}
 collectGo : Mono.MonoExpr -> Collect -> Collect
 collectGo expr acc =
@@ -574,13 +587,13 @@ collectGo expr acc =
             acc
 
 
-{-| Adds one closure, of type `tipe`, and every closure in its captures and
-body, to the index.
+{-| Adds one closure, of type `tipe`, to the index when it has a member
+(`instanceMember`), and does the same for the closures in its captures and body.
 
 `topLevelSpec` is recorded on the instance only when the closure has no
 captures. A closure with an adopted identity replaces its member's entry with a
-blocked one and no groups, and a closure of a member that is already blocked is
-ignored.
+blocked one and no groups. A copy of a member that is already blocked is not
+filed.
 
 -}
 collectClosure : Maybe Mono.SpecId -> Mono.ClosureInfo -> Mono.MonoExpr -> Mono.MonoType -> Collect -> Collect
@@ -695,12 +708,11 @@ layout, or puts it in a new group of its own, last, as representative.
 Joining a group marks it `multi` and, while `unanimous` and `fpUnanimous` both
 hold, compares the instance's fingerprint with the representative's, computing
 the representative's and keeping it in `repFp` the first time it is needed.
-Lambda ids are unique in the graph, so a joining instance is never the
-representative itself. A joining instance that is lesser (`compareInstances`) becomes the
-representative. The flags stay right: layout and capture-layout equality and
-equal fingerprints are equivalences, so "every instance agrees with `rep`"
-holds for the new `rep` when it held for the old; `charFree` is the new
-`rep`'s; and while `fpUnanimous` holds the new `rep`'s fingerprint is `repFp`.
+
+A joining instance that is less than the representative (`compareInstances`)
+takes its place. The flags that say every instance agrees with the
+representative still hold then, because equal layouts and equal fingerprints
+are equivalences, and the new representative's fingerprint is `repFp`.
 
 -}
 joinGroup : Instance -> List LayoutGroup -> List LayoutGroup
@@ -803,14 +815,13 @@ eqLayoutLists xs ys =
 
 
 {-| Returns the member id a closure counts against, and whether that identity is
-adopted.
+adopted, or `Nothing` for a closure that has no member and is not indexed.
 
 The closure's `lssMember` is used when it has one, and its source lambda's id
 otherwise. A closure with neither takes the member that the head annotation of
 its own type names, when that annotation is an `LSet` of one member, and that
-identity is adopted: the closure claims the member through its type without
-being a copy of the member's code. Any other closure with neither id is not
-indexed.
+identity is adopted: only the closure's type links it to the member, so it need
+not be a copy of the member's code.
 
 -}
 instanceMember : Mono.ClosureInfo -> Mono.MonoType -> Maybe ( Int, Bool )
@@ -837,16 +848,13 @@ instanceMember closureInfo tipe =
 {-| The state threaded through the walk: the closure kind numbers given out so
 far, the statistics, and the tables the post-settle path and the census read.
 
-`kindIds` gives each stamped member a `ClosureKindId` number. It is the graph's
-`lssMemberHashes`, so with `names.stable` on a member's number is the stable
-hash of its key, or for an un-interned source lambda of its holder token
-(`MemberNames.nameSpecs`; NAME\_001, CGEN\_CLOSURE\_006), whatever order
-the nodes and members are in. `kindOwners` maps each number handed out to its
-member, so that two members with one number crash instead of sharing a kind
-(`kindIdFor`). Only when `lssMemberHashes` is empty (`names.stable` off, and
-hand-built test graphs; the substitution engine never puts a member in a set,
-so nothing of its is stamped) does a member get `nextKind`, the next number in
-the order members are first stamped.
+`kindIds` gives a member its `ClosureKindId` number. It starts as the graph's
+`lssMemberHashes`, whose numbers do not depend on the order of the nodes or
+members, and `stableKinds` says that this table was not empty. When it is
+empty, a member gets `nextKind`, the next unused number, when it is first
+stamped. `kindOwners` maps a number to the member it was given to, so that two
+members with one number crash instead of sharing a kind (`kindIdFor`).
+
 `hostGlobal` and `hostSpecId` name the node being walked, for the census.
 
 -}
@@ -867,20 +875,24 @@ type alias StampCtx =
     , census : Bool
     , report : Bool -- fill the six report tallies of `AbiCloningStats`
     , forwarders : Dict ( Name, Name, Name ) (List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType )) -- see kernelForwarders
-    , charOk : Bool -- a template callee may bind a Char (plans/eco-span-06 D1.5); False at ordinary sites
+    , charOk : Bool -- a partial application may hold a Char: True for template callbacks
     }
 
 
-{-| Stamps every call through a closure value whose target it can prove, as the
-module docstring describes, and returns the new graph with the statistics.
-`census` turns on the tallies in `AbiCloningStats.instQual`, and `report` the
-per-member and per-shape tallies the LSS report prints (`declineByMember`
-through `varSiteShapes`); neither changes a stamping decision.
+{-| Stamps the calls through a function value whose target it can prove, as the
+module docstring describes, names the callbacks it can prove, and returns the
+new graph with the statistics. The new graph's `listCallbacks` is what
+`listCallbackStamps` finds.
 
-The graph is returned unchanged, with every count zero, when it has no closure,
-no member listed in `lssBlockedMembers` and no entry in `lssMemberOrigins`.
-Otherwise every node is walked, and a node with no singleton site is returned
-as it was.
+The first argument, `reverseWalk`, is a probe for dependence on the order of the
+nodes: it makes `collectInstances` and `kernelForwarders` walk them backwards.
+`census` turns on the tallies in `AbiCloningStats.instQual`, and `report` the
+per-member and per-shape tallies (`declineByMember` through `varSiteShapes`);
+neither changes a stamping decision.
+
+The graph is returned unchanged, its `listCallbacks` included, with every count
+zero, when no closure has a member (`instanceMember`) and both
+`lssBlockedMembers` and `lssMemberOrigins` are empty.
 
 -}
 abiCloningPass : Bool -> Bool -> Bool -> Mono.MonoGraph -> ( Mono.MonoGraph, AbiCloningStats )
@@ -974,9 +986,7 @@ abiCloningPass reverseWalk census report ((Mono.MonoGraph record) as graph) =
                                 ( ( Array.push Nothing accNodes, specId + 1 ), accCtx )
                     )
                     ( ( Array.empty, 0 )
-                    , { -- With names.stable on, a member's kind is the stable hash
-                        -- of its key (NAME_001); lssMemberHashes is empty off.
-                        kindIds = record.lssMemberHashes
+                    , { kindIds = record.lssMemberHashes
                       , kindOwners = Dict.empty
                       , stableKinds = not (Dict.isEmpty record.lssMemberHashes)
                       , nextKind = 0
@@ -1014,14 +1024,19 @@ abiCloningPass reverseWalk census report ((Mono.MonoGraph record) as graph) =
         )
 
 
-{-| The `callbackStamp` of the function parameter of each specialization of an elm/core `List` function
-that code generation compiles to a template op with a callback (plans/eco-span-05-list.md), when its
-type's lambda set proves the callback, keyed by SpecId: what `callbackStampFor` gives for the parameter,
-applied to as many arguments as the template applies it to. Lambda-set specialization often makes the
-call in the body direct and the inliner then pastes the callee in, which leaves no call for
-`Compiler.MonoOpt.ListTemplate` to read the callee from, so the parameter's type is read instead.
-A kernel member (`(+)`, `(::)`) resolves through `postSettleKernel` like any other site. Also returns the
-census tally of every such parameter by `List.<function>|<outcome>` (`callbackOutcome`).
+{-| Returns the `CallbackStamp` of the function parameter of each specialization of
+elm/core's `List.map`, `indexedMap`, `filter`, `filterMap`, `foldl`, `foldr`,
+`any` and `all`, keyed by SpecId, where the parameter's type proves one: what
+`callbackStampFor` gives for the parameter, applied to as many arguments as the
+function passes it.
+
+The parameter's type is read, and not a call in the body, because inlining can
+replace that call by the callee's body, which leaves no call to read the callee
+from.
+
+Also returns a tally of those parameters by `List.<function>|<outcome>`
+(`callbackOutcome`).
+
 -}
 listCallbackStamps : Dict Int MemberInfo -> StampCtx -> Mono.MonoGraph -> ( Dict Int Mono.CallbackStamp, Dict String Int )
 listCallbackStamps index ctx ((Mono.MonoGraph record) as graph) =
@@ -1131,11 +1146,14 @@ listCallbackStamps index ctx ((Mono.MonoGraph record) as graph) =
         (ListCombinators.recognize graph)
 
 
-{-| The specializations whose node is a closure that only calls a kernel function on its own parameters
-(what global optimization makes of a definition that is a kernel function), with their parameter and
-return types, keyed by the kernel's prefix, home and name. Each list is in ascending order of spec
-symbol (`ownerSymbol`), so the first match is the least symbol, whatever the SpecIds
-(plans/incremental-front-end-03-order-free-output.md B4).
+{-| Returns the specializations whose node is a closure, without captures, that only
+calls a kernel function on its own parameters, in order. Each comes with its
+parameter and return types, and they are keyed by the kernel's prefix, home and
+name.
+
+Each list is in ascending order of spec symbol (`ownerSymbol`), and then of
+layout. `reverseWalk` walks the nodes backwards, as in `collectInstances`.
+
 -}
 kernelForwarders : Bool -> Mono.SpecializationRegistry -> Array.Array (Maybe Mono.MonoNode) -> Dict ( Name, Name, Name ) (List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType ))
 kernelForwarders reverseWalk registry nodes =
@@ -1190,8 +1208,7 @@ hostGlobalAt reverseMapping specId =
             "?"
 
 
-{-| Counts the layout groups in the index that hold two or more distinct lambda
-ids.
+{-| Counts the layout groups in the index that hold more than one instance.
 -}
 countMultiInstanceGroups : Dict Int MemberInfo -> Int
 countMultiInstanceGroups index =
@@ -1256,7 +1273,7 @@ stampNode index ctx node =
 
 
 {-| Stamps the calls in one expression tree, or returns the tree unchanged, without
-rebuilding it, when it contains no singleton site.
+rebuilding it, when `scanExpr` finds nothing in it to stamp.
 -}
 stampExprTree : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
 stampExprTree index ctx expr =
@@ -1267,14 +1284,15 @@ stampExprTree index ctx expr =
         ( expr, ctx )
 
 
-{-| Returns whether `expr` contains a call whose callee type has an `LSet` of
-exactly one member as its head annotation. `index` is not read.
+{-| Returns whether `expr` contains a call whose callee, or one of whose arguments,
+has a type with an `LSet` of exactly one member as its head annotation. `index`
+is not read.
 -}
 scanExpr : Dict Int MemberInfo -> Mono.MonoExpr -> Bool
 scanExpr index expr =
     case expr of
         Mono.MonoCall _ func args _ _ ->
-            -- A singleton argument may be a template kernel's callback (`stampCallbackArg`).
+            -- An argument may be a template kernel's callback (`stampCallbackArg`).
             isSingletonHead func || List.any isSingletonHead args || scanExpr index func || List.any (scanExpr index) args
 
         Mono.MonoClosure info body _ ->
@@ -1342,7 +1360,7 @@ isSingletonHead func =
             False
 
 
-{-| Returns whether a let definition's expression contains a singleton site.
+{-| Returns whether `scanExpr` holds for a let definition's expression.
 -}
 scanDef : Dict Int MemberInfo -> Mono.MonoDef -> Bool
 scanDef index def =
@@ -1354,7 +1372,7 @@ scanDef index def =
             scanExpr index e
 
 
-{-| Returns whether a decision tree's inline leaves contain a singleton site.
+{-| Returns whether `scanExpr` holds for one of a decision tree's inline leaves.
 -}
 scanDecider : Dict Int MemberInfo -> Mono.Decider Mono.MonoChoice -> Bool
 scanDecider index decider =
@@ -1369,8 +1387,8 @@ scanDecider index decider =
             List.any (\( _, d ) -> scanDecider index d) (NE.toList edges) || scanDecider index fallback
 
 
-{-| Returns whether a decision-tree leaf's inline expression contains a singleton
-site; a jump does not.
+{-| Returns whether `scanExpr` holds for a decision-tree leaf's inline expression. It
+is `False` for a jump.
 -}
 scanChoice : Dict Int MemberInfo -> Mono.MonoChoice -> Bool
 scanChoice index choice =
@@ -1382,8 +1400,8 @@ scanChoice index choice =
             False
 
 
-{-| Stamps every call in `expr`, stamping a call's callee and arguments before the
-call itself and threading the context left to right.
+{-| Decides every call in `expr`, a call's callee and arguments before the call
+itself, threading the context left to right.
 -}
 goExpr : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
 goExpr index ctx expr =
@@ -1699,19 +1717,18 @@ goChoice index ctx choice =
             ( choice, ctx )
 
 
-{-| Decides one call whose callee and arguments are already stamped, returning the
+{-| Decides one call whose callee and arguments are already done, returning the
 call, stamped, rewritten or unchanged, and the updated context.
 
 The head annotation of the callee's type picks the path. For an `LSet` of one
 member that is in the index, `resolveRepresentative` decides, and a stamp names
-the chosen instance; a declined call keeps its `CallInfo` and the decline is
-counted against its reason and its member. For an `LSet` of one member that is
-not in the index, `postSettleTarget` decides: `PsStamp` replaces the callee by
-a `MonoVarGlobal` of the chosen specialization, keeping the arguments and the
-`CallInfo`; `PsStampPap` stamps the call with the global's specialization; and
-every other outcome leaves the call as it was and counts it in
-`declinedNoInstance`. Any other annotation leaves the call as it was and is
-only counted.
+the chosen instance; a declined call keeps its `CallInfo` and is counted. For an
+`LSet` of one member that is not in the index, `postSettleTarget` decides:
+`PsStamp` replaces the callee by a `MonoVarGlobal` of the chosen specialization,
+keeping the arguments and the `CallInfo`; `PsStampPap` stamps the call with the
+global's specialization; and any other outcome leaves the call as it was and
+counts it in `declinedNoInstance`. Any other annotation leaves the call as it
+was.
 
 -}
 stampCall : Dict Int MemberInfo -> StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> ( Mono.MonoExpr, StampCtx )
@@ -1724,14 +1741,17 @@ stampCall index ctx region func args resultType callInfo =
             stampUnresolvedCall index ctx region func args resultType callInfo (Mono.headAnno calleeType)
 
 
-{-| For a call of one of the kernels that call back into Elm and have a
-callback op, the position of the callback among the arguments, the number of
-arguments the kernel applies it to, and the kernel's own argument count.
-JsArray: `map` (callback first, 1 of 2), `indexedMap` (first, 2 of 3),
-`initialize` (last, 1 of 3), `foldl` and `foldr` (first, 2 of 3), reached
-directly or, as in `Array.elm`, through an `Elm.JsArray` alias. String
-(plans/eco-span-04): `foldl` and `foldr` (first, 2 of 3), `any`, `all`, `map`
-and `filter` (first, 1 of 2). elm/parser: `isSubChar` (first, 1 of 3).
+{-| Returns the shape of a call of `func` when `func` is a template kernel, a kernel
+function whose call code generation can replace by code that calls the function
+argument directly. The shape is the position of that argument, the number of
+arguments the kernel applies it to, and the number of arguments the kernel
+itself takes.
+
+The template kernels are those `jsArrayTemplate`, `stringTemplate` and
+`listTemplate` name, and elm/parser's `isSubChar`. A `JsArray` one is also
+recognized through a global of the module `Elm.JsArray`, and a `List` one
+through a global of elm/core's `List`.
+
 -}
 templateKernel : StampCtx -> Mono.MonoExpr -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
 templateKernel ctx func =
@@ -1776,8 +1796,8 @@ templateKernel ctx func =
             Nothing
 
 
-{-| The callback position and arities of the List kernels that are template ops (plans/eco-span-05-list.md):
-`map2` to `map5`, and `sortWith` (plans/eco-span-06 D3).
+{-| Returns the shape (`templateKernel`) of a call of a `List` template kernel, by
+the kernel's name.
 -}
 listTemplate : String -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
 listTemplate name =
@@ -1801,8 +1821,8 @@ listTemplate name =
             Nothing
 
 
-{-| The callback position and arities of the String kernels that are callback
-ops (plans/eco-span-04-string.md P4).
+{-| Returns the shape (`templateKernel`) of a call of a `String` template kernel, by
+the kernel's name.
 -}
 stringTemplate : String -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
 stringTemplate name =
@@ -1829,8 +1849,8 @@ stringTemplate name =
             Nothing
 
 
-{-| The callback position and arities of the JsArray kernels that are callback
-ops (plans/eco-span-03 D3).
+{-| Returns the shape (`templateKernel`) of a call of a `JsArray` template kernel, by
+the kernel's name.
 -}
 jsArrayTemplate : String -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
 jsArrayTemplate name =
@@ -1854,16 +1874,10 @@ jsArrayTemplate name =
             Nothing
 
 
-{-| Sets `callbackStamp` on `expr` when it is a saturated call of a JsArray
-template kernel (`templateKernel`) whose callback argument can only be one
-piece of code (plans/eco-span-03 D3). The callback's type must have a singleton
-outermost set `{m}`. With instances of `m`, the stamp is the instance
-`resolveRepresentative` picks for a call of the kernel's application arity,
-under the same decline rules as a call site (blocked member, `Char` capture,
-capture or fingerprint disagreement); only a `Stamp` or `StampFlat` is used,
-since the template calls the instance with all of its parameters. Without instances, a global
-function or constructor that `postSettleTarget` resolves to one specialization
-is used. Anything else leaves `expr` as it was.
+{-| Sets `callbackStamp` on `expr` when it is a call of a template kernel
+(`templateKernel`) with all of the kernel's arguments, to what
+`callbackStampFor` proves about the callback argument, and counts the outcome.
+Any other expression is returned as it was.
 -}
 stampCallbackArg : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
 stampCallbackArg index ctx expr =
@@ -1915,8 +1929,10 @@ stampCallbackArg index ctx expr =
             ( expr, ctx )
 
 
-{-| The `callbackStamp` for `callback`, applied to `appArity` arguments by a
-template kernel, as `stampCallbackArg` describes, or `Nothing`.
+{-| Returns the stamp for `callback`, a function that is applied to `appArity`
+arguments, or `Nothing` when its code is not proven. The expression itself is
+tried first (`directCallbackStamp`), and where that gives nothing, the lambda set
+of its type (`callbackStampByType`).
 -}
 callbackStampFor : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> Maybe Mono.CallbackStamp
 callbackStampFor index ctx callback appArity =
@@ -1928,12 +1944,15 @@ callbackStampFor index ctx callback appArity =
             callbackStampByType index ctx callback appArity
 
 
-{-| The stamp of a callback written as a global, a kernel or a partial
-application of one rather than passed through a variable (`String.foldr (::)` in
-`String.toList`, `List.map2 (+)`, `List.map2 (add3 1)`): the global's
-specialization when it takes exactly `appArity` parameters, the kernel's
-forwarder (`kernelForwarders`) at the reference's type flattened to `appArity`
-parameters (plans/eco-span-06 D1.1), or a `CallbackPap` of either (D1.4).
+{-| Returns the stamp of a callback written as a global, a kernel or a partial
+application of one, as in `String.foldr (::)`, `List.map2 (+)` or
+`List.map2 (add3 1)`, and `Nothing` for any other expression.
+
+A global gives its specialization, when that takes exactly `appArity`
+parameters. A kernel gives its forwarder at the reference's type flattened to
+`appArity` parameters (`forwarderAt`). A partial application of either gives a
+`CallbackPap` (`papStamp`).
+
 -}
 directCallbackStamp : StampCtx -> Mono.MonoExpr -> Int -> Maybe Mono.CallbackStamp
 directCallbackStamp ctx callback appArity =
@@ -1969,8 +1988,9 @@ directCallbackStamp ctx callback appArity =
             Nothing
 
 
-{-| The forwarder (`kernelForwarders`) of kernel `key` at the kernel type `t`
-flattened to `arity` parameters, the least spec symbol when several match.
+{-| Returns the forwarder (`kernelForwarders`) of kernel `key` at the kernel type `t`
+flattened to `arity` parameters, the one with the least spec symbol when several
+match.
 -}
 forwarderAt : StampCtx -> ( Name, Name, Name ) -> Int -> Mono.MonoType -> Maybe Mono.SpecId
 forwarderAt ctx key arity t =
@@ -1986,8 +2006,16 @@ forwarderAt ctx key arity t =
             Nothing
 
 
-{-| `callbackStampFor` for a callback passed through a variable: from the lambda
-set of its type, as `stampCall` decides an ordinary call.
+{-| Returns the stamp of a callback from the lambda set of its type, or `Nothing`
+when that is not an `LSet` of one member or the member's code is not proven.
+
+It decides as `stampCall` does for a call with `appArity` arguments, with two
+differences. The rules against `Char` captures and `Char` arguments of a partial
+application do not apply. And a template calls the callback's code with all of
+its parameters, so an instance that is partially applied, or that takes only
+the first stage of the arguments, gives `Nothing`, as does a specialization that
+takes another number of parameters.
+
 -}
 callbackStampByType : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> Maybe Mono.CallbackStamp
 callbackStampByType index ctx callback appArity =
@@ -2012,9 +2040,8 @@ callbackStampByType index ctx callback appArity =
                 Nothing ->
                     case postSettleTarget m callback (List.length fargs) appArity { ctx | charOk = True } of
                         PsStamp specId _ ->
-                            -- The template calls it with `appArity` arguments, so its node must take
-                            -- exactly those: a global defined by an `if` on two lambdas moves into a
-                            -- CAF, and its specialization takes one argument and applies the closure.
+                            -- The type can match while the node takes only the first stage's
+                            -- arguments and returns a function for the rest.
                             if specArity ctx specId == Just appArity then
                                 Just (Mono.CallbackSpec specId)
 
@@ -2031,19 +2058,17 @@ callbackStampByType index ctx callback appArity =
             Nothing
 
 
-{-| The number of parameters of specialization `specId` when its node is callable
-(`specFunctionRow`).
+{-| Returns the number of parameters of specialization `specId` when its node is
+callable (`specFunctionRow`).
 -}
 specArity : StampCtx -> Mono.SpecId -> Maybe Int
 specArity ctx specId =
     Maybe.map (Tuple.first >> List.length) (specFunctionRow specId ctx)
 
 
-{-| A `CallbackPap` of specialization `specId` with arguments of types `bound` already
-applied, when the specialization takes exactly those and the `appArity` the
-template passes (plans/eco-span-06 D1.4). The template reads the bound arguments
-from the closure's values, where a partial application of a global, which
-captures nothing of its own, holds exactly them, in order.
+{-| Returns a `CallbackPap` of specialization `specId` with arguments of types
+`bound` already supplied, when the specialization takes exactly those and the
+`appArity` the template passes.
 -}
 papStamp : StampCtx -> Mono.SpecId -> List Mono.MonoType -> Int -> Maybe Mono.CallbackStamp
 papStamp ctx specId bound appArity =
@@ -2054,22 +2079,21 @@ papStamp ctx specId bound appArity =
         Nothing
 
 
-{-| `memberInfo` with every group marked Char-free: template callees read their
-captures with `eco.project.closure`, which handles a Char, so the Char gate of
-ordinary fast calls (`emitFastClosureCall`'s capture load) does not apply to
-them (plans/eco-span-06 D1.5).
+{-| Returns `memberInfo` with every group marked as having no `Char` capture, which
+lifts that rule of `resolveRepresentative` for a template callback.
 -}
 allowCharCaptures : MemberInfo -> MemberInfo
 allowCharCaptures memberInfo =
     { memberInfo | buckets = Dict.map (\_ groups -> List.map (\g -> { g | charFree = True }) groups) memberInfo.buckets }
 
 
-{-| The census outcome of a template callback (plans/eco-span-06 phase 0): `direct`,
-`lambda`, `spec` or `pap` when `callbackStampFor` names a callee, otherwise why not. A singleton
-member with an instance gives `lambda:<decline>`; one without gives what
-`postSettleTarget` decided (`noSpec`, `ambiguous`, `spec:arity` or `pap:arity`
-for a specialization of the wrong arity, or `reasonKey` of its reason); a lambda set of
-`n` members gives `multi:<n>`, and any other annotation `open`.
+{-| Returns the census name of what happens to a template callback.
+
+`direct`, `lambda`, `spec` and `pap` mean that `callbackStampFor` names its
+code: from the callback expression itself, or from its type as a closure
+instance, a specialization or a partial application of one. The other names,
+from `callbackOutcomeByType`, say why it does not.
+
 -}
 callbackOutcome : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> String
 callbackOutcome index ctx callback appArity =
@@ -2081,6 +2105,19 @@ callbackOutcome index ctx callback appArity =
             callbackOutcomeByType index ctx callback calleeTy appArity
 
 
+{-| Returns the census name of what `callbackStampByType` does with a callback of
+type `calleeTy`: `lambda`, `spec` or `pap` for a stamp, and otherwise why there
+is none.
+
+For a member in the index that is `lambda:<decline>` with the reason
+`resolveRepresentative` gives, or `lambda:pap` or `lambda:staged` for an
+instance the callback's arguments do not exactly fill. For a member that is not,
+it is `noSpec`, `ambiguous`, `spec:arity` or `pap:arity` for a specialization
+that takes another number of parameters, or the `reasonKey` of the reason
+`postSettleTarget` gives. A lambda set of `n` members, `n` not one, gives
+`multi:<n>`, another annotation `open`, and a type that is not a function
+`notFunction`.
+-}
 callbackOutcomeByType : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Mono.MonoType -> Int -> String
 callbackOutcomeByType index ctx callback calleeTy appArity =
     case calleeTy of
@@ -2138,8 +2175,8 @@ callbackOutcomeByType index ctx callback calleeTy appArity =
             "notFunction"
 
 
-{-| A `postSettleTarget` reason without its per-site detail: `papChar` for
-`g1absentp|papChar|k=1|site=1->1`, `g3over` for `g3over|2->3|unpeelable`.
+{-| Returns the reason of a `PsNotCandidate` without its per-site detail: `papChar`
+for `g1absentp|papChar|k=1|site=1->1`, `g3over` for `g3over|2->3|unpeelable`.
 -}
 reasonKey : String -> String
 reasonKey why =
@@ -2154,8 +2191,8 @@ reasonKey why =
             why
 
 
-{-| The name of a template kernel for the census: `JsArray.map`, `String.foldl`,
-`Parser.isSubChar`, `List.map2`.
+{-| Returns the name of a template kernel for the census, such as `JsArray.map`,
+`String.foldl`, `Parser.isSubChar` or `List.map2`.
 -}
 templateLabel : StampCtx -> Mono.MonoExpr -> String
 templateLabel ctx func =
@@ -2178,9 +2215,10 @@ templateLabel ctx func =
             "?"
 
 
-{-| The two census lines of plans/eco-span-06 phase 0: `[template-callee]`, every
-template callback by template and outcome, and `[callsite-decline]`, the singleton
-call sites `postSettleTarget` turned away, by reason.
+{-| Renders two lines of counts, each sorted from the largest down.
+`[template-callee]` is `templateCallbacks`, the template callbacks by template
+and outcome, and `[callsite-decline]` is `siteDeclines`, the singleton sites
+`postSettleTarget` turned away, by reason.
 -}
 renderCallbackCensus : AbiCloningStats -> String
 renderCallbackCensus stats =
@@ -2459,9 +2497,11 @@ stampSingletonCall index ctx region func args resultType callInfo m fargs fret =
                     )
 
 
-{-| Counts a call whose callee type's head annotation `anno` is anything but a
-singleton set, as `stampCall` describes, and leaves the call as it was. A
-callee type that is not a function has the head annotation `Mono.topLegacy`.
+{-| Leaves a call as it was whose callee type's head annotation, `anno`, is anything
+but a singleton set, and counts it: under `report` for an `LSet`, an `LTop` or
+an `LVar`, and always for an `LPartial`. On census an `LSet` is also counted in
+`byHost` and `multiSites`. A callee type that is not a function has the head
+annotation `Mono.topLegacy`.
 -}
 stampUnresolvedCall : Dict Int MemberInfo -> StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> Mono.LambdaSetAnno -> ( Mono.MonoExpr, StampCtx )
 stampUnresolvedCall index ctx region func args resultType callInfo anno =
@@ -2577,12 +2617,13 @@ bumpShape calleeType fargs argCount reason ctx =
         { ctx | stats = { st | instQual = { iq | shape = bumpDictStr key iq.shape } } }
 
 
-{-| Records, on census, a site whose member is not in the index: a `T|` row
-(`noteSite`) and, when `why` is `g1absentl`, five rows in the `absentL` tally. They
-are `M|` with the member id, `S|` with the callee's form and the argument
-count, `H|` with the host, its SpecId and the callee's form, `K|` with the
-shape of the member's interned key, and `R|` with how many closures made from
-the member's source lambda carry this member, another member, or none.
+{-| Records, on census, a site that `postSettleTarget` turned away with the reason
+`why`: a `T|` row (`noteSite`) and, when `why` is `g1absentl`, a lambda member
+with no origin, five more rows in the `absentL` tally. They are `M|` with the
+member id, `S|` with the callee's form and the argument count, `H|` with the
+host, its SpecId and the callee's form, `K|` with the shape of the member's
+interned key, and `R|` with how many closures made from the member's source
+lambda carry this member, another member, or none.
 -}
 bumpAbsentL : String -> Int -> Mono.MonoExpr -> Int -> StampCtx -> StampCtx
 bumpAbsentL why m func argCount ctx0 =
@@ -2783,8 +2824,8 @@ noteSrc acc expr =
             acc
 
 
-{-| Records, on census, a site without an instance as `<host>|<why>` in the
-`niGuard` tally, where `why` is the reason `postSettleTarget` gave.
+{-| Records, on census, a site that `postSettleTarget` turned away as `<host>|<why>`
+in the `niGuard` tally, where `why` is the reason it gave.
 -}
 bumpNiGuard : String -> StampCtx -> StampCtx
 bumpNiGuard why ctx =
@@ -2967,7 +3008,7 @@ calleeShape f =
             "other"
 
 
-{-| The verdict for a singleton site whose member has instances: which instance to
+{-| The verdict for a singleton site whose member is in the index: which instance to
 stamp and how, or why not.
 
 `Stamp` is a site that supplies exactly the arguments its callee type's first
@@ -3008,9 +3049,9 @@ partial application (`resolvePapSuffix`). More look first for a group matching
 the type flattened to `argCount` parameters (`flattenedResolution`), then for
 one matching the first stage alone (`resolveStagedFirstStage`).
 
-A matching group is stamped only when its representative has no `Char` capture,
-its capture types agree and its fingerprints agree, and each failure is a
-decline of its own, checked in that order.
+A matching group is stamped only when it is marked `charFree`, its capture
+types agree and its fingerprints agree, and each failure is a decline of its
+own, checked in that order.
 
 -}
 resolveRepresentative : Mono.MonoType -> List Mono.MonoType -> Mono.MonoType -> Int -> MemberInfo -> Resolution
@@ -3034,7 +3075,7 @@ resolveRepresentative calleeType fargs fret argCount memberInfo =
     else
         -- Every group whose representative matches the site exactly is filed
         -- in the site's own bucket: `eqLayout` implies equal
-        -- `shallowLayoutKey`s (tests/Compiler/IR/MonoTest.elm), so equal
+        -- `shallowLayoutKey`s, so equal
         -- `siteFingerprint`s. Scanning every bucket in key order therefore finds
         -- the same first match as scanning the site's bucket, without building
         -- the site's key; it is built only on a miss, to count it.
@@ -3260,13 +3301,16 @@ papScan fargs fret argCount groups noMatch =
                 papScan fargs fret argCount rest noMatch
 
 
-{-| Returns the `ClosureKindId` number of member `m`: its stable hash from
-`kindIds` (the graph's `lssMemberHashes`). Crashes when another member already
-got that number (a hash clash: no probing, which would make the number depend
-on the order members are stamped in), and when the table is not empty but has
-no entry for `m` (every member of a set is interned or a source lambda with a
-holder, so this is a bug). With an empty table (`StampCtx`) the number is the
-next unused one on first use. Records a `stamp` row for the site on census.
+{-| Returns the `ClosureKindId` number of member `m`, and records a `stamp` row for
+the site on census.
+
+The number is `m`'s entry in `kindIds`. When there is none and the graph gave no
+numbers at all, it is the next unused one, which is then kept for `m`.
+
+Crashes when `m` has the number of another stamped member, or when the graph
+gave numbers to some members but not to `m`. Choosing another number instead
+would make it depend on the order members are stamped in.
+
 -}
 kindIdFor : Int -> StampCtx -> ( Int, StampCtx )
 kindIdFor m ctx0 =
@@ -3320,13 +3364,13 @@ bumpBlocked ctx =
     { ctx | stats = { stats | declinedBlocked = stats.declinedBlocked + 1 } }
 
 
-{-| The verdict for a singleton site whose member has no instance in the index.
+{-| The verdict for a singleton site whose member is not in the index.
 
-`PsStamp` names the specialization the call is rewritten to call directly, and
-says whether the target is a constructor.
+`PsStamp` names the specialization to call directly, and says whether the
+target is a constructor.
 
-`PsNoSpec` is a site that passed every check but where no specialization of the
-target has the callee's layout.
+`PsNoSpec` is a site that passed the other checks but where no specialization of
+the target has the callee's layout.
 
 `PsAmbiguous` is a site where no single specialization can be chosen, and
 carries how many have the callee's layout.
@@ -3345,13 +3389,13 @@ type PostSettleOutcome
     | PsStampPap PapTarget
 
 
-{-| Everything a stamp for a partial application of a global needs: the one
+{-| What `papResolve` finds for a partial application of a global: the one
 matching specialization, the number `k` of arguments the partial application
 holds, and the specialization's parameter types split at `k`, the first `k` as
 `captureTypes` since a global captures nothing of its own.
 
-`sentinel` fills `fastEvaluator`, since a specialization has no lambda id of its
-own. It is `AnonymousLambda home (negate specId - 1)`, with `home` the global's
+`sentinel` is a made-up lambda id that fills `fastEvaluator`. It is
+`AnonymousLambda home (negate specId - 1)`, with `home` the global's
 module, so it is negative and differs from one specialization to another. The
 stamp names the specialization in `fastEvaluatorSpec`.
 
@@ -3366,15 +3410,16 @@ type alias PapTarget =
     }
 
 
-{-| Decides a singleton site whose member `m` has no instance, from the origin the
-graph records for the member. `firstStage` is the number of parameters of the
-callee type's outermost arrow.
+{-| Decides a singleton site whose member `m` is not in the index, from the origin
+the graph records for the member. `firstStage` is the number of parameters of
+the callee type's outermost arrow.
 
 A member with no recorded origin is turned away, with the first letter of its
-interned key in the reason. A partial application of a global goes to
-`papResolve`. A global function or a constructor is a candidate only when the
-callee is a local variable, and `postSettleArity` then checks the argument
-count. Kernels, accessors, and any other callee expression are turned away.
+interned key in the reason, or `?` when the key is not known. A partial
+application of a global goes to `papResolve`, a kernel function to
+`postSettleKernel`, and a global function, a constructor or a record accessor to
+`postSettleLocal`. Each of them turns away a callee that is not a local
+variable.
 
 -}
 postSettleTarget : Int -> Mono.MonoExpr -> Int -> Int -> StampCtx -> PostSettleOutcome
@@ -3405,13 +3450,17 @@ postSettleTarget m func firstStage argCount ctx =
 
 
 {-| Decides a site whose member is the kernel `key` (prefix, home, name), called
-through a local variable with `argCount` arguments (plans/eco-span-06 D1.1): the
-specialization whose closure only forwards its parameters to that kernel
-(`kernelForwarders`), at the callee type flattened to `argCount` parameters.
-Every such specialization at that layout computes the same function, so the
-least spec symbol is taken (`kernelForwarders`' order). A kernel with no forwarder at the layout is turned away
-as `g1kernelNoFwd`, a type that does not flatten to `argCount` parameters (an
-under-applied call) as `g1kernelUnpeelable`.
+with `argCount` arguments. The callee must be a local variable. The target is
+the kernel's forwarder (`kernelForwarders`) whose layout is the callee type
+flattened to `argCount` parameters.
+
+When several forwarders match, the first is taken, which has the least spec
+symbol. No choice between them can be wrong, since each only calls that kernel
+on its own parameters.
+
+A kernel with no forwarder at the layout is turned away as `g1kernelNoFwd`, and
+a type that does not flatten to `argCount` parameters as `g1kernelUnpeelable`.
+
 -}
 postSettleKernel : ( Name, Name, Name ) -> Mono.MonoExpr -> Int -> StampCtx -> PostSettleOutcome
 postSettleKernel key func argCount ctx =
@@ -3439,9 +3488,10 @@ postSettleKernel key func argCount ctx =
             PsNotCandidate ("g2" ++ calleeShape func)
 
 
-{-| Decides a site whose member is the global function or constructor `target`
-(`isCtor` says which): a candidate only when the callee is a local variable,
-whose argument count `postSettleArity` then checks.
+{-| Decides a site whose member is the global function, record accessor or
+constructor `target` (`isCtor` is `True` for a constructor). It is a candidate
+only when the callee is a local variable, and `postSettleArity` then checks the
+argument count.
 -}
 postSettleLocal : Mono.Global -> Bool -> Mono.MonoExpr -> Int -> Int -> StampCtx -> PostSettleOutcome
 postSettleLocal target isCtor func firstStage argCount ctx =
@@ -3463,7 +3513,8 @@ match are those whose node is callable (`specFunctionRow`), whose parameter
 count is `k` plus the site's, and whose parameters after the first `k` and
 return match the site's apart from arrow annotations. Exactly one must match: two
 specializations of one global can share a layout, so picking one of several
-would be a guess. Its first `k` parameters must not include `Char`.
+would be a guess. Unless `charOk` is set, its first `k` parameters must not
+include `Char`.
 
 The key is `g1absentp|<verdict>|k=<k>|site=<firstStage>-><argCount>`, where
 `firstStage` is the number of parameters of the callee type's outermost arrow,
@@ -3564,9 +3615,9 @@ specFunctionRow specId ctx =
             Nothing
 
 
-{-| Checks that a call through a local variable of type `calleeType` with
-`argCount` arguments supplies the whole function, and if so picks the
-specialization of `target` to call (`matchSpec`).
+{-| Checks the argument count, `argCount`, of a call through a local variable of
+type `calleeType`, and if the call qualifies picks the specialization of `target`
+to call (`matchSpec`).
 
 The call qualifies when `argCount` equals `firstStage`, the number of
 parameters of the outermost arrow, which must be at least one, or is greater and the type
@@ -3604,8 +3655,8 @@ annotations.
 
 Returns `PsNoSpec` when none matches even by layout, and `PsAmbiguous` when
 neither rule gives exactly one. Two specializations of one global with the same
-layout can compute different functions, so a choice among several is never
-made.
+layout can compute different functions, so where several match equally well none
+is chosen.
 
 -}
 matchSpec : Mono.Global -> Bool -> Mono.MonoType -> StampCtx -> PostSettleOutcome
@@ -3669,8 +3720,8 @@ bumpShapeWith sub ctx =
     { ctx | stats = sub { stats | declinedShape = stats.declinedShape + 1 } }
 
 
-{-| The counter for a call that supplies fewer arguments than its callee type's
-first stage takes.
+{-| Counts a call that supplies fewer arguments than its callee type's first stage
+takes.
 -}
 bumpShapeArityUnder : StampCtx -> StampCtx
 bumpShapeArityUnder =
@@ -3683,8 +3734,8 @@ bumpShapeArityUnder =
         )
 
 
-{-| The counter for a call that supplies more arguments than its callee type's
-first stage takes, where no group matches.
+{-| Counts a call that supplies more arguments than its callee type's first stage
+takes, where no group matches.
 -}
 bumpShapeArityOver : StampCtx -> StampCtx
 bumpShapeArityOver =
@@ -3697,15 +3748,15 @@ bumpShapeArityOver =
         )
 
 
-{-| The counter for a call whose parameter and return layout has no bucket and no
-partial application matches.
+{-| Counts a call whose parameter and return layout has no bucket and that no partial
+application matches.
 -}
 bumpShapeBucketMiss : StampCtx -> StampCtx
 bumpShapeBucketMiss =
     bumpShapeWith (\st -> { st | declinedShapeBucketMiss = st.declinedShapeBucketMiss + 1 })
 
 
-{-| The counter for a call whose bucket has no group with its layout and no partial
+{-| Counts a call whose bucket has no group with its layout and that no partial
 application matches.
 -}
 bumpShapeLayout : StampCtx -> StampCtx
@@ -3713,8 +3764,8 @@ bumpShapeLayout =
     bumpShapeWith (\st -> { st | declinedShapeLayout = st.declinedShapeLayout + 1 })
 
 
-{-| The counter for a call whose matching group has a `Char` capture, or whose
-partial application holds a `Char` argument.
+{-| Counts a call whose matching group has a `Char` capture, or whose partial
+application holds a `Char` argument.
 -}
 bumpShapeChar : StampCtx -> StampCtx
 bumpShapeChar =
@@ -3756,20 +3807,13 @@ fpOf inst =
     instanceFingerprint inst.info inst.body
 
 
-{-| A rendering of a closure, from its header and body, that two closures share
-when one is a copy of the other's code (`instanceFingerprint`). Two
-fingerprints are compared with `==`.
+{-| A rendering of a closure, from its header and body, for telling whether two
+closures are copies of the same code (`instanceFingerprint`). Two fingerprints are
+compared with `==`, and copies can have different ones.
 
 `text` is the rendering with each type left out and `fpTypeMark` in its place.
 `types` holds those types, last first, each as its `Mono.specKeyType`
-representative, so no type is written out as text. Two fingerprints are equal
-exactly when their texts would be equal with each mark replaced by its type's
-`Mono.toComparableMonoType` string, except in two cases. The string writes the
-field names and field types of a record one after the other, so two record
-types can share it (see `Mono.specKeyType`); here they differ. And string and character
-literals are written without quotes, so a literal whose characters look like
-the rest of the text, or include `fpTypeMark`, could make two texts with types
-written out equal and these not, or the other way round.
+representative, so no type is written out as text.
 
 -}
 type alias Fingerprint =
@@ -3780,18 +3824,17 @@ type alias Fingerprint =
 
 {-| Returns the fingerprint of a closure, from its header and body.
 
-Source regions are left out. Local names, and the lambda ids of the closure and
-of the closures inside it, are replaced by numbers in order of first appearance,
-so copies that differ only in freshly chosen names and ids render alike. Types
-are held as their `Mono.specKeyType` representatives, so the fingerprint
-conflates whatever `Mono.toComparableMonoType` conflates (for example
-`LPartial` and `LSet`), apart from the record case described on `Fingerprint`.
+Local names, and the lambda ids of the closure and of the closures inside it,
+are replaced by numbers in order of first appearance, so that a consistent
+one-to-one renaming of the local names does not show. Types are held as their
+`Mono.specKeyType` representatives, so types with one representative, such as
+two that differ only in `LPartial` against `LSet`, count as the same.
 
-Some things are not rendered at all: the closure's own type (the types of
-closures inside it are), the home module of lambda ids and the
-`fastEvaluatorSpec` of each `CallInfo`. A lambda id that a `CallInfo` refers to
-and that has not been numbered yet is written as `x` followed by its uid.
-String and character literals are written without quotes.
+Among what is not rendered are source regions, the closure's own type (the
+types of closures inside it are), the home module of lambda ids, and the
+`fastEvaluatorSpec` and `setArity` of each `CallInfo`. A lambda id that a
+`CallInfo` refers to and that has not been numbered yet is written as `x`
+followed by its uid. String and character literals are written without quotes.
 
 -}
 instanceFingerprint : Mono.ClosureInfo -> Mono.MonoExpr -> Fingerprint
@@ -3844,9 +3887,7 @@ fpStr s ( acc, types, ctx ) =
 
 
 {-| Appends a type: `fpTypeMark` to the text, and the type's `Mono.specKeyType`
-representative to the types. `Mono.hashChild` of a composite the smart
-constructors built is a view of it, so a type that is its own representative
-costs no copy and no walk beyond `Mono.specKeyType`'s check.
+representative to the types.
 -}
 fpTy : Mono.MonoType -> FpState -> FpState
 fpTy t ( acc, types, ctx ) =
@@ -3861,8 +3902,7 @@ fpTypeMark =
 
 
 {-| Appends the lambda id of a closure being rendered as the next number, and
-records the number for `fpLamRef`. Lambda ids are unique in the graph, so a
-rendered body holds each closure once and every closure gets a new number.
+records the number for `fpLamRef`.
 -}
 fpLam : Mono.LambdaId -> FpState -> FpState
 fpLam (Mono.AnonymousLambda _ uid) ( acc, types, ctx ) =
@@ -4060,9 +4100,9 @@ fpCallInfo ci st =
                 ++ "|rt="
             )
         |> fpTy ci.evaluatorReturnType
-        -- The pre-erasure type a `Debug` call prints: after `EraseWrappers` it is
-        -- the only difference between `Debug.toString` at `String` and at an
-        -- erased `Box String`, whose closures must not be interchanged.
+        -- After `EraseWrappers` the print type can be the only difference between
+        -- `Debug.toString` at `String` and at an erased `Box String`, whose
+        -- closures must not be interchanged.
         |> (\a ->
                 case ci.printType of
                     Just pt ->
@@ -4071,7 +4111,6 @@ fpCallInfo ci st =
                     Nothing ->
                         a
            )
-        -- The callback a template kernel call calls directly (plans/eco-span-03 D3).
         |> (\a ->
                 case ci.callbackStamp of
                     Just (Mono.CallbackLambda lid spec caps) ->

@@ -19,16 +19,15 @@ source maps; a module that compiles but defines no `main`, such as a library
 module, has no problem.
 
 Each JSON response this module writes goes to stdout and is followed by an exit
-with success, whatever it says. The exceptions: `install` and `uninstall` print
-plain text such as "Success!" before their `null`, and their failures exit with
-failure and no JSON. A `make` of a file at `path` that does not define `main`
-fails with `Exit.MakeNoMain`. The responses:
+with success, whatever it says. The responses:
 
   - `make` and `format` answer `{"output": ...}`, or `{"error": ...}` holding a
-    string. For `make` that string is itself a JSON-encoded error report.
-  - `install` and `uninstall` answer `null`, or `{"error": "Invalid package..."}`
-    when `pkg` does not parse as a package name. Their other failures are not
-    answered here: `API.Install` and `API.Uninstall` handle them.
+    string. For `make` that string is itself a JSON-encoded error report, and a
+    file that does not define `main` is an error.
+  - `install` and `uninstall` answer `null`, after a line of plain text such as
+    "Success!", or `{"error": "Invalid package..."}` when `pkg` does not parse
+    as a package name. Their other failures get no JSON response: they are
+    reported on standard error, and the process exits with failure.
   - `diagnostics` answers `{}` when there is no problem. A parse error of
     `content` gives `{"errors": [report]}`; a failed `make` of `path` gives the
     report object itself.
@@ -155,7 +154,7 @@ app =
             )
 
 
-{-| Reads the request from the first raw argument.
+{-| A task that gives the request, read from the first raw argument.
 
 An empty argument list, or a first argument that `argsDecoder` rejects, gives
 `MakeArgs "" False False False`, a `make` of the empty path, so a bad request is
@@ -231,8 +230,8 @@ type DiagnosticsSource
 
 {-| A decoder for a request, choosing its fields by the `command` field.
 
-It fails on an unknown command. A `diagnostics` request with both `content` and
-`path` is read as `content`.
+It fails on an unknown command. A `diagnostics` request with text in both
+`content` and `path` is read as `content`.
 
 -}
 argsDecoder : Decode.Decoder Args

@@ -7,9 +7,8 @@ polymorphic one, could be taken for a test and named in the generated runner,
 which would then fail to compile; or an annotated `suite : Test` could be
 missed.
 
-There is no fixture: the annotations are built by hand, as the type checker
-and the canonicalizer leave them in an interface, and the tests drive the pure
-encoder, not the command line.
+There is no fixture: the annotations are built by hand, and the tests drive the
+pure encoder, not the command line.
 
 What the tests establish, for `Builder.ExposedTypes.head`:
 
@@ -20,11 +19,19 @@ What the tests establish, for `Builder.ExposedTypes.head`:
   - `Int -> Test` and `List Test` give nothing.
   - `IndexedSuite`, a custom type of `eco/test` with no arguments, gives
     itself.
-  - An alias applied to a type variable, and a bare type variable, give
-    nothing, even when the alias stands for `Test`.
+  - An alias applied to a type variable gives nothing, even though it stands for
+    `Test`, and whether or not the annotation quantifies the variable. A bare
+    type variable gives nothing either.
+  - A record gives nothing.
 
-For `encodeValue`, the written JSON names the package, module and name of each
-link of the chain, and the file carries `"version": 1`.
+For `encodeValue`, the written JSON begins with the value's name, names the
+package, module and name of each link of the chain, and has an empty array for
+an empty chain. For `encode`, a build with no modules gives a file with
+`"version": 1` and an empty module list.
+
+Among what is not tested: an alias with a `Filled` body, the form an alias has
+in the annotations the type checker makes (these all have a `Holey` one), the
+text of a value's `type`, and the order of modules and values.
 
 -}
 
@@ -37,51 +44,71 @@ import Expect
 import Test exposing (Test, describe, test)
 
 
+{-| The package that defines `Test`.
+-}
 testPkg : ( String, String )
 testPkg =
     ( "elm-explorations", "test" )
 
 
+{-| The module `Test`, which defines the alias `Test`.
+-}
 testModule : ModuleName.Canonical
 testModule =
     ModuleName.Canonical testPkg "Test"
 
 
+{-| The module `Test.Internal`, which defines the custom type `Test`.
+-}
 internalModule : ModuleName.Canonical
 internalModule =
     ModuleName.Canonical testPkg "Test.Internal"
 
 
+{-| The module of eco/test that defines `IndexedSuite`.
+-}
 indexedModule : ModuleName.Canonical
 indexedModule =
     ModuleName.Canonical ( "eco", "test" ) "Test.Indexed"
 
 
+{-| The module that defines `Int`.
+-}
 basicsModule : ModuleName.Canonical
 basicsModule =
     ModuleName.Canonical ( "elm", "core" ) "Basics"
 
 
+{-| The module that defines `List`.
+-}
 listModule : ModuleName.Canonical
 listModule =
     ModuleName.Canonical ( "elm", "core" ) "List"
 
 
+{-| The custom type `Test.Internal.Test`, the type of a test with no alias.
+-}
 internalTest : Can.Type String
 internalTest =
     Can.TType internalModule "Test" []
 
 
+{-| The alias `Test.Test` of `internalTest`, the type of an annotated test.
+-}
 aliasTest : Can.Type String
 aliasTest =
     Can.TAlias testModule "Test" [] (Can.Holey internalTest)
 
 
+{-| Returns the annotation of `tipe` that quantifies no type variables.
+-}
 closed : Can.Type String -> Can.Annotation String
 closed tipe =
     Can.Forall Dict.empty tipe
 
 
+{-| The tests of `head` and of the JSON encoders.
+-}
 suite : Test
 suite =
     describe "eco make --exposed-types"

@@ -4,12 +4,12 @@ module Compiler.Monomorphize.AnalysisTest exposing (suite)
 constructor shapes to the custom types a program reaches only through another
 type's constructor fields.
 
-The runtime reads and builds a port's payload, a program's flags and a Dynamic
-witness's type by its type-table entry, which lists every constructor of every
-custom type in it; a type registered with no shapes has an entry with no
-constructors, which nothing can build, and a check for a function inside the
-type (`Compiler.Monomorphize.PortTypes`, `DynamicTypes`) would miss one in its
-fields. The fixture declares `type Shape = Circle Point` and
+The runtime handles a port's payload, a host's flags and a value of a Dynamic
+witness's type by a description of the type, which is made from these shapes. If
+`Point` had none, its description would have no constructors, so that nothing could
+build a `Point` from it, and the search for a function inside a type
+(`Compiler.Monomorphize.DynamicTypes.findFunction`) would miss one in a field of
+`Point`. The fixture declares `type Shape = Circle Point` and
 `type Point = Point Int`, so `Point` is reached only through `Shape`.
 
   - With `Shape` as a root (a port payload or host flags type) and no nodes,
@@ -18,9 +18,9 @@ fields. The fixture declares `type Shape = Circle Point` and
   - A call whose `printType` is `Shape` (a Dynamic witness), in a node whose
     own types do not mention it, gives the shapes of both.
   - A constructor field that is a type parameter has the type of its argument, also
-    when the argument is the type variable with the first id. (The parameters were
-    once numbered from that id, so the argument was replaced by the type of the
-    first parameter.)
+    when the argument is the type variable with the first id. If the parameters
+    were numbered from that id, the argument would be replaced by the type of the
+    first parameter.
   - Through the whole pipeline, an incoming port of `Shape` whose tagger never
     takes the value apart registers `Shape` as its payload type, and the
     graph's table has the shapes of `Point`.
@@ -47,6 +47,8 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The tests that the module docstring lists.
+-}
 suite : Test
 suite =
     Test.describe "Analysis.computeCtorShapesForGraph: types reached only through constructor fields"
@@ -135,16 +137,23 @@ testValue =
 """
 
 
+{-| The module `Test` of the fixture programs, in `eco/example`, the package that the
+test pipeline gives them.
+-}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "eco", "example" ) "Test"
 
 
+{-| The type `Shape` of `declarations`.
+-}
 shape : Mono.MonoType
 shape =
     Mono.mCustom home "Shape" []
 
 
+{-| The type `Point` of `declarations`, which only a field of `Shape` mentions.
+-}
 point : Mono.MonoType
 point =
     Mono.mCustom home "Point" []

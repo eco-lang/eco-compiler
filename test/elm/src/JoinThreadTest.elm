@@ -1,10 +1,17 @@
 module JoinThreadTest exposing (main)
 
-{-| A value built in the branches of an `if` and matched right after it reads its tag and fields from the branches
-(plans/native-perf-gaps-from-jvm-study.md P5.2), so it is never allocated. Covered: `Maybe` with an Int payload and
-with a String payload (a boxed field), a three-constructor type (an `scf.index_switch` join, with a field-less
-constructor), and a `Result` whose two constructors hold fields of different types at the same index (`Ok Int`,
-`Err String`), where no field may be read from the wrong branch.
+{-| A value built in the branches of an `if` and matched right after it need not be allocated: where
+it can, the compiler passes the tag and the fields out of the branches instead
+(`EcoFoldProject.cpp`). A branch without a field then supplies a placeholder for it. These programs
+check the results, which would be wrong if a `case` read a placeholder or another branch's field.
+They do not check that nothing is allocated.
+
+  - `maybeInt`: a `Maybe` with an `Int` payload.
+  - `maybeString`: a `Maybe` with a `String` payload, which is a boxed field.
+  - `area`: a type of three constructors, one of them without fields, chosen by a chain of `if`s.
+  - `resultMix`: a `Result` whose constructors hold fields of different types at one index,
+    `Ok Int` and `Err String`. The pass must not take such a field from the wrong branch, and leaves
+    the value as it is. `Circle Float` and `Rect Int Int` in `area` differ in the same way.
 
 -}
 
@@ -14,12 +21,16 @@ constructor), and a `Result` whose two constructors hold fields of different typ
 -- CHECK: maybeString: 35
 
 
+{-| Three constructors with different fields: a `Float`, two `Int`s, and none.
+-}
 type Shape
     = Circle Float
     | Rect Int Int
     | NoShape
 
 
+{-| Folds over 1 to `n`: adds `2 * i`, or subtracts 1 where 3 divides `i`.
+-}
 maybeInt : Int -> Int
 maybeInt n =
     List.foldl
@@ -41,6 +52,8 @@ maybeInt n =
         (List.range 1 n)
 
 
+{-| Builds a `Shape` chosen by `i` modulo 3 and returns a number computed from its fields.
+-}
 area : Int -> Int
 area i =
     case
@@ -63,6 +76,8 @@ area i =
             0
 
 
+{-| Returns an even `i` itself, and the number of digits of an odd one.
+-}
 resultMix : Int -> Int
 resultMix i =
     case
@@ -79,6 +94,8 @@ resultMix i =
             String.length s
 
 
+{-| Returns `i` when it is above 5, as the length of a string, and otherwise -1.
+-}
 maybeString : Int -> Int
 maybeString i =
     case

@@ -10,23 +10,23 @@ does not bind, and this module works out what those are.
 A _free local_ of an expression is a local variable it reads without binding
 it. A _capture_ is one entry of `ClosureInfo.captures` in
 `Compiler.IR.Mono`: a name, the expression whose value is stored in the
-closure under that name, and a flag that code generation reads as whether the
-value is stored unboxed. `computeClosureCaptures` turns the free locals of a
-closure body into captures, each a `MonoVarLocal` of the free name, with the flag
-always `False`.
+closure under that name, and a flag, which does not say whether the value is
+stored unboxed. `computeClosureCaptures` turns the free locals of a closure body
+into captures, each a `MonoVarLocal` of the free name, with the flag `False`.
 
-A name counts as a reference wherever the Mono AST reads a local variable: a
-`MonoVarLocal`, the root variable of a `MonoCase`, and the variable at the start
-of a destructuring path or a decision-tree path. A variable that a closure uses
-only as a `case` scrutinee therefore still counts as free.
+Four things count as reading a local variable: a `MonoVarLocal`, the variable a
+`MonoCase` matches (its _root_), and the variable at the start of a destructuring
+path or of a decision-tree path. So a variable from outside a closure that the closure
+uses only as a `case` scrutinee is free in it. The function a `MonoTailCall` names is
+not counted.
 
-A capture needs a `MonoType`, and most of this file is the search for one. A
+A capture needs a `MonoType`, which the list of free names does not give. A
 `MonoCase` names its root variable without a type, so a variable that occurs only
 as a case root has no type of its own to give.
 
 The module also has three small helpers for code that builds closures: naming
-fresh parameters, reading an expression's source region, and flattening a curried
-function type. None of them changes how a function type is curried.
+parameters, reading an expression's source region, and flattening a curried
+function type.
 
 
 # Parameters and Regions
@@ -86,9 +86,8 @@ flattenFunctionType monoType =
 {-| Pairs each of `argTypes` with a parameter name, `arg0`, `arg1` and so on by
 position.
 
-The names are fresh only in the sense that nothing else in this module produces
-them: nothing checks that the expression they are used in does not already bind
-`arg0`.
+Despite the function's name, nothing checks that the names are unused where the
+parameters are bound.
 
 -}
 freshParams : List Mono.MonoType -> List ( Name, Mono.MonoType )
@@ -100,8 +99,8 @@ freshParams argTypes =
 
 {-| Returns the source region of an expression.
 
-Only a global or kernel variable, a list, a call, a tuple and an accessor carry a
-region. A record access or update takes the region of the record expression.
+Only a global or kernel variable, a list, a call, a tuple and an accessor value carry
+a region. A record access or update takes the region of the record expression.
 Every other kind of expression gives `A.zero`, the region that stands for no
 location in the source.
 
@@ -170,16 +169,16 @@ extractRegion expr =
 
 {-| Returns the captures for a closure with parameters `params` and body `body`:
 one per distinct free local of `body`, each a `MonoVarLocal` of the name with the
-unboxed flag `False`. The order is deterministic but is not guaranteed to be
-source order.
+flag `False`. Their order need not be source order.
 
 A free local is what `findFreeLocals` finds, with every name in `params` bound.
 
 The type of a capture is looked up by name, not by scope. It is the type of the
 first `MonoVarLocal` of that name, or destructuring or decision-tree path
-starting at it, found anywhere in `body`, nested closures included. Failing
-that, for a name that is the root of a `MonoCase` outside any nested closure, it
-is `MUnit`. A free name with none of these crashes.
+starting at it, met anywhere in `body`, nested closures included. So where another
+variable of the same name is met first, the capture gets that variable's type.
+Failing that, for a name that is the root of a `MonoCase` outside any nested
+closure, it is `MUnit`. A free name with none of these crashes the compiler.
 
 -}
 computeClosureCaptures :
@@ -228,9 +227,9 @@ computeClosureCaptures params body =
     List.map captureFor freeNames
 
 
-{-| Returns the names `expr` reads as local variables that are neither in
-`bound` nor bound inside `expr`. A name read more than once can appear more than
-once, and the order is not the order of occurrence.
+{-| Returns the names `expr` reads as local variables at places where they are
+neither in `bound` nor bound by `expr` itself. A name read more than once can
+appear more than once, and the order need not be the order of occurrence.
 
 A reference is a `MonoVarLocal`, a `MonoCase` root, or the variable at the start
 of a destructuring path or a decision-tree path. The names bound inside `expr`
@@ -238,7 +237,8 @@ are a nested closure's parameters, a `MonoDestruct`'s name, a local tail
 function's parameters, and every name defined by a chain of directly nested
 `MonoLet`s. A name defined anywhere in such a chain is bound throughout it, in
 every definition and in the final body, so definitions that refer to each other
-are not free. A nested closure's free locals are free here too, unless bound.
+are not free. The free locals of a nested closure's body are free here too, unless
+bound; the captures already recorded in the nested closure are not looked at.
 
 -}
 findFreeLocals :
@@ -267,7 +267,7 @@ findFreeLocalsAcc bound expr acc =
                 name :: acc
 
         Mono.MonoClosure closureInfo body _ ->
-            -- Not stopped at the closure: what an inner closure captures, the outer one must too.
+            -- Not stopped at the closure: the outer one may have to capture what an inner one does.
             let
                 closureParams =
                     List.map Tuple.first closureInfo.params
@@ -510,12 +510,13 @@ dedupeNames names =
         |> List.reverse
 
 
-{-| Returns the type of each local variable name read in `expr`, as given by
-the first `MonoVarLocal` of it or destructuring or decision-tree path starting
-at it, found anywhere in `expr`, nested closures included.
+{-| Returns a type for each local variable name that `expr` reads with one: the
+type on the first `MonoVarLocal` of it, or destructuring or decision-tree path
+starting at it, met anywhere in `expr`, nested closures included. A name read only
+as the root of a `MonoCase` is left out.
 
 Names are not scoped: where two variables share a name, the first occurrence
-found gives the type for both.
+met gives the type for both.
 
 -}
 collectVarTypes : Mono.MonoExpr -> Dict String Mono.MonoType
@@ -679,13 +680,13 @@ collectDtPathVarTypes dtPath acc =
 
 
 {-| Returns a type for each variable that is the root of a `MonoCase` in `expr`,
-for the case roots `collectVarTypes` may not see.
+for the case roots `collectVarTypes` leaves out.
 
 A `MonoCase` names its root without a type. The type given is the one on the
-first decision-tree path found that starts at a variable of that name, and
-`MUnit` when there is none, as in a case whose decision tree makes no test.
-The variables at the start of the decision-tree paths of each case are included
-too, whether roots or not.
+first decision-tree path met that starts at a variable of that name. It is `MUnit`
+when the walk gets through the decision tree of a case on that name before meeting
+such a path, as when the tree makes no test. The variables at the start of the
+decision-tree paths are included too, whether roots or not.
 
 Nested closures are not searched.
 
@@ -772,7 +773,7 @@ collectCaseRootTypesHelper expr acc =
 
 
 {-| Returns `acc` with the variables at the start of a decision tree's paths and
-their types added, then the case-root types `collectCaseRootTypes` describes for
+their types added, and the case-root types `collectCaseRootTypes` describes for
 the bodies held inline at its leaves.
 -}
 collectCaseRootTypesFromDecider : Mono.Decider Mono.MonoChoice -> Dict String Mono.MonoType -> Dict String Mono.MonoType

@@ -1,14 +1,20 @@
 module SeqDictMapTest exposing (main)
 
-{-| `SeqDict.map` on tries of every shape: 20,000 Int keys with every seventh removed (a deep trie
-over an order array with holes), colliding keys mixed with plain ones (collision nodes below shared
-branches; natively three Strings that share a hash (as in SeqDictCollisionTest), on JS Floats with the same integer part),
-the empty dict, one entry, and a map of a map. Values change type (Int to String, to Float, to a
-record) and keep it (Int to Int). For each: the entries are those of `List.map` over `toList`, in
-order; every key is found with its new value; the result equals a freshly built dict; and an insert
-and a remove on the result give what they give on the fresh dict. The validator
-(`ECO_SEQDICT_VALIDATE=1`) checks after each operation that the trie and the order array share each
-entry (O2), which is what the kernel copy (`SeqDictTrie.remap`) must keep.
+{-| `SeqDict.map` copies the hash trie with a kernel function (`SeqDictTrie.remap`) instead of
+inserting each key again. The trie and the insertion-order array must share each entry in the copy
+as they did before; if they came apart, a lookup and `toList` would disagree.
+
+The dictionaries are 20,000 Int keys with every seventh removed (a deep trie over an array with
+gaps), three colliding keys among 2,000 Ints (collision nodes below branches that other keys share),
+none, one entry, and the result of another `map`. The colliding keys are Strings that share a hash
+natively, as in SeqDictCollisionTest, and Floats with the same integer part, which share one on
+JavaScript. The function changes the type of the values (Int to String, Float or a record) or keeps
+it (Int to Int, String to String).
+
+`check` lists what is checked for each. With `ECO_SEQDICT_VALIDATE=1` the native `==` also checks
+the structure of its two operands, here the mapped dictionary and the fresh one, and aborts if the
+trie and the array do not share each entry. The results of the later insert and remove are compared
+as lists, so they are not validated.
 
 -}
 
@@ -33,10 +39,18 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
-{-| The checks for `mapped`, `SeqDict.map f d`, given `expected` (`List.map` of `f` over `toList d`),
-`fresh` (`SeqDict.fromList expected`), `extraKey`/`extraValue` for the insert check and the first key
-of `d`. The call sites build these, so that no let-bound value of this polymorphic function is
-specialized at two types (test/elm/src/LetValueSpecializedAtTwoTypesTest.elm).
+{-| Returns the results of the checks on `mapped`, which is `SeqDict.map f d`. In order:
+
+  - its entries are `expected`, which is `List.map` of `f` over `toList d`;
+  - every key is found with its new value, and the size is right;
+  - it equals `fresh`, which is `SeqDict.fromList expected`;
+  - inserting `extraKey` with `extraValue` gives the same entries as on `fresh`;
+  - so does removing `firstKey`, the first key of `d`.
+
+The call sites build `mapped`, `expected` and `fresh`, so that no let-bound value of this
+polymorphic function is specialized at two types. LetValueSpecializedAtTwoTypesTest in test/elm
+covers that shape.
+
 -}
 check : SeqDict k b -> List ( k, b ) -> SeqDict k b -> k -> b -> Maybe k -> List Bool
 check mapped expected fresh extraKey extraValue firstKey =
@@ -57,11 +71,16 @@ check mapped expected fresh extraKey extraValue firstKey =
     ]
 
 
+{-| A SeqDict with no entries, at the type of the other Int dictionaries.
+-}
 emptyInts : SeqDict Int Int
 emptyInts =
     SeqDict.empty
 
 
+{-| The keys 0 to 19,999, each mapped to three times itself, with the multiples of 7 removed. Too
+few are removed for the array to be compacted, so the gaps stay.
+-}
 withHoles : SeqDict Int Int
 withHoles =
     List.foldl
@@ -76,6 +95,9 @@ withHoles =
         (List.range 0 19999)
 
 
+{-| Returns a SeqDict of 2,000 `Ok` Ints with the keys `coll`, as `Err`s, in the middle, each key
+mapped to its position.
+-}
 colliding : List comparable -> SeqDict (Result comparable Int) Int
 colliding coll =
     let
@@ -88,6 +110,8 @@ colliding coll =
     SeqDict.fromList (List.indexedMap (\i k -> ( k, i )) keys)
 
 
+{-| Logs one line for each group of checks.
+-}
 report : () -> ()
 report () =
     let

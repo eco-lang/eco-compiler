@@ -1,9 +1,11 @@
 port module PortLeafRawFloatCharTest exposing (main)
 
-{-| A Float payload travels raw through a port (plans/primitive-boxing-elimination.md
-step 4): `Elm_Kernel_Platform_leaf_Float`, and back through the incoming
-tagger; the program also selects `leaf_Char` for a Char port it never
-subscribes to. Nothing is boxed.
+{-| Float and Char payloads of outgoing ports are given to the runtime as raw numbers, not boxed.
+The `CHECK-MLIR` lines check that the compiler calls the variant of `Platform.leaf` made for each
+type.
+
+The test harness sends what goes out on `echoOut` back in on `echoIn`, so the Float makes the round
+trip and is logged. Nothing comes back for the Char. The `BOXES` line allows no boxed number.
 
 -}
 
@@ -15,15 +17,23 @@ subscribes to. Nothing is boxed.
 import Platform
 
 
+{-| Sends a Float to the harness, which returns it on `echoIn`.
+-}
 port echoOut : Float -> Cmd msg
 
 
+{-| Receives the Float sent on `echoOut`.
+-}
 port echoIn : (Float -> msg) -> Sub msg
 
 
+{-| Sends a Char, which nothing in the test receives.
+-}
 port charOut : Char -> Cmd msg
 
 
+{-| The Float that came back.
+-}
 type Msg
     = Got Float
 

@@ -14,32 +14,41 @@ node can use these walks instead of listing the `MonoExpr` constructors itself.
 There are two kinds of walk, and they see different things. An expression walk
 visits sub-expressions: the callee and arguments of a call, a closure's captured
 values and its body, a let's definition and body, the conditions and branches
-of an `if`, and so on. It never looks at a type, a region, a destructuring path
-or a decision-tree path. A type walk visits every `MonoType` stored anywhere in
-a node, including those.
+of an `if`, and so on. It does not visit names, types, `CallInfo`, destructuring
+paths or decision-tree paths as things of their own; a callback sees them only as
+parts of the expression it is given. A type walk visits `MonoType`s: those a node
+holds itself and those in its expressions and paths, but for two exceptions given
+below.
 
-The expression walks run bottom-up: a node's children are visited before the
-node itself. Children are visited in a fixed order: a call's callee before its
-arguments; a closure's captures before its body; a let's definition before its
-body; each `if` condition before its branch, and the final `else` last; a
-record update's record before its fields. A `MonoCase` is visited through its
-decision tree first, then its list of jump targets. Only `Inline` leaves of the
-tree hold an expression; a `Jump` leaf holds only the number of a branch in the
-jump list, so it is visited there and not at the leaf. `traverseExpr`, `mapExpr`,
-`foldExpr`, `foldExprAccFirst` and `childrenOf` all follow this order.
+`traverseExpr`, `mapExpr`, `foldExpr` and `foldExprAccFirst` run bottom-up: an
+expression's children are visited before the expression itself. The children come
+in a fixed order: a call's callee before its arguments; a closure's captures
+before its body; a let's definition before its body; each `if` condition before
+its branch, and the final `else` last; a record update's record before its
+fields. Arguments, elements, fields, captures and branches go in list order. A
+`MonoCase` is visited through its decision tree first, then its jump list. In the
+tree a `Chain`'s success side comes before its failure side, and a `FanOut`'s
+edges before its fallback. Only the `Inline` leaves of the tree hold an
+expression; a `Jump` leaf holds the number of a branch in the jump list, so that
+branch is visited there and not at the leaf. `childrenOf` goes down one level only
+and gives the children in the same order.
 
-The type walks, `mapNodeTypes` and `anyNodeType`, reach the same positions as
-each other: a node's own type and parameter types, every expression's type,
-destructuring and decision-tree paths, constructor field types, closure
-parameters, a closure's `captureAbi`, and a call's `captureAbi` and
-`evaluatorReturnType`. A caller that asks `anyNodeType` whether a node
-needs rewriting and then rewrites it with `mapNodeTypes` relies on that
-agreement.
+The type walks, `mapNodeTypes`, `mapNodeTypesMaybe` and `anyNodeType`, reach the
+same positions as each other: a node's own type, the parameter types of a
+`MonoTailFunc` and the field types of a constructor; each expression's own type,
+if it carries one; the types on destructuring and decision-tree paths, and of the
+parts destructuring binds; the parameter types of closures and of local
+tail-recursive functions; a closure's `captureAbi`; and a call's `captureAbi` and
+`evaluatorReturnType`. So where `anyNodeType` finds no type that `p` holds for,
+`mapNodeTypes` meets none either. Two parts of a `CallInfo` are left out:
+`printType`, and the types in `callbackStamp`. The callback is given each stored
+type whole. It is not called on the types inside that type, such as the element
+type of a list.
 
-`collectSpecEdges` gives, for each specialization, the specializations its
-body names through a `MonoVarGlobal`. A **spec-reference edge** is any
-`MonoVarGlobal` in the body, wherever it occurs: as the head of a call, inside
-a partial application, or as a value stored in data.
+A _spec-reference edge_ goes from a specialization to one its body names through
+a `MonoVarGlobal`, wherever that occurs: as the head of a call, inside a partial
+application, or as a value stored in data. `collectSpecEdges` gives those edges.
+The SpecIds in a `CallInfo` make no edge.
 
 
 # Context-Threaded Traversal
@@ -87,17 +96,16 @@ import Data.NonEmptyList as NE
 {-| Rewrites `expr` bottom-up with `f`, threading a context through the walk, and
 returns the rewritten expression with the final context.
 
-`f` is called exactly once on every expression node, after its children, in
-the order the module docstring gives, and each call receives the context the
-previous call returned. It answers `Nothing` to leave the node as it is, or
-`Just` a replacement. The node it is given already holds its rewritten children.
+`f` is called once for each expression node of `expr`, `expr` itself included,
+after the node's children, in the order the module docstring gives, and each
+call receives the context the previous call returned. It answers `Nothing` to
+leave the node as it is, or `Just` a replacement. The node it is given already
+holds its rewritten children. `f` is not called on the expressions inside a
+replacement it returned.
 
 A subtree in which `f` answered `Nothing` everywhere is returned as the same
 value that was passed in, not a copy. A `Just` answer, even one holding the
 same node, rebuilds every node above it.
-
-Calling `f` once per node matters: applying it once per path through nested
-lets and cases would multiply the work at every level of nesting.
 
 -}
 traverseExpr : (ctx -> MonoExpr -> ( Maybe MonoExpr, ctx )) -> ctx -> MonoExpr -> ( MonoExpr, ctx )
@@ -132,9 +140,11 @@ mapExpr f expr =
             e
 
 
-{-| Returns the rewrite of `expr`, or `Nothing` when neither `f` nor any rewrite
-of its children changed it. The children are rewritten first and `f` is then
-called once on the node, rebuilt if a child changed.
+{-| Returns the rewrite of `expr`, or `Nothing` when `f` answered `Nothing` for it
+and for everything below it. The children are rewritten first and `f` is then
+called once on the node, rebuilt if a child changed. Here and in the other `trav*`
+functions, an expression counts as changed when `f` answered `Just` for it or for
+one below it, even with an equal value.
 -}
 travExpr : (ctx -> MonoExpr -> ( Maybe MonoExpr, ctx )) -> ctx -> MonoExpr -> ( Maybe MonoExpr, ctx )
 travExpr f ctx expr =
@@ -690,8 +700,8 @@ travEdges f ctx edges =
 
 
 {-| Returns the value in `m`, or `original` when `m` is `Nothing`. This and the
-other `withDefault*` functions are `Maybe.withDefault` written once per type,
-so that the walk makes no call to the polymorphic one.
+other `withDefault*` functions are `Maybe.withDefault` written out for one shape each,
+so that the walk calls the polymorphic one only for the elements of a tuple.
 -}
 withDefaultExpr : MonoExpr -> Maybe MonoExpr -> MonoExpr
 withDefaultExpr original m =
@@ -781,9 +791,9 @@ withDefaultEdges original m =
 -- ============================================================================
 
 
-{-| Folds `f` over every expression node in `expr`, starting from `acc`. A node's
-children are folded before the node, in the order the module docstring
-gives.
+{-| Folds `f` over every expression node in `expr`, `expr` itself included, starting
+from `acc`. A node's children are folded before the node, in the order the
+module docstring gives.
 
 `foldExprAccFirst` is the same fold with the callback's arguments the other
 way round, and avoids building a closure to swap them.
@@ -863,7 +873,9 @@ foldChildren f acc expr =
             acc
 
 
-{-| Returns `acc` with each expression of `items` folded in, left to right.
+{-| Returns `acc` with each expression of `items` folded in, left to right. Here
+and in the other `fold*` functions, folding an expression in means first folding
+in the expressions below it.
 -}
 foldExprs : (acc -> MonoExpr -> acc) -> acc -> List MonoExpr -> acc
 foldExprs f acc items =
@@ -912,7 +924,8 @@ foldBranches f acc items =
             foldBranches f (foldExprAccFirst f (foldExprAccFirst f acc cond) then_) xs
 
 
-{-| Returns `acc` with each edge's subtree folded in, left to right.
+{-| Returns `acc` with the expressions in each edge's subtree folded in, left to
+right.
 -}
 foldEdges : (acc -> MonoExpr -> acc) -> acc -> List ( a, Decider MonoChoice ) -> acc
 foldEdges f acc edges =
@@ -973,12 +986,12 @@ foldChoice f acc choice =
 
 
 {-| Returns the direct sub-expressions of `expr`, in the order the module
-docstring gives.
+docstring gives. For a `MonoCase` those are the expressions of the decision
+tree's `Inline` leaves, then the branches of the jump list.
 
 It lets a caller write its own recursion, for instance one that needs a
 result per subtree rather than a single accumulator, without listing the
-constructors. It builds a list on every call, which `foldExprAccFirst` does
-not.
+constructors.
 
 -}
 childrenOf : MonoExpr -> List MonoExpr
@@ -1076,10 +1089,11 @@ deciderExprs decider rest =
 -- ============================================================================
 
 
-{-| Applies `f` to every `MonoType` stored anywhere in `node`, at the positions
-the module docstring lists, and returns the node rebuilt with the results.
-Unlike `traverseExpr`, it rebuilds the whole node even where `f` changes
-nothing.
+{-| Applies `f` to each `MonoType` stored in `node` at the positions the module
+docstring lists, and returns the node rebuilt with the results. A call's
+`printType` and the types in its `callbackStamp` keep their old values. The node
+is rebuilt even where `f` changes nothing; `mapNodeTypesMaybe` is the form that
+is not.
 
 It must reach the same positions as `anyNodeType`.
 
@@ -1112,12 +1126,20 @@ mapNodeTypes f node =
             Mono.MonoPortOutgoing (mapExprTypes f expr) (f t)
 
 
-{-| `mapNodeTypes` for an `f` that returns `Nothing` for a type it leaves as it
-is, with a state threaded through every call of `f` (a memo of the types already
-mapped, say). Returns `Nothing` when no type of `node` changes; otherwise the
-node with every type mapped, in which each subtree (expression, path, decision
-tree, closure or call record, type list) that `f` leaves alone is the same value
-as before, not a copy. It reaches the same positions as `mapNodeTypes`, each once.
+{-| Applies `f` to the types that `mapNodeTypes` reaches in `node`, calling it once
+at each position. `f` returns `Nothing` for a type it leaves as it is, and a
+state is threaded through its calls (a memo of the types already mapped, say).
+
+The result is `Nothing` when `f` returned `Nothing` at every position. Otherwise it
+is the node with the types mapped, in which an expression, path, decision tree,
+`ClosureInfo` or `CallInfo` that `f` leaves alone is the same value as before, not a
+copy.
+
+The state meets the parts of an expression in the order in which its constructor
+holds them, so an expression's own type comes after its sub-expressions, and a
+call's `CallInfo` last. A closure's `ClosureInfo` is walked captures first, then
+parameters, then `captureAbi`; a path from its outermost step in.
+
 -}
 mapNodeTypesMaybe : (MonoType -> st -> ( Maybe MonoType, st )) -> st -> MonoNode -> ( Maybe MonoNode, st )
 mapNodeTypesMaybe f st0 node =
@@ -1189,13 +1211,16 @@ mapNodeTypesMaybe f st0 node =
             ( changed2 Mono.MonoPortOutgoing expr me t mt, st2 )
 
 
+{-| Returns the value in `m`, or `x` when `m` is `Nothing`.
+-}
 keep : a -> Maybe a -> a
 keep x m =
     Maybe.withDefault x m
 
 
-{-| `Nothing` when neither part changed; otherwise `build` applied to the parts,
-each changed one replaced.
+{-| Returns `build` applied to two parts, each replaced by its new value where it
+has one, or `Nothing` when neither has. Each part is given as its old value
+followed by its new one, which is `Nothing` for a part that did not change.
 -}
 changed2 : (a -> b -> c) -> a -> Maybe a -> b -> Maybe b -> Maybe c
 changed2 build a ma b mb =
@@ -1207,6 +1232,8 @@ changed2 build a ma b mb =
             Just (build (keep a ma) (keep b mb))
 
 
+{-| Returns what `changed2` does, for a value of three parts.
+-}
 changed3 : (a -> b -> c -> d) -> a -> Maybe a -> b -> Maybe b -> c -> Maybe c -> Maybe d
 changed3 build a ma b mb c mc =
     case ( ma, mb, mc ) of
@@ -1217,6 +1244,8 @@ changed3 build a ma b mb c mc =
             Just (build (keep a ma) (keep b mb) (keep c mc))
 
 
+{-| Returns what `changed2` does, for a value of four parts.
+-}
 changed4 : (a -> b -> c -> d -> e) -> a -> Maybe a -> b -> Maybe b -> c -> Maybe c -> d -> Maybe d -> Maybe e
 changed4 build a ma b mb c mc d md =
     case ( ma, mb, ( mc, md ) ) of
@@ -1227,8 +1256,9 @@ changed4 build a ma b mb c mc d md =
             Just (build (keep a ma) (keep b mb) (keep c mc) (keep d md))
 
 
-{-| `Nothing` when `f` leaves every element alone; otherwise the list with the
-changed elements replaced, sharing the unchanged tail.
+{-| Returns the list with the elements `f` changes replaced, or `Nothing` when `f`
+leaves every element alone. The state goes through the elements left to right, and
+the unchanged tail after the last changed element is shared, not copied.
 -}
 listMaybe : (a -> st -> ( Maybe a, st )) -> List a -> st -> ( Maybe (List a), st )
 listMaybe f xs st =
@@ -1247,11 +1277,17 @@ listMaybe f xs st =
             ( changed2 (::) x mx rest mr, st2 )
 
 
+{-| Returns the pair with `f` applied to its second part, or `Nothing` when `f`
+leaves that part alone.
+-}
 pairSecond : (b -> st -> ( Maybe b, st )) -> ( a, b ) -> st -> ( Maybe ( a, b ), st )
 pairSecond f ( a, b ) st =
     Tuple.mapFirst (Maybe.map (Tuple.pair a)) (f b st)
 
 
+{-| Returns the tuple with the elements `f` changes replaced, or `Nothing` when `f`
+leaves them all alone. The state goes through the elements in order.
+-}
 tupleMaybe : (a -> st -> ( Maybe a, st )) -> Mono.TupleShape a -> st -> ( Maybe (Mono.TupleShape a), st )
 tupleMaybe f shape st =
     case shape of
@@ -1279,6 +1315,10 @@ tupleMaybe f shape st =
             ( changed3 Mono.T3 a ma b mb c mc, st3 )
 
 
+{-| Returns `expr` with `f` applied to its types and to those of the expressions
+below it, at the positions `mapExprTypes` reaches, or `Nothing` when `f` leaves
+them all alone.
+-}
 mapExprTypesMaybe : (MonoType -> st -> ( Maybe MonoType, st )) -> MonoExpr -> st -> ( Maybe MonoExpr, st )
 mapExprTypesMaybe f expr st0 =
     let
@@ -1462,6 +1502,10 @@ mapExprTypesMaybe f expr st0 =
             Tuple.mapFirst (Maybe.map (Mono.MonoAccessorValue r n)) (f t st0)
 
 
+{-| Returns a `ClosureInfo` with `f` applied to the types in its captured values, then
+to its parameter types, then to its `captureAbi`, or `Nothing` when `f` leaves them
+all alone.
+-}
 closureInfoTypesMaybe : (MonoType -> st -> ( Maybe MonoType, st )) -> ClosureInfo -> st -> ( Maybe ClosureInfo, st )
 closureInfoTypesMaybe f info st0 =
     let
@@ -1480,6 +1524,10 @@ closureInfoTypesMaybe f info st0 =
     ( changed3 (\c p a -> { info | captures = c, params = p, captureAbi = a }) info.captures mc info.params mp info.captureAbi ma, st3 )
 
 
+{-| Returns a `CallInfo` with `f` applied to the types of its `captureAbi`, then to its
+`evaluatorReturnType`, or `Nothing` when `f` leaves them all alone. `f` is not given
+`printType` or the types in `callbackStamp`.
+-}
 callInfoTypesMaybe : (MonoType -> st -> ( Maybe MonoType, st )) -> CallInfo -> st -> ( Maybe CallInfo, st )
 callInfoTypesMaybe f info st0 =
     let
@@ -1492,6 +1540,10 @@ callInfoTypesMaybe f info st0 =
     ( changed2 (\a r -> { info | captureAbi = a, evaluatorReturnType = r }) info.captureAbi ma info.evaluatorReturnType mr, st2 )
 
 
+{-| Returns a `CaptureABI` with `f` applied to its capture types, then its parameter
+types, then its return type. The outer `Maybe` is `Nothing` when `f` leaves them all
+alone, or when there is no `CaptureABI`.
+-}
 captureAbiMaybe : (MonoType -> st -> ( Maybe MonoType, st )) -> Maybe CaptureABI -> st -> ( Maybe (Maybe CaptureABI), st )
 captureAbiMaybe f mAbi st0 =
     case mAbi of
@@ -1512,6 +1564,10 @@ captureAbiMaybe f mAbi st0 =
             ( changed3 (\c p r -> Just { abi | captureTypes = c, paramTypes = p, returnType = r }) abi.captureTypes mc abi.paramTypes mp abi.returnType mr, st3 )
 
 
+{-| Returns a let definition with `f` applied to a tail definition's parameter types
+and then to the types in the bound expression, or `Nothing` when `f` leaves them all
+alone.
+-}
 defTypesMaybe : (MonoType -> st -> ( Maybe MonoType, st )) -> MonoDef -> st -> ( Maybe MonoDef, st )
 defTypesMaybe f def st0 =
     case def of
@@ -1529,6 +1585,9 @@ defTypesMaybe f def st0 =
             ( changed2 (Mono.MonoTailDef n) params mp e me, st2 )
 
 
+{-| Returns a destructuring path with `f` applied to the type at each step, from the
+outermost in to the root, or `Nothing` when `f` leaves them all alone.
+-}
 pathTypesMaybe : (MonoType -> st -> ( Maybe MonoType, st )) -> MonoPath -> st -> ( Maybe MonoPath, st )
 pathTypesMaybe f path st0 =
     case path of
@@ -1566,6 +1625,9 @@ pathTypesMaybe f path st0 =
             Tuple.mapFirst (Maybe.map (Mono.MonoRoot n)) (f t st0)
 
 
+{-| Returns a decision-tree path with `f` applied to the type at each step, from the
+outermost in to the root, or `Nothing` when `f` leaves them all alone.
+-}
 dtPathTypesMaybe : (MonoType -> st -> ( Maybe MonoType, st )) -> MonoDtPath -> st -> ( Maybe MonoDtPath, st )
 dtPathTypesMaybe f path st0 =
     case path of
@@ -1593,6 +1655,8 @@ dtPathTypesMaybe f path st0 =
             ( changed2 Mono.DtUnbox t mt rest mr, st2 )
 
 
+{-| Returns what `listMaybe` does, for a non-empty list.
+-}
 nonemptyMaybe : (a -> st -> ( Maybe a, st )) -> NE.Nonempty a -> st -> ( Maybe (NE.Nonempty a), st )
 nonemptyMaybe f (NE.Nonempty x rest) st0 =
     let
@@ -1605,6 +1669,11 @@ nonemptyMaybe f (NE.Nonempty x rest) st0 =
     ( changed2 NE.Nonempty x mx rest mr, st2 )
 
 
+{-| Returns a decision tree with `f` applied to the types on its tests' paths and in
+the expressions of its `Inline` leaves, or `Nothing` when `f` leaves them all alone. A
+`Chain`'s tests come before its success side and that before its failure side; a
+`FanOut`'s path comes before its edges and those before its fallback.
+-}
 deciderTypesMaybe : (MonoType -> st -> ( Maybe MonoType, st )) -> Decider MonoChoice -> st -> ( Maybe (Decider MonoChoice), st )
 deciderTypesMaybe f decider st0 =
     case decider of
@@ -1656,9 +1725,11 @@ mapCtorShapeTypes f shape =
     { shape | fieldTypes = List.map f shape.fieldTypes }
 
 
-{-| Applies `f` to every type in `expr` and in each expression below it,
-including closure and call ABI records, destructuring paths and decision-tree
-paths.
+{-| Applies `f` to the types in `expr` and in each expression below it: each
+expression's own type, and the types in closures, in a call's `captureAbi` and
+`evaluatorReturnType`, in local definitions, and on destructuring and
+decision-tree paths. A call's `printType` and `callbackStamp` are left as they
+are.
 -}
 mapExprTypes : (MonoType -> MonoType) -> MonoExpr -> MonoExpr
 mapExprTypes f expr =
@@ -1730,8 +1801,9 @@ mapClosureInfoTypes f info =
     }
 
 
-{-| Applies `f` to a call's `captureAbi` and its `evaluatorReturnType`, the only
-types a `CallInfo` holds.
+{-| Applies `f` to the types of a call's `captureAbi` and to its
+`evaluatorReturnType`. Its `printType` and the types in its `callbackStamp` are left
+as they are.
 -}
 mapCallInfoTypes : (MonoType -> MonoType) -> CallInfo -> CallInfo
 mapCallInfoTypes f info =
@@ -1765,7 +1837,8 @@ mapDefTypes f def =
             Mono.MonoTailDef n (List.map (\( nm, t ) -> ( nm, f t )) params) (mapExprTypes f e)
 
 
-{-| Applies `f` to a destructuring binding's type and to each step of its path.
+{-| Applies `f` to a destructuring binding's type and to the type at each step of
+its path.
 -}
 mapDestructorTypes : (MonoType -> MonoType) -> MonoDestructor -> MonoDestructor
 mapDestructorTypes f (Mono.MonoDestructor n path t) =
@@ -1805,8 +1878,8 @@ mapDtPathTypes f path =
             Mono.DtUnbox (f t) (mapDtPathTypes f rest)
 
 
-{-| Applies `f` to the paths of a decision tree's tests and to the expressions of
-its `Inline` leaves.
+{-| Applies `f` to the types on the paths of a decision tree's tests and to those
+in the expressions of its `Inline` leaves.
 -}
 mapDeciderTypes : (MonoType -> MonoType) -> Decider MonoChoice -> Decider MonoChoice
 mapDeciderTypes f decider =
@@ -1840,9 +1913,10 @@ mapChoiceTypes f choice =
 -- ============================================================================
 
 
-{-| Returns whether `p` holds for any `MonoType` stored in `node`, at the same
-positions `mapNodeTypes` reaches. It stops at the first type for which `p`
-holds.
+{-| Returns whether `p` holds for any `MonoType` stored in `node` at the positions
+the module docstring lists, which are those `mapNodeTypes` reaches. A call's
+`printType` and the types in its `callbackStamp` are not tested. It stops at the
+first type for which `p` holds.
 -}
 anyNodeType : (MonoType -> Bool) -> MonoNode -> Bool
 anyNodeType p node =
@@ -2022,7 +2096,7 @@ anyClosureInfoType p info =
 
 
 {-| Returns whether `p` holds for a call's `evaluatorReturnType` or a type in its
-`captureAbi`.
+`captureAbi`. Its `printType` and the types in its `callbackStamp` are not tested.
 -}
 anyCallInfoType : (MonoType -> Bool) -> CallInfo -> Bool
 anyCallInfoType p info =
@@ -2157,17 +2231,16 @@ anyChoiceType p choice =
 
 
 {-| Returns, for each entry of `nodes`, the SpecIds that the node's expression
-refers to through a `MonoVarGlobal`, at the same index, so the result is
-indexed by SpecId as `nodes` is. An empty entry stays `Nothing`. A SpecId
-appears once per reference, so it can be repeated, and the order is not
-meaningful.
+refers to through a `MonoVarGlobal`, at the same index. An empty entry stays
+`Nothing`. A SpecId appears once per reference, so it can be repeated.
 
-Every `MonoVarGlobal` counts, wherever it occurs: as the head of a call,
-inside a partial application, or as a value stored in data. A call's
-`fastEvaluatorSpec` is not read, so it adds no edge.
+Each `MonoVarGlobal` in the expression counts, wherever it occurs: as the head
+of a call, inside a partial application, or as a value stored in data. The
+SpecIds in a call's `fastEvaluatorSpec` and `callbackStamp` are not read, so they
+add no edge.
 
 `MonoCtor`, `MonoEnum`, `MonoExtern` and `MonoManagerLeaf` nodes hold no
-expression and refer to nothing.
+expression and give an empty list.
 
 -}
 collectSpecEdges : Array (Maybe MonoNode) -> Array (Maybe (List Mono.SpecId))
@@ -2175,8 +2248,9 @@ collectSpecEdges nodes =
     Array.map (Maybe.map specEdgesOfNode) nodes
 
 
-{-| Returns the SpecIds referred to by `MonoVarGlobal`s in `node`'s expression,
-or none for a node kind that has no expression.
+{-| Returns the SpecIds referred to by `MonoVarGlobal`s in `node`'s expression, one
+per occurrence, or none for a node kind that has no expression. SpecIds in a
+`CallInfo` are not included.
 -}
 specEdgesOfNode : MonoNode -> List Mono.SpecId
 specEdgesOfNode node =
@@ -2224,10 +2298,16 @@ specEdgesOfExpr body =
         body
 
 
-{-| Returns `expr` with every reference to the local `oldName` renamed to
-`newName`: variable uses, tail calls, and closure captures, whose names must
-change together with the uses inside the closure. Elm forbids shadowing, so
-every occurrence of the name is the same variable.
+{-| Returns `expr` with `oldName` renamed to `newName` in three places: the variable
+of a `MonoVarLocal`, the function a `MonoTailCall` names, and the name of a
+closure's capture, which has to agree with the uses inside the closure.
+
+The name stays as it is where a `MonoCase` names the variable it matches, at the
+root of a destructuring or decision-tree path, where a definition, a parameter or
+a destructuring binds it, and where a tail call names the parameter an argument
+is for. Scope is not looked at: a use of another variable called `oldName` is
+renamed too.
+
 -}
 renameLocal : String -> String -> Mono.MonoExpr -> Mono.MonoExpr
 renameLocal oldName newName expr =

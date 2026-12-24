@@ -1,20 +1,29 @@
 module Compiler.Monomorphize.Solver.FlowCheck exposing (Counts, check)
 
-{-| A check of the lambda sets of the specs the work loop made, independent of
-how they were computed (LSS\_046): wherever a function value goes from one place to
-another, the set of the place it comes from must be included in the set of the
-place it goes to. A set (`LSet`) is a claim that no other function is there, and
-translation turns a call of a place with one member into a call of that member, so
-a flow that is not included is a call that can run the wrong function.
+{-| Looks for mistakes in the lambda sets the monomorphizer computed, without
+relying on how it computed them.
 
-Test only: runs under bit 32 of `Config.TestConfig.loopCheck`.
+A lambda set (`LSet`) on the arrow of a function type claims that no other
+function can be there. Translation relies on the claim: it can turn a call
+through a set of one member into a direct call of that member, which runs the
+wrong function if the claim is false. So wherever a function value goes from one
+place to another, a _flow_, the set of the first place must be included in the
+set of the second. This module walks the translated specs and tests that for the
+flows it can see.
 
-The flows are: argument to parameter, for a call of a spec, a local or any other
-expression, and for a tail call; result of a callee to the call; body to the result
-of a function; branch to `if` or `case`; element to list, tuple and record; and a
-part taken out of a tuple or record. A parameter of a function type goes the
-other way. Parts taken out of a constructor are not checked, since the types of its
-fields are not in the graph; the parameters of a custom type are taken as covariant.
+It is for testing only, and runs under bit 32 of
+`Config.TestConfig.loopCheck`.
+
+Among the flows it tests are an argument to its parameter, the result of a
+callee to the call, the body of a function to its result, and a part taken out
+of a tuple or record. The branches of an `if` or `case`, and the elements of a
+list, tuple or record literal, are tested against the type of the place the
+whole goes to. Within a type, the parameters of a function flow the other way,
+and the arguments of a custom type are taken to flow the same way as the value.
+
+It proves nothing by finding nothing. A part taken out of a constructor or a
+list is not tested, and members made from one source function can count as the
+same.
 
 @docs Counts, check
 
@@ -30,9 +39,20 @@ import Hash
 import Kv
 
 
-{-| How many flows into a set there were; how many bring a member the set does
-not have (`bad`), or functions that are not known (`unknown`); how many reads out
-of a constructor were passed over; and a row for each flow that is not included.
+{-| What the check found.
+
+`flows` counts the arrows whose destination has an `LSet`, so one value whose
+type has several arrows can add several. Of those, `bad` counts the ones whose
+source has ⊤, or a member that matches none in the set, and `unknown` the ones
+whose source is an `LVar` or `LPartial`. Two different members can match when
+they are made from one source function. `skipped` counts the steps of
+destructuring paths that were not tested because they do not read a tuple or a
+record.
+
+`rows` has one line of tab-separated text for each bad or unknown flow: the word
+`flow`, the kind, the spec, the kind of place, what the source holds and what the
+destination holds. A set is shown by its first six members at most.
+
 -}
 type alias Counts =
     { flows : Int
@@ -43,6 +63,9 @@ type alias Counts =
     }
 
 
+{-| What the check of one spec needs to know: the registry's type for a SpecId,
+the label of the spec being checked, and the text that names a member.
+-}
 type alias Ctx =
     { typeOfSpec : Int -> Maybe Mono.MonoType
     , label : String
@@ -50,11 +73,13 @@ type alias Ctx =
     }
 
 
+{-| The types of the local variables bound so far, as their bindings give them.
+-}
 type alias Env =
     Dict Name Mono.MonoType
 
 
-{-| Checks every spec's node.
+{-| Checks the translated nodes in the state and returns what it found.
 -}
 check : S -> Counts
 check s =
@@ -99,13 +124,18 @@ check s =
         |> Tuple.second
 
 
+{-| Checks one node, whose spec has the type `key` in the registry. A function's
+parameters and body, or a value's expression, are checked against that type. A
+port's expression is only checked within. A node of any other kind has nothing
+to check.
+-}
 checkNode : Ctx -> Maybe Mono.MonoType -> Mono.MonoNode -> Counts -> Counts
 checkNode ctx key node acc =
     case node of
         Mono.MonoDefine e _ ->
             case ( e, key ) of
                 ( Mono.MonoClosure info body _, Just to ) ->
-                    -- The spec is the function its own arrows name.
+                    -- The closure's own outermost arrow is not compared with the spec's.
                     closure ctx (bindAll info.params Dict.empty) "key" info.params body to acc
 
                 ( _, Just to ) ->
@@ -127,18 +157,26 @@ checkNode ctx key node acc =
             acc
 
 
+{-| Returns the type of a local tail-recursive function, with one arrow for each
+parameter. The definition does not say what the sets of these arrows are, so they
+get ⊤.
+-}
 functionType : List ( Name, Mono.MonoType ) -> Mono.MonoType -> Mono.MonoType
 functionType params result =
     List.foldr (\( _, t ) r -> Mono.mFunction Mono.topDeclOther [ t ] r) result params
 
 
+{-| Returns the environment with the parameters added.
+-}
 bindAll : List ( Name, Mono.MonoType ) -> Env -> Env
 bindAll params env =
     List.foldl (\( n, t ) acc -> Dict.insert n t acc) env params
 
 
-{-| The type of the place an expression's value comes from: a variable's is its
-binding's, not the one the use carries.
+{-| Returns the type an expression's value is taken to have where it comes from.
+For a local variable in `env` that is the type `env` gives it, not the one the
+use carries. For a call it is what the callee's type leaves after the arguments,
+where that can be worked out. Otherwise it is the type the expression carries.
 -}
 typeIn : Ctx -> Env -> Mono.MonoExpr -> Mono.MonoType
 typeIn ctx env e =
@@ -159,6 +197,10 @@ typeIn ctx env e =
             Mono.typeOf e
 
 
+{-| Returns the type a function type leaves after `n` arguments, or `Nothing` when
+it does not take that many. When the arguments end inside a stage, the result
+is that of the whole stage, without the parameters still missing.
+-}
 afterArgs : Int -> Mono.MonoType -> Maybe Mono.MonoType
 afterArgs n t =
     if n <= 0 then
@@ -173,6 +215,8 @@ afterArgs n t =
                 Nothing
 
 
+{-| Returns a short name for a callee, for a row of the report.
+-}
 calleeName : Mono.MonoExpr -> String
 calleeName e =
     case e of
@@ -189,7 +233,8 @@ calleeName e =
             "expr"
 
 
-{-| The type whose parameters a callee's arguments go to.
+{-| Returns the type whose parameters a callee's arguments go to. For a spec that
+is its type in the registry.
 -}
 calleeType : Ctx -> Env -> Mono.MonoExpr -> Mono.MonoType
 calleeType ctx env e =
@@ -201,12 +246,15 @@ calleeType ctx env e =
             typeIn ctx env e
 
 
+{-| Checks the flows within each of the expressions.
+-}
 exprs : Ctx -> Env -> List Mono.MonoExpr -> Counts -> Counts
 exprs ctx env es acc =
     List.foldl (expr ctx env) acc es
 
 
-{-| Checks `e` and gives its value to a place of type `to`.
+{-| Checks the flows within `e`, and the flow of its value to a place of type
+`to`. `site` names the kind of place, for the report.
 -}
 into : Ctx -> Env -> String -> Mono.MonoType -> Mono.MonoExpr -> Counts -> Counts
 into ctx env site to e acc =
@@ -262,7 +310,8 @@ into ctx env site to e acc =
             flow ctx site (typeIn ctx env e) to (expr ctx env e acc)
 
 
-{-| `t` with the head set of `own`, a function's own.
+{-| Returns `t` with the annotation of its outermost arrow taken from `own`, when
+both are functions.
 -}
 withHead : Mono.MonoType -> Mono.MonoType -> Mono.MonoType
 withHead own t =
@@ -274,6 +323,9 @@ withHead own t =
             t
 
 
+{-| Returns a type with only the outermost arrow of `t`, so that a flow between
+two such types compares nothing else. A type that is not a function gives unit.
+-}
 headOnly : Mono.MonoType -> Mono.MonoType
 headOnly t =
     case t of
@@ -284,7 +336,7 @@ headOnly t =
             Mono.MUnit
 
 
-{-| Checks a local definition and binds its name.
+{-| Checks a local definition, and returns the environment with its name added.
 -}
 letBound : Ctx -> Env -> Mono.MonoDef -> Counts -> ( Env, Counts )
 letBound ctx env def acc =
@@ -306,11 +358,17 @@ letBound ctx env def acc =
             ( env1, expr ctx (bindAll params env1) rhs acc )
 
 
+{-| Checks a destructuring: the flows along its path, and the flow from the end of
+the path to the variable it binds, of type `t`.
+-}
 destructed : Ctx -> Env -> Mono.MonoPath -> Mono.MonoType -> Counts -> Counts
 destructed ctx env path t acc =
     flow ctx "path" (Mono.getMonoPathType path) t (pathFlow ctx env path acc)
 
 
+{-| Checks the flows within an expression, without the flow of its value to
+wherever it goes.
+-}
 expr : Ctx -> Env -> Mono.MonoExpr -> Counts -> Counts
 expr ctx env e acc =
     case e of
@@ -368,6 +426,9 @@ expr ctx env e acc =
             into ctx env "within" (Mono.typeOf e) e acc
 
 
+{-| Checks the expression given for a record field, and its flow to the field of
+that name in `recordType`.
+-}
 field : Ctx -> Env -> Mono.MonoType -> ( Name, Mono.MonoExpr ) -> Counts -> Counts
 field ctx env recordType ( name, e ) acc =
     case recordType of
@@ -383,6 +444,10 @@ field ctx env recordType ( name, e ) acc =
             expr ctx env e acc
 
 
+{-| Checks the branches held in the leaves of a decision tree, and the flow of
+their values to a place of type `t`. A leaf that jumps to a branch is passed
+over.
+-}
 choices : Ctx -> Env -> String -> Mono.MonoType -> Mono.Decider Mono.MonoChoice -> Counts -> Counts
 choices ctx env site t decider acc =
     case decider of
@@ -399,8 +464,9 @@ choices ctx env site t decider acc =
             List.foldl (\( _, d ) m -> choices ctx env site t d m) (choices ctx env site t fallback acc) (NE.toList tests)
 
 
-{-| The parts a path passes: a tuple's or record's part goes to the type the
-path has after it, and the root variable's to the path's root.
+{-| Checks the flows along a destructuring path: from the root variable's binding
+to the path's root, and from each part of a tuple or record to the type the path
+gives that part. Other steps are counted as skipped.
 -}
 pathFlow : Ctx -> Env -> Mono.MonoPath -> Counts -> Counts
 pathFlow ctx env path acc =
@@ -443,13 +509,17 @@ pathFlow ctx env path acc =
             pathFlow ctx env inner (skip acc)
 
 
+{-| Counts one path step that is not tested.
+-}
 skip : Counts -> Counts
 skip acc =
     { acc | skipped = acc.skipped + 1 }
 
 
-{-| Gives the arguments to the parameters of `calleeT` and what is left of it to the
-call, at type `t`.
+{-| Checks the arguments of a call, their flow to the parameters of `calleeT`, and
+the flow of what is left of that type to the type `t` of the call. If `calleeT`
+has too few parameters, the arguments past them are only checked within, and the
+result is not tested.
 -}
 arguments : Ctx -> Env -> String -> Mono.MonoType -> List Mono.MonoExpr -> Mono.MonoType -> Counts -> Counts
 arguments ctx env site calleeT args t acc =
@@ -477,7 +547,9 @@ arguments ctx env site calleeT args t acc =
                     exprs ctx env args acc
 
 
-{-| A function's own type against the parameters and the body it is made of.
+{-| Checks the parameters and body of a function against its type `t`: each
+parameter of the type flows to the parameter of the function, and the body to
+the result. If `t` has too few parameters, the body is only checked within.
 -}
 closure : Ctx -> Env -> String -> List ( Name, Mono.MonoType ) -> Mono.MonoExpr -> Mono.MonoType -> Counts -> Counts
 closure ctx env site params body t acc =
@@ -503,7 +575,8 @@ closure ctx env site params body t acc =
             expr ctx env body acc
 
 
-{-| Counts what goes from a place of type `from` to one of type `to`.
+{-| Tests the flow from a place of type `from` to one of type `to`, arrow by
+arrow. Parts of the two types that do not have the same shape are passed over.
 -}
 flow : Ctx -> String -> Mono.MonoType -> Mono.MonoType -> Counts -> Counts
 flow ctx site from to acc =
@@ -538,6 +611,9 @@ flow ctx site from to acc =
             acc
 
 
+{-| Tests one arrow of a flow, from the annotation `from` to the annotation `to`.
+Nothing is counted unless `to` is an `LSet`.
+-}
 includes : Ctx -> String -> Mono.LambdaSetAnno -> Mono.LambdaSetAnno -> Counts -> Counts
 includes ctx site from to acc =
     case to of
@@ -572,8 +648,10 @@ includes ctx site from to acc =
             acc
 
 
-{-| A global's function has one id before its type is ground and another after; both
-name the same code.
+{-| Returns whether the printed keys of two members agree in their first two parts,
+which say what kind of member it is and name the function. The type or spec comes
+after them, and one function can have a member for each. For a partial application
+the number of arguments must agree too.
 -}
 sameFunction : Ctx -> Int -> Int -> Bool
 sameFunction ctx a b =

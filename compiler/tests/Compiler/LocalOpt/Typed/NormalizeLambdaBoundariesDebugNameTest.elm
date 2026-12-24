@@ -1,16 +1,12 @@
 module Compiler.LocalOpt.Typed.NormalizeLambdaBoundariesDebugNameTest exposing (suite)
 
-{-| Regression test for a bug in
-`Compiler.LocalOpt.Typed.NormalizeLambdaBoundaries.renameExpr` (S2 list,
-NormalizeLambdaBoundaries.elm lines 199 and 223).
+{-| `Compiler.LocalOpt.Typed.NormalizeLambdaBoundaries` merges the lambdas of a `case`'s branches
+into the enclosing function and renames each branch's parameters to fresh names. A `VarDebug` node
+holds the name of a `Debug` function, not of a local, so the renaming must leave it alone. If it
+did not, a branch parameter called `log` would turn `Debug.log` into a `Debug` function that does
+not exist.
 
-Fixed 2026-10-28 (plans/review-bug-triage-fixes.md, item 3.4); the text
-below describes the old behaviour.
-
-`renameExpr` applies the rename environment to the name inside a `VarDebug`
-node, which is the name of a `Debug` function (`log`, `todo`, ...), not a local
-variable. When a case boundary is merged and a branch's lambda parameter has
-the same name as a `Debug` function used in that branch, as in
+The fixture is the typed graph of
 
     f : Bool -> String -> String
     f b =
@@ -21,13 +17,9 @@ the same name as a `Debug` function used in that branch, as in
             False ->
                 \log -> log
 
-the branch is renamed with `log -> log_hl_0` and the `VarDebug "log"` becomes
-`VarDebug "log_hl_0"`, a `Debug` function that does not exist.
-
-The graph is built by hand because the mock interfaces the test pipeline
-canonicalizes against have no `Debug` module. The check: after
-`normalizeLocalGraph`, every `VarDebug` in the graph is still named `log`
-(and the case boundary was merged, so the rename really happened).
+built by hand, because the interfaces that test programs are canonicalized against have no `Debug`
+module. The test checks that after `normalizeLocalGraph` the function `f` has two parameters, which
+shows that the lambdas were merged, and that its one `VarDebug` is still named `log`.
 
 -}
 
@@ -48,6 +40,8 @@ import Expect
 import Test exposing (Test)
 
 
+{-| The one test the module docstring describes.
+-}
 suite : Test
 suite =
     Test.test "Regression: merging a case boundary does not rename a Debug function" <|
@@ -69,35 +63,46 @@ suite =
                         []
                         data.nodes
             in
-            -- Two parameters: the boundary was merged. One VarDebug, still `log`.
             Expect.equal [ ( 2, [ "log" ] ) ] found
 
 
+{-| The module that `f` is defined in.
+-}
 testHome : ModuleName.Canonical
 testHome =
     ModuleName.Canonical ( "eco", "example" ) "Test"
 
 
+{-| The type `String`.
+-}
 tString : Can.Type Name
 tString =
     Can.TType ModuleName.string "String" []
 
 
+{-| The type `Bool`.
+-}
 tBool : Can.Type Name
 tBool =
     Can.TType ModuleName.basics "Bool" []
 
 
+{-| Builds the metadata of an expression of type `t` with no solver variable.
+-}
 meta : Can.Type Name -> TOpt.Meta Name
 meta t =
     { tipe = t, tvar = Nothing }
 
 
+{-| The type `String -> String`, which both branches have.
+-}
 strToStr : Can.Type Name
 strToStr =
     Can.tLambda tString tString
 
 
+{-| The `True` branch, `\log -> Debug.log "x" log`.
+-}
 branchLog : TOpt.Expr Name
 branchLog =
     TOpt.Function Nothing
@@ -110,11 +115,15 @@ branchLog =
         (meta strToStr)
 
 
+{-| The `False` branch, `\log -> log`.
+-}
 branchId : TOpt.Expr Name
 branchId =
     TOpt.Function Nothing [ ( "log", tString ) ] (TOpt.VarLocal "log" (meta tString)) (meta strToStr)
 
 
+{-| The `case` on `b`, with both branches in its jump list.
+-}
 caseExpr : TOpt.Expr Name
 caseExpr =
     TOpt.Case "b"
@@ -124,11 +133,15 @@ caseExpr =
         (meta strToStr)
 
 
+{-| The type of `f`.
+-}
 fType : Can.Type Name
 fType =
     Can.tLambda tBool strToStr
 
 
+{-| A graph whose one node defines `f`.
+-}
 graph : TOpt.LocalGraph Name
 graph =
     TOpt.LocalGraph
@@ -144,6 +157,9 @@ graph =
         }
 
 
+{-| Returns the number of parameters of a function's outermost lambda, and 0 for an expression that
+is not a lambda.
+-}
 paramCount : TOpt.Expr Name -> Int
 paramCount expr =
     case expr of
@@ -157,6 +173,9 @@ paramCount expr =
             0
 
 
+{-| Returns the names in the `VarDebug` nodes of an expression. It looks inside functions, calls and
+`case`s, the only expressions of the fixture that hold others.
+-}
 debugNames : TOpt.Expr Name -> List Name
 debugNames expr =
     case expr of
@@ -179,6 +198,8 @@ debugNames expr =
             []
 
 
+{-| Returns the names in the `VarDebug` nodes of a decision tree's inline leaves.
+-}
 deciderDebugNames : TOpt.Decider (TOpt.Choice Name) -> List Name
 deciderDebugNames d =
     case d of

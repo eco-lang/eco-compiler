@@ -2,16 +2,18 @@ module TestLogic.Generate.CodeGen.KernelDeclAbiPolicy exposing (expectKernelDecl
 
 {-| A kernel is a function implemented by the runtime rather than in Elm, and
 the generated MLIR declares kernels as top-level `func.func` ops marked
-`is_kernel`. This module checks the types on those declarations against the
-backend ABI policy (KERN\_006).
+`is_kernel`. The compiler alone decides the types on those declarations, and the
+lowering to LLVM takes them as they are, so a wrong one would call the runtime's
+function with values in the wrong form. This module checks the types against the
+backend ABI policy.
 
 `Compiler.GenerateMlir.KernelAbi.kernelBackendAbiPolicy` is `ElmDerived` for
 every kernel: each parameter and the result get `Types.monoTypeToAbi` of their
-Mono type. That function only ever yields `i64` (Int), `f64` (Float), `i32`
-(Char) or `!eco.value` (everything else, Bool included, REP\_ABI\_001). So
+Mono type. That function yields `i64` (Int, or a `number` type variable), `f64`
+(Float), `i32` (Char) or `!eco.value` (any other type, Bool included). So
 `expectKernelDeclAbiPolicy` compiles a source module to MLIR, takes every
 top-level `func.func` whose `is_kernel` attribute is true, whatever its symbol
-prefix (`Elm_Kernel_` or `Eco_Kernel_`), and reports a declaration
+prefix (`Elm_Kernel_`, `Eco_Kernel_` or another), and reports a declaration
 
   - that has no `function_type` attribute, or one that is not a function type,
   - whose function type does not have exactly one result,
@@ -23,16 +25,16 @@ prefix (`Elm_Kernel_` or `Eco_Kernel_`), and reports a declaration
     `f64` or `i32`. A parameter suffix is chosen because one of the instance's
     parameters is that primitive, and `ElmDerived` must then type that
     parameter unboxed; a result suffix (`Crash.crash`, `Debug.todo`,
-    `Dynamic.unsafeValue`, plans/primitive-boxing-elimination.md) because the
-    call's result is, and the result must then be unboxed.
-    The one exception is the element suffix of the kernels that build an
-    array or list from a closure (`JsArray.map`, `initialize`, `indexedMap`
-    and `initializeFromList`, `List.map2` to `map5`; HEAP\_046): it names the
-    element type of the result, not a parameter, so it is stripped first and
-    the rest of the symbol checked the same way (`initialize_Int_Float` still
-    needs its `i64`).
+    `Dynamic.unsafeValue`) because the call's result is, and the result must
+    then be unboxed. The one exception is the element suffix of some kernels
+    that build an array or a list (`JsArray.map`, `initialize`, `indexedMap`
+    and `initializeFromList`, `List.map2` to `map5`): it names the element type
+    of what they build, not a parameter, so it is stripped first and the rest
+    of the symbol checked the same way (`initialize_Int_Float` still needs its
+    `i64`).
 
-Among what is not tested: which parameter the suffix refers to, that an
+Among what is not tested: which parameter the suffix refers to, or whether it
+refers to the result; the element suffix that is stripped; that an
 unsuffixed kernel's types match the Mono types at its call sites (that is
 `KernelDeclInstanceConsistency`), and the LLVM lowering of the declarations.
 
@@ -87,9 +89,9 @@ checkKernelDeclAbiPolicy mlirModule =
     List.concatMap checkKernelFunc kernelFuncOps
 
 
-{-| Returns the policy violations of one kernel declaration. The case on
-`kernelBackendAbiPolicy` makes this check revisit its rules if a second policy
-is ever added.
+{-| Returns the violation, if any, of one kernel declaration, as a list of at
+most one. The case on `kernelBackendAbiPolicy` is there so that adding a second
+policy stops this module compiling until its rules are revisited.
 -}
 checkKernelFunc : MlirOp -> List Violation
 checkKernelFunc op =
@@ -149,7 +151,7 @@ checkKernelFunc op =
                     violation "missing function_type attribute"
 
 
-{-| Whether `t` is in the image of `Types.monoTypeToAbi`.
+{-| Returns whether `t` is a type that `Types.monoTypeToAbi` can give.
 -}
 isElmDerivedAbiType : MlirType -> Bool
 isElmDerivedAbiType t =
@@ -234,6 +236,9 @@ suffixPrimitive symName =
         Nothing
 
 
+{-| Returns a short text form of `t` for failure messages. A named struct is
+written with its leading `!`, and every function type as `function`.
+-}
 typeToString : MlirType -> String
 typeToString t =
     case t of

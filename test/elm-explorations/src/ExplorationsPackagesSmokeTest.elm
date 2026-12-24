@@ -30,6 +30,8 @@ main =
         }
 
 
+{-| Logs one value from each of the four imported packages.
+-}
 report : ()
 report =
     let

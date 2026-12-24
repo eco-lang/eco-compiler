@@ -1,34 +1,39 @@
 module Compiler.GenerateMlir.PatternsWideFieldProjectionTest exposing (suite)
 
-{-| Pins the result type at which `Compiler.GenerateMlir.Patterns` projects a
-field of a wide object out of a pattern match: a field past the 24 slots a
-Custom header bitmap describes, and a record field past the 26 slots of the old
-Elm-side record bitmap. The layouts have no index cap
-(`Compiler.GenerateMlir.Types.computeCtorLayout`, `computeRecordLayout`,
-HEAP\_019), so a primitive field is stored and projected unboxed at any index
-(bug B3 of `plans/wide-object-tail-kind-words.md` read such a record field raw
-while it was stored boxed).
+{-| A pattern match reads a field of an object with a projection op, whose result
+type must agree with how the field is stored: an Int is stored raw and a String as a
+boxed value. If the two disagreed for fields far into a wide object, a program would
+take a pointer for a number or a number for a pointer. These tests pin the result
+type for such fields.
 
-The four programs are also catalogue cases of `SourceIR.WideObjectCases`, where
-`TestLogic.Generate.CodeGen.DestructorTypeProjectionTest` checks that no
-projection is followed by a spurious unbox. Here each is compiled with
-`TestLogic.TestPipeline.runToMlir`, and the tests establish:
+The rule under test is that every Int field of a constructor or record is stored raw,
+whatever its index (`Compiler.GenerateMlir.Types.computeCtorLayout`,
+`computeRecordLayout`). A constructor's object records how its first 24 fields are
+stored in one bitmap, and how later ones are in extra words at its end, so field 24,
+counted from 0, is the first of the later ones.
 
-  - field 24 of `type Wide = Wide Int ... Int Int` (25 `Int` fields), read by
+Each program is compiled with `TestLogic.TestPipeline.runToMlir`, and the tests
+establish:
+
+  - in `type Wide = Wide Int ... Int Int` (25 `Int` fields), field 24, read by
     `lastField` with a `case`, is projected by an `eco.project.custom` as
     `i64`;
-  - field 24 of the same type with a `String` field 24 is projected as
+  - field 24 of the same type with a `String` in that place is projected as
     `!eco.value`;
   - field 24 of `type Wide a = Wide Int ... Int a`, read by a function
-    polymorphic in `a` and used at `Int`, is projected as `i64` in the
-    specialization;
+    polymorphic in `a` and used at `Int`, is projected as `i64`;
   - in `viaPat { f27, f25 } = f27 * 1000 + f25` on a record of 28 `Int`
-    fields, an `eco.project.record` reads field 27 as `i64`, and no
-    `eco.project.record` reads a field the record's layout stores boxed as a
-    primitive (`checkRecordFieldProjection`).
+    fields, an `eco.project.record` reads field 27 as `i64`. The test also makes
+    the check of `checkRecordFieldProjection`, that no field stored boxed is read
+    as a primitive, which has nothing to look at while the layout stores every
+    field of this record raw.
 
-Each also requires at least one projection op of its kind, so a match
-optimised away fails rather than passing vacuously.
+A test fails with a message of its own when the MLIR has no projection op of the
+kind it looks for, as when the match was optimised away.
+
+`SourceIR.WideObjectCases` has the same four programs, and
+`TestLogic.Generate.CodeGen.DestructorTypeProjectionTest` checks there that no
+constructor field is projected boxed and then unboxed.
 
 Among what is not tested: `Float` and `Char` fields, and record fields read by
 field access rather than by a pattern.
@@ -75,7 +80,7 @@ import TestLogic.Generate.CodeGen.Invariants exposing (violationsToExpectation)
 import TestLogic.TestPipeline exposing (runToMlir)
 
 
-{-| The four pins of the module docstring.
+{-| Three tests of field 24 of a constructor and one of field 27 of a record.
 -}
 suite : Test
 suite =
@@ -199,8 +204,8 @@ polyWideCtor =
 
 {-| Compiles `viaPat { f27, f25 } = f27 * 1000 + f25` on a record of 28 `Int`
 fields `f00`..`f27`, with `testValue = viaPat { f00 = 0, ..., f27 = 27 }`, and
-passes when it holds an `eco.project.record` of field 27 at `i64` and no raw
-read of a field the layout stores boxed.
+passes when it holds an `eco.project.record` of field 27 at `i64` and
+`checkRecordFieldProjection` finds no violation.
 -}
 expectRecordField27 : Expectation
 expectRecordField27 =

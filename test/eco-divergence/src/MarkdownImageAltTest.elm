@@ -1,8 +1,13 @@
 module MarkdownImageAltTest exposing (main)
 
-{-| The alt text of an image whose description has markup (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, step 11): marked writes the description's raw source as `alt`; eco writes its plain text, as CommonMark specifies.
-The DIVERGENCE line is the text `marked` gives inside the package's widget (test/scripts/marked-reference.js),
-in the same form as the CHECK line.
+{-| The `alt` text of an image whose description has markup. Eco must write the description's
+plain text, as CommonMark recommends, so `a *b*` gives `a b`.
+
+`marked` writes the description's raw source.
+
+The DIVERGENCE line records what `marked`, the parser inside the package's JavaScript kernel,
+gives for the same text, as test/scripts/marked-reference.js prints it. It is not an assertion.
+
 -}
 
 -- DIVERGENCE: marked gives <div><p><img src="u" alt="a *b*"></p>\n</div>
@@ -16,6 +21,8 @@ import Stream
 import System
 
 
+{-| Options with GitHub-flavoured Markdown on, tables off and `sanitize` on.
+-}
 options : Markdown.Options
 options =
     { githubFlavored = Just { tables = False, breaks = False }

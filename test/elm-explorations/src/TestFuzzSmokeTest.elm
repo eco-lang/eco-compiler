@@ -1,11 +1,16 @@
 module TestFuzzSmokeTest exposing (main)
 
-{-| Fuzz tests run through `Test.Runner` (plans/eco-0.3.0-elm-explorations-05-test-kernels.md,
-step 5): generation and shrinking over Int, Float, String, Char, List, Array,
-Maybe, Result, tuples, `oneOf`, `frequency`, `andThen` and ranges. The inputs
-differ between backends (eco's Bitwise is 64-bit natively and on the JVM:
-ruling M2), so only the outcome of each test is printed, and every failing
-property fails for every input set: the shapes match everywhere.
+{-| Fuzz tests of elm-explorations/test run through `Test.Runner`: inputs are generated, and those
+that fail are shrunk.
+
+The fuzzers cover Int, Float, String, Char, List, Array, `Maybe`, `Result`, pairs, a custom type,
+ranges, `oneOf`, `oneOfValues`, `frequency` and `andThen`.
+
+The generated inputs differ between backends, because eco's `Bitwise` works on 64 bits natively
+and on the JVM. So only the outcome of each test is printed, and the properties are chosen so that
+the outcome is meant to be the same on each backend. A test whose name ends in `fails` is meant to
+fail.
+
 -}
 
 -- CHECK: fuzz / int identity: ["pass"]
@@ -39,17 +44,24 @@ import Test exposing (Test, describe, fuzz, fuzz2, fuzz3)
 import TestRunnerHelp
 
 
+{-| A custom type to fuzz, with and without a payload.
+-}
 type Color
     = Red
     | Green
     | Blue Int
 
 
+{-| A fuzzer for `Color`, whose `Blue` payload is from 0 to 255 and so is never the -1 that the
+`custom type` test compares with.
+-}
 color : Fuzzer Color
 color =
     Fuzz.oneOf [ Fuzz.constant Red, Fuzz.constant Green, Fuzz.map Blue (Fuzz.intRange 0 255) ]
 
 
+{-| The fuzz tests, one per fuzzer or combinator, and some that are meant to fail.
+-}
 suite : Test
 suite =
     describe "fuzz"

@@ -1,11 +1,17 @@
 module TensorProps exposing (suite)
 
-{-| Properties of `Tensor` (plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md): `reshape`
-round trips, `transpose (transpose t) == t`, broadcasting commutes for `add` and `mul`,
-`fromBytes (toBytes t) == Just t`, and the sum of a `concat` is the sum of the sums for integer data.
+{-| Properties of `Tensor` that hold for generated shapes and element types, where the example tests
+could miss a shape such as an empty tensor or a scalar.
 
-Run by eco-test on native, JVM and node workers: the `tensor` entry of the eco-test compatibility corpus
-(eco-test/tests/compat/compare.py; plan 12 of the series, Design 6), which expects 6 passing tests.
+  - Reshaping a tensor to one dimension and back gives the same tensor.
+  - Transposing twice gives the same tensor.
+  - `add` and `mul` of a matrix and a row give the same result in either argument order.
+  - `fromBytes` of `toBytes`, with the element type and shape of the original, gives it back.
+  - For two `I64` vectors, the sum of their `concat` is the sum of their sums.
+
+`eco-test/tests/compat/compare.py` runs this suite as its `tensor` entry, on the native, JVM or
+JavaScript target, and expects 6 passing tests.
+
 -}
 
 import Expect
@@ -14,13 +20,15 @@ import Tensor exposing (DType(..), Tensor)
 import Test exposing (Test, describe, fuzz, fuzz2)
 
 
+{-| A fuzzer for the six element types.
+-}
 dtypes : Fuzzer DType
 dtypes =
     Fuzz.oneOfValues [ F64, F32, I64, I32, U8, Boolean ]
 
 
-{-| A tensor of rank 0 to 3, each dimension 0 to 4, with small integer elements (exact in every
-element type but Boolean, where they become 0 or 1).
+{-| A fuzzer for a tensor of rank 0 to 3 with each dimension 0 to 4. Its elements
+count up from 0, which is exact in every element type but `Boolean`, where they become 0 or 1.
 -}
 tensor : Fuzzer Tensor
 tensor =
@@ -33,7 +41,8 @@ tensor =
         (Fuzz.listOfLengthBetween 0 3 (Fuzz.intRange 0 4))
 
 
-{-| A rank-2 tensor `[m,n]` and a row `[n]` of the same element type, not Boolean.
+{-| A fuzzer for a tensor of shape `[ m, n ]` and a row of shape `[ n ]` with the same element
+type, which is not `Boolean` because `Boolean` tensors have no arithmetic.
 -}
 matrixAndRow : Fuzzer ( Tensor, Tensor )
 matrixAndRow =
@@ -50,6 +59,8 @@ matrixAndRow =
         (Fuzz.intRange 1 4)
 
 
+{-| The six properties.
+-}
 suite : Test
 suite =
     describe "Tensor"

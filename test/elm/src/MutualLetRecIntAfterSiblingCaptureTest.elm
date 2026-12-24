@@ -3,21 +3,23 @@ module MutualLetRecIntAfterSiblingCaptureTest exposing (main)
 {-| Mutually recursive `let`-bound functions that capture an unboxed Int after a sibling closure
 compute the right result.
 
-In `upTo`, `go` captures the Int `lo`, then its sibling `step`, then the Int `hi`. `upTo 2 5` counts `n` from `0` and stops at `hi`, so it returns `[0,1,2,3,4]`.
+In `upTo`, `go` captures the Int `lo`, then its sibling `step`, then the Int `hi`. `upTo 2 5` counts
+`n` from `0` and stops at `hi`, so it returns `[0,1,2,3,4]`.
 
-`takeBetween` is elm-explorations/test's `Fuzz.listOfLengthBetween` (PR #38) with its random
-choices replaced by a list of `Bool`s: `go` captures the Int `lo`, its sibling `addItem`, the Int
-`hi`, the closure `end` and the Float `threshold`. It adds items `0, 10, 20, ...` while the length
-is below `lo`, stops at `hi`, and in between adds one more while the next choice is `True` and the
-length is below `threshold`.
+`takeBetween` is `Fuzz.listOfLengthBetween` of elm-explorations/test with its random choices
+replaced by a list of `Bool`s: `go` captures the Int `lo`, its sibling `addItem`, the Int `hi`, the
+closure `end` and the Float `threshold`. It adds items `0, 10, 20, ...` while the length is below
+`lo`, stops at `hi`, and in between adds one more while the next choice is `True` and the length is
+below `threshold`.
 
 
 ## eco
 
-`generateLetGroup` puts a group member's sibling captures after the others in its `$cap`
-evaluator, but `AbiCloning` recorded the capture types in the order written. An unboxed `i64`
-capture after a sibling then made `eco.papExtend`'s `_capture_abi` disagree with the evaluator, and
-lowering failed with `CGEN_CLOSURE_005`.
+A closure of such a group is laid out with its captured siblings after its other captures, whatever
+order the source uses them in. `Compiler.MonoOpt.LetGroup.orderGroupCaptures` puts the capture list
+in that order before `Compiler.MonoOpt.AbiCloning` records the capture types. If the types were
+recorded in the order written, an Int captured after a sibling would make them disagree with the
+closure's evaluator, and lowering would fail.
 
 -}
 
@@ -30,7 +32,8 @@ lowering failed with `CGEN_CLOSURE_005`.
 import Html exposing (text)
 
 
-{-| Returns the Ints from `0` up to, but not including, `hi`; `lo` only decides which branch steps.
+{-| Returns the Ints from `0` up to, but not including, `hi`, when `lo` is not above `hi`. `lo` then
+only decides which branch steps.
 -}
 upTo : Int -> Int -> List Int
 upTo lo hi =

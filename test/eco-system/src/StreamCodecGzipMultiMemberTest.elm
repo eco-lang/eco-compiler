@@ -1,17 +1,17 @@
 module StreamCodecGzipMultiMemberTest exposing (main)
 
-{-| STREAM-03 (plans/kernel-lib-bug-fixes.md): `Stream.Transformation.gunzip` on two concatenated
-gzip members (`gzip -c a; gzip -c b`, what `zcat` and Node's `zlib.gunzipSync` accept). Eco's
-inflate stops at the first member's end and fails on the rest ("Junk found after end of compressed
-data."). Decision D30: this is deliberate and documented (system-kernel/src/Stream/Transformation.elm,
-matching WHATWG `DecompressionStream`), so the test PINS the rejection, and the bug is closed.
+{-| A gzip file may be several complete gzip streams, called members, one after another, which is
+what `gzip -c a; gzip -c b` writes and what `zcat` and node's `zlib.gunzipSync` accept.
+`Stream.Transformation.gunzip` deliberately does not: it takes one member, as the WHATWG
+`DecompressionStream` does, and fails on what follows. Without this test a backend could accept the
+second member, or drop it without a word.
 
-The input is `zlib.gzipSync('hello ')` (26 bytes) followed by `zlib.gzipSync('world')` (25 bytes),
-written by node and fed three ways: as one chunk, split exactly at the member boundary, and in
-1-byte chunks (the second member's `1f 8b` straddles a chunk boundary). The pinned lines were
-recorded from the native build. On JS, node's Gunzip would decode both members (`hello world`), so
-the JS twin (Eco/Kernel/Stream.js `_Stream_zlibCodec`) parses the gzip framing itself around an
-InflateRaw and rejects the second member as native does.
+On JavaScript that takes care, because node's Gunzip would decode both members (`hello world`). The
+codec in Eco/Kernel/Stream.js therefore reads the gzip framing itself, around node's InflateRaw.
+
+The input is the texts "hello " and "world" as two members. It is fed as one chunk, split exactly
+where the second member starts, and in chunks of one byte, so that the two bytes that open the
+second member come in different chunks. Each way must fail with the same message.
 
 -}
 
@@ -29,18 +29,24 @@ import System
 import Task exposing (Task)
 
 
-{-| node -e "z=require('zlib'); console.log(Buffer.concat([z.gzipSync('hello '), z.gzipSync('world')]).toString('base64'))"
+{-| Two gzip members, the texts "hello " and "world", one after the other. Made in node, with
+`z` as `require('zlib')`, by
+`Buffer.concat([z.gzipSync('hello '), z.gzipSync('world')]).toString('base64')`.
 -}
 twoMembers : Bytes
 twoMembers =
     base64ToBytes "H4sIAAAAAAAAA8tIzcnJVwAA9vmB7QYAAAAfiwgAAAAAAAADK88vykkBAEMRdzoFAAAA"
 
 
+{-| The number of bytes in the first member; the second has 25.
+-}
 firstMemberLength : Int
 firstMemberLength =
     26
 
 
+{-| Returns the text that `gunzip` makes of `chunks`, or `err` and the reason it failed.
+-}
 gunzipChunks : List Bytes -> Task x String
 gunzipChunks chunks =
     Stream.fromList chunks

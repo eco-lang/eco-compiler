@@ -1,7 +1,7 @@
 module SystemExitTaskCodeTest exposing (main)
 
-{-| `System.exitWithCodeTask 7`, run deep in a task chain, ends the program at once with status
-7, and nothing after it runs (plans/compiler-io-on-eco-system.md P1.2).
+{-| `System.exitWithCodeTask 7`, run in the middle of a chain of tasks, must end the program at once
+with status 7. The write after it must not run.
 -}
 
 -- CHECK: before exit

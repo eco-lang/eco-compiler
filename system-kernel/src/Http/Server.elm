@@ -26,25 +26,22 @@ together with a fresh [`Response`](#Response), which the program builds up and
         )
 
 A response answers the one request it arrived with. It carries that request's _response key_,
-the server's name for a request that is still waiting for its answer. The key is released when
-the request is answered, when [`upgradeRequest`](#upgradeRequest) takes the request over, and
-when the request's connection goes away. From then on, sending the response writes nothing, so a
-request is answered at most once however often its response is sent.
+the server's name for a request that is waiting for its answer. A key is good for one answer at
+most: once the request has been answered, [`upgradeRequest`](#upgradeRequest) has taken it over,
+or its client has gone, sending the response writes nothing (see [`send`](#send)).
 
 The server speaks HTTP/1.0 and HTTP/1.1, HTTP/2 over TLS, or both, as its `protocols` say (see
-[`ListenOptions`](#ListenOptions)). Over HTTP/1 a connection is kept alive and serves one request
-after another; requests a client sends ahead of their answers (pipelining) are handed to the
-program one at a time, in order, each once the one before it has been answered. Over HTTP/2
-several requests on one connection are handed over at once and answered independently.
+[`ListenOptions`](#ListenOptions)). Over HTTP/1 a connection can serve one request after another;
+requests a client sends ahead of their answers (pipelining) are handed to the program one at a
+time, in order, each once the one before it has been answered. Over HTTP/2 several requests on one
+connection can be handed over at once and are answered independently.
 
-The server checks every request against its limits and the HTTP rules before the program sees
-it. A request that breaks them never arrives: the server answers it itself, with a status such
-as 400, 413 or 431, or over HTTP/2 may reset its stream instead.
+The server checks a request against its limits and some rules of HTTP before handing it over. A
+request that fails a check does not reach the program: the server answers it itself, with a status
+such as 400, 413 or 431, or ends its HTTP/2 stream or its connection.
 
 Starting a server fails with this module's own [`Error`](#Error). On the native backend under
-Windows no server can be started (`listen` and `listenOnHost` fail with
-[`NotSupported`](#ErrorKind)), and an `onRequest` subscription stops the program with a fatal
-error.
+Windows no server can be started.
 
 
 ## Servers
@@ -113,8 +110,8 @@ import WebSocket.Internal
 
 {-| An HTTP server that [`listen`](#listen) or [`listenOnHost`](#listenOnHost) started.
 
-A `Server` stays usable after it has been closed: [`endpoint`](#endpoint) still answers, and
-closing it again does nothing.
+After it has been closed, [`endpoint`](#endpoint) still answers, and closing it again does nothing
+more.
 
 -}
 type Server
@@ -127,15 +124,18 @@ type Server
     Http.Server.listenOnHost "localhost" 8080
 
 An address literal such as `"127.0.0.1"` or `"::1"` is used as it is. A name is resolved, and the
-server listens on one of its addresses; natively that is the first IPv4 address that can be used,
-if there is one. The empty string listens on every interface: natively on `0.0.0.0`, so on IPv4
-only, and on the JavaScript backend on Node's default, `::` where IPv6 is available. Port 0 lets
-the system pick a free port, which [`endpoint`](#endpoint) reports.
+server listens on one of its addresses; natively and on the JVM that is the first IPv4 address that
+can be used, if there is one. The empty string listens on every interface: natively and on the JVM
+on `0.0.0.0`, so on IPv4 only, unless that fails, and on the JavaScript backend on Node's default,
+`::` where IPv6 is available. Port 0 lets the system pick a free port, which
+[`endpoint`](#endpoint) reports.
 
-A name that cannot be resolved fails with kind [`HostNotFound`](#ErrorKind), or
-[`HostLookupTryAgain`](#ErrorKind) when the resolver could not answer for now. A
-listening server keeps the program running only while an [`onRequest`](#onRequest) subscription to
-it exists or a request it handed over has not been answered.
+A name that has no address fails with kind [`HostNotFound`](#ErrorKind). When the resolver could
+not answer for now, the kind is [`HostLookupTryAgain`](#ErrorKind), except on the JVM, where it is
+`HostNotFound` too.
+
+A listening server does not by itself keep the program running. An [`onRequest`](#onRequest)
+subscription to it does, and so does a request it handed over that is still waiting for its answer.
 
 -}
 listenOnHost : String -> Int -> Task Error Server
@@ -178,41 +178,40 @@ field is not used: the server offers its `protocols` instead, `h2` for HTTP/2 an
 for HTTP/1.
 
 `protocols` are the [HTTP versions](#HttpVersion) the server serves, as a set: their order does
-not matter, repeats are ignored, and a client that can use both HTTP/1 and HTTP/2 is served
-HTTP/2. `Http1_0` and `Http1_1` both serve HTTP/1.0 and HTTP/1.1. `Http2` serves HTTP/2 to
+not matter, repeats are ignored, and where both HTTP/1 and HTTP/2 are served, a client that offers
+both gets HTTP/2. `Http1_0` and `Http1_1` both serve HTTP/1.0 and HTTP/1.1. `Http2` serves HTTP/2 to
 clients that choose it during the TLS handshake, so it requires `tls`, and TLS 1.2 is then limited
 to the cipher suites HTTP/2 allows. With HTTP/1, a TLS client that offers neither name, or none at
-all, is still served HTTP/1.1; without it, such a client is refused. `protocols` must not be empty.
+all, is still served HTTP/1; without it, such a client is refused. `protocols` must not be empty.
 
-`maxConnections` is the most connections open at once. Natively, further clients wait in the
-operating system's queue of pending connections until one closes; on the JavaScript backend Node
-drops them.
+`maxConnections` is the most connections open at once. Natively and on the JVM, further clients
+wait in the operating system's queue of pending connections until one closes; on the JavaScript
+backend Node drops them.
 
 `maxConcurrentStreams` is the most HTTP/2 requests, WebSockets included, in progress at once on one
-connection, and is advertised to the client. Natively, requests the program has not answered yet
-count even when the client has cancelled them, and at the limit the server processes nothing more
-from that connection until the program answers one; on the JavaScript backend Node refuses the
-requests over the limit. Without this limit, natively a client that keeps cancelling its requests
-is held back only by a limit on cancellations (about 1000 at once, then 33 per second), so a
-public server should set one.
+connection, and is advertised to the client. Natively and on the JVM, once that many requests of a
+connection wait for the program's answer, cancelled ones included, the server processes nothing
+more from that connection until one of them is answered; on the JavaScript backend Node
+refuses the requests over the limit. Without this limit, natively and on the JVM a client can make
+the program handle request after request that it has already cancelled, held back by a limit on
+cancellations (about 1000 at once, then 33 per second), so a public server should set one.
 
 For both of these limits `Nothing` means no limit, but `Just 0` or a negative value is a limit of
-0, which serves nothing. A `maxConnections` of 0 natively accepts no connection, so clients wait
-indefinitely, and on the JavaScript backend drops every one. A `maxConcurrentStreams` of 0 refuses
-every HTTP/2 request.
+zero. With no connections allowed, natively and on the JVM clients wait in the queue, and on the
+JavaScript backend Node drops them. With no streams allowed, HTTP/2 requests are refused.
 
-`maxBodySize` and `maxHeaderSize` are in bytes. A request with a larger body is answered 413, and
-one with a larger header block 431 (on the JavaScript backend over HTTP/2, a header block over
-twice `maxHeaderSize` has its stream reset instead).
+`maxBodySize` and `maxHeaderSize` are in bytes. The status for a larger body is 413, and for a
+larger header block 431. On the JavaScript backend the body of an HTTP/1.1 upgrade request is not
+checked, and over HTTP/2 a header block over twice `maxHeaderSize` has its stream reset instead.
 
 `keepAliveTimeout`, `headersTimeout` and `requestTimeout` are in milliseconds, and a value of 0 or
 less is no timeout. `keepAliveTimeout` is how long an idle connection stays open between requests.
-`headersTimeout` runs from the first byte of a request to the end of its headers and
-`requestTimeout` to the end of its body; a request that takes longer is answered 408. Natively, a
-new connection without TLS that sends nothing is closed after `headersTimeout`. Over HTTP/2 they
-apply differently: natively `headersTimeout` limits only the wait for a new connection's first
-bytes, and on the JavaScript backend none of the three applies. No timeout limits the program's
-answer: the connection waits for it.
+`headersTimeout` limits how long the headers of a request may take to arrive, and `requestTimeout`
+how long the whole request may take; over HTTP/1 a request that takes longer is answered 408.
+Without TLS, a new connection that sends nothing is closed once `headersTimeout` has passed. Over
+HTTP/2, natively and on the JVM `headersTimeout` limits only the wait for a new connection's first
+bytes, and on the JavaScript backend none of the three applies. None of them limits how long the
+program takes to answer.
 
 -}
 type alias ListenOptions =
@@ -230,9 +229,9 @@ type alias ListenOptions =
     }
 
 
-{-| Returns the options for plain HTTP/1.1 on `address` and `port_`, with no connection or stream
-limits, bodies up to 16 MiB, header blocks up to 64 KiB, a 5 second keep-alive timeout, a 60
-second headers timeout and a 300 second request timeout.
+{-| Returns the options for HTTP/1 without TLS on `address` and `port_`, with no connection or
+stream limits, bodies up to 16 MiB, header blocks up to 64 KiB, a 5 second keep-alive timeout, a
+60 second headers timeout and a 300 second request timeout.
 
     Http.Server.defaultListenOptions (Socket.Address.loopback Socket.Address.IPv4) 8080
 
@@ -263,10 +262,13 @@ defaultListenOptions address port_ =
         { options | tls = Just { certificateChain = cert, privateKey = key, alpn = [] } }
 
 Fails with an [`Error`](#Error): for example of kind [`AddressInUse`](#ErrorKind) when the port
-is taken, [`CertificateUnusable`](#ErrorKind) when the certificate chain or key cannot be used,
-[`InvalidPort`](#ErrorKind) for a port outside 0 to 65535, and [`InvalidInput`](#ErrorKind) when
-`protocols` is empty or has `Http2` without `tls`. A listening server keeps the program running only while an [`onRequest`](#onRequest) subscription to it exists or
-a request it handed over has not been answered.
+is taken, [`CertificateUnusable`](#ErrorKind) when the certificate chain or key cannot be used, and
+[`InvalidInput`](#ErrorKind) when `protocols` is empty or has `Http2` without `tls`. A port outside
+0 to 65535 fails with `InvalidInput` natively and on the JVM, and with [`InvalidPort`](#ErrorKind)
+on the JavaScript backend.
+
+A listening server does not by itself keep the program running. An [`onRequest`](#onRequest)
+subscription to it does, and so does a request it handed over that is still waiting for its answer.
 
 -}
 listen : ListenOptions -> Task Error Server
@@ -339,16 +341,17 @@ close =
 
 {-| Stops a server gracefully, closing the connections still open after `deadline` milliseconds.
 
-The server stops accepting connections at once (the port is free when the task completes) and
-closes its idle connections. Requests held because nothing subscribed to them (see
+The server stops accepting connections and closes its idle ones. The port is free when the task
+completes, or on the JVM a moment later. Requests held because nothing subscribed to them (see
 [`onRequest`](#onRequest)) are answered 503. Requests already handed to the program can still be
 answered until the deadline, over HTTP/1 with `Connection: close`; then the connections that remain
 are closed. A request still being received when the server closes can still be handed to a
 subscription. WebSockets made with [`upgradeRequest`](#upgradeRequest) stay open, except one over
 HTTP/2, which shares its connection and ends with it at the deadline.
 
-Closing a server twice is fine. Once the deadline has passed, nothing of a closed server keeps the program
-running.
+Closing a server again does nothing more, and the first deadline stands. Once the deadline has
+passed, a closed server no longer keeps the program running, though a WebSocket that stayed open
+can.
 
 -}
 closeWithin : Int -> Server -> Task x ()
@@ -370,14 +373,13 @@ a name is sent more than once with the same spelling, the last value wins. Over 
 pseudo-header fields (`:method`, `:path`, ...) are not included, and several `cookie` fields are
 joined into one with `"; "`.
 
-`body` is the complete request body.
-
-`url` is the absolute URL of the request, made from the `Host` header (over HTTP/2 the
-`:authority` field), or, without one, the host the server was started with (its address for
-`listen`, `localhost` for `listenOnHost ""`) and its port, followed by the request target; a target
-that is already an absolute URL is used as it is. When that text is not one `Url.fromString`
-accepts, for example when the host is a bracketed IPv6 address, `url` has an empty host and path,
-and its protocol is `Https` when the connection uses TLS and `Http` otherwise.
+`url` is the absolute URL of the request, made from HTTP/2's `:authority` field or the `Host`
+header, or, without either, the host the server was started with (its address for
+`listen`, `localhost` for `listenOnHost ""`) and its port, followed by the request target when that
+begins with `/`; a target that is already an `http` or `https` URL is used instead. When that text
+is not one `Url.fromString` accepts, for example when the host is a bracketed IPv6 address, `url`
+has an empty host and path, and its protocol is `Https` when the connection uses TLS and `Http`
+otherwise.
 
 `method` is the request's [`Http.Method.Method`](Http-Method#Method), for example `GET`; a method
 that has no constructor of its own is `UNKNOWN` with its name as received, such as
@@ -385,9 +387,10 @@ that has no constructor of its own is `UNKNOWN` with its name as received, such 
 
 `upgrade` is the protocol the client asks to switch to, as an [`Upgrade`](#Upgrade), such as
 `Just WebSocketUpgrade`: the first protocol of the HTTP/1.1 `Upgrade` header when `Connection`
-also names `upgrade` (natively, only for a request without a body), or HTTP/2's `:protocol`.
-Answer a WebSocket request with [`upgradeRequest`](#upgradeRequest). Any response sent instead
-refuses the upgrade, and over HTTP/1 the connection then closes.
+also names `upgrade`, or HTTP/2's `:protocol`. When such an HTTP/1.1 request has a body, natively
+and on the JVM `upgrade` is `Nothing`, while on the JavaScript backend `upgrade` is set and `body`
+is empty. Answer a WebSocket request with [`upgradeRequest`](#upgradeRequest). A response sent
+instead refuses the upgrade, and over HTTP/1 the connection then closes.
 
 -}
 type alias Request =
@@ -403,12 +406,12 @@ type alias Request =
 {-| The protocol a request asks to switch to, from its `upgrade` field.
 
 `WebSocketUpgrade` is a WebSocket opening request (`websocket`), to be taken over with
-[`upgradeRequest`](#upgradeRequest). `UnknownUpgrade` holds any other protocol, lower-cased, as
-it was received, for example `UnknownUpgrade "h2c"`. The server switches to no other protocol
-itself, so the program answers such a request with a normal response, which refuses the upgrade.
+[`upgradeRequest`](#upgradeRequest). The name is compared after lower-casing, so
+`Upgrade: WebSocket` counts too.
 
-The protocol name is compared after lower-casing, so `Upgrade: WebSocket` is a
-`WebSocketUpgrade` too.
+`UnknownUpgrade` holds the name of any other protocol, lower-cased, for example
+`UnknownUpgrade "h2c"`. This module cannot switch to such a protocol, so the program answers the
+request with a normal response, which refuses the upgrade.
 
 -}
 type Upgrade
@@ -416,7 +419,8 @@ type Upgrade
     | UnknownUpgrade String
 
 
-{-| The `Upgrade` for a protocol token, as the kernel hands it over: lower-cased.
+{-| Returns the `Upgrade` for a protocol name, which must be lower-cased, as the kernel hands it
+over.
 -}
 toUpgrade : String -> Upgrade
 toUpgrade token =
@@ -440,8 +444,8 @@ type HttpVersion
 {-| Builds a `Request` from the pieces the kernel hands over.
 
 `url` is absolute text; when `Url.fromString` rejects it, the result has an empty host and path
-and the protocol that `flags` gives. `headers` holds one `( name, [ value ] )` entry per header
-occurrence, in arrival order, so the last occurrence of a name wins. In `flags`, bits 0 and 1 are
+and the protocol that `flags` gives. `headers` is in arrival order, with an entry for each
+occurrence of a repeated name, so the last occurrence wins. In `flags`, bits 0 and 1 are
 the version (0 for 1.0, 1 for 1.1, 2 for 2) and bit 2 is set over TLS. An empty `upgradeToken`
 is `Nothing`.
 
@@ -577,10 +581,10 @@ is used up: sending it later writes nothing.
         else
             ...
 
-The opening request is checked by `WebSocket.accept`, which answers a request that breaks the
-rules with 400 or 426 itself, as for [`WebSocket.receiveUpgrade`](WebSocket#receiveUpgrade). Over
-HTTP/1.1 the requests the client sent before this one on the same connection are answered first,
-so the `101` follows their responses.
+The opening request is checked by `WebSocket.accept`, which answers a request that is not a valid
+opening request with 400 or 426 itself, as for
+[`WebSocket.receiveUpgrade`](WebSocket#receiveUpgrade). Over HTTP/1.1 the requests the client sent
+before this one on the same connection are answered first, so the `101` follows their responses.
 
 Over HTTP/2 the request is an extended `CONNECT` with `:protocol` `websocket`, which a server with
 `Http2` allows; the server itself answers any other `:protocol` with 501. The WebSocket then runs
@@ -594,12 +598,11 @@ HTTP/2 it ends at the close deadline with the connection it shares.
 
 Fails with a [`WebSocket.Error`](WebSocket#Error): with `SocketError` of kind
 [`Socket.InvalidInput`](Socket#ErrorKind) when the request does not ask for a WebSocket, in which
-case the response is untouched and can still be sent; of kind `Socket.InvalidInput` too when the
-request was already answered or taken over; and of kind `Socket.InvalidInput` or
-[`Socket.Cancelled`](Socket#ErrorKind) when its connection has gone away.
+case the response is untouched and can still be sent, and of the same kind when the request was
+already answered or taken over. It can also fail with kind
+[`Socket.Cancelled`](Socket#ErrorKind) or `Socket.InvalidInput` when the client has gone away.
 
-The program keeps running until the `Upgrade` has been accepted or rejected with
-`WebSocket.accept` or `WebSocket.reject`, or its connection has gone away.
+An `Upgrade` that has been neither accepted nor rejected can keep the program running.
 
 -}
 upgradeRequest : Request -> Response -> Task WebSocket.Error WebSocket.Upgrade
@@ -646,29 +649,30 @@ type alias Response =
 
 {-| Creates a command that sends `response` to the request it answers.
 
-The response is written with its status, its headers in order, one header line per value, and
-its body:
+The response is written with its status, its headers, one header line per value, and its body:
 
-  - A `Content-Length` header is always written, except with status 204 or 304, which send no
-    body. The response's own `Content-Length`, `Connection` and `Transfer-Encoding` headers are
+  - The server writes a `Content-Length` header itself, except with status 204 or 304, which send
+    no body. The response's own `Content-Length`, `Connection` and `Transfer-Encoding` headers are
     left out, and so is a header whose name is empty or whose name or value holds a carriage
-    return, line feed or NUL character. On the JavaScript backend a header Node considers invalid,
-    such as one whose name contains a space, is left out as well. A `Date` header is added unless
-    the response has one.
-  - Over HTTP/2 header names are sent lower-cased, and other headers HTTP/2 forbids, such as
-    `Upgrade` and `Keep-Alive`, are left out too. On the JavaScript backend, if a header HTTP/2
-    allows only once, such as `Content-Type`, has several values (for example from two spellings
-    of its name), every header of the response that has several values keeps only its last one.
+    return, line feed or NUL character. Over HTTP/2, and on the JavaScript backend over HTTP/1 too,
+    other invalid headers, such as one whose name contains a space, are left out as well. A `Date`
+    header is added unless the response has one.
+  - Over HTTP/2 header names are sent lower-cased, and `Upgrade` and `Keep-Alive` headers are left
+    out too. On the JavaScript backend, if a header HTTP/2 allows only once, such as
+    `Content-Type`, has several values (for example from two spellings of its name), every header
+    of the response that has several values keeps only its last one.
   - The answer to a `HEAD` request has the headers only.
-  - An HTML body (see [`setBodyAsHtml`](#setBodyAsHtml)) is serialized now.
+  - An HTML body (see [`setBodyAsHtml`](#setBodyAsHtml)) is turned into text when the
+    response is sent.
 
 Over HTTP/1 the connection then stays open for the client's next request, unless, for example,
 the client asked to close it (`Connection: close`, or HTTP/1.0 without keep-alive), the response
 has a `Connection: close` header, the server is closing, or the request asked to switch protocols
 or was a `CONNECT`.
 
-Sending a response whose request was already answered, was taken over by
-[`upgradeRequest`](#upgradeRequest), or lost its connection writes nothing.
+Sending writes nothing when the request was already answered or was taken over by
+[`upgradeRequest`](#upgradeRequest), when its connection has gone away, or when, over HTTP/2, the
+client has reset the request's stream. The program is not told.
 
 -}
 send : Response -> Cmd msg
@@ -729,7 +733,8 @@ isDocument node =
             False
 
 
-{-| Sets the HTTP status code of a response. A status below 200 or above 999 is sent as 500.
+{-| Sets the HTTP status code of a response. A status below 200 or above 999 is sent as 500,
+and on the JavaScript backend over HTTP/2 so is one above 599.
 
     response |> Http.Server.setStatus 404
 
@@ -783,9 +788,9 @@ setBody =
     setBodyAsString
 
 
-{-| Sets the body of a response to a string, which is sent encoded as UTF-8. The backends differ
-only for a lone surrogate: the JavaScript backend sends it as U+FFFD, the native one in its 3-byte
-form, which is not valid UTF-8.
+{-| Sets the body of a response to a string, which is sent encoded as UTF-8. A lone surrogate (half
+of a surrogate pair) is sent as U+FFFD on the JavaScript backend, and natively and on the JVM in a
+3-byte form that is not valid UTF-8.
 -}
 setBodyAsString : String -> Response -> Response
 setBodyAsString body (Internal.Response r) =
@@ -810,8 +815,7 @@ setBodyAsBytes body (Internal.Response r) =
 When the response is sent:
 
   - the HTML is written as the text [`Html.Dom.htmlToString`](Html-Dom#htmlToString) gives,
-    encoded as UTF-8, with the same lone-surrogate difference between the backends as
-    [`setBodyAsString`](#setBodyAsString);
+    encoded as [`setBodyAsString`](#setBodyAsString) encodes a string;
   - `<!DOCTYPE html>` is written first when the root, seen through `Html.map`, is an HTML `html`
     element;
   - `Content-Type: text/html; charset=utf-8` is added unless the response already has a
@@ -833,8 +837,7 @@ setBodyAsHtml node (Internal.Response r) =
 describes it for people to read.
 
 This is a separate type from `Socket.Error`, and from the [`WebSocket.Error`](WebSocket#Error)
-that [`upgradeRequest`](#upgradeRequest) fails with, so that a server program matches only on what
-starting a server can produce.
+that [`upgradeRequest`](#upgradeRequest) fails with.
 
 -}
 type Error
@@ -847,22 +850,24 @@ type Error
   - `AddressNotAvailable` (`EADDRNOTAVAIL`, `EAFNOSUPPORT`): the address does not belong to this
     machine, or the system does not support its family.
   - `HostNotFound` (`ENOTFOUND`, `EAI_FAIL`): the host name given to
-    [`listenOnHost`](#listenOnHost) has no address.
+    [`listenOnHost`](#listenOnHost) could not be resolved. On the JVM this covers a resolver that
+    could not answer for now.
   - `HostLookupTryAgain` (`EAI_AGAIN`): the resolver could not answer for now; trying again later
     may succeed.
   - `PermissionDenied` (`EACCES`, `EPERM`): the operating system refused to listen, for example
     on a privileged port.
-  - `InvalidPort` (`ERR_SOCKET_BAD_PORT`): the port is outside 0 to 65535.
-  - `InvalidInput` (`EINVAL`): the options cannot be used, as empty `protocols` or `Http2` without `tls`.
+  - `InvalidPort` (`ERR_SOCKET_BAD_PORT`): the port is outside 0 to 65535. Natively and on the JVM
+    [`listen`](#listen) reports this as `InvalidInput`.
+  - `InvalidInput` (`EINVAL`): the options cannot be used, such as empty `protocols` or `Http2`
+    without `tls`.
   - `NotSupported` (`ENOTSUP`): no server can be started here, as on the native backend under
     Windows.
   - `CertificateUnusable reason`: the TLS certificate chain or private key cannot be used, for
-    example because it is not PEM or the key does not belong to the certificate. `reason` is the
-    TLS library's reason, upper-cased with underscores, such as `"NO_CERTIFICATES"`. This is not
-    [`Socket.Tls.CertificateRejected`](Socket-Tls#Problem), which is a peer's certificate failing
-    verification.
-  - `OtherServerError code`: any other failure, with the code the system reported, such as an
-    errno name.
+    example because it is not PEM or the key does not belong to the certificate. `reason` is a
+    reason in OpenSSL's words, upper-cased with underscores, such as `"KEY_VALUES_MISMATCH"`. This
+    is not [`Socket.Tls.CertificateRejected`](Socket-Tls#Problem), which is a peer's certificate
+    failing verification.
+  - `OtherServerError code`: any other failure, with its code, such as an errno name.
 
 -}
 type ErrorKind
@@ -932,8 +937,8 @@ errorKind (Error e) =
                 OtherServerError code
 
 
-{-| Returns a human readable description of the error: the code the system reported, `": "`, and
-the message, as in `"EADDRINUSE: listen EADDRINUSE: address already in use 127.0.0.1:8080"`.
+{-| Returns a human readable description of the error: its code, `": "`, and its message, such
+as `"EADDRINUSE: listen EADDRINUSE: address already in use 127.0.0.1:8080"`.
 -}
 errorToString : Error -> String
 errorToString (Error e) =
@@ -942,14 +947,16 @@ errorToString (Error e) =
 
 -- EFFECT MANAGER
 --
--- On the native backend the C++ manager registered as "Http.Server"
+-- Natively the C++ manager registered as "Http.Server"
 -- (src/eco-system/HttpServer/HttpServerManager.{hpp,cpp}) takes the place of the
--- Elm functions below, and mirrors the constructor layouts of both MyCmd and
--- MySub: keep them in sync. The JS backend runs the Elm functions. There, every
--- server with subscribers has one listener process, which passes each request to
--- the manager with Platform.sendToSelf, and the manager hands it to every tagger
--- of that server. A request that arrives after the server's last subscription went
--- away goes back to the kernel to be held (kHoldRequest).
+-- Elm functions below, and on the JVM the Java one does (ServerManager in
+-- jvm/src/eco/kernel/system/HttpServer.java). Both read MyCmd and MySub by
+-- constructor position and field layout: keep them in sync. The JS backend runs
+-- the Elm functions. There, every server with subscribers has one listener process,
+-- which passes each request to the manager with Platform.sendToSelf, and the manager
+-- hands it to every tagger of that server. If the server's last subscription went
+-- away while the request was on its way to the manager, it goes back to the kernel
+-- to be held (kHoldRequest).
 
 
 {-| A command of this module. `Respond` carries the kernel task that writes one response.
@@ -1017,8 +1024,8 @@ init =
 
 
 {-| Spawns the task of every command, in declaration order, kills the listeners of servers that
-have no subscription any more, starts one for each newly subscribed server, and returns the new state: each
-subscribed server's taggers and listener.
+have no subscription any more, starts one for each newly subscribed server, and returns the new
+state: each subscribed server's taggers and listener.
 -}
 onEffects : Platform.Router msg Event -> List (MyCmd msg) -> List (MySub msg) -> State msg -> Task Never (State msg)
 onEffects router cmds subs state =
@@ -1078,8 +1085,8 @@ onSelfMsg router (Incoming id (( _, _, ( key, _, _ ) ) as arg)) state =
 
 
 -- KERNELS
--- Each annotation fixes the argument and result shapes that both implementations of
--- Eco.Kernel.HttpServer (C++ and JS) rely on.
+-- Each annotation of an Eco.Kernel.HttpServer function fixes the argument and result shapes that
+-- its implementations (C++, Java and JS) rely on.
 
 
 {-| Starts a server on a host name and port with the default limits. Succeeds with
@@ -1157,8 +1164,8 @@ kUtf8ToString =
 
 
 
--- JS-only kernels, used by the effect-manager bodies above (the native backend drops those
--- bodies, so these have no C++ counterpart).
+-- JS-only kernels, used by the effect-manager bodies above. Those bodies do not run natively or on
+-- the JVM, so these have no C++ or Java counterpart.
 
 
 {-| Returns a task that never completes: while it runs, every request of a server, first those held

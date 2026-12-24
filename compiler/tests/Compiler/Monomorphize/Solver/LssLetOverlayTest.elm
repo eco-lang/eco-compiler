@@ -1,27 +1,28 @@
 module Compiler.Monomorphize.Solver.LssLetOverlayTest exposing (suite)
 
-{-| Tests that the solver engine of monomorphization gives a local binding the
-lambda-set annotations of what it is bound to, not the placeholder top of a
-type built from the local's type alone.
+{-| Tests which lambda-set annotations the solver engine of monomorphization
+gives two kinds of local binding. A plain `let` value takes the annotations of
+its right-hand side. The callback parameter of a local tail-recursive function
+is ⊤ (top: no set is named, so any function may arrive at that arrow).
 
-Without them, a local `let` value or a local tail-recursive function's
-parameters could read ⊤ (top: no set is named, so any function may arrive at
-that arrow) at every arrow, and a function the local is passed to would then
-be specialized with ⊤ at that arrow, unnoticed, since the program still
-compiles.
+Both can go wrong unnoticed, since the program still compiles. If the `let` value
+kept the placeholder ⊤ of a type built from its own type alone, a function it is
+passed to would be specialized with ⊤ at that arrow. If the parameter named the
+function of the one use translated so far, a call through it could be made direct
+to that function although a caller translated later passes another.
 
-For locals like the two in these fixtures, `Compiler.Monomorphize.Solver.Translate`
-first classifies the local's type as the type checker gives it, and every
-arrow written in that type carries `LTop tkClassLet` (`tkClassParam` for a
-tail-def's parameters). The fixtures' types have no type variables; one already bound in the solver's
-store would be read from it instead. With lambda-set specialization (LSS)
-enabled, the plain `let` value of the first fixture then takes that structure
-with the annotations of the translated right-hand side, as
-`Mono.overlayAnnotations` describes, unless the binding takes the right-hand
-side's type whole. The local tail-def of the second fixture has one instance,
-and with LSS enabled takes them from the local's type unified with that
-instance's demanded type, widened to ⊤ at what its callers pass. The lambda-set annotations themselves are described
-with `Mono.LambdaSetAnno`.
+`Compiler.Monomorphize.Solver.Translate` classifies a local's type as the type
+checker gives it, and every arrow written in that type then carries
+`LTop tkClassLet` (`tkClassParam` for a tail-recursive function's parameters). The
+fixtures' types have no type variables; one already bound in the solver's store
+would be read from it instead. With lambda-set specialization (LSS)
+enabled, the `let` value of the first fixture then takes that structure with the
+annotations of the translated right-hand side, as `Mono.overlayAnnotations`
+describes, unless the binding takes the right-hand side's type whole. The
+tail-recursive function of the second fixture has one instance, and takes its
+annotations from its type unified with that instance's demanded type, widened to
+⊤ at the functions its callers pass. The annotations themselves are described with
+`Mono.LambdaSetAnno`.
 
 Each test builds a one-module program with `makeModuleWithTypedDefs`, runs it
 to a monomorphized graph with LSS enabled, and reads, for every
@@ -36,8 +37,9 @@ components.
   - "2. TAIL-DEF" uses `tailDef`, where a local tail-recursive `go` passes its
     callback parameter to `apply`. Every such annotation must be ⊤, of any
     kind: the parameters of a local function are its callers' to write, and
-    callers may be translated later, so they are read as unknown (LSS\_046).
-    Before that rule the set of the one use, `inc`, was expected here.
+    callers may be translated later, so they are read as unknown. The set of
+    the one use, `inc`, fails the test, although it would be right for this
+    program.
 
 In both, a program in which no specialization of the callee has an arrow in
 its first parameter fails as a broken fixture.

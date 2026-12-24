@@ -1,13 +1,15 @@
 module TestRunnerSuiteTest exposing (main)
 
-{-| One test suite of every kind, run as a test runner runs it: `Test.Runner`
-builds the runners, each runs through `Elm.Kernel.Test.runThunk`, and the
-program prints each test's outcome and the totals
-(plans/eco-0.3.0-elm-explorations-05-test-kernels.md, the proof that
-elm-explorations/test works on every backend). The suite holds passing and
-failing unit tests, passing and failing fuzz tests, `Test.Html` queries and
-events, a todo and a skipped test (so the runners come back `Skipping`). Fuzz
-failures print only "fail": their inputs are backend-dependent (ruling M2).
+{-| The parts of elm-explorations/test could each work alone and still fail together. This program
+runs one suite that mixes them, as a test runner does, to show that the package works as a whole on
+each backend.
+
+The suite holds passing and failing unit tests, passing and failing fuzz tests, `Test.Html` queries
+and an event, a todo and a skipped test. The skipped test makes `Test.Runner.fromTest` return
+`Skipping`, and has no runner of its own. The program runs the suite twice: `TestRunnerHelp.report`
+logs each outcome, and `summary` logs the outcomes as one list and the totals. Failures are logged
+only as "fail", because the inputs of a failing fuzz test differ between backends.
+
 -}
 
 -- CHECK: skipping: ()
@@ -39,10 +41,14 @@ import Test.Runner
 import TestRunnerHelp
 
 
+{-| The message of the button in `view`.
+-}
 type Msg
     = Add Int
 
 
+{-| A list of three items and a button that sends `Add 1`.
+-}
 view : Html.Html Msg
 view =
     div [ id "root" ]
@@ -51,6 +57,8 @@ view =
         ]
 
 
+{-| The suite under test: six tests that pass, four that fail, counting the todo, and one skipped.
+-}
 suite : Test
 suite =
     describe "suite"
@@ -74,6 +82,8 @@ suite =
         ]
 
 
+{-| Runs one runner and returns its labels joined by " / " and whether all its expectations passed.
+-}
 outcome : Test.Runner.Runner -> ( String, Bool )
 outcome runner =
     ( String.join " / " (List.reverse runner.labels)
@@ -81,6 +91,9 @@ outcome runner =
     )
 
 
+{-| Runs the suite and logs the kind of runners it gave, the outcome of each, and the numbers that
+passed and failed.
+-}
 summary : () -> ()
 summary _ =
     let

@@ -9,32 +9,28 @@ this module lets structurally identical types share one object.
 The technique is hash-consing. A table holds one object for each distinct
 composite structure it has seen, its canonical copy. Code that builds a type
 offers it to `hashCons`, which looks the structure up and hands back the
-canonical copy if there is one. Two benefits follow. The runtime's `==` returns
-at once for two references to the same object, so comparing canonical types is
-cheap. And the heap holds one copy of each repeated structure instead of one
-per construction.
+canonical copy if there is one. Two benefits follow. Two references to one object
+are found equal by `==` without a walk of the type. And the heap can hold one
+copy of a repeated structure instead of one per construction.
 
 Canonicalisation is by exact structure, `==`, never by comparable-key equality
 (`Mono.eqKeySpec`, `Mono.eqKeyLayout`). The key equalities deliberately merge
-structures that differ: an `MVar _ CNumber` keys as `MInt`, and variable ids
-are erased. Sharing by key would hand back a type that keys the same but has a
-different shape. So two types whose only difference is an arrow labelled
-`LTop` in one and `LVar` in the other are two entries. The tables are `Kv`s
-keyed by the type as a `Hashed` (`Mono.hashChild`): a composite built by its smart
-constructor already carries its hash in a slot, so a probe reads the slot instead
-of walking the type, and a match is decided by the hash and then `==`.
+structures that differ, such as `MInt` and an `MVar _ CNumber`. Sharing by key
+could hand back a type that keys the same but is not the one offered. So two
+types whose only difference is the provenance code of a ⊤ can have one key but
+are two entries here.
 
 Only composites are canonicalised: `MList`, `MTuple`, `MRecord`, `MCustom` and
-`MFunction`. Leaves and `MVar`s pass through unchanged. `hashCons` looks only
-at the top node, so a whole type is shared only when it is built bottom-up,
-each child consed before its parent.
+`MFunction`. Leaves and `MVar`s pass through unchanged. `hashCons` replaces only
+the top node, so it suits a type built bottom-up, each child consed before its
+parent. `hashConsDeep` is for a type that was built without the table.
 
 A table is in one of three modes. A live table, from `empty`, looks structures
-up and registers new ones. A read-only view, from `readOnly`, looks up but
-never registers, for a traversal that cannot hand an updated table back. A
-disabled table, `disabled`, does neither. Sharing is never needed for
-correctness, so every mode gives correct types and differs only in how much
-is shared.
+up and registers new ones. A read-only view, from `readOnly`, never registers,
+for a traversal that cannot hand an updated table back; `hashCons` still looks
+structures up in it, but `hashConsDeep` does not. A disabled table, `disabled`,
+does neither. The types returned are `==` in every mode, and the modes differ
+only in how much is shared.
 
 The table also memoises `widenSets`, the table-threading form of
 `Mono.widenSets`, on a live table only.
@@ -50,19 +46,19 @@ import Hash exposing (Hashed)
 import Kv exposing (Kv)
 
 
-{-| A hash-consing table, in one of three modes, together with the memo of
-`widenSets` results.
+{-| A hash-consing table, in one of three modes. Whatever the mode, a type that
+comes back from `hashCons` or `hashConsDeep` is `==` to the one given.
 
-`Intern` is a live table. It answers a lookup with the canonical copy and
-registers a structure it has not seen, so `hashCons` can return a grown table.
-Only a live table memoises `widenSets`.
+`Intern` is a live table, which starts as `empty`. It registers a structure it has
+not seen, so `hashCons` can return a grown table. Only a live table memoises
+`widenSets`.
 
-`ReadOnly` is a view of a live table's contents. It answers a lookup the same
-way but registers nothing, and it is always returned unchanged. A traversal
-given one can therefore discard the table it gets back.
+`ReadOnly` is a view of a live table, made by `readOnly`. It registers nothing and
+is always returned unchanged, so a traversal given one can discard the table it
+gets back.
 
-`Disabled` holds nothing and shares nothing: `hashCons` returns its input. It
-is for a traversal with no table to use, and costs nothing per node.
+`Disabled` is the table `disabled`. It holds nothing and shares nothing, for a
+traversal with no table to use.
 
 -}
 type Intern
@@ -111,10 +107,6 @@ readOnly intern =
 
 {-| Returns the number of distinct structures the table holds canonical copies
 of. It does not count the `widenSets` memo; `entries` does.
-
-Test hook: no production code calls it. `MonoComparableKeyEncodingTest` audits
-the table through it.
-
 -}
 size : Intern -> Int
 size intern =
@@ -164,7 +156,6 @@ hashCons mt intern =
                     probe mt m w intern
 
                 _ ->
-                    -- Leaves and `MVar` are never registered.
                     ( mt, intern )
 
         ReadOnly m _ ->
@@ -227,10 +218,13 @@ probeRO mt m intern =
 {-| Returns the canonical copy of a type whose parts need not be canonical, such
 as one an annotation pass rebuilt, and the table to carry on with.
 
-A type the table holds comes back as its stored copy after one lookup. Of any
-other type the parts are made canonical first, then the type itself, so a new
-type shares every part the table already held. The result is `==` to the type
-given. A read-only view or a disabled table returns the type as given.
+On a live table, a composite already held comes back as its stored copy after one
+lookup. Of any other composite the parts are made canonical first, then the type
+itself. The result is `==` to the type given.
+
+A leaf or `MVar` comes back as given, and so does any type given a read-only view
+or a disabled table. Unlike `hashCons`, this does not look a type up in a
+read-only view.
 
 -}
 hashConsDeep : MonoType -> Intern -> ( MonoType, Intern )
@@ -340,9 +334,9 @@ hashConsDeepList types intern0 =
 {-| Returns the number of canonical structures plus the number of `widenSets`
 memo entries in the table.
 
-Nothing is ever removed from either, so the table `hashCons` or `widenSets`
-returns is the one it was given exactly when the two have equal `entries`.
-Unlike `size`, this notices a table that grew only in its memo.
+Nothing in this module removes either, so a table returned by `hashCons`,
+`hashConsDeep` or `widenSets` has grown exactly when it has more `entries` than
+the one given. Unlike `size`, this notices a table that grew only in its memo.
 
 -}
 entries : Intern -> Int
@@ -363,14 +357,7 @@ as `Mono.widenSets` does, with every rebuilt composite consed through the
 table.
 
 The result is `==` to what `Mono.widenSets` returns, and the two must change
-together, as `Mono.widenSets` says. This one rebuilds a record by inserting its
-fields into an empty `Dict` rather than with `Dict.map`, which can give a
-different tree but the same contents, and `==` on a `Dict` compares contents.
-
-On a live table, consing the result makes it the canonical copy, so later
-comparisons against it can succeed on reference. A type whose arrows are all
-already `topWiden` widens to a structure `==` to itself, and if that type is
-canonical the lookup returns the same object.
+together, as `Mono.widenSets` says.
 
 On a live table every input is memoised, leaves and `MVar`s included, and the
 memo is consulted at every node, so a repeated subterm is widened once even
@@ -379,7 +366,6 @@ within one call. A read-only view or a disabled table does not memoise.
 -}
 widenSets : MonoType -> Intern -> ( MonoType, Intern )
 widenSets monoType intern0 =
-    -- Widening is a pure function of the input, so the memo is keyed on it.
     case intern0 of
         Intern _ w ->
             let
@@ -398,7 +384,6 @@ widenSets monoType intern0 =
                     ( widened, putWiden key widened intern1 )
 
         _ ->
-            -- A read-only view must not grow.
             widenSetsGo monoType intern0
 
 

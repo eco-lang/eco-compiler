@@ -1,21 +1,23 @@
 module Compiler.Monomorphize.LargeIntLiteralAtFloatTest exposing (suite)
 
-{-| Tests that monomorphization gives an integer literal at type `Float` its
-exact value, correctly rounded, and at type `Int` its digits modulo 2^64
-(plans/eco-0.3.0-elm-exp-issue-fixes.md F3, decision D1), in both engines.
+{-| Tests that an integer literal too large for an `Int`, or for a `Float` to hold
+exactly, gets the right value when monomorphization fixes its type. At `Float` that is
+the literal's own value, correctly rounded. At `Int` it is the value modulo 2^64, as a
+signed number. Converting the wrapped `Int` to a `Float` would give 2^63 as -2^63.
 
-The fixture's `poly` is `9223372036854775808` with type `number`, used once at
-`Float` and once at `Int`; `big` is `18446744073709551615` annotated `Float`
-(2^64 - 1, which rounds to 2^64 and wraps to -1); and `9007199254740995`
-(2^53 + 3, rounding to 2^53 + 4) and `18446744073709555712` (2^64 + 4096,
-exact as a Float, wrapping to the Int 4096) are used at `Float` directly. The literal's
-type is known only per specialisation (MONO\_028), which is where its value is
-chosen.
+The fixture's literals are:
 
-Each test collects every `MonoLiteral` of the graph and checks that the
-correctly rounded Floats 2^63, 2^64, 2^53 + 4 and 2^64 + 4096 and the Int -2^63
-are there, and that the wrapped values as Floats (-2^63, -1, 4096) are not. Before the fix the
-Float uses were `toFloat` of the wrapped Int.
+  - 2^63, in `poly` of type `number`, used once at `Float` and once at `Int`;
+  - 2^64 - 1, in `big` at `Float`, which rounds to 2^64 and wraps to -1;
+  - 2^53 + 3 at `Float`, which rounds to 2^53 + 4;
+  - 2^64 + 4096 at `Float`, which is exact, and wraps to 4096.
+
+Each test, one for the solver engine and one for the substitution engine, looks at the
+literals of the graph. The Floats 2^63, 2^64, 2^53 + 4 and 2^64 + 4096 and the Int
+-2^63 must be there, and the Floats -2^63, -1 and 4096 must not.
+
+Among what is not tested: a literal that is negated, and a literal whose wrapped value
+the host of the compiler cannot hold exactly, whose use at `Int` stops the compile.
 
 -}
 
@@ -30,6 +32,8 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The program with the four literals.
+-}
 source : String
 source =
     """module Test exposing (..)
@@ -52,7 +56,8 @@ testValue =
 """
 
 
-{-| Every literal in the graph.
+{-| Returns the literals in the bodies of the graph's definitions and tail-recursive
+functions.
 -}
 literals : Mono.MonoGraph -> List Mono.Literal
 literals (Mono.MonoGraph g) =
@@ -81,11 +86,16 @@ literals (Mono.MonoGraph g) =
         g.nodes
 
 
+{-| 2^63 as a `Float`.
+-}
 twoTo63 : Float
 twoTo63 =
     9.223372036854775808e18
 
 
+{-| Returns a line for each expected literal that is not in `found` and for each
+wrapped value that is there as a `Float`.
+-}
 problems : List Mono.Literal -> List String
 problems found =
     let
@@ -115,6 +125,9 @@ problems found =
         ]
 
 
+{-| Parses `source`, compiles it with `run` and checks that the graph's literals have
+no `problems`.
+-}
 check : (Src.Module -> Result String Mono.MonoGraph) -> () -> Expect.Expectation
 check run _ =
     case Parse.fromByteString (Parse.Package Pkg.core) source of
@@ -130,6 +143,8 @@ check run _ =
                     Expect.equal [] (problems (literals graph))
 
 
+{-| One test for each monomorphization engine.
+-}
 suite : Test
 suite =
     Test.describe "integer literals at Float are exact after monomorphization"

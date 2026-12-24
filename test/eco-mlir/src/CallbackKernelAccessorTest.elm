@@ -1,17 +1,26 @@
 module CallbackKernelAccessorTest exposing (main)
 
-{-| Kernel and accessor callbacks are called directly (plans/eco-span-06-eta-expand.md D1.1-D1.2), at
-ordinary call sites inside elm/core's own Elm code and as template callees:
+{-| Core functions such as `sqrt`, `(+)` and `(::)`, and record accessors such as `.name`, give the
+right results when passed as callbacks to `List`, `Array` and `String` functions.
 
-  - `List.any isNaN` and `Array.filter isInfinite`: `List.any` is a template since D3, which names the
-    kernel's forwarding specialization; `isInfinite` is called by the lambda `Array.filter` gives `foldr`, an
-    ordinary call site, which calls the forwarder directly, so its intrinsic is generated in place; nothing
-    in the program is applied generically;
-  - `Array.map sqrt`, `Array.foldl (+)`, `Array.toList` (`foldr (::)`), `String.map Char.toUpper`,
-    `String.toList` (`String.foldr (::)`), `List.map2 (+)`: kernels given to call-site templates;
-  - `List.map .name` and `Array.map .name`: an accessor, given to a template.
 
-The results are checked too.
+## eco
+
+A callback that is known at compile time can be called directly, without a generic closure call. A
+callback that lost this would still give the right output, so the CHECK-MLIR lines check the
+generated code. A _template_ here is an op such as `eco.list.map`, whose `callee` attribute names
+the function it calls for each element.
+
+  - `List.any isNaN`, `Array.map sqrt`, `Array.foldl (+)`, `String.map Char.toUpper` and
+    `List.map2 (+)` pass a kernel function of elm/core, and the template names the Elm function
+    that wraps the kernel.
+  - `Array.toList` and `String.toList` are right folds with `(::)`, and their templates name
+    `List.cons`.
+  - `List.map .name` and `Array.map .name` pass an accessor, and the templates name the accessor's
+    function.
+  - `Array.filter isInfinite` calls its callback from a lambda inside elm/core, not from a template.
+    It is covered by the CHECK-MLIR-NOT lines, which assert that the program has no generic
+    application.
 
 -}
 

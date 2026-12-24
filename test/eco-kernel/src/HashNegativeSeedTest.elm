@@ -1,17 +1,13 @@
 module HashNegativeSeedTest exposing (main)
 
-{-| HASH-01 (plans/kernel-lib-bug-fixes.md): `Eco.Hash.stringWithSeed` with a
-    negative seed. The narrow hash is documented to be in `[0, 2^26)` for
-    every seed, the seed reduced with `modBy 2^26`. The native kernel
-    (K/Hash.cpp) and the JS kernel (Eco/Kernel/Hash.js) reduced the seed with
-    C++ `%` / JS `%`, which keeps its sign, so a negative seed gave a negative
-    hash (fixed: both now reduce the seed as `modBy` does).
+{-| `Eco.Hash.stringWithSeed` with a negative seed. The hash is in `[0, 2^26)` for every seed,
+because the seed is first reduced as `modBy` reduces it. The `%` of C++ and of JavaScript keeps the
+sign of a negative number, so a kernel that used it alone could return a negative hash.
 
-    Expected values: the `modBy` formula, checked against the pure-Elm twin
-    that Stage 1 then used (retired by plans/stage1-direct-kernel-linking.md),
-    compiled with stock Elm 0.19.1. Before the fix the native build printed
-    -1000000, -32999896, -15254639, -60029390 and `inRange: False`. The seed 23 row is
-    a control that is right today.
+The CHECK lines give the hashes of three Strings with the seed -1000000 and of one with the seed
+-5, assert that the four are in range, and give the hash of `"abc"` with the positive seed 23 as a
+control. The expected hashes are those of the formula in the docstring of `stringWithSeed`.
+
 -}
 
 -- CHECK: negEmpty: 66108864
@@ -25,14 +21,16 @@ import Eco.Hash
 import Platform
 
 
-{-| Returns `b`; its first argument only orders the `Debug.log` lines, since Elm
-    reorders independent `let` bindings.
+{-| Returns `b`. The first argument is there to make one `let` binding depend on another, which
+fixes the order of their `Debug.log` lines.
 -}
 after : a -> b -> b
 after _ b =
     b
 
 
+{-| Logs each hash and the range check, in the order of the CHECK lines, when it is applied.
+-}
 report : () -> ()
 report _ =
     let
@@ -48,9 +46,8 @@ report _ =
         negHello =
             after negAb (Debug.log "negHello" (Eco.Hash.stringWithSeed (-5) "hello"))
 
-        -- Fresh calls, not the `Debug.log` results above: an Int that came back from
-        -- `Debug.log` compares wrongly with `<` inside a `List.all` lambda (a separate
-        -- codegen bug, see DebugLogIntCompareTest in test/elm).
+        -- Fresh calls, not the `Debug.log` results above, so that this check does not also
+        -- depend on what `Debug.log` returns.
         inRange =
             after negHello
                 (Debug.log "inRange"

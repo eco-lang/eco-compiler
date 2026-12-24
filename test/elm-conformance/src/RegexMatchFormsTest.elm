@@ -1,10 +1,23 @@
 module RegexMatchFormsTest exposing (main)
 
-{-| `Regex.replace`, `replaceAtMost` and `find` (plans/native-vs-js-gaps-2.md M6: an ASCII match and an ASCII
-result are UTF-8 Strings, the replacement is read where it lies): ASCII and non-ASCII and astral matches,
-submatches, replacements that are empty, long, UTF-16, slices and appends of the match, a nested `Regex` call
-inside the replacer, the match Strings compared, appended and used as Dict keys, and a replace over 50,000
-matches. Recorded from Elm on node.
+{-| `Regex.replace` and `Regex.find` hand Elm code the text of each match, and eco keeps an ASCII
+String in another form (UTF-8) than the rest (UTF-16). Its `replace` also reads each replacement
+where it lies in the heap. A mistake in a form would garble the match or the result. This program
+checks:
+
+  - `replaced`: ASCII matches, with a replacement built by `++`, a constant one and an upper-cased
+    one.
+  - `wide`: matches and results with `é`, `ö` and U+1F600, shown as code points.
+  - `subs`: the match, submatches, index and number that `find` gives.
+  - `nested`: a `Regex.find` inside the replacer of a `replace`.
+  - `keys`: matches used as `Dict` keys, so compared with each other.
+  - `big`: 50,000 matches in one `replace`. The length of the result, the number of replacements in
+    it and its first six characters are checked.
+
+The expected output is what Elm gives on node.
+
+Among what is not tested: `Regex.replaceAtMost` with a limit, and a replacement that is empty, long
+or a slice of the match.
 
 -}
 
@@ -19,6 +32,8 @@ import Dict
 import Regex
 
 
+{-| Returns the regex for the pattern `s`, or one that matches nothing when `s` is not valid.
+-}
 re : String -> Regex.Regex
 re s =
     Regex.fromString s |> Maybe.withDefault Regex.never

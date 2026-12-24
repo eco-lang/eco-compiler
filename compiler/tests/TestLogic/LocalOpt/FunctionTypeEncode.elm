@@ -25,13 +25,13 @@ What the check establishes, for that one module:
   - The type of each function expression, with `p1 ... pn` its parameter
     types and `r` its body's type, matches `p1 -> ... -> pn -> r` under
     `TestLogic.LocalOpt.Typed.TypeEq.alphaEqStrict` (aliases are expanded, and
-    type variables may be renamed consistently). A failure names the
-    top-level definition it was found in and, when it lies in a let or cycle
-    def, that def's kind and name.
+    type variables may be renamed consistently). A failure names the graph
+    node it was found in and, when it lies in a `let` definition or a member
+    of a `Cycle`, that definition's kind and name.
 
-Every expression is walked: the bodies of definitions and ports, the function
-definitions and the values of a `Cycle`, and in a `case` both the branches its
-decision tree holds inline and its jump targets.
+The walk goes through the bodies of definitions, and the function definitions and
+the values of a `Cycle`, at any depth; in a `case` it takes both the branches its
+decision tree holds inline and its jump targets. A port node holds no expression.
 
 Among what is not tested:
 
@@ -116,8 +116,8 @@ globalToString (TOpt.Global home name) =
 
 
 {-| Returns the failures for the function expressions in one node: the body of
-a `Define`, `TrackedDefine`, `PortIncoming` or `PortOutgoing`, and each value
-and the body of each def of a `Cycle`. Every other kind of node gives none.
+a `Define` or `TrackedDefine`, and each value and the body of each def of a
+`Cycle`. The other kinds of node, ports among them, give none.
 -}
 checkNodeFunctionTypes : String -> TOpt.Node Name -> List (() -> Expect.Expectation)
 checkNodeFunctionTypes context node =

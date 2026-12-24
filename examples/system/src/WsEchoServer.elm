@@ -1,6 +1,7 @@
 module WsEchoServer exposing (main)
 
-{-| A WebSocket echo server on `Http.Server`: every message a client sends comes back unchanged.
+{-| An example of a WebSocket server written with eco/system: it sends a client's messages back
+unchanged.
 
     eco make src/WsEchoServer.elm --output=ws-echo-server && ./ws-echo-server 9001
     or: eco run src/WsEchoServer.elm -- 9001
@@ -11,17 +12,21 @@ Arguments, all optional, in any order:
   - a port number (default 9001; the server listens on 127.0.0.1);
   - `--tls CERT KEY`: serve `https` and `wss` with the PEM certificate chain and private key in
     these files;
-  - `--http2`: also serve HTTP/2 (needs `--tls`; ALPN chooses);
-  - `--no-compression`: decline permessage-deflate (by default it is accepted, without context
-    takeover);
-  - `--context-takeover`: accept permessage-deflate with context takeover.
+  - `--http2`: also serve HTTP/2 (needs `--tls`, because a client chooses HTTP/2 during the TLS
+    handshake);
+  - `--no-compression`: decline permessage-deflate, the WebSocket compression extension (by default
+    it is accepted, without context takeover);
+  - `--context-takeover`: accept permessage-deflate with context takeover, which lets a message be
+    compressed by reference to earlier ones.
 
-Requests that ask for a WebSocket are upgraded with `Http.Server.upgradeRequest` and accepted with
-messages up to 64 MiB and no heartbeat; other requests get a short text answer. Pings are answered
-by the WebSocket itself. The server runs until the process is stopped.
+A WebSocket begins as an HTTP request that asks to be upgraded, so the program is an `Http.Server`.
+It has three steps. `start` listens, `subscriptions` asks for the server's requests, and `update`
+answers each one: a request for a WebSocket is taken over with `Http.Server.upgradeRequest`,
+accepted with `WebSocket.accept` and handed to `echo`, and any other request gets a short text.
+Each WebSocket has a task of its own, so one that is waiting for a message does not hold up the
+others.
 
-The conformance scripts in `test/conformance/` run the Autobahn|Testsuite and h2spec against this
-program.
+The server runs until the process is stopped. If it cannot start, it ends with exit code 1.
 
 -}
 
@@ -37,6 +42,12 @@ import Task exposing (Task)
 import WebSocket
 
 
+{-| What the command line asked for.
+
+`tls` holds the paths of the certificate file and the key file, in that order, or `Nothing` to
+serve without TLS. `compression` is `Nothing` when permessage-deflate is to be declined.
+
+-}
 type alias Options =
     { port_ : Int
     , tls : Maybe ( String, String )
@@ -45,6 +56,9 @@ type alias Options =
     }
 
 
+{-| The state of the program. `server` is `Nothing` until the server is listening, and stays `Nothing`
+if it cannot start.
+-}
 type alias Model =
     { stdout : Stream.Writable Bytes
     , stderr : Stream.Writable Bytes
@@ -53,12 +67,23 @@ type alias Model =
     }
 
 
+{-| Everything the program is told: the outcome of an effect it asked for, or a request from a client.
+
+`Started` carries the server once it is listening, or the reason it could not start.
+
+`Received` carries a request and the response that answers it.
+
+`Done` says that an effect whose result does not matter has finished. It changes nothing.
+
+-}
 type Msg
     = Started (Result String Server)
     | Received Request Response
     | Done
 
 
+{-| The program. It has no user interface, so it is a `Platform.worker`.
+-}
 main : Platform.Program System.Environment Model Msg
 main =
     Platform.worker
@@ -68,6 +93,9 @@ main =
         }
 
 
+{-| Reads the arguments and starts the server, or reports a usage error. The first of `env.args` is the
+program's own name, so it is dropped.
+-}
 init : System.Environment -> ( Model, Cmd Msg )
 init env =
     case parseArgs (List.drop 1 env.args) defaultOptions of
@@ -82,6 +110,8 @@ init env =
             )
 
 
+{-| The options when there are no arguments.
+-}
 defaultOptions : Options
 defaultOptions =
     { port_ = 9001
@@ -91,6 +121,9 @@ defaultOptions =
     }
 
 
+{-| Returns `options` changed by the arguments in `args`, or a message about the first argument that is
+not understood. A later argument overrides an earlier one that sets the same option.
+-}
 parseArgs : List String -> Options -> Result String Options
 parseArgs args options =
     case args of
@@ -122,7 +155,8 @@ parseArgs args options =
                     Err ("ws-echo-server: unexpected argument " ++ arg)
 
 
-{-| Read the certificate and key (when given) and create the server.
+{-| Reads the certificate and the key if there are any, and creates a server that listens on 127.0.0.1.
+Fails with a message for people to read.
 -}
 start : Options -> Task String Server
 start options =
@@ -159,6 +193,8 @@ start options =
             )
 
 
+{-| Reads a file as UTF-8 text. Fails with a message when the file cannot be read or decoded.
+-}
 readText : String -> Task String String
 readText file =
     FileSystem.readFile (Path.fromPosixString file)
@@ -174,6 +210,11 @@ readText file =
             )
 
 
+{-| Writes `problem` to standard error and ends the program with exit code 1.
+
+`System.exitWithCode` does not wait for writes in progress, so the message can be lost.
+
+-}
 fail : Stream.Writable Bytes -> String -> Cmd Msg
 fail stderr problem =
     Cmd.batch
@@ -182,6 +223,12 @@ fail stderr problem =
         ]
 
 
+{-| Reports the address once the server has started, and answers each request.
+
+A failure in the task that serves a WebSocket, such as a refused handshake, ends that task and is
+not reported.
+
+-}
 update : Msg -> Model -> ( Model, Cmd Msg )
 update msg model =
     case msg of
@@ -231,6 +278,9 @@ update msg model =
             ( model, Cmd.none )
 
 
+{-| Returns the options for accepting a WebSocket: messages of up to 64 MiB, and no heartbeat, so a
+client that has gone silent is not disconnected.
+-}
 acceptOptions : Options -> WebSocket.AcceptOptions
 acceptOptions options =
     let
@@ -244,7 +294,8 @@ acceptOptions options =
     }
 
 
-{-| Echo every message until the readable ends (the peer closed, or the connection failed).
+{-| Sends every message that arrives on `ws` back, one at a time, until a read or a write fails. A read
+fails, for example, once the client has closed the connection or the connection has been lost.
 -}
 echo : WebSocket.WebSocket WebSocket.Whole -> Task x ()
 echo ws =
@@ -262,6 +313,8 @@ echo ws =
             )
 
 
+{-| Subscribes to the requests of the server, once there is one.
+-}
 subscriptions : Model -> Sub Msg
 subscriptions model =
     case model.server of

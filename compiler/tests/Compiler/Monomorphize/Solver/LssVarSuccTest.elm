@@ -31,7 +31,7 @@ The fixture is a module `Test` with three annotated definitions:
   - `testValue = useStep (add3 1) 5`, which passes `add3` applied to one
     argument as `useStep`'s first parameter.
 
-It is run through the MonoSolver engine with `Config.defaultLimits` and
+It is run through the solver engine with `Config.defaultLimits` and
 `Config.defaultLss` with LSS switched on. The output graph's registry has a row
 for each specialization it keeps, naming the global and the `MonoType` recorded
 for it.
@@ -147,7 +147,7 @@ fixture =
 -- ====== HARNESS ======
 
 
-{-| Returns the graph the MonoSolver engine produces for `srcModule`, with the
+{-| Returns the graph the solver engine produces for `srcModule`, with the
 default specialization limits and the default LSS configuration with LSS
 switched on, or the pipeline's error message.
 -}

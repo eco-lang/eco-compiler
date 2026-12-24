@@ -5,7 +5,8 @@ module Stream.Internal exposing
 
 {-| The stream handle types, defined here so that every module of this package can build
 and unwrap them, while users see them only through the aliases `Stream` exposes, which
-hide the constructors. Internal; not exposed.
+hide the constructors. The failures of streams are here for the same reason, with the text form
+in which the kernels report them.
 
 A stream in this package lives in the kernel, not in Elm. The kernel keeps a stream table
 whose entries are _stream pairs_: a pair has a writable side, into which values go, and a
@@ -22,6 +23,11 @@ wrapped as a `Readable` and a `Writable`. Nothing in the types says whether a pa
 
 The type parameters are phantom: a handle holds only the id. Nothing checks that the values
 on a stream are of the type a handle names; that is up to the code that wraps the id.
+
+When a stream operation fails and the kernel does not simply report the stream closed or locked,
+it says why with a string, the _reason_. It may be the text given when the stream was cancelled,
+or a _marked_ reason, made by the kernel, which starts with U+0001 or U+0002.
+[`decodeReason`](#decodeReason) goes by that first character alone.
 
 -}
 
@@ -47,11 +53,14 @@ type Transformation input output
 
 {-| The failure of the resource behind a stream, as `Stream.Failed` carries it.
 
-`origin` names the kind of resource that failed, and so which module can read the failure back
-as its own error: `"socket"` (`Socket.fromStreamFailure`), `"tls"` (`Socket.Tls`), `"file"`
-(`FileSystem`), `"websocket"` (`WebSocket`) and `"http"` (`Http.Stream`); `"pipe"`, `"stdio"`
-and `"codec"` have no module of their own. `code` is the resource's code for the failure, such as
-an errno name (`"ECONNRESET"`), and `message` is the text `Stream.failureToString` gives.
+`origin` names the kind of resource that failed. The `fromStreamFailure` functions look at it to
+tell whether they can read the failure back as their module's own error: `Socket` reads
+`"socket"`, `Socket.Tls` reads `"tls"` and `"socket"`, `WebSocket` reads `"websocket"`, `"tls"`
+and `"socket"`, `FileSystem` reads `"file"` and `Http.Stream` reads `"http"`. None of them reads
+`"pipe"`, `"stdio"`, `"codec"` or `"stream"`, the origin given when the kernel knows no other.
+
+`code` is a code for the failure, such as an errno name (`"ECONNRESET"`), or empty when there is
+none. `message` is the text `Stream.failureToString` gives.
 
 -}
 type Failure
@@ -65,9 +74,15 @@ failure origin code message =
     Failure { origin = origin, code = code, message = message }
 
 
-{-| What a cancellation reason from a kernel means. The kernels mark the reasons they make
-themselves, so that a program's own reason, which they pass on as it is, is never mistaken for
-one of theirs.
+{-| What the reason a kernel gives for a failed stream operation means.
+
+`FailureReason` is a failure of the resource behind the stream.
+
+`EndedReason` means that the stream had already ended.
+
+`ProgramReason` carries an unmarked reason, read as the text a program gave when it cancelled the
+stream. A program's text that itself starts with U+0001 or U+0002 is taken for a marked reason.
+
 -}
 type Reason
     = FailureReason Failure
@@ -75,10 +90,10 @@ type Reason
     | ProgramReason String
 
 
-{-| Reads a reason as the kernels write it. A reason starting with U+0001 is a resource failure,
-`origin`, `code` and `message` separated by U+001F; one starting with U+0002 means the stream
-had ended (it is `Stream.Closed` for a write or a close); anything else is a reason a program
-gave.
+{-| Reads a reason as the kernels write it. After U+0001 come the `origin`, `code` and `message`
+of a failure, separated by U+001F; without a separator, the whole text is the message and the
+other two are empty. A reason starting with U+0002 is an `EndedReason`, whatever follows, and
+any other is a `ProgramReason`.
 -}
 decodeReason : String -> Reason
 decodeReason reason =
@@ -97,8 +112,8 @@ decodeReason reason =
         ProgramReason reason
 
 
-{-| Writes a failure as a kernel reason, the inverse of `decodeReason` for a failure. Elm code
-that fails a stream on behalf of a resource uses it.
+{-| Writes a failure as a marked reason, which `decodeReason` reads back as the same failure
+provided that neither the origin nor the code contains U+001F.
 -}
 encodeFailure : Failure -> String
 encodeFailure (Failure f) =

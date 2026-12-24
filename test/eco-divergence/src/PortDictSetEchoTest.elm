@@ -1,12 +1,11 @@
 port module PortDictSetEchoTest exposing (main)
 
-{-| `Dict` and `Set` values keyed by `String`, `Int` and tuples go out through a
-port and come back unchanged.
+{-| `Dict` and `Set` values keyed by `String`, `Int` and tuples go out through a port and come
+back unchanged. On the typed path (native and JVM output) a port carries the Elm value itself, so
+a payload may hold them; ports compiled to JavaScript reject both types.
 
-Native ports pass the trees themselves (plans/native-port-values.md); a host sees
-them through cursors and builds them from unsorted entries. Elm 0.19.1 and eco's
-JS target reject these payload types. The harness echo feeds every `echoOut`
-payload back into `echoIn`.
+The test harness sends each `echoOut` payload back into `echoIn`. The CHECK lines fix the entries
+of each table and compare the whole record with the one sent.
 
 -}
 
@@ -23,6 +22,8 @@ import Platform
 import Set exposing (Set)
 
 
+{-| The payload: three `Dict`s and two `Set`s, with a tuple key in one of each.
+-}
 type alias Tables =
     { byName : Dict String Int
     , byId : Dict Int String
@@ -32,12 +33,18 @@ type alias Tables =
     }
 
 
+{-| Sends a payload to the harness, which sends it back on `echoIn`.
+-}
 port echoOut : Tables -> Cmd msg
 
 
+{-| Receives the payloads sent on `echoOut`.
+-}
 port echoIn : (Tables -> msg) -> Sub msg
 
 
+{-| The payload sent. The entries are given out of order, and `ints` is given a duplicate.
+-}
 tables : Tables
 tables =
     { byName = Dict.fromList [ ( "c", 3 ), ( "a", 1 ), ( "b", 2 ) ]
@@ -48,6 +55,8 @@ tables =
     }
 
 
+{-| A payload that has come back.
+-}
 type Msg
     = Got Tables
 

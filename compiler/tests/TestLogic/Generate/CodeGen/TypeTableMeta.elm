@@ -1,17 +1,23 @@
 module TestLogic.Generate.CodeGen.TypeTableMeta exposing (expectTypeTableMeta)
 
-{-| The checks on the metadata of a program's type table, the `type_meta`
-attribute of `eco.type_table` (plans/dynamic.md step 1), and on the layout of
-its records.
+{-| The runtime prints a value by what the program says about the value's type, so
+a wrong name, type argument or field order there can give wrong output from a
+program that otherwise runs. This module checks the parts of the type table that
+say those things.
+
+The _type table_ is the `eco.type_table` op, whose attributes
+`Compiler.GenerateMlir.TypeTable` lays out. A _type id_ is a position in its
+`types`. Its `type_meta` holds a type's metadata: a name, flags, and a list of
+_items_ whose meaning depends on the kind of type.
 
 `expectTypeTableMeta` compiles a source module with
-`TestLogic.TestPipeline.runToMlirTable`, with `names.typeDescs` off so
-that the program has a type table (the descriptor form is checked by
-`TestLogic.Generate.CodeGen.TypeDescs`) and checks the first top-level
+`TestLogic.TestPipeline.runToMlirTable`, with `names.typeDescs` off so that the
+program has a type table (the descriptor form is checked by
+`TestLogic.Generate.CodeGen.TypeDescs`), and checks the first top-level
 `eco.type_table`:
 
   - `type_meta` has one entry per entry of `types`, each at least
-    `[name_index, builtin, flags]`, the name index -1 or a string's;
+    `[name_index, builtin, flags]`, the name index -1 or a position in `strings`;
   - a record's items list its slots in field-name order: a permutation of its
     slots, whose names are in ascending order;
   - a custom type (Custom, Wrapper, Nullable or Tagged) has a name, and its
@@ -21,7 +27,11 @@ that the program has a type table (the descriptor form is checked by
     Int, Float or Char, or an erased wrapper of one) comes after a boxed one, as
     `Types.computeRecordLayout` lays out the record's erased field types.
 
-A module with no type table passes.
+A module with no type table passes, and so does one whose table has no types.
+
+Among what is not tested: the values of `builtin` and `flags`; whether a name or a
+type argument is the right one; and the order of the fields within the unboxed
+group and within the boxed one.
 
 @docs expectTypeTableMeta
 
@@ -35,8 +45,9 @@ import TestLogic.Generate.CodeGen.Invariants exposing (Violation, getArrayAttr, 
 import TestLogic.TestPipeline exposing (runToMlirTable)
 
 
-{-| Returns an expectation that `srcModule` compiles and its type table's
-metadata and record layouts pass the checks above.
+{-| Returns an expectation that `srcModule` compiles and that its type table's
+metadata and record layouts pass the checks the module docstring lists. It fails with
+the compile error, or with every violation found.
 -}
 expectTypeTableMeta : Src.Module -> Expectation
 expectTypeTableMeta srcModule =
@@ -48,6 +59,9 @@ expectTypeTableMeta srcModule =
             violationsToExpectation (checkTypeTableMeta mlirModule)
 
 
+{-| Returns the violations in the module's first top-level `eco.type_table`, and none
+when it has no such op.
+-}
 checkTypeTableMeta : MlirModule -> List Violation
 checkTypeTableMeta mlirModule =
     case List.filter (\op -> op.name == "eco.type_table") mlirModule.body |> List.head of
@@ -58,6 +72,9 @@ checkTypeTableMeta mlirModule =
             checkTable op
 
 
+{-| Returns the integers of an array attribute, leaving out its other elements. An
+attribute of another kind gives none.
+-}
 ints : MlirAttr -> List Int
 ints attr =
     case attr of
@@ -77,6 +94,9 @@ ints attr =
             []
 
 
+{-| Returns the strings of `attrs` at their own positions, so that a name index still
+fits. An attribute that is not a string becomes an empty one.
+-}
 strs : List MlirAttr -> Array String
 strs attrs =
     List.map
@@ -92,11 +112,17 @@ strs attrs =
         |> Array.fromList
 
 
+{-| Returns a violation at `op`, with the given message.
+-}
 violation : MlirOp -> String -> Violation
 violation op message =
     { opId = op.id, opName = op.name, message = message }
 
 
+{-| Returns the violations in one `eco.type_table` op. When `type_meta` and `types`
+differ in length, that is the only one, since an entry could not then be paired with its
+type.
+-}
 checkTable : MlirOp -> List Violation
 checkTable op =
     let
@@ -127,7 +153,8 @@ checkTable op =
         fieldName i =
             fieldAt i |> List.head |> Maybe.andThen (\n -> Array.get n strings) |> Maybe.withDefault ""
 
-        -- Whether a field of type `t` is stored unboxed: an Int, Float or Char, or an erased wrapper of one.
+        -- Whether a field of type `t` is stored unboxed: an Int, Float or Char, or an erased
+        -- wrapper of one. It looks through at most 10 wrappers.
         unboxable depth t =
             case Array.get t types of
                 Just (_ :: 0 :: pk :: _) ->

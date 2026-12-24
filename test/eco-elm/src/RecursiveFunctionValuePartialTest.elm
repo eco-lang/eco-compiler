@@ -1,11 +1,12 @@
 module RecursiveFunctionValuePartialTest exposing (main)
 
-{-| A recursive top-level function value applied partially beside another function. `f` has no
-parameters of its own: its body chooses a lambda. Inside `f`, the branches of the `if` give the list
-`f k` and `dec`, so `h` is one of two functions. `h (x - 9)` was compiled as a direct call of `dec`
-and the program printed 100: the call of `f` in its own body did not apply `f`'s lambda-set
-signature, so the function it returns was missing from the set of `h` (LSS\_045).
-See plans/incremental-front-end-05-skip-global-phase.md, "Correctness fixes as landed".
+{-| A top-level function value that partially applies itself must not lose a function that it can
+return.
+
+`f` has no parameters of its own: its body returns a lambda. Inside that lambda, `h` is one of two
+functions, `f k` or `dec`, taken from a list. If the compiler overlooks the function that `f`
+returns to itself, it takes `h` to be `dec` alone and calls that directly, and the program prints
+100, not 158.
 
 -}
 
@@ -14,14 +15,21 @@ See plans/incremental-front-end-05-skip-global-phase.md, "Correctness fixes as l
 import Html exposing (text)
 
 
+{-| Adds 1.
+-}
 inc x =
     x + 1
 
 
+{-| Subtracts 1.
+-}
 dec x =
     x - 1
 
 
+{-| Applies `k` twice to an `x` of 40 or less; for one above 40 sums what `f k` and a function
+chosen by `x > 60` give for `x - 9`.
+-}
 f : (Int -> Int) -> Int -> Int
 f =
     let

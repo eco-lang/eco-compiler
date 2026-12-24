@@ -6,7 +6,7 @@ member id in each instance of that function.
 Under lambda-set specialization (LSS), the solver engine annotates a function
 type with a _lambda set_. An `LSet` annotation lists, each by an interned
 integer _member id_, the functions a value of that type may be. If the
-instances shared one id, a call through that lambda would see a singleton set
+instances shared one id, a call through that lambda could see a singleton set
 `LSet [m]` standing for closures with different bodies, and
 `Compiler.MonoOpt.AbiCloning`, whose fingerprint check declines a set whose
 closures differ, would leave the call as a generic dispatch.
@@ -14,9 +14,11 @@ closures differ, would leave the call as a generic dispatch.
 A let-bound function that the solver engine meets at more than one type is
 split into _local-multi instances_, `fold` and `fold$1`, numbered by an
 ordinal from 0 (`Engine.recordLocalInstance`). Two types that differ only in a
-lambda set the function PRODUCES give two instances; the functions a use passes
-to it do not, since an instance's type has ⊤ there (LSS\_046). The body of each instance is translated again,
-and with LSS on, as in each pipeline run here, under an _instance tag_ from
+lambda set the function PRODUCES give two instances. Two that differ only in the
+functions a use passes to it do not, since an instance's type has ⊤, the unknown
+set, there: a use translated later can pass another function. The body of each
+instance is translated again, and with LSS on, as in each pipeline run here,
+under an _instance tag_ from
 `Engine.localInstanceTagFor`: ordinal 0, and any ordinal at or past the
 _instance cap_ `stamp.maxInstances` (where a cap of 0 means none), keeps tag 0
 when the enclosing context is untagged and gets `mixTag tag 0` under an
@@ -29,11 +31,12 @@ tagged instances can get different ids.
 
 The fixture, `foldShapeModule`, is a let-bound `fold` whose body passes a
 lambda to the top-level `apply` and which returns the function it is given,
-called once with `hashA` and once with `hashB`. Tests 1 to 4 run the pipeline through `TestLogic.TestPipeline`'s
-solver engine with LSS on and no global optimization. Tests 2 to 4 run it
-twice, once with an instance cap of 1, which tags no instance, and once with
-the default cap from `Compiler.Config.defaultLss`; test 1 runs only the
-cap-1 arm. Member ids are interned integers whose values depend on the order
+called once with `hashA` and once with `hashB`. Tests 1 to 5 and 8 run
+`TestLogic.TestPipeline` with the solver engine, LSS on and no global
+optimization. Tests 2 to 4 run it twice, once with an instance cap of 1, which
+tags no instance, and once with the default cap from
+`Compiler.Config.defaultLss`. Test 1 runs at cap 1 only, tests 5 and 8 at the
+default cap only. Member ids are interned integers whose values depend on the order
 of interning, so the tests compare how many there are, not which they are.
 
 The tests are numbered 1 to 8.
@@ -55,20 +58,19 @@ The tests are numbered 1 to 8.
   - Test 7: `mixTag 0 o` is not 0 for any `o` from 0 to 64.
   - Test 8: in `nestedShapeModule`, where `inner` is let-bound inside the
     let-bound `outer`, no member id is carried by two closures with different
-    capture lists. It guards a fixed collision: when ordinal 0 kept the
-    enclosing tag even under a tagged instance, `inner$1` inside `outer`
-    (outer 0, inner 1) and `inner` inside `outer$1` (outer 1, inner 0) both
-    ran under the tag `mixTag 0 1`, and the lambda `\t -> g (hashOf t)` got
-    the same member id in both although one closure captures `g` and the
-    other `hashOf` and `g` — the "singleton naming two different bodies"
-    shape instance qualification exists to prevent. `localInstanceTagFor`
-    now composes ordinal 0 under a tagged instance. It needs a full engine
-    state, which tests cannot build, so the test reads the graph instead.
+    capture lists. It is meant to guard the tag of ordinal 0 under a tagged
+    instance. If ordinal 0 kept the enclosing tag there, `inner$1` inside
+    `outer` (outer 0, inner 1) and `inner` inside `outer$1` (outer 1, inner 0)
+    would both run under the tag `mixTag 0 1`, and the lambda
+    `\t -> g (hashOf t)` would get one member id in both: a singleton naming
+    two different closures. `localInstanceTagFor` needs a full engine state,
+    which tests cannot build, so the test reads the graph instead. It sees a
+    shared id only where the closures' captured names differ.
 
 Among what is not tested: whether `Compiler.MonoOpt.AbiCloning` stamps the
 calls once the ids are split; which closure carries the shared or split id;
-caps other than 1 and the default; let-bound functions nested inside one
-another, except in test 8; and a lambda that is refused a tag
+caps other than 1 and the default; two nested instances that share an id and
+capture variables of the same names; and a lambda that is refused a tag
 because it is folded onto its global's own member id.
 
 -}
@@ -397,8 +399,8 @@ use has its own type.
 
 `outer` splits into `outer` and `outer$1`, and inside each `inner` is
 re-translated per instance. The lambda `\t -> g (hashOf t)` therefore exists
-in several instances, and those inside different instances of `outer` capture
-different variables. Each instance should get its own member id.
+in several instances, and those inside different instances of `outer` use the
+`hashOf` of different instances. Each instance should get its own member id.
 
 -}
 nestedShapeModule : Src.Module
@@ -586,9 +588,9 @@ collectMembers expr acc =
 
 
 {-| Returns one description for each member id that two closures in the graph
-carry although they capture different variables: two distinct instances of
-a lambda sharing one id. Each description is the id and the capture-name
-lists of the closures that carry it.
+carry although the names they capture differ: two distinct instances of
+a lambda sharing one id. Each description is the id and the different
+capture-name lists of the closures that carry it.
 -}
 sharedMembersWithDifferentCaptures : Mono.MonoGraph -> List String
 sharedMembersWithDifferentCaptures (Mono.MonoGraph g) =

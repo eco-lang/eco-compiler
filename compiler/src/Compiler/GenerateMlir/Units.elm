@@ -6,41 +6,39 @@ module Compiler.GenerateMlir.Units exposing
     , Census, emptyCensus, addUnitCensus, renderSizes
     )
 
-{-| The output units of the MLIR module
-(plans/incremental-front-end-04-mlir-fragment-cache.md, "The unit", step C1).
+{-| The code generated for a part of the program can be reused in a later build
+only if a change elsewhere leaves that part's contents alone. This module divides
+the program's MLIR into such parts, the _output units_, and says which unit each
+piece belongs to.
 
-The front end's output is cut into units, so that a later step can cache each
-unit's code separately. A unit is a pure function of the program and its stable
-symbols (NAME\_001), never of SpecIds, discovery order or cache history:
+A unit is a group of top-level ops that are emitted together. The unit of a
+specialization (a _spec_) follows from its home module, its symbol
+(`StableNames.symbolOf`) and the specs its module has:
 
-  - a spec whose home is a module of the project or of a package goes to one
-    of `k` hash buckets of its home module, where `k` is the least power of two
-    with `k * bucketSpecs` at least the module's spec count, and the bucket is
-    the `StableHash` of the spec's symbol modulo `k`. When the count crosses a
-    power of two, bucket `b` splits into `b` and `b + k`;
-  - a record accessor, or a spec whose home is a module of the kernel package,
-    goes to the synthetic pool of `syntheticPoolUnits` units, by the hash of
-    its symbol;
-  - a constant hoisted by `Compiler.MonoOpt.CafHoist` (home `eco/hoisted`) goes
-    to the hoist pool of `hoistPoolUnits` units, by the hash of its symbol;
-  - a CAF that global optimization split off a define (`X_caf_$_H`, owner
-    `X_$_H`, `StableNames.insertCafTag`) goes with its owner, and is not
-    counted in the module's spec count;
-  - everything code generation emits for a spec (its function, its CAF slot,
-    its `$sret`, `$psplit` and `$hashed` workers, the lambdas and local
-    functions its code queues) goes to the spec's unit;
-  - with units emitted as fragments of their own (`Config.bundleOn`, step
-    C2), the kernel declarations go to every unit that uses them, and the type
-    descriptors to the descriptor pool of `typeDescPoolUnits` units, by the
-    hash of the descriptor's symbol (`typeDescUnit`; D6: carried by every unit
-    that uses them, they came to 114,281 copies of 10,788 descriptors on the
-    self-compile, doubling the output); without, both go to the `sharedUnit`;
-  - the entry function `@main` and the port registration function go to the
-    `linkUnit`.
+  - A spec of a module goes to one of that module's _buckets_, unless a rule below
+    says otherwise. `bucketCount` gives the number of buckets, `k`, from the number
+    of the module's specs, and the spec's bucket is the hash of its symbol modulo
+    `k`. When `k` doubles, bucket `b` divides into the new buckets `b` and `b + k`.
+  - A record accessor, or a spec of a module of `elm/kernel`, goes to the
+    _synthetic pool_, a fixed number of units, by the hash of its symbol.
+  - A constant hoisted by `Compiler.MonoOpt.CafHoist` goes to the _hoist pool_ in
+    the same way.
+  - Global optimization can move the expression of a definition `X_$_H` into a new
+    one without arguments, `X_caf_$_H` (`StableNames.insertCafTag`). If the program
+    has the old spec too, the new one goes to its unit and is not counted among the
+    module's specs.
 
-The module is emitted unit by unit in `UnitId` order (the link unit last), and
-within a unit by symbol (`sortOps`), so the order of the output depends only on
-the program, never on the order its specs were discovered in.
+The ops generated for a spec go to the spec's unit, and so do the functions of the
+lambdas its code queues, unless an earlier unit has them already and units are not
+fragments of their own.
+
+Some ops belong to no one spec. With units that are fragments of their own
+(`Config.bundleOn`), a unit has a copy of each kernel declaration it uses, and the
+type descriptors are in a pool of their own (`typeDescUnit`). Otherwise the kernel
+declarations and the type information are in the `sharedUnit`. The entry function
+and the port registration function are in the `linkUnit`.
+
+Units are ordered by `UnitId`, which puts the link unit last.
 
 @docs UnitId, unitLabel, sharedUnit, linkUnit, typeDescUnit
 @docs Plan, plan, unitOfSymbol
@@ -65,42 +63,44 @@ import Set
 -- ====== UNIT IDS ======
 
 
-{-| A unit: its kind (0 a module's bucket, 1 the synthetic pool, 2 the hoist
-pool, 3 the shared declarations or the type descriptor pool, 4 the link unit), its name (the home module as
-`<author>/<project>:<Module>` for kind 0) and its bucket. Units are emitted in
+{-| The identity of a unit: its kind, its name and its bucket. Units are emitted in
 the order of this tuple.
+
+The kind is 0 for a module's bucket, 1 for the synthetic pool, 2 for the hoist
+pool, 3 for the shared unit or the type descriptor pool, and 4 for the link unit.
+The name of a module's bucket is the module, as `<author>/<project>:<Module>`.
+
 -}
 type alias UnitId =
     ( Int, String, Int )
 
 
-{-| The unit that holds the kernel declarations and type descriptors when the
-output is one module (without `Config.bundleOn`).
+{-| The unit that holds the kernel declarations and the type information of the
+whole program when units are not fragments of their own (`Config.bundleOn`).
 -}
 sharedUnit : UnitId
 sharedUnit =
     ( 3, "shared", 0 )
 
 
-{-| The unit that holds the entry function and the port registration
-function, emitted last.
+{-| The unit that holds the entry function and the port registration function. It
+comes after the others.
 -}
 linkUnit : UnitId
 linkUnit =
     ( 4, "link", 0 )
 
 
-{-| The unit of the descriptor pool that holds the type descriptor `symbol`
-(`__eco_type_<A>_<B>`): bucket `StableHash(symbol) mod typeDescPoolUnits`.
+{-| Returns the unit of the type descriptor pool that holds the descriptor named
+`symbol`, chosen by the hash of the symbol.
 -}
 typeDescUnit : String -> UnitId
 typeDescUnit symbol =
     ( 3, "typedesc", modBy typeDescPoolUnits (symbolHash symbol) )
 
 
-{-| The unit's name as the units dump writes it: `<home>#<bucket>`,
-`synthetic#<bucket>`, `hoisted#<bucket>`, `typedesc#<bucket>`, `shared` or
-`link`.
+{-| Returns the unit's name as text: `<home>#<bucket>`, `synthetic#<bucket>`,
+`hoisted#<bucket>`, `typedesc#<bucket>`, `shared` or `link`.
 -}
 unitLabel : UnitId -> String
 unitLabel ( kind, name, bucket ) =
@@ -115,34 +115,40 @@ unitLabel ( kind, name, bucket ) =
 -- ====== THE RULE ======
 
 
-{-| The target number of specs per bucket of a home module (D7). -}
+{-| The largest average number of specs in the buckets of a module, by the count
+that `bucketCount` is given. One bucket can hold more.
+-}
 bucketSpecs : Int
 bucketSpecs =
     256
 
 
-{-| The number of units of the synthetic pool, a constant of the output format. -}
+{-| The number of units of the synthetic pool. Changing it moves specs between
+units.
+-}
 syntheticPoolUnits : Int
 syntheticPoolUnits =
     2
 
 
-{-| The number of units of the type descriptor pool, a constant of the output
-format.
+{-| The number of units of the type descriptor pool. Changing it moves descriptors
+between units.
 -}
 typeDescPoolUnits : Int
 typeDescPoolUnits =
     32
 
 
-{-| The number of units of the hoist pool, a constant of the output format. -}
+{-| The number of units of the hoist pool. Changing it moves constants between
+units.
+-}
 hoistPoolUnits : Int
 hoistPoolUnits =
     4
 
 
-{-| The bucket count of a home module with `n` specs: the least power of two
-`k` with `k * bucketSpecs >= n`, and 1 for an empty module.
+{-| Returns the number of buckets of a module with `n` specs: the least power of
+two `k`, from 1 up, with `k * bucketSpecs >= n`.
 -}
 bucketCount : Int -> Int
 bucketCount n =
@@ -157,19 +163,34 @@ bucketCount n =
     go 1
 
 
-{-| The stable hash of a symbol, the same on every host (`StableHash`). -}
+{-| Returns the hash of a symbol, made with `StableHash` so that it is the same on
+whatever host the compiler runs.
+-}
 symbolHash : String -> Int
 symbolHash sym =
     StableHash.finish (StableHash.string sym StableHash.init)
 
 
-{-| Where a spec's home puts it before its bucket is known. -}
+{-| The group of units a spec belongs to, before its bucket is known.
+
+`ModuleHome` is the buckets of a module, and carries the name they have in a
+`UnitId`.
+
+`SyntheticHome` is the synthetic pool.
+
+`HoistHome` is the hoist pool.
+
+-}
 type Home
     = ModuleHome String
     | SyntheticHome
     | HoistHome
 
 
+{-| Returns the group of units that the spec `specId` belongs to by its global. A
+spec without an entry in the registry belongs to the synthetic pool, as a record
+accessor does.
+-}
 homeOf : Mono.SpecializationRegistry -> Int -> Home
 homeOf registry specId =
     case Array.get specId registry.reverseMapping of
@@ -187,8 +208,9 @@ homeOf registry specId =
             SyntheticHome
 
 
-{-| The owner of a CAF split off a define: `X_$_H` for `X_caf_$_H`, when the
-symbol has that form.
+{-| Returns the symbol of the definition whose expression became the definition
+`sym`: `X_$_H` for `X_caf_$_H`, and `Nothing` for a symbol without `_caf_$_`. Only
+the text is looked at, so the program need not have a spec of that name.
 -}
 cafOwner : String -> Maybe String
 cafOwner sym =
@@ -204,9 +226,13 @@ cafOwner sym =
 -- ====== THE PLAN ======
 
 
-{-| The units of a program in emission order, each with its specs (SpecId and
-node) sorted by symbol; `unitOf`, every spec symbol's unit; and `buckets`, the
-bucket count of every home module.
+{-| The division of a program's specs into units.
+
+`units` holds the units that have specs, in emission order, each with the SpecIds
+and nodes of its specs in the order of their symbols. `unitOf` gives the unit of
+a spec by its symbol. `buckets` gives the number of buckets of a module by its name
+in a `UnitId`.
+
 -}
 type alias Plan =
     { units : List ( UnitId, List ( Int, Mono.MonoNode ) )
@@ -215,8 +241,8 @@ type alias Plan =
     }
 
 
-{-| The unit of a spec symbol in `p`, or the synthetic pool's unit by its
-hash for a symbol the plan does not know.
+{-| Returns the unit of the spec with the symbol `sym`. For a symbol the plan does
+not know it is a unit of the synthetic pool, by the symbol's hash.
 -}
 unitOfSymbol : Plan -> String -> UnitId
 unitOfSymbol p sym =
@@ -228,8 +254,8 @@ unitOfSymbol p sym =
             ( 1, "synthetic", modBy syntheticPoolUnits (symbolHash sym) )
 
 
-{-| Assigns every spec with a node to its unit, as the module documentation
-describes, and returns the plan.
+{-| Returns the plan that gives each spec with a node in `nodes` its unit, by the
+rules in the module docstring.
 -}
 plan : Mono.SpecializationRegistry -> Array (Maybe Mono.MonoNode) -> Plan
 plan registry nodes =
@@ -355,7 +381,8 @@ plan registry nodes =
 -- ====== OPS ======
 
 
-{-| The `sym_name` of a top-level op, or `""`. -}
+{-| Returns the `sym_name` of an op, or `""` if it has none.
+-}
 opSymbol : MlirOp -> String
 opSymbol op =
     case Dict.get "sym_name" op.attrs of
@@ -366,8 +393,8 @@ opSymbol op =
             ""
 
 
-{-| Sorts a unit's top-level ops by symbol. Two ops never share a symbol
-(NAME\_001); an op without one sorts first, in its original order.
+{-| Returns a unit's ops in the order of their symbols, those without a symbol
+first.
 -}
 sortOps : List MlirOp -> List MlirOp
 sortOps ops =
@@ -378,10 +405,13 @@ sortOps ops =
 -- ====== SIZES ======
 
 
-{-| What the `UNITS` line of `--stats` reports: the units with ops, and the
-number of specs and of top-level ops of each, and the lambdas a unit generated
-whose owner is in another unit (`foreignLambdas`), and those a unit queued
-that an earlier unit had already generated (`requeuedLambdas`).
+{-| The sizes of the units added so far, for the `UNITS` line of `--stats`.
+
+`specSizes` and `opSizes` hold the number of specs and of top-level ops of each
+unit, newest first. `foreignLambdas` counts the lambdas in a unit other than that
+of the spec they belong to, and `requeuedLambdas` those a unit queued that an
+earlier unit has too.
+
 -}
 type alias Census =
     { specSizes : List Int
@@ -391,13 +421,15 @@ type alias Census =
     }
 
 
-{-| A census with no unit. -}
+{-| A census of no units.
+-}
 emptyCensus : Census
 emptyCensus =
     { specSizes = [], opSizes = [], foreignLambdas = 0, requeuedLambdas = 0 }
 
 
-{-| Adds one unit's counts to a census. -}
+{-| Returns the census with the counts of one more unit.
+-}
 addUnitCensus : { specs : Int, ops : Int, foreign : Int, requeued : Int } -> Census -> Census
 addUnitCensus u c =
     { specSizes = u.specs :: c.specSizes
@@ -407,9 +439,9 @@ addUnitCensus u c =
     }
 
 
-{-| The census as `key=value` pairs: unit count and spec count, then the
-median, p90, p99 and maximum of specs and of ops per unit (spec units only;
-the shared and link units are not counted), and the lambda counts.
+{-| Renders a census as `key=value` pairs on one line: the number of units and of
+specs; the median, the 90th and 99th percentiles and the maximum of the specs per
+unit, and of the ops per unit; and the two counts of lambdas.
 -}
 renderSizes : Census -> String
 renderSizes c =

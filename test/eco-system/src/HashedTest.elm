@@ -1,10 +1,15 @@
 module HashedTest exposing (main)
 
-{-| eco/system's `Hash.Hashed` (plans/hashed-values-and-hash-consing.md): a `Hashed` hashes as its value
-does, `value` gives the value back (an Int, Float or Char unboxed from it), `==` on two `Hashed` is
-`==` on their values (NaN included: built through different routes, so that no identical-object
-shortcut answers), and `Debug.toString` and `Debug.log` print the value alone. The same on both
-backends.
+{-| Checks what a program can see of eco/system's `Hash.Hashed`, a value paired with its hash.
+
+  - `transparent`: a `Hashed` has the hash of its value.
+  - `value` and `unboxed`: `value` gives the value back, also where it is an Int, Float or Char
+    that is used in arithmetic.
+  - `equality`: `==` on two `Hashed` is `==` on their values.
+  - `nan`: two `Hashed` NaN are unequal. The NaNs are computed in different ways, so that a
+    comparison that takes one object to equal itself cannot answer.
+  - `toString` and the `show` lines: `Debug.toString` and `Debug.log` print the value alone, also
+    when the `Hashed` is inside another value.
 
 -}
 
@@ -26,6 +31,8 @@ import Task
 import TestHash
 
 
+{-| A type with a constant, a constructor with a Float field and one with a record field.
+-}
 type Shape
     = Dot
     | Circle Float
@@ -37,11 +44,15 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Returns whether `x` and its `Hashed` have the same hash.
+-}
 transparent : a -> Bool
 transparent x =
     TestHash.hash (hashed x) == TestHash.hash x
 
 
+{-| Logs what the `CHECK` lines compare.
+-}
 report : () -> ()
 report () =
     let

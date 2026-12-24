@@ -1,21 +1,25 @@
 module Compiler.GenerateMlir.PositionFreeMlirTest exposing (suite)
 
-{-| No source position reaches the MLIR the compiler emits (step N7 of
-plans/incremental-front-end-01-stable-names.md; NAME\_002). The stable
-monomorphization keys (`Compiler.IR.Typed.BodyHash`,
-`Compiler.Monomorphize.Solver.MonoKeys`) leave positions out because of this;
-if a position ever reaches emitted code, this test fails and the keys must
-take positions back in.
+{-| The hashes by which the compiler recognises a definition or a specialization
+from an earlier build (`Compiler.IR.Typed.BodyHash`,
+`Compiler.Monomorphize.Solver.MonoKeys`) leave out source positions. That is right only
+if a position does not affect the emitted code. If one did, a definition that had only
+moved would be taken for unchanged although its code was different. This test looks for
+such a position in the MLIR of one program. If emitted code is ever meant to hold a
+position, the hashes must take positions in.
 
-A program is compiled with `TestPipeline.runToMlir` from its text, and again
-from the same text with comment and blank lines inserted below its header and
-every indented line indented four more columns, so that every region after the
-header moves in row and column. The test requires the two MLIR outputs to be
-equal, character for character.
+It compiles the program with `TestLogic.TestPipeline.runToMlir`, and then again with
+comment and blank lines inserted below the module's first line and each indented line
+indented four more columns. The definitions therefore move down, and what is on their
+indented lines also moves right. The two MLIR texts must be equal and not empty.
 
-The program uses what carries a region through monomorphization: calls of
-globals and kernels, list and tuple literals, record update and access, an
-accessor function, lambdas (one capturing), a case and a let-bound function.
+The program is meant to use the forms that carry a position through monomorphization.
+It has calls of its own functions and of library functions, operators, list and tuple
+literals, record update and access, an accessor function, lambdas (one with a capture),
+a `case` and a local function.
+
+Among what is not tested: `Debug` functions, ports, and programs of more than one
+module.
 
 -}
 
@@ -26,6 +30,8 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The one test: the program and its moved copy give the same MLIR text.
+-}
 suite : Test
 suite =
     Test.test "moving every definition of a module leaves its MLIR unchanged" <|
@@ -50,6 +56,9 @@ suite =
                     Expect.fail e
 
 
+{-| Returns the MLIR text of the module `text`, parsed as a module of elm/core, or a
+message saying whether it failed to parse or to compile.
+-}
 compile : String -> Result String String
 compile text =
     case Parse.fromByteString (Parse.Package Pkg.core) text of
@@ -62,7 +71,7 @@ compile text =
                 |> Result.mapError (\e -> "fixture does not compile: " ++ e)
 
 
-{-| The first line where `a` and `b` differ, from each.
+{-| Returns the first line at which `a` and `b` differ, as it is in each, or `(none)`.
 -}
 firstDifference : String -> String -> String
 firstDifference a b =
@@ -88,7 +97,7 @@ firstDifference a b =
     go (String.lines a) (String.lines b)
 
 
-{-| `text` with comment and blank lines inserted after its first line and every
+{-| Returns `text` with comment and blank lines inserted after its first line and every
 indented line indented four more columns.
 -}
 shiftPositions : String -> String
@@ -116,6 +125,8 @@ shiftPositions text =
             text
 
 
+{-| The program under test, a module with no `Debug` calls and no ports.
+-}
 source : String
 source =
     """module Test exposing (..)

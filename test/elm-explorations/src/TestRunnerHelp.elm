@@ -1,9 +1,9 @@
 module TestRunnerHelp exposing (failureText, report, worker)
 
-{-| Runs a `Test` through `Test.Runner` (so every test goes through the kernel
-`Elm.Kernel.Test.runThunk`) and logs each runner's labels with its outcome.
-Shared by the elm-explorations/test E2E programs
-(plans/eco-0.3.0-elm-explorations-05-test-kernels.md).
+{-| The programs that test elm-explorations/test need its results on their output, where the
+expected lines can be compared. This module runs a `Test` through `Test.Runner`, so that each test
+goes through the kernel `Elm.Kernel.Test.runThunk`, and logs the labels of each runner with its
+outcome.
 -}
 
 import Expect exposing (Expectation)
@@ -13,9 +13,16 @@ import Test.Runner
 import Test.Runner.Failure
 
 
-{-| Logs, for each runner, its labels joined by " / " and the failure reasons
-of its expectations (`Nothing` for a pass), or only "pass"/"fail" when `shapes`
-is True (for fuzz tests, whose inputs differ between backends: ruling M2).
+{-| Logs, for each runner, its labels joined by " / " and a list with the `failureText` of each of
+its expectations.
+
+When `shapes` is `True` the list says only "pass" or "fail". That is for fuzz tests, whose inputs
+differ between backends, so that the text of a failure does too.
+
+A line `only` or `skipping` comes first when the suite uses `Test.only` or `Test.skip`. An invalid
+suite logs its message instead of any outcome. The runners are made for
+100 runs of a fuzz test and from a fixed seed.
+
 -}
 report : Bool -> Test -> ()
 report shapes suite =
@@ -33,6 +40,8 @@ report shapes suite =
             Debug.log ("invalid: " ++ message) ()
 
 
+{-| Runs one runner and logs its outcome under its labels, as `report` describes.
+-}
 logRunner : Bool -> Test.Runner.Runner -> ()
 logRunner shapes runner =
     let
@@ -65,8 +74,8 @@ logRunner shapes runner =
     ()
 
 
-{-| The failure of an expectation as one line: "pass", or its description, the
-given value and its reason (the custom reason's message spelled out).
+{-| Returns "pass", or the description of the failure, the input a fuzz test was given, if any, and
+the reason.
 -}
 failureText : Expectation -> String
 failureText expectation =
@@ -89,8 +98,8 @@ failureText expectation =
                     ++ reasonText failure.reason
 
 
-{-| `s` with every character outside printable ASCII written as `<U+XXXX>`
-(the E2E runners compare ASCII output only).
+{-| Returns `s` with each character other than a newline and printable ASCII written as `<U+XXXX>`,
+because the expected output of a test program is meant to be ASCII only.
 -}
 asciiOnly : String -> String
 asciiOnly s =
@@ -110,6 +119,8 @@ asciiOnly s =
         s
 
 
+{-| Returns `n` in uppercase hexadecimal, padded with zeros to at least four digits.
+-}
 hex : Int -> String
 hex n =
     let
@@ -126,12 +137,14 @@ hex n =
     go n ""
 
 
+{-| Returns the reason of a failure as `Debug.toString` prints it.
+-}
 reasonText : Test.Runner.Failure.Reason -> String
 reasonText reason =
     Debug.toString reason
 
 
-{-| A worker that runs `report` at init and stops.
+{-| Creates a program that calls `run` once, in `init`, and then has nothing left to do.
 -}
 worker : (() -> ()) -> Program () () ()
 worker run =

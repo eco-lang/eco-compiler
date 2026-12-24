@@ -6,10 +6,10 @@ module Stream exposing
     , Transformation, pipeThrough, awaitAndPipeThrough, pipeTo
     )
 
-{-| Everything in this package that moves data over time, such as standard input and output, a
-file read or written in pieces, a child program's pipes, a network connection, an HTTP body or a
-WebSocket message, is handed to the program as a stream. This module is what can be done with
-one: read from it, write to it, end it, and connect streams together.
+{-| Much of what this package reads and writes comes and goes a piece at a time: standard input and
+output, a file read or written in pieces, a child program's pipes, a network connection, a streamed
+HTTP body, the messages of a WebSocket. The program is handed a stream for each. This module is
+what can be done with one: read from it, write to it, end it, and connect streams together.
 
 A stream has two sides. Values go into its _writable_ side and come out of its _readable_ side,
 in the order they went in, unless a transformation changes them on the way. The program holds a
@@ -23,7 +23,7 @@ Each side of an in-memory stream buffers a limited number of values, so a writer
 arbitrarily far ahead of its reader. This is _backpressure_, and it is why there are two ways
 to write. [`write`](#write) succeeds once the value has been _accepted_: taken from the
 writable side's buffer and passed on to the readable side (through the transformation, if there
-is one), or, for a stream over a resource, written to it. [`enqueue`](#enqueue) succeeds
+is one), or, for a stream over a resource, handed over to it. [`enqueue`](#enqueue) succeeds
 as soon as the value is in the writable side's buffer. On an in-memory stream both wait while
 that buffer is full.
 
@@ -36,17 +36,16 @@ A stream ends in one of three ways, and they are reported differently.
   - It is _cancelled_ when the program gives up on it, with a reason:
     [`cancelReadable`](#cancelReadable), [`cancelWritable`](#cancelWritable), or a custom
     transformation whose step returns `Cancel`. Buffered values are dropped, except the bytes
-    [`readLine`](#readLine) has kept, and reads, writes and closes fail with `Cancelled` and the
-    reason, except reads after [`cancelReadable`](#cancelReadable), which fail as
-    [`cancelReadable`](#cancelReadable) describes.
+    [`readLine`](#readLine) has kept. [`Error`](#Error) describes how later operations fail.
   - It has _failed_ when the resource behind it fails, such as a connection the peer reset or a
-    file that cannot be read. Buffered values are dropped as for a cancel, and reads, writes and
-    closes fail with `Failed` and a [`Failure`](#Failure).
+    file that cannot be read, or when a decompressing transformation is given data it cannot
+    decompress. An operation that meets the failure fails with `Failed` and a
+    [`Failure`](#Failure).
 
-Once a stream has been handed out, a failure is how a problem with its resource reaches the
-program. A connection reset, for example, is a read that fails with `Failed`, not an error of the
-module that made the connection; [`Socket.fromStreamFailure`](Socket#fromStreamFailure) reads
-that failure back as a [`Socket.Error`](Socket#Error).
+When a connection is reset, for example, a read from its stream fails with `Failed`, not with an
+error of the module that made the connection;
+[`Socket.fromStreamFailure`](Socket#fromStreamFailure) reads that failure back as a
+[`Socket.Error`](Socket#Error).
 
 A side is _locked_ while an operation holds it, such as a read waiting for a value, a write
 waiting for room in the buffer, or a pipe ([`pipeThrough`](#pipeThrough), [`pipeTo`](#pipeTo)),
@@ -83,8 +82,8 @@ the terminal, there is usually nowhere else to report that either.
 # Error Handling
 
 `Stream` knows only what any stream can go through. Why the resource behind a stream failed is
-known to the module that made the stream, and each such module reads a [`Failure`](#Failure)
-back as its own error type, as [`Failure`](#Failure) describes.
+known to the module that made the stream. [`Failure`](#Failure) names the modules that read a
+failure back as their own error type.
 
 @docs Error, errorToString, Failure, failureToString
 
@@ -138,16 +137,18 @@ fromList values =
 
 {-| Reads the next value off the stream, waiting until there is one.
 
-Once the stream has been closed and every value written before the close has been read, or
-once the reading side has been cancelled while the stream had not been cancelled or failed in
-another way, the `Task` fails with `Closed`. If the stream has been cancelled from its writing
-side or by its transformation, it fails with `Cancelled` and the reason, and if its resource has
-failed, with `Failed` and the failure. While another read is waiting on the stream, or something
-else such as a pipe is consuming it, it fails with `Locked`.
+Once the stream has ended and nothing is left to hand out, not even bytes that
+[`readLine`](#readLine) has kept, the `Task` fails. It fails with `Closed` if the stream was
+closed, or if its reading side was cancelled while it had not been cancelled or failed in another
+way; with `Cancelled` and the reason if it was cancelled from its writing side or by its
+transformation; and with `Failed` and the failure if the read meets a failure of the stream. While
+another read is waiting on the stream, or something else such as a pipe is consuming it, the `Task`
+fails with `Locked`.
 
 Killing a task whose read is waiting (`Process.kill`) withdraws the read: the stream is no
-longer locked, the wait no longer keeps the program running, and no input is lost, since a
-value that arrives for the withdrawn read is kept for the next one.
+longer locked, and no input is lost, since a value that arrives for the withdrawn read is kept for
+the next one. The wait no longer keeps the program running either, except that in a JavaScript
+build a withdrawn read of some streams, such as an HTTP response body, still does.
 
 -}
 read : Readable value -> Task Error value
@@ -158,8 +159,8 @@ read (Stream.Internal.Readable id) =
 
 {-| Reads the next chunk of `Bytes` off the stream, as [`read`](#read) does, and converts it to
 a `String`. If the chunk is not valid UTF-8, the stream is cancelled, with a reason saying so,
-and the `Task` fails with `Cancelled`; if by then another operation holds the reading side, the `Task` fails with `Locked`
-instead and the stream is not cancelled.
+and the `Task` fails with `Cancelled`; if by then another operation holds the reading side, the
+`Task` fails with `Locked` instead and the stream is not cancelled.
 
 Each chunk is converted on its own, so a multi-byte character split across two chunks does not
 convert. [`readLine`](#readLine) assembles lines across chunks, and
@@ -210,10 +211,10 @@ fails with `Closed`. On other streams this is not guaranteed: when such a stream
 Bytes read past the newline are kept with the stream and handed out first by the next read, so
 `readLine` can be mixed with [`read`](#read) and [`readString`](#readString). If a line is not
 valid UTF-8, the stream is cancelled, with a reason saying so, and the `Task` fails with
-`Cancelled`, or with `Locked` if by
-then another operation holds the reading side. A cancel does not drop the kept bytes: after
-one, the next `read` still hands them out before it fails, and `readLine` still returns any
-complete lines among them. Other failures are those of [`read`](#read).
+`Cancelled`, or with `Locked` if by then another operation holds the reading side. A cancel does
+not drop the kept bytes: after one, the next `read` still hands them out before it fails, and
+`readLine` still returns any complete lines among them. Other failures are those of
+[`read`](#read).
 
 -}
 readLine : Readable Bytes -> Task Error String
@@ -328,13 +329,11 @@ The `String` is the reason, a human-readable explanation of what went wrong. Val
 stream's buffer are dropped, except the bytes [`readLine`](#readLine) has kept, and a stream over
 a resource stops reading from it.
 
-Once any kept bytes have been handed out, later reads fail with `Closed`, unless the stream had
-already been cancelled from its writing side or by its transformation, in which case they go on
-failing with `Cancelled` and that earlier reason, or its resource had failed, in which case they
-go on failing with `Failed` and that failure. If the writing side is still open, or a close of it is still in progress, writes into it
-that are still waiting, that close, and later writes fail with `Cancelled` and the given reason.
-While a read is waiting on the stream, or something else such as a pipe is consuming it, the
-`Task` fails with `Locked` and nothing is cancelled.
+Once any kept bytes have been handed out, later reads fail with `Closed`, or with the error of an
+earlier cancel or failure of the stream. If the writing side is still open, or a close of it is
+still in progress, writes into it that are still waiting, that close, and later writes fail with
+`Cancelled` and the given reason. While a read is waiting on the stream, or something else such as
+a pipe is consuming it, the `Task` fails with `Locked` and nothing is cancelled.
 
 -}
 cancelReadable : String -> Readable value -> Task Error ()
@@ -357,8 +356,8 @@ type alias Writable value =
 
 {-| Writes a value into the stream, and succeeds once the value has been accepted: passed on
 to the stream's readable side (through the transformation, if there is one), or, for a stream
-over a resource, written to it. On an in-memory stream with no room for the value, this waits
-until a reader makes room.
+over a resource, handed over to it, which does not mean that it has reached its destination. On an
+in-memory stream with no room for the value, this waits until a reader makes room.
 
 Writing into a stream that has been closed fails with `Closed`, into one that has been
 cancelled with `Cancelled` and the reason, and into one whose resource has failed with `Failed`
@@ -376,8 +375,8 @@ write value ((Stream.Internal.Writable id) as stream) =
 {-| Converts the `String` to UTF-8 `Bytes` and writes them into the stream, as
 [`write`](#write) does.
 
-A lone surrogate (half of a UTF-16 pair with no partner) is converted differently by the two
-backends: the JavaScript backend writes U+FFFD in its place, and the native backend writes the
+A lone surrogate (half of a UTF-16 pair with no partner) is converted differently by the backends:
+the JavaScript backend writes U+FFFD in its place, and the native and JVM backends write the
 surrogate's own three bytes, which are not valid UTF-8 and which [`readString`](#readString)
 rejects.
 
@@ -418,8 +417,8 @@ enqueue value ((Stream.Internal.Writable id) as stream) =
 
 {-| Closes the stream: no more values will be written into it. The `Task` succeeds once every
 value written before the close has been accepted, and, for a stream over a resource, once the
-resource has been closed (the standard streams are never closed; the close only waits for their
-writes). Readers can still read the values in the buffer, and then get `Closed`.
+resource has been closed for writing (the standard streams are never closed; the close only waits
+for their writes). Readers can still read the values in the buffer, and then get `Closed`.
 
 Closing a stream that is already closed or being closed fails with `Closed`, and one that has
 been cancelled or has failed fails with `Cancelled` and the reason, or `Failed` and the failure.
@@ -504,7 +503,7 @@ ignoreErrors task =
 `Closed` means that the stream has ended. A read gets it when the stream has ended normally: it
 was closed, and every value written before the close has been read. A read also gets `Closed`
 after the stream was cancelled from its reading side with [`cancelReadable`](#cancelReadable),
-unless it had already been cancelled or failed in another way. A write or a close gets `Closed`
+unless it gets the error of an earlier cancel or failure. A write or a close gets `Closed`
 when the stream has been closed, or when its transformation has ended it, as a custom
 transformation's `Close` does.
 
@@ -518,7 +517,8 @@ or by its transformation; a write or a close gets it when the stream has been ca
 [`pipeTo`](#pipeTo) gets it as [`pipeTo`](#pipeTo) describes.
 
 `Failed` means that the resource behind the stream failed, for example a connection the peer
-reset, and carries a [`Failure`](#Failure) describing it.
+reset, or that a decompressing transformation could not decompress its data. It carries a
+[`Failure`](#Failure) describing the problem.
 
 `Locked` means that the side of the stream the operation needs is held by another operation,
 such as a waiting read, a write waiting for room, or a pipe. A single read, write, close, cancel
@@ -555,12 +555,12 @@ errorToString error =
             "Failed: " ++ failureToString failure
 
 
-{-| Why the resource behind a stream failed: a stream over a file, a pipe, a connection or an
-HTTP body that could not go on.
+{-| Why a stream could not go on: what went wrong with the file, pipe, connection or HTTP body
+behind it, or with the data given to a decompressing transformation.
 
 A `Failure` is opaque, because `Stream` knows nothing about the resources behind streams. The
-module that made the stream knows, and reads its own failures back as its own error type, giving
-`Nothing` for a failure some other module made:
+module that made the stream knows, and reads a failure back as its own error type, giving
+`Nothing` for a failure of a kind it does not know:
 
   - [`Socket.fromStreamFailure`](Socket#fromStreamFailure), for the streams of a TCP or Unix
     domain connection, gives a [`Socket.Error`](Socket#Error), such as one whose kind is
@@ -575,11 +575,11 @@ module that made the stream knows, and reads its own failures back as its own er
   - [`Http.Stream.fromStreamFailure`](Http-Stream#fromStreamFailure), for streaming HTTP bodies,
     gives an `Http.Error`.
 
-The failures of a child process's pipes, and of a decompressing transformation, have no such
-module: [`failureToString`](#failureToString) describes them.
+The failures of the standard streams, of a child process's pipes and of a decompressing
+transformation have no such module: [`failureToString`](#failureToString) describes them.
 
-Only the streams this package makes over a resource fail with a `Failure`. A stream made in Elm,
-such as a custom transformation, ends with `Closed` or is cancelled with a reason.
+A pipe passes a failure on. Reads from a transformation can therefore fail with the failure of the
+stream that was piped into it.
 
 -}
 type alias Failure =
@@ -701,8 +701,8 @@ pipeTo (Stream.Internal.Writable destination) (Stream.Internal.Readable source) 
 
 
 -- KERNELS
--- The annotations fix the kernel ABI: both kernels rely on exactly these argument and result
--- shapes. A failure is `( kind, reason )`, as `decodeError` reads it.
+-- The annotations fix the kernel ABI: the C++, Java and JavaScript kernels rely on exactly these
+-- argument and result shapes. A failure is `( kind, reason )`, as `decodeError` reads it.
 
 
 {-| Creates an in-memory stream whose readable side buffers up to `readCap` values and whose
@@ -805,7 +805,7 @@ kUtf8ToString =
 
 
 {-| Encodes a `String` as UTF-8 `Bytes`. A lone surrogate becomes U+FFFD on the JavaScript
-backend and its own three bytes, which are not valid UTF-8, on the native backend.
+backend and its own three bytes, which are not valid UTF-8, on the native and JVM backends.
 -}
 kStringToUtf8 : String -> Bytes
 kStringToUtf8 =

@@ -1,88 +1,88 @@
 module Compiler.GenerateMlir.TypeTable exposing (generateTypeTable, generateTypeDescs, TypeKind, PrimKind)
 
-{-| A program's runtime can print an Elm value only if it knows the value's type,
-and this module writes down every type the generated code refers to, in a form
-the runtime can read.
+{-| A program's runtime can print an Elm value with its field and constructor names
+only if it knows the value's type. This module writes down the types that the
+generated code may ask the runtime about, in a form the runtime can read.
 
-During code generation each `MonoType` that needs describing is given a _type
-id_, a small integer, in the type registry of `Compiler.GenerateMlir.Context`.
-Debug printing names a value's type by that id. The _type table_ is one
-module-level `eco.type_table` op that says what each id means. `generateTypeTable`
-builds it from the registry as it stands when called, so a type registered
-afterwards is missing from it.
+While code is generated, those types are registered in the type registry of
+`Compiler.GenerateMlir.Context`. This module turns the registry, as it stands when
+called, into module-level ops, so a type registered afterwards is missing from
+them. There are two forms, and the configuration selects one
+(`Context.typeDescsOn`): one _type table_ for the program, in which types refer to
+each other by number, or one _type descriptor_ per type, in which they refer to
+each other by symbol.
 
-With `names.stable` on (NAME\_001, CGEN\_099), the id code generation writes in
-a function body is the type's stable key (`StableNames.typeKey`, at least
-2^32), not an index; the table lists its types in key order, its own ids are
-indices in that order, and its `type_keys` attribute lists the keys, which the
-backend's first pass (`EcoDensifyTypeIds`) replaces by indices everywhere else.
+In both forms a custom type is described by the constructors that
+`Context.printShapesOf` gives. It prefers those from before the compiler erased
+wrapper types, so that the wrappers can be printed. A type refers to other types,
+such as those of its fields, and these must be in the registry; a missing one
+crashes the compile, since a made-up number would name another type.
 
-The table is five flat array attributes, and an entry refers to entries of
-the other arrays by position:
+A record's fields appear in the order they are stored in, that of
+`Types.computeRecordLayout`, and not in source order. A constructor's fields are
+named `field0`, `field1` and so on, and a custom type's constructors are in the
+order of their tags.
 
-  - `types` holds one descriptor per registered type, in type-id order. Each
-    begins `[id, kind]`, where kind is the tag of a `TypeKind`, and the rest
-    depends on the kind: a primitive adds its `PrimKind` tag; a list adds its
-    element's type id; a tuple adds its arity, its first field and its field
-    count; a record its first field and field count; a custom type its first
-    constructor and constructor count; a function its first argument, its
-    argument count and its result's type id; a type variable adds 1 (a
-    `number` variable, which would add 0, never reaches code generation).
+
+# The type table
+
+`generateTypeTable` builds one `eco.type_table` op. Its attributes are flat arrays,
+and an entry refers to entries of the other arrays by position. A _type id_ is a
+position in `types`.
+
+  - `types` holds one descriptor per registered type. Each begins `[id, kind]`,
+    where kind is the tag of a `TypeKind`, and the rest depends on the kind: a
+    primitive adds its `PrimKind` tag; a list its element's type id; a tuple its
+    arity, first field and field count; a record its first field and field count;
+    a custom type, a wrapper and a tagged union the first constructor and the
+    constructor count; a function its first argument, argument count and result's
+    type id; a type variable 1. A nullable type adds what `TKNullable` lists.
   - `fields` holds `[name_index, type_id]` pairs, shared by tuples, records and
     constructors. A tuple field's name index is always 0 and means nothing.
   - `ctors` holds `[tag, name_index, first_field, field_count]` per constructor.
   - `func_args` holds the type ids of function arguments.
   - `strings` holds the field, constructor and type names, each once; a name
     index is a position here.
-  - `type_meta` holds one entry per type, in type-id order:
-    `[name_index, builtin, flags, item...]`. `name_index` is the custom type's
-    qualified name (`Module.Name`) or -1; `builtin` the `builtinTag` of a type
-    the runtime treats specially (Maybe, Dict, Set, Array, `Json.Value`,
-    Dynamic, `Witness`, `Type`, Bytes, `Hashed`); `flags` 1 for a type in
-    `Visibility.opaqueTypes`, plus 2 for one in `Visibility.functionBearingTypes`;
-    and the items a custom type's argument type ids, or a record's slot
-    indices in field-name order (plans/dynamic.md).
-
-Record fields appear in the order of the record's heap layout,
-`Types.computeRecordLayout` of its field types after wrapper erasure (unboxed
-fields first, each group by name), not source order; each field keeps its
-type before erasure. Constructor fields carry the names `Types.computeCtorLayout`
-gives them, `field0`, `field1` and so on, and a custom type's constructors are
-listed by tag. Every type an entry refers to must be in the registry; a missing
-one crashes the compile (a type id must never name another type's entry).
+  - `type_meta` holds one entry per type, in the order of `types`:
+    `[name_index, builtin, flags, item...]`. For a custom type, `name_index` is
+    that of its qualified name (`Module.Name`), `builtin` its `builtinTag`,
+    `flags` is 1 for a type in `Visibility.opaqueTypes` plus 2 for one in
+    `Visibility.functionBearingTypes`, and the items are the type ids of its
+    arguments. For any other type these are -1, 0 and 0, and a record's items are
+    its slot indices in field-name order.
+  - `type_keys` is there only with `names.stable` on. The registry's own ids are
+    then stable type keys (`StableNames.typeKey`), and code refers to a type by
+    its key. The table lists its types in key order, and `type_keys` holds the
+    keys in that order, from which the back end replaces the keys in the code by
+    type ids.
 
 
 # Type descriptors
 
-With `names.typeDescs` on (CGEN\_109) the table is not emitted.
-`generateTypeDescs` emits instead one module-level `eco.type_desc` op per
-registered type, named `__eco_type_<A>_<B>` after the type's two-lane key
-(`StableNames.typeKeyPair`), in ascending key order. A descriptor holds what
-the type's `types` entry, its fields, constructors, function arguments, names
-and `type_meta` entry hold, and names every other type by its descriptor
-symbol, never by number:
+`generateTypeDescs` builds one `eco.type_desc` op per registered type, in the
+order of the types' keys (`StableNames.typeKeyPair`). `sym_name` is the symbol made
+from the key (`StableNames.typeDescSymbol`), `key` the key itself, and `kind` the
+`TypeKind` tag. The other attributes depend on the kind, and an attribute that
+refers to a type holds the symbol of its descriptor:
 
-  - `kind`, the same `TypeKind` tag; a primitive's `prim`; a type variable's
-    `constraint` (1);
-  - a list's `elem`; a tuple's `elems`, in layout order;
-  - a record's `fields`, `[[name, @type], ...]` in heap layout order, and
-    `name_order`, its slot indices in field-name order (the table's metadata
-    items);
-  - a custom type's (`TKCustom`, `TKWrapper`, `TKTagged`) `ctors`,
-    `[[tag, name, bare, [[field name, @type], ...]], ...]` by tag, `bare` 1 for
-    a bare constructor of a tagged union;
-  - a nullable type's `field`, `null_name`, `value_name` and `null_word`
-    (bit 0 null-cons, bits 1-10 its index);
-  - a function's `args` and `ret`;
-  - a custom-family type's `type_name`, `builtin` and `flags` (each written
-    only when not 0) and `type_args` (only when it has some).
+  - a primitive's `prim`, its `PrimKind` tag; a type variable's `constraint`, 1;
+  - a list's `elem`; a tuple's `elems`, in element order;
+  - a record's `fields`, `[[name, @type], ...]`, and `name_order`, its slot
+    indices in field-name order;
+  - the `ctors` of a custom type, wrapper or tagged union,
+    `[[tag, name, bare, [[field name, @type], ...]], ...]`, where `bare` is 1 for a
+    bare constructor of a tagged union (`Mono.TagBare`) and 0 otherwise;
+  - a nullable type's `field`, `null_name`, `value_name` and `null_word`, which is
+    1 or 0 for `Mono.NullWord.nullCons` plus twice its `index`;
+  - a function's `args` and `ret`.
 
-`shape` is the `StableHash` of the op's own text without `shape`, which writes
-its children by symbol, so it is a function of the descriptor's content.
-Adding a type to a program adds one descriptor and changes no other: there is
-no rank, no shared string table and no position anywhere. The runtime rebuilds
-the type table of the same types from the descriptors (HEAP\_107), with the
-same ids as the table this module would write for them under `names.stable`.
+An Elm custom type, whatever its kind, also has `type_name`, its qualified name,
+and `builtin`, `flags` and `type_args`, which mean what they do in `type_meta`.
+Each of these three is left out when it would be 0 or empty.
+
+`shape` is the `StableHash` of the op's own text without `shape`. No attribute holds
+a position among the program's types, so a descriptor does not change when other
+types are registered.
 
 @docs generateTypeTable, generateTypeDescs, TypeKind, PrimKind
 
@@ -110,30 +110,32 @@ import System.Crash
 -- ====== TYPE KIND ENUMS ======
 
 
-{-| The kind of a type-table descriptor, which decides how the rest of the
-descriptor is read.
+{-| The kind of a described type, which decides how the rest of its description
+is read. Each is written as its tag from `typeKindToTag`. The runtime reads these
+numbers, so they must agree with its own numbering (`EcoTypeKind`).
 
-Each kind is written as its tag from `typeKindToTag`, `TKPrimitive` 0 through
-`TKPolymorphic` 6 in declaration order. The runtime reads these numbers, so they
-must agree with its own numbering of type kinds.
+`TKPrimitive` is one of the types of `PrimKind`.
+
+`TKList`, `TKTuple`, `TKRecord` and `TKFunction` are the kinds of type their names
+say.
+
+`TKCustom` is a custom type that none of the last three kinds fits.
 
 `TKPolymorphic` is a type variable left open by monomorphization.
 
-`TKWrapper` (7) is a type `EraseWrappers` erased (MONO_031): it is laid out like
-a `TKCustom` with its one constructor, but a value of it is the constructor's
-field itself, so the printer prints the constructor's name and then the value
-as that field's type.
+`TKWrapper` is a type `Compiler.MonoOpt.EraseWrappers` erased. It is described like
+a `TKCustom`, by its one constructor, but a value of it is the constructor's field
+itself.
 
-`TKNullable` (8) is a type `NullableMaybe` made nullable (REP_CONSTANT_003):
-`[typeId, 8, fieldTypeId, nullNameIndex, valueNameIndex, nullCons, index]`,
-where `nullCons` (1 or 0) and `index` are the parts of the type's null word
-(`Mono.NullWord`). A value that is exactly the null word prints as the nullary
-constructor's name; any other value is the field constructor's field.
+`TKNullable` is a type `Compiler.MonoOpt.NullableMaybe` made nullable
+(`Mono.NullableInfo`): a value is either the null word, which stands for the
+nullary constructor, or the other constructor's field itself. Its entry in the type
+table is `[id, kind, field_type_id, null_name_index, value_name_index, null_cons,
+index]`, where `null_cons` (1 or 0) and `index` are the parts of the null word.
 
-`TKTagged` (9) is a tagged union (`Compiler.MonoOpt.TaggedUnions`, HEAP_086),
-laid out as a `TKCustom`: its word carries the constructor's index in bits
-43-52, and the field count of a bare constructor's entry has bit 31 set (its
-value is its one field's word, tagged).
+`TKTagged` is a tagged union (`Mono.TagForm`). It is described like a `TKCustom`,
+with its bare constructors marked: in the type table their field count has bit 31
+set.
 
 -}
 type TypeKind
@@ -149,11 +151,11 @@ type TypeKind
     | TKTagged
 
 
-{-| The primitive type a `TKPrimitive` descriptor stands for.
+{-| The primitive type a `TKPrimitive` description stands for.
 
-Each is written as its tag from `primKindToTag`, `PKInt` 0 through `PKUnit` 5 in
-declaration order, and the runtime must number them the same way. `PKUnit` is
-the unit type `()`.
+Each is written as its tag from `primKindToTag`, and the runtime must number them
+the same way (`EcoPrimKind`). `PKUnit` is the unit type `()`, and the others are
+the types their names say.
 
 -}
 type PrimKind
@@ -229,12 +231,13 @@ primKindToTag primKind =
 -- ====== TYPE TABLE GENERATION ======
 
 
-{-| The type table part-built: the arrays so far, each held newest first, and
-the position the next entry of each will take.
+{-| The type table part-built: the arrays so far, and the position the next entry
+of `strings`, `fields`, `ctors` and `funcArgs` will take. The lists are held newest
+first.
 
 `strings` maps each name to its index in the string array. `registry` is the
-context's type registry, carried so that a custom type can find its
-constructors (`Ctx.printShapesOf`) and whether it was erased.
+context's type registry, carried so that a type's constructors
+(`Ctx.printShapesOf`) and changed representation can be looked up.
 
 -}
 type alias TypeTableAccum =
@@ -252,16 +255,13 @@ type alias TypeTableAccum =
     }
 
 
-{-| Builds the `eco.type_table` op describing every type in the context's type
+{-| Builds the `eco.type_table` op describing the types in the context's type
 registry, as the module docstring lays it out.
 
-With `names.stable` on the registry's ids are stable type keys
-(`Ctx.TypeRegistry`, CGEN\_099). The table then lists the types in ascending
-key order, writes every id inside it as the type's rank in that order, and adds
-`type_keys`, the keys in that order (a dense `i64` array, as `arg_type_ids`),
-from which the backend's `EcoDensifyTypeIds` maps the keys written in function
-bodies to ranks. With it off the ids are already dense, in registration order,
-and there is no `type_keys`.
+It expects type descriptors to be off (`Ctx.typeDescsOn`). The registry's ids are
+then stable type keys with `names.stable` on, and the table numbers the types by
+rank in key order and adds `type_keys`. With `names.stable` off the ids are
+already positions, and there is no `type_keys`.
 
 -}
 generateTypeTable : Ctx.Context -> MlirOp
@@ -465,9 +465,9 @@ addPrimitiveType typeId primKind accum =
     { accum | typeAttrs = typeAttr :: accum.typeAttrs }
 
 
-{-| Adds the descriptor of a type variable: `[typeId, 6, 1]`. A `number`
-variable never reaches code generation (MONO\_002, MONO\_028: Prune closes
-every one to Int), so one crashes the compile.
+{-| Adds the descriptor of a type variable, `[typeId, 6, 1]`. A `number` variable
+crashes the compile: `Compiler.Monomorphize.Prune` closes those it finds to Int, so
+none should reach code generation.
 -}
 addPolymorphicType : Int -> Mono.Constraint -> TypeTableAccum -> TypeTableAccum
 addPolymorphicType typeId constraint accum =
@@ -491,7 +491,7 @@ addPolymorphicType typeId constraint accum =
 
 
 {-| Returns the type id registered for `monoType`, crashing if it has none: a
-made-up id would name another type's entry (the CGEN row on type ids).
+made-up id would name another type's entry.
 
 The lookup uses the layout key (see `Mono.LayoutMap`), under which types that
 differ only in lambda sets, a `number` variable and `Int`, or any two
@@ -508,10 +508,10 @@ lookupTypeId typeIds monoType =
             System.Crash.crash "TypeTable.lookupTypeId: a type the type table refers to was never registered (CGEN type ids: every id must come from Ctx.getOrCreateTypeIdForMonoType in a context that reaches generateTrailer)"
 
 
-{-| Returns the heap layout of a record whose field types are `fields` (before
-wrapper erasure): slots ordered as `Types.computeRecordLayout` orders the
-fields' erased types, which is how the record is stored, each field keeping
-its type before erasure, which is what the printer and Dynamic describe.
+{-| Returns the heap layout of a record whose field types are `fields`, which can
+mention erased wrapper types. The slots are in the order that
+`Types.computeRecordLayout` gives for the erased types, which is how the record is
+stored, but each field keeps the type given for it.
 -}
 heapRecordLayout : Ctx.TypeRegistry -> Dict.Dict Name.Name (Hash.Hashed Mono.MonoType) -> Types.RecordLayout
 heapRecordLayout registry fields =
@@ -539,7 +539,7 @@ heapRecordLayout registry fields =
 -- ====== TYPE METADATA ======
 
 
-{-| Adds the metadata entry of `monoType` (see the module docs).
+{-| Adds the `type_meta` entry of `monoType`, as the module docstring lays it out.
 -}
 addTypeMeta : Mono.LayoutMap Int -> Mono.MonoType -> TypeTableAccum -> TypeTableAccum
 addTypeMeta typeIds monoType accum =
@@ -594,9 +594,9 @@ addTypeMeta typeIds monoType accum =
             { accum | meta = entry -1 0 0 [] :: accum.meta }
 
 
-{-| Returns the `EcoBuiltin` number (runtime `TypeInfo.hpp`) of the type `ref`:
-0 for none, 1 Maybe, 2 Dict, 3 Set, 4 Array, 5 `Json.Value`, 6 Dynamic,
-7 `Witness`, 8 `Type`, 9 Bytes, 10 `Hashed`.
+{-| Returns the number by which the runtime recognises `ref` as a type it treats
+specially, and 0 for any other type. The numbers must agree with the runtime's
+`EcoBuiltin`.
 -}
 builtinTag : Visibility.TypeRef -> Int
 builtinTag ref =
@@ -748,12 +748,11 @@ addRecordType typeIds typeId layout accum =
     { accumWithFields | typeAttrs = typeAttr :: accumWithFields.typeAttrs }
 
 
-{-| Adds a custom type's descriptor and an entry for each of its constructors,
-in tag order.
+{-| Adds the descriptor of a custom type or an erased wrapper, and an entry for
+each of its constructors, in tag order.
 
-The constructors are those the registry's `ctorShapes` holds for `monoType`
-under the layout key. A type with no entry there is described with no
-constructors.
+The constructors are those `Ctx.printShapesOf` gives. A type without any there is
+described with no constructors.
 
 -}
 addCustomType : Mono.LayoutMap Int -> Int -> Mono.MonoType -> TypeTableAccum -> TypeTableAccum
@@ -820,7 +819,8 @@ addTaggedType typeIds typeId monoType forms accum =
     { accumWithCtors | typeAttrs = typeAttr :: accumWithCtors.typeAttrs }
 
 
-{-| Adds the descriptor of a nullable type (`TKNullable`).
+{-| Adds the descriptor of a nullable type (`TKNullable`). `info` says which of its
+constructors is which, and gives its null word.
 -}
 addNullableType : Mono.LayoutMap Int -> Int -> Mono.MonoType -> Mono.NullableInfo -> TypeTableAccum -> TypeTableAccum
 addNullableType typeIds typeId monoType info accum =
@@ -866,8 +866,9 @@ addCtorInfo typeIds ctorShape accum =
     addCtorInfoFlagged typeIds False ctorShape accum
 
 
-{-| `addCtorInfo`, with bit 31 of the field count set when `bare` (a bare
-constructor of a tagged union, HEAP_086).
+{-| Adds one constructor's entry and its field entries, as `addCtorInfo` does, with
+bit 31 of the field count set when `bare`, for a bare constructor of a tagged
+union.
 -}
 addCtorInfoFlagged : Mono.LayoutMap Int -> Bool -> Mono.CtorShape -> TypeTableAccum -> TypeTableAccum
 addCtorInfoFlagged typeIds bare ctorShape accum =
@@ -978,9 +979,10 @@ addFunctionType typeIds typeId argTypes resultType accum =
 -- ====== TYPE DESCRIPTORS ======
 
 
-{-| Builds the `eco.type_desc` ops describing every type in the context's type
-registry, in ascending key order, as the module docs lay them out
-(`names.typeDescs`, CGEN\_109).
+{-| Builds the `eco.type_desc` ops describing the types in the context's type
+registry, in ascending key order, as the module docstring lays them out. It needs
+type descriptors to be on (`Ctx.typeDescsOn`), and crashes on a registered type
+without a descriptor key.
 -}
 generateTypeDescs : Ctx.Context -> List MlirOp
 generateTypeDescs ctx =
@@ -1007,8 +1009,8 @@ generateTypeDescs ctx =
         |> List.map (typeDescOp registry ref)
 
 
-{-| The `eco.type_desc` of one type, given its key and the way to name another
-type (`ref`).
+{-| Builds the `eco.type_desc` op of one type, given its key. `ref` gives the
+attribute that refers to another type.
 -}
 typeDescOp : Ctx.TypeRegistry -> (Mono.MonoType -> MlirAttr) -> ( ( Int, Int ), Mono.MonoType ) -> MlirOp
 typeDescOp registry ref ( ( laneA, laneB ) as pair, monoType ) =
@@ -1095,8 +1097,8 @@ typeDescOp registry ref ( ( laneA, laneB ) as pair, monoType ) =
     { op | attrs = Dict.insert "shape" (IntAttr (Just I64) shape) content }
 
 
-{-| The kind of a type's descriptor and the attributes that kind takes, as
-`addTypeDescriptor` classifies the type for the table.
+{-| Returns the kind of a type's descriptor and the attributes that kind takes.
+The type is classified as `addTypeDescriptor` classifies it for the type table.
 -}
 typeDescContent : Ctx.TypeRegistry -> (Mono.MonoType -> MlirAttr) -> Mono.MonoType -> ( TypeKind, List ( String, MlirAttr ) )
 typeDescContent registry ref monoType =

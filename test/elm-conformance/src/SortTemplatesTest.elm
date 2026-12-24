@@ -1,11 +1,19 @@
 module SortTemplatesTest exposing (main)
 
-{-| `List.sortWith` as a template (plans/eco-span-06-eta-expand.md D3): a stable merge sort calling the
-comparator directly. Stability (records with equal keys keep their order), lengths at the insertion-run and
-segment boundaries (0, 1, 2, 16, 17, 509-511, 1021, 5000), `compare` as the comparator, a reversing
-comparator, a comparator capturing an Int (ties broken by input order), and an allocating comparator over
-5,000 elements (minor collections during the sort). Long results are checked through a checksum of the
-order. Recorded from Elm on node.
+{-| eco compiles `List.sortWith` to a merge sort in the calling code, which sorts runs of 16
+elements by insertion before it merges them and builds the result in segments of up to 510 elements.
+An error at one of those boundaries could lose, repeat or misplace an element. This program checks:
+
+  - `stable`: records with equal keys keep their order.
+  - `small`: lists of 0 to 3 elements, with `compare` itself as the comparator.
+  - `sizes`: lengths at and around the boundaries, and 5,000.
+  - `reversed`: a comparator with its arguments swapped.
+  - `byMod`: a comparator that captures an Int, with many equal keys, which must keep input order.
+  - `strings`: a comparator that allocates, over 5,000 elements, meant to have collections run
+    during the sort. The length and the first five elements are checked.
+
+The order of a long result is checked through its `checksum`. The expected output is what Elm gives
+on node.
 
 -}
 
@@ -17,12 +25,16 @@ order. Recorded from Elm on node.
 -- CHECK: strings: (5000,["1000","1001","1002","1003","1004"])
 
 
+{-| Returns a number that depends on the elements of `xs` and their order.
+-}
 checksum : List Int -> Int
 checksum xs =
     List.foldl (\x acc -> modBy 1000003 (acc * 31 + x + 1)) 0 xs
 
 
-{-| `0 .. n - 1` shuffled: `i * 7919` mod `n`, a permutation for every `n` coprime to 7919. -}
+{-| Returns `0` to `n - 1` in the order `i * 7919` mod `n`. This is a permutation for every `n`
+coprime to 7919.
+-}
 shuffled : Int -> List Int
 shuffled n =
     List.map (\i -> modBy n (i * 7919)) (List.range 0 (n - 1))

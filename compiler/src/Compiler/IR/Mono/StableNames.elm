@@ -8,25 +8,26 @@ module Compiler.IR.Mono.StableNames exposing
     , displayName, canonicalToMLIRName, sanitizeName
     )
 
-{-| The naming rules of the symbols the front end emits, in one place
-(NAME\_001).
+{-| An edit to one function of a program should not rename the code of unrelated
+ones, or output that did not otherwise change could not be recognised and reused.
+This module holds the naming rules that see to it.
 
-With `names.stable` on (the default), an emitted name depends only on the
-entity's own key and its owner, never on a whole-run counter such as a SpecId, a
-LambdaId uid or an op id, so that an edit to one function does not rename
-unrelated ones. With it off, every name is the legacy one, byte for byte; each
-legacy formatter is kept here as the fallback.
+A _stable_ name is made from what an entity is and from its owner, not from a
+counter that runs over the whole program, such as a SpecId, a LambdaId uid or an
+op id. A _legacy_ name contains such a counter. The setting `names.stable`, on by
+default, asks for stable names.
 
-What is stable so far:
+A _specialization_ (spec) is one global at one type, and a _CAF_ is a definition
+without arguments. This module has the rules for these stable names:
 
-  - A specialization is `<Mod>_<name>_$_<H>` (`specSymbol`), where `H` is the
-    `StableHash` of its key, its global and its stored type at the end of
-    monomorphization, with every lambda-set member written by a token the
-    engine derives from the member's own key (`assignSpecSymbols`). On a hash
-    clash, every clashing spec but the first in key order gets `_<j>` appended.
-    A CAF that global optimization splits off a define is the define's symbol
-    with `_caf` before its `_$_` (`insertCafTag`), and a CAF hoisted out of
-    specs is `<owner>_hoist_<k>` (`Compiler.MonoOpt.CafHoist`).
+  - A specialization is `<Mod>_<name>_$_<H>`, or `accessor_<field>_$_<H>` for a
+    record accessor (`specSymbol`), where `H` is the `StableHash` of its key: its
+    global and its type, with every lambda-set member written by a token that the
+    caller supplies (`assignSpecSymbols`). Of specs that would so get one symbol,
+    all but the first in key order get `_<j>` appended. A CAF that global
+    optimization splits off a define is the define's symbol with `_caf` before its
+    `_$_` (`insertCafTag`). `Compiler.MonoOpt.CafHoist` names the CAFs it hoists out
+    of specs, with the functions here.
   - A local tail-recursive function is `_tail_<disp>$<k>$<enclosing>` and a
     `VirtualDom.lazy` thunk is `_lazy<n>$<k>$<enclosing>`, where `<enclosing>`
     is the symbol of the function whose body defines it, `<k>` counts the tail
@@ -35,21 +36,18 @@ What is stable so far:
     first `$` ends it.
   - A closure is `<owner>_lambda_<k>` (`lambdaSymbols`), where `<owner>` is the
     symbol of the specialization whose final body holds it and `<k>` its
-    ordinal in that body's `Traverse.foldExpr` order. Code generation names
-    each closure from this table, built once from the final graph; a closure
-    with no entry keeps the legacy `<home>_lambda_<uid>`.
-  - A type id written in a function body is the type's key, `typeKey`:
-    2^32 plus the hash of its layout key (CGEN\_099); the backend rewrites it
-    to the type's index in the type table. With `names.typeDescs` on as well, a
-    type is named instead by its descriptor symbol `__eco_type_<A>_<B>`
-    (`typeDescSymbol` of `typeKeyPair`, CGEN\_109), and no number names it.
+    ordinal, from 0, in that body's `Traverse.foldExprAccFirst` order.
+  - A type is named by its descriptor symbol `__eco_type_<A>_<B>`
+    (`typeDescSymbol` of `typeKeyPair`) with `names.typeDescs` on as well, which is
+    the default. With `names.stable` alone, a type id written in a function body is
+    the number `typeKey`, 2^32 plus the hash of the type's layout key.
 
 A specialization's symbol is `registry.symbols[specId]` when that is set
-(`symbolOf`), and otherwise the legacy `<Mod>_<name>_$_<specId>`.
+(`symbolOf`), and otherwise its `legacySpecSymbol`.
 
 `canonicalToMLIRName` and `sanitizeName` live here because `Compiler.IR` must
 not import `Compiler.GenerateMlir`; `Compiler.GenerateMlir.Names` exposes them
-under their old names.
+to the back end.
 
 @docs specSymbol, legacySpecSymbol, symbolOf, insertCafTag
 @docs assignSpecSymbols, SpecNaming, TypeHasher, typeToken, childToken, walkType, walkGlobal, hashSpecKey, renderSpecKey
@@ -139,9 +137,13 @@ insertCafTag sym =
 
 {-| How specs' keys are named: `hasher` gives the tokens of types and of the
 lambda-set members inside them, threading a state `c` (memos, a census);
-`fullMember` gives the full rendering of a member's key, used only to order the
-specs whose hashes clash. Member tokens must be equal exactly when the members
-are the same member, and must not depend on any whole-run counter (NAME\_001).
+`fullMember` gives another rendering of a member's key, used only to order
+specs whose symbols clash.
+
+The types cannot say what a name needs to be stable: two members should have the
+same token only when they are the same member, and a token should not depend on a
+whole-run counter.
+
 -}
 type alias SpecNaming c =
     { hasher : TypeHasher c
@@ -150,8 +152,7 @@ type alias SpecNaming c =
 
 
 {-| What `typeToken` needs: the token of a lambda-set member (`member`), and a
-memo of the tokens of hash-consed subtypes (`getType`, `putType`), all in the
-state `c`.
+memo of the tokens of subtypes (`getType`, `putType`), all in the state `c`.
 -}
 type alias TypeHasher c =
     { member : Int -> c -> ( String, c )
@@ -160,14 +161,17 @@ type alias TypeHasher c =
     }
 
 
-{-| Returns the token of a type: its spec key (as `walkType` writes it) hashed
-one node at a time. A leaf is its own fragment (`I`, `S`, `V`, ...); any other
-type is `H` and the `StableHash` of its node's fragments, where each child is
-written by its own token (`childToken`, memoized by the hash-consed child) and
-each lambda-set member by its `member` token, the set's tokens sorted. So each
-distinct subtype is hashed once however many types share it, and two types get
-the same token exactly when their spec keys are equal (up to hash collisions,
-about 2^-52 per pair).
+{-| Returns the token of a type: its spec key hashed one node at a time. A leaf
+is its own fragment (`I`, `S`, `V`, ...); any other type is `H` and the
+`StableHash` of its node's fragments, where each child is written by its own
+token (`childToken`, which uses the memo) and each lambda-set member by its
+`member` token, the set's tokens sorted. A subtype found in the memo is not
+hashed again.
+
+Two types with equal spec keys get the same token. Two with different spec keys
+can share one through a hash collision or equal member tokens, and an `LPartial`
+counts as the `LSet` of the same members.
+
 -}
 typeToken : TypeHasher c -> MonoType -> c -> ( String, c )
 typeToken h mt c =
@@ -202,6 +206,10 @@ childToken h ht c =
                             ( tok, h.putType ht tok c1 )
 
 
+{-| Returns the token of a type without parts, or `Nothing` for a list, tuple,
+record, custom type or function. An open number variable has the token of `Int`,
+and all other variables share one.
+-}
 leafToken : MonoType -> Maybe String
 leafToken mt =
     case mt of
@@ -305,7 +313,8 @@ nodeFrags h mt c =
             ( [], c )
 
 
-{-| Returns `A[`, the members' tokens sorted as strings, and `]`.
+{-| Returns the fragments of a lambda set: `A[`, the members' tokens sorted as
+strings, and `]`.
 -}
 memberTokens : TypeHasher c -> List Int -> c -> ( List String, c )
 memberTokens h ms c =
@@ -337,15 +346,14 @@ walkGlobal emit global acc =
 
 
 {-| Walks a type as the fragments of its spec key, the stable counterpart of
-`Mono.toComparableFragments True`: children in order, every `MVar _ CNumber`
-as `MInt`, every `MVar _ CEcoValue` alike, every ⊤ alike, `LVar n` with its
+`Mono.toComparableMonoType`: children in order, every `MVar _ CNumber`
+as `MInt`, every `MVar _ CEcoValue` alike, every `LTop` alike, `LVar n` with its
 number (numbered per type, so local), and `LSet`/`LPartial` alike as their
-members' tokens (`member`), sorted as strings, so that the order of member ids,
-which is the order they were interned in, never shows. A record field name is
-a fragment of its own, so record types are told apart.
+members' tokens (`member`), sorted as strings and not in the order of the member
+ids. A record field name is a fragment of its own, so record types are told apart.
 
-`emit` is applied to each fragment in order; a hash separates fragments
-(`StableHash.string`), so no fragment can run into the next.
+`emit` is applied to each fragment in order. It should keep neighbouring
+fragments apart, as `StableHash.string` does by ending each with a separator.
 
 -}
 walkType : (String -> a -> a) -> (Int -> a -> ( String, a )) -> MonoType -> a -> a
@@ -460,8 +468,8 @@ hashSpecKey h global mt c =
 
 
 {-| Returns the full rendering of a spec key, its fragments joined by U+0001,
-with members written by `fullMember`. Two different keys render differently
-when `fullMember` is injective; it is used only to order clashing specs.
+with members written by `fullMember`. Specs whose symbols clash are ordered by it
+first, so that their SpecIds matter only where two renderings are equal.
 -}
 renderSpecKey : (Int -> String) -> Global -> MonoType -> String
 renderSpecKey fullMember global mt =
@@ -478,12 +486,12 @@ renderSpecKey fullMember global mt =
 
 
 {-| Returns the registry with a stable symbol (`specSymbol` with the hash of
-its key) for every spec `isLive` accepts, read from `keys`, the specs' globals
-and stored types at the end of monomorphization, indexed by SpecId, and `""`
-for the others. Also returns the member state and the number of clash groups:
-symbols shared by more than one spec. Within a clash group the specs are
-ordered by `renderSpecKey`, and the `j`-th one after the first gets `_<j>`
-appended, so the result depends only on the clashing keys.
+its key) for every spec that `isLive` accepts and that has an entry in `keys`,
+the specs' globals and types indexed by SpecId, and `""` for the others. Also
+returns the member state and the number of clash groups: symbols shared by more
+than one spec. Within a clash group the specs are ordered by `renderSpecKey`, and
+by SpecId where that is equal, and the `j`-th one after the first gets `_<j>`
+appended.
 -}
 assignSpecSymbols : SpecNaming c -> c -> Array (Maybe ( Global, MonoType )) -> (Int -> Bool) -> SpecializationRegistry -> ( SpecializationRegistry, c, Int )
 assignSpecSymbols naming c0 keys isLive registry =
@@ -587,9 +595,9 @@ setSymbol i sym symbols =
         Array.push sym (Array.append symbols (Array.repeat (i - len) ""))
 
 
-{-| Returns `f` of the stable symbol of `owner`, or `""` when `owner` has none:
-the symbol of a spec derived from another, which falls back to the legacy name
-exactly when its owner does.
+{-| Returns `f` of the stable symbol of `owner`, or `""` when `owner` has none.
+It names a spec derived from another, which so falls back to the legacy name
+when its owner does.
 -}
 derivedSymbol : SpecializationRegistry -> SpecId -> (String -> String) -> String
 derivedSymbol registry owner f =
@@ -617,9 +625,7 @@ cafSymbols registry pairs symbols =
 
 {-| Returns `registry` when the symbols (`symbolOf`) of the specs that have a
 node in `nodes` are all different, and crashes with
-`stable spec symbol clash: <symbol>` otherwise. Code generation checks this
-before it starts (NAME\_001); a clash needs a user global named like a derived
-one (`x_caf`) whose hash collides as well.
+`stable spec symbol clash: <symbol>` otherwise.
 -}
 checkUnique : Array (Maybe a) -> SpecializationRegistry -> SpecializationRegistry
 checkUnique nodes registry =
@@ -654,8 +660,7 @@ checkUnique nodes registry =
 
 
 {-| Returns how many specs with a node in `nodes` have no stable symbol, so
-that `symbolOf` falls back to the legacy name for them: the census
-`legacySymbols`, 0 on a whole program with `names.stable` on.
+that `symbolOf` falls back to the legacy name for them.
 -}
 legacySymbolCount : Array (Maybe a) -> SpecializationRegistry -> Int
 legacySymbolCount nodes registry =
@@ -685,8 +690,8 @@ legacySymbolCount nodes registry =
 -- ====== LAMBDAS ======
 
 
-{-| Returns the symbol of the `k`-th closure of the function whose symbol is
-`owner`: `<owner>_lambda_<k>`.
+{-| Returns the symbol of the `k`-th closure, counted from 0, of the function
+whose symbol is `owner`: `<owner>_lambda_<k>`.
 -}
 lambdaSymbol : String -> Int -> String
 lambdaSymbol owner k =
@@ -694,22 +699,23 @@ lambdaSymbol owner k =
 
 
 {-| Returns the legacy symbol of a closure: its home module's MLIR name, then
-`_lambda_` and its LambdaId uid, a whole-run counter. It is used with
-`names.stable` off, and for a closure `lambdaSymbols` does not name.
+`_lambda_` and its LambdaId uid, a whole-run counter.
 -}
 legacyLambdaSymbol : Mono.LambdaId -> String
 legacyLambdaSymbol (Mono.AnonymousLambda home uid) =
     canonicalToMLIRName home ++ "_lambda_" ++ String.fromInt uid
 
 
-{-| The stable lambda symbols of a program (`lambdaSymbols`): the symbol of
-each closure by its LambdaId uid, and `dupOwners`, the closures found in more
-than one place (expected 0: every pass that copies a closure gives the copy a
-fresh uid). `crossOwners` counts the closures among those found under two
-different owners, whose name would then come from another owner's body; code
-generation refuses them (plans/incremental-front-end-04-mlir-fragment-cache.md
-C1). `owners` maps each symbol to its owner's symbol, which decides the
-closure's output unit (`Compiler.GenerateMlir.Units`).
+{-| The stable lambda symbols of a program, as `lambdaSymbols` finds them.
+
+`symbols` gives a closure's symbol by its LambdaId uid, and `owners` the symbol of
+the owner by the symbol of the closure.
+
+A uid is meant to occur in one place. `dupOwners` counts the times one is met
+again, and `crossOwners` those of them where the owner is not the one the uid had
+been named after. A closure counted in `crossOwners` has a name that depends on
+the body of another owner.
+
 -}
 type alias LambdaNaming =
     { symbols : Dict Int String
@@ -719,24 +725,23 @@ type alias LambdaNaming =
     }
 
 
-{-| Names every closure of the final graph `nodes` (NAME\_001). The owner of a
-closure is the specialization whose node holds it: a CAF that global
-optimization split off a define, or a hoisted CAF, owns the closures moved
-into it, and an inlined copy of a closure is owned by the specialization it was
-copied into. The `k`-th closure of an owner, counted from 0 in
-`Traverse.foldExprAccFirst` order (children before the node, so a node's own
-top-level closure comes last), is `lambdaSymbol ownerSym k`, where `ownerSym`
-is the owner's `registry.symbols` entry.
+{-| Names the closures of the graph `nodes`. The owner of a closure is the
+specialization whose node holds it: a CAF that global optimization split off a
+define, or a hoisted CAF, owns the closures moved into it, and an inlined copy of
+a closure is owned by the specialization it was copied into. The `k`-th closure
+of an owner, counted from 0 in `Traverse.foldExprAccFirst` order (children before
+the node, so a node's own top-level closure comes last), is
+`lambdaSymbol ownerSym k`, where `ownerSym` is the owner's `registry.symbols`
+entry.
 
-So a closure's symbol depends only on its owner's symbol and on its owner's
-final body, never on a uid, a SpecId or the order the nodes are visited in.
-An owner without a stable symbol names none of its closures; they keep the
-legacy name. A uid found twice keeps the smaller symbol, and is counted in
-`dupOwners`, and in `crossOwners` too when the two owners differ.
+So the symbol of a closure whose uid occurs once depends on its owner's symbol and
+its owner's body, and not on the uid, a SpecId or the order the nodes are visited
+in. A uid found again keeps the smaller symbol, and is counted in `dupOwners`,
+and in `crossOwners` too when the two owners differ. The closures of an owner
+without a stable symbol get no entry.
 
 The top-level closure of a define is named too, although it is emitted under
-the specialization's own symbol (LSS\_036); counting it keeps the ordinals
-simple.
+the specialization's own symbol; counting it keeps the ordinals simple.
 
 -}
 lambdaSymbols : SpecializationRegistry -> Array (Maybe Mono.MonoNode) -> LambdaNaming
@@ -821,8 +826,8 @@ lambdaSymbols registry nodes =
         |> Tuple.second
 
 
-{-| The expression of a node that holds one: a define's, a tail function's
-body, a port's.
+{-| Returns the expression of a node that holds one: a define's, a tail
+function's body, or a port's. Any other node gives `Nothing`.
 -}
 nodeExpr : Mono.MonoNode -> Maybe Mono.MonoExpr
 nodeExpr node =
@@ -843,9 +848,8 @@ nodeExpr node =
             Nothing
 
 
-{-| Returns how many distinct closures code generation will name by their
-legacy symbol (the census `legacyLambdaSymbols`, expected 0 with `names.stable`
-on): the LambdaId uids that `nodes` define (a `MonoClosure`) or refer to by a
+{-| Returns how many distinct closures have no stable symbol in `symbols`: the
+LambdaId uids that `nodes` define (a `MonoClosure`) or refer to by a
 stamp emitted as a symbol (a `fastEvaluator` or a `CallbackLambda` without a
 specialization, which code generation names by the uid) and that `symbols`
 has no entry for. A stamp with a specialization is emitted under the
@@ -913,12 +917,17 @@ lambdaCensus symbols nodes =
 {-| Returns the stable type key of a type: `StableHash.typeKeyBase` (2^32)
 plus the `StableHash` of its layout key (`Mono.layoutKeyOf`: every arrow
 annotation alike, every `MVar _ CNumber` as `MInt`, every `MVar _ CEcoValue`
-alike) walked as `walkType` writes it. The walk is injective on layout keys
-(a record field name is a fragment of its own, every composite is bracketed),
-so two types get the same key exactly when they share a type-table entry, up
-to hash collisions (about 2^-52 per pair), which `Context` probes past. A key
-is in [2^32, 2^52 + 2^32): never a dense type id, never `0xFFFFFFFF`, and exact
-on every host.
+alike) walked as `walkType` writes it.
+
+Two types with one layout key get the same key. Two with different layout keys
+get different ones but for a hash collision. Nothing here looks for a collision.
+Where this key is the type's id, `Compiler.GenerateMlir.Context` crashes the
+compile on one: to try another key would make a type's key depend on which type
+was registered first.
+
+A key is in [2^32, 2^52 + 2^32), so it is above any type id counted up from 0 that
+fits in 32 bits, and it is exact on every host.
+
 -}
 typeKey : MonoType -> Int
 typeKey mt =
@@ -931,13 +940,12 @@ typeKey mt =
         + StableHash.finish (walkType StableHash.string noMember (Hash.value (Mono.layoutKeyOf mt)) StableHash.init)
 
 
-{-| Returns the key of a type's descriptor (CGEN\_109, `names.typeDescs`): two
-hashes of its layout key walked as `typeKey` walks it, `( A, B )`, each in
-[0, 2^52). `A` is the first lane, `StableHash`, so it is `typeKey` less 2^32;
-`B` is the second, independent lane, `StableHash.Lane2`. Two layout keys get
-one pair with a probability of about 2^-104 per pair of types; `Context`
-crashes when they do (there is no probing in this mode, since probing depends
-on the order types are registered in).
+{-| Returns the key of a type's descriptor: two hashes of its layout key walked as
+`typeKey` walks it, `( A, B )`, each in [0, 2^52). `A` is the first lane of
+`Compiler.Core.StableHash`, so it is `typeKey` less 2^32, and `B` is the second
+lane, `StableHash.Lane2`. Two layout keys share a pair only when they collide in
+both lanes, and `Compiler.GenerateMlir.Context` crashes the compile when it meets
+two that do.
 -}
 typeKeyPair : MonoType -> ( Int, Int )
 typeKeyPair mt =
@@ -954,18 +962,18 @@ typeKeyPair mt =
     ( StableHash.finish laneA, StableHash.finish2 laneB )
 
 
-{-| The symbol of the descriptor of key `( a, b )`: `__eco_type_<a>_<b>`, each
-lane as 13 lowercase hexadecimal digits, zero-padded (the `eco.type_desc`
-verifier requires exactly this name).
+{-| Returns the symbol of the descriptor of key `( a, b )`: `__eco_type_<a>_<b>`,
+each lane as 13 lowercase hexadecimal digits, zero-padded. The verifier of the
+`eco.type_desc` op computes the same name from the key and requires it.
 -}
 typeDescSymbol : ( Int, Int ) -> String
 typeDescSymbol ( a, b ) =
     "__eco_type_" ++ hex13 a ++ "_" ++ hex13 b
 
 
-{-| The 13 lowercase hexadecimal digits of `n`, in [0, 2^52). It divides by
-16 as a `Float` of a multiple of 16, which is exact below 2^53, rather than
-with `//`, which truncates to 32 bits on the JavaScript host.
+{-| Returns the 13 lowercase hexadecimal digits of `n`, which must be in
+[0, 2^52). It divides a multiple of 16 by 16 as a `Float`, which is exact below
+2^53, rather than with `//`, whose result is cut to 32 bits under JavaScript.
 -}
 hex13 : Int -> String
 hex13 n =
@@ -984,6 +992,8 @@ hex13 n =
     go 13 n ""
 
 
+{-| Returns the lowercase hexadecimal digit for `d`, which must be from 0 to 15.
+-}
 hexDigit : Int -> Char
 hexDigit d =
     if d < 10 then
@@ -998,8 +1008,8 @@ hexDigit d =
 
 
 {-| Returns the stable symbol of a local tail-recursive function named `name`,
-the `ordinal`-th local function minted in the function whose symbol is
-`enclosing`: `_tail_<displayName name>$<ordinal>$<enclosing>`.
+the `ordinal`-th local function, counted from 0, minted in the function whose
+symbol is `enclosing`: `_tail_<displayName name>$<ordinal>$<enclosing>`.
 -}
 tailSymbol : Name -> Int -> String -> String
 tailSymbol name ordinal enclosing =
@@ -1007,8 +1017,8 @@ tailSymbol name ordinal enclosing =
 
 
 {-| Returns the stable symbol of a `VirtualDom.lazy` thunk over `arity`
-arguments, the `ordinal`-th local function minted in the function whose symbol
-is `enclosing`: `_lazy<arity>$<ordinal>$<enclosing>`.
+arguments, the `ordinal`-th local function, counted from 0, minted in the
+function whose symbol is `enclosing`: `_lazy<arity>$<ordinal>$<enclosing>`.
 -}
 lazySymbol : Int -> Int -> String -> String
 lazySymbol arity ordinal enclosing =
@@ -1059,6 +1069,8 @@ displayName name =
     sanitizeName noUnderscore
 
 
+{-| Returns `s` without the digits it ends in.
+-}
 dropTrailingDigits : String -> String
 dropTrailingDigits s =
     let

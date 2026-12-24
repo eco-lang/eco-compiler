@@ -2,15 +2,15 @@ module Compiler.PreMono.AliasForwardTest exposing (suite)
 
 {-| Tests for `Compiler.PreMono.AliasForward`, the pass that runs
 before monomorphization and rewrites references to alias definitions so that
-they name what the alias names. `TestLogic.TestPipeline` runs no
-pre-monomorphization pass, so the pipeline tests built on it do not exercise
-this one. These tests run it directly, and pin which references it forwards and
-which it keeps.
+they name what the alias names. A reference it fails to forward still names a
+function that does the same thing, so the fault need not show in what a program
+computes. These tests run the pass directly, and pin which references it forwards
+and which it keeps.
 
 An _alias definition_ is a top-level definition with no parameters whose body
 is only a reference to another global, such as `f = inc`, or to a kernel
 function, such as `add = Elm.Kernel.Basics.add`. Not every such definition is
-one: for instance the flags decoder is not, nor is a definition in a recursive
+one: for instance the flags init is not, nor is a definition in a recursive
 group, nor one whose body is a `Debug` function. The second kind is a _kernel
 alias_. To _forward_ a reference is to replace a reference to the alias with
 one to its target. Which references the pass forwards and which it keeps is
@@ -18,9 +18,9 @@ stated in `Compiler.PreMono.AliasForward`.
 
 Each fixture is a module named `Test` of annotated top-level definitions (and,
 in one fixture, a type alias), with a `testValue` that uses the definitions
-under test. A test compiles it with `TestPipeline.runToAssigned`, which runs it
-through monomorphization and returns the global graph from before
-monomorphization with its ids assigned. The tests of `aliasMap`'s targets and
+under test. A test compiles it with `TestPipeline.runToAssigned`, which stops
+before the pre-monomorphization passes and returns the typed global graph with
+its ids assigned. The tests of `aliasMap`'s targets and
 membership call `AliasForward.aliasMap` on that graph. All the others, the
 `chainsMax` and `cycles` checks among them, call `AliasForward.run` on it, with
 `aliasForward` on except in the flag-off tests, and read the graph `run`
@@ -82,8 +82,9 @@ What the tests establish:
 Among what is not tested: a call whose reference meta does not match the
 kernel's spine (`callsKeptKernelMeta`), an alias cycle, references inside port
 nodes, the `deps` of a node whose forwarded target is a global, the keys and
-counts in `byTarget`, anything about the flag-off graph beyond `testValue`'s callees, and the
-`GlobalMVarState` that `run` returns.
+counts in `byTarget`, anything about the flag-off graph beyond `testValue`'s
+callees, and whether the `GlobalMVarState` that `run` returns is the one it was
+given.
 
 -}
 
@@ -543,9 +544,9 @@ offInline =
     { defaultInline | aliasForward = False }
 
 
-{-| Runs `check` on the `EntryPrep.Assigned` result (the graph, its id state and
-the flags-decoder global) that `TestPipeline.runToAssigned` gives for
-`srcModule`, or fails with the pipeline's message if any stage fails.
+{-| Runs `check` on the `EntryPrep.Assigned` result that
+`TestPipeline.runToAssigned` gives for `srcModule`, or fails with the pipeline's
+message if that returns an error.
 -}
 withAssigned : Src.Module -> (EntryPrep.Assigned -> Expect.Expectation) -> Expect.Expectation
 withAssigned srcModule check =

@@ -1,9 +1,10 @@
 module TestLogic.Generate.CodeGen.PapExtendResult exposing (expectPapExtendResult, checkPapExtendResult)
 
-{-| Checks that the code generator builds every `eco.papExtend` op with one
-result of a type a closure application can return and, unless it is a generic
-or segmentation-unknown application, with its arity recorded, so that an op
-built otherwise fails a test (CGEN\_034, CGEN\_056, CGEN\_058).
+{-| Applying a closure gives one result, of a type that can cross the closure
+boundary, and nothing in `Mlir.Mlir` stops the code generator from building an
+application with any other. This module checks the results of the `eco.papExtend`
+ops in generated MLIR, and that each op records its arity unless it is a generic
+or segmentation-unknown application.
 
 A _partial application_ (PAP) is a function value together with the
 arguments it has been given so far. An `eco.papExtend` op gives a PAP more
@@ -20,17 +21,18 @@ any depth of the module and reports one with:
   - a number of results other than one;
   - a result type other than `!eco.value` (a boxed value) or one of the
     primitives `i64`, `i32` and `f64`, in either mode. In particular an `i1`
-    result is rejected: a Bool crosses the closure boundary boxed
-    (REP\_ABI\_001, CGEN\_009), and a typed-mode result is the callee's
-    result type (CGEN\_056), so it is never `i1` either. `PapExtendOp::verify`
-    in `runtime/src/codegen/dialect/EcoOps.cpp` enforces this set in both modes, and in
-    typed mode also requires `!eco.value` for a partial application and checks
-    a saturated result against the evaluator's result type when the evaluator
-    is known (`PapExtendOp::verifySymbolUses`);
+    result is rejected: a Bool crosses the closure boundary boxed, and the
+    result of a saturated typed-mode op is the callee's result type, so it is
+    never `i1` either. `PapExtendOp::verify` in
+    `runtime/src/codegen/dialect/EcoOps.cpp` enforces this set in both modes,
+    and in typed mode also requires `!eco.value` for a partial application.
+    `PapExtendOp::verifySymbolUses` checks a saturated typed-mode result against
+    the evaluator's result type when the evaluator is known;
   - no integer `remaining_arity` attribute, unless its `_call_kind` is
     `generic_apply` or `segmentation_unknown`.
 
-When there are violations the expectation reports only the first, as
+An op that breaks several of these rules is reported for the first alone. When
+there are violations the expectation fails with one line for each, as
 `TestLogic.Generate.CodeGen.Invariants.violationsToExpectation` describes.
 
 Among what is not tested here: the value of `remaining_arity`; whether a typed
@@ -85,9 +87,9 @@ checkPapExtendResult mlirModule =
 
 
 {-| Returns a violation for the first rule `op` breaks, checking in order: one
-result, a valid result type, then an integer `remaining_arity`
-present. An op with no `remaining_arity` passes the last rule when its
-`_call_kind` is `generic_apply` or `segmentation_unknown`.
+result, a valid result type, then an integer `remaining_arity`. An op with no
+`remaining_arity` passes the last rule when its `_call_kind` is `generic_apply`
+or `segmentation_unknown`.
 -}
 checkPapExtendOp : MlirOp -> Maybe Violation
 checkPapExtendOp op =

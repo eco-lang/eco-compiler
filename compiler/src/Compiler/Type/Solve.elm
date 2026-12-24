@@ -6,35 +6,41 @@ can, what type each top-level name has.
 
 The constraints and the types they mention are described in
 `Compiler.Type.Type`; a type variable is a point of the union-find store, and
-two variables are made equal by `Compiler.Type.Unify`. The solver walks the
-tree in order. Each equality constraint is turned into two variables, the
-actual type and the expected one, which are then unified. A failed
-unification does not stop the walk: its error is recorded and solving goes on,
-so one run reports every error it finds. Errors are kept newest first.
+`Compiler.Type.Unify` makes the types of two variables agree, or fails. The two
+need not end in one class: one that holds an alias can keep its own, and so can
+an empty record. The solver walks the tree in order. A constraint that compares
+an actual type with an expected one is turned into two variables, one for each,
+which are then unified. A failed unification does not stop the walk: its error is
+recorded and solving goes on, so one run can report several errors. Errors are
+kept newest first.
 
 What makes this more than a sequence of unifications is let-polymorphism. A
 name bound by a `let` can be used at several types, so once its definition is
 solved its type is _generalized_: the variables that belong to that definition
-alone become placeholders, and every use of the name works on a fresh copy of
-them (an _instantiation_, `makeCopy`).
+alone become placeholders, and a use of the name works on a fresh copy of them
+(an _instantiation_, `makeCopy`). Not every `CLet` generalizes;
+`Compiler.Type.Type.Constraint` gives the exceptions.
 
 Deciding which variables belong to a definition alone is what ranks are for. A
-variable's _rank_ is the let-nesting depth it was made at, as
-`Compiler.Type.Type` describes. The variables made at each rank are listed in
-that rank's _pool_. When a `let` that generalizes is solved, its definitions
-are solved one rank deeper, in the _young_ pool. Afterwards each young
-variable's rank is set to the highest rank among the variables its type
-reaches (`generalize`, `adjustRank`). A variable still at the young rank
-mentions nothing from an enclosing scope and is generalized by being given
-`Type.noRank`; one whose rank was lowered moves to the pool of that rank.
-Rigid variables, the ones an annotation names, must all generalize; one that
-does not is a compiler bug and crashes the solve.
+variable's _rank_ is the let-nesting depth it belongs to, as
+`Compiler.Type.Type` describes. The variables made or introduced at each rank are
+listed in that rank's _pool_. When a `let` that generalizes is solved, its definitions
+are solved one rank deeper, in the _young_ pool. Afterwards the rank of each
+young variable is settled from the ranks of the variables its type reaches
+(`generalize`, `adjustRank`). A variable still at the young rank belongs to these
+definitions, though its type may also reach variables of an enclosing scope, and
+is generalized by being given `Type.noRank`. One whose rank was lowered moves to
+the pool of that rank.
+The first list of variables in a `CLet`, such as those its annotation introduces, must be
+generalized: if one does not have `Type.noRank` after this, the solve crashes with a
+report of a compiler bug.
 
 After a `let` body is solved, each name the `let` bound is checked for an
 infinite type (`occurs`), which is reported as an error.
 
-The result is the environment of names captured where the tree says
-`CSaveTheEnvironment`, each converted to an annotation.
+If there were no errors, the result holds the environment of names captured where
+the tree says `CSaveTheEnvironment`, with the type of each converted to an
+annotation. `runWithIds` also gives the types of the module's nodes.
 
 
 # Solving
@@ -106,9 +112,9 @@ type of each node.
 `annotations` gives each name of the saved environment its annotation together
 with the variable it was converted from. `nodeVars` holds, for each node id,
 the solver variable recorded for that node, if any. `nodeTypes` is the same
-array with each variable converted to a `Can.Type`, all in one naming scope
-that avoids the names the annotations use (`Type.toCanTypeBatch`). `nodeVars`
-is returned unchanged.
+array with each variable converted to a `Can.Type`, all in one naming scope,
+where no generated name is one the annotations use (`Type.toCanTypeBatch`).
+`nodeVars` is returned unchanged.
 
 `solverState.cells` is the store's point cells as they are at the end, after
 the conversions, which write generated names into the store.
@@ -217,10 +223,10 @@ solve env rank pools state constraint =
 {-| Solves `constraint` and passes the resulting state through `cont`, the work
 still to do once it is solved.
 
-It is written as direct self-tail-recursion so that it compiles to a loop: the
-body of a `let` is solved by a tail call, with the occurs checks on the `let`'s
-names added to `cont`, so a long chain of nested `let`s does not deepen the
-stack.
+It calls itself in tail position so that it compiles to a loop: the body of a
+`let` is solved by a tail call, with the occurs checks on the `let`'s names added
+to `cont`, so walking down a chain of nested `let`s does not nest calls of this
+function.
 
 A `CLet` takes one of three forms. With no rigids and a body of `CTrue`, its
 flexible variables are introduced at the current rank and its header is
@@ -487,7 +493,8 @@ isGeneric var =
 -- ====== Expectations to Variables ======
 
 
-{-| Returns a variable for the type `expectation` expects, made at `rank`.
+{-| Returns a variable for the type `expectation` expects, as `typeToVariable`
+does.
 -}
 expectedToVariable : Int -> Pools -> Error.Expected Type -> IO Variable
 expectedToVariable rank pools expectation =
@@ -503,8 +510,8 @@ expectedToVariable rank pools expectation =
                 tipe
 
 
-{-| Returns a variable for the type a pattern expectation expects, made at
-`rank`.
+{-| Returns a variable for the type a pattern expectation expects, as
+`typeToVariable` does.
 -}
 patternExpectationToVariable : Int -> Pools -> Error.PExpected Type -> IO Variable
 patternExpectationToVariable rank pools expectation =
@@ -565,14 +572,13 @@ occurs state ( name, A.At region variable ) =
 {-| Generalizes the young pool, the pool at `youngRank`, once a `let`'s header
 has been solved.
 
-Every young variable's rank is first set to the highest rank among the
-variables its type reaches (`adjustRank`). A variable left at
-`youngRank` is given `Type.noRank`; any other is added to the pool of its new
-rank. A variable that is no longer the root of its class is dropped. The young
-pool itself is not cleared here.
+The rank of every young variable is first settled by `adjustRank`. A variable
+left at `youngRank` is then given `Type.noRank`; any other is added to the pool of
+its new rank. A variable that is no longer the root of its class is dropped. The
+young pool itself is not cleared here.
 
 `youngMark` is the mark the young variables are stamped with first, and
-`visitMark` the one a variable is stamped with once its rank is settled.
+`visitMark` the one a variable is stamped with when `adjustRank` visits it.
 
 -}
 generalize : Mark -> Mark -> Int -> Pools -> IO ()
@@ -672,10 +678,9 @@ poolToRankTable youngMark youngRank youngInhabitants =
 
 {-| Settles the rank of `var` and returns it.
 
-A young variable not yet visited gets the highest rank among the variables its
-content reaches, where a variable with no structure counts as `groupRank`. A
-variable already visited keeps its rank. Any other variable, one from an
-enclosing scope, gets the lower of its rank and `groupRank`.
+A young variable not yet visited gets the rank `adjustRankContent` finds for its
+content. A variable already visited keeps its rank. Any other variable, one from
+an enclosing scope, gets the lower of its rank and `groupRank`.
 
 -}
 adjustRank : Mark -> Mark -> Int -> Variable -> IO Int
@@ -713,8 +718,8 @@ adjustRank youngMark visitMark groupRank var =
 {-| Settles the ranks of the variables `content` reaches and returns the
 highest, or `groupRank` for content with no structure.
 
-A ground structure, such as `()`, an empty record or a lambda set, is
-`Type.outermostRank`. An alias counts only its arguments.
+A structure that reaches no variables, such as `()` or an empty record, gives
+`Type.outermostRank`. Of an alias only the arguments are visited.
 
 -}
 adjustRankContent : Mark -> Mark -> Int -> Content -> IO Int
@@ -753,7 +758,7 @@ adjustRankContent youngMark visitMark groupRank content =
                         |> IO.apply (IO.pure max |> IO.apply (go result) |> IO.apply (go setSlot))
 
                 Vars.LambdaSet1 _ ->
-                    -- Ground member ids: nothing to generalize.
+                    -- Type checking never creates a lambda set.
                     IO.pure Type.outermostRank
 
                 Vars.EmptyRecord1 ->
@@ -783,7 +788,7 @@ adjustRankContent youngMark visitMark groupRank content =
                             )
 
         Vars.Alias _ _ args _ ->
-            -- THEORY: anything in the realVar would be outermostRank
+            -- The expansion is made from the arguments and fixed types, so this walk skips it.
             IO.foldM (\rank ( _, argVar ) -> IO.map (max rank) (go argVar)) Type.outermostRank args
 
         Vars.Error ->
@@ -824,7 +829,7 @@ typeToVariable rank pools tipe =
 
 
 {-| Returns a variable for `tipe`. A variable in it is used as it is; each
-structure gets a new variable at `rank`, added to that rank's pool.
+structure and each alias gets a new variable at `rank`, added to that rank's pool.
 -}
 typeToVar : Int -> Pools -> Type -> IO Variable
 typeToVar rank pools tipe =
@@ -929,8 +934,8 @@ unit1 =
 -- ====== Source Type to Variable ======
 
 
-{-| Returns a variable for the annotation type `srcType` of a foreign name,
-whose free type variables are `freeVars`, made at `rank`.
+{-| Returns a variable, made at `rank`, for `srcType`, the annotation type a
+`CForeign` constraint gives a name, whose free type variables are `freeVars`.
 
 Each free variable gets a fresh flexible variable, which is the instantiation.
 Its kind is read from its name: one starting `number`, `comparable`,
@@ -970,7 +975,7 @@ srcTypeToVariable rank pools freeVars srcType =
 
 
 {-| Returns a variable for `srcType`, with its type variables taken from
-`flexVars` and each structure a new variable at `rank`.
+`flexVars` and a new variable at `rank` for each structure and each alias.
 
 The body of a holey alias is converted with only the alias's own arguments in
 scope. A type variable or record extension missing from `flexVars` crashes.
@@ -1116,16 +1121,10 @@ makeCopyHelp maxRank pools variable =
                                         MVector.modify pools ((::) copy) maxRank
                                             |> IO.andThen
                                                 (\_ ->
-                                                    -- Link the original variable to the new variable. This lets us
-                                                    -- avoid making multiple copies of the variable we are instantiating.
-                                                    --
-                                                    -- Need to do this before recursively copying to avoid looping.
+                                                    -- Set before copying the content, to end cycles.
                                                     UF.set variable (IO.makeDescriptor props.content props.rank Type.noMark (Just copy))
                                                         |> IO.andThen
                                                             (\_ ->
-                                                                -- Now we recursively copy the content of the variable.
-                                                                -- We have already marked the variable as copied, so we
-                                                                -- will not repeat this work or crawl this variable again.
                                                                 case props.content of
                                                                     Vars.Structure term ->
                                                                         traverseFlatType (makeCopyHelp maxRank pools) term
@@ -1272,7 +1271,7 @@ traverseFlatType f flatType =
                 |> IO.apply (f s)
 
         Vars.LambdaSet1 ls ->
-            -- Ground member ids, no variables. Type checking never creates a lambda set.
+            -- Type checking never creates a lambda set.
             IO.pure (Vars.LambdaSet1 ls)
 
         Vars.EmptyRecord1 ->
@@ -1325,7 +1324,7 @@ annotationVarNames annotations =
 
 {-| Returns `env` with the let-bound `locals` added, an entry already in `env`
 winning as in `Dict.union env`. Folding the few new names into the scope costs
-one insert per name; `Dict.union env` would rebuild the whole scope.
+at most one insert per name; `Dict.union env` would rebuild the whole scope.
 -}
 addLocalsToEnv : Dict Name.Name (A.Located Variable) -> Env -> Env
 addLocalsToEnv locals env =

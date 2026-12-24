@@ -20,30 +20,30 @@ memoization (`CafMemoConfig`), borrow inference (`BorrowConfig`), chunked lists
 (`ListConfig`), common-subexpression elimination (`CseConfig`), the garbage
 collection before linking (`GcConfig`), bytes fusion (`BytesFusionConfig`),
 the logical-type descriptions (`LogicalTypesConfig`), the native backend that
-lowers the MLIR and links the binary (`NativeConfig`), the names the MLIR code
-generator emits (`NamesConfig`), and a set of switches on
-`EcoConfig` itself, most of them each gating one rewrite in the MLIR code
-generator.
+lowers the MLIR and links the binary (`NativeConfig`), how values of custom
+types are represented (`ReprConfig`), the names and output units of the MLIR and
+the caches of them (`NamesConfig`), settings for testing the compiler
+(`TestConfig`), and a set of switches on `EcoConfig` itself, most of them each
+gating one rewrite in the MLIR code generator.
 
 This module does no IO. Reading the file, and the `ECO_*` environment
 variables that override individual settings, are in `Builder.Eco.Config`.
 
 Two facts shape the module.
 
-The first is that a setting either can change the code the compiler emits or
-it cannot. A setting that can is _artifact-affecting_, and `hash` has a token
-for it, so that an artifact built under one value is not reused under another.
-A setting that changes no generated code, such as one that prints a report on
-stderr, runs a validator, decides whether a compile fails, or asks for the
-pre-link collection, is _output-only_ and gets no token, so turning it on
-keeps the cache. The docstrings below say which each setting is. Three
-settings are the exception: the censuses `qCensus` and `arrowCensus` in
-`LssConfig` and `census` in `LssStampConfig` change no generated code, yet
-each adds a token when on.
+The first is that a setting either can change the MLIR the compiler emits or
+it cannot. A setting that can is _artifact-affecting_, and as a rule `hash` has
+a token for it, so that MLIR made under one value is not reused under another.
+One that cannot, such as one that prints a report on stderr, runs a validator,
+or asks for the pre-link collection, is _output-only_, and as a rule has no
+token, so that turning it on keeps the cache. There are exceptions in both
+directions, such as `inject` in `TestConfig`, which can change the MLIR and has
+no token, and `qCensus` in `LssConfig`, which cannot and has one.
 
-The second is that the file is a partial override of `default`. Every key is
-optional, a missing key takes its value from `default`, and unknown keys are
-ignored. `decoder` lists the few keys read in some other way.
+The second is that the file is a partial override of the defaults of the
+build's mode, `default` or `devDefaults`. Every key is optional, a missing key
+takes its value from those defaults, and unknown keys are ignored. `decoderWith`
+lists the few keys read in some other way.
 
 Each block's decoder applies a function, the record's constructor or a lambda,
 to one key after another, so the order of its `D.apply` lines must follow the
@@ -67,20 +67,21 @@ import Compiler.Json.Decode as D
 
 The fields holding records group the settings of one pass or one part of the
 back end, and each record type says what its settings do. Of the other fields,
-the twelve `Bool` switches from `aggPromote` to `callPurityAttrs` each gate one
-rewrite in the MLIR code generator; all twelve are on in `default`, and each
-puts a token in `hash` when on.
+most are `Bool` switches that each gate one rewrite in the MLIR code generator.
+Unless said otherwise below, such a switch is on in `default` and puts a token
+in `hash` when on.
 
-`aggPromote` builds let-bound tuples and constructor values that do not escape
-as aggregates (`eco.make.*` ops). `ctorInline` builds the value of a saturated
-constructor call with fields in the caller, instead of calling the
-constructor's function; the value is still allocated on the heap.
-`sretResults` gives a function that returns a tuple it builds itself a worker
-that returns the tuple's fields as separate results. `sretFresh` and
+`aggPromote` can build let-bound tuples and constructor values that do not
+escape as aggregates (`eco.make.*` ops). `ctorInline` builds the value of a
+saturated constructor call with fields in the caller, instead of calling the
+constructor's function. `sretResults` can give a function that returns a tuple
+it builds itself a worker that returns the tuple's fields as separate results;
+`repr.sretCtors` extends it to some custom types. `sretFresh` and
 `sretTailFuncs` widen which functions qualify for that, and do nothing while
-`sretResults` is off. `psplitParams` gives a function whose tuple or
+`sretResults` is off. `psplitParams` can give a function whose tuple or
 single-constructor parameter is used only through projections a worker that
-takes the fields instead.
+takes the fields instead. `Compiler.GenerateMlir.Backend` decides which
+functions get a worker.
 
 `stringLengthOp`, `appendSplit`, `stringOrderIntrinsic`, `valueEq` and
 `hashIntrinsic` each let a kernel call be lowered to an MLIR op instead: string
@@ -88,61 +89,46 @@ length, string or list append, string ordering comparisons, structural equality
 of two boxed values, and eco/system's value hash (`eco.hash`). `valueEq` also
 applies to the tests of string-literal patterns.
 
-`valueEqTypes` gives every `eco.value.eq` a `type_id` attribute: the type
-table id (`Ctx.getOrCreateTypeIdForMonoType`, the ids `eco.dbg`'s
-`arg_type_ids` use) of the Mono type both operands have, so that a back end
-can compare by type (plans/jvm-phase5-09, H14 stage 2). The native lowering
-ignores it. Off in `default`, so default MLIR is unchanged; it has the token
-`veqty=1` only when on, so the default's `hash` is unchanged.
+`valueEqTypes` names, on every `eco.value.eq`, the type both operands have, so
+that a back end can compare by type: a `type` attribute with the symbol of the
+type's descriptor when `typeDescsOn`, and otherwise a `type_id` attribute with
+its type table id. It is off in `default`.
 
-`arrayTemplates` emits a saturated call of a JsArray kernel that calls back into
-Elm (`map`, `indexedMap`, `initialize`, `foldl`, `foldr`) as that kernel's
-callback op (`eco.array.map`, ...), which compiled code expands into a loop over
-the array instead of calling the kernel (plans/eco-span-03-jsarray.md).
+`arrayTemplates` lets a saturated call of a JsArray kernel that calls back into
+Elm (`map`, `indexedMap`, `initialize`, `foldl`, `foldr`) be emitted as that
+kernel's callback op (`eco.array.map` and so on).
 
-`spanIntrinsics` lets the kernel calls that compile to span sequences
-(`eco.span.*` with `eco.string.shape`, `width`, `utf8_enabled`, `rest_view`
-and `reverse`) be compiled that way: JsArray's `unsafeGet`, `unsafeSet`,
-`length`, `singleton`, `push`, `slice` and `appendN` (plans/eco-span-03-jsarray.md),
+`spanIntrinsics` lets kernel calls be compiled to span sequences, ops that read
+and write a range of an array or string in place of the call: JsArray's
+`unsafeGet`, `unsafeSet`, `length`, `singleton`, `push`, `slice` and `appendN`;
 String's `slice`, `reverse`, `startsWith`, `endsWith`, `toUpper`, `toLower`,
-`toInt`, `cons` and `++` (plans/eco-span-04-string.md, plans/eco-span-06), and
-elm/parser's span intrinsics; and it lets String's `foldl`, `foldr`, `any`, `all`,
-`map` and `filter` and elm/parser's `isSubChar` be emitted as their span
-template ops (`eco.string.foldl`, ...). Off, each stays an ordinary kernel call,
-for a back end without spans (plans/jvm-backend-02-profile-and-corpus.md).
-`String.length` is not affected: its op, `eco.span.length` of a String, is
-governed by `stringLengthOp`. While it is off, String `++` is the plain
-`eco.string.append` op (H13) rather than its span sequence. On in `default`;
-it has the token `span=0` only when off, so the default's `hash` is unchanged.
+`toInt` and `cons`; and those of elm/parser's kernels that have one. Off, each
+stays a kernel call, for a back end without spans, and a string append admitted
+by `appendSplit` is one `eco.string.append` op rather than a span sequence.
+`String.length` is governed by `stringLengthOp` alone. The switch has a token
+only when off.
 
-`stringTemplates` decides on its own whether String's `foldl`, `foldr`, `any`,
-`all`, `map` and `filter` and elm/parser's `isSubChar` are emitted as their
-template ops, which contain no span sequence (plans/jvm-phase5-05, H12):
-`Just` its value when the file sets the key, and `Nothing`, the default,
-to follow `spanIntrinsics`, so that a configuration that does not name it
-emits exactly what it did before the switch existed. `stringTemplatesOn` is
-its effective value. It has a token only when that differs from
-`spanIntrinsics`: `stmpl=1` or `stmpl=0`.
+`stringTemplates` decides whether calls of String's `foldl`, `foldr`, `any`,
+`all`, `map` and `filter` and elm/parser's `isSubChar` can be emitted as their
+callback ops (`eco.string.foldl` and so on). `Nothing`, the default, follows
+`spanIntrinsics`; `stringTemplatesOn` gives the effective value. It has a token
+only when that value differs from `spanIntrinsics`.
 
-`projectionLayouts` gives every `eco.project.record`, `eco.project.custom`,
-`eco.project.tuple2` and `eco.project.tuple3` a `layout` attribute: the slot
-kinds of the object read, in slot order, as the `slot_kinds` of the construct
-op that builds such an object (plans/jvm-phase3-01-layout-attribute.md, F6).
-The JVM backend keys its per-layout classes by it; the native lowering ignores
-it. Off in `default`, so default MLIR is unchanged; it has the token `playout=1`
-only when on, so the default's `hash` is unchanged (JVM\_CGEN\_009).
+`projectionLayouts` gives every projection of a record, custom value or tuple
+(`eco.project.*`) a `layout` attribute: the slot kinds, in slot order, of the
+object it reads. It is off in `default`.
 
 `stringTinySliceLimit` is the length, in UTF-16 units, up to which a compiled
-`String.slice` (plans/eco-span-04-string.md) copies its range rather than sharing
-it (D4); the runtime's `string_tiny_slice_limit` has the same default and
-governs only the kernel.
+`String.slice` copies its range rather than sharing it. The kernel's own limit
+is a separate setting of the runtime, with the same default. It always has a
+token.
 
-`hashedSpine` lets `Hash.hashed` of an `if`, `case` or `let` slot the
-constructors its branches build, and gives a function whose result is hashed a
-`$hashed` worker that builds its result with a hash slot
-(plans/hashed-result-workers.md); it does nothing while `hashIntrinsic` is off,
-and has a token only when off. `hashedCensus` prints a census of `Hash.hashed`
-call sites on stderr and has no token.
+`hashedSpine` lets `Hash.hashed` of an `if`, `case` or `let` store the hash in
+the constructors its branches build, and can give a function whose result is
+hashed a `$hashed` worker that builds its result with room for the hash. It does
+nothing while `hashIntrinsic` is off, and has a token only when off.
+`hashedCensus` prints a census of `Hash.hashed` call sites on stderr; it is off
+in `default` and has no token.
 
 `kernelGcLeaf` marks the declarations of kernels that cannot trigger garbage
 collection with `eco.gc_leaf`, and `callPurityAttrs` marks direct calls to
@@ -151,8 +137,8 @@ kernels whose calls may be dropped with `eco.cse_safe`.
 `constThunks` is a level, not a switch. At 0 no constant thunk is folded into
 the places that reference it; 1 and 2 are the levels that
 `Compiler.GenerateMlir.ConstThunks` defines. It has a token whenever it is
-above 0. `constThunksReport` prints a census of constant thunks on stderr and
-has no token.
+above 0. `constThunksReport` prints a census of constant thunks on stderr; it is
+off in `default` and has no token.
 
 -}
 type alias EcoConfig =
@@ -195,63 +181,57 @@ type alias EcoConfig =
     }
 
 
-{-| Test-only settings, never set by a real build.
+{-| Settings for testing the compiler, all of them off in `default`.
 
 `shuffle`, when not 0, is the seed of the order-shuffle switch
-(plans/incremental-front-end-03-order-free-output.md, step B1,
-`Compiler.Monomorphize.Shuffle`): right after monomorphization every SpecId
-and every closure number is renumbered by a permutation drawn from the seed,
-consistently through the graph and its registry, and code generation takes
-each round of pending lambdas in an order drawn from the seed. A program's
-output must not depend on the seed, except for the order of its top-level
-operations; the shuffle gate (`test/scripts/check-order-shuffle.sh`) compares
-the output of two seeds and of 0. It has the token `shuf=<seed>` when not 0,
-so that an artifact built under one seed is never reused under another.
+(`Compiler.Monomorphize.Shuffle`): right after monomorphization every SpecId
+and every closure number is renumbered by a permutation drawn from the seed, and
+code generation takes each round of pending lambdas in an order drawn from it. A
+program's output must not depend on the seed.
 
 `shuffleSolver`, with a `shuffle` seed, also makes the solver take its work
-items in an order drawn from the seed (step B4,
-`Solver.Monomorphize.monomorphizeShuffled`), so its member ids, discovery
-SpecIds and other internal orders change too. The output must not depend on
-that order either (MONO\_039), and the shuffle gate sets it. Seeds 1 to 50 draw
-among the first eight pending items, seeds above 50 among all of them, and
-1001, 1002 and 1003 are fixed adversarial orders. Token `shufs`. Both are set
-only by the file, as `{ "test": { "shuffle": <seed>, "shuffleSolver": true } }`.
+items in an order drawn from the seed, which the output must not depend on
+either. Seeds 1 to 50 draw among the first eight pending items, larger seeds
+among all of them, and 1001, 1002 and 1003 are fixed adversarial orders. Both
+settings have a token in `hash`.
 
-The rest are the checks and probes of
-plans/incremental-front-end-05-skip-global-phase.md step M-1, set only by the
-file. None has a token in `hash`: a run that sets one is for looking at, and
-must give the output of a run without it (`inject` excepted), so nothing may
-be stored under the stamp from a run that sets `inject`.
+The rest are checks and probes, most of them of the solver, and none has a
+token. The output must be that of a run without them, except under `inject`,
+which breaks things on purpose; the fragment cache and the solver's state file
+are therefore off while `inject` is set.
 
   - `staleCheck` logs every demand the solver makes and reports, on the
     `NAMES` line of `--stats` (`sd...`) and in `names.dump` rows, what a
     superseded or discarded translation left behind
-    (`Solver.StaleCheck`).
+    (`Compiler.Monomorphize.Solver.StaleCheck`).
   - `pruneDead` drops from the member table, before the settle passes, every
     member no live spec mentions.
   - `inject`, with `staleCheck`, is the check's positive control, a bitmask of
     faults: 1 logs every translation as superseded, 2 widens the lambda sets of
     every demanded spec's stored type and translates it again, 4, with
-    `loopCheck`, logs no read of a fact that depends on the filing key.
+    `loopCheck`, leaves out of the logged reads the facts that a spec's
+    definition does not name.
   - `freshVars` gives every boxed type variable of a demand its own fresh id.
   - `permutePicks` is a bitmask of representative picks made the other way
     round: 1 the last template to reach a `$hashed` worker, 2 the last type
     seen of a type-table class, 4 AbiCloning's instances walked in reverse
     SpecId order.
   - `itemTimes`, with `--stats`, times every work item of the solver's loop and
-    prints the slowest globals and a histogram (step M0). Signature inference
-    is timed on its own by inferring every signature again.
+    prints a summary of the times. Signature inference is timed on its own by
+    inferring every signature again.
   - `loopCheck` is a bitmask of checks of the solver's loop
-    (`Solver.LoopCheck`), whose counts go to the `NAMES` line as `lc...`:
-    1 the demand edges against the reachable set (R1), 2 every spec translated
-    again alone from its key (R2), 4 the per-spec contributions against the
-    run-wide tables (R3), 8 the read set of every spec, as rows
-    (`Solver.ReadSet`), 16 every spec translated again as for 2, reading
-    nothing of the program that its read set does not name (S1), 32 the lambda
-    sets of the specs against the flows between them (`Solver.FlowCheck`).
-  - `loopSample`, when not 0, is how many specs the checks 2 and 4 take, spread
-    evenly over the live specs; 0 is all of them.
-  - `loopDump`, when not empty, is the file the rows of those checks go to.
+    (`Compiler.Monomorphize.Solver.LoopCheck`), whose counts go to the `NAMES`
+    line as `lc...`: 1 the demand edges against the reachable set, 2 every spec
+    translated again alone from its key, 4 the per-spec contributions against
+    the run-wide tables, 8 the read set of every spec, as rows, 16 every spec
+    translated again as for 2, reading nothing of the program that its read set
+    does not name, 32 the lambda sets of the specs against the flows between
+    them.
+  - `loopSample`, when above 0, is about how many specs the checks 2, 4 and 16
+    take. At 0, checks 2 and 16 take all of them and check 4 about 200.
+  - `loopDump`, when not empty, is the file the rows of those checks go to. With
+    check 8, a second file of that name with `.copies` added gets the bodies the
+    inliner copied.
 
 -}
 type alias TestConfig =
@@ -269,37 +249,39 @@ type alias TestConfig =
     }
 
 
-{-| The settings of plans/constructor-representation-levels.md, which change
-how values of custom types are represented. Each switch puts a token in `hash`
-when on.
+{-| The settings that change how values of custom types are represented. Each
+switch but `validate` puts a token in `hash` when on.
 
-`eraseWrappers` represents a value of a type with one
-constructor of one field as its field (`Compiler.MonoOpt.EraseWrappers`).
-`eraseUnboxed` extends it to a wrapper of an Int, Float or
-Char, per instantiation, where every view of the value agrees
-(`EraseWrappers.consistentWith`); it does nothing while `eraseWrappers` is
+`eraseWrappers` represents a value of a type with one constructor of one field
+as its field, where `Compiler.MonoOpt.EraseWrappers` allows it. `eraseUnboxed`
+extends it to a wrapper of an Int, Float or Char, per instantiation, where
+every view of the value agrees; it does nothing while `eraseWrappers` is off.
+
+`nullableMaybe` represents `Just x` as `x` where `x` can never be the word that
+stands for `Nothing` (`Compiler.MonoOpt.NullableMaybe`). `nullableUser` extends
+it to user types of the same shape, and does nothing while `nullableMaybe` is
 off.
-`nullableMaybe` represents `Just x` as `x` where `x`
-can never be the Empty constant (`Compiler.MonoOpt.NullableMaybe`);
-`nullableUser` extends it to Maybe-shaped user types whose
-field holds no embedded constant, and does nothing while `nullableMaybe` is
-off.
-`knownCtorCase` folds a `case` on a value built by a
-known constructor in the inliner. `sretCtors` extends
-`sretResults` to returned single-constructor values with two or three fields.
-`taggedUnions` represents a constructor of a
-multi-constructor type whose one field is boxed as that field's word tagged
-with its index (`Compiler.MonoOpt.TaggedUnions`,
-plans/constructor-representation-followups.md F1).
 
-`validate` (`ECO_VALIDATE_REPR=1`, also on under `mono.validate`) checks the
-graph after the passes: MONO_031 and the representation-meets check of
-`Compiler.Monomorphize.ValidateRepresentation`. It changes no output and has
-no token.
+`knownCtorCase` folds a `case` on a value that a known constructor built earlier
+in the same function (`Compiler.MonoOpt.KnownCtorCase`), after inlining.
 
-`census` (`ECO_REPORT_CTOR=<path>`) tags every constructor the program builds
-with its census class and writes the class table to the path
-(`Compiler.GenerateMlir.CtorCensus`); it has the token `ctorc=1`.
+`sretCtors` extends `sretResults` to results of a type with one constructor of
+two or three fields.
+
+`taggedUnions` represents a one-field constructor of a type with several
+constructors as its field's word, tagged with the constructor's index, where
+`Compiler.MonoOpt.TaggedUnions` allows it.
+
+`validate` checks the graph once `eraseWrappers` and `nullableMaybe` have had
+their turn, and fails the compile on a violation they introduced;
+`mono.validate` runs the same checks. They run before inlining, so they do not
+cover `knownCtorCase` or `sretCtors`. `validate` changes no output and has no
+token.
+
+`census`, when set, tags constructors the emitted code builds with their census
+class and writes the class table to the path it holds
+(`Compiler.GenerateMlir.CtorCensus`). The tags are part of the output, so it has
+a token.
 
 -}
 type alias ReprConfig =
@@ -315,102 +297,55 @@ type alias ReprConfig =
     }
 
 
-{-| The settings of the names the MLIR code generator emits.
+{-| The settings of the names the MLIR code generator emits, of the form it
+emits the program in, and of the caches and dumps built on stable names.
 
 `stable` makes the names that the front end mints for functions it emits depend
-only on each function's own key and its owner, never on a counter over the
-whole run, so that an edit to one function does not rename unrelated ones
-(NAME\_001, `Compiler.IR.Mono.StableNames`). It covers local tail-recursive
-functions (`_tail_`) and `VirtualDom.lazy` thunks (`_lazy`), spec symbols
-(`<Mod>_<name>_$_<H>`) and the CAF and hoisted specs named after them, closure
-symbols (`<ownerSym>_lambda_<k>`), closure kind numbers (`_closure_kind`), and
-the type keys written in function bodies. With it on, the pre-mono passes also
-number their fresh locals (`_eta<n>`, `_kv<n>`, `_pi<n>`) per definition instead
-of per run (plans/incremental-front-end-03-order-free-output.md B2). Off, every name is the one the compiler emitted before the switch existed, byte
-for byte; the switch is kept to measure the cost of stable names on one binary.
-On in `default`; it has the token `nst=0` only when off, so the default's `hash`
-is unchanged. In `eco-config.json` it is `{ "names": { "stable": false } }`.
+only on each function's own key and its owner (`Compiler.IR.Mono.StableNames`),
+so that an edit to one function does not rename unrelated ones. Off, those names
+hold numbers counted over the whole run. It is on in `default`, with a token
+only when off.
 
 `typeDescs` replaces the program's one `eco.type_table` by one `eco.type_desc`
-per type, named `__eco_type_<A>_<B>` after the type's two-lane stable key
-(`StableNames.typeKeyPair`) and emitted in key order, and names a type
-everywhere code uses one by that symbol (`eco.type_id`, `eco.dbg`'s
-`arg_types`, `eco.value.eq`'s `type`, `@main`'s `eco.flags_type`), so that
-adding a type to a program adds one op and changes no other text (CGEN\_109,
-NAME\_001). It needs `stable`: with `stable` off it has no effect, and the
-program gets the type table (`typeDescsOn`). The runtime rebuilds the same type
-graph from the descriptors (HEAP\_107). On in `default` and `devDefaults` since
-2026-12-22 (plans/incremental-front-end-02-type-descriptors.md, T11), with the
-token `ntd=1` when in effect, so caches written before the switch are not
-reused; set only by the file, `{ "names": { "typeDescs": false } }` turning it
-off.
+per type, named after the type's stable key, and names a type by that symbol
+wherever code refers to one, so that adding a type to a program changes no other
+text. It has no effect with `stable` off (see `typeDescsOn`). It is on in
+`default`, with a token when in effect.
 
-`monoKeys` is an experiment (NAME\_002, `Compiler.Monomorphize.Solver.MonoKeys`):
-it computes, without changing what is emitted, the stable identifiers that
-incremental monomorphization would need: a normalised hash of every definition
-the monomorphizer reads, a filing key per spec, member keys, and per work item
-a record hash of its node with every run-wide id written by its key. No source
-position is in any of them, so moving a definition within its file changes
-none. It requires `stable` (monomorphization fails
-with it on and `stable` off). Off in `default`, with the token `nmk=1` when on;
-set only by the file. `monoKeysDump`, when not empty, is a file the keys are
-written to, one line per definition (with a position hash as a diagnostic
-column), one per spec and one per member. `monoKeysParts` chooses,
-for measuring, which parts run: 1 the definition hashes, 2 the member keys of
-every interned member at each item end, 4 the per-item record forms; the
-default 7 runs all three.
+`bundle` makes the bytecode output a _bundle_: a file of MLIR bytecode
+fragments, one for each _output unit_, a group of top-level ops emitted together
+(`Compiler.GenerateMlir.Units`), instead of one module. The native back end
+merges the fragments into one module. It takes effect only with type descriptors
+(see `bundleOn`), since a type table cannot be divided among units. It is on in
+`default`, with a token when in effect.
 
-`dump`, when not empty, is a file the names dump is written to: one sorted,
-tab-separated line `kind key owner name [extra]` per name the front end mints
-for an emitted entity (specs, GO CAFs, hoisted CAFs, closures, local
-tail-recursive functions, lazy thunks, type keys) and per source lambda's stable
-identity (`Compiler.GenerateMlir.NamesDump`). It is what the locality gate
-(R4: a name may change only if its owner's input changed) compares between two
-builds. It changes nothing that is emitted, so it has no token in `hash`; set
-only by the file, as `{ "names": { "dump": "<file>" } }`.
+`unitCache` is what a build does with the cache of those fragments, and
+`specState` what it does with the state file of the solver's work loop, which
+holds the specializations of the last build
+(`Compiler.Monomorphize.Solver.SpecState`). With `CacheOn` the loop takes from
+the file every specialization whose record still holds; with `CacheVerify` it
+translates everything and fails when a record that holds is not what it made.
+Both are `CacheOff` in `default`, and `--no-cache` turns both off. Each is also
+left off in a build where a stored entry could not be trusted or a report needs
+the work done, as `Compiler.GenerateMlir.Backend` and `SpecState` decide.
+Neither has a token.
 
-`unitsDump`, when not empty, is a file the output-unit dump is written to
-(`Compiler.GenerateMlir.Units`, plans/incremental-front-end-04-mlir-fragment-cache.md
-C1): one `module <home> <buckets>` line per home module, then one
-tab-separated line `unit symbol source owner` per top-level op, in emission
-order. Like `dump` it has no token in `hash` and is set only by the file.
+`monoKeys` computes stable keys for the definitions the monomorphizer reads, for
+specializations and for lambda-set members
+(`Compiler.Monomorphize.Solver.MonoKeys`), without changing what is emitted. It
+needs `stable`: monomorphization fails with it on and `stable` off. It is off in
+`default`, with a token when on. `monoKeysDump`, when not empty, is a file the
+keys are written to. `monoKeysParts` is a bitmask of the parts that run: 1 the
+definition hashes, 2 the member keys, 4 a record hash for each work item; the
+default, 7, runs all three.
 
-`bundle` makes the bytecode output a **bundle** (`ECOB`) of one MLIR bytecode
-fragment per output unit, each with its own kernel declarations, the type
-descriptors in a pool of units of their own (`Units.typeDescUnit`), instead of
-one module
-(plans/incremental-front-end-04-mlir-fragment-cache.md C2); the back end's
-loader (`eco::loadProgramModule`) merges the fragments into one module. It
-takes effect only with type descriptors in effect (`typeDescsOn`): the type
-table is one positional table, which no unit can carry alone. With it in
-effect, `--text-mlir` writes the same ops in the same order as one module,
-each shared declaration once. On in `default`, with the token `bndl=1` when in
-effect, so outputs written before the switch are not taken for bundles; set
-only by the file, `{ "names": { "bundle": false } }` turning it off.
-
-`slicesDump`, when not empty, is a file the slice dump is written to
-(plans/incremental-front-end-04-mlir-fragment-cache.md C3): per output unit its
-unit key, fragment hash and the hash of every top-level op, and per spec its
-slice hash and each slice component's hash. Slices are computed only when it is
-set or the unit cache is on. It changes nothing that is emitted, so it has no
-token in `hash`; set only by the file.
-
-`unitCache` is the MLIR fragment cache (`UnitCache`,
-plans/incremental-front-end-04-mlir-fragment-cache.md C4), `CacheOff` in
-`default`. It changes nothing that is emitted, so it has no token in `hash`; set
-only by the file, `{ "names": { "unitCache": "on" } }`, and turned off by
-`--no-cache`. `Compiler.GenerateMlir.Backend` leaves it off where a key would
-not cover the output (`unitCacheMode`).
-
-`specState` is the state file of the solver's work loop
-(`Compiler.Monomorphize.Solver.SpecState`,
-plans/incremental-front-end-05-skip-global-phase.md S5 to S7), `CacheOff` in
-`default`: with `CacheOn` the loop takes every specialization whose record in
-the file still holds from it, and writes the file anew; with `CacheVerify` it
-translates everything, and fails when a record that holds is not what it made,
-or cannot be read back. Set and turned off as `unitCache` is, with no token in
-`hash` either; `SpecState.modeFor` leaves it off where a record would not cover
-what the loop reads.
+The remaining settings each name a file to write a report to, or are empty for
+none, and have no token. `dump` gets one line per name the front end mints for
+an emitted entity (`Compiler.GenerateMlir.NamesDump`). `unitsDump` gets one line
+per home module with its number of units, then one per top-level op with its
+unit. `slicesDump` gets, for each output unit and specialization, the hashes the
+fragment cache keys on (`Compiler.GenerateMlir.Slices`); it is written only when
+the output is a bundle.
 
 -}
 type alias NamesConfig =
@@ -428,11 +363,17 @@ type alias NamesConfig =
     }
 
 
-{-| What a build does with the MLIR fragment cache
-(`Compiler.GenerateMlir.Store`): nothing; with `CacheOn`, take every output unit
-the cache has from it, and generate and write the others; or, with
-`CacheVerify`, generate every output unit, write what the cache does not have,
-read it back, and fail when the cache has another fragment under a unit's key.
+{-| What a build does with a cache of its own earlier work: the MLIR fragment
+cache (`names.unitCache`) or the solver's state file (`names.specState`).
+
+With `CacheOff` it neither reads nor writes the cache.
+
+With `CacheOn` it takes from the cache what is there and still valid, and makes
+and writes the rest.
+
+With `CacheVerify` it makes everything, and fails when the cache holds something
+else under the same key. It also reads back what it writes.
+
 -}
 type UnitCache
     = CacheOff
@@ -440,8 +381,8 @@ type UnitCache
     | CacheVerify
 
 
-{-| The `UnitCache` named by `off`, `on` or `verify`, or `Nothing` for any other
-string.
+{-| Returns the `UnitCache` that `s` names, `"off"`, `"on"` or `"verify"`, or
+`Nothing` for any other string, including one that differs in case.
 -}
 unitCacheFromString : String -> Maybe UnitCache
 unitCacheFromString s =
@@ -459,25 +400,24 @@ unitCacheFromString s =
             Nothing
 
 
-{-| Whether code generation emits type descriptors (CGEN\_109): `typeDescs`
-with `stable` on. With `stable` off the program gets the type table whatever
-`typeDescs` says, so that `{ "names": { "stable": false } }` alone gives the
-output the compiler emitted before stable names existed.
+{-| Tells whether code generation emits type descriptors: `typeDescs` with
+`stable` on. With `stable` off the program gets the type table whatever
+`typeDescs` says.
 -}
 typeDescsOn : NamesConfig -> Bool
 typeDescsOn names =
     names.typeDescs && names.stable
 
 
-{-| Whether the bytecode output is a bundle of per-unit fragments (`bundle`
-with type descriptors in effect, plans/incremental-front-end-04-mlir-fragment-cache.md C2).
+{-| Tells whether the bytecode output is a bundle of per-unit fragments:
+`bundle` with type descriptors in effect.
 -}
 bundleOn : NamesConfig -> Bool
 bundleOn names =
     names.bundle && typeDescsOn names
 
 
-{-| The settings of the full garbage collection the compiler asks for just
+{-| The settings of the major garbage collection the compiler asks for just
 before the native back end lowers and links the program (`Builder.GcPoints`).
 
 `preLink` asks for the collection and is on by default; `report` prints a line
@@ -495,17 +435,18 @@ program (`Compiler.MonoOpt.Cse`), which binds a repeated pure call once
 and reuses the result.
 
 `minCost` is the cost below which a repeated expression is not worth a binding,
-and `maxPerDef` caps the groups of repeats merged in one definition. `report`
+and `maxPerDef` caps the groups of repeats merged in one body. `report`
 prints a census on stderr.
 
 `enabled` is off by default. When it is on, `hash` gets `cse=1`, and a token
 for each of the two limits that differs from `default`. `report` has no token.
 
 `hashMerge`, on by default, runs the pass in its hash-only mode when `enabled`
-is off: it merges the repeated hashes (`FNV.hash`) of one value within a
-function, and nothing else (plans/seqdict-hash-once-per-function.md). When it
-is on, `hash` gets `hcse=1`. With `enabled` on, hashes are merged as part of
-the general pass whatever `hashMerge` says.
+is off: it merges the repeated hashes (`FNV.hash`) of one local variable within
+a function, and nothing else. That mode ignores `minCost` but not `maxPerDef`.
+When `hashMerge` is on, `hash` gets `hcse=1`, but no token for `maxPerDef` while
+`enabled` is off. With `enabled` on, hashes are merged as part of the general
+pass whatever `hashMerge` says.
 
 -}
 type alias CseConfig =
@@ -523,11 +464,12 @@ built on it.
 `chunks`, on by default, makes code generation mark the program's `main` so
 that the back end treats lists as chunked, compiles the elm/core `List`
 specializations `Compiler.MonoOpt.ListTemplate` recognizes to `eco.list.*`
-template ops (plans/eco-span-05-list.md), and keeps those functions from being
-inlined. `consIntrinsic` lets a saturated `x :: xs` be lowered to an
-`eco.construct.list` op instead of a kernel call, where the head's types allow
-it. `report` prints a census of recognized list combinators and of the List
-templates on stderr.
+template ops, lets calls of the kernels behind `List.map2` to `map5` and
+`sortWith` be compiled to such ops, and adds the functions `ListTemplate` names
+to the inliner's blacklist (see `InlineConfig`). `consIntrinsic` lets a
+saturated `x :: xs` be lowered to an `eco.construct.list` op instead of a kernel
+call, where the head's types allow it. `report` prints a census of recognized
+list combinators and of the List templates on stderr.
 
 `chunks` and `consIntrinsic` each have a token in `hash` when on. `report` has
 none.
@@ -578,12 +520,13 @@ type BorrowReify
 `Compiler.Monomorphize.Subst.Monomorphize`, and runs without lambda-set
 specialization.
 
-`EngineSolver` is the solver-based engine of `Compiler.Monomorphize.Solver.Monomorphize`,
-and the one `default` selects. It is the only engine that reads `LssConfig`.
+`EngineSolver` is the solver-based engine of
+`Compiler.Monomorphize.Solver.Monomorphize`, and the one `default` selects. It
+is the only engine that reads `LssConfig`.
 
 `EngineDiff` runs both, the solver with LSS off and both with `defaultLimits`,
-and fails unless their outputs match. On a match it returns the substitution
-engine's output.
+and fails unless `Compiler.Monomorphize.Diff` finds that their outputs match. On
+a match it returns the substitution engine's output.
 
 -}
 type MonoEngine
@@ -595,18 +538,14 @@ type MonoEngine
 {-| The settings of monomorphization: which engine runs, the LSS settings the
 solver engine reads, and the watchdog limits.
 
-Neither `diffDump` nor `validate` has a token in `hash`; `stagingReport` has
-`stgRep=1`, since it adds attributes to the output (and so the fragment cache's
-stamp must tell it apart, plans/incremental-front-end-04-mlir-fragment-cache.md
-C3).
-`diffDump` adds the first differing node to the
-error `EngineDiff` gives on a mismatch. `validate` runs validators on the
-program before and after monomorphization and fails the compile on a
-violation. `stagingReport` (`ECO_REPORT_STAGING=1`) prints the staging and
-generic-call census after global optimization and tags generic calls in the
-MLIR with their reason
-(plans/staging-honesty-and-production-test-pipeline.md P0); it changes no
-output but those attributes.
+`diffDump` adds both graphs, written out in full, to the error `EngineDiff`
+gives on a mismatch. `validate` runs validators on the program before and after
+monomorphization and fails the compile on a violation. Neither has a token in
+`hash`.
+
+`stagingReport` prints a census of generic calls, those whose callee's stages
+are not known, and tags each such call in the MLIR with the reason. The tags
+are part of the output, so it has a token when on.
 
 -}
 type alias MonoConfig =
@@ -619,12 +558,14 @@ type alias MonoConfig =
     }
 
 
-{-| The watchdog limits of monomorphization. A specialization that exceeds one
-makes monomorphization fail with an error naming the global.
+{-| The watchdog limits of monomorphization. A specialization found to be over
+one makes monomorphization fail with an error naming the global. Those that the
+program starts from are not checked.
 
 `specTypeNodes` bounds the size of one specialization's type, in type nodes.
-`specBreadth` bounds the number of specializations created for one global. A
-limit of zero or less is no limit. No limit has a token in `hash`.
+`specBreadth` bounds the number of specializations counted for one global. The
+solver engine does not count every one that it creates. A limit of zero or less
+is no limit. No limit has a token in `hash`.
 
 -}
 type alias SpecLimits =
@@ -633,8 +574,7 @@ type alias SpecLimits =
     }
 
 
-{-| The watchdog limits of `default`, and the fallback for each key missing
-from a `mono.limits` object.
+{-| The watchdog limits of `default`.
 -}
 defaultLimits : SpecLimits
 defaultLimits =
@@ -649,11 +589,11 @@ functions that can reach it, so that a call through that position can be
 specialized for the set.
 
 `enabled` switches LSS as a whole. `maxSetSize` is the largest set kept as a
-set: a larger one widens to "unknown". `maxSpecsPerGlobal` bounds the
+set: a larger one widens to "unknown". `maxSpecsPerGlobal` is a budget for the
 specializations of one global; past it, a new demand is keyed by its type with
 its sets widened. For both, zero or less means no limit, which is the default.
-These three are artifact-affecting: `enabled` has the token `lss=1` when on,
-and each limit a token when it differs from `defaultLss`.
+These three are artifact-affecting: `enabled` has the token `lss=1` when on, and
+each limit a token when it differs from `defaultLss`.
 
 `report` prints an LSS census on stderr and has no token. `qCensus` records the
 set constraints the solver emits and checks them. `arrowCensus` counts which
@@ -695,9 +635,9 @@ type alias LssStampConfig =
     }
 
 
-{-| The LSS settings of `default`, and the fallback for each key missing from a
-`mono.lss` object: LSS on, no limit on set size or on specializations per
-global, instance qualification capped at 8, and every census off.
+{-| The LSS settings of `default`: LSS on, no limit on set size or on
+specializations per global, instance qualification capped at 8, and every census
+off.
 -}
 defaultLss : LssConfig
 defaultLss =
@@ -730,22 +670,23 @@ another with references to that other, with the exceptions
 when not empty, restricts eta expansion to the globals whose qualified name
 (`Module.name`) starts with one of its prefixes. With `report` on, both
 rewrites run even when switched off, as a census that leaves the program
-unchanged. `etaKernels` widens `Compiler.PreMono.TypedKernelValues` to every
-under-applied kernel call of a pure value module and to kernel values no alias
-names (plans/eco-span-06 D7). Off by default: `CallbackPap` already names those
-partial applications, and the rewrite cost elm/parser's lexer 5-8 %
-(parser-chomp).
+unchanged. `etaKernels` widens `Compiler.PreMono.TypedKernelValues` to
+under-applied calls of the kernels of elm/core's pure value modules (`Basics`,
+`Bitwise`, `Char`, `String` and `Utils`), and to those kernels used as values
+where no alias names them. It is off by default.
 
 The rest belong to `MonoInlineSimplify`:
 
   - The names in `whitelist` are added to its built-in whitelist, and the names
-    in `blacklist` are removed from the result and never inlined. A
-    whitelisted function is exempt from the cost budget; being listed is not
-    needed for a function within the budget to be a candidate. A recursive
-    specialization is never a candidate, listed or not. A name is
-    `package:Module.name`, such as `elm/core:List.map`, or a bare
-    `Module.name` for a definition of the program being compiled (its own
-    package: `author/project` for an application); see `parseInlineName`.
+    in `blacklist` are removed from the result and are not candidates for
+    inlining. `loopify` does not read `blacklist`, so it can still copy a
+    function named there into a caller. A whitelisted function is exempt from
+    the cost budget; being listed is not needed for a function within the
+    budget to be a candidate. A recursive specialization is never a candidate,
+    listed or not. A name is `package:Module.name`, such as
+    `elm/core:List.map`, or a bare `Module.name` for a definition of the
+    program being compiled (its own package: `author/project` for an
+    application); see `parseInlineName`.
     `clamp` drops a name that does not parse, with a warning.
   - `hofThreshold` is a wider budget for a function that calls one of its
     parameters: the budget for such a function is the larger of it and
@@ -756,8 +697,8 @@ The rest belong to `MonoInlineSimplify`:
     lambda-set member. With `partialHof` also on, `preserveSets` wins.
   - `loopify` copies a tail-recursive function into a caller that passes a
     qualifying lambda literal, specialized to that lambda. The literal must
-    take the parameter's full flat arity, and the parameter must only be
-    called and passed on in tail calls.
+    take the parameter's full flat arity, and the function's body may only
+    call the parameter, once, and pass it on in tail calls.
   - `arityRaise` merges the stages of a curried specialization whose first
     stage does little work, which can move a crash or a `Debug.log` in that
     stage to the point of application. `raiseAppliedShareMin` is a percentage:
@@ -767,7 +708,8 @@ The rest belong to `MonoInlineSimplify`:
   - `kernelFactsDce` lets dead-binding removal drop a kernel call that the
     kernel facts mark droppable.
   - With `kernelCostClasses` on, a kernel call costs `kernelCostInline` when it
-    lowers to an inline op, and otherwise the cost of its kernel's class:
+    lowers to an inline op that never falls back to calling the kernel, and
+    otherwise the cost of its kernel's class:
     `kernelCostGcLeaf`, `kernelCostAlloc` or `kernelCostHof`, or 6 for a
     kernel of unknown class. With it off, every kernel call costs the same and
     the four costs are unused.
@@ -809,18 +751,14 @@ type alias InlineConfig =
     }
 
 
-{-| The switch for bytes fusion, in which the MLIR code generator compiles the
-encoder passed to an `elm/bytes` encode call into fused code.
+{-| The switches for bytes fusion, in which the MLIR code generator compiles the
+encoder or decoder passed to an `elm/bytes` call into fused code.
 
-`enabled` gates encoder fusion only: decoder fusion is attempted whatever it
-says. It has a token in `hash`.
+`enabled` gates encoder fusion only, and always has a token in `hash`.
 
-`decode` gates decoder fusion, which compiles the decoder passed to an
-`elm/bytes` decode call into span code (`eco.span.*`, `eco.string.utf8_decode`).
-Off, the call stays an ordinary `Elm_Kernel_Bytes_decode` kernel call, for a back
-end without spans (plans/jvm-phase2-01-lowering-and-compiler.md, item 2). On in
-`default`; it has the token `bfd=0` only when off, so the default's `hash` is
-unchanged.
+`decode` gates decoder fusion, whose code uses spans. Off, a decode call stays a
+kernel call, for a back end without them. It is on in `default`, with a token
+only when off.
 
 -}
 type alias BytesFusionConfig =
@@ -834,8 +772,8 @@ top-level value that takes no arguments.
 
 With `enabled`, on by default, a CAF that qualifies caches its value in a
 global slot, so that later references reuse it; which CAFs qualify is decided
-by `Compiler.GenerateMlir.Functions`. `scalars`, on by default, extends it to a
-CAF of type `Int`, `Float` or `Char` whose body makes a call (CGEN_068); it has
+by `Compiler.GenerateMlir.Functions`. `scalars`, on by default, extends it to
+some CAFs of type `Int`, `Float` or `Char` whose body makes a call; it has
 no effect without `enabled`. `dedupe` merges structurally identical nullary
 specializations into one. `hoist` holds the settings of CAF hoisting. `census`
 prints a census of CAF opportunities on stderr.
@@ -856,14 +794,17 @@ type alias CafMemoConfig =
 {-| The settings of CAF hoisting (`Compiler.MonoOpt.CafHoist`), which moves
 closed expressions out of function bodies into new nullary specializations.
 
-`minNodes` is the size, in nodes, below which an expression is not hoisted, and
-`maxHoists` caps the specializations hoisting creates. `enabled` is off by
-default. `constData`, on by default in optimized mode and off in dev mode
-(`devDefaults`), hoists only closed constant data (lists, tuples, records and
-constructors of literals) when `enabled` is off: the pass's data-only mode,
-which moves no computation. When `enabled` is on, `hash` gets `cafh=1`; when only
-`constData` is, `cafhD=1`; either way, a token for each of the two limits that
-differs from `default`.
+`minNodes` is the size, in nodes, below which an expression is not hoisted.
+`maxHoists` bounds the specializations hoisting creates; a program that needs
+more fails to compile, with a message that says to raise it.
+
+`enabled` is off by default. When it is off, `constData` hoists only closed
+constant data that contains a non-empty list, a tuple or a record. That moves no
+computation. `constData` is on in `default` and off in `devDefaults`.
+
+`hash` gets one token when `enabled` is on and another when only `constData` is;
+either way, it also gets a token for each of the two limits that differs from
+`default`.
 
 -}
 type alias CafHoistConfig =
@@ -888,20 +829,19 @@ type alias LogicalTypesConfig =
 
 
 {-| The settings of the native backend, which lowers the program's MLIR to
-machine code and links the binary (`Eco.NativeDriver.lowerAndLink`, and
-`EcoNativeOptions` in `runtime/src/codegen/EcoNativeDriver.h`). They apply only
-to native output, and none has a token in `hash`: they change no MLIR, and the
-binary is rebuilt on every build.
+machine code and links the binary (`EcoNativeOptions` in
+`runtime/src/codegen/EcoNativeDriver.h`). They change no MLIR, and none has a
+token in `hash`.
 
 `optLevel` is the LLVM optimization level, 0 to 3, for both the IR pipeline
-and the code generator; `clamp` keeps it in range. At 0 the program is not
-split into partitions, and nothing is optimized.
+and the code generator; `clamp` keeps it in range. At 0 the IR optimization
+pipeline does not run.
 
 `splitCodegen` is the number of partitions the program is split into and
-lowered in parallel: 0 chooses one per core, capped at one per 2000 functions,
-1 splits nothing, and any other count is used as given, up to one partition per
-function. A program with fewer than 4000 functions is never split. `clamp`
-makes a negative count 0.
+lowered in parallel: 0 lets the back end choose from the number of cores and of
+functions, 1 splits nothing, and any other count asks for that many. A program
+with few functions is not split, whatever the count. `clamp` makes a negative
+count 0.
 
 `parallelOpt` is how a split program is optimized; see `ParallelOpt`.
 
@@ -914,12 +854,18 @@ type alias NativeConfig =
 
 
 {-| How the native backend optimizes a program split into partitions
-(`eco::ParallelOpt`). `ParallelNone` optimizes the whole program on one thread
-and splits only the emission of machine code. `ParallelDev` gives each
-partition only the per-function simplification pipeline, without the inliner:
-the fastest build and the slowest code. `ParallelCgu`, the default, gives each
-partition the full pipeline, inlining included. In the file and the environment
-they are `"none"`, `"dev"` and `"cgu"`.
+(`eco::ParallelOpt`). In the file and the environment the three are `"none"`,
+`"dev"` and `"cgu"`.
+
+`ParallelNone` optimizes the whole program on one thread and splits only the
+emission of machine code.
+
+`ParallelDev` gives each partition a per-function simplification pipeline,
+without the cost-based inliner, for a fast build and slower code.
+
+`ParallelCgu`, the default, gives each partition the full pipeline, inlining
+included.
+
 -}
 type ParallelOpt
     = ParallelNone
@@ -972,13 +918,14 @@ parallelOptToString p =
             "cgu"
 
 
-{-| The built-in configuration, and the value each key missing from
-`eco-config.json` falls back to.
+{-| The settings optimized mode starts from. Dev mode starts from
+`devDefaults`.
 
-Every switch on `EcoConfig` itself is on, except the `constThunksReport`
-and `hashedCensus` censuses. Among the passes that are off are the pre-monomorphization inliner,
-arity raising, CSE, CAF hoisting and deduplication, borrow inference and the
-list map template.
+Of the switches on `EcoConfig` itself, `valueEqTypes`, `projectionLayouts` and
+the censuses `hashedCensus` and `constThunksReport` are off. Among the passes
+that are off are the pre-monomorphization inliner, arity raising, CAF
+deduplication and borrow inference. CSE and CAF hoisting run only in their
+reduced modes, `cse.hashMerge` and `cafMemo.hoist.constData`.
 
 -}
 default : EcoConfig
@@ -1057,21 +1004,17 @@ that compiles fastest while keeping the program's behaviour; optimized mode
 starts from `default`. The file, the environment and the command line then
 override either mode's defaults setting by setting (`decoderWith`).
 
-It is `default` with these settings changed, each added on its own
-(plans/dev-and-optimized-modes.md, phase 3):
+It is `default` with these settings changed:
 
   - `native.optLevel` is 0: LLVM runs no IR optimization pipeline and generates
-    code at its fastest level (PR 44's aim, made as a mode default).
+    code at its fastest level.
   - `mono.lss.enabled`, `inline.etaExpand`, `bytesFusion.enabled`,
-    `aggPromote`, `ctorInline`, `sretResults`, `psplitParams` and `sretFresh`
-    are off: the front-end passes that only make the program run faster
-    (PR 55's aim, made as mode defaults). `inline.postMono` stays on.
+    `cafMemo.hoist.constData`, `aggPromote`, `ctorInline`, `sretResults`,
+    `psplitParams` and `sretFresh` are off: front-end passes that only make the
+    program run faster. `inline.postMono` stays on.
 
-Of these, `mono.lss.enabled`, `inline.etaExpand` and `bytesFusion.enabled` put
-a token in `hash`, so the two modes have different cache keys; each mode has
-its own cache folder, so switching between them recompiles nothing. None of
-the passes runs while a module or a package is compiled, so package artifacts
-are the same in both modes.
+All of these but `native.optLevel` change `hash`, so the two modes have
+different cache keys.
 
 -}
 devDefaults : EcoConfig
@@ -1115,8 +1058,8 @@ devDefaults =
     }
 
 
-{-| Whether String's and elm/parser's callback calls are emitted as their
-template ops: `stringTemplates` when the configuration sets it, and
+{-| Tells whether String's and elm/parser's callback calls can be emitted as
+their template ops: `stringTemplates` when the configuration sets it, and
 `spanIntrinsics` otherwise.
 -}
 stringTemplatesOn : EcoConfig -> Bool
@@ -1136,24 +1079,19 @@ type alias ProfileSetting =
     }
 
 
-{-| The JVM profile (E11, JVM_PROFILE_001): the settings `eco make
---output=x.jar` forces, after the file, the environment and the command line,
-before `hash`. Each turns off a rewrite whose ops the JVM lowering does not
-implement (eco-jvmc names the switch when one gets through, JVM_CGEN_003), or,
-for `list.chunks`, keeps the List templates that give `List.map` its native
-callback order (JVM_LIST_001), or, for `projectionLayouts`, turns on the
-`layout` of every projection, which the JVM's per-layout classes are keyed by
-(JVM_CGEN_009), or, for `hashIntrinsic`, `hashedSpine` and `arrayTemplates`,
-keeps on the hash ops and JsArray callback ops the JVM lowering implements since
-phase 5 (plans/jvm-phase5-05-compiler-switches.md, H16), or, for
-`stringTemplates`, turns on the String and elm/parser callback ops the JVM
-lowers since phase 5 while `spanIntrinsics` stays off, or, for `valueEqTypes`,
-records the operand type on `eco.value.eq` so that the JVM lowering generates a
-per-type equality method, so that a jar build always gets them. Every other setting stays the user's.
+{-| The JVM profile: the settings a `.jar` build forces, after the file, the
+environment and the command line, and before `hash`. Every other setting stays
+as those sources left it.
+
+The settings it turns off are optimizations whose output the JVM back end is not
+given, such as tagged words, results returned separately, and span sequences.
+The settings it turns on are ones that back end is always given: the hash ops,
+the callback ops of JsArray, String, List and elm/parser, encoder fusion, and
+the types and layouts that `valueEqTypes` and `projectionLayouts` write into the
+MLIR.
 
 `test/jvm/eco-jvm-profile.json`, which the JVM test corpus is compiled with,
-sets exactly these keys to these values; `Compiler.ConfigJvmProfileTest` and
-`test/scripts/jar-output.test.js` check that.
+must set exactly these keys to these values.
 
 -}
 jvmProfile : List ProfileSetting
@@ -1187,28 +1125,28 @@ jvmProfile =
     ]
 
 
-{-| `cfg` with every `jvmProfile` setting forced to its value.
+{-| Returns `cfg` with every `jvmProfile` setting forced to its value.
 -}
 forJvm : EcoConfig -> EcoConfig
 forJvm cfg =
     List.foldl (\s c -> s.set s.value c) cfg jvmProfile
 
 
-{-| `l` with `chunks` set to `b`.
+{-| Returns `l` with `chunks` set to `b`.
 -}
 setChunks : Bool -> ListConfig -> ListConfig
 setChunks b l =
     { l | chunks = b }
 
 
-{-| `f` with `enabled` set to `b`.
+{-| Returns `f` with `enabled` set to `b`.
 -}
 setFusionEnabled : Bool -> BytesFusionConfig -> BytesFusionConfig
 setFusionEnabled b f =
     { f | enabled = b }
 
 
-{-| `f` with `decode` set to `b`.
+{-| Returns `f` with `decode` set to `b`.
 -}
 setFusionDecode : Bool -> BytesFusionConfig -> BytesFusionConfig
 setFusionDecode b f =
@@ -1216,11 +1154,7 @@ setFusionDecode b f =
 
 
 {-| The `repr` settings of `default`: every representation pass on, and the
-census and the validation off. `knownCtorCase` was opt-in while its gate was the
-self-compile's site count (K0-D, which found none); its gate is now the E2E
-fixtures `test/eco-mlir/src/KnownCtorCaseFoldTest.elm` and
-`test/elm/src/KnownCtorCaseTest.elm` (plans/constructor-representation-levels.md
-§8.2, 2026-11-21).
+census and the validation off.
 -}
 defaultRepr : ReprConfig
 defaultRepr =
@@ -1244,15 +1178,15 @@ decoder =
     decoderWith default
 
 
-{-| A decoder for an `eco-config.json` document, which must be a JSON object,
-that fills every key the document omits from `base`.
+{-| Produces a decoder for an `eco-config.json` document, which must be a JSON
+object, that fills every key the document omits from `base`.
 
 Every key is optional, in the document and in each object within it, and a
 missing key takes its value from `base`. Unknown keys are ignored. The
 exceptions are these:
 
-  - An `engine`, `borrow.reify` or `native.parallelOpt` string that is not
-    recognized, or is missing, gives `base`'s value.
+  - An `engine`, `borrow.reify`, `native.parallelOpt`, `names.unitCache` or
+    `names.specState` string that is not recognized gives `base`'s value.
   - The two `LssStampConfig` settings are read from the `mono.lss` object
     itself, as `instanceQualMaxInstances` and `census`.
 
@@ -1305,7 +1239,7 @@ decoderWith base =
         |> D.apply (D.optionalField "test" (testDecoder base.test) base.test)
 
 
-{-| A decoder for the `test` object, each key falling back to `base`.
+{-| Produces a decoder for the `test` object, each key falling back to `base`.
 -}
 testDecoder : TestConfig -> D.Decoder x TestConfig
 testDecoder base =
@@ -1323,7 +1257,9 @@ testDecoder base =
         |> D.apply (D.optionalField "loopDump" D.string base.loopDump)
 
 
-{-| A decoder for the `names` object, each key falling back to `base`.
+{-| Produces a decoder for the `names` object, each key falling back to `base`.
+A `unitCache` or `specState` string that `unitCacheFromString` does not
+recognize gives `base`'s value.
 -}
 namesDecoder : NamesConfig -> D.Decoder x NamesConfig
 namesDecoder base =
@@ -1341,9 +1277,10 @@ namesDecoder base =
         |> D.apply (D.map (Maybe.withDefault base.specState) (D.optionalField "specState" (D.map unitCacheFromString D.string) Nothing))
 
 
-{-| A decoder for the `native` object, each key falling back to `base`. A
-`parallelOpt` string that `parallelOptFromString` does not recognize gives `base`'s
-value. It does not check the ranges of the numbers; `clamp` does.
+{-| Produces a decoder for the `native` object, each key falling back to
+`base`. A `parallelOpt` string that `parallelOptFromString` does not recognize
+gives `base`'s value. It does not check the ranges of the numbers; `clamp`
+does.
 -}
 nativeDecoder : NativeConfig -> D.Decoder x NativeConfig
 nativeDecoder base =
@@ -1359,7 +1296,7 @@ nativeDecoder base =
         |> D.apply (D.optionalField "parallelOpt" (D.map parallelOptFromString D.string) Nothing)
 
 
-{-| A decoder for the `repr` object, each key falling back to `base`.
+{-| Produces a decoder for the `repr` object, each key falling back to `base`.
 -}
 reprDecoder : ReprConfig -> D.Decoder x ReprConfig
 reprDecoder base =
@@ -1375,7 +1312,7 @@ reprDecoder base =
         |> D.apply (D.optionalField "validate" D.bool base.validate)
 
 
-{-| A decoder for the `gc` object, each key falling back to `base`.
+{-| Produces a decoder for the `gc` object, each key falling back to `base`.
 -}
 gcDecoder : GcConfig -> D.Decoder x GcConfig
 gcDecoder base =
@@ -1384,7 +1321,7 @@ gcDecoder base =
         |> D.apply (D.optionalField "report" D.bool base.report)
 
 
-{-| A decoder for the `list` object, each key falling back to `base`.
+{-| Produces a decoder for the `list` object, each key falling back to `base`.
 -}
 listDecoder : ListConfig -> D.Decoder x ListConfig
 listDecoder base =
@@ -1394,7 +1331,7 @@ listDecoder base =
         |> D.apply (D.optionalField "report" D.bool base.report)
 
 
-{-| A decoder for the `cse` object, each key falling back to `base`.
+{-| Produces a decoder for the `cse` object, each key falling back to `base`.
 -}
 cseDecoder : CseConfig -> D.Decoder x CseConfig
 cseDecoder base =
@@ -1406,8 +1343,8 @@ cseDecoder base =
         |> D.apply (D.optionalField "hashMerge" D.bool base.hashMerge)
 
 
-{-| A decoder for the `inline` object, which has a key for every field of
-`InlineConfig`, each falling back to `base`.
+{-| Produces a decoder for the `inline` object, which has a key for every field
+of `InlineConfig`, each falling back to `base`.
 -}
 inlineDecoder : InlineConfig -> D.Decoder x InlineConfig
 inlineDecoder base =
@@ -1442,7 +1379,7 @@ inlineDecoder base =
         |> D.apply (D.optionalField "aliasForward" D.bool base.aliasForward)
 
 
-{-| A decoder for the `bytesFusion` object, falling back to `base`.
+{-| Produces a decoder for the `bytesFusion` object, falling back to `base`.
 -}
 bytesFusionDecoder : BytesFusionConfig -> D.Decoder x BytesFusionConfig
 bytesFusionDecoder base =
@@ -1451,8 +1388,8 @@ bytesFusionDecoder base =
         |> D.apply (D.optionalField "decode" D.bool base.decode)
 
 
-{-| A decoder for the `cafMemo` object, each key falling back to `base`. The
-hoisting settings are in a nested `hoist` object.
+{-| Produces a decoder for the `cafMemo` object, each key falling back to
+`base`. The hoisting settings are in a nested `hoist` object.
 -}
 cafMemoDecoder : CafMemoConfig -> D.Decoder x CafMemoConfig
 cafMemoDecoder base =
@@ -1464,7 +1401,7 @@ cafMemoDecoder base =
         |> D.apply (D.optionalField "hoist" (cafHoistDecoder base.hoist) base.hoist)
 
 
-{-| A decoder for the `cafMemo.hoist` object, each key falling back to
+{-| Produces a decoder for the `cafMemo.hoist` object, each key falling back to
 `base`.
 -}
 cafHoistDecoder : CafHoistConfig -> D.Decoder x CafHoistConfig
@@ -1476,8 +1413,8 @@ cafHoistDecoder base =
         |> D.apply (D.optionalField "maxHoists" D.int base.maxHoists)
 
 
-{-| A decoder for the `logicalTypes` object, falling back to `base`. It does
-not check the range of `customMaxFields`; `clamp` does.
+{-| Produces a decoder for the `logicalTypes` object, falling back to `base`.
+It does not check the range of `customMaxFields`; `clamp` does.
 -}
 logicalTypesDecoder : LogicalTypesConfig -> D.Decoder x LogicalTypesConfig
 logicalTypesDecoder base =
@@ -1485,7 +1422,7 @@ logicalTypesDecoder base =
         |> D.apply (D.optionalField "customMaxFields" D.int base.customMaxFields)
 
 
-{-| A decoder for the `borrow` object, each key falling back to `base`.
+{-| Produces a decoder for the `borrow` object, each key falling back to `base`.
 `reify` is a string, read as `borrowReifyFromString` reads it, and one it does
 not recognize, or a missing one, gives `base`'s.
 -}
@@ -1521,8 +1458,8 @@ borrowReifyFromString s =
             Nothing
 
 
-{-| A decoder for the `mono` object, which has the keys `engine`, `diffDump`,
-`validate`, `stagingReport`, `lss` and `limits`.
+{-| Produces a decoder for the `mono` object, which has the keys `engine`,
+`diffDump`, `validate`, `stagingReport`, `lss` and `limits`.
 
 A missing `engine`, or one that is not recognized, gives `base`'s engine.
 
@@ -1547,7 +1484,7 @@ monoDecoder base =
         |> D.apply (D.optionalField "limits" (specLimitsDecoder base.limits) base.limits)
 
 
-{-| A decoder for the `mono.limits` object, each key falling back to
+{-| Produces a decoder for the `mono.limits` object, each key falling back to
 `base`.
 -}
 specLimitsDecoder : SpecLimits -> D.Decoder x SpecLimits
@@ -1557,8 +1494,8 @@ specLimitsDecoder base =
         |> D.apply (D.optionalField "specBreadth" D.int base.specBreadth)
 
 
-{-| A decoder for the `mono.lss` object, each key falling back to `base`.
-The `stamp` settings are read from this same object, by
+{-| Produces a decoder for the `mono.lss` object, each key falling back to
+`base`. The `stamp` settings are read from this same object, by
 `lssInstanceQualDecoder`.
 -}
 lssDecoder : LssConfig -> D.Decoder x LssConfig
@@ -1573,9 +1510,10 @@ lssDecoder base =
         |> D.apply (lssInstanceQualDecoder base.stamp)
 
 
-{-| A decoder for the instance-qualification settings, read from the `mono.lss`
-object itself rather than from a nested one: `instanceQualMaxInstances` gives
-`maxInstances` and `census` gives `census`, each falling back to `base`.
+{-| Produces a decoder for the instance-qualification settings, read from the
+`mono.lss` object itself rather than from a nested one:
+`instanceQualMaxInstances` gives `maxInstances` and `census` gives `census`,
+each falling back to `base`.
 -}
 lssInstanceQualDecoder : LssStampConfig -> D.Decoder x LssStampConfig
 lssInstanceQualDecoder base =
@@ -1780,22 +1718,22 @@ parseInlineName entry =
             Nothing
 
 
-{-| Returns the cache key for `cfg`: a version token, then tokens for its
-artifact-affecting settings and for the three read-only censuses, joined
-by `|`. The version token is raised when the compiler's output changes with the
-settings unchanged (`v2`: the order-free solver,
-plans/incremental-front-end-05-skip-global-phase.md M-1).
+{-| Returns the cache key for `cfg`: a version token, then tokens for settings
+of `cfg`, joined by `|`. The version token must be raised when the compiler's
+output changes with the settings unchanged.
 
-The key depends on nothing else, so a file that spells out `default` gets the
-same key as no file at all. No token comes from any `report` setting,
-`cafMemo.census`, `constThunksReport`, `hashedCensus`, `mono.diffDump`, `mono.validate`,
-`mono.limits`, `gc`, any `borrow` setting, any `native` setting, or any `test`
-setting but the two shuffles.
+The key depends on nothing else, so a file that spells out the defaults of the
+build's mode gets the same key as no file at all. No token comes from any
+`report` setting, `cafMemo.census`, `constThunksReport`, `hashedCensus`,
+`mono.diffDump`, `mono.validate`, `mono.limits`, `repr.validate`, `gc`, any
+`borrow` setting, any `native` setting, `monoKeysParts`, the dump files and the
+two caches of `names`, or any `test` setting but the two shuffles.
 
-Many switches have a token only when on, and many limits only when they
-differ from `default`. Among the engines, `EngineSolver` and `EngineDiff` have
-a token and `EngineSubst` has none. The LSS tokens appear whatever the engine,
-though `EngineSolver` is the only engine that reads `LssConfig`.
+Many switches have a token only when on, some only when off, and many limits
+only when they differ from `default`. Among the engines, `EngineSolver` and
+`EngineDiff` have a token and `EngineSubst` has none. The LSS tokens appear
+whatever the engine, though `EngineSolver` is the only engine that reads
+`LssConfig`.
 
 -}
 hash : EcoConfig -> String
@@ -2018,8 +1956,8 @@ hash cfg =
                       else
                         []
 
-                    -- The three census tokens change no generated code; they keep
-                    -- a census build in cache entries of its own.
+                    -- These three censuses change no generated code; their tokens
+                    -- keep a census build in cache entries of its own.
                     , if lss.qCensus /= defaultLss.qCensus then
                         [ "lssQC="
                             ++ (if lss.qCensus then

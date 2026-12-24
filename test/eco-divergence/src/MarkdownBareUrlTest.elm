@@ -1,8 +1,12 @@
 module MarkdownBareUrlTest exposing (main)
 
-{-| A bare URL (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, step 11): marked's GFM mode autolinks a bare URL; eco enables no permissive autolinks on either backend (M4), so only `<...>` autolinks are links.
-The DIVERGENCE line is the text `marked` gives inside the package's widget (test/scripts/marked-reference.js),
-in the same form as the CHECK line.
+{-| A bare URL stays plain text natively and on the JVM, where eco's renderers leave out the
+extension that links bare addresses; a URL is made a link by writing it as `<...>`. `marked` links a
+bare URL in its GitHub-flavoured mode.
+
+The DIVERGENCE line is what `marked`, the package's JavaScript renderer, gives for the same text, in
+the form of the CHECK line. test/scripts/marked-reference.js prints it without the outer `<div>`.
+
 -}
 
 -- DIVERGENCE: marked gives <div><p>see <a href="http://example.com">http://example.com</a> now</p>\n</div>
@@ -16,6 +20,9 @@ import Stream
 import System
 
 
+{-| GitHub-flavoured Markdown without tables. A plain newline in a paragraph is not made a
+line break.
+-}
 options : Markdown.Options
 options =
     { githubFlavored = Just { tables = False, breaks = False }

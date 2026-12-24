@@ -1,10 +1,18 @@
 module StringEqFormsTest exposing (main)
 
-{-| `==` and `/=` on two Strings (plans/native-vs-js-gaps-2.md M4: `eco.string.eq`, not the polymorphic
-equality) across the forms eco keeps a String in: literals, built Strings, short slices (copies) and long
-ones (views), UTF-16 Strings, ropes, Strings decoded from Bytes, and the empty String made several ways;
-equal and unequal pairs of each, of equal and of different lengths, and inside a lambda and a sort.
-Recorded from Elm on node.
+{-| eco keeps a String in one of several forms, and `==` on two Strings has an operation of its own
+instead of the polymorphic equality. Two equal Strings in different forms must still be equal. This
+program compares literals, Strings built from a list, short slices (copies) and long ones (which
+share their source), UTF-16 Strings, ropes (a rope is a String kept as a tree of its pieces),
+Strings decoded from `Bytes`, and the empty String made in several ways.
+
+`eq` and `ne` are `==` and `/=` on equal `pairs`, and `unequal` and `notequal` the same on
+`unequalPairs`, some of which differ in length. `uses` has the comparisons inside the callbacks of
+`List.filter` and `List.sortWith`. The expected output is what Elm gives on node.
+
+In the native runtime the String named `rope` is flat, though it was meant to be a rope. The ropes
+there are the Strings it is compared with that come from `String.repeat 4000` and
+`String.repeat 3999`.
 
 -}
 
@@ -18,29 +26,39 @@ import Bytes.Decode
 import Bytes.Encode
 
 
+{-| Returns `s` encoded as UTF-8 and decoded again, or `"?"` if the decoding fails.
+-}
 decoded : String -> String
 decoded s =
     Bytes.Decode.decode (Bytes.Decode.string (Bytes.Encode.getStringWidth s)) (Bytes.Encode.encode (Bytes.Encode.string s))
         |> Maybe.withDefault "?"
 
 
+{-| An ASCII String of 16,000 units, flat in the native runtime.
+-}
 long : String
 long =
     String.repeat 2000 "abcdefgh"
 
 
+{-| A UTF-16 String of 16,000 units, flat in the native runtime.
+-}
 longWide : String
 longWide =
     String.repeat 2000 "abcdéfgh"
 
 
-{-| A rope: both halves are at least 16 Ki units.
+{-| `long` twice. The native runtime keeps it flat: its `++` makes a rope when one side has at least
+16,384 units or the result has more than 131,072. On the JVM, where 1,025 units are enough, it is a
+rope.
 -}
 rope : String
 rope =
     long ++ long
 
 
+{-| Pairs of equal Strings, made in different ways.
+-}
 pairs : List ( String, String )
 pairs =
     [ ( "hello", String.fromList [ 'h', 'e', 'l', 'l', 'o' ] )
@@ -58,6 +76,8 @@ pairs =
     ]
 
 
+{-| Pairs of different Strings. Some differ only in the last character, and some only in length.
+-}
 unequalPairs : List ( String, String )
 unequalPairs =
     [ ( "hello", "hellp" )

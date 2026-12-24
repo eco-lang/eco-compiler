@@ -6,16 +6,19 @@ module JsArray exposing
     , appendN, indexedMap, initializeFromList
     )
 
-{-| This library provides an immutable version of native javascript arrays.
+{-| elm/core's `Array` is a tree of small flat arrays, and elm/core does not expose the module for
+those. This module offers them to eco/system: immutable arrays that hold their elements in one
+block.
 
-NOTE: All manipulations causes a copy of the entire array, this can be slow.
-For general purpose use, try the `Array` module instead.
+Reading an element is a single step. A function that returns a changed array copies the elements, so
+adding to a large array one element at a time is slow. For general use, take `Array` instead.
 
-It is elm/core's internal `Elm.JsArray` module, which elm/core does not expose, over the same kernel,
-`Elm.Kernel.JsArray`, plus `unsafeInsert` and `removeIndex` for SeqDict's and Kv's trie nodes. Those
-two are eco's additions to that kernel: `Elm_Kernel_JsArray_unsafeInsert` and `removeIndex` in
-elm-kernel's `JsArrayExports.cpp`, and the kernel override `compiler/kernel-overrides/JsArrayEdit.js`
-for JavaScript (plans/retire-jsarray2.md).
+Indexes start at 0. The functions that take the index of one element require it to be in range, and
+what happens when it is not depends on the kernel: it can be a wrong result or the end of the
+program.
+
+The kernel is elm/core's, `Elm.Kernel.JsArray`. elm/core's own JavaScript has no `unsafeInsert` or
+`removeIndex`; `compiler/kernel-overrides/JsArrayEdit.js` adds them.
 
 
 # Arrays
@@ -25,7 +28,7 @@ for JavaScript (plans/retire-jsarray2.md).
 
 # Creation
 
-@docs empty, singleton, initialize, listInitialize
+@docs empty, singleton, initialize
 
 
 # Basics
@@ -35,47 +38,53 @@ for JavaScript (plans/retire-jsarray2.md).
 
 # Transformation
 
-@docs foldl, foldr, map, slice, merge
+@docs foldl, foldr, map, slice
+
+
+# Working on a part of a sequence
+
+These take a count or an offset, for a caller that keeps a long sequence in several arrays.
+
+@docs appendN, indexedMap, initializeFromList
 
 -}
 
 import Elm.Kernel.JsArray
 
 
-{-| Representation of a javascript array.
+{-| An immutable sequence of elements in one block, made with `empty`, `singleton`, `initialize` or
+`initializeFromList`.
 -}
 type JsArray a
     = JsArray a
 
 
-{-| Return an empty array.
+{-| An array with no elements.
 -}
 empty : JsArray a
 empty =
     Elm.Kernel.JsArray.empty
 
 
-{-| Return an array containing a single value.
+{-| Returns an array with the given value as its only element.
 -}
 singleton : a -> JsArray a
 singleton =
     Elm.Kernel.JsArray.singleton
 
 
-{-| Return the length of the array.
+{-| Returns the number of elements.
 -}
 length : JsArray a -> Int
 length =
     Elm.Kernel.JsArray.length
 
 
-{-| Initialize an array. `initalize n offset fn` creates an array of length `n`
-with the element at index `i` initialized to the result of `(f (i + offset))`.
+{-| Creates an array from a length, an offset and a function: `initialize n offset f` has `n`
+elements, and the one at index `i` is `f (offset + i)`. `n` must not be negative.
 
-The offset parameter is there so one can avoid creating a closure for this use
-case. This is an optimization that has proved useful in the `Array` module.
-
-    initialize 3 5 identity == [ 5, 6, 7 ]
+`initialize 3 5 identity` holds 5, 6 and 7. With the offset, a caller that fills one part of a
+larger sequence can pass `f` as it is, without wrapping it in a function that shifts the index.
 
 -}
 initialize : Int -> Int -> (Int -> a) -> JsArray a
@@ -83,15 +92,11 @@ initialize =
     Elm.Kernel.JsArray.initialize
 
 
-{-| Initialize an array from a list. `initializeFromList n ls` creates an array of,
-at most, `n` elements from the list. The return value is a tuple containing the
-created array as well as a list without the first `n` elements.
+{-| Creates an array of the first `n` elements of a list, or of all of them if there are fewer, and
+returns it with the rest of the list. `n` must not be negative.
 
-This function was created specifically for the `Array` module, which never wants
-to create `JsArray`s above a certain size. That being said, because every
-manipulation of `JsArray` results in a copy, users should always try to keep
-these as small as possible. The `n` parameter should always be set to a
-reasonably small value.
+Room for `n` elements can be set aside before the list is read, so `n` should not be much larger
+than the list is long.
 
 -}
 initializeFromList : Int -> List a -> ( JsArray a, List a )
@@ -99,96 +104,76 @@ initializeFromList =
     Elm.Kernel.JsArray.initializeFromList
 
 
-{-| Returns the element at the given index.
-
-WARNING: This function does not perform bounds checking.
-Make sure you know the index is within bounds when using this function.
-
+{-| Returns the element at an index, which must be in range.
 -}
 unsafeGet : Int -> JsArray a -> a
 unsafeGet =
     Elm.Kernel.JsArray.unsafeGet
 
 
-{-| Sets the element at the given index.
-
-WARNING: This function does not perform bounds checking.
-Make sure you know the index is within bounds when using this function.
-
+{-| Returns a copy of the array with the element at an index replaced. The index must be in range.
 -}
 unsafeSet : Int -> a -> JsArray a -> JsArray a
 unsafeSet =
     Elm.Kernel.JsArray.unsafeSet
 
 
-{-| Inserts element at given index.
-
-WARNING: This function does not perform bounds checking.
-Make sure you know the index is within bounds when using this function.
-
+{-| Returns a copy of the array with an element inserted at an index, moving the elements from there
+on up by one. The index must be from 0 to the length of the array, where the length adds at the end.
 -}
 unsafeInsert : Int -> a -> JsArray a -> JsArray a
 unsafeInsert =
     Elm.Kernel.JsArray.unsafeInsert
 
 
-{-| Returns an array without the element stored at index n. If index is out of range, a copy
-of the same array is returned.
+{-| Returns a copy of the array without the element at an index, which must be in range.
 -}
 removeIndex : Int -> JsArray a -> JsArray a
 removeIndex =
     Elm.Kernel.JsArray.removeIndex
 
 
-{-| Push an element onto the array.
+{-| Returns a copy of the array with an element added at the end.
 -}
 push : a -> JsArray a -> JsArray a
 push =
     Elm.Kernel.JsArray.push
 
 
-{-| Reduce the array from the left.
+{-| Reduces the array to one value, taking the elements from first to last.
 -}
 foldl : (a -> b -> b) -> b -> JsArray a -> b
 foldl =
     Elm.Kernel.JsArray.foldl
 
 
-{-| Reduce the array from the right.
+{-| Reduces the array to one value, taking the elements from last to first.
 -}
 foldr : (a -> b -> b) -> b -> JsArray a -> b
 foldr =
     Elm.Kernel.JsArray.foldr
 
 
-{-| Apply a function on every element in an array.
+{-| Returns the array of the results of applying a function to each element.
 -}
 map : (a -> b) -> JsArray a -> JsArray b
 map =
     Elm.Kernel.JsArray.map
 
 
-{-| Apply a function on every element and its index in an array.
-An offset allows to modify the index passed to the function.
-
-    indexedMap (,) 5 (repeat 3 3) == Array [ ( 5, 3 ), ( 6, 3 ), ( 7, 3 ) ]
-
+{-| Returns the array of the results of applying a function to each element and its index plus an
+offset: `indexedMap f offset array` has `f (offset + i) x` where `array` has `x` at index `i`.
 -}
 indexedMap : (Int -> a -> b) -> Int -> JsArray a -> JsArray b
 indexedMap =
     Elm.Kernel.JsArray.indexedMap
 
 
-{-| Get a sub section of an array: `(slice start end array)`.
-The `start` is a zero-based index where we will start our slice.
-The `end` is a zero-based index that indicates the end of the slice.
-The slice extracts up to, but no including, the `end`.
+{-| Returns the elements from index `start` up to, but not including, index `end`.
 
-Both `start` and `end` can be negative, indicating an offset from the end
-of the array. Popping the last element of the array is therefore:
-`slice 0 -1 arr`.
-
-In the case of an impossible slice, the empty array is returned.
+A negative `start` or `end` counts from the end of the array, so `slice 0 -1 array` leaves out the
+last element. Either may be out of range: the slice is cut to the array, and is empty if nothing is
+left.
 
 -}
 slice : Int -> Int -> JsArray a -> JsArray a
@@ -196,10 +181,11 @@ slice =
     Elm.Kernel.JsArray.slice
 
 
-{-| Appends `n` elements from array `b` onto array `a`: `(appendN n a b)`.
+{-| Appends elements from the start of `b` to `a` until there are `n` in all or `b` runs out, for
+`appendN n a b`.
 
-The `n` parameter is required by the `Array` module, which never wants to
-create `JsArray`s above a certain size, even when appending.
+`n` is the length to fill up to, not the number of elements to add. If `a` already has `n` elements
+or more, the result has just the elements of `a`. `n` must not be negative.
 
 -}
 appendN : Int -> JsArray a -> JsArray a -> JsArray a

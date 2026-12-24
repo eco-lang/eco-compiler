@@ -1,20 +1,19 @@
 module KernelCallOverAppliedTest exposing (main)
 
-{-| Kernel functions whose result is a function, applied to more arguments than the kernel
-takes.
+{-| Kernel functions whose result is a function, applied to more arguments than the kernel takes.
 
 `Debug.log label value` returns `value`. When `value` is a function, the call can be applied
 further: `Debug.log "fn" String.reverse "abc"` is `String.reverse "abc"`. The same holds for
 a fold whose accumulator is a function, and for `Debug.todo` at a function type.
 
+A kernel takes the number of arguments its alias declares: `log : String -> a -> a` takes 2.
+Counting the arrows of the type at the use instead gives more when `a` is a function, and the
+kernel would then be called with every argument. That fails in several ways: the extra arguments
+are ignored and the function itself is the result, the program aborts on a boxed `Int`, or the
+compiler crashes on two signatures for one kernel.
 
-## eco
-
-A kernel's arity is the one its alias declares (`log : String -> a -> a` takes 2). Eco counted
-the parameters of the kernel's type at the use instead, which grows when a result type variable
-is a function, and called the kernel with every argument: the C++ ignored the extra ones or code
-generation dropped them, so these returned the function, aborted on a boxed `Int`, or crashed
-the compiler with a kernel signature mismatch (plans/kernel-call-declared-arity.md, MONO_037).
+The `Debug.todo` calls are compiled but never run, since each `pick` function is called with
+`False`. The `BOXES` line also expects native code to box no `Int`, `Float` or `Char`.
 
 -}
 
@@ -41,6 +40,8 @@ import Array
 import Html exposing (text)
 
 
+{-| Returns `n + 1`. The branch not taken applies `Debug.todo` to one argument too many.
+-}
 pick : Bool -> Int -> Int
 pick b n =
     if b then
@@ -50,6 +51,8 @@ pick b n =
         n + 1
 
 
+{-| Returns `n + 2`. The branch not taken applies `Debug.todo` to two arguments too many.
+-}
 pickOver : Bool -> Int -> Int
 pickOver b n =
     if b then
@@ -59,16 +62,23 @@ pickOver b n =
         n + 2
 
 
+{-| `Debug.todo` under a name of its own, at a type whose result is a function on `Int`.
+-}
 todoInt : String -> Int -> Int
 todoInt =
     Debug.todo
 
 
+{-| `Debug.todo` under a name of its own, at a type whose result is a function on `String`.
+-}
 todoString : String -> String -> String
 todoString =
     Debug.todo
 
 
+{-| Returns `n + 3`. The branch not taken gives `todoInt` and `todoString` each one
+argument more than `Debug.todo` takes.
+-}
 pickValues : Bool -> Int -> Int
 pickValues b n =
     if b then
@@ -78,11 +88,15 @@ pickValues b n =
         n + 3
 
 
+{-| Functions stored in an array, which `Array.get` and `Array.foldl` give back.
+-}
 functions : Array.Array (Int -> Int)
 functions =
     Array.fromList [ negate, (+) 10 ]
 
 
+{-| Returns `s` reversed. The function that `Debug.log` returns is bound by a `let` first.
+-}
 viaLet : String -> String
 viaLet s =
     let

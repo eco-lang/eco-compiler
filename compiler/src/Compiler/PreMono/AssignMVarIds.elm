@@ -3,11 +3,11 @@ module Compiler.PreMono.AssignMVarIds exposing
     , freshMVarId, mintLamId, mintArrowId
     )
 
-{-| Monomorphization needs each type variable of the whole program to have one
-identity, unique across the program, where the type checker gave it only a name
-that means something inside one annotation. This module gives every type
-variable, lambda and arrow of a merged typed graph such an identity, turning a
-`TOpt.GlobalGraph Name` into a `TOpt.GlobalGraph MVarId`.
+{-| Monomorphization works on the whole program at once, but in a typed graph a
+type variable is a name, and one name can stand for different variables in
+different definitions. This module gives the type variables, lambdas and arrows
+of a merged typed graph ids that mean the same throughout the program, turning
+a `TOpt.GlobalGraph Name` into a `TOpt.GlobalGraph MVarId`.
 
 Three supplies of ids are drawn from as the graph is walked. An _MVarId_ names a
 type variable. A source-lambda id is stamped onto every `Function` and
@@ -25,14 +25,14 @@ of these as a prefix, carries that constraint (`Compiler.Core.Name`).
 
 Names are resolved within a _scope_, in which one name means one MVarId. Each
 global's annotation and each global's node starts a new scope, and so does each
-local definition and each value of a `Cycle`; a scope's names are dropped when
-it ends, while the supplies carry on. A name that the global's scheme roots
+`TOpt.Def` and each value of a `Cycle`; a scope's names are dropped when it
+ends, while the supplies carry on. A name that the global's scheme roots
 (`SolverRoots.SchemeRootsForDef`) map to a solver root is resolved through that
-root instead: every name of one module whose variable the type checker put in
-one class gets one MVarId, in every scope of that module, and its super-type is
-the one recorded on the root. A root index is numbered from zero in each
-module's solve, so roots are keyed by the pair of home module and index; an
-unscoped index would join unrelated variables of different modules.
+root instead. Names mapped to one root of one module get one MVarId, whatever
+scope they are met in, and its super-type is the one the scheme roots give with
+the root. A root index is numbered from zero in each module's solve, so roots
+are keyed by the pair of home module and index; the index alone would join
+unrelated variables of different modules.
 
 Arrows are resolved the same way when `assignIds` is asked to use solver roots:
 every arrow stamped with one `SolverRoot` of one module gets one `ArrowId`.
@@ -40,9 +40,10 @@ Otherwise, and for any arrow without a `SolverRoot` stamp, each occurrence gets
 a fresh `ArrowId`.
 
 The walk visits the annotations and then the nodes, each in key order, so the
-ids are the same every time a given graph is processed. The returned state
-holds the supplies where the walk left them; `freshMVarId`, `mintLamId` and
-`mintArrowId` draw further ids from it that collide with none assigned here.
+ids are the same every time a given graph is processed with the same flags. The
+returned state holds the supplies where the walk left them; `freshMVarId`,
+`mintLamId` and `mintArrowId` draw further ids from it that collide with none
+assigned here.
 
 @docs GlobalMVarState, assignIds
 @docs freshMVarId, mintLamId, mintArrowId
@@ -69,9 +70,9 @@ counts of an optional census.
 `superVars` is the super table, keyed by `Id.toComparable` of an MVarId.
 `nextLam` is the source-lambda id supply; ids are drawn from it in order from
 `TypeIds.firstSrcLambdaId`, so the number minted is the distance between the
-two. `rootEnv` and `arrowRootEnv` map a pair of home
-module and solver root index to the MVarId or `ArrowId` given to that root, and
-are empty in the state `assignIds` returns.
+two. `rootEnv` and `arrowRootEnv` map a pair of home module and solver root
+index to the MVarId or `ArrowId` given to that root, and are empty in the state
+`assignIds` returns.
 
 The census, kept only when `stampCensusOn` is set, classifies each type the walk
 starts on (not each subtree) by the number of new `ArrowId`s it drew from the
@@ -102,7 +103,9 @@ type alias GlobalMVarState =
 
 
 {-| The MVarIds given to the type variable names of one scope, as the module
-docstring defines a scope. A name is added when it is first met.
+docstring defines a scope. A name is added when it is first met. A name
+resolved through a solver root is not here but in `GlobalMVarState.rootEnv`,
+under its root.
 
 This is a name for a `Dict`, not a new type.
 
@@ -140,9 +143,8 @@ freshLamId ctx =
 
 
 {-| Returns the next source-lambda id and the state with the supply advanced,
-for code that holds a `GlobalMVarState` after
-assignment. Drawing every later lambda id from this supply keeps it clear of
-every id already given.
+for code that holds a `GlobalMVarState` after assignment. An id drawn from this
+supply differs from those already drawn from it.
 -}
 mintLamId : GlobalMVarState -> ( TypeIds.SrcLambdaId, GlobalMVarState )
 mintLamId st =
@@ -230,8 +232,10 @@ withFreshBinding outerCtx work =
 {-| Returns `graph` with an identity given to every type variable, lambda and
 arrow, as the module docstring describes, and the state the supplies ended in.
 
-The first flag makes arrows stamped with the same `SolverRoot` share an `ArrowId`; the
-second turns the census on. The output graph's scheme-roots table is empty, and so are `rootEnv` and `arrowRootEnv` in the returned state.
+The first flag makes arrows of one module stamped with the same `SolverRoot`
+share an `ArrowId`; the second turns the census on. The output graph's
+scheme-roots table is empty, and so are `rootEnv` and `arrowRootEnv` in the
+returned state.
 
 -}
 assignIds : Bool -> Bool -> TOpt.GlobalGraph Name -> ( TOpt.GlobalGraph TypeIds.MVarId, GlobalMVarState )
@@ -424,8 +428,9 @@ moduleKeyOf global =
             ModuleName.toComparableCanonical home
 
 
-{-| Returns the annotation with ids assigned in a new scope. Its declared
-variables are bound first, in name order, before the type is walked.
+{-| Returns the annotation with ids assigned to its type in a new scope. Its
+declared variables are given their ids first, in name order, before the type is
+walked, but are still listed by name in the result.
 -}
 rewriteAnnotation :
     Bool
@@ -497,7 +502,8 @@ rewriteNodes useSolverRoots allSchemeRoots nodes state =
         nodes
 
 
-{-| Returns `node` with ids assigned. `Link` and `Manager` nodes carry no types and are returned unchanged.
+{-| Returns `node` with ids assigned. `Link` and `Manager` nodes carry no types
+and are returned unchanged.
 -}
 rewriteNode : Ctx -> TOpt.Node Name -> ( TOpt.Node TypeIds.MVarId, Ctx )
 rewriteNode ctx node =
@@ -590,7 +596,7 @@ rewriteMeta ctx meta =
 
 
 {-| Returns `expr` with ids assigned throughout, each function getting a fresh
-source-lambda id. Types are walked before subexpressions, in source order.
+source-lambda id. An expression's own type is walked before its subexpressions.
 -}
 rewriteExpr : Ctx -> TOpt.Expr Name -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 rewriteExpr ctx expr =
@@ -1053,7 +1059,7 @@ rewriteDefs ctx defs =
         |> Tuple.mapFirst List.reverse
 
 
-{-| Returns the local definition with ids assigned in a new scope: its type
+{-| Returns the definition with ids assigned in a new scope: its type
 first, then any arguments, then its body. A `TailDef`'s `tvar` is kept.
 -}
 rewriteDef : Ctx -> TOpt.Def Name -> ( TOpt.Def TypeIds.MVarId, Ctx )

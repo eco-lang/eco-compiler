@@ -5,25 +5,32 @@ module Compiler.Monomorphize.RepresentationMeets exposing
     , validate
     )
 
-{-| Representation meets (plans/constructor-representation-levels.md §5, unit V):
-every place where the monomorphized graph records two different `MonoType`s for
-one runtime value, such as an argument and the parameter it is passed to, or a
-variable's binding and a use of it. A kernel call is not a meet: a kernel's
-parameters are type variables by its boxed ABI, and what a kernel may do with a
-value is the concern of the kernel-visibility set (`Compiler.MonoOpt.KernelVisible`).
+{-| A pass that changes how the values of a type are represented has to know under
+which other types such a value is seen, or one place could build a value in a way
+that another does not expect. This module finds where one runtime value has two
+types.
 
-MONO_029 promises that two such views agree at every interior position: either
-both are concretely equal or both are erased. `ValidateLayout` checks only part
-of that. A representation pass that changes how a type is laid out per
-instantiation (an unboxed wrapper, a nullable `Maybe`) must know every view a
-value has, or a concrete view and an erased view of the same value would read
-it differently. This module finds the views, groups them into components, and
-checks the result.
+The monomorphized graph records a type at each expression, and two types
+recorded for one value can differ: an argument's and its parameter's, or a
+variable's at its binding and at a use. Such a place is a _meet_. For example, one
+type can have a type variable where the other has a concrete type. Types that differ
+only in lambda sets, or in the ids of boxed type variables, are not a meet, since
+values are laid out alike under both.
 
-A `Meet` is two types for one value, and whether they meet at the top of the
-value (`root`) or inside it, under a constructor, list, tuple, record or
-function arrow. Call-boundary boxing (CGEN_001) repairs a root disagreement
-between an unboxed primitive and `!eco.value`; nothing repairs an interior one.
+A meet is at the _root_ when the two types are of the whole value, and
+_interior_ when they are of a part of it, under a constructor, list, tuple,
+record or function arrow. The difference matters where one type is raw (`Int`,
+`Float`, `Char`) and the other boxed. A whole value can be boxed or unboxed on
+its way from one place to the other, but not a part of an object that is already
+built.
+
+`collect` finds the meets of a graph, `components` groups the types that they
+connect, and `validate` checks the meets of a finished graph.
+
+Not every meet is found. Among those left out are the arguments of tail calls,
+the new values in a record update, the result of a tail-recursive function's
+body, and the arguments and result of a direct kernel call.
+`Compiler.MonoOpt.KernelVisible` finds the types that kernels build or read.
 
 @docs Meet, Via, collect, collectWithMoveOnly, translate, Components, components, componentOf
 @docs SlotKind, slotKindOf
@@ -42,10 +49,12 @@ import Hash
 import Set exposing (Set)
 
 
-{-| Two types recorded for one value, met at its top (`root`) or inside it.
-`spec` is the SpecId of the node it was found in and `site` names the kind of
-place; both are only printed (`validate`), so they are kept apart rather than
-formatted into one string for every meet.
+{-| Two different types recorded for one value, or for one part of a value.
+
+`root` is `True` for the whole value and `False` for a part of it. `spec` is the
+SpecId of the node the meet was found in, and `site` names the kind of place, for
+messages.
+
 -}
 type alias Meet =
     { a : Mono.MonoType
@@ -57,31 +66,30 @@ type alias Meet =
     }
 
 
-{-| What the second view of a meet is (plans/constructor-representation-followups.md
-F4). `ViaKernelAlias home name` marks a meet between a use of a global and the
-global's node when that node is a pure forward of the kernel `home.name`
-(`MonoDefine (MonoVarKernel …)`): the shared specialization AliasForward keeps
-for a kernel whose ABI is not fixed, whose types are the kernel's, with type
-variables where the kernel's are. Every other meet is `ViaOther`. A meet's `b`
-is the node's view (`splitAt site useType nodeType`), at every interior position
-too.
+{-| Where the second type of a meet, `b`, comes from.
+
+`ViaKernelAlias home name` marks a meet between a use of a global, on the side of
+`a`, and the global's own node, on the side of `b`, when that node is a definition
+whose whole body is a reference to the kernel `home.name`.
+
+`ViaOther` marks any other meet.
+
 -}
 type Via
     = ViaKernelAlias String String
     | ViaOther
 
 
-{-| Whether the meet `m` only moves its value through a type variable: its
-second view is a type variable (`m.b`, the node's side) of a pure-forward alias
-of a kernel that `Compiler.IR.Kernel.Visibility.kernelUse` lists and that is not
-a `Debug` kernel. Such a kernel never looks inside a value of a type variable
-(the review that built the table defines it so); a single value crosses into it
-boxed (REP_ABI_001) and a container carries the slot kinds the kernel reads, as
-`List Float` and `Array Int` already do. So the meet constrains no
-representation: `EraseWrappers`, `NullableMaybe` and `validate` skip it. A
-`Debug` kernel at a type variable prints untyped, and an unlisted kernel may
-look inside, so neither is move-only; kernel visibility does not see through an
-alias's type variable, so for those this rule is the only protection.
+{-| Tells whether the meet `m` only moves a value through a kernel, so that it
+does not limit how the value is represented.
+
+That is so when the meet is between a use of a kernel alias (`ViaKernelAlias`)
+and the alias's node, and the node has a type variable there. The kernel must
+also be listed in `Compiler.IR.Kernel.Visibility.kernelUse`, which says what a
+kernel does with custom values. A kernel that is not listed is taken to look inside
+the values it is given, and the `Debug` kernels are left out although they are
+listed.
+
 -}
 movesOnly : Meet -> Bool
 movesOnly m =
@@ -93,8 +101,8 @@ movesOnly m =
             False
 
 
-{-| How a value of a type is held in a heap slot: unboxed as an Int, a Float or
-a Char, or boxed.
+{-| How a value is held in a slot of a heap object: raw, as an `Int` (`KInt`), a
+`Float` (`KFloat`) or a `Char` (`KChar`), or boxed (`KBoxed`).
 -}
 type SlotKind
     = KInt
@@ -103,8 +111,8 @@ type SlotKind
     | KBoxed
 
 
-{-| The slot kind of a type (REP_HEAP_001: only Int, Float and Char are
-unboxed).
+{-| Returns the slot kind of a type. Only `Int`, `Float` and `Char` are raw; a
+type variable is boxed, whatever its constraint.
 -}
 slotKindOf : Mono.MonoType -> SlotKind
 slotKindOf t =
@@ -126,27 +134,30 @@ slotKindOf t =
 -- ====== COLLECTION ======
 
 
+{-| The types of the local variables in scope, by name.
+-}
 type alias Env =
     Dict String Mono.MonoType
 
 
-{-| Every meet of two different types in `graph`, each split into its parts, except the meets
-that only move a value through a kernel alias's type variable (`movesOnly`): no representation
-choice is constrained by one (plans/constructor-representation-followups.md F4), so they are not
-collected.
+{-| Returns the meets of `graph` that the module docstring describes, each with the
+meets of its parts, except those that only move a value (`movesOnly`).
 -}
 collect : Mono.MonoGraph -> List Meet
 collect graph =
     collectWith False graph
 
 
-{-| `collect` with the move-only meets kept, for the census that counts them.
+{-| Returns what `collect` does, together with the meets that only move a value.
 -}
 collectWithMoveOnly : Mono.MonoGraph -> List Meet
 collectWithMoveOnly graph =
     collectWith True graph
 
 
+{-| Returns the meets of a graph, with those that `movesOnly` holds for when
+`keepMoveOnly` is `True`.
+-}
 collectWith : Bool -> Mono.MonoGraph -> List Meet
 collectWith keepMoveOnly (Mono.MonoGraph g) =
     let
@@ -203,6 +214,10 @@ collectWith keepMoveOnly (Mono.MonoGraph g) =
         |> Tuple.first
 
 
+{-| Adds to `acc` the meets of one node. `nodeTypeOf` gives the type of the node of
+a SpecId and the origin of a meet with it. A `MonoDefine`'s expression is also
+compared with the node's type; the other nodes' expressions are not.
+-}
 nodeMeets : (Int -> Maybe ( Mono.MonoType, Via )) -> Mono.MonoNode -> List Meet -> List Meet
 nodeMeets nodeTypeOf node acc =
     case node of
@@ -222,16 +237,14 @@ nodeMeets nodeTypeOf node acc =
             acc
 
 
-{-| The meets of a graph whose every type was rewritten by `f`, from the meets
-of the graph before: each meet's two types rewritten and split again, so that a
-pair `f` makes layout-equal drops out and a part the rewritten types newly
-differ in is recorded. A pass that rewrites types (`EraseWrappers`) uses it
-instead of collecting again. It is not the same list as a fresh `collect`: an
-expression the pass removes (an erased constructor call) leaves its meets
-behind, rewritten. `Compiler.Pipeline.Steps.representation` checks, under
-validation, that the difference never changes a decision taken from the meets.
-A meet the rewrite makes move-only (an erased wrapper of a type variable on the
-node side) is dropped, as `collect` drops one.
+{-| Returns `meets` with both types of each rewritten by `f` and compared again:
+a pair that `f` makes alike is dropped, and parts that newly differ are added. A
+meet that only moves a value (`movesOnly`) after the rewrite is dropped too.
+
+It serves a pass that rewrites the types of a graph, in place of collecting
+again. The two can differ, since the meets of an expression that the pass
+removed stay here.
+
 -}
 translate : (Mono.MonoType -> Mono.MonoType) -> List Meet -> List Meet
 translate f meets =
@@ -256,18 +269,24 @@ translate f meets =
         meets
 
 
-{-| Records the meet of `a` and `b`, and of their corresponding parts, when
-they differ.
+{-| Does what `splitAt` does, with an empty site.
 -}
 split : Mono.MonoType -> Mono.MonoType -> Bool -> List Meet -> List Meet
 split a b root acc =
     splitAt "" a b root acc
 
 
+{-| Adds to `acc` the meet of `a` and `b`, and those of their corresponding parts,
+unless the two lay a value out alike (`Mono.eqKeyLayout`).
+
+Parts are compared where both types are lists, tuples, records, the same custom
+type, or functions with as many parameters in their first stage. A part's meet
+has `root` `False`. A meet made here has -1 as its `spec` and `ViaOther` as its
+`via`, for the caller to replace.
+
+-}
 splitAt : String -> Mono.MonoType -> Mono.MonoType -> Bool -> List Meet -> List Meet
 splitAt site a b root acc =
-    -- Two views that differ only in lambda sets or in the ids of erased type variables lay a value out
-    -- alike; they are not a meet.
     if Mono.eqKeyLayout a b then
         acc
 
@@ -322,8 +341,8 @@ splitAt site a b root acc =
                 { a = a, b = b, root = root, spec = -1, site = site, via = ViaOther } :: acc
 
 
-{-| The type left after applying a function of type `t` to `n` arguments, when
-`n` ends exactly at a stage boundary.
+{-| Returns the type left after applying a function of type `t` to `n` arguments,
+or `Nothing` when `n` does not end at a stage boundary or is more than `t` takes.
 -}
 applied : Int -> Mono.MonoType -> Maybe Mono.MonoType
 applied n t =
@@ -347,6 +366,10 @@ applied n t =
                 Nothing
 
 
+{-| Adds to `acc` the meets in `expr` and the expressions inside it. `env` holds the
+types of the local variables in scope; a use of a variable that is not in it adds
+no meet. The definition of a local tail-recursive function does not add its name.
+-}
 exprMeets : (Int -> Maybe ( Mono.MonoType, Via )) -> Env -> Mono.MonoExpr -> List Meet -> List Meet
 exprMeets nodeTypeOf env expr acc =
     let
@@ -379,8 +402,7 @@ exprMeets nodeTypeOf env expr acc =
                     acc
 
         Mono.MonoCall _ (Mono.MonoVarKernel _ _ _ _ _) _ _ _ ->
-            -- A kernel's parameters are type variables by its boxed ABI (KernelAbi); what a kernel
-            -- may do with a value is the kernel-visibility set's concern (KernelVisible), not a meet.
+            -- Left out on purpose: see the module docstring.
             children acc
 
         Mono.MonoCall _ func args t _ ->
@@ -514,6 +536,9 @@ exprMeets nodeTypeOf env expr acc =
             children acc
 
 
+{-| Adds to `acc` the meet between the type a destructuring path gives the variable
+it starts from and that variable's type in `env`.
+-}
 pathRootMeet : Env -> Mono.MonoPath -> List Meet -> List Meet
 pathRootMeet env path acc =
     case path of
@@ -535,6 +560,8 @@ pathRootMeet env path acc =
             pathRootMeet env inner acc
 
 
+{-| Does what `pathRootMeet` does, for a path in a decision tree.
+-}
 dtRootMeet : Env -> Mono.MonoDtPath -> List Meet -> List Meet
 dtRootMeet env path acc =
     case path of
@@ -553,6 +580,8 @@ dtRootMeet env path acc =
             dtRootMeet env inner acc
 
 
+{-| Adds to `acc` the meets of `dtRootMeet` for each path tested in a decision tree.
+-}
 deciderRootMeets : Env -> Mono.Decider a -> List Meet -> List Meet
 deciderRootMeets env decider acc =
     case decider of
@@ -569,6 +598,9 @@ deciderRootMeets env decider acc =
                 |> deciderRootMeets env fallback
 
 
+{-| Adds to `acc` the types of the branches held in the leaves of a decision tree. A
+leaf that jumps to a branch adds nothing.
+-}
 inlineLeafTypes : Mono.Decider Mono.MonoChoice -> List Mono.MonoType -> List Mono.MonoType
 inlineLeafTypes decider acc =
     case decider of
@@ -589,10 +621,13 @@ inlineLeafTypes decider acc =
 -- ====== COMPONENTS ======
 
 
-{-| The types of a graph grouped by the meets between them: two types are in
-one component when some value is viewed as both, directly or through other
-views. Each distinct type (under the layout key) gets a dense `Int` id; `rep`
-maps an id to its component's id, `members` a component's id to its types.
+{-| Types grouped by the meets between them. Two types are in one component when
+a meet joins them, directly or through other types.
+
+A type in one of those meets has a number in `ids`, one for all types with the
+same layout key. `rep` gives the number that stands for a type's component, and
+`members` the types of the component with that number.
+
 -}
 type alias Components =
     { ids : Mono.LayoutMap Int
@@ -601,7 +636,7 @@ type alias Components =
     }
 
 
-{-| The components of the meets `keep` selects.
+{-| Returns the components formed by those of `meets` that `keep` selects.
 -}
 components : (Meet -> Bool) -> List Meet -> Components
 components keep meets =
@@ -675,7 +710,7 @@ components keep meets =
     { ids = idOf, rep = rep, members = members }
 
 
-{-| The types in `t`'s component, `t` among them; just `t` when no meet
+{-| Returns the types in `t`'s component, or `t` alone when no selected meet
 involves it.
 -}
 componentOf : Components -> Mono.MonoType -> List Mono.MonoType
@@ -692,11 +727,13 @@ componentOf comps t =
 -- ====== VALIDATION ======
 
 
-{-| Checks a graph after the representation passes: every interior meet joins
-two types of the same slot kind (MONO_029), and no meet joins a nullable type
-(`Mono.ReprInfo.nullable`) to any other type (MONO_033). A meet that only moves
-its value through a kernel alias's type variable is not collected (`collect`).
-Returns one message per violation, at most 50.
+{-| Checks the meets of a graph against two rules, and returns a message for each
+meet that breaks one, at most 50.
+
+The two types of an interior meet must have the same slot kind. A nullable type,
+one listed in the `nullable` table of `Mono.ReprInfo`, must not meet another type,
+at the root or inside. Only the meets of `collect` are checked.
+
 -}
 validate : Mono.MonoGraph -> List String
 validate ((Mono.MonoGraph g) as graph) =

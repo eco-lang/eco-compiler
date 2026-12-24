@@ -1,36 +1,28 @@
 module LssGapCtorRebuild exposing (main)
 
-{-| Function values stored in custom type constructors survive being rebuilt,
-wrapped by a polymorphic function, or passed through an identity function.
+{-| Function values stored in custom type constructors survive being rebuilt, wrapped by a
+polymorphic function, or passed through an identity function.
 
-`PS x` has a constructor `Cerr2 Int (Int -> x)` carrying a function. The four
-values summed in `main` are:
+`PS x` has a constructor `Cerr2 Int (Int -> x)` carrying a function. The four values summed in
+`main` are:
 
-  - `rebuilt`: `mapPS` matches `Cerr2 r t` and returns `Cerr2 r t` unchanged,
-    so `runPS` gives 10 + (1 + 2) = 13
+  - `rebuilt`: `mapPS` matches `Cerr2 r t` and returns `Cerr2 r t` unchanged, so `runPS` gives
+    10 + (1 + 2) = 13
   - `direct`: `runPS` applied to a `Cerr2` built in place, 4 + 1 * 2 = 6
-  - `wrapped`: the polymorphic `wrapAny` puts the function `bump` in a `Box`,
-    and `unBox` applies it to 5, giving 6
+  - `wrapped`: the polymorphic `wrapAny` puts the function `bump` in a `Box`, and `unBox` applies
+    it to 5, giving 6
   - `viaId`: a `Cerr2` passed through the polymorphic `idf`, 3 + (1 + 4) = 8
 
 The total printed is 33.
 
 ## eco
 
-A lambda-set specialization (LSS) probe for where LTop is manufactured
-(plans/lss-ctor-arrow-identity.md). In the self-compile the largest LTop class
-came from the storeless classification path, and most of its constructor share
-belonged to `Cerr` / `Eerr` of compiler/src/Compiler/Lexer/Primitives.elm, whose
-payload is a deferred error builder; some construction sites took the
-store-aware path and others did not. Each value in `main` is one candidate
-shape: `rebuilt` is the destructure-and-rebuild of the parser's `map`, where the
-payload is a pattern-bound local whose use-site type may be a variable rather
-than an arrow; `wrapped` passes the function through a bare type variable;
-`direct` is the control and should be covered; `viaId` crosses an item boundary
-through a polymorphic identity.
+The program is a small case for lambda-set specialization, which tracks the functions that can
+reach each call. Here they pass through constructor fields and type variables.
 
-Read with `ECO_REPORT_LSS=1 ECO_REPORT_LSS_ARROW=1`, grep `^pos|`; the
-decisive rows are `Cerr2|/r/a0` and `Box|/a0`.
+Building with `ECO_REPORT_LSS=1 ECO_REPORT_LSS_ARROW=1` prints, in the lines that start with
+`pos|`, what the compiler knows about the function types in the types of compiled definitions. The
+test does not check them.
 
 -}
 
@@ -39,11 +31,15 @@ decisive rows are `Cerr2|/r/a0` and `Box|/a0`.
 import Html exposing (text)
 
 
+{-| A result that is an Int, or an Int with a function that is still to be applied.
+-}
 type PS x
     = Ok2 Int
     | Cerr2 Int (Int -> x)
 
 
+{-| A container for one value of any type.
+-}
 type Box a
     = Box a
 
@@ -61,6 +57,8 @@ mapPS f ps =
             Cerr2 r t
 
 
+{-| Returns the Int of an `Ok2`, or the Int of a `Cerr2` plus its function's result for 1.
+-}
 runPS : PS Int -> Int
 runPS ps =
     case ps of
@@ -78,16 +76,22 @@ wrapAny v =
     Box v
 
 
+{-| Applies the function in a `Box` to 5.
+-}
 unBox : Box (Int -> Int) -> Int
 unBox (Box g) =
     g 5
 
 
+{-| Returns its argument.
+-}
 idf : a -> a
 idf v =
     v
 
 
+{-| Adds 1.
+-}
 bump : Int -> Int
 bump n =
     n + 1

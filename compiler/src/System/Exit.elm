@@ -3,18 +3,13 @@ module System.Exit exposing
     , exitWith, exitSuccess, exitFailure
     )
 
-{-| Ends the compiler's own process with an exit code, the number a process
-hands back when it ends to say whether it succeeded.
+{-| Lets a task end the compiler's own process with an exit code, the number a
+process hands back when it ends to say whether it succeeded. By convention 0
+means success and any other number means failure.
 
-By convention 0 means success and any other number means failure. `ExitCode`
-names the two cases, and the names follow Haskell's `System.Exit`.
-
-`exitWith` ends the process at once through eco/system's
-`System.exitWithCodeTask`. Output whose write has completed is not lost, and the
-compiler awaits every write before it moves on. The tasks here are typed to
-succeed with any value, which they can only honour by never succeeding: if
-`System.exitWithCodeTask` ever completes instead of ending the process (it does
-when the program is embedded in a host), `exitWith` crashes the program.
+The process ends at once, without waiting for work still in progress, as
+`System.exitWithCode` of eco/system describes. The tasks here therefore never
+succeed, and their type lets them stand where a task of any result is expected.
 
 
 # Exit Codes
@@ -33,11 +28,12 @@ import System.Crash exposing (crash)
 import Task exposing (Task)
 
 
-{-| How a process ended, or is to end, as its exit code.
+{-| The outcome a process reports when it ends.
 
-`ExitSuccess` is code 0. `ExitFailure` carries the code. Nothing stops a value
-of `ExitFailure 0`, and `exitWith` asks for the process to end with code 0 for
-it, which reports success.
+`ExitSuccess` stands for exit code 0.
+
+`ExitFailure` carries the exit code. Nothing stops the code from being 0, and
+`exitWith` then reports success.
 
 -}
 type ExitCode
@@ -45,10 +41,10 @@ type ExitCode
     | ExitFailure Int
 
 
-{-| Ends the process with `exitCode`, through `System.exitWithCodeTask`.
+{-| Creates a task that ends the process with `exitCode`.
 
-The task never succeeds: if `System.exitWithCodeTask` completes instead of
-ending the process, this crashes the program.
+If `System.exitWithCodeTask` completes instead of ending the process, as it does
+when a native program is embedded in a host application, the program crashes.
 
 -}
 exitWith : ExitCode -> Task Never a
@@ -67,14 +63,14 @@ exitWith exitCode =
         |> Task.map (\_ -> crash "exitWith: process should have exited")
 
 
-{-| Ends the process with exit code 1, which reports failure.
+{-| A task that ends the process with exit code 1, which reports failure.
 -}
 exitFailure : Task Never a
 exitFailure =
     exitWith (ExitFailure 1)
 
 
-{-| Ends the process with exit code 0, which reports success.
+{-| A task that ends the process with exit code 0, which reports success.
 -}
 exitSuccess : Task Never a
 exitSuccess =

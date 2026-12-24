@@ -1,10 +1,14 @@
 module MarkdownAttributesTest exposing (main)
 
-{-| The caller's attributes go on the markdown node's outer `div` as given
-(plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, M1), as the package's JavaScript kernel puts
-them on its widget's `div`: a class, an id, a style and a plain attribute are written; an event handler
-is kept as a fact but never written; `Html.map` around the node changes nothing printed; the node nests
-inside other Html. The `div`'s opening tag equals that of `Html.div` with the same attributes.
+{-| `Markdown.toHtml` gives its node a `div`, and the attributes the caller passes belong on that
+`div`. Natively and on the JVM the node is built by a kernel of eco's own, which could lose or
+misplace them.
+
+The checks are serialised nodes. A class, an id, a plain attribute and a style are written on the
+`div`; the event handler in the list is not written; and the opening tag equals that of `Html.div`
+with the same attributes. `Html.map` around the node leaves the attributes as they are. An empty
+text without attributes gives a bare `div`, and a node inside other Html is written in its place.
+
 -}
 
 -- SKIP-JS: markdown renders through marked inside a virtual-dom widget on the JS target, and Html.Dom serialises a widget as an empty div
@@ -25,21 +29,30 @@ import Stream
 import System
 
 
+{-| The messages of the nodes. None is ever sent.
+-}
 type Msg
     = Clicked
     | Wrapped Msg
 
 
+{-| The attributes under test, one of them an event handler.
+-}
 facts : List (Html.Attribute Msg)
 facts =
     [ class "md", id "doc", attribute "data-x" "1", style "color" "red", onClick Clicked ]
 
 
+{-| Returns the serialised node with each newline written as `\n`, and a bar to show where it
+ends.
+-}
 show : Html msg -> String
 show html =
     String.replace "\n" "\\n" (Dom.htmlToString html) ++ "|"
 
 
+{-| Returns the serialised node up to its first `>`.
+-}
 openingTag : Html msg -> String
 openingTag html =
     Dom.htmlToString html
@@ -48,6 +61,8 @@ openingTag html =
         |> Maybe.withDefault ""
 
 
+{-| The lines of output, one for each check.
+-}
 lines : List String
 lines =
     [ "facts: " ++ show (Markdown.toHtml facts "# Hi")

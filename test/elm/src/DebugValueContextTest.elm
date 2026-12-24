@@ -6,11 +6,10 @@ record field, in a list, and chosen by an `if`.
 
 ## eco
 
-The pre-mono rewrite of `Debug` values (plans/constructor-representation-followups.md
-F3) gives each a lambda whose parameter type monomorphization fixes from the
-context. These are the positions where the context fixes it later than at the
-use (a binding, a record, a list, a branch); monomorphization still resolves the
-parameter to `Box`, so each prints with its constructor.
+`Compiler.PreMono.TypedDebugValues` rewrites each of these values into a lambda,
+whose parameter type monomorphization fixes from the context. Here the context
+fixes it later than at the use. Monomorphization must still resolve the
+parameter to `Box`, so that each value prints with its constructor.
 
 -}
 
@@ -22,6 +21,8 @@ parameter to `Box`, so each prints with its constructor.
 import Html exposing (text)
 
 
+{-| A type whose constructor must appear in the output.
+-}
 type Box
     = Box Int
 

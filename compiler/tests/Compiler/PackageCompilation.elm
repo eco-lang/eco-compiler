@@ -46,11 +46,15 @@ solver's scheme roots.
 
 A compiled module's typed graph can then be carried on through
 monomorphization and MLIR generation with the build's own steps
-(`Compiler.Pipeline.Steps`) under the default configuration. Only the inputs
-differ from a build: it starts from a top-level value the caller names rather
-than from a `main`, and takes its type information from
+(`Compiler.Pipeline.Steps`) under `Compiler.Config.default`, the configuration of
+an optimized build. The inputs differ from a build's: it starts from a top-level
+value the caller names rather than from a `main`, and takes the types of values
+and constructors from outside the given modules from
 `Compiler.Elm.Interface.Basic.testIfaces` rather than from the interfaces the
-module was compiled against.
+modules were compiled against. The checks a build makes after monomorphization
+are not all run, and the MLIR text is built by the test helper
+`Compiler.GenerateMlir.BackendModule`, whose operations come in another order than
+the compiler's.
 
 
 # Results
@@ -575,12 +579,13 @@ optimizeTyped r =
 -- ============================================================================
 
 
-{-| Monomorphizes the typed graphs of `results` together the way a default
+{-| Monomorphizes the typed graphs of `results` together the way an optimized
 build does (`Compiler.Pipeline.Steps` under `Pipeline.productionConfig`:
 assignment, the pre-monomorphization passes, the solver engine with lambda-set
-specialization, and the build's validators), starting from the top-level value
-named `entry`, or gives a `MonomorphizeError` with its message (also when there
-is no such value). `results` are the modules compiled in dependency order, as
+specialization, the checks on its graph, and the choice of representations for
+custom types), starting from the top-level value named `entry`, or gives a
+`MonomorphizeError` with its message (also when there is no such value).
+`results` are the modules compiled in dependency order, as
 `compileModulesInOrder` returns them; when several define `entry`, the one
 whose module name sorts first is used. A recursive value is never found as an
 entry.
@@ -666,13 +671,14 @@ entryHome entry nodes =
         nodes
 
 
-{-| Returns the MLIR text the MLIR back end generates for `monoGraph` in
-development mode, without source maps.
+{-| Returns the MLIR text that `Compiler.GenerateMlir.BackendModule` builds for
+`monoGraph`.
 
-Before the back end, the graph goes through the build's post-monomorphization
-steps under `Pipeline.productionConfig` (`Compiler.Pipeline.Steps`: the
-inliner, the post-inline prune and global optimization), as
-`TestLogic.TestPipeline.runToGlobalOpt` does.
+First the graph goes through the build's post-monomorphization steps under
+`Pipeline.productionConfig` (`Compiler.Pipeline.Steps`: the inliner, the folding
+of `case` on known constructors, the post-inline prune and global optimization),
+as in `TestLogic.TestPipeline.runToGlobalOpt` but without the checks that function
+makes between and after them.
 
 -}
 generateMLIR : Mono.MonoGraph -> String

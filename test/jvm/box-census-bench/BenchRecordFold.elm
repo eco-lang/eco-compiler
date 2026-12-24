@@ -1,33 +1,44 @@
 module BenchRecordFold exposing (main)
 
-{-| RA-shapes micro-benchmark 1: records of two Ints and two Floats. Each round maps a list of
-1,000,000 such records to a new list (one record built and four fields read per element) and
-folds it into an accumulator record of the same type. The records escape into list cells and
-through the fold's closure, so the JVM's escape analysis cannot remove them.
+{-| A small benchmark for `jvm-box-census-programs.sh`, which counts the boxed numbers a program
+allocates on the JVM. Its records have two `Int` and two `Float` fields. Each round maps a list of
+1,000,000 of them to a new list, building one record and reading four fields per element, and folds
+that list into an accumulator record of the same type. The records escape into list cells and
+through the fold's closure, which is meant to keep the JVM's escape analysis from removing them.
 -}
 
 import Html exposing (text)
 
 
+{-| The record under test, with number fields of two types.
+-}
 type alias Particle =
     { x : Int, y : Int, vx : Float, vy : Float }
 
 
+{-| The number of records in the list.
+-}
 size : Int
 size =
     1000000
 
 
+{-| The number of turns `loop` takes.
+-}
 rounds : Int
 rounds =
     60
 
 
+{-| The list that the first round maps.
+-}
 initial : List Particle
 initial =
     List.map (\i -> { x = i, y = i * 2, vx = toFloat i * 0.5, vy = 1.0 / toFloat i }) (List.range 1 size)
 
 
+{-| Returns the next state of one record in round `r`, computed from all four fields.
+-}
 step : Int -> Particle -> Particle
 step r p =
     { x = modBy 1000003 (p.x + r)
@@ -37,6 +48,9 @@ step r p =
     }
 
 
+{-| Adds one record to the accumulator, field by field: the `Int` fields modulo a prime, and the
+`Float` fields scaled down.
+-}
 combine : Particle -> Particle -> Particle
 combine p acc =
     { x = modBy 1000000007 (acc.x + p.x)
@@ -46,6 +60,8 @@ combine p acc =
     }
 
 
+{-| Runs the rounds from `r` on, each mapping the list and folding the result into `acc`.
+-}
 loop : Int -> List Particle -> Particle -> Particle
 loop r ps acc =
     if r >= rounds then

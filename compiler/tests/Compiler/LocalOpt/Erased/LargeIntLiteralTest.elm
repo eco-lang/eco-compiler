@@ -1,26 +1,23 @@
 module Compiler.LocalOpt.Erased.LargeIntLiteralTest exposing (suite)
 
-{-| Tests of what the erased path (JavaScript output) makes of an integer
-literal whose value at type `Float` is not `toFloat` of its `Int`, here 2^63
-(plans/eco-0.3.0-elm-exp-issue-fixes.md F3). Its `Int` is its digits modulo 2^64
-(decision D1), so -2^63; its value at `Float` is 2^63.
+{-| An integer literal has type `number`, and one of 2^63 or more has a value at `Float` that its
+`Int` cannot give back: the `Int` is the digits modulo 2^64, so that of 2^63 is -2^63. These tests
+check which of the two values the erased path (JavaScript output) emits. A wrong choice would
+compile without complaint and give a wrong number.
 
-Each definition is run through the front end as the erased path runs it:
-canonicalization, `Compiler.Compile.typeCheck` (which also says which such
-literals are used at `Int`), then `Compiler.LocalOpt.Erased.Module.optimize`.
-The test reads the optimized node of one top-level definition.
+The fixture is one module of small definitions, each holding one literal. It is canonicalized,
+type checked with `Compiler.Compile.typeCheck`, which also finds the large literals used at `Int`,
+and lowered with `Compiler.LocalOpt.Erased.Module.optimize`. The tests read the lowered body of
+one definition each:
 
-What the tests establish:
-
-  - Annotated `Float`: an `Opt.Float` of 2^63. Before the fix, an `Opt.Int` of
-    -2^63.
-  - A literal at `Float` inside an expression (`f * 2`): the same.
-  - Annotated `Int`: an `Opt.Int` of -2^63, the wrap of D1, unchanged.
-  - Unannotated, so of type `number`: an `Opt.Float` of 2^63. JavaScript has one
-    value for every use of the definition, and it keeps the literal's exact value.
-  - A literal of 2^64 + 4096, whose `Int` wraps to the small 4096: an `Opt.Float`
-    of 2^64 + 4096 (the literal's text, not its `Int`, says it is large).
-  - A literal below 2^53 stays an `Opt.Int` whatever its type: its `Int` tells all.
+  - 2^63 annotated `Float`: an `Opt.Float` of 2^63.
+  - 2^63 as an operand of `*` on a `Float`: the operand is an `Opt.Float` of 2^63.
+  - 2^63 annotated `Int`: an `Opt.Int` of -2^63.
+  - 2^63 with no annotation, so of type `number`: an `Opt.Float` of 2^63. The one JavaScript value
+    serves every use of the definition.
+  - 2^64 + 4096 annotated `Float`: an `Opt.Float` of that value, although its `Int` is the small
+    number 4096.
+  - 42 annotated `Float`: an `Opt.Int` of 42.
 
 -}
 
@@ -37,6 +34,8 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The fixture module.
+-}
 source : String
 source =
     """module Test exposing (..)
@@ -72,7 +71,7 @@ wrapsSmall =
 """
 
 
-{-| The optimized expression of the top-level definition `name`.
+{-| Returns the lowered body of the fixture's top-level definition `name`.
 -}
 optimizedBody : String -> Result String Opt.Expr
 optimizedBody name =
@@ -99,8 +98,8 @@ optimizedBody name =
                                     findNode name nodes
 
 
-{-| Parses the fixture, giving it the default imports of a
-`Compiler.AST.SourceBuilder` module, as the mock interfaces expect.
+{-| Parses a module, giving it the imports of a `Compiler.AST.SourceBuilder` module in place of its
+own.
 -}
 parse : String -> Result String Src.Module
 parse text =
@@ -116,6 +115,8 @@ parse text =
             Err "fixture does not parse"
 
 
+{-| Returns the expression of the `TrackedDefine` node named `name`, or an `Err` when there is none.
+-}
 findNode : String -> Data.Map.Dict String Opt.Global Opt.Node -> Result String Opt.Expr
 findNode name nodes =
     case
@@ -141,6 +142,9 @@ findNode name nodes =
             Err ("no node for " ++ name)
 
 
+{-| Passes when `accept` holds of the lowered body of the definition `name`. `description` says in
+a failure what the body should have been.
+-}
 expectBody : String -> (Opt.Expr -> Bool) -> String -> () -> Expect.Expectation
 expectBody name accept description _ =
     case optimizedBody name of
@@ -155,6 +159,8 @@ expectBody name accept description _ =
                 Expect.fail ("`" ++ name ++ "` should be " ++ description ++ ", but is:\n" ++ Debug.toString expr)
 
 
+{-| Tells whether an expression is an `Opt.Float` of exactly `value`.
+-}
 isFloat : Float -> Opt.Expr -> Bool
 isFloat value expr =
     case expr of
@@ -165,6 +171,8 @@ isFloat value expr =
             False
 
 
+{-| Tells whether an expression is an `Opt.Int` of `value`.
+-}
 isInt : Int -> Opt.Expr -> Bool
 isInt value expr =
     case expr of
@@ -175,8 +183,8 @@ isInt value expr =
             False
 
 
-{-| The body of `inExpression`, a function of `f`: its multiplication's second
-argument.
+{-| Tells whether an expression is a function whose body is a call with two arguments, the second
+an `Opt.Float` of `value`.
 -}
 hasFloatArgument : Float -> Opt.Expr -> Bool
 hasFloatArgument value expr =
@@ -188,6 +196,8 @@ hasFloatArgument value expr =
             False
 
 
+{-| The six tests the module docstring lists.
+-}
 suite : Test
 suite =
     Test.describe "erased path: integer literals at Float"

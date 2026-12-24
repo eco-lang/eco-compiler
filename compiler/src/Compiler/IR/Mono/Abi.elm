@@ -3,17 +3,22 @@ module Compiler.IR.Mono.Abi exposing
     , monoTypeToAbi, isEcoValueType, slotKind
     )
 
-{-| The ABI type of a monomorphic value: the MLIR type it has at a boundary
-between pieces of code, that is, as a function parameter or result, a closure
-capture, or an operand of a partial application.
+{-| Passes before the MLIR back end need to know which values will be raw machine
+numbers and which will be boxed, and this module tells them without an import of
+the back end.
 
-Int, Float, Char and a number type variable (`MVar _ CNumber`, which is `i64`)
-are unboxed there, and everything else, Bool included, is `!eco.value`.
+The _ABI type_ of a value is the MLIR type it normally has at a boundary between
+pieces of code, that is, as a function parameter or result, a closure capture,
+or an operand of a partial application. (A `$sret` or `$psplit` worker returns
+or takes some values in pieces instead.) Int, Float, Char and a number type variable
+(`MVar _ CNumber`, which is `i64`) are unboxed there, and everything else, Bool
+included, is `!eco.value`. `monoTypeToAbi` is that mapping.
 
-This module holds only that mapping and the four MLIR types it produces, so that
-passes before the MLIR back end can use it without depending on
-`Compiler.Generate`. `Compiler.GenerateMlir.Types` exposes the same functions,
-and describes the operand and heap rules that complete the picture.
+`slotKind` is the same division for the elements of a list, as a number.
+
+`Compiler.GenerateMlir.Types` gives the back end the same ABI mapping, and
+describes the rules for operands and heap objects. Its `slotKindOf` is not
+`slotKind`: it gives 0 for a number type variable, where `slotKind` gives 1.
 
 @docs ecoValue, ecoInt, ecoFloat, ecoChar
 @docs monoTypeToAbi, isEcoValueType, slotKind
@@ -61,7 +66,7 @@ ecoChar =
 -- ABI TYPE
 
 
-{-| Returns the ABI type of a value of the given type: its MLIR type as a
+{-| Returns the ABI type of a value of the given type: its usual MLIR type as a
 function parameter or result, a closure capture, or an operand of a partial
 application.
 

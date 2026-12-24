@@ -1,16 +1,18 @@
 module TestHtmlEventPrimitiveMsgTest exposing (main)
 
-{-| `Test.Html.Event` with Int and Float messages under `Html.map` and
-`Html.Attributes.map` (plans/eco-0.3.0-elm-explorations-05-test-kernels.md,
-step 5, Design 4): the kernel's tuple and record mappers pass the message in its
-own kind. A program that also has a custom-type message is
-`TestHtmlEventMixedMsgTest`.
+{-| `Test.Html.Event` with an Int message under `Html.map`, and with Int and Float messages under
+`Html.Attributes.map`. No message here has a custom type; `TestHtmlEventMixedMsgTest` has both
+sorts in one program.
 
-Until plans/eco-0.3.0-elm-exp-issue-fixes.md F5 the `Html.map` case aborted
-natively: `Test.Html.Internal.Inert.taggerFunction tagger` was eta-expanded into a
-lambda whose parameter had the kernel-made-up `a`'s boxed kind, so the Json
-kernel boxed the Int to apply it (REP_BOX_002). `taggerFunction` is now a coercion
-kernel (MONO_037's exception): the call is the tagger itself.
+Under `Html.Attributes.map` the HtmlAsJson kernel maps the message inside the handler's tuple or
+record, and must pass it on as the raw number it is.
+
+Under `Html.map` the mapping function comes from `Test.Html.Internal.Inert.taggerFunction`, whose
+type leaves the argument open. Natively and on the JVM the compiler makes that call the mapping
+function itself (`Compiler.IR.Kernel.Abi.coercionKernels`). A lambda wrapped around it would take
+a boxed argument, and the Json kernel would have to box the Int to apply it, which the native
+runtime refuses by aborting.
+
 -}
 
 -- CHECK: primitive message / Int message: ["pass"]
@@ -30,11 +32,16 @@ import Test.Html.Selector as Selector
 import TestRunnerHelp
 
 
+{-| Finds the one button in `html`, which the tests then click.
+-}
 single : Html msg -> Query.Single msg
 single html =
     Query.fromHtml (div [] [ html ]) |> Query.find [ Selector.tag "button" ]
 
 
+{-| One test of `Html.map` over `onClick`, then `Html.Attributes.map` over tuple and record
+handlers.
+-}
 suite : Test
 suite =
     describe "primitive message"

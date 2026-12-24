@@ -2,32 +2,44 @@ module Compiler.MonoOpt.TaggedUnions exposing
     ( TagChoice, CtorForm(..), choose, censusLabels, taggedForms, renderStats
     )
 
-{-| Tagged words for multi-constructor unions (plans/constructor-representation-followups.md
-F1): every word of a tagged type carries its constructor's declaration index in
-bits 43–52, so a one-field constructor whose field's words always have those
-bits clear can be the field's word itself, tagged (`Bare`), instead of a heap
-`Custom`.
+{-| Chooses which custom types become _tagged unions_, so that some of their
+constructors need no heap object.
 
-This module only decides; F1.0 runs it in report-only mode, for the
-constructor census (`censusLabels`), to measure how many allocations `Bare`
-constructors would save (gate F1-D).
+Each word of a tagged union carries, in bits 43 to 52, the declaration index of
+the constructor it was built with. A test for a constructor then reads the word
+and not the heap. A constructor with one field can go further: when the words of
+that field never use those bits, the value can be the field's own word with the
+index added. Such a constructor is called _bare_, and it is what the choice is
+for: a type gets tagged only when it has one.
 
-A type with two or more constructors is a candidate unless (MONO_035) it is
-kernel-owned, elm/core's `Maybe` (whose `Nothing` is always emitted as the
-`eco.constant Nothing` word, which carries no constructor index), or
-kernel-visible at that instantiation, it has more than 1,023
-constructors, it is nullable, it is the payload of a nullable type (whose tests
-and `Just x = x` read its words in their own encoding), or it meets another
-view other than a move-only one (`RepresentationMeets.movesOnly`). A
-constructor is `Nullary` (no fields: its null-cons word already carries its
-index), `Bare` (one field whose words always have bits 43–52 clear), or `Boxed`
-with the reason it cannot be bare. A field's words have those bits set when its
-type is Int, Float or Char (unboxed, `alloc-unboxed`), has a nullary
-constructor, is nullable or kernel-owned (`alloc-constant-type`), is a type
-variable (`alloc-var`), or is itself tagged (`alloc-nested`); a constructor with
-several fields is `alloc-fields`. A candidate with no `Bare` constructor is
-dropped, which can make another's field bare-eligible again, so the choice
-iterates to a fixpoint (the tagged set only shrinks).
+This module makes the choice and rewrites nothing. `taggedForms` gives it in the
+form code generation reads, and `censusLabels` in the form the constructor
+census (`Compiler.GenerateMlir.CtorCensus`) reports.
+
+
+# Which types
+
+A type with two or more constructors is tagged unless one of these reasons
+holds. The first that does is the one reported.
+
+  - `kernel-owned`: it is one of the types `Compiler.IR.Kernel.Visibility` lists
+    as owned by the kernel.
+  - `maybe`: it is `Maybe`.
+  - `kernel-visible`: kernel code can see into this instantiation of it.
+  - `too-many-ctors`: it has more constructors than the bits can number, which is
+    1,024.
+  - `nullable`: `Compiler.MonoOpt.NullableMaybe` chose it already.
+  - `nullable-payload`: it is the field of a nullable type.
+  - `meets`: one of the given meets pairs it with a type of another layout. A
+    _meet_ is a place where one value is seen at two types
+    (`Compiler.Monomorphize.RepresentationMeets`).
+  - `no-bare`: none of its constructors can be bare.
+
+Whether a constructor can be bare depends on which types are tagged, because the
+words of a tagged union use the bits. So the choice starts with every type that
+the other reasons allow, drops those without a bare constructor, and repeats
+with the smaller set until none is dropped. A dropped type is not tried again,
+even if a later drop would have let one of its constructors be bare.
 
 @docs TagChoice, CtorForm, choose, censusLabels, taggedForms, renderStats
 
@@ -42,7 +54,25 @@ import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Dict
 
 
-{-| How one constructor of a tagged type is represented.
+{-| How one constructor of a tagged union is represented.
+
+`Nullary` is a constructor without fields. Its value is a constant word that
+holds the index.
+
+`Bare` is a constructor with one field whose value is the field's word with the
+index added, with no object of its own.
+
+`Boxed` is a constructor stored in a heap object, with the index added to the
+word that points to it. It carries the reason it is not `Bare`:
+
+  - `alloc-fields`: it has several fields.
+  - `alloc-unboxed`: its field is an `Int`, `Float` or `Char`, stored raw.
+  - `alloc-var`: the type of its field is a type variable.
+  - `alloc-nested`: its field is a tagged union itself.
+  - `alloc-constant-type`: its field is of a custom type that has a constructor
+    without fields, is nullable, is kernel-owned, or is not in the table of
+    constructors.
+
 -}
 type CtorForm
     = Nullary
@@ -50,15 +80,21 @@ type CtorForm
     | Boxed String
 
 
-{-| The decision for every custom type with two or more constructors: its
-constructors' forms when it is tagged, or the reason it is not.
+{-| The decision for each type with two or more constructors: the forms of its
+constructors when it is tagged, or else the reason it is not, as the module
+docstring lists them.
 -}
 type alias TagChoice =
     Mono.LayoutMap (Result String (List ( String, CtorForm )))
 
 
-{-| Chooses the tagged types of a graph whose constructors are `ctorShapes`,
-after erasure and after the nullable choice (`nullable`).
+{-| Chooses the tagged unions among the types in `ctorShapes`, by the rules in
+the module docstring.
+
+The table must be the one left after erasure, and `nullable` the nullable types
+chosen from it. Any of the `meets` that pairs two types of different layout
+excludes both, so meets that do no harm have to be left out by the caller.
+
 -}
 choose :
     KernelVisible.KvSet
@@ -257,8 +293,9 @@ choose kv meets nullable ctorShapes =
         chosen
 
 
-{-| The census label of each constructor of every multi-constructor type, by
-type: `nullary`, `bare`, the `Boxed` reason, or `excluded-<reason>`.
+{-| Returns a label for each constructor of the types in a choice. For a tagged
+union it is `nullary`, `bare` or the reason `Boxed` carries. For any other type
+it is `excluded-` followed by the reason the type is not tagged.
 -}
 censusLabels : Mono.LayoutMap (List Mono.CtorShape) -> TagChoice -> Mono.LayoutMap (List ( String, String ))
 censusLabels ctorShapes choice =
@@ -295,8 +332,8 @@ censusLabels ctorShapes choice =
         choice
 
 
-{-| The tagged unions of a choice, each with the form of every constructor, as
-`Mono.ReprInfo.tagged` holds them for the code generator.
+{-| Returns the tagged unions of a choice with the forms of their constructors, as
+`Mono.ReprInfo` holds them for code generation. The reasons are dropped.
 -}
 taggedForms : TagChoice -> Mono.LayoutMap (List ( String, Mono.TagForm ))
 taggedForms choice =
@@ -330,8 +367,8 @@ taggedForms choice =
         choice
 
 
-{-| One line for the inline report: the tagged unions chosen, their `Bare`
-constructors, and the candidates excluded, by reason.
+{-| Returns a one-line summary of a choice: how many types are tagged, how many
+bare constructors they have, and how many types each reason excluded.
 -}
 renderStats : TagChoice -> String
 renderStats choice =

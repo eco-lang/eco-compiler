@@ -10,15 +10,15 @@ An eco/system program is a plain `Platform.Program System.Environment model msg`
 `Environment` holds streams, so a host cannot give it like ordinary flags.
 Instead the program's flags are built by a function of `System` that eco/system
 does not expose, which ignores what the host gives and builds the environment
-through a kernel call. On JavaScript that is the flags decoder
-`System.environmentDecoder`; on native code it is `System.environmentInit`, of
-type `() -> Environment`, which the runtime calls before `init` (PORT\_007).
-`isEnvironmentFlags` is the test, and `systemHome`, `environmentDecoderName`
-and `environmentInitName` name the functions to use.
+through a kernel call. For JavaScript output that is the flags decoder
+`System.environmentDecoder`; for native and JVM output it is
+`System.environmentInit`, of type `() -> Environment`, which the runtime calls
+before `init`. `isEnvironmentFlags` is the test, and `systemHome`,
+`environmentDecoderName` and `environmentInitName` name the functions to use.
 
 The test works on the canonical type before deep dealiasing, because it finds
 `System.Environment` by the alias's own name: once aliases are expanded the
-flags are only a record, indistinguishable from any other.
+flags are only a record, like any other with the same fields.
 
 @docs isEnvironmentFlags
 @docs systemHome, environmentDecoderName, environmentInitName
@@ -40,7 +40,7 @@ systemHome =
 
 
 {-| The name of the unexposed decoder in `System` that builds the
-`Environment` on JavaScript.
+`Environment` in JavaScript output.
 -}
 environmentDecoderName : Name
 environmentDecoderName =
@@ -48,7 +48,7 @@ environmentDecoderName =
 
 
 {-| The name of the unexposed function in `System` that builds the
-`Environment` on native code, `environmentInit : () -> Environment`.
+`Environment` in native and JVM output, `environmentInit : () -> Environment`.
 -}
 environmentInitName : Name
 environmentInitName =

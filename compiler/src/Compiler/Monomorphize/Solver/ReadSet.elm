@@ -5,36 +5,47 @@ module Compiler.Monomorphize.Solver.ReadSet exposing
     , rows
     )
 
-{-| What each spec's record says its translation read of the program beside its
-filing key (plans/incremental-front-end-05-skip-global-phase.md, S1;
-design\_docs/incremental-builds/stable-ids/m3-global-phase-reuse-design.md,
-section 1.2). A record can stand for a translation in a later build when its
-filing key and every fact it names are unchanged.
+{-| A specialization (_spec_) translated in one build need not be translated
+again in the next if nothing its translation read has changed. This module names
+what a translation reads of the program and gives each such thing a hash, so
+that the two builds can be compared.
 
-A _fact_ has a name and a value, a hash. The static facts are those of the
-definition, whatever the filing key:
+A translation starts from the spec's _filing key_, its global and the type it
+was created for. What it reads of the program beside that key is its _read set_,
+a list of _facts_. A fact has a name and a value. The value is a hash, written
+so that it does not depend on the ids handed out during the build.
+
+The _static facts_ follow from the spec's definition `g`, whatever the type in
+the key:
 
   - `body g`: its node, its annotation and those of the globals its body refers
-    to, with the class of every type variable (`BodyHash.hashDefinition`);
-  - `iface h`, for the definition and each global its body refers to: what is
-    read of its node without reading its body (`interfaceHash`);
-  - `sig h`, for the same: its lambda-set signature (`signatureHash`);
-  - `karity k`, for each kernel its body refers to: the arity that kernel's
-    aliases, anywhere in the program, declare.
+    to, with the super classes of the type variables met
+    (`BodyHash.hashDefinition`).
+  - `iface h`, for `g` itself and each global its body refers to: what may be
+    read of the node of `h` without reading its body (`interfaceHash`).
+  - `sig h`, for the same globals: the lambda-set signature of `h`
+    (`signatureHash`).
+  - `karity k`, for each kernel its body refers to: the arities that the aliases
+    of `k` in the program declare.
 
-The logged facts depend on the key too, so a translation notes each one as it
-reads it (`Engine.noteRead`):
+The _logged facts_ depend on the type in the key as well. A translation notes
+them as it reads them (`Engine.noteRead`), while the run keeps facts
+(`Engine.StaleLog`):
 
-  - `union T`: the declaration of a custom type, or that there is none;
-  - `target h`: a global that a lambda-set member named, called in place of a
-    local function: its annotation in the numbering of `body g`, its interface
-    and its signature;
-  - `karity k`: as above, of a kernel that a member named.
+  - `union T`: the declaration of the custom type `T`, or that there is none.
+  - `target h`: a global that was the one member of a called local function's
+    lambda set, and so a candidate for a direct call. Its value covers the
+    annotation, the interface and the signature of `h`.
+  - `karity k`: as above, for a kernel that was such a member and is called
+    directly.
 
-One more fact, `entry`, the entry module, is read by every translation and
-belongs to the whole program.
+`staticHash` and `loggedHash` each join one kind into a single hash. `Reader` is
+the program they read, and `Table` keeps what they have computed, since the
+specs of one definition share its static facts.
 
-`Engine.ReadGuard` checks that this list is complete.
+The list of facts can be checked. `guardFor` gives a guard for translating a
+spec again, under which a guarded read of the program (`Engine.ReadGuard`) stops
+the compiler when the read set does not cover it.
 
 
 # The check
@@ -77,7 +88,8 @@ import Kv
 -- ====== THE FACTS OF ONE SPEC ======
 
 
-{-| The program as `BodyHash.hashDefinition` looks it up.
+{-| Returns the lookups in the program of `s` that `BodyHash.hashDefinition`
+needs.
 -}
 programOf : S -> BodyHash.Program
 programOf s =
@@ -87,8 +99,9 @@ programOf s =
     }
 
 
-{-| The globals among the logged facts `reads` that a lambda-set member named,
-in the order of their names.
+{-| Returns the globals of the `target` facts among `reads`, in the order of
+`reads`. `byName` gives the global for a name, and a name it does not have is
+left out.
 -}
 targetsIn : Dict String TOpt.Global -> List String -> List TOpt.Global
 targetsIn byName reads =
@@ -103,8 +116,9 @@ targetsIn byName reads =
         reads
 
 
-{-| Every global that has a node or that a lambda-set member names, by name. A
-member can name a global with no node; that it has none is what is read of it.
+{-| Returns, by name, the globals that have a node and those that a lambda-set
+member stands for (`Engine.SourceGlobal`). A member can stand for a global with
+no node, and that it has none is then what is read of it.
 -}
 globalsByName : S -> Dict String TOpt.Global
 globalsByName s =
@@ -127,11 +141,13 @@ globalsByName s =
 
 
 {-| Returns, for a run `s` that has translated its specs, the guard for
-translating spec `specId` of `global` again: it allows the reads the record of
-that spec names and no other. An accessor's record names none.
+translating spec `specId` of `global` again. The guard covers the static facts
+of the definition and the logged facts `s` holds for the spec. For a record
+accessor it covers nothing.
 
-`s.nextMVarId` before the run is `firstFresh`. The globals are looked up once,
-when the first argument is given.
+`firstFresh` is the key of the first type variable id the run made itself, its
+`nextMVarId` at the start. The table of globals by name is built once, when the
+first two arguments are given.
 
 -}
 guardFor : Int -> S -> Int -> Mono.Global -> Engine.ReadGuard
@@ -199,10 +215,11 @@ guardFor firstFresh s =
 -- ====== VALUES ======
 
 
-{-| The hash of what a translation reads of a global's node without reading its
-body: what kind of node it is and, links followed, whether it is a constructor
-or has a body, its declared arity, and the kernel it is an alias of; or that
-there is no node. These are the uses of `Engine.ifaceNodeOf`.
+{-| Returns the hash of what a translation may read of a global's node without
+reading its body (`Engine.ifaceNodeOf`): the kind of the node, or that there is
+none; its declared arity (`LssInfer.declaredArityOf`); and the kernel it is an
+alias of, if it is one. For a link the kinds of the nodes it leads to are hashed
+too, up to eight links on. `Define` and `TrackedDefine` count as one kind.
 -}
 interfaceHash : S -> TOpt.Global -> ( Int, Int )
 interfaceHash s g =
@@ -267,10 +284,15 @@ interfaceHash s g =
         |> SH.finishW
 
 
-{-| The hash of a global's lambda-set signature, its members by their keys, or
-`( 0, 0 )` when it was not inferred. A global with no node counts as not
-inferred: its signature is the trivial one, but only the first translation that
-asks for it makes it so.
+{-| Returns the hash of a global's lambda-set signature, with members written by
+their stable keys (`MonoKeys.memberKey`), and the memo of those keys to carry on
+with.
+
+A signature that was not inferred gives `( 0, 0 )`, and a trivial one gives 1
+and its number of arrows. A global with no node counts as not inferred, whether
+or not `s` holds a signature for it: it gets one only once something asks for
+it, so that would depend on what the run has done.
+
 -}
 signatureHash : S -> TOpt.Global -> Engine.MonoKeys -> ( ( Int, Int ), Engine.MonoKeys )
 signatureHash s g mk0 =
@@ -316,8 +338,8 @@ signatureHash s g mk0 =
             ( ( 0, 0 ), mk0 )
 
 
-{-| The hash of the arities a kernel's aliases declare, in ascending order
-without repeats: none, one, or several when they disagree.
+{-| Returns the hash of the arities listed for the kernel `k` in `arities`, or
+of the empty list when it has no entry.
 -}
 kernelArityHash : String -> Dict String (List Int) -> ( Int, Int )
 kernelArityHash k arities =
@@ -329,7 +351,9 @@ kernelArityHash k arities =
     SH.finishW (List.foldl SH.intW (SH.wordW (List.length distinct) SH.initW) distinct)
 
 
-{-| The arities that the aliases of each kernel declare, by the kernel's name.
+{-| Returns the arities that the aliases of each kernel declare, by the kernel's
+name, in ascending order without repeats. A kernel has several when its aliases
+disagree, and no entry when it has no alias.
 -}
 kernelArities : S -> Dict String (List Int)
 kernelArities s =
@@ -341,7 +365,8 @@ kernelArities s =
         s.env.kernelAliasArities
 
 
-{-| The hash of every custom type's declaration, by the name of its fact.
+{-| Returns the hash of each custom type declaration in `env`, by the name of
+its fact (`Engine.unionFact`).
 -}
 unionHashes : TypeEnv.GlobalTypeEnv -> Dict String ( Int, Int )
 unionHashes env =
@@ -353,6 +378,10 @@ unionHashes env =
         env
 
 
+{-| Returns the hash of a custom type's declaration: its representation option,
+its type variables, its constructor count, and its constructors in order, each
+with its name, index and argument types.
+-}
 unionHash : Can.Union -> ( Int, Int )
 unionHash (Can.Union u) =
     let
@@ -376,6 +405,10 @@ unionHash (Can.Union u) =
         |> SH.finishW
 
 
+{-| Folds a type from a declaration into the hash. Type variables are written by
+name. A `Filled` alias is written by its body, and a `Holey` one by its body and
+its arguments; the alias's own name is left out.
+-}
 declTypeW : Can.Type String -> SH.Wide -> SH.Wide
 declTypeW t h =
     case t of
@@ -408,6 +441,9 @@ declTypeW t h =
                     declTypeW inner (SH.wordW 8 h)
 
 
+{-| Returns `name` in the module `home` as text, in the form
+`BodyHash.globalName` gives.
+-}
 typeName : ModuleName.Canonical -> String -> String
 typeName home name =
     BodyHash.globalName (TOpt.Global home name)
@@ -417,8 +453,12 @@ typeName home name =
 -- ====== FACTS AS THEY ARE NEEDED ======
 
 
-{-| A program to read facts of: the run's state, its globals and its unions by
-name, and the arities its kernel aliases declare.
+{-| A program to read facts of: the state of a run, with the parts of it that
+facts look up by name.
+
+`unions` holds the hash of each declaration by the name of its fact, and
+`arities` what `kernelArities` returns.
+
 -}
 type alias Reader =
     { s : S
@@ -428,8 +468,13 @@ type alias Reader =
     }
 
 
-{-| Returns the reader of a run whose signatures are all inferred, with an empty
-table.
+{-| Returns the reader of the run `s`, and a table to start with. The signatures
+of `s` should all have been inferred, since a `sig` fact does not infer one that
+is missing.
+
+The table starts with one fact, `entry`, the name of the entry module. It
+belongs to the whole program: neither `staticHash` nor `loggedHash` covers it.
+
 -}
 reader : S -> ( Reader, Table )
 reader s =
@@ -442,9 +487,13 @@ reader s =
     )
 
 
-{-| What has been computed so far: the values of the facts met, by name, the
-static facts of each definition with their joint hash, and the memos of the
-hashes.
+{-| What has been computed so far from one `Reader`, to be passed from each call
+to the next.
+
+`facts` holds values by the name of the fact. `defs` holds, by the name of a
+definition, the names of its static facts and their joint hash. `aliases` and
+`keys` are the memos that hashing definitions and lambda-set members fills.
+
 -}
 type alias Table =
     { facts : Dict String ( Int, Int )
@@ -454,6 +503,9 @@ type alias Table =
     }
 
 
+{-| Adds the facts `sig h` and `iface h` of the global `h`, unless the table has
+them.
+-}
 addGlobal : Reader -> TOpt.Global -> Table -> Table
 addGlobal r h t =
     let
@@ -473,17 +525,23 @@ addGlobal r h t =
                 }
 
 
+{-| Adds the fact `karity k` of the kernel named `k`.
+-}
 addKernel : Reader -> String -> Table -> Table
 addKernel r k t =
     { t | facts = Dict.insert ("karity " ++ k) (kernelArityHash k r.arities) t.facts }
 
 
+{-| Folds each of the facts `names` into the hash in order, its name and then
+its value. A fact that `facts` does not have counts as `( 0, 0 )`.
+-}
 combined : Dict String ( Int, Int ) -> List String -> SH.Wide -> SH.Wide
 combined facts names h =
     List.foldl (\n acc -> SH.pairW (Maybe.withDefault ( 0, 0 ) (Dict.get n facts)) (SH.stringW n acc)) h names
 
 
-{-| Adds the static facts of a definition and their joint hash.
+{-| Adds the static facts of a definition and their joint hash, unless the table
+has them.
 -}
 addDefinition : Reader -> TOpt.Global -> Table -> Table
 addDefinition r g t0 =
@@ -522,8 +580,15 @@ addDefinition r g t0 =
         { t2 | defs = Dict.insert name ( names, SH.finishW (combined t2.facts names SH.initW) ) t2.defs }
 
 
-{-| Adds the logged facts `reads` of a spec of `g`, and returns their names as the
-rows write them.
+{-| Adds the logged facts `reads` of a spec of `g`, and returns their names in
+the form the table uses. A `target` fact whose global `r` does not know is not
+added, but its name is returned.
+
+A `target` fact goes in under its own name followed by the word `in` and the
+name of `g`. The annotation in it is hashed in the numbering of ids that the
+fact `body g` starts, so its value can differ from one reading definition to
+another. A union with no declaration has the value `( 0, 0 )`.
+
 -}
 addLogged : Reader -> TOpt.Global -> List String -> Table -> ( List String, Table )
 addLogged r g reads t0 =
@@ -571,8 +636,9 @@ addLogged r g reads t0 =
         |> Tuple.mapFirst List.reverse
 
 
-{-| Returns the joint hash of a definition's static facts. An accessor has none:
-it reads only its key.
+{-| Returns the joint hash of the static facts of `global`'s definition, their
+names and values, and the table with them added. An accessor has none and gives
+`( 0, 0 )`.
 -}
 staticHash : Reader -> Mono.Global -> Table -> ( ( Int, Int ), Table )
 staticHash r global t =
@@ -594,7 +660,9 @@ staticHash r global t =
 
 
 {-| Returns the joint hash of the logged facts `reads` of a spec of `global`,
-names and values, or `( 0, 0 )` when there are none.
+their names and values, and the table `addLogged` gives. The hash is `( 0, 0 )`
+when `reads` is empty or `global` is an accessor. It depends on the order of
+`reads`.
 -}
 loggedHash : Reader -> Mono.Global -> List String -> Table -> ( ( Int, Int ), Table )
 loggedHash r global reads t =
@@ -612,17 +680,22 @@ loggedHash r global reads t =
 -- ====== THE DUMP ======
 
 
-{-| The read sets of a run that has translated its specs and inferred every
-signature, for test/scripts/check-read-set.py:
+{-| Returns the read sets of a run that has translated its specs and inferred
+its signatures, as lines of text whose fields are separated by tabs. The script
+`test/scripts/check-read-set.py` reads these lines, so their format is an
+interface.
 
-  - `fact <name> <hash>`, every fact some record names;
-  - `def <definition> <hash> <names>`, its static facts;
-  - `read <global> <filing key> <hash> <names>`, one per spec: the hash of its
-    whole read set and the names of its logged facts;
-  - `rec <global> <filing key> <record hash> <references>`, one per spec.
+  - `fact <name> <hash>`: one for each fact in the table at the end.
+  - `def <definition> <hash> <names>`: the joint hash of a definition's static
+    facts, and their names.
+  - `read <global> <filing key> <hash> <names>`: one for each record in
+    `s.monoKeys`, with a hash of the spec's static and logged facts and the names
+    of the logged ones.
+  - `rec <global> <filing key> <record hash> <references>`: one for each of the
+    same records, with the filing keys of the specs its node refers to.
 
-A `target` fact is hashed in the numbering of the definition that reads it, so
-its name ends with ` in <definition>`.
+The name of a `target` fact ends with the word `in` and the definition that read
+it, because its value can depend on that definition.
 
 -}
 rows : S -> List String
@@ -663,7 +736,7 @@ rows s =
                     ( ("read\t" ++ start ++ MonoKeys.showKey whole ++ "\t" ++ String.join "," names) :: rec :: acc, t1 )
 
                 _ ->
-                    -- An accessor reads only its key.
+                    -- An accessor has no facts.
                     ( ("read\t" ++ start ++ MonoKeys.showKey ( 0, 0 ) ++ "\t") :: rec :: acc, t0 )
 
         ( specRows, table ) =

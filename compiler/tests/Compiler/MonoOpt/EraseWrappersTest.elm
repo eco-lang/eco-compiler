@@ -1,29 +1,49 @@
 module Compiler.MonoOpt.EraseWrappersTest exposing (suite)
 
-{-| Tests for the type rewriting and the meets rule of
-`Compiler.MonoOpt.EraseWrappers` (plans/constructor-representation-levels.md
-E1a, E1b).
+{-| Tests for `Compiler.MonoOpt.EraseWrappers`, which represents a value of a type
+such as `type W = W String` as the value it wraps. An erasure that missed a use of
+the type, or that gave one value two representations, would build a value one way
+and read it another.
 
-The tests establish:
+A _wrapper_ is a custom type with one constructor of one field. An erasure is
+_unboxed_ when the field is held raw, as a `Float` is. A _meet_ is a place where one
+value is recorded with two types. It is at the _root_ when the types are of the
+whole value, and _interior_ when they are of a part of it, such as a list element.
 
-  - `eraseType` replaces an erasable wrapper by its field, inside a list, a
-    record, a function's parameters and result, and a wrapper of a wrapper,
-    and keeps a function type's stage shape;
-  - a type that mentions no erasable wrapper is returned as it is;
-  - on a monomorphized program (`type W = W String`, built and unwrapped),
-    `erase` erases `W` and `check` (MONO_031) finds nothing; a node added
-    afterwards whose type still mentions `W` is reported;
-  - `consistentWith` keeps an erasure no meet contradicts, drops an unboxed
-    erasure that meets a type variable inside a list (an interior meet), keeps
-    one that meets a type variable at the root (call-boundary boxing repairs
-    that), and drops an erased instantiation that meets an instantiation of
-    the same wrapper that is not erased;
-  - on a program with a wrapper inside a `Maybe` (`Maybe W`, `type W = W
-    { n : Int }`), the kernel-visibility set and the meets carried over the
-    erasure (`EraseWrappers.translateKv`, `RepresentationMeets.translate`)
-    lead `NullableMaybe` to the same nullable types and counts as a second
-    collection on the erased graph (plans/constructor-representation-levels.md
-    §13 R2).
+The tests on types use hand-made erasures. All but the last use `erasable`, which
+erases `Box String`, `Box (Box String)` and `Q`, a wrapper of a `Float`. They
+establish:
+
+  - `eraseType` replaces a wrapper by its field at the root, twice for a wrapper of
+    a wrapper, and inside a list, a record, and a function's parameters and result,
+    where the function type keeps its stages.
+  - `eraseType` returns `List Int`, which mentions no wrapper, as it is.
+  - `consistentWith` keeps the three erasures when there are no meets.
+  - `consistentWith` drops the unboxed erasure of `Q` when `Q` has an interior meet
+    with a type variable, and keeps it when the meet is at the root, since a whole
+    value can be boxed on its way from one type to the other.
+  - An interior meet through a global that is only another name for the kernel's
+    `JsArray.push` leaves `Q` erased once `RepresentationMeets.translate` has been
+    applied, which removes it as only moving the value. Such meets through
+    `Debugger.unsafeCoerce` and `Debug.toString`, given to `consistentWith` directly,
+    drop the erasure.
+  - `consistentWith` drops the erasure of `Box Int` for an interior meet with a type
+    variable, and then that of `Box String` because it meets `Box Int`.
+
+Two tests erase a program monomorphized with the representation passes off:
+
+  - `carryProgram` has a wrapper of a record inside a `Maybe`. The kernel visibility
+    and the meets of the graph before erasure, carried over by
+    `EraseWrappers.translateKv` and `RepresentationMeets.translate`, lead
+    `NullableMaybe` to the same nullable types, of which there is one, and the same
+    counts as those computed again on the erased graph.
+  - `checkProgram` builds and unwraps a `W String`. One type constructor is erased and
+    `check` finds nothing. With a node added whose type is the erased one, `check`
+    reports one violation.
+
+Among what is not tested: tuples in `eraseType`, `erase` with `allowUnboxed` on, a
+cyclic wrapper, whether `translate` keeps the meets through `Debugger.unsafeCoerce`
+and `Debug.toString`, and the printing of an erased type by `Debug.toString`.
 
 -}
 
@@ -61,26 +81,36 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The module that `Box` and `Q` are declared in.
+-}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "author", "project" ) "Main"
 
 
+{-| Returns the type `Box t`.
+-}
 box : Mono.MonoType -> Mono.MonoType
 box t =
     Mono.mCustom home "Box" [ t ]
 
 
+{-| The type `Q`, whose erasure in `erasable` is a raw `Float`.
+-}
 q : Mono.MonoType
 q =
     Mono.mCustom home "Q" []
 
 
+{-| A type variable, whose values are boxed.
+-}
 var : Mono.MonoType
 var =
     Mono.MVar TypeIds.firstMVarId Mono.CEcoValue
 
 
+{-| The erasure of `Box String`, `Box (Box String)` and `Q` to their fields.
+-}
 erasable : EraseWrappers.Erasable
 erasable =
     EraseWrappers.erasableFromList
@@ -90,11 +120,15 @@ erasable =
         ]
 
 
+{-| Builds a function type of one stage from the parameter types and the result.
+-}
 fn : List Mono.MonoType -> Mono.MonoType -> Mono.MonoType
 fn =
     Mono.mFunction Mono.topSynth
 
 
+{-| The tests, on types and meets first and on two whole programs last.
+-}
 suite : Test
 suite =
     describe "Compiler.MonoOpt.EraseWrappers"
@@ -129,8 +163,7 @@ suite =
                     |> Expect.equal False
         , test "an unboxed erasure only moved through a listed kernel alias's type variable is kept (F4)" <|
             \_ ->
-                -- The meet reaches the pass as the pipeline gives it, through `collect`/`translate`, which
-                -- drop a move-only meet.
+                -- `translate` is what drops the meet; `consistentWith` alone would act on it.
                 EraseWrappers.consistentWith (RepresentationMeets.translate identity [ { a = q, b = var, root = False, spec = 0, site = "global->1", via = RepresentationMeets.ViaKernelAlias "JsArray" "push" } ]) erasable
                     |> (\e -> EraseWrappers.isErasable e q)
                     |> Expect.equal True
@@ -159,8 +192,8 @@ suite =
                             ]
 
                     meets =
-                        -- `Box Int` meets a type variable inside a list, so it stays a heap value; then
-                        -- `Box String`, which some value is viewed as along with `Box Int`, must too.
+                        -- `Box Int` has an interior meet with a type variable, so it stays a
+                        -- heap value; then `Box String`, which meets `Box Int`, must too.
                         [ { a = box Mono.MInt, b = var, root = False, spec = 0, site = "t", via = RepresentationMeets.ViaOther }
                         , { a = box Mono.MString, b = box Mono.MInt, root = True, spec = 0, site = "t", via = RepresentationMeets.ViaOther }
                         ]
@@ -262,8 +295,8 @@ checkProgram =
 
 
 {-| `type W = W { n : Int }`, `get : Maybe W -> Int` (a case on `Just (W r)`),
-`testValue = get (Just (W { n = 1 })) + get Nothing`: once `W` is erased, the
-`Maybe` holds the record and is made nullable.
+`testValue = get (Just (W { n = 1 }))`: once `W` is erased, the `Maybe` holds the
+record and is made nullable.
 -}
 carryProgram : Src.Module
 carryProgram =

@@ -1,8 +1,23 @@
 module PathTest exposing (suite)
 
-{-| Tests for Path: the generated golden tables (PathGolden, from
-scripts/gen-path-golden.js, which runs gren-node's FilePath.js semantics on node:path) plus
-hand-written cases for the rules in plans/eco-system-library.md Appendix E.2.
+{-| `Path` reimplements in Elm how node's `node:path` normalizes and splits POSIX and Windows paths,
+and has many special cases, such as drives, UNC shares and reserved device names. These tests show
+where it departs from that behaviour in the cases they list.
+
+The golden tests take their inputs and expected results from `PathGolden`, which
+system-kernel/scripts/gen-path-golden.js generates by running a port of gren-node's path functions
+on the real `node:path`:
+
+  - Each input of `parseCases` is parsed once as a POSIX path and once as a Windows path, and
+    `flavourExpectations` checks what is read from the result.
+  - Each pair of `combineCases` checks `append` and `prepend`, and their variants that take the
+    first path as a string.
+  - Each list of `joinCases` checks `join`, on POSIX and on Windows paths.
+
+The hand-written cases in `rules` state the main rules one at a time, with a small example each. One
+rule departs from gren-node on purpose: a leading `./` is kept as a directory entry of a POSIX path
+and dropped from a Windows path, whatever system runs the program.
+
 -}
 
 import Expect
@@ -11,6 +26,8 @@ import PathGolden exposing (CombineCase, JoinCase, ParseCase)
 import Test exposing (Test, describe, test)
 
 
+{-| The golden tests, built from the tables of `PathGolden`, followed by the hand-written `rules`.
+-}
 suite : Test
 suite =
     describe "Path"
@@ -26,6 +43,9 @@ suite =
 -- GOLDEN
 
 
+{-| Returns the parent of `path`, the parent's parent and so on until there is none, nearest first,
+each printed as a POSIX string.
+-}
 ancestors : Path -> List String
 ancestors path =
     case Path.parent path of
@@ -36,6 +56,10 @@ ancestors path =
             []
 
 
+{-| Returns the checks on `actual`, the path parsed from one golden input: its fields, its two
+printed forms, its file name, its parent and its ancestors. The last check prints it with `print`
+and reads the text back with `parse`; the result is compared with `roundTrip`, not with `actual`.
+-}
 flavourExpectations :
     (String -> Path)
     -> Path
@@ -52,6 +76,8 @@ flavourExpectations parse actual e =
     ]
 
 
+{-| Tests one golden input read as a POSIX path.
+-}
 posixCase : ParseCase -> Test
 posixCase c =
     test (Debug.toString c.input) <|
@@ -72,6 +98,8 @@ posixCase c =
                     )
 
 
+{-| Tests one golden input read as a Windows path.
+-}
 win32Case : ParseCase -> Test
 win32Case c =
     test (Debug.toString c.input) <|
@@ -92,6 +120,9 @@ win32Case c =
                     )
 
 
+{-| Tests the functions that combine two paths on one golden pair. The Windows variants read both
+strings as Windows paths, the others read both as POSIX paths.
+-}
 combineCase : CombineCase -> Test
 combineCase c =
     let
@@ -119,6 +150,8 @@ combineCase c =
                     ]
 
 
+{-| Tests `Path.join` on one golden list, read as POSIX paths and as Windows paths.
+-}
 joinCase : JoinCase -> Test
 joinCase c =
     test (Debug.toString c.inputs) <|
@@ -136,16 +169,23 @@ joinCase c =
 -- APPENDIX E.2 RULES
 
 
+{-| Reads a POSIX path; a short name for the cases in `rules`.
+-}
 posix : String -> Path
 posix =
     Path.fromPosixString
 
 
+{-| Reads a Windows path; a short name for the cases in `rules`.
+-}
 win32 : String -> Path
 win32 =
     Path.fromWin32String
 
 
+{-| Hand-written cases for the rules of parsing, printing and combining paths and of finding a
+parent.
+-}
 rules : Test
 rules =
     describe "Appendix E.2"

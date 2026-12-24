@@ -5,52 +5,54 @@ module Compiler.PreMono.InlineSimplify exposing
 
 {-| Inlining a small function once, before monomorphization, saves doing it
 once per specialization afterwards. This module is that pre-monomorphization
-inliner.
+inliner. `Compiler.MonoOpt.InlineSimplify` is a different one, which works after
+monomorphization.
 
 The program at this point is the typed-optimized graph (`TOpt`), in which a
-polymorphic function still has one body. After monomorphization the same
-function is copied once per type it is used at, and an inliner working there
-inlines each copy separately. Here a call `f a b` to a small global `f` is
-replaced by a copy of `f`'s body, once, wherever it occurs.
+polymorphic function still has one body. Monomorphization makes a copy of a
+function for each type it is used at, and an inliner working after it has to
+treat each copy separately. Here a call `f a b` of a small global `f` is replaced
+by a copy of `f`'s body once, in the one body that the caller still has.
 
 A global that may be inlined is a _candidate_. It is a `Define` or
 `TrackedDefine` whose value is a function of at least one parameter, that is
-not recursive, whose `cost` is at most the configured threshold, and that
-passes every guard in `buildCandidates`. Each guard refuses a function that
-cannot safely be copied before monomorphization: a polymorphic kernel
-reference, an open record type, a function-typed parameter, or a type variable
-with a supertype constraint. Only a call with exactly as many arguments as the
+not recursive and whose body has a `cost` of at most the configured threshold. The
+other grounds for refusing a function are a polymorphic kernel reference, an open
+record type, a function-typed parameter, and a type variable with a supertype
+constraint such as `number`. Only a call with exactly as many arguments as the
 candidate has parameters is inlined.
 
 The input already carries the identities `AssignMVarIds` gives it: an `MVarId`
 for every type variable, a lambda id for every function and an arrow id for
-every function type. A copy that kept them would share them with the original,
-so every copy is made with `PreMono.Fresh.freshenCopy`, as that module
-describes. The facts this pass adds are about the types the copy is given.
+every arrow. A copy that kept the lambda and arrow ids would share them with the
+original, so copies are made with `Compiler.PreMono.Fresh`, whose docstring says
+what goes wrong otherwise.
 
-A copy's type variables must end up ground, meaning free of type variables,
-because nothing solves them once the call that carried them is gone. So a call
-is inlined only if it _determines_ the candidate: matching the candidate's
-parameter types against the argument types, and its body type against the
-call's type, binds every type variable of the candidate to a ground type
-(`determines`). Those bindings are substituted into the copy. A call that does
+A type is _ground_ when it has no type variable. A call is inlined only if it
+_determines_ the candidate: matching the candidate's parameter types against the
+argument types, and its body type against the call's type, must bind each type
+variable found in the parameter types and in the types of the body's expressions
+to a ground type. Those bindings are substituted into the copy. A call that does
 not determine its candidate is left as it is, while other calls to the same
 candidate may still be inlined.
 
 The copy is spliced in as `let p1_piN = arg1 in ... body`, where every local
-name of the body, binders and uses alike, gets the suffix `_piN` with `N`
-unique to the copy. Binding the arguments, rather than substituting them into
-the body, evaluates each argument once in the caller's scope, where no binder
-of the body can capture its free variables. The suffix keeps two copies in one
-caller from binding the same name twice, and because it is applied uniformly
-it preserves shadowing within the body.
+name of the body, binders and uses alike, gets the suffix `_piN` with an `N` that
+differs between the copies in one definition. Binding the arguments, rather than
+substituting them into the body, evaluates each argument once and keeps it outside
+the scope of the body's own binders. The suffix keeps two copies in one caller
+from binding the same name, and because it is applied uniformly it preserves
+shadowing within the body.
 
-Rewriting runs in rounds over every node, up to the configured number of
-rounds and stopping after a round that inlines nothing. The bodies copied are
-always the candidates' original bodies, so a call inside a copy is not
-considered until the next round, if one remains. Much of the file is census
-code, the `Metrics` counters, most of which are filled only when inline
-reporting is on.
+Rewriting runs in rounds over the `Define` and `TrackedDefine` nodes. The
+configuration limits their number, and a round that inlines nothing is the last.
+`Cycle` nodes are left as they are. A copy is not rewritten in the round that
+makes it, so a call inside it waits for the next round, if one remains. The bodies
+copied are the candidates' original ones, whatever has been inlined into the
+candidates themselves.
+
+Much of the file is a _census_, the counters of `Metrics` that say why calls and
+functions were declined, most of them filled only when inline reporting is on.
 
 @docs Metrics, emptyMetrics
 @docs optimize, optimizeWith
@@ -74,7 +76,8 @@ import Dict as CoreDict
 import Maybe.Extra as Maybe
 
 
-{-| Counts of what one run of the pass did and why it declined the rest.
+{-| Counts of what one run of the pass did, and of some of the reasons it declined
+to do more. A call of a candidate with the wrong number of arguments is not counted.
 
 The candidate counts are taken once, when the candidate index is built:
 `candidates` is the number admitted, `bodiesSeen` the number of globals whose
@@ -87,16 +90,15 @@ every round, so a call that stays undetermined is counted again in each round
 that visits it.
 
 The remaining fields are filled only when inline reporting is on and are zero
-or empty otherwise, except `undetermined`, the guard counts and
-`inlinedByCallee`, which are always kept. An undetermined call is classed by
-the candidate type variables it leaves unbound or non-ground: `undLocal` when
-the call site's types for one of them mention a variable that is not in the
-caller's own annotation, else `undBodyOnly` when the call site's types offer no
-variable at all for one of them, as for a variable that occurs in no parameter
-type and not in the result type, else `undCallerPoly`, when every variable
-offered is one of the caller's annotation variables. `undLeak` counts
+or empty otherwise. An undetermined call is classed by the candidate type
+variables it leaves unbound or non-ground: `undLocal` when the call site's types
+for one of them mention a variable that is not in the caller's own annotation,
+else `undBodyOnly` when the call site's types offer no variable at all for one of
+them, as for a variable that occurs in no parameter type and not in the result
+type, else `undCallerPoly`, when every variable offered is one of the caller's
+annotation variables. `undLeak` counts
 undetermined calls to a candidate whose annotation, if it has one, quantifies
-no type variables, although its body's types do.
+no type variables, although its parameters' or its body's types mention some.
 
 -}
 type alias Metrics =
@@ -131,8 +133,7 @@ type alias Metrics =
     }
 
 
-{-| Metrics with every count zero and every collection empty, for a caller
-that does not run the pass.
+{-| Metrics with every count zero and every collection empty.
 -}
 emptyMetrics : Metrics
 emptyMetrics =
@@ -178,7 +179,7 @@ type alias Ctx =
     { candidates : CoreDict.Dict String Candidate
     , metrics : Metrics
     , fresh : Int -- the N of the next copy's `_piN` suffix
-    , perDefFresh : Maybe (CoreDict.Dict String Int) -- with names.stable: each definition's own next N, kept across rounds
+    , perDefFresh : Maybe (CoreDict.Dict String Int) -- `perDefinition`: next N by node, across rounds
     , fuel : Int -- rounds left
     , state : AssignMVarIds.GlobalMVarState
     , censusOn : Bool
@@ -193,9 +194,8 @@ copied, and what the call-site check needs to know about its types.
 `typeVars` are the type variables of `params` and `body`, as `candidateTypeVars`
 gives them; a call must determine all of them. `annBinders` is the number of
 variables the global's annotation quantifies over, zero when it has no
-annotation; zero alongside a non-empty
-`typeVars` means the global has no annotation or the body's types mention
-variables its annotation does not.
+annotation; zero alongside a non-empty `typeVars` means the global has no
+annotation or its types mention variables its annotation does not.
 
 -}
 type alias Candidate =
@@ -217,8 +217,9 @@ type alias Candidate =
 past every id minted for the copies, and the metrics of the run.
 
 The configuration supplies the cost threshold, the maximum number of rounds
-(at least one is always run) and whether the census is on. Whether the pass
-runs at all is decided by the caller; this function does not read that flag.
+(at least one is always run) and whether the census is on. The switch for the pass
+itself, `preMono`, is not read here: the pass runs whatever it says. The copies'
+`_piN` suffixes are numbered through the whole run.
 
 -}
 optimize : Config.InlineConfig -> AssignMVarIds.GlobalMVarState -> TOpt.GlobalGraph TypeIds.MVarId -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
@@ -226,12 +227,11 @@ optimize =
     optimizeWith False
 
 
-{-| `optimize`, with the `_piN` counter kept per definition when
-`perDefinition` is set (`names.stable`, NAME\_001;
-plans/incremental-front-end-03-order-free-output.md B2): each node starts from
-the count its own earlier rounds reached, never from another definition's, so
-two copies spliced into one definition still get two suffixes, and a copy's
-names do not depend on how many copies the definitions before it took.
+{-| Does what `optimize` does, but numbers the `_piN` suffixes separately for
+each node when `perDefinition` is set. A node goes on from the number its own
+earlier rounds reached, so two copies spliced into one definition still get two
+suffixes, and a copy's names do not depend on how many copies the definitions
+before it took.
 -}
 optimizeWith : Bool -> Config.InlineConfig -> AssignMVarIds.GlobalMVarState -> TOpt.GlobalGraph TypeIds.MVarId -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
 optimizeWith perDefinition cfg state graph =
@@ -490,9 +490,9 @@ buildCandidates cfg state (TOpt.GlobalGraph nodes _ annotations _) =
 
 {-| Returns whether a type is a function type, looking through aliases.
 
-A candidate with a function-typed parameter is refused. Before
-monomorphization the set of functions that can reach such a parameter, and how
-they will be called, is not yet settled.
+A function with a function-typed parameter is refused as a candidate. The body of
+a `Holey` alias is looked at without its arguments, so an alias whose body is just
+its parameter is not seen as a function type even when the argument is one.
 
 -}
 isFunctionType : Can.Type TypeIds.MVarId -> Bool
@@ -566,11 +566,11 @@ openRecordInType tipe =
 {-| Returns whether a candidate has any type variable and its body references
 a kernel whose type mentions a type variable.
 
-Such a candidate is refused. A kernel symbol has one signature, whatever type
-it is used at, so a copy that substituted the call site's types into the
-kernel reference would ask for the same kernel at a different type. A
-polymorphic candidate whose kernel references all have ground types is not
-refused by this guard.
+Such a candidate is refused. The type variables in a kernel reference's type are
+what tells `Compiler.Monomorphize.KernelAbi` which values the kernel takes boxed,
+and a copy with the call site's types substituted would lose them. A polymorphic
+candidate whose kernel references all have ground types is not refused by this
+guard.
 
 -}
 polyKernel : List ( Name, Can.Type TypeIds.MVarId ) -> TOpt.Expr TypeIds.MVarId -> Bool
@@ -605,9 +605,10 @@ type `pattern` against the call site's type `actual` gives its type variables.
 The match is one way and permissive. A variable already bound keeps its first
 binding, even if a later position gives it a different type. Where the two
 types have different shapes, or name different types, nothing is bound there
-and no failure is reported. Aliases are expanded when the two sides are not
-the same alias. Record fields are matched by name, and a record's extension
-variable is never bound. A call whose bindings leave a variable unbound or
+and no failure is reported. Named types and aliases are compared by name, without
+their home modules. Aliases are expanded when the two sides are not the same
+alias. Record fields are matched by name, and a record's extension variable is
+never bound. A call whose bindings leave a variable unbound or
 non-ground is refused by `determines`; a conflicting binding is not detected.
 
 -}
@@ -743,9 +744,9 @@ substTypeVars env tipe =
             Can.TAlias h n (List.map (\( pn, t ) -> ( pn, substTypeVars env t )) args) real
 
 
-{-| Returns every type variable in a candidate's parameter types and in the
-type of every expression of its body, as `Id.toComparable` keys, without
-duplicates.
+{-| Returns the type variables in a candidate's parameter types and in the types
+of the expressions of its body, as `typeVarsOfType` and `typeVarsOfExpr` collect
+them: `Id.toComparable` keys, without duplicates.
 
 The types of reference nodes, kernel references included, are part of the
 result. `polyKernel` depends on that: its first condition is that this list is
@@ -934,7 +935,7 @@ bodyOf node =
 
 A global is recursive if any of three tests says so, because no one of them
 is relied on to be complete. It is in a cyclic strongly connected component of
-the graph whose edges are the nodes' dependency sets, which finds mutual
+the graph whose edges are the nodes' dependency sets, which can find mutual
 recursion. It is a `Cycle` node. Or the body `bodyOf` gives for it names the
 global itself (`namesSelf`), which does not depend on the dependency set
 listing the node itself.
@@ -1009,7 +1010,7 @@ recursiveGlobals nodes =
 
 
 {-| Returns whether an expression refers to the given global anywhere, as a
-global, a cycle member, an enum constructor or a box constructor.
+`VarGlobal`, `VarCycle`, `VarEnum` or `VarBox`.
 -}
 namesSelf : TOpt.Global -> TOpt.Expr TypeIds.MVarId -> Bool
 namesSelf ((TOpt.Global home name) as g) expr =
@@ -1192,8 +1193,9 @@ sumBy f =
 -- ============================================================================
 
 
-{-| Runs one round: rewrites every node of the graph, and returns the new graph
-with its other parts unchanged, together with the context after the round.
+{-| Runs one round: rewrites the nodes of the graph as `rewriteNode` does, and
+returns the new graph with its other parts unchanged, together with the context
+after the round.
 -}
 rewriteGraph : Ctx -> TOpt.GlobalGraph TypeIds.MVarId -> ( TOpt.GlobalGraph TypeIds.MVarId, Ctx )
 rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
@@ -1235,9 +1237,10 @@ rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
     ( TOpt.GlobalGraph nodes1 fields annotations schemeRoots, ctx1 )
 
 
-{-| Returns a node with every call in its expression rewritten. Only `Define`
-and `TrackedDefine` nodes have an expression rewritten; every other node, a
-`Cycle` included, is returned unchanged.
+{-| Returns a node with its expression rewritten by `rewriteExpr`, if it is a
+`Define` or `TrackedDefine`. Any other node, a `Cycle` included, is returned
+unchanged. The dependency set is kept as it was: the globals that an inlined body
+refers to are not added.
 -}
 rewriteNode : Ctx -> TOpt.Node TypeIds.MVarId -> ( TOpt.Node TypeIds.MVarId, Ctx )
 rewriteNode ctx node =
@@ -1788,12 +1791,10 @@ callSiteSubst cand args callMeta =
 {-| Returns whether `subst` binds every type variable of the candidate to a
 ground type.
 
-This is checked per call, not per candidate. Before monomorphization the type
-of an argument or of the call is often still a variable that only
-monomorphization resolves, and a copy made at such a call would keep
-variable-typed nodes with nothing left to resolve them, so the call is left in
-place. Another call to the same candidate, with ground types, can still be
-inlined.
+This is checked per call, not per candidate. In a polymorphic caller the types of
+the arguments or of the call can mention the caller's own type variables, and the
+call is then left in place. Another call to the same candidate, with ground
+types, can still be inlined.
 
 -}
 determines : Candidate -> Subst -> Bool

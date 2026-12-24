@@ -1,18 +1,15 @@
 module StageHintOverApplyTest exposing (main)
 
-{-| A call that passes two arguments to a closure that takes one and returns
-another closure, where the closure is one of two, chosen per iteration, each
-of which builds its inner closure by a recursive helper. Expected output from
-elm make + node.
+{-| A call passes two arguments to a closure that takes one and returns another closure. The closure
+is one of two, chosen per iteration, and each makes its inner closure in a recursive helper. The
+CHECK lines give the result of each iteration and their sum.
 
 ## eco
 
-Pins CGEN_094 (plans/staging-from-lambda-sets.md, P2). The callee's lambda set
-has two members that both take one argument, so the over-applying call is
-split: a generic apply of the first argument carrying `_stage_hint = 1`, which
-can take the guarded `sat[1]` fast edge, then a `segmentation_unknown` apply of
-the second to its result. Without the split the whole call is one generic
-apply of two arguments, which always goes through the runtime.
+Both possible closures take one argument, so the compiler can split the call: a generic apply of the
+first argument, carrying `_stage_hint = 1`, and then an apply of the second argument to its result.
+The first can take the guarded fast path for a saturated call, which one apply of both arguments
+cannot. The CHECK-MLIR line checks that a hint is written.
 
 -}
 
@@ -27,8 +24,8 @@ apply of two arguments, which always goes through the runtime.
 import Html exposing (text)
 
 
-{-| Builds the inner closure after `n` recursive steps, so that no pass can
-turn `adder` or `scaler` into a two-parameter function.
+{-| Builds the inner closure after `n` recursive steps, adding 1 to `k` in each. The recursion is
+meant to keep the compiler from turning `adder` or `scaler` into a two-parameter function.
 -}
 build : Int -> Int -> (Int -> Int -> Int) -> (Int -> Int)
 build n k op =
@@ -39,16 +36,22 @@ build n k op =
         build (n - 1) (k + 1) op
 
 
+{-| Returns, after `modBy 3 a` steps of `build`, a function that adds `a * 2 + modBy 3 a`.
+-}
 adder : Int -> Int -> Int
 adder a =
     build (modBy 3 a) (a * 2) (+)
 
 
+{-| Returns, after `modBy 2 a` steps of `build`, a function that multiplies by `a - 1 + modBy 2 a`.
+-}
 scaler : Int -> Int -> Int
 scaler a =
     build (modBy 2 a) (a - 1) (*)
 
 
+{-| Chooses the closure of iteration `i`: `adder` for an even `i` and `scaler` for an odd one.
+-}
 pick : Int -> (Int -> Int -> Int)
 pick i =
     if modBy 2 i == 0 then
@@ -58,6 +61,8 @@ pick i =
         scaler
 
 
+{-| Runs iterations `i` to 3, logging each result, and returns `acc` plus their sum.
+-}
 go : Int -> Int -> Int
 go i acc =
     if i > 3 then

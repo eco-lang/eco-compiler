@@ -1,6 +1,12 @@
 module FailingTests exposing (suite)
 
-{-| One failing test per kind of failure elm-explorations/test reports, beside a passing one.
+{-| Failing uses of most of the `Expect` functions, beside a passing test. eco-test must report the
+same tests as failed as elm-test-rs does; `compare.py` does not compare the failure messages.
+
+Among the reasons elm-explorations/test gives for a failure, `Custom`, `Equality`, `Comparison`,
+`ListDiff` and `CollectionDiff` occur here. Among what is not here: `Expect.atLeast`, and failing
+fuzz tests, for which there is the project `fuzz-fail`.
+
 -}
 
 import Compat exposing (Shape(..))
@@ -10,10 +16,15 @@ import Set
 import Test exposing (Test, describe, test)
 
 
+{-| A record, for the test that compares two records.
+-}
 type alias Point =
     { x : Int, y : Int, name : String }
 
 
+{-| One passing test, then the failing ones. In "all, two failing" the second and fourth
+expectations are false.
+-}
 suite : Test
 suite =
     describe "Failing"

@@ -1,10 +1,13 @@
 module OrderFreeStaleIntMutualRecursionTest exposing (main)
 
-{-| The output must be the same whatever order the solver takes its work items in (MONO\_039); the
-order-shuffle gate compiles this program under every seed.
+{-| The compiler's solver specializes functions one work item at a time, and the code generated must
+not depend on the order in which it takes them. The program guards one shape where it could. The
+`CHECK` lines check only the values printed; `test/scripts/check-order-shuffle.sh` compiles the
+program under several orders and requires the same MLIR from each.
 
-`f` and `g` recurse through each other and get `inc` at an open number from one caller and at `Int`
-from another, on a value that flows around the cycle, once through a constructor too.
+The shape is two functions, `f` and `g`, that tail-call each other and pass `inc` around the cycle.
+One caller leaves the number type of `inc` open and another fixes it at `Int`. `zb` takes `inc` out
+of a constructor before passing it on, and `main` also uses `g` at `Float`.
 
 -}
 
@@ -15,14 +18,20 @@ from another, on a value that flows around the cycle, once through a constructor
 import Html exposing (text)
 
 
+{-| A function held in a constructor.
+-}
 type Box a
     = Box (a -> a)
 
 
+{-| Adds 1.
+-}
 inc v =
     v + 1
 
 
+{-| Counts `n` down through `g`; if it reaches 0 here, pairs `k x` with `y`.
+-}
 f k x y n =
     if n <= 0 then
         ( k x, y )
@@ -31,6 +40,8 @@ f k x y n =
         g k x y (n - 1)
 
 
+{-| Counts `n` down through `f`; if it reaches 0 here, pairs `k x` with twice `y`.
+-}
 g k x y n =
     if n <= 0 then
         ( k x, y + y )
@@ -39,14 +50,20 @@ g k x y n =
         f k x y (n - 1)
 
 
+{-| Returns the function in a `Box`. Nothing in the program calls it.
+-}
 unbox (Box h) =
     h
 
 
+{-| Calls `f` with `inc`, leaving the number type of `q` to the caller.
+-}
 z q =
     f inc q (String.length "ab") 3
 
 
+{-| Calls `g` with `inc` taken out of a `Box`, leaving the number type of `q` to the caller.
+-}
 zb q =
     let
         (Box h) =
@@ -55,10 +72,14 @@ zb q =
     g h q (String.length "abc") 4
 
 
+{-| Calls `deep2` with the length of `s`.
+-}
 deep1 s =
     deep2 (String.length s)
 
 
+{-| Calls `z` and `zb` with an `Int`.
+-}
 deep2 i =
     ( z i, zb i )
 

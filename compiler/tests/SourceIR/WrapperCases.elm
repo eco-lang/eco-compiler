@@ -1,33 +1,42 @@
 module SourceIR.WrapperCases exposing (expectSuite)
 
-{-| Source programs built around the shapes the representation passes of
-plans/constructor-representation-levels.md change: wrapper types (one
-constructor of one field, which `EraseWrappers` represents as the field), `Maybe`
-of a record and a Maybe-shaped user type (which `NullableMaybe` represents as
-the payload), and a constructor value cased where it is built (which
-`KnownCtorCase` folds). They are the E2E fixtures `test/elm/src/EraseWrapper*Test.elm`
-and `Nullable*Test.elm` in miniature, run through every check of the standard
-suites.
+{-| Source programs built around the types and values that three compiler passes
+can compile in a cheaper way, so that a check can be run on what those passes
+do. A fault that needs one of these shapes could otherwise go unnoticed.
+
+  - `Compiler.MonoOpt.EraseWrappers` can represent a _wrapper_, a type with one
+    constructor of one field, as the field.
+  - `Compiler.MonoOpt.NullableMaybe` can represent `Just x` as `x`, for `Maybe`
+    and for user types of the same shape, where no payload can be mistaken for
+    `Nothing`.
+  - `Compiler.MonoOpt.KnownCtorCase` can fold a `case` on a value that a known
+    constructor built in the same function.
+
+The programs are small relatives of the end-to-end tests
+`test/elm/src/EraseWrapper*Test.elm`, `Nullable*Test.elm` and
+`KnownCtorCaseTest.elm`. `SourceIR.Suite.StandardTestSuites` includes them, so
+the checks that run over the standard catalogue run on them.
 
 This module only builds the programs. `expectSuite` hands them, in order, to
 the expectation function its caller supplies, stopping at the first that
 fails. Every program is a module named `TestMod` built with
-`makeModuleWithTypedDefsUnionsAliases`, whose `testValue` uses every
-definition.
+`makeModuleWithTypedDefsUnionsAliases`, whose `testValue` uses, directly or
+through another definition, every definition.
 
 The cases:
 
-  - `Float wrapper in containers`: `type Q = Q Float` in a list, a record field
-    and a lambda capture, folded with a function that unwraps both arguments.
+  - `Float wrapper in containers`: `type Q = Q Float` in a list and a record
+    field, taken apart and rebuilt by a lambda, and folded with a function that
+    unwraps both arguments.
   - `Function wrapper`: `type P = P (Int -> Int)`, built from a lambda, mapped
     by a function that unwraps it in its parameter pattern, and applied.
-  - `Polymorphic wrapper`: `type Box a = Box a` at `Int` and at a record,
+  - `Polymorphic wrapper`: `type Box a = Box a` at an integer and at a record,
     unwrapped by a polymorphic function.
-  - `Recursive wrapper`: `type T = T (List T)`, counted recursively (a cycle,
-    which `EraseWrappers` must leave alone).
+  - `Recursive wrapper`: `type T = T (List T)`, counted recursively. The type
+    contains itself, so `EraseWrappers` must leave it alone.
   - `Nested wrapper`: `Box (Box Int)`.
-  - `Maybe of a record`: built with `Just` and `Nothing`, matched, mapped and
-    defaulted.
+  - `Maybe of a record`: built with `Just` and `Nothing`, and matched in a
+    function and where it is built.
   - `Maybe-shaped user type`: `type Opt = None | Some { n : Int }`, matched.
   - `Known constructor case`: a `case` on a value built by a constructor in the
     same `let`.
@@ -67,8 +76,9 @@ import Expect exposing (Expectation)
 import Test exposing (Test)
 
 
-{-| Applies `expectFn` to every program of the module, reporting the first
-failure under the name built from `condStr`.
+{-| Builds one test, named "Wrapper and Maybe representations " followed by
+`condStr`, that applies `expectFn` to the programs in turn. It fails with the
+label of the first program that fails, and later ones are not run.
 -}
 expectSuite : (Src.Module -> Expectation) -> String -> Test
 expectSuite expectFn condStr =
@@ -76,6 +86,9 @@ expectSuite expectFn condStr =
         \_ -> bulkCheck (testCases expectFn)
 
 
+{-| Returns the eight cases, each a label paired with a check that runs `expectFn`
+on that case's program.
+-}
 testCases : (Src.Module -> Expectation) -> List TestCase
 testCases expectFn =
     [ { label = "Float wrapper in containers", run = \_ -> expectFn floatWrapper }
@@ -89,36 +102,51 @@ testCases expectFn =
     ]
 
 
+{-| The type `Int`.
+-}
 tInt : Src.Type
 tInt =
     tType "Int" []
 
 
+{-| The type `Float`.
+-}
 tFloat : Src.Type
 tFloat =
     tType "Float" []
 
 
+{-| The record type `{ n : Int }`, the payload of the Maybe-shaped cases.
+-}
 tRec : Src.Type
 tRec =
     tRecord [ ( "n", tInt ) ]
 
 
+{-| Declares the wrapper type `name` without type parameters, whose one
+constructor has the same name and the one field `field`.
+-}
 wrapper : String -> Src.Type -> UnionDef
 wrapper name field =
     { name = name, args = [], ctors = [ { name = name, args = [ field ] } ] }
 
 
+{-| Defines `testValue` with the annotation `tipe` and the body `body`.
+-}
 testValueOf : Src.Type -> Src.Expr -> TypedDef
 testValueOf tipe body =
     { name = "testValue", args = [], tipe = tipe, body = body }
 
 
-{-|
+{-| A wrapper of a `Float`, a payload that is held raw where the wrapper is a
+boxed value, folded over a list with a start value read from a record field.
 
     type Q = Q Float
     addQ (Q a) (Q b) = Q (a + b)
-    testValue = case List.foldl addQ (Q 0) [ Q 1.5, (\(Q x) -> Q x) (Q 2) ] of Q x -> x
+    testValue =
+        case List.foldl addQ { q = Q 0.5 }.q [ Q 1.5, (\(Q x) -> Q x) (Q 2) ] of
+            Q r ->
+                r
 
 -}
 floatWrapper : Src.Module
@@ -155,7 +183,7 @@ floatWrapper =
         []
 
 
-{-|
+{-| A wrapper of a function, whose payload is called after unwrapping.
 
     type P = P (Int -> Int)
     run (P f) n = f n
@@ -195,7 +223,8 @@ functionWrapper =
         []
 
 
-{-|
+{-| A polymorphic wrapper used at two payload types, one a number and one a
+record.
 
     type Box a = Box a
     unbox (Box a) = a
@@ -220,7 +249,8 @@ polyWrapper =
         []
 
 
-{-|
+{-| A wrapper that contains itself through a list, which cannot be erased
+because the type would become infinite.
 
     type T = T (List T)
     size (T kids) = List.foldl (\k acc -> acc + size k) 1 kids
@@ -255,7 +285,8 @@ recursiveWrapper =
         []
 
 
-{-|
+{-| A wrapper directly inside another instance of the same wrapper, matched by
+one nested pattern.
 
     type Box a = Box a
     testValue = case Box (Box 7) of Box (Box n) -> n
@@ -273,7 +304,8 @@ nestedWrapper =
         []
 
 
-{-|
+{-| A `Maybe` whose payload is a record, matched in a function that is given
+both constructors, and matched where it is built.
 
     get : Maybe { n : Int } -> Int
     get m = case m of Just r -> r.n ; Nothing -> 0
@@ -308,7 +340,8 @@ maybeRecord =
         []
 
 
-{-|
+{-| A user type of the same shape as `Maybe`, with the constructor without
+fields declared first.
 
     type Opt = None | Some { n : Int }
     opt o = case o of Some r -> r.n ; None -> 0
@@ -337,10 +370,11 @@ maybeShaped =
         []
 
 
-{-|
+{-| A `case` on a local that the enclosing `let` binds to a constructor applied
+to a variable.
 
     type Work = WorkA Int | Idle
-    direct x = let w = WorkA x in case w of WorkA n -> n ; Idle -> 0
+    direct x = let w = WorkA x in case w of WorkA n -> n ; _ -> 0
     testValue = direct 6
 
 -}

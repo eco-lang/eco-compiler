@@ -1,14 +1,20 @@
 module LiveHttpUpgradeGoneTest exposing (main)
 
-{-| A handed-over upgrade request holds until its connection goes away
-(plans/program-liveness-rule.md N5, §2.2 note 4): a Detached Node client sends a WebSocket
-opening request to the program's server 300 ms after it starts, and ends its connection 500 ms
-after sending it. The handler drops its `onRequest` subscription and takes the request over with
-`upgradeRequest`, and then forgets the `Upgrade`: only the handshake's hold keeps the program
-running, until the client goes away. The empty event loop that follows (`onEmptyEventLoop`) comes
-only then, so accepting the `Upgrade` fails with a `SocketError` of kind `ConnectionReset` (had the hold
-ended early, the connection would still be open and the accept would succeed). No wall-clock bound:
-how soon the upgrade resolves depends on host load.
+{-| Checks that an upgrade request the program has taken over keeps the program running until its
+connection goes away. If that hold ended early, the program could end while a client still waits for
+its answer.
+
+A detached Node client connects 300 ms after it starts, sends a WebSocket opening request, and ends
+its connection 500 ms after sending it. The program drops its `onRequest` subscription, takes the
+request over with `upgradeRequest`, and then neither accepts nor rejects the `Upgrade`, so that only
+the pending handshake keeps it running. The event loop is first empty when the client has gone, and
+only then does the program accept the `Upgrade`, which must fail with a `SocketError` of kind
+`ConnectionReset`. Had the hold ended early, the connection would still be open and the accept would
+succeed.
+
+There is no bound on the time, because how soon the upgrade resolves depends on the load of the
+host.
+
 -}
 
 -- CHECK: upgraded
@@ -26,6 +32,15 @@ import Time
 import WebSocket
 
 
+{-| What happens to the program: answers to its requests, and the empty event loop.
+
+`Upgraded` carries the upgrade with the time it was taken over.
+
+`Empty` says that the event loop is empty, and `EmptyAt` follows it with the time.
+
+`Logged` and `Peer` need no action. `Peer` is what the client process reports.
+
+-}
 type Msg
     = Started (Result Server.Error Server.Server)
     | GotRequest Server.Request Server.Response
@@ -37,6 +52,9 @@ type Msg
     | Peer
 
 
+{-| The state of the program. `done` says that a request has arrived, which ends the `onRequest`
+subscription. The time in `upgrade` is not used.
+-}
 type alias Model =
     { env : System.Environment
     , server : Maybe Server.Server
@@ -45,6 +63,9 @@ type alias Model =
     }
 
 
+{-| Returns the Node program of the client, which connects to `port_` on the loopback address. It
+exits after 20 seconds at the latest.
+-}
 client : Int -> String
 client port_ =
     String.join ""

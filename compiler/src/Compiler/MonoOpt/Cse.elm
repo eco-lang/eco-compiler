@@ -3,72 +3,66 @@ module Compiler.MonoOpt.Cse exposing
     , Stats, emptyStats, renderStats
     )
 
-{-| Elm code often computes the same pure call twice in one function body, as in
-`if Set.member (f x) s then ... else Set.insert (f x) s`, and nothing later in
-the compiler merges the two; this module binds such a call once and reuses the
-value.
+{-| Elm code can compute the same call twice in one function body, as in
+`if Set.member (f x) s then ... else Set.insert (f x) s`. This module finds such calls
+in monomorphized code, binds the value once, and uses it in each place. This is common
+subexpression elimination (CSE). By default only calls of the value hash are merged;
+see _Modes_ below.
 
-The pass is common subexpression elimination (CSE) over monomorphized
-function bodies. A _candidate_ is a call that `CsePurity.isSafeExpr` accepts,
-whose result is not a function, which contains no `let`, destructuring,
-`case` or closure, and whose `CsePurity.costOf` is at least `minCost`. An
-_occurrence_ is one candidate in a body together with its _path_, the list of
-steps from the body's root down to it. A _group_ is two or more occurrences
-that are equal once source regions are ignored. A group's _lowest common
-ancestor_ (LCA) is the longest prefix shared by all of its paths. A merged
-group becomes `let mono_cse_N = <one occurrence> in <LCA node>`, and every
-occurrence becomes a reference to `mono_cse_N`.
+A _candidate_ is a call that `CsePurity.isSafeExpr` accepts, whose result is not a
+function, which contains no `let`, destructuring, `case` or closure, and whose
+`CsePurity.costOf` is at least `minCost`. An _occurrence_ is one candidate in a body
+together with its _path_, the list of steps from the body's root down to it. A _group_
+is two or more occurrences that are equal once source regions are ignored. A group's
+_lowest common ancestor_ (LCA) is the longest prefix shared by all of its paths. A
+merged group becomes `let mono_cse_N = <one occurrence> in <LCA node>`, and every
+occurrence becomes a reference to `mono_cse_N`. The expressions a closure captures are
+not searched.
 
 Three rules decide whether a group is merged.
 
-  - Purity. Which calls may be merged is `CsePurity`'s decision, described
-    there.
+  - Purity. Whether merging a call goes unnoticed is for `CsePurity` to say, and its
+    answer is an approximation, as described there.
 
-  - Evaluation. Each step of a path is either unconditional, meaning the child
-    is evaluated whenever its parent is, conditional, or entering a closure
-    body. A group is merged only if no occurrence lies inside a closure body
-    below the LCA, and at least one occurrence is reached from the LCA by
-    unconditional steps alone. That occurrence is evaluated whenever the LCA
-    node is, so binding the value at the LCA adds no evaluation. The one
-    exception is the body of a local tail-recursive function, whose step is
-    marked unconditional although it runs only when the function is called.
+  - Evaluation. Each step of a path is unconditional, meaning that the child is
+    evaluated whenever its parent is, or conditional, or enters a closure body. A
+    group is merged only if no occurrence lies inside a closure body below the LCA,
+    and at least one occurrence is reached from the LCA by unconditional steps alone.
+    That occurrence is evaluated with the LCA node, so binding the value there
+    is not extra work. The body of a local tail-recursive function is an exception: the
+    step into it is marked unconditional although it runs only when the function
+    is called.
 
-  - Scope. The binding is placed at the LCA and no higher. A group is dropped
-    if any name bound below the LCA on the way to an occurrence is a free
-    local of the candidate, whether or not it shadows another name, because
-    the binding at the LCA could not see it.
+  - Scope. The binding is placed at the LCA and no higher. On the way to an
+    occurrence the pass records the names of the `let`s and destructurings whose
+    bodies it enters, and the parameters of the local tail-recursive functions whose
+    definitions it enters. A group is dropped if a name recorded below the LCA is a
+    free local of the candidate, whether or not it shadows another name, because the
+    binding at the LCA could not see it.
 
-Each body takes at most `maxPerDef` groups, and of groups whose occurrences
-overlap only one is kept. Names `mono_cse_N` are numbered from 0 in each
+Each body takes at most `maxPerDef` groups, and of two groups whose occurrences
+overlap at most one is kept. The names `mono_cse_N` are numbered from 0 in each
 node, so a node's names do not depend on the nodes before it.
 
-Expressions are moved, never copied: one occurrence becomes the bound
-expression and the others disappear, so no local name is duplicated.
+**Hashes.** A call of the value hash, `FNV.hash x` (`Eco.Kernel.FNV.hash`), needs no
+minimum cost, and it is compared after _alias resolution_. Inlining can bind an
+argument to a fresh name (`let mono_inline_3 = key`), so two inlined SeqDict
+operations on one key can hash two different names. While descending, the pass keeps an
+alias map from a name bound by `let n = m`, `m` a local, to the root variable `m`
+stands for, in the `let`'s body only. A hash call whose argument is an alias is
+compared, and bound, with the root in its place, so `let mono_cse_0 = FNV.hash key` is
+written with the root name. Two rules are there to keep the root meaning the variable
+the alias meant. Entering the body of a `let` or destructuring that binds `x`, or the
+definition of a local tail function that has `x` as its name or a parameter, removes
+what the map held for `x` before, and every alias whose root is that outer `x`. And
+the map starts empty inside a closure body, which sees only its parameters and
+captures. The scope rule then checks the root.
 
-**Hashes.** A call of the value hash, `FNV.hash x` (`Eco.Kernel.FNV.hash`), is
-a candidate whatever its cost, and it is compared after _alias resolution_: the
-inliner binds each argument it passes to a fresh name (`let mono_inline_3 =
-key`), so two inlined SeqDict operations on one key hash two different names.
-While descending, the pass keeps an alias map from a name bound by
-`let n = m`, `m` a local, to the root variable `m` stands for, in the `let`'s
-body only. A hash call whose argument is an alias is compared, and bound, with
-the root in its place, so `let mono_cse_0 = FNV.hash key` is written with the
-root name. Two rules keep the root meaning the variable the alias meant: any
-other binder `x` (a `let`, a destructuring, a local tail function's name or
-parameters) removes `x` from the map, as a name and as a root, in its scope;
-and the map is empty inside a closure body, which sees only its parameters
-and captures. The scope rule then checks the root.
-
-**Modes.** In `General` mode the pass merges every candidate above. In
-`HashOnly` mode, the default (`cse.hashMerge`), it merges hash calls only, and
-only those whose argument is, after alias resolution, a local variable; it
-skips a body with fewer than two hash calls and does not run the purity
-analysis, since the hash kernel is pure by its `KernelFacts` row
-(plans/seqdict-hash-once-per-function.md).
-
-The inserted `let`s carry no call staging information of their own. Only
-non-function values are bound, which is why candidates whose result is a
-function are excluded.
+**Modes.** `General` mode considers the candidates above. `HashOnly` mode, which is
+the one that runs by default, considers hash calls only, and only those whose argument
+is, after alias resolution, a local variable. It skips a body with fewer than two hash
+calls. It does not use `CsePurity`'s analysis: it asks `KernelFacts.hoistableFor` about
+the hash kernel.
 
 @docs run, Config, Mode
 @docs Stats, emptyStats, renderStats
@@ -90,8 +84,8 @@ import Set exposing (Set)
 {-| Counters for one run of the pass.
 
 `groups` and `merged` are counted before overlapping groups are dropped, so
-they can exceed what was applied: `groups` is groups that passed every test,
-and `merged` is their occurrences other than the first. `letsInserted` counts
+they can exceed what was applied: `groups` is groups that passed the evaluation
+and scope rules, and `merged` is their occurrences other than the first. `letsInserted` counts
 the groups actually bound, and `specsTouched` the bodies that received at least
 one. `shadowBlocked` counts groups dropped by the scope rule, and
 `budgetExhausted` counts groups of equal occurrences turned away because the
@@ -112,7 +106,7 @@ type alias Stats =
     }
 
 
-{-| All counters at zero.
+{-| Counters that are all zero.
 -}
 emptyStats : Stats
 emptyStats =
@@ -157,10 +151,12 @@ renderStats s =
 
 A step's first letter classifies it. `u` is unconditional: call function and
 arguments, tail call arguments, list, tuple and record elements, the record of
-an access or update, the bound expression and body of a `let`, the body of a
-destructuring, and the first condition of an `if`. `b` is conditional: later
-`if` conditions, every `if` branch and the final `else`, `case` branches, and
-expressions inline in a `case` decision tree. `c` is the body of a closure. The
+an access, the record and the new values of an update, the bound expression and
+body of a `let`, the body of a destructuring, and the first condition of an `if`.
+The body of a local tail-recursive function counts as the bound expression of its
+`let`. `b` is conditional: later `if` conditions, every `if` branch and the final
+`else`, `case` branches, and expressions inline in a `case` decision tree. `c` is
+the body of a closure. The
 rest of the step says which child it is, so two different expressions in one
 body never share a path.
 
@@ -201,9 +197,9 @@ hasClosure =
 source regions zeroed, after alias resolution for a hash call; occurrences are
 grouped by equal `shape`. `orig` is the call as written, and `canonical` the
 call a group binds: `orig` with aliases resolved for a hash call, `orig` itself
-otherwise. `binders` holds the names bound by lets and destructurings
-above the occurrence, and a local tail-recursive function's parameters within
-its body, each with the length of the path at which it comes into scope.
+otherwise. `binders` holds the names of the lets and destructurings whose bodies
+the occurrence is in, and the parameters of the local tail-recursive functions whose
+definitions it is in, each with the length of the path at which it comes into scope.
 
 -}
 type alias Occ =
@@ -218,7 +214,7 @@ type alias Occ =
     }
 
 
-{-| A group that passed every test: where its `let` goes (`lca`), the path
+{-| A group that passed the evaluation and scope rules: where its `let` goes (`lca`), the path
 keys of its occurrences, the expression it binds, that expression's type, and
 the name it binds it to.
 -}
@@ -235,8 +231,14 @@ type alias Group =
 -- ENTRY
 
 
-{-| What the pass merges: every candidate (`General`, `cse.enabled`), or only hash
-calls (`HashOnly`, `cse.hashMerge`). The module docstring describes both.
+{-| Which calls the pass considers.
+
+`General` considers the candidates the module docstring defines, hash calls among
+them. The setting `cse.enabled` selects it.
+
+`HashOnly` considers only hash calls whose argument is a local variable once aliases
+are resolved. The setting `cse.hashMerge` selects it when `cse.enabled` is off.
+
 -}
 type Mode
     = General
@@ -244,7 +246,7 @@ type Mode
 
 
 {-| The pass's settings: the cost floor of a candidate other than a hash call,
-the cap on groups per body, and the mode.
+the cap on groups per body, and the mode. `HashOnly` does not read `minCost`.
 -}
 type alias Config =
     { minCost : Int, maxPerDef : Int, mode : Mode }
@@ -253,16 +255,16 @@ type alias Config =
 {-| Runs the pass over the body of every `MonoDefine` and `MonoTailFunc` node in
 the graph, and returns the rewritten graph with the counters.
 
-Candidates other than hash calls must cost at least `minCost` by
-`CsePurity.costOf`, and at most `maxPerDef` groups are bound in each body. Only those bodies change: every
-other node, the empty slots of the node array, and every node's index are
-kept, and no node is added or removed.
+At most `maxPerDef` groups are bound in each body. The other nodes, the empty slots of
+the node array, and every node's index are kept, and no node is added or removed. The
+names the pass binds restart at `mono_cse_0` in each node, so the pass is not meant for
+a graph it has already been run on.
 
 -}
 run : Config -> Mono.MonoGraph -> ( Mono.MonoGraph, Stats )
 run cfg ((Mono.MonoGraph g) as graph) =
     let
-        -- HashOnly mode admits hash calls on the kernel's row alone.
+        -- HashOnly mode never consults the oracle: it goes by the hash kernel's own row.
         oracle =
             case cfg.mode of
                 General ->
@@ -271,8 +273,7 @@ run cfg ((Mono.MonoGraph g) as graph) =
                 HashOnly ->
                     { safeSpecs = BitSet.empty, mergeableSpecs = BitSet.empty }
 
-        -- `mono_cse_N` is numbered per node from 0: the pass runs once, so a
-        -- node holds no such name before it (plans/incremental-front-end-03-order-free-output.md B2).
+        -- Each node is numbered from 0, so its names do not depend on the nodes before it.
         ( nodes1, stats1 ) =
             Array.foldl
                 (\maybeNode ( acc, st ) ->
@@ -320,12 +321,8 @@ rewriteNode oracle cfg node stats counter =
 
 
 {-| Returns `body` with every kept group merged, together with the updated
-counters and the next `mono_cse_N` number.
-
-Occurrences are bucketed by kind tag and then by result type before groups are
-formed in each bucket. The order buckets are visited in decides which of two
-overlapping groups is kept.
-
+counters and the next `mono_cse_N` number. In `HashOnly` mode a body with fewer than
+two hash calls is returned as it is.
 -}
 rewriteBody : CsePurity.Oracle -> Config -> MonoExpr -> Stats -> Int -> ( MonoExpr, Stats, Int )
 rewriteBody oracle cfg body stats counter =
@@ -336,7 +333,12 @@ rewriteBody oracle cfg body stats counter =
         rewriteBodyWith oracle cfg body stats counter
 
 
-{-| `rewriteBody` without the `HashOnly` pre-scan.
+{-| Returns what `rewriteBody` does, without counting the hash calls first.
+
+Occurrences are bucketed by kind tag and then by result type before groups are
+formed in each bucket. The order in which groups are formed decides which of two
+overlapping groups is kept.
+
 -}
 rewriteBodyWith : CsePurity.Oracle -> Config -> MonoExpr -> Stats -> Int -> ( MonoExpr, Stats, Int )
 rewriteBodyWith oracle cfg body stats counter =
@@ -507,8 +509,8 @@ formGroups cfg members ( groups, stats, counter ) =
 list order.
 
 Two groups overlap when an occurrence of one is equal to, inside, or around an
-occurrence of the other. A group binds one of its occurrences exactly as written,
-so an occurrence of another group inside it would not be replaced, and an
+occurrence of the other. A group binds one of its occurrences without rewriting
+what is inside it, so an occurrence of another group inside it would not be replaced, and an
 occurrence around it would remove it. A group's LCA is above all its
 occurrences, so a group whose LCA lay inside another's occurrence would overlap
 it too.
@@ -577,10 +579,8 @@ commonPrefix a b =
 
 
 {-| Returns the names of the `MonoVarLocal`s in an expression, not looking
-inside a closure's capture expressions.
-
-It does not remove names the expression binds itself.
-
+inside a closure's capture expressions. Names the expression binds itself are
+included, and a name that only a `case` or a destructuring reads is not.
 -}
 freeLocals : MonoExpr -> Set Name
 freeLocals root =
@@ -663,8 +663,8 @@ bodyAliases def aliases =
 
 
 {-| Adds to `acc` every candidate occurrence in `expr` and below it, except
-inside closure capture expressions, given the path to `expr`, the names bound
-inside the body that are in scope there, and the alias map in force there.
+inside closure capture expressions, given the path to `expr`, its `binders` as `Occ`
+describes them, and the alias map in force there.
 -}
 collect : Env -> MonoExpr -> Path -> List ( Int, Name ) -> Aliases -> List Occ -> List Occ
 collect env expr path binders aliases acc =
@@ -930,7 +930,8 @@ hashArgumentIsLocal expr =
             False
 
 
-{-| Returns the number of hash calls in `expr`, closure bodies included.
+{-| Returns the number of hash calls in `expr`, closure bodies included and
+closures' capture expressions left out.
 -}
 countHashCalls : MonoExpr -> Int
 countHashCalls expr =
@@ -944,8 +945,8 @@ countHashCalls expr =
         (childrenOf expr)
 
 
-{-| Returns whether an expression contains a `let`, a destructuring, a `case` or
-a closure.
+{-| Returns whether an expression is or contains a `let`, a destructuring, a `case`
+or a closure.
 -}
 hasBinderOrClosure : MonoExpr -> Bool
 hasBinderOrClosure root =
@@ -977,7 +978,7 @@ hasBinderOrClosure root =
 {-| Returns `expr`, found at `path`, with the groups applied: an occurrence
 becomes a reference to its group's name, and a node that is some groups' LCA is
 rebuilt and then wrapped in one `let` per group. Each `let` binds its group's
-bound expression as written, not a rebuilt copy.
+`bound` as it is, not a rebuilt copy.
 -}
 rebuild : Dict String ( Name, Mono.MonoType ) -> Dict String (List Group) -> Path -> MonoExpr -> MonoExpr
 rebuild byOcc byLca path expr =
@@ -1007,8 +1008,8 @@ rebuild byOcc byLca path expr =
                         groups
 
 
-{-| Returns `expr` with `rebuild` applied to each child, using the same steps
-as `collect`.
+{-| Returns `expr` with `rebuild` applied to each child that `collect` visits, using
+the same steps as `collect`. A closure's capture expressions stay as they are.
 -}
 rebuildChildren : Dict String ( Name, Mono.MonoType ) -> Dict String (List Group) -> Path -> MonoExpr -> MonoExpr
 rebuildChildren byOcc byLca path expr =

@@ -1,15 +1,17 @@
 module FunctionParameterSetReadEarlyTest exposing (main)
 
-{-| A lambda inside a tuple between the two functions it is called with.
+{-| A lambda that stands in a tuple between the two functions it is called with calls the right one
+each time.
 
-`x`, `y` and the parameter of `g` have one type, so their arrows share one lambda set. The parts of
-the tuple are translated in order, and a lambda's parameter types are read when the lambda is
-translated. The set then held `inc` only, so `f 10` was compiled as a direct call of `inc`, and the
-second result was 11. A lambda's parameters are now read as unknown (LSS\_046).
+`x`, `y` and the parameter of `g` have one type, so they share one lambda set, which is the
+monomorphizer's record of the functions a value can be. The parts of the tuple are translated in
+order, so when the lambda in the middle is translated the set holds `inc` but not yet `dec`. Its
+parameter must therefore be read as unknown. Read as `inc` alone, `f 10` would be a direct call of
+`inc`, and the second result would be 11 instead of 9.
 
-A call's lambda arguments are translated after the other arguments for this reason (LSS\_043), but
-not a lambda wrapped in something else, here a `case`, or in a data literal. Found 2026-12-23; see
-plans/incremental-front-end-05-skip-global-phase.md, "Parameter-set fix as landed".
+Lambda literals that are themselves arguments of a call are translated after the other arguments,
+which avoids the problem there. That does not reach a lambda wrapped in something else, such as the
+`case` here, or in a data literal.
 
 -}
 
@@ -18,14 +20,21 @@ plans/incremental-front-end-05-skip-global-phase.md, "Parameter-set fix as lande
 import Html exposing (text)
 
 
+{-| Returns `x + 1`.
+-}
 inc x =
     x + 1
 
 
+{-| Returns `x - 1`.
+-}
 dec x =
     x - 1
 
 
+{-| Returns the results of calling the middle part of a tuple with `inc` and with `dec`. For `k` of
+1 that part applies its argument to 10.
+-}
 wrapped k =
     (\( x, g, y ) -> [ g x, g y ])
         ( inc

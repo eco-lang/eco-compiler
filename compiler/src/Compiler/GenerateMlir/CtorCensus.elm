@@ -5,32 +5,37 @@ module Compiler.GenerateMlir.CtorCensus exposing
     , levelOf, payloadClass
     )
 
-{-| The constructor census (plans/constructor-representation-levels.md §3, unit
-M0): every `eco.construct.custom` and `eco.make.custom` the compiler emits is
-tagged with the id of its constructor class, and the runtime counts, per id,
-the allocations, the SSA constructions and the minor-GC promotions.
+{-| The constructor census: a count, for each kind of constructor in a program, of
+how often a run builds it, which shows what a change to the representation of
+constructors could save.
 
-A class is a constructor of a custom type together with the type's level and a
-payload class:
+The compiler gives constructors that have fields a _census id_ and attaches it
+to the ops that build them. The native runtime counts by id: the values these ops
+build on the heap, those they build without a heap object, and those a minor
+collection promoted. This module assigns the ids and writes the table that says
+what each one stands for; `scripts/ctor-census.py` joins the table with the
+counts of a run. Not every op that builds a constructor carries an id: the `Just`
+that `Compiler.GenerateMlir.StringSpan` builds does not.
 
-  - level 1: one constructor with one field; level 2: one constructor with
-    several fields; level 3: several constructors with at most one field each;
-    level 4: the rest.
-  - the payload class says, for a level-1 constructor, whether its field is
-    `boxed` or `unboxed` (Int, Float, Char), and for a one-field constructor of
-    a level-3 type, whether the field type is admissible for the nullable
-    representation (`adm`, `spare` when it needs a spare null word, `inadm`; see
-    `Compiler.MonoOpt.NullableMaybe.censusClass`).
-    It is `-` otherwise. A `+kv` suffix marks a kernel-visible type
-    (`Compiler.MonoOpt.KernelVisible`, MONO_032).
-  - the tagged column is the F1 tagged-word form of a constructor of a type with
-    two or more constructors (`Compiler.MonoOpt.TaggedUnions`,
-    plans/constructor-representation-followups.md F1.0): `bare`, an `alloc-*`
-    reason, or `excluded-<reason>`; `-` for a one-constructor type.
+An id stands for a _class_. A class is a constructor, named by its module, type
+and name, together with:
 
-Ids start at 1 and are at most 32,767, the width of the header field the
-runtime keeps them in; id 0 is "unattributed". The table is written by
-`render` and joined with the runtime's counts by `scripts/ctor-census.py`.
+  - The type's _level_: 1 for one constructor with at most one field, 2 for one
+    constructor with several fields, 3 for several constructors with at most one
+    field each, and 4 for the rest.
+  - The number of fields of the constructor.
+  - The _payload class_, which says something about the only field of a
+    constructor (see `payloadClass`). The suffix `+kv` marks a type that kernel
+    code can see into (`Compiler.MonoOpt.KernelVisible`).
+  - The _tagged label_, which says how `Compiler.MonoOpt.TaggedUnions` would
+    represent the constructor, or why it leaves the type alone. It is `-` for a
+    type that module makes no decision about, such as one with a single
+    constructor.
+
+The type arguments are not part of a class, so instantiations of a type that
+agree on all of this share an id.
+
+Ids start at 1. The id 0 stands for no class in the table.
 
 @docs Table, empty, build, isOn
 @docs idForShape, idForBytesFusionJust
@@ -46,7 +51,13 @@ import Dict exposing (Dict)
 import Set
 
 
-{-| The census classes of one program, by the key `idForShape` looks up.
+{-| The census classes of one program.
+
+`byShape` gives the id of a constructor under the key `shapeKey` makes, and that
+of the `Just` of bytes decoder fusion under `bytesFusionJustKey`. `rows` lists
+the classes that have an id, in order of id, each as the tab-separated columns
+`render` prints after it. `on` is whether the census is on.
+
 -}
 type alias Table =
     { byShape : Dict String Int
@@ -70,12 +81,16 @@ isOn table =
     table.on
 
 
+{-| The largest census id. The native runtime keeps the id of a heap value in 14
+bits of the value's header.
+-}
 maxId : Int
 maxId =
     16383
 
 
-{-| The level of a custom type with constructors `shapes`.
+{-| Returns the level of a custom type with the given constructors, from 1 to 4,
+as the module docstring defines it.
 -}
 levelOf : List Mono.CtorShape -> Int
 levelOf shapes =
@@ -95,8 +110,23 @@ levelOf shapes =
                 4
 
 
-{-| The payload class of the constructor `shape` of a type with constructors
-`shapes` (see the module docs).
+{-| Returns the payload class of one constructor of `customType`, whose
+constructors are `shapes`. `shapesOf` looks up the constructors of any type.
+
+For a level 1 constructor with a field, the class is `unboxed` when the field is
+an `Int`, `Float` or `Char`, and `boxed` otherwise.
+
+For the constructor with a field of `Maybe`, or of another type with exactly one
+constructor without fields and one with a single field, the class says whether
+the type could be _nullable_, which is to store the field itself in place of an
+object holding it. It is `inadm` when the field's type does not allow that,
+`spare` when the values of the field's type are taken to clash with the word
+tried first for the other constructor, so that another word is needed, and `adm`
+otherwise. The answer looks at this field alone, so it can differ from what
+`Compiler.MonoOpt.NullableMaybe` chooses for the program.
+
+For any other constructor the class is `-`.
+
 -}
 payloadClass : (Mono.MonoType -> Maybe (List Mono.CtorShape)) -> Mono.MonoType -> List Mono.CtorShape -> Mono.CtorShape -> String
 payloadClass shapesOf customType shapes shape =
@@ -129,6 +159,9 @@ payloadClass shapesOf customType shapes shape =
             "-"
 
 
+{-| Returns whether a type has the shape of `Maybe`: two constructors, one without
+fields and one with a single field.
+-}
 maybeShaped : List Mono.CtorShape -> Bool
 maybeShaped shapes =
     case List.map (\s -> List.length s.fieldTypes) shapes |> List.sort of
@@ -139,13 +172,28 @@ maybeShaped shapes =
             False
 
 
+{-| Returns the key of a constructor in `Table.byShape`, made from its name and
+field types. Lambda sets are not part of the key.
+-}
 shapeKey : String -> List Mono.MonoType -> String
 shapeKey ctorName fieldTypes =
     ctorName ++ "|" ++ String.join "," (List.map Mono.toComparableLayoutType fieldTypes)
 
 
-{-| Builds the census table from the program's constructor shapes, or `empty`
-when `on` is false.
+{-| Builds the census table of a program, or returns `empty` when the first
+argument is `False`.
+
+The other arguments are the kernel-visible types, each as its module and name;
+the tagged labels of constructors, by type (`TaggedUnions.censusLabels`); and
+the constructors of the program's custom types.
+
+Classes are numbered from 1 in the sorted order of their columns. Constructors
+without fields get no class. The table also has a class for the `Just` that
+bytes decoder fusion builds, whether or not the program contains one.
+
+When there are more classes than ids, the classes past the last id get 0 and no
+row.
+
 -}
 build : Bool -> List ( String, String ) -> Mono.LayoutMap (List ( String, String )) -> Mono.LayoutMap (List Mono.CtorShape) -> Table
 build on kernelVisible tagCensus ctorShapes =
@@ -160,7 +208,7 @@ build on kernelVisible tagCensus ctorShapes =
             kv =
                 Set.fromList kernelVisible
 
-            -- ( class key, shape key ) for every constructor with fields.
+            -- Pairs of class key and shape key; the last is the bytes fusion `Just`.
             entries : List ( String, String )
             entries =
                 Mono.layoutMapFoldl
@@ -254,19 +302,28 @@ build on kernelVisible tagCensus ctorShapes =
         }
 
 
+{-| The class of a `Just` that bytes decoder fusion builds. Its payload class is
+`bf`.
+-}
 bytesFusionJustClass : String
 bytesFusionJustClass =
     String.join "\t" [ "3", ModuleName.toComparableCanonical ModuleName.maybe, "Maybe", "Just", "1", "bf", "-" ]
 
 
+{-| The key in `Table.byShape` of a `Just` that bytes decoder fusion builds.
+-}
 bytesFusionJustKey : String
 bytesFusionJustKey =
     "Just|<bytes-fusion>"
 
 
-{-| The census id of a construction of the constructor `ctorName` with field
-types `fieldTypes`, or `Nothing` when the census is off. A constructor the
-table does not know gets id 0.
+{-| Returns the census id of the constructor with the given name and field types,
+0 when the table does not have it, or `Nothing` when the census is off.
+
+The lookup does not see which type the constructor belongs to. When two types
+have constructors with the same name and field types, both get the id of the
+class that sorts first.
+
 -}
 idForShape : Table -> String -> List Mono.MonoType -> Maybe Int
 idForShape table ctorName fieldTypes =
@@ -277,8 +334,9 @@ idForShape table ctorName fieldTypes =
         Nothing
 
 
-{-| The census id of a `Just` that bytes decoder fusion builds, whose payload
-type it knows only as an MLIR type.
+{-| Returns the census id of a `Just` that bytes decoder fusion builds, or
+`Nothing` when the census is off. Fusion knows the type of the field only as an
+MLIR type, so it cannot use `idForShape`.
 -}
 idForBytesFusionJust : Table -> Maybe Int
 idForBytesFusionJust table =
@@ -289,8 +347,9 @@ idForBytesFusionJust table =
         Nothing
 
 
-{-| The table as tab-separated text, one class per line:
-`id level home type ctor fields payload tagged`.
+{-| Writes the table as tab-separated text: a line of column names, then one line
+for each class. The columns are `id`, `level`, `home`, `type`, `ctor`, `fields`,
+`payload` and `tagged`.
 -}
 render : Table -> String
 render table =

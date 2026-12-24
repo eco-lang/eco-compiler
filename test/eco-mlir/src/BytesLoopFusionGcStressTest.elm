@@ -1,8 +1,9 @@
 module BytesLoopFusionGcStressTest exposing (main)
 
-{-| A thousand 8,000-byte buffers, each encoded from a fresh list and decoded with a count-based `Bytes.Decode.loop`, all decode back to the lists they were encoded from.
+{-| A thousand 8,000-byte buffers, each encoded from a fresh list and decoded with a count-based
+`Bytes.Decode.loop`, all decode back to the lists they were encoded from.
 
-For each `k` from 0 to 999, `itemsFor k` gives 8,000 bytes, which are encoded
+For each `k` from 0 to 999, `itemsFor k` gives 8,000 items, which are encoded
 with `Bytes.Encode.sequence` and decoded by a loop that reads 8,000 unsigned
 bytes and ends with `Done (List.reverse acc)`, so the list comes out in read
 order. The program allocates a good deal per buffer, in the item list, the
@@ -14,20 +15,18 @@ fail to decode, and the total number of items decoded. The test expects
 
 ## eco
 
-Exercises fused `Bytes.Decode.loop` decodes under GC, in the shape of
-test/eco-mlir/src/BytesLoopFusionRealOrderTest.elm with `Done (List.reverse acc)`. An 8,000-byte
-buffer is just below the 8 KiB large-object threshold, so it lives in the nursery, where a minor
-GC moves it. About 1 MB is allocated per buffer, so minor GCs run between and around the fused
-decodes at the default 64 MB eden. A fused decoder or encoder holding a stale pointer into a
-moved buffer, or a fused loop list built wrong across a collection, shows up as mismatches.
+The decode loop is fused, which the CHECK-MLIR lines assert, and runs in a program that keeps the
+native garbage collector busy. An 8,000-byte buffer is just below the 8 KiB large-object threshold,
+so it is allocated in the nursery, where a minor collection can move it. A stale pointer into a
+moved buffer, or a decoded list built wrongly around a collection, would show up as mismatches.
+The number of buffers is chosen so that the program allocates several times the default size of the
+nursery, and collections run between and around the decodes.
 
-Not exercised: a GC while the loop's read cursor is live. The loop body has no GC point:
-runtime/src/codegen/Passes/EcoListTemplate.cpp turns its cons cells into
-`eco_scratch_push_scalar` calls (gc-leaf), and `eco_scratch_finish`
-(runtime/src/allocator/RuntimeExports.h) builds the list after the loop. A GC with a live
-encoder cursor is test/eco-mlir/src/BytesFusedEncodeCursorSurvivesGCTest.elm; one with live
-decoder cursors is test/span-codegen/span_cursor_survives_minor_gc.mlir. The CHECK-MLIR lines assert
-the decode loop was fused.
+Among what is not tested: a collection while the loop's read cursor is live. The loop does not
+allocate on the Elm heap, because `runtime/src/codegen/Passes/EcoListTemplate.cpp` turns its conses
+into pushes onto a scratch stack and builds the list after the loop.
+`test/eco-mlir/src/BytesFusedEncodeCursorSurvivesGCTest.elm` covers a live encoder cursor, and
+`test/span-codegen/span_cursor_survives_minor_gc.mlir` live decoder cursors.
 
 -}
 
@@ -41,11 +40,15 @@ import Bytes.Encode as E
 import Html exposing (text)
 
 
+{-| Returns 8,000 numbers from 0 to 255, in a sequence that depends on `k`.
+-}
 itemsFor : Int -> List Int
 itemsFor k =
     List.map (\i -> modBy 256 (i * 7 + k)) (List.range 0 7999)
 
 
+{-| Decodes 8,000 unsigned bytes into a list in read order, with the loop under test.
+-}
 decodeAll : Bytes -> Maybe (List Int)
 decodeAll bytes =
     D.decode

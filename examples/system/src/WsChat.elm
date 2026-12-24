@@ -1,6 +1,7 @@
 module WsChat exposing (main)
 
-{-| A WebSocket chat server: every text message a client sends goes to all connected clients.
+{-| A WebSocket chat server: a text message from one client is sent to every client in the chat, the
+sender included.
 
     eco make src/WsChat.elm --output=ws-chat && ./ws-chat 9002
     or: eco run src/WsChat.elm -- 9002
@@ -10,9 +11,12 @@ Open `http://127.0.0.1:9002/` in a few browser windows (the page is a small chat
 
     ./ws-client ws://127.0.0.1:9002/chat
 
-The port is the first argument (default 9002). Each client gets a name (`guest1`, `guest2`, ...);
-joins and leaves are announced. Messages arrive through `WebSocket.onMessage` subscriptions, one per
-connection. The server runs until the process is stopped.
+The port is the first argument (default 9002). The server listens on `127.0.0.1`, so it is reached
+from the same machine. Once listening, it runs until the process is stopped.
+
+Each client gets a name (`guest1`, `guest2`, ...); joins and leaves are announced. The connections
+are kept in the model, and messages arrive through `WebSocket.onMessage` subscriptions, one per
+connection.
 
 -}
 
@@ -27,12 +31,21 @@ import Task
 import WebSocket
 
 
+{-| A client in the chat: the name it is shown under, and its connection.
+-}
 type alias Client =
     { name : String
     , ws : WebSocket.WebSocket WebSocket.Whole
     }
 
 
+{-| The server, the clients in the chat, and the output streams the program reports to.
+
+`server` is `Nothing` until the server is listening. `clients` is keyed by the number in each
+client's name. `nextId` is the number for the next connection; one whose handshake fails uses its
+number up, so the names can skip numbers.
+
+-}
 type alias Model =
     { stdout : Stream.Writable Bytes
     , stderr : Stream.Writable Bytes
@@ -42,6 +55,23 @@ type alias Model =
     }
 
 
+{-| The answers to what the program asked for, and what clients do.
+
+`Started` is the answer to the request to listen made at the start.
+
+`Received` carries an HTTP request, which may ask to become a WebSocket, and its response.
+
+`Joined` is the outcome of a WebSocket handshake, with the number given to the client.
+
+`Said` carries a client's name and a message from it.
+
+`Left` carries the number of a client whose connection has ended, and how it ended.
+
+`Done` needs no action. It follows a log line or an attempt to send, whether or not that succeeded.
+
+`Exit` follows the report of a failure to listen, and carries the exit status.
+
+-}
 type Msg
     = Started (Result Server.Error Server)
     | Received Request Response
@@ -52,6 +82,8 @@ type Msg
     | Exit Int
 
 
+{-| The program: a `Platform.worker` whose flags are the `System.Environment`.
+-}
 main : Platform.Program System.Environment Model Msg
 main =
     Platform.worker
@@ -61,6 +93,11 @@ main =
         }
 
 
+{-| Reads the port from the first argument and asks to listen on it.
+
+A missing argument, or one that is not a whole number, gives port 9002.
+
+-}
 init : System.Environment -> ( Model, Cmd Msg )
 init env =
     let
@@ -73,6 +110,16 @@ init env =
     )
 
 
+{-| Answers HTTP requests, and keeps the chat's clients up to date as they join, speak and leave.
+
+A request to open a WebSocket is treated as one whatever its path. Any other request gets the chat
+page at `/` and a 404 elsewhere. A client is added once its handshake has succeeded; it is told its
+name, and the chat, itself included, is told that it joined.
+
+When listening fails, the reason goes to stderr and the program then ends with status 1. A failed
+handshake is only reported.
+
+-}
 update : Msg -> Model -> ( Model, Cmd Msg )
 update msg model =
     case msg of
@@ -152,12 +199,15 @@ update msg model =
             ( model, System.exitWithCode code )
 
 
+{-| Creates a command that sends `text` to each of `clients`.
+-}
 broadcast : Dict Int Client -> String -> Cmd Msg
 broadcast clients text =
     Dict.values clients |> List.map (\client -> send client.ws text) |> Cmd.batch
 
 
-{-| Send a text message; a connection that is closing simply misses it.
+{-| Creates a command that sends a text message on one connection, ignoring a failure, such as that
+of a connection that is closing.
 -}
 send : WebSocket.WebSocket WebSocket.Whole -> String -> Cmd Msg
 send ws text =
@@ -165,11 +215,20 @@ send ws text =
         |> Task.attempt (\_ -> Done)
 
 
+{-| Creates a command that writes a line to `stream`, ignoring a failure.
+-}
 log : Stream.Writable Bytes -> String -> Cmd Msg
 log stream line =
     Stream.logLine line stream |> Task.perform (\_ -> Done)
 
 
+{-| Subscribes to the server's requests once there is a server, and to the messages and the end of
+each client's connection.
+
+The set follows the model: a client's subscriptions start when it is added to `clients` and stop
+when it is removed.
+
+-}
 subscriptions : Model -> Sub Msg
 subscriptions model =
     Sub.batch
@@ -191,6 +250,12 @@ subscriptions model =
         )
 
 
+{-| The chat page: a small client in HTML and JavaScript.
+
+It opens a WebSocket to `/chat` on the host it was loaded from, shows each message on a line and
+sends what is typed into its form.
+
+-}
 page : String
 page =
     """<!doctype html>

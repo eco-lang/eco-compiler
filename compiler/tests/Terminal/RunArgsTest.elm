@@ -1,29 +1,34 @@
 module Terminal.RunArgsTest exposing (suite)
 
-{-| Checks the command line of `eco run` (plans/eco-run-jit-09-cli.md):
-`Terminal.Run.parse`, which splits the arguments at the first `--` and chomps
-the part before it as `eco make` does, and `Terminal.Run.errorNote`, which
-points at `--` when an argument was probably meant for the program. Without
-these tests a program argument could be taken for one of eco's flags, `-O`
-could stop reaching the level, or a `make`-only flag such as `--output` could
-be accepted by `eco run`, with nothing else failing.
+{-| Checks the command line of `eco run`: `Terminal.Run.parse`, which splits the
+arguments at the first `--` and parses the part before it with the chompers of
+`eco make`, and `Terminal.Run.errorNote`, which points at `--` when an argument
+was probably meant for the program. Without these tests a program argument could
+be taken for one of eco's flags, `-O` could stop reaching the optimization level,
+or a flag that only `eco make` has, such as `--output`, could be accepted by
+`eco run`, with nothing else failing.
 
 There is no fixture: each test parses a literal command line. `FlagsData`
 holds functions, so the tests compare fields, never whole records; settings are
-applied to `Config.default`.
+applied to `Config.default`, whose optimization level is 2.
 
 What the tests establish:
 
-  - One `.elm` file gives dev mode and the output `Make.Run []`.
-  - Arguments after `--` reach `Make.Run` untouched and set none of eco's
-    flags; `-O` before `--` sets the level.
-  - `--debug`, `--optimize`, `--no-cache` and repeated `--local-package` are
+  - One `.elm` file gives neither `--debug` nor `--optimize` (dev mode) and the
+    output `Make.Run []`.
+  - Arguments after `--` reach `Make.Run` untouched, and an `-O3` among them does
+    not set the level; `-O1` before `--` does.
+  - `--debug` with `--optimize`, `--no-cache` and repeated `--local-package` are
     read.
-  - `--builddir=dev` is a bad value; `--output` and `--report` are unknown
-    flags, with the note about `--`.
+  - `--builddir=dev` is a bad value.
+  - `--output` and `--report` are unknown flags. For `--output` there is a note
+    about `--`.
   - `--split-codegen` and `--parallel-opt` are accepted and keep their values.
   - No file, two files, a file only after `--` and a file that is not `.elm`
-    are argument errors; only the two files get the note.
+    are argument errors. Two files get the note and no file gets none; the note
+    is not checked for the other two.
+
+Among what is not tested: `--config`, `--stats`, and the text of the note.
 
 -}
 
@@ -123,8 +128,8 @@ suite =
         ]
 
 
-{-| The path and the flags' fields that `Run.parse` gives, or the error
-described.
+{-| Returns the path and the flags' fields that `Run.parse` gives, or its error
+as `describeResult` words it.
 -}
 parsed : List String -> Result String ( String, Make.FlagsData )
 parsed strings =
@@ -136,14 +141,14 @@ parsed strings =
             Err (describeResult (Err err))
 
 
-{-| The settings the flags give, applied to `Config.default`.
+{-| Returns `Config.default` with the settings of the flags applied.
 -}
 settingsOf : Make.FlagsData -> Config.EcoConfig
 settingsOf f =
     List.foldl (\set c -> set c) Config.default f.settings
 
 
-{-| Whether the result is an argument error.
+{-| Returns whether the result is an argument error.
 -}
 isArgError : Result Error a -> Bool
 isArgError result =
@@ -155,7 +160,7 @@ isArgError result =
             False
 
 
-{-| A short description of a parse result, for failure messages.
+{-| Returns a short description of a parse result, for failure messages.
 -}
 describeResult : Result Error a -> String
 describeResult result =

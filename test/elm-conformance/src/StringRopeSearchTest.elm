@@ -1,14 +1,19 @@
 module StringRopeSearchTest exposing (main)
 
-{-| `String.indexes`, `split`, `contains`, `startsWith` and `endsWith` on Strings longer than 128 Ki
-units built by `++` and by `String.concat`, which eco keeps as ropes (a tree of the pieces) and
-searches piece by piece (plans/string-rope-search-in-place.md W4). The results must be elm/core's,
-which the JavaScript run gives.
+{-| eco keeps a long String built by `++` or `String.concat` as a rope, a tree of its pieces, and
+can search it piece by piece. A match that spans two pieces is the one such a search would miss.
+This program runs `String.indexes`, `split`, `contains`, `startsWith` and `endsWith` on ropes of
+more than 128 Ki units. The results must be elm/core's, which the JavaScript run gives.
 
 The text is 200 chunks of 1,024 units: `abcdefgh` 127 times, `aaa`, and the chunk's number in five
 digits. Needles include ones that span the join of two chunks (`9abcdefgh`, `00042abcdefgh`), the
-self-overlapping `aa` (matches never overlap, as in elm/core), absent ones, and affixes that match and
-do not. The same is checked on a third String, the two joined around an `é`. Only ASCII is printed.
+self-overlapping `aa` (matches never overlap, as in elm/core), absent ones, and affixes that match
+and do not. `concat-same` checks four results on the text built by `String.concat`, and `mixed`
+checks a third String, the two joined around an `é`. Only ASCII is printed.
+
+A rope that is searched repeatedly may be searched through a flat copy instead, which
+`RopeSearchRepeatTest` is about.
+
 -}
 
 -- CHECK: indexes-aa: (200,[1016,2040,3064,4088,5112])
@@ -20,16 +25,22 @@ do not. The same is checked on a third String, the two joined around an `é`. On
 -- CHECK: mixed: ((400,[10239,20479,30719]),[True,True,True],(401,[204800]))
 
 
+{-| Returns chunk number `i` of the text, 1,024 units.
+-}
 chunk : Int -> String
 chunk i =
     String.repeat 127 "abcdefgh" ++ "aaa" ++ String.padLeft 5 '0' (String.fromInt i)
 
 
+{-| The text built by appending one chunk at a time.
+-}
 byAppend : String
 byAppend =
     List.foldl (\i acc -> acc ++ chunk i) "" (List.range 0 199)
 
 
+{-| The same text built by one `String.concat`.
+-}
 byConcat : String
 byConcat =
     String.concat (List.map chunk (List.range 0 199))

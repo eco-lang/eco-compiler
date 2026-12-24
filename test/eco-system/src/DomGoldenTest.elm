@@ -1,11 +1,20 @@
 module DomGoldenTest exposing (main)
 
-{-| The serializer goldens (plans/elm-html-native-kernel.md Appendix D.1), checked
-through both serializers: `Html.Dom.toString` (natively the C++ HtmlWriter) and
-`Html.Dom.render << Html.Dom.fromNode` (the Elm reference). Every case has at
-most one attribute whose order could matter, so the JS target gives the same
-text (D16). Cases 14-16 also accept the replacement text of elm/virtual-dom's
-DEV-mode filters, which the JS test runner uses; native follows PROD (D10).
+{-| `Html.Dom` has two serializers, `htmlToString` over `Html` and `toString` over a `Node`, and
+without these tests they could drift apart or both write wrong markup. Each case is serialized by
+both, the second time through `Html.Dom.fromHtml` on a line marked `ref`, and the two lines are
+compared with the same expected text. Natively `htmlToString` is written in C++ and `toString` in
+Elm. Under JavaScript `htmlToString` is itself `toString` over a copy of the tree, so there the two
+lines do not test separate implementations.
+
+The cases cover, among others, escaping, the joining of classes, styles, void elements, dropped and
+renamed attributes, unsafe tag and attribute names, `textarea`, namespaces, and lazy, keyed and
+mapped nodes. They are meant not to depend on attribute order, which may differ under JavaScript.
+
+Cases 14 to 16 hold unsafe URLs. Their patterns accept an empty value, which is what the native
+kernel writes, or the warning that elm/virtual-dom puts in its place in a build without
+`--optimize`, which is how the JavaScript test runner compiles.
+
 -}
 
 -- BOXES: 0
@@ -93,11 +102,15 @@ import System
 import VirtualDom
 
 
+{-| Returns an element in the SVG namespace.
+-}
 svgNode : String -> List (Attribute msg) -> List (Html msg) -> Html msg
 svgNode =
     VirtualDom.nodeNS "http://www.w3.org/2000/svg"
 
 
+{-| The trees to serialize, each with the number that starts its two output lines.
+-}
 cases : List ( Int, Html () )
 cases =
     [ ( 1, text "a<b>&\"'" )
@@ -138,6 +151,8 @@ cases =
     ]
 
 
+{-| The output: for each case the text from `htmlToString`, then the one from `toString`.
+-}
 lines : List String
 lines =
     List.concatMap

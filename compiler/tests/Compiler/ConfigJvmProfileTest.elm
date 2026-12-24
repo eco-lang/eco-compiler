@@ -1,26 +1,26 @@
 module Compiler.ConfigJvmProfileTest exposing (suite)
 
 {-| Checks the JVM profile embedded in the compiler (`Compiler.Config.jvmProfile`
-and `forJvm`, E11, plans/jvm-phase2-08-driver.md) against
-`test/jvm/eco-jvm-profile.json`, the file the JVM test corpus is compiled with
-(JVM_PROFILE_001). A `.jar` build and a corpus build must compile under the
-same settings.
+and `forJvm`) against `test/jvm/eco-jvm-profile.json`, the file the JVM test
+corpus is compiled with. A `.jar` build and a corpus build must compile under
+the same settings, or the corpus would test code that users do not get.
 
 Elm tests cannot read files, so `profileJson` below is a copy of that file,
 and `test/scripts/jar-output.test.js` checks that the copy and the file are
-the same JSON. Its two marker lines must stay as they are.
+the same JSON. That script finds the copy by its marker line, so the line must
+stay as it is.
 
 What the tests establish:
 
-  - The file decodes to `forJvm Config.default`, so the two give one
-    configuration, and so one `Config.hash`.
-  - Every profile setting is in the file with its forced value, and the file
-    sets no other key (it has exactly as many Bool values as the profile has
-    settings).
-  - `forJvm` overrides a configuration that sets the keys the other way, and
-    leaves every other setting alone.
-  - `forJvm` changes the default's hash: jar and native builds never share
-    artifacts.
+  - The copy decodes to `forJvm Config.default`, and has the same
+    `Config.hash`.
+  - Every profile setting is in the copy with its forced value, and the copy
+    has exactly as many Bool values as the profile has settings, so it sets no
+    other Bool.
+  - `forJvm` overrides a configuration that sets every profile key the other
+    way, and leaves `constThunks`, which is not in the profile, alone.
+  - `forJvm` changes the default's hash, so a jar build and a native build
+    with the default settings have different cache keys.
 
 -}
 
@@ -73,7 +73,8 @@ profileJson =
 -- END test/jvm/eco-jvm-profile.json
 
 
-{-| The decoder for the Bool at a dotted key, `Nothing` when absent.
+{-| Produces a decoder for the Bool at the path of object keys `names`, which
+gives `Nothing` when a key on the way is absent.
 -}
 probe : List String -> D.Decoder () (Maybe Bool)
 probe names =
@@ -85,7 +86,8 @@ probe names =
             D.optionalField name (probe rest) Nothing
 
 
-{-| The number of `true` and `false` values in a JSON text.
+{-| Returns how often `true` and `false` occur in `text`. For JSON whose strings
+hold neither word, that is its number of Bool values.
 -}
 boolCount : String -> Int
 boolCount text =

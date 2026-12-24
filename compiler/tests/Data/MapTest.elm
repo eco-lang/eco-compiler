@@ -23,7 +23,7 @@ What the tests establish, for a fuzzed list of entries:
     list and for a key absent from it.
 
 Among what is not tested: that the two dictionaries have the same internal
-tree shape, which nothing can observe.
+tree shape, which no function of `Data.Map` shows.
 
 -}
 

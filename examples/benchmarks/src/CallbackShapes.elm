@@ -1,26 +1,29 @@
 module CallbackShapes exposing (benchArrayFilterKernel, benchBytesMapLambda, benchListAccessor, benchListAnyKernel, benchListFilterPap, benchListMap2Kernel, benchStringFilterCharPap, benchStringMapKernel)
 
-{-| Workloads for plans/eco-span-06-eta-expand.md: callbacks of shapes that eco applies through a closure
-today rather than calling directly, one workload per shape.
+{-| These workloads time functions that take a callback, with callbacks of several shapes, so that a
+shape that is slow to call shows up. A callback's shape is how it is written: an accessor, a partial
+application, a lambda that captures, or a kernel function, which is a function implemented outside
+Elm. Each workload takes a number of rounds and returns whether its total was right.
 
   - `benchListAccessor` (cb-list-accessor): `List.map .v`, an accessor.
-  - `benchListAnyKernel` (cb-list-any-kernel): `List.any isNaN`, a kernel called inside elm/core's own
-    `any` loop (an ordinary call site, not a template).
-  - `benchListFilterPap` (cb-list-filter-pap): `List.filter (String.startsWith p)`, a partial application.
-  - `benchListMap2Kernel` (cb-list-map2-kernel): `List.map2 (+)`, a kernel given to a call-site template.
-  - `benchArrayFilterKernel` (cb-array-filter-kernel): `Array.filter isInfinite`, a kernel called inside the
-    lambda `Array.filter` gives `foldr`.
-  - `benchStringMapKernel` (cb-string-map-kernel): `String.map Char.toUpper`, a kernel.
-  - `benchStringFilterCharPap` (cb-string-filter-char): `String.filter ((/=) sep)`, a partial application
-    holding a `Char`.
-  - `benchBytesMapLambda` (cb-bytes-map-lambda): `Bytes.Decode.map` with lambdas that capture, in
-    decoders eco fuses.
+  - `benchListAnyKernel` (cb-list-any-kernel): `List.any isNaN`, a kernel function.
+  - `benchListFilterPap` (cb-list-filter-pap): `List.filter (String.startsWith p)`, a partial
+    application of a kernel function.
+  - `benchListMap2Kernel` (cb-list-map2-kernel): `List.map2 (+)`, a kernel function written as an
+    operator.
+  - `benchArrayFilterKernel` (cb-array-filter-kernel): `Array.filter isInfinite`, a kernel function
+    that `Array.filter` calls from a lambda of its own.
+  - `benchStringMapKernel` (cb-string-map-kernel): `String.map Char.toUpper`, a kernel function.
+  - `benchStringFilterCharPap` (cb-string-filter-char): `String.filter ((/=) sep)`, a partial
+    application holding a `Char`.
+  - `benchBytesMapLambda` (cb-bytes-map-lambda): `Bytes.Decode.map` with lambdas that capture an
+    `Int`.
 
-Each runs `size` rounds and checks its total against a closed form or against values built without the
-callback under test. The List inputs alternate between a list consed in a `List.foldl` callback and its
-double `List.reverse`. Natively both are chunked (EcoListTemplate Phase 1 rewrites the foldl cons loop, as
-for ListSpans' `cells`); on the JVM the first is a spine of cons cells and the second a chunk (`List.reverse`
-is a chunk producer since phase 6).
+The List inputs alternate between a list built by consing and the same elements passed twice through
+`List.reverse`, because how a list was built can decide how it is laid out in memory.
+
+The expected totals are closed forms, except in `benchStringMapKernel`, which compares with
+upper-case text.
 
 -}
 
@@ -30,24 +33,32 @@ import Bytes.Decode as D
 import Bytes.Encode as E
 
 
+{-| The number of elements in the List and Array inputs, and of characters in the String ones. It is
+a multiple of 10, the length of the text that the String inputs repeat. Some of the expected counts
+are literals worked out for this value.
+-}
 m : Int
 m =
     20000
 
 
+{-| Returns the sum of `f r` for each round `r` from 1 to `size`.
+-}
 rounds : Int -> (Int -> Int) -> Int
 rounds size f =
     List.foldl (\r acc -> acc + f r) 0 (List.range 1 size)
 
 
-{-| The number of odd and of even rounds among `1 .. size`. -}
+{-| Returns how many of the rounds from 1 to `size` are odd, and how many are even.
+-}
 oddEven : Int -> ( Int, Int )
 oddEven size =
     ( size - size // 2, size // 2 )
 
 
-{-| A list as given on odd rounds and as the same elements through `List.reverse` twice on even rounds: on
-the JVM, cons cells and a chunk; natively, both chunked (see the module comment). -}
+{-| Returns a function from a round to that round's input: `cells` itself in odd rounds, and in even
+ones the same elements after two calls of `List.reverse`.
+-}
 alternate : List a -> (Int -> List a)
 alternate cells =
     let
@@ -62,12 +73,16 @@ alternate cells =
             cells
 
 
+{-| Returns a list equal to `xs`, built by consing inside a `List.foldl`.
+-}
 consed : List a -> List a
 consed xs =
     List.foldl (\x acc -> x :: acc) [] (List.reverse xs)
 
 
-{-| `List.map .v` over records whose `v` runs `1 .. m`, summed: `m (m + 1) / 2` each round. -}
+{-| Reads the field `v` of `m` records with `List.map .v` and sums the result. The field runs from 1
+to `m`, so the sum is `m (m + 1) / 2`.
+-}
 benchListAccessor : Int -> Bool
 benchListAccessor size =
     let
@@ -77,7 +92,9 @@ benchListAccessor size =
     rounds size (\r -> List.sum (List.map .v (input r))) == size * ((m // 2) * (m + 1))
 
 
-{-| `List.any isNaN` over `m` Floats none of which is NaN, so every element is tested. -}
+{-| Looks for a NaN among `m` Floats with `List.any isNaN`. There is none, so the search reads the
+whole list.
+-}
 benchListAnyKernel : Int -> Bool
 benchListAnyKernel size =
     let
@@ -95,8 +112,10 @@ benchListAnyKernel size =
         == size
 
 
-{-| `List.filter (String.startsWith p)` over the decimal forms of `1 .. m`, `p` "1" on odd rounds (11,111
-numbers start with 1) and "2" on even ones (1,112 start with 2). -}
+{-| Filters the decimal forms of 1 to `m` with `List.filter (String.startsWith p)` and counts the
+result. In odd rounds `p` is "1", which starts 11,111 of them, and in even rounds "2", which starts
+1,112.
+-}
 benchListFilterPap : Int -> Bool
 benchListFilterPap size =
     let
@@ -121,7 +140,10 @@ benchListFilterPap size =
         == odd * 11111 + even * 1112
 
 
-{-| `List.map2 (+)` of `1 .. m` and `m .. 1`, in both orders, summed: every pair adds to `m + 1`. -}
+{-| Adds the lists `1 .. m` and `m .. 1` element by element with `List.map2 (+)` and sums the
+result. Each pair adds up to `m + 1`. In a round, one of the two lists is the consed one and the
+other the reversed.
+-}
 benchListMap2Kernel : Int -> Bool
 benchListMap2Kernel size =
     let
@@ -134,7 +156,9 @@ benchListMap2Kernel size =
     rounds size (\r -> List.sum (List.map2 (+) (up r) (down (r + 1)))) == size * m * (m + 1)
 
 
-{-| `Array.filter isInfinite` over `m` Floats: none infinite on odd rounds, every tenth on even ones. -}
+{-| Filters `m` Floats with `Array.filter isInfinite` and counts the result. In odd rounds none of
+them is infinite, and in even rounds one in ten is.
+-}
 benchArrayFilterKernel : Int -> Bool
 benchArrayFilterKernel size =
     let
@@ -169,7 +193,9 @@ benchArrayFilterKernel size =
         == even * (m // 10)
 
 
-{-| `String.map Char.toUpper` over 20,000 lower-case letters, checked against upper-case literals. -}
+{-| Maps `m` lower-case letters with `String.map Char.toUpper` and compares the result with the same
+text written in upper case.
+-}
 benchStringMapKernel : Int -> Bool
 benchStringMapKernel size =
     let
@@ -204,8 +230,10 @@ benchStringMapKernel size =
         == size
 
 
-{-| `String.filter ((/=) sep)` over 20,000 characters, two spaces and one comma in every ten: `sep` is a
-space on even rounds (16,000 kept) and a comma on odd ones (18,000 kept). -}
+{-| Filters `m` characters with `String.filter ((/=) sep)` and counts the result. Two in ten are
+spaces and one is a comma. `sep` is a comma in odd rounds, which keeps 18,000, and a space in even
+ones, which keeps 16,000.
+-}
 benchStringFilterCharPap : Int -> Bool
 benchStringFilterCharPap size =
     let
@@ -230,9 +258,9 @@ benchStringFilterCharPap size =
         == odd * 18000 + even * 16000
 
 
-{-| Two fused decodes per round of the bytes `1 .. 5`, each a `map` whose lambda captures the round number
-`k` (eco's fused decoder applies such a lambda through the closure): `1 * k` and `1 + k`, summed over the
-rounds: `2 size (size + 1) / 2 + size`. -}
+{-| Decodes one byte, whose value is 1, twice in each round `k`, with `Bytes.Decode.map` and lambdas
+that capture `k`. The results are `1 * k` and `1 + k`, so the total is `size (size + 1) + size`.
+-}
 benchBytesMapLambda : Int -> Bool
 benchBytesMapLambda size =
     let
@@ -249,7 +277,9 @@ benchBytesMapLambda size =
     decodeRounds bytes size 0 == 2 * triangle + size
 
 
-{-| A loop rather than `rounds`, whose list of `size` round numbers would be millions long here. -}
+{-| Adds to `acc` the results of the two decodes for each round from `k` down to 1. It is a loop
+because `rounds` would build a list of all the round numbers first.
+-}
 decodeRounds : Bytes -> Int -> Int -> Int
 decodeRounds bytes k acc =
     if k <= 0 then

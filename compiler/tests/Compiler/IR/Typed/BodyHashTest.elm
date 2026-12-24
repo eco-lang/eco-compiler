@@ -1,12 +1,29 @@
 module Compiler.IR.Typed.BodyHashTest exposing (suite)
 
-{-| The joint hash of one definition (`BodyHash.hashDefinition`), the `body` fact
-of a spec's read set (plans/incremental-front-end-05-skip-global-phase.md, S1).
+{-| Tests `BodyHash.hashDefinition`, which hashes a definition together with the
+annotations of the globals it refers to. The hash stands for the definition's
+content from one build to the next. If it missed a difference, a changed
+definition would look unchanged; if it depended on which ids the build handed
+out, an unchanged one would look changed.
 
-A definition `g` whose body is a reference to `h` is hashed in small programs
-that differ in one thing each: an arrow id the body and `h`'s annotation share
-or do not share, and the class of a type variable. Such a difference must show
-in the hash. What must not show is which ids are used.
+The fixture is a definition `g` whose body is a reference to `h`. The tests vary
+the type of the reference, the annotation of `h` and the class of the type
+variables.
+
+What the tests establish:
+
+  - The hash tells an arrow id shared by the body and `h`'s annotation from two
+    different ids.
+  - Two programs that differ only in which two arrow ids they use, or in which
+    two type variables, have the same hash.
+  - Giving the class `number` to a type variable that occurs only in the body
+    changes the hash.
+  - With a type variable inside the expansion of an alias, hashing `g` again with
+    the memo of the first run gives the same hash, and `vars` still holds the
+    variable.
+
+Among what is not tested: solver roots, source lambda ids, links, recursive
+groups, and the `extras`, `refs`, `nodes` and `kernels` of a `Definition`.
 
 -}
 
@@ -24,6 +41,8 @@ import Expect
 import Test exposing (Test)
 
 
+{-| The tests of `hashDefinition`, on programs made by `program`.
+-}
 suite : Test
 suite =
     Test.describe "BodyHash.hashDefinition"
@@ -61,13 +80,15 @@ suite =
         ]
 
 
+{-| Returns the hash of `g` in `p`, computed with an empty memo.
+-}
 hashOf : BodyHash.Program -> ( Int, Int )
 hashOf p =
     (Tuple.first (BodyHash.hashDefinition p [] g BodyHash.noAliases)).hash
 
 
-{-| The program `g = h`: the reference has type `bodyType`, `h` is annotated with
-`hType`, and `g` with the unit type.
+{-| Returns the program `g = h`, in which the reference has type `bodyType`, `h`
+is annotated with `hType`, and `g` with the unit type.
 -}
 program : Can.Type TypeIds.MVarId -> Can.Type TypeIds.MVarId -> (TypeIds.MVarId -> Maybe Vars.SuperType) -> BodyHash.Program
 program bodyType hType classOf =
@@ -93,47 +114,58 @@ program bodyType hType classOf =
     }
 
 
+{-| Returns the `Meta` of an expression of type `t`, with no solver variable.
+-}
 meta : Can.Type TypeIds.MVarId -> TOpt.Meta TypeIds.MVarId
 meta t =
     { tipe = t, tvar = Nothing }
 
 
+{-| The definition that is hashed.
+-}
 g : TOpt.Global
 g =
     TOpt.Global ModuleName.basics "g"
 
 
+{-| The global that `g` refers to. It has an annotation and no node.
+-}
 h : TOpt.Global
 h =
     TOpt.Global ModuleName.basics "h"
 
 
+{-| Returns `Nothing`: no type variable has a super class.
+-}
 noClass : TypeIds.MVarId -> Maybe Vars.SuperType
 noClass _ =
     Nothing
 
 
+{-| The unit type.
+-}
 unit : Can.Type TypeIds.MVarId
 unit =
     Can.TUnit
 
 
-{-| The type variable whose id is `n` steps after the first.
+{-| Returns the type variable whose id is `n` steps after the first.
 -}
 var : Int -> Can.Type TypeIds.MVarId
 var n =
     Can.TVar (List.foldl (\_ i -> Id.succ i) TypeIds.firstMVarId (List.range 1 n))
 
 
-{-| A function type whose arrow id is `n` steps after the first.
+{-| Returns the type `() -> ()` with an arrow id `n` steps after the first.
 -}
 arrow : Int -> Can.Type TypeIds.MVarId
 arrow n =
     Can.TLambda (TypeIds.Arrow (List.foldl (\_ i -> Id.succ i) TypeIds.firstArrowId (List.range 1 n))) unit unit
 
 
-{-| A use of an alias with no arguments whose expansion is a type variable that
-the type checker left open.
+{-| Returns a use of an alias that has no arguments and whose expansion is the
+type variable `var n`. It stands for an alias in whose expansion the type checker
+left a variable open.
 -}
 openAlias : Int -> Can.Type TypeIds.MVarId
 openAlias n =

@@ -1,20 +1,18 @@
 module BytesEncoderFloatSurvivesGCTest exposing (main)
 
-{-| A `Bytes.Encode.float64` encoder built before a burst of unrelated allocation still encodes its Float exactly once it is run.
+{-| The test is meant to guard the slot kinds of a `Bytes.Encode.float64` encoder, which tell the
+garbage collector that its number is not a pointer. If they were wrong, a collection between
+building the encoder and running it could damage the Float. The test does not check this, because
+eco does not compile it to run in that order.
 
-The encoder for `2.718281828459045` (little-endian) is built first, then the
-program builds and concatenates over five thousand strings, and only then is the
-encoder run with `Bytes.Encode.encode`. Decoding the result must give back the
-same Float; the logged `True` is that equality check.
+The encoder for `2.718281828459045`, little-endian, is defined first, then a burst of unrelated
+allocation, then the bytes the encoder gives. The logged `True` says that the decoded Float equals
+the original.
 
-## eco
-
-Exercises `makeEncoder2_pf` in elm-kernel/src/bytes/BytesExports.cpp: each
-encoder node is a Custom holding `(endianness_hptr, f64)`. With a wrong
-2-bit slot-kind bitmap (e.g. 2 instead of 8) the GC would skip tracing the
-endianness HPointer and misread slot 1 as boxed, corrupting the Float
-after a minor GC. The churn between building and using the encoders forces
-that minor GC. Slot kinds: HEAP_019 in design_docs/invariants.csv.
+The burst was meant to force a collection while the encoder waits. It does not depend on the
+bytes, nor they on it, so their order in the source does not fix the order in which they run. In
+the program eco compiles, the burst runs after the decoding. A pass therefore shows that the Float
+comes back from encoding and decoding, and not that an encoder survives a collection.
 
 -}
 
@@ -36,7 +34,7 @@ main =
         encoder =
             E.float64 LE original
 
-        -- Allocation between building the encoder and running it; the result is unused.
+        -- Unrelated allocation; the result is unused.
         _ =
             List.range 0 5000
                 |> List.map (\n -> String.repeat 20 (String.fromInt n))

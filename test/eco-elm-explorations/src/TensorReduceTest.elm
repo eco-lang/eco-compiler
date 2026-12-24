@@ -1,8 +1,16 @@
 module TensorReduceTest exposing (main)
 
-{-| `Tensor`'s reductions: `sum` from the first element (a lone -0 sums to -0), left to right, `mean`,
-`max` and `argmax` with NaN and on empty tensors, on every element type but Boolean (whose sum ends the program)
-(plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md).
+{-| The reductions of `Tensor` have edge cases on which kernels can easily disagree: an empty
+tensor, NaN, -0 and the order in which rounded numbers are added. These tests check:
+
+  - `sum` on `F64`, `I32`, `U8` and `F32`, where the integer sums do not wrap, on an empty tensor
+    and with a NaN;
+  - `sum` starting from the first element, so that a lone -0 gives -0, and adding from left to
+    right;
+  - `mean`, which is NaN for an empty tensor;
+  - `max` and `argmax`, which give `Nothing` for an empty tensor, prefer a NaN to any number, and
+    in `argmax` give the first of several equal positions in row-major order.
+
 -}
 
 -- CHECK: sum: 10
@@ -30,16 +38,23 @@ import Tensor exposing (DType(..), Tensor)
 import TensorTestHelp exposing (run)
 
 
+{-| Returns the tensor `Tensor.fromList` makes, or an empty `F64` tensor when it refuses the
+arguments.
+-}
 t : DType -> List Int -> List Float -> Tensor
 t d s xs =
     Maybe.withDefault (Tensor.fromFloatList []) (Tensor.fromList d s xs)
 
 
+{-| Returns the number as text. This is `String.fromFloat` under a short name.
+-}
 f : Float -> String
 f =
     String.fromFloat
 
 
+{-| Tells whether `x` is -0, which `==` does not distinguish from 0.
+-}
 isNegZero : Float -> Bool
 isNegZero x =
     x == 0 && 1 / x < 0

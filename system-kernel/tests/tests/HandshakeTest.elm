@@ -1,10 +1,34 @@
 module HandshakeTest exposing (suite)
 
-{-| Tests for WebSocket.Internal.Handshake (plans/eco-system-websockets.md §3.6, Appendix D.2,
-D.3; phase WS4): URLs, the `Host` header and the TLS server name, the token grammar, the client's
-request headers, the checks of a response (client) and of a request (server), the response
-headers, and the extension header grammar (RFC 6455 §9.1); the permessage-deflate negotiation in
-both roles (RFC 7692 §7.1, Appendix D.7; phase WS7).
+{-| The opening handshake of a WebSocket decides who a connection is with and how it is compressed.
+A check that is too lax there still connects to a well-behaved peer, so the mistake would go
+unnoticed. These tests run the rules in `WebSocket.Internal.Handshake`, which are pure functions,
+without a network. That module's docstring explains the handshake and the terms offer, policy,
+context takeover and window bits.
+
+What the tests establish:
+
+  - `parseUrl`: the host, port and target of ten URLs, and thirteen that are refused.
+  - `hostHeader / serverName`: a port is written only when it is not the scheme's default, and an
+    IPv6 address loses its scope, and in the server name its brackets too.
+  - `tokens`: splitting a header into elements, finding a header whatever the case of its name, and
+    which text is an HTTP token.
+  - `requestHeaders`: the client's headers in order, and the refusal of bad protocols and of
+    reserved or malformed headers.
+  - `checkResponse`: what a client accepts as an answer, with the status given in the error when the
+    status is what is wrong.
+  - `checkRequest`: what a server accepts as a request, and the status it answers with otherwise:
+    426 for a wrong or missing WebSocket version, and 400 in the other tests.
+  - `responseHeaders`: the server's headers in order, fewer of them over HTTP/2, and the refusal of
+    a reserved header.
+  - `parseExtensions`: the grammar of `Sec-WebSocket-Extensions`, valid and invalid.
+  - `permessage-deflate negotiation`: the offer a client writes, a server's answer to an offer, and
+    a client's check of an answer.
+
+Among what is not tested: the text of the error messages, the key and extensions that `checkRequest`
+returns and the extensions that `checkResponse` returns, writing a `Sec-WebSocket-Extensions` header
+in `requestHeaders` and `responseHeaders`, and any HTTP/2 status but 200.
+
 -}
 
 import Expect
@@ -13,6 +37,8 @@ import Test exposing (Test, describe, test)
 import WebSocket.Internal.Handshake as H
 
 
+{-| One group for each part of the handshake.
+-}
 suite : Test
 suite =
     describe "WebSocket.Internal.Handshake"
@@ -32,6 +58,9 @@ suite =
 -- URLS
 
 
+{-| Returns a parsed URL as one line (scheme, host, port and target), so that a test can compare it
+with a string, or `Err` and the message.
+-}
 urlString : Result String H.Url -> String
 urlString result =
     case result of
@@ -52,6 +81,8 @@ urlString result =
             "Err " ++ e
 
 
+{-| Returns a host as text that says which kind it is, a name or an address written out.
+-}
 hostString : H.Host -> String
 hostString host =
     case host of
@@ -62,11 +93,16 @@ hostString host =
             "literal " ++ Address.toString a
 
 
+{-| Creates the test that `input` parses to the URL that `urlString` prints as `expected`.
+-}
 urlCase : String -> String -> Test
 urlCase input expected =
     test input <| \_ -> urlString (H.parseUrl input) |> Expect.equal expected
 
 
+{-| URLs that parse, then URLs that do not. For the second kind only the refusal is checked, not its
+reason.
+-}
 urlTests : Test
 urlTests =
     describe "parseUrl"
@@ -96,6 +132,9 @@ urlTests =
         ]
 
 
+{-| Creates the test that the URL `input` gives the `Host` header `host` and the TLS server name
+`name`.
+-}
 hostCase : String -> String -> String -> Test
 hostCase input host name =
     test ("host " ++ input) <|
@@ -105,6 +144,8 @@ hostCase input host name =
                 |> Expect.equal (Ok ( host, name ))
 
 
+{-| Default ports, the other scheme's default port, other ports, and addresses, one with a scope.
+-}
 hostTests : Test
 hostTests =
     describe "hostHeader / serverName"
@@ -123,6 +164,8 @@ hostTests =
 -- TOKENS
 
 
+{-| The helpers that read comma-separated headers, and `isToken`.
+-}
 tokenTests : Test
 tokenTests =
     describe "tokens"
@@ -139,11 +182,16 @@ tokenTests =
 -- CLIENT REQUEST (D.2)
 
 
+{-| A valid argument of `requestHeaders` without protocols, extensions or extra headers. Each test
+changes the fields it is about.
+-}
 baseRequest : { host : String, key : String, protocols : List String, extensions : Maybe String, headers : List ( String, String ) }
 baseRequest =
     { host = "h:1", key = "k", protocols = [], extensions = Nothing, headers = [] }
 
 
+{-| One request in full, then six that are refused.
+-}
 requestHeaderTests : Test
 requestHeaderTests =
     describe "requestHeaders"
@@ -174,22 +222,33 @@ requestHeaderTests =
 -- RESPONSE CHECKS (client, D.2)
 
 
+{-| The `Sec-WebSocket-Accept` value for the key in `goodRequest`. The handshake functions are given
+this value and do not compute it, so no test here depends on that link.
+-}
 accept : String
 accept =
     "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
 
 
+{-| The headers of an answer that a client accepts over HTTP/1.1, with element names in mixed case.
+-}
 okHeaders : List ( String, String )
 okHeaders =
     [ ( "upgrade", "WebSocket" ), ( "connection", "keep-alive, Upgrade" ), ( "sec-websocket-accept", accept ) ]
 
 
+{-| Runs `checkResponse` over HTTP/1.1 for a client that offered `protocols`, and returns the
+protocol chosen.
+-}
 check : List String -> Int -> List ( String, String ) -> Result ( Maybe Int, String ) (Maybe String)
 check protocols status headers =
     H.checkResponse { expectedAccept = accept, protocols = protocols, isH2 = False } status headers
         |> Result.map .protocol
 
 
+{-| A good answer, answers with one thing wrong or one protocol chosen, and an answer over HTTP/2,
+where no accept value is needed.
+-}
 responseCheckTests : Test
 responseCheckTests =
     describe "checkResponse"
@@ -219,6 +278,9 @@ responseCheckTests =
 -- REQUEST CHECKS (server, D.3)
 
 
+{-| The headers of a request that a server accepts. The key is the base64 of the 16 bytes
+`the sample nonce`.
+-}
 goodRequest : List ( String, String )
 goodRequest =
     [ ( "host", "h" )
@@ -229,6 +291,9 @@ goodRequest =
     ]
 
 
+{-| Runs `checkRequest` over HTTP/1.1, and returns the protocols asked for or the status to refuse
+with.
+-}
 checkReq : String -> String -> List ( String, String ) -> Result Int (List String)
 checkReq method version headers =
     H.checkRequest { method = method, version = version, headers = headers, isH2 = False }
@@ -236,11 +301,17 @@ checkReq method version headers =
         |> Result.mapError Tuple.first
 
 
+{-| Returns the headers that are not named `name`, compared exactly.
+-}
 without : String -> List ( String, String ) -> List ( String, String )
 without name =
     List.filter (\( n, _ ) -> n /= name)
 
 
+{-| The good request, requests that differ from it in one thing, and two over HTTP/2. The key "whose
+padding bits are set" differs from the good one only in bits that carry no data, and is refused
+because it is not the canonical encoding.
+-}
 requestCheckTests : Test
 requestCheckTests =
     describe "checkRequest"
@@ -285,6 +356,8 @@ requestCheckTests =
 -- RESPONSE HEADERS
 
 
+{-| The headers over HTTP/1.1 and over HTTP/2, and one reserved header.
+-}
 responseHeaderTests : Test
 responseHeaderTests =
     describe "responseHeaders"
@@ -313,6 +386,9 @@ responseHeaderTests =
 -- EXTENSIONS (RFC 6455 §9.1)
 
 
+{-| Header values that parse, and values that break the grammar. A quoted value must be a token once
+its quotes and escapes are removed.
+-}
 extensionTests : Test
 extensionTests =
     describe "parseExtensions"
@@ -356,34 +432,45 @@ extensionTests =
 -- NEGOTIATION (RFC 7692 §7.1, Appendix D.7)
 
 
+{-| Returns a `permessage-deflate` element with the given parameters.
+-}
 pmd : List ( String, Maybe String ) -> H.Extension
 pmd params =
     { name = "permessage-deflate", params = params }
 
 
-{-| Parse an offer header, then answer it with a policy.
+{-| Parses an offer header and answers it with `policy`. The result is `Nothing` when no offer is
+accepted, and also when the header does not parse.
 -}
 serverAnswer : { maxWindowBits : Int, contextTakeover : Bool } -> String -> Maybe ( H.Negotiated, String )
 serverAnswer policy header =
     H.parseExtensions [ header ] |> Maybe.andThen (H.negotiateServer (Just policy))
 
 
+{-| A policy with the largest window and no context takeover.
+-}
 defaultPolicy : { maxWindowBits : Int, contextTakeover : Bool }
 defaultPolicy =
     { maxWindowBits = 15, contextTakeover = False }
 
 
+{-| A policy with the largest window and context takeover, which restricts nothing.
+-}
 takeoverPolicy : { maxWindowBits : Int, contextTakeover : Bool }
 takeoverPolicy =
     { maxWindowBits = 15, contextTakeover = True }
 
 
+{-| An offer that names `client_max_window_bits` without a value, asks for no server window size,
+and wants no context takeover.
+-}
 defaultOffer : { clientMaxWindowBits : Maybe (Maybe Int), serverMaxWindowBits : Maybe Int, contextTakeover : Bool }
 defaultOffer =
     { clientMaxWindowBits = Just Nothing, serverMaxWindowBits = Nothing, contextTakeover = False }
 
 
-{-| Parse a response header and check it against an offer.
+{-| Parses a response header and checks it against an offer. A header that does not parse gives
+`Err "grammar"`.
 -}
 clientAnswer : { clientMaxWindowBits : Maybe (Maybe Int), serverMaxWindowBits : Maybe Int, contextTakeover : Bool } -> String -> Result String (Maybe H.Negotiated)
 clientAnswer offer header =
@@ -395,6 +482,9 @@ clientAnswer offer header =
             Err "grammar"
 
 
+{-| The client's offers, the server's answers and the client's checks of them, in that order. The
+first group also passes the default offer to a server with the default policy.
+-}
 negotiationTests : Test
 negotiationTests =
     describe "permessage-deflate negotiation"

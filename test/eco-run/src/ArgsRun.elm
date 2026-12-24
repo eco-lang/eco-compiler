@@ -1,7 +1,8 @@
 module ArgsRun exposing (main)
 
-{-| Prints every guest argument, argv[0] included, one per line in brackets
-(plans/eco-run-jit-07-host-binary.md).
+{-| Prints every argument in `env.args`, the program name first, one per line in brackets.
+test/eco-run/run-eco-run-tests.sh compares the lines with the arguments it passed, so an argument
+that is empty or has a space in it shows as itself.
 -}
 
 import Stream

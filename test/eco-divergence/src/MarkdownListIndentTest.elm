@@ -1,8 +1,14 @@
 module MarkdownListIndentTest exposing (main)
 
-{-| List items indented by one and two spaces (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, step 11): marked nests the items indented by one and two spaces as a sublist; in CommonMark an item's content starts two columns in, so a line indented by fewer columns starts a sibling item, and eco keeps three sibling items.
-The DIVERGENCE line is the text `marked` gives inside the package's widget (test/scripts/marked-reference.js),
-in the same form as the CHECK line.
+{-| Three list items, the second indented by one space and the third by two. In CommonMark an item
+is nested only when it is indented as far as the content of the item before it, which neither is
+here, so eco must give one list of three items.
+
+`marked` makes the second and third items a sublist of the first.
+
+The DIVERGENCE line records what `marked`, the parser inside the package's JavaScript kernel,
+gives for the same text, as test/scripts/marked-reference.js prints it. It is not an assertion.
+
 -}
 
 -- DIVERGENCE: marked gives <div><ul>\n<li>a<ul>\n<li>b</li>\n<li>c</li>\n</ul>\n</li>\n</ul>\n</div>
@@ -16,6 +22,8 @@ import Stream
 import System
 
 
+{-| Options with GitHub-flavoured Markdown on, tables off and `sanitize` on.
+-}
 options : Markdown.Options
 options =
     { githubFlavored = Just { tables = False, breaks = False }

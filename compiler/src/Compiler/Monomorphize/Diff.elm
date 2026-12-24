@@ -1,32 +1,35 @@
 module Compiler.Monomorphize.Diff exposing (runAssigned)
 
-{-| The compiler has two monomorphizers, the original engine and the solver
-engine, and this module checks that they agree on a given program.
+{-| The compiler has two monomorphizers, the substitution engine
+(`Compiler.Monomorphize.Subst.Monomorphize`) and the solver engine
+(`Compiler.Monomorphize.Solver.Monomorphize`), and this module checks that they
+agree on a given program.
 
 `runAssigned` runs both engines on the same id-assigned graph and compares the
-two `MonoGraph`s. The build always continues with the original engine's graph,
-so a disagreement never changes the graph that is built; instead the step
-fails with an `Err` whose text starts with `ECO_MONO_DIFF`, which a test
-harness can search for.
+two `MonoGraph`s. When they match, its result is the substitution engine's graph.
+When they do not, it is an `Err`, and there is no graph to go on with.
 
 The comparison is not structural `==`. Each graph is written out as a list of
-lines, one header line for the graph as a whole and one line per
-specialization slot, and the two lists are compared. Writing the graph out
-lets the comparison ignore what is allowed to differ: every type is written by
-`Mono.toComparableMonoType`, whose docstring says what that key leaves out
-(among other things, the ids of residual type variables). The serializer is
-written by hand because `Debug.toString` is not available to a build compiled
-with `--optimize`.
+strings, called lines here: a header for the graph as a whole and then one line per
+slot of the node array. The two lists are compared. Writing the graph out lets the
+comparison ignore what is allowed to differ. Types, for example, are written by
+`Mono.toComparableMonoType`, whose docstring says which types it writes alike.
 
 The written form is deliberately partial, so a match is weaker than equality
-of the graphs. Only the main entry, the flags init, the number of ports,
-the node array and the registry's reverse mapping are written; the other
-fields of the graph are not compared. Within those, not compared: the lambda
-counter; the module of a global; the
-source regions; a call's `CallInfo`; the container kind of a destructuring
-index; the deciders and branch bodies of a `case`, which are reduced to a count of jump
-targets; and the type of any kernel whose home is `Debug`. Closure captures
-and ports are compared by count only.
+of the graphs. Of the graph's fields, it covers the main entry, the flags init, the
+number of ports, the nodes and the registry's reverse mapping. Among what it leaves
+out within those are:
+
+  - the module of a global, of a constructor and of an enumeration value, and the
+    name of the enumeration value;
+  - source regions;
+  - a call's `CallInfo`;
+  - the captures of a closure, of which only the number is written, and its
+    identity;
+  - the decision tree and branch bodies of a `case`, of which only the number of jump
+    targets is written;
+  - the container kind of a destructuring step;
+  - the type of a kernel whose home is `Debug`.
 
 @docs runAssigned
 
@@ -43,22 +46,22 @@ import Compiler.Monomorphize.Subst.Monomorphize as Monomorphize
 import Compiler.PreMono.EntryPrep as EntryPrep
 
 
-{-| Returns the original engine's graph for `assigned` when the solver engine
-produces a graph that serializes the same, and an `Err` otherwise.
+{-| Returns the substitution engine's graph for `assigned` when the solver engine
+produces a graph with the same written form, and an `Err` otherwise. The program is
+entered at the definition named `entryPointName`.
 
-Both engines are given the same `assigned` graph, so whatever ran before id
-assignment is seen by both. The solver engine runs with `Config.defaultLss`
-except that LSS (its set annotations on function types) is switched off,
-because the original engine produces no such annotations; `defaultLss` has it
-switched on, so it is turned off here explicitly.
+Both engines run with `Config.defaultLimits`. The solver engine runs with
+lambda-set specialization off, because the substitution engine has none.
 
-An `Err` from the original engine is returned as it is. An `Err` from the
+An `Err` from the substitution engine is returned as it is. An `Err` from the
 solver engine is returned prefixed with `ECO_MONO_DIFF` and a space. When the graphs
-differ, the `Err` is `ECO_MONO_DIFF MISMATCH` followed by the index of the
-first differing line and that line from each graph; when `dump` is `True`,
-both full serializations are appended. `stableNames` names the returned
-graph's specs stably (NAME\_001) as the original engine does; the serialization
-does not read `registry.symbols`, and the solver engine runs without it.
+differ, the `Err` starts with `ECO_MONO_DIFF MISMATCH` and gives the index of the
+first differing line, the header being line 0, and that line from each graph, or
+`<none>` from a graph that has fewer lines. When `dump` is `True`, both graphs are
+appended in full.
+
+With `stableNames`, the specializations of the returned graph get stable symbols.
+Symbols are not compared, and the solver engine runs without them.
 
 -}
 runAssigned : Bool -> Bool -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String Mono.MonoGraph
@@ -166,8 +169,7 @@ serializeGraph (Mono.MonoGraph g) =
                 ++ mainStr g.main
                 ++ " flags="
                 ++ maybeIntStr g.flagsDecoder
-                -- The lambda counter is left out: the engines may number
-                -- closures differently with no difference in behaviour.
+                -- The lambda counter is left out, as the ids of the closures are.
                 ++ " ports="
                 ++ String.fromInt (List.length g.ports)
 
@@ -186,7 +188,7 @@ serializeGraph (Mono.MonoGraph g) =
     header :: nodeLines
 
 
-{-| Writes the main entry.
+{-| Writes the main entry as its spec id.
 -}
 mainStr : Mono.MainInfo -> String
 mainStr (Mono.StaticMain specId) =
@@ -205,7 +207,8 @@ maybeIntStr m =
             "-"
 
 
-{-| Returns the value at index `i`, or `Nothing` when the index is out of range or the slot is empty.
+{-| Returns the value at index `i`, or `Nothing` when the index is out of range or
+the slot is empty.
 -}
 arrayGet : Int -> Array (Maybe a) -> Maybe a
 arrayGet i arr =
@@ -243,7 +246,8 @@ serGlobal global =
             "A." ++ name
 
 
-{-| Writes a node.
+{-| Writes a node with its type. The module of a constructor, and the module and
+name of an enumeration value, are left out.
 -}
 serNode : Mono.MonoNode -> String
 serNode node =
@@ -273,7 +277,12 @@ serNode node =
             "PortOut(" ++ serExpr expr ++ "):" ++ ty t
 
 
-{-| Writes an expression and, for every form but `MonoUnit`, its type.
+{-| Writes an expression and its type. `MonoUnit` has no type to write, and a kernel
+whose home is `Debug` gets `<debug-abi>` in place of its type.
+
+Source regions, a call's `CallInfo`, and the decision tree and branches of a `case`
+are left out.
+
 -}
 serExpr : Mono.MonoExpr -> String
 serExpr expr =
@@ -288,8 +297,7 @@ serExpr expr =
             "VG(" ++ String.fromInt specId ++ "):" ++ ty t
 
         Mono.MonoVarKernel _ prefix home name t ->
-            -- The engines can type a Debug kernel differently (CEcoValue or
-            -- Int), so its type is not compared.
+            -- Each engine derives the type of a Debug kernel in its own way, so it is not compared.
             "VK("
                 ++ prefix
                 ++ "."
@@ -401,7 +409,8 @@ serDtor (Mono.MonoDestructor name path t) =
     name ++ "<-" ++ serPath path ++ ":" ++ ty t
 
 
-{-| Writes a destructuring path, outermost step first.
+{-| Writes a destructuring path from its last step back to the variable it starts
+from, leaving out container kinds.
 -}
 serPath : Mono.MonoPath -> String
 serPath path =
@@ -433,7 +442,7 @@ serClosure info =
     "params=[" ++ serParams info.params ++ "] captures=" ++ String.fromInt (List.length info.captures)
 
 
-{-| The function that writes a type: `Mono.toComparableMonoType`.
+{-| Writes a type, as `Mono.toComparableMonoType` does.
 -}
 ty : Mono.MonoType -> String
 ty =

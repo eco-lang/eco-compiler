@@ -9,20 +9,19 @@ A _lambda set_ is the set of functions that may reach an arrow, and
 `Mono.LambdaSetAnno` records it on every `MFunction`. `LSet` names the
 members, `LPartial` names some members and admits more, `LTop` means the
 members are unknown, and `LVar` is a set variable: a slot that nothing
-wrote. As `Mono.LambdaSetAnno` describes, consumers other than the
-analysis treat `LVar` as they treat `LTop`: it names no members, so no call
-through it can be devirtualized. A constructor's
+wrote. An `LVar` names no members, so it gives no target for devirtualizing
+a call through it. A constructor's
 _registry row_ is one of its `( Global, MonoType )` entries in the graph's
 `reverseMapping`, one per specialization.
 
 Once specialization finishes, `Compiler.Monomorphize.Solver.Monomorphize` settles
-constructor rows from their sibling rows. Its pass that fills a variable
-slot on a constructor row from the sets of the sibling rows does so under a
-completeness rule of its own, and it heals rows that carry `LTop` with
-`Mono.enrichAnnotationsTopOnly`. That merge drops `LTop` contributors
-from the union it writes, so used on a never-written slot it could write a
-set that leaves out a function that reaches the slot; it therefore keeps an
-`LVar` base as it is.
+constructor rows from their sibling rows. `settleVarCtorRows` fills a variable
+slot on a constructor row from the sets of the sibling rows, under a
+completeness rule of its own, and `settleCtorRows` heals rows that carry `LTop`
+with `Mono.enrichAnnotationsTopOnly`. The union it heals them from drops `LTop`
+contributors, so written to a never-written slot it could leave out a
+function that reaches the slot; the merge therefore keeps an `LVar` base as it
+is.
 
 The fixtures declare `type PS x = Mk Int (Int -> x) | Nope`, and the payload
 tests 1 and 2 read is `Mk`'s second argument, the arrow `Int -> x`.

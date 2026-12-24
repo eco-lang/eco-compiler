@@ -3,37 +3,35 @@ module Compiler.MonoOpt.CafDedupe exposing
     , Stats, emptyStats, renderStats
     )
 
-{-| Monomorphization can produce several top-level constant specs whose
-definitions are identical, and each one is then evaluated and cached
-separately. This module merges them so that each distinct constant exists once.
+{-| Monomorphization can produce several top-level constants whose definitions are
+identical, and each is then a separate value with code of its own. This module merges
+them into one.
 
-A CAF (constant applicative form) here is a `MonoDefine` node: a top-level
-definition with no parameters. Two of them are _equal_ when their bodies are
-equal under `==` once every source region is zeroed (`CafHoist.zeroRegions`),
-and their types are equal under `==`. Closure `lambdaId`s and lambda-set
-annotations in types take part in that comparison, so bodies holding
-different closures, or types differing only in their lambda sets, do not
-merge. Equal definitions have equal layouts, so one can stand for the other.
+It looks at the `MonoDefine` nodes of the graph. Two of them are _equal_ when their
+bodies are equal under `==` once the source regions are zeroed
+(`CafHoist.zeroRegions`), and their types are equal under `==`. Lambda-set annotations
+in types take part in that comparison, so two constants whose types differ only in
+their lambda sets do not merge. A function can be a `MonoDefine` too, and is compared
+in the same way. The `lambdaId` that identifies a closure takes part as well, so
+bodies that hold different closures do not merge.
 
-Each class of equal specs keeps the spec with the least symbol
-(`StableNames.symbolOf`, then SpecId) as the _canonical_ spec, so the choice
-does not depend on the order SpecIds were handed out
-(plans/incremental-front-end-03-order-free-output.md B4); the others are
-_victims_. A victim's node becomes `Nothing` rather than being
-removed, so no SpecId moves and the node array, registry and `nextId` keep
-their sizes. Every `MonoVarGlobal` naming a victim, in any node body including
-closure captures and decision-tree leaves, is pointed at the canonical spec,
-as are `flagsDecoder` and `main`. Nothing else is rewritten: a
-`CallInfo`'s `fastEvaluatorSpec`, `callEdges`, `specHasEffects` and
-`specValueUsed` are left as they were.
+Each class of equal specs keeps one, the _canonical_ spec, and the others are
+_victims_. The canonical spec is the one with the least symbol
+(`StableNames.symbolOf`), and among equal symbols the one with the least SpecId.
 
-Merging can make further specs equal, because two bodies that named different
-victims now name the same canonical spec. So `run` repeats the round until one
-removes nothing, up to five rounds.
+A victim's node becomes `Nothing` rather than being removed, so no SpecId moves.
+Every `MonoVarGlobal` naming a victim, in any node body including closure captures and
+decision-tree leaves, is pointed at the canonical spec, as are `flagsDecoder` and
+`main`. Other places that hold SpecIds are left as they were. Among them are a call's
+`fastEvaluatorSpec` and `callbackStamp`, and the graph's `callEdges` and
+`listCallbacks`.
 
-Merging is done with no purity check. It merges whole definitions, so it does
-not change how many times either definition is evaluated; merging repeated
-expressions inside bodies would need one.
+Merging can make further specs equal, because two bodies that named different victims
+of one class now name the same spec. So `run` repeats the round until one removes
+nothing, up to five rounds.
+
+There is no purity check. Where two equal constants would each have been evaluated,
+the merged one can be evaluated once, so a `Debug.log` in it can print fewer times.
 
 @docs run
 @docs Stats, emptyStats, renderStats
@@ -52,7 +50,7 @@ import Dict exposing (Dict)
 
 `rounds` includes the last round, which removed nothing unless the five-round
 limit was reached, so a graph with nothing to merge gives 1. `refsRewritten`
-counts only `MonoVarGlobal` references, not the port, flags and `main` entries.
+counts `MonoVarGlobal` references, not the graph's `flagsDecoder` and `main`.
 
 -}
 type alias Stats =
@@ -84,7 +82,7 @@ renderStats s =
         ++ String.fromInt s.refsRewritten
 
 
-{-| Returns `graph` with equal CAF specs merged into their canonical spec,
+{-| Returns `graph` with equal specs merged into their canonical spec,
 repeating rounds until one removes nothing or five have run, together with the
 counters summed over those rounds.
 -}
@@ -230,10 +228,10 @@ classify rank members acc =
                     classify rank different ( remap1, groups0 + 1 )
 
 
-{-| Returns the graph with every victim in `remap` set to `Nothing` and every
-reference to one pointed at its canonical spec, in node bodies,
-`flagsDecoder` and `main`, together with that round's counters. `groupCount`
-is passed through to the counters.
+{-| Returns the graph with every victim in `remap` set to `Nothing`, and with
+each `MonoVarGlobal` that names one, and `flagsDecoder` and `main`, pointed at the
+canonical spec, together with that round's counters. `groupCount` is passed through
+to the counters.
 -}
 applyRemap : Dict Int Int -> Int -> Mono.MonoGraph -> ( Mono.MonoGraph, Stats )
 applyRemap remap groupCount (Mono.MonoGraph g) =

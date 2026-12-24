@@ -15,17 +15,16 @@ every module that reads or writes an artifact agrees on where it is.
 There are two such places. The first belongs to a project: the _stuff
 directory_, `<root>/eco-stuff/<compiler version>`, where `<root>` is the
 directory holding the project's `elm.json`. It holds the project-level caches
-`d.dat` (details), `i.dat` (interfaces) and `o.dat` (objects), and one file per
-module: `.eci` (interface), `.eco` (object) and `.ecot` (typed object), named
-by the module's hyphenated name. A _build dir_ is an optional subdirectory of
-the stuff directory; when one is given, all of these files go there instead, so
-that several builds of one project can run side by side with separate
-artifacts and separate locks. There is no per-module path function that ignores
-the build dir, so a writer and a reader of the same artifact must pass the same
-one.
+`d.dat` (details), `i.dat` (interfaces) and `o.dat` (objects), the directory
+`mlir-cache` of MLIR fragments, and files for single modules: `.eci`
+(interface), `.eco` (object) and `.ecot` (typed object), named by the module's
+hyphenated name. A _build dir_ is an optional subdirectory of the stuff
+directory; when one is given, all of these go there instead, so that several
+builds of one project can run side by side with separate artifacts. A writer
+and a reader of the same artifact must therefore pass the same build dir.
 
 The second place belongs to the user: the _eco home_, which is `$ECO_HOME` when
-that is set and otherwise the application data directory named `eco`. The
+that is set and otherwise the user's application data directory for `eco`. The
 package cache is `<eco home>/<compiler version>/packages`. A downloaded package
 version lives in `<cache>/<author>/<project>/<version>`.
 
@@ -33,16 +32,18 @@ A package can also be _locally linked_: mapped to a directory of source, its
 _seed path_, instead of being downloaded. A `PackageCache` carries these
 mappings. A linked package still has its cache directory, given by `package`,
 which is where its artifacts are written; its name carries the fingerprint of
-the seed, so builds with different copies of one package never share a
-directory. This module only names the paths and does not copy anything. `resolveBundledPackages` links the bundled packages
-(`eco/kernel`, `eco/system`, `eco/experimental` and `eco/test`) that are not mapped explicitly, when it finds
-them installed alongside the executable.
+the seed, so a seed whose fingerprint changes gets another directory. This
+module does not copy anything. `resolveBundledPackages` links the
+bundled packages (`eco/kernel`, `eco/system`, `eco/experimental` and `eco/test`)
+that are not mapped explicitly, when it finds them installed alongside the
+running program.
 
 Not every file name is chosen here: some modules append a file name such as
 `elm.json` or `artifacts.dat` to a path from this module themselves.
 
-The locks are exclusive file locks on a file named `lock` inside the directory
-they guard.
+The functions under "File Locking" mark the work that is meant to have a
+directory to itself, but they lock nothing: `Utils.Main.lockWithFileLock`, which
+they call, only runs the work. They do not keep two builds apart.
 
 
 # Project Root and Home
@@ -191,9 +192,9 @@ ecotWithBuildDir root maybeBuildDir name =
 -- ====== ROOT ======
 
 
-{-| Finds the project root: the nearest directory, starting from the current
-directory and moving up through its parents, that contains an `elm.json`.
-Gives `Nothing` if there is none.
+{-| A task that finds the project root: the nearest directory, starting from the
+current directory and moving up through its parents, that contains an
+`elm.json`. It gives `Nothing` if there is none.
 -}
 findRoot : Task Never (Maybe String)
 findRoot =
@@ -229,11 +230,11 @@ findRootHelp dirs =
 -- ====== LOCKS ======
 
 
-{-| Runs `work` while holding the exclusive lock of the stuff directory of the
-project at `root`, creating that directory first if it is missing.
+{-| Runs `work` after creating the stuff directory of the project at `root` if it
+is missing. Build dirs are ignored.
 
-This lock ignores build dirs, so it is not the lock `withRootLockBuildDir`
-takes for a build dir.
+Despite the name no lock is held, as the module docstring says, so another
+build can use the directory while `work` runs.
 
 -}
 withRootLock : String -> Task Never a -> Task Never a
@@ -250,12 +251,11 @@ withRootLock root work =
             )
 
 
-{-| Runs `work` while holding the exclusive lock of the directory
-`stuffWithBuildDir` gives for `root` and `maybeBuildDir`, creating that
-directory first if it is missing.
+{-| Runs `work` after creating the directory `stuffWithBuildDir` gives for `root`
+and `maybeBuildDir` if it is missing. With `Nothing` this is `withRootLock`.
 
-Each build dir has its own lock, so builds in different build dirs do not wait
-for each other. With `Nothing` this is the same lock `withRootLock` takes.
+Despite the name no lock is held, as the module docstring says, so another
+build can use the directory while `work` runs.
 
 -}
 withRootLockBuildDir : String -> Maybe String -> Task Never a -> Task Never a
@@ -272,9 +272,9 @@ withRootLockBuildDir root maybeBuildDir work =
             )
 
 
-{-| Runs `work` while holding the exclusive lock of the package cache
-directory; callers take it around access to the registry and cached packages.
-Unlike the other locks, this one does not create the directory first.
+{-| Runs `work`, which is meant to have the package cache to itself. Despite the
+name no lock is held, as the module docstring says. Unlike `withRootLock`, this
+does not create the directory first.
 -}
 withRegistryLock : PackageCache -> Task Never a -> Task Never a
 withRegistryLock (PackageCache dir _) work =
@@ -322,9 +322,9 @@ registry (PackageCache dir _) =
 package cache, `<cache>/<author>/<project>/<version>`.
 
 For a locally linked package the last part is `<version>-<fingerprint>`, the
-fingerprint being its seed's with `:` written `-`. A seed that changes, or
-another seed of the same package, so gets another directory, and a build never
-replaces files that a concurrent build is reading.
+fingerprint being its seed's with `:` written `-`. A seed whose fingerprint
+changes therefore gets another directory, so that its files need not replace
+those another build may be reading.
 
 -}
 package : PackageCache -> Pkg.Name -> V.Version -> String
@@ -381,7 +381,7 @@ localPackages (PackageCache _ locals) =
     List.map (\( name, path, _ ) -> ( name, path )) locals
 
 
-{-| Returns the path paired with the first occurrence of `name` in `locals`, or
+{-| Returns the value paired with the first occurrence of `name` in `locals`, or
 `Nothing` if it does not occur.
 -}
 lookupLocal : Pkg.Name -> List ( Pkg.Name, a ) -> Maybe a
@@ -399,7 +399,7 @@ lookupLocal name locals =
 
 
 {-| The packages bundled with an Eco installation, each with its location
-relative to the directory holding the executable: the executable is expected
+relative to the directory holding the running program: the program is expected
 in `<prefix>/bin` and the packages under `<prefix>/share/eco`.
 -}
 bundledPackages : List ( Pkg.Name, FilePath )
@@ -412,7 +412,7 @@ bundledPackages =
 
 
 {-| Returns the mappings `explicit` extended with the bundled packages that are
-found installed alongside the executable.
+found installed alongside the running program.
 
 `explicit` is kept unchanged and first. Each package of `bundledPackages`
 that `explicit` does not map is looked for at its location relative to the
@@ -480,9 +480,9 @@ probeBundled binDir relPath =
             )
 
 
-{-| Returns where bundled package `name` is expected relative to the executable,
-whether or not it is there, or `Nothing` if `name` is not a bundled package.
-The path is not canonicalized.
+{-| Returns the path where bundled package `name` is expected, given where the
+running program is, whether or not it is there, or `Nothing` if `name` is not a
+bundled package. The path is not canonicalized.
 -}
 bundledPackagePath : Pkg.Name -> Task Never (Maybe FilePath)
 bundledPackagePath name =
@@ -525,8 +525,9 @@ getCacheDir projectName =
             )
 
 
-{-| Returns the eco home: the value of the `ECO_HOME` environment variable when
-it is set, and otherwise the application data directory named `eco`.
+{-| A task that gives the eco home: the value of the `ECO_HOME` environment
+variable when it is set, and otherwise the user's application data directory for
+`eco`, as `Utils.Main.dirGetAppUserDataDirectory` finds it.
 -}
 getElmHome : Task Never String
 getElmHome =

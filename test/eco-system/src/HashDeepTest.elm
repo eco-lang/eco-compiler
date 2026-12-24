@@ -1,9 +1,12 @@
 module HashDeepTest exposing (main)
 
-{-| A `Hashed` nested in a value contributes its stored hash (plans/hashed-values-and-hash-consing.md
-§2.1): two `Hashed` of equal values make equal containers, `Hashed` of different values make different
-ones, and a container of a `Hashed` differs from the container of its plain value. Large values (a
-100,000-element list, a 100,000-deep chain) hash, and twice to the same number.
+{-| Checks the hash of large values and of containers with a `Hashed` inside.
+
+  - `big`: two equal lists of 100,000 elements have the same hash, and so do two equal chains
+    nested 100,000 deep. Neither may overflow the stack.
+  - `nested`: a `Hashed` in a tuple counts as its stored hash. Tuples of equal `Hashed` have the
+    same hash, a tuple of a `Hashed` hashes differently from the tuple of its plain value, and
+    tuples of different `Hashed` hash differently.
 
 -}
 
@@ -16,6 +19,8 @@ import Task
 import TestHash
 
 
+{-| A list of Ints as an ordinary custom type, nested as deep as it is long.
+-}
 type Chain
     = End
     | Link Int Chain
@@ -26,11 +31,15 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Builds a chain of `n` links.
+-}
 chain : Int -> Chain
 chain n =
     List.foldl Link End (List.range 1 n)
 
 
+{-| Logs what the `CHECK` lines compare.
+-}
 report : () -> ()
 report () =
     let

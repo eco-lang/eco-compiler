@@ -9,7 +9,8 @@ expressions whose leaves are either a tail call back to the function or a value
 to return. The loop evaluates that tree once per iteration. Its state is the
 function's parameters, then a _done flag_ of type `i1`, then the _result slots_
 that hold the value to return. There is one result slot, or, when the caller
-passes a `Ctx.SretInfo`, one per element of the tuple the function returns.
+passes a `Ctx.SretInfo`, one per field of the tuple or constructor value the
+function returns.
 
     scf.while (%params..., %done, %results...) {
         // before-region: continue while %done is false
@@ -26,20 +27,22 @@ results, and when the loop ends its result slots are returned with
 Most of the module compiles a _step_: the after-region's computation of the
 next state from the current one. A tail call is a step that sets new parameter
 values and `done = false`. Any other leaf sets `done = true` and puts its value
-in the result slots. A `case` or an `if` becomes an `eco.case` with one result
-per state slot, each of its alternatives compiled as a step of its own, and a
+in the result slots. A choice made by a `case` or an `if` is compiled to an
+`eco.case` with one result per state slot, whose alternatives are steps of their own, and a
 `let` or a destructuring binds its names and then steps into its body. These
 forms are compiled here rather than by `Compiler.GenerateMlir.Expr` because
 `Expr.generateExpr` crashes on a tail call.
 
 A _scalar-split parameter_ is one carried as one state slot per field instead
-of as one boxed value, so that a tail call that builds a fresh value for it
-allocates nothing. Only when `aggPromote` is on is a parameter considered, and
-only a boxed tuple of two or three elements, or a value of a custom type with a
-single constructor of two to six fields. It is split only when every use of it
-in the body reads a field (`Expr.paramSplitAdmissible`), and every tail-call
-argument for it is the parameter itself, a let-bound fresh construct of the
-same shape, or such a construct written inline, with at least one construct.
+of as one boxed value, so that a tail call that writes a fresh value for it
+inline does not build that value. Only when `aggPromote` is on is a parameter
+considered, and only a boxed tuple of two or three elements, or a value of a
+custom type with a single constructor of two to six fields. It is split only
+when `Expr.paramSplitAdmissible` accepts the uses the body makes of it, which it
+does not when, for example, the body returns the parameter or stores it whole in
+another value. Every tail-call argument for it must also be the parameter itself,
+a let-bound fresh construct of the same shape, or such a construct written
+inline, with at least one construct.
 Inside the loop a split parameter has no ordinary variable mapping: it is found
 through the context's `splitAggParams`, which is emptied after the loop.
 
@@ -78,7 +81,7 @@ import System.Crash exposing (crash)
 `paramVars` are the parameter slots of the loop state, in order, so a split
 parameter contributes several. `groups` has one entry per parameter of the
 function. `resultSlots` are the types of the result slots, `[ retType ]` unless
-`resultPlan` is `Just`, in which case they are the tuple's element types.
+`resultPlan` is `Just`, in which case they are its `slotTypes`.
 
 -}
 type alias LoopSpec =
@@ -165,10 +168,10 @@ stepYieldOperands loopSpec step =
 initial state and the `scf.while`, then, separately, the body's terminator,
 an `eco.return` of the result slots.
 
-`paramPairs` are the function's arguments, already mapped in `ctx`, and
+`paramPairs` are the arguments the loop carries, already mapped in `ctx`, and
 `paramMonoTypes` their types, in the same order. With `Just` an `SretInfo` the
-result is returned as the tuple's elements, one operand each, rather than as
-`retTy`.
+result is returned as the fields of the tuple or constructor value, one operand
+each, rather than as `retTy`.
 
 -}
 compileTailFuncToWhile :
@@ -396,9 +399,8 @@ buildAfterRegion ctx stateTypes loopSpec body =
 
 An unsplit parameter is mapped to its one slot as an ordinary variable. A split
 parameter is entered in `splitAggParams` with its slots, and its ordinary
-mapping is removed, so that any read of it that does not go through
-`splitAggParams` crashes in `Ctx.lookupVar` instead of reading the value from
-before the loop. `splitAggParams` is replaced by the split parameters of these
+mapping is removed, so that `Ctx.lookupVar` crashes on it instead of giving the
+value from before the loop. `splitAggParams` is replaced by the split parameters of these
 groups.
 
 -}
@@ -444,8 +446,8 @@ A parameter is split only when `aggPromote` is on, its ABI type is
 `!eco.value`, and its type is a tuple of two or three elements or a custom type
 whose one constructor has two to six fields, and then only when every use of it
 in `body` is admissible and its tail-call arguments pass `splitArgPolicy`. Both
-conditions are needed for the split to save work: a use of the whole value
-would rebuild it, and a tail-call argument that is not a construct or the
+conditions keep the split from adding work: a use that needs the whole
+value would rebuild it, and a tail-call argument that is not a construct or the
 parameter itself would have to be taken apart into slots on every iteration.
 
 -}
@@ -703,7 +705,7 @@ types in `slotTypes`, and the values read.
 projectSlotsFromHeap : Ctx.Context -> Ctx.SplitSpec -> List MlirType -> String -> ( List MlirOp, List String, Ctx.Context )
 projectSlotsFromHeap ctx spec slotTypes containerVar =
     let
-        -- The value's slots are all of its slots (JVM_CGEN_009).
+        -- A split has one slot per field, so these are the kinds of the whole object.
         kinds =
             Ops.projectionLayout ctx (\_ -> List.map Types.mlirTypeToKind slotTypes)
 
@@ -744,7 +746,6 @@ and the values read.
 projectSlotsFromAgg : Ctx.Context -> Ctx.SplitSpec -> List MlirType -> ( String, MlirType ) -> ( List MlirOp, List String, Ctx.Context )
 projectSlotsFromAgg ctx spec slotTypes aggOperand =
     let
-        -- JVM_CGEN_009
         kinds =
             Ops.projectionLayout ctx (\_ -> List.map Types.mlirTypeToKind slotTypes)
 
@@ -910,11 +911,11 @@ compileTailCallStep ctx loopSpec args =
 {-| Returns the next values of the slots of split parameter `sg` from its
 tail-call argument `argExpr`.
 
-A split parameter of the same slot types passed on as it is reuses its slots
-with no ops. A construct written inline has its elements compiled straight
-into the slots, so it is never built. Any other argument is compiled, and its
-fields are read from it: from the value aggregate when it compiles to one, and
-otherwise from the heap after boxing it.
+An argument that is a variable in `splitAggParams` with the same slot types,
+such as `sg`'s own parameter, gives its slots with no ops. A construct written
+inline has its elements compiled straight into the slots, so it is never built.
+Any other argument is compiled, and its fields are read from it: from the value
+aggregate when it compiles to one, and otherwise from the heap after boxing it.
 
 -}
 compileSplitTailArg : Ctx.Context -> SplitGroup -> Mono.MonoExpr -> ( List MlirOp, List String, Ctx.Context )
@@ -1004,10 +1005,10 @@ inlineConstructSlots ctx sg argExpr =
 {-| Compiles `expr` as a step that ends the loop with `expr` as the result,
 leaving the parameters as they are.
 
-With a `resultPlan`, `expr` is generated with `sretTailLayout` set, converted
-to a value tuple and split into the result slots, and `sretTailLayout` is put
-back as it was in the returned context so that it does not reach code compiled
-later.
+With a `resultPlan`, `expr` is generated with `sretTailLayout` and
+`sretTailCtor` set, converted to a value tuple and split into the result slots.
+`sretTailLayout` is put back as it was in the returned context so that it does
+not reach code compiled later.
 
 -}
 compileBaseReturnStep :
@@ -1039,7 +1040,6 @@ compileBaseReturnStep ctx loopSpec expr =
                         aggTy =
                             Ops.aggTupleType (Mono.tupleToList info.slotTypes)
 
-                        -- JVM_CGEN_009
                         kinds =
                             Ops.projectionLayout exprResult.ctx (\_ -> List.map Types.mlirTypeToKind (Mono.tupleToList info.slotTypes))
 
@@ -1176,6 +1176,7 @@ runs only after the earlier ones have passed. This matters because a later
 test may read a field that exists only when an earlier test passed, such as a
 field of a constructor the earlier test checked for. Each test becomes an
 `eco.case` on `i1` of kind `"bool"`, as in `Expr.generateChainGeneralWithJumps`.
+Each also has its own copy of the code of `failure`.
 
 -}
 compileCaseChainStep :
@@ -1268,8 +1269,9 @@ compileCaseChainStep ctx loopSpec (NE.Nonempty firstTest restTests) success fail
 `eco.case` with one alternative per edge and a last one for `fallback`. For
 strings its kind is `"str"` and it carries the edge strings as patterns.
 
-The kind of case is taken from the first edge's test. A string case numbers its
-alternatives in order.
+The kind of case is taken from the first edge's test, except that a tagged union
+(`Compiler.MonoOpt.TaggedUnions`) is dispatched as an `"int"` case on the
+constructor index in its word. A string case numbers its alternatives in order.
 
 -}
 compileCaseFanOutStep :
@@ -1288,7 +1290,6 @@ compileCaseFanOutStep ctx loopSpec path ((NE.Nonempty ( firstTest, _ ) _) as non
         edgeTests =
             List.map Tuple.first edges
 
-        -- A tagged union (HEAP_086) is dispatched on the index its word carries, as an Int case.
         tagged =
             Patterns.caseKindFromTest firstTest == "ctor" && Ctx.isTagged ctx (Mono.dtPathType path)
 
@@ -1559,8 +1560,8 @@ compileIfStep ctx loopSpec branches final =
 as a step, so that a tail call in it still continues the loop.
 
 Before the definition is generated, every name bound from here to the end of
-the chain of `let`s is given a placeholder mapping and made the current
-siblings, as `Expr.generateLet` does, so that closures defined in the chain can
+the chain of `let`s is made a current sibling, with a placeholder mapping if it
+is not one already, as `Expr.generateLet` does, so that closures defined in the chain can
 refer to themselves and to each other. Only those names are siblings, not every
 variable in scope. The outer siblings are restored for the body. A group of
 mutually recursive closures at the head of the chain
@@ -1570,9 +1571,9 @@ the step's body.
 
 For an ordinary definition, `tailRecLetBody` is set to `body` while it is
 generated, so that the analysis of where a promoted binding is used sees its
-real uses rather than the empty body. With `aggPromote` on, the names of the
-chain referred to before they are defined are added to `fwdRefdLetNames` too,
-and `fwdRefdLetNames` is put back afterwards.
+real uses rather than the empty body. With `aggPromote` on, the names that
+`Expr.scanChainForwardRefs` finds in the chain are added to `fwdRefdLetNames`
+too, and `fwdRefdLetNames` is put back afterwards.
 
 -}
 compileLetStep :
@@ -1695,8 +1696,8 @@ compileLetStep ctx loopSpec def body =
 
 
 {-| Compiles a destructuring as a step: the value at the destructor's path is
-bound to its name, and `body` is compiled as a step, as
-`Expr.generateDestruct` does for an expression.
+bound to its name, and `body` is compiled as a step. It is the counterpart of
+`Expr.generateDestruct`, but leaves the name bound in the returned context.
 
 The bound value's type is the type the path resolves to. When that type still
 has a type variable and the destructor's own type has none, the destructor's

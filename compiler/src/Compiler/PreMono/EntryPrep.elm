@@ -5,15 +5,14 @@ module Compiler.PreMono.EntryPrep exposing
 
 {-| Monomorphization starts from a typed graph in which every type variable,
 lambda and arrow has a program-wide id, and from what the entry point's flags
-are. This module produces both, once, so that the pre-mono passes and
-whichever monomorphization engine is selected all start from the same graph.
+are. This module produces both, in one place for every monomorphization engine.
 
-A native program's flags are of three kinds (`Flags`). A
-`Platform.Program flags model msg` entry takes its flags from the host, as a
-value of type `flags`, which the monomorphizers read from the entry's own type.
-A program whose flags are eco/system's `Environment` takes none from the host:
-the runtime builds the `Environment` by calling `System.environmentInit` with
-`()`. Any other entry has no flags.
+There are three cases (`Flags`). A `Platform.Program flags model msg` entry
+takes its flags from the host, as a value of type `flags`, which the
+monomorphizers read from the entry's own type. A program whose flags are
+eco/system's `Environment` takes none from the host: the runtime builds the
+`Environment` by calling `System.environmentInit` with `()`. Any other entry has
+no flags.
 
 `assignIn` turns a `TOpt.GlobalGraph Name` into an `Assigned` value in two
 steps. First, for an `Environment` program only, it adds the _flags init_: a
@@ -23,9 +22,10 @@ Then it runs `AssignMVarIds.assignIds`, whose module docstring describes the
 ids. The node is built with names and so is inserted before the ids are
 assigned.
 
-The entry is the `Define` or `TrackedDefine` with that name in the given root
-module. `findEntryPointId` and `findNodeAnnotationType` look up the entry and a
-node's annotation in the graph after assignment.
+The entry is the `Define` or `TrackedDefine` with a given name in a given root
+module. An entry of another kind, such as one in a recursive group, is not found.
+`findEntryPointId` and `findNodeAnnotationType` look up the entry and a node's
+annotation, in a graph from before or after the assignment.
 
 @docs Assigned, Flags, FlagsInit, assignIn
 @docs flagsDecoderName, findEntryPointId, findNodeAnnotationType
@@ -45,12 +45,12 @@ import Compiler.PreMono.AssignMVarIds as AssignMVarIds
 import Data.Map as DMap
 
 
-{-| A typed graph after id assignment, with the id-supply state that produced
-it, the entry's flags, and the root module the entry is looked up in.
+{-| A typed graph after id assignment, with the id supplies as the assignment left
+them, the entry's flags, and the root module the entry is looked up in.
 
-Every `MVarId`, source-lambda id and `ArrowId` already exists on `graph`, so a
-pass that creates or copies a node must take new ids from `mvarState` (through
-`Compiler.PreMono.Fresh`) rather than reuse one.
+The type variables, lambdas and arrows of `graph` have ids drawn from `mvarState`.
+A pass that creates or copies a node must take new ids from it, as
+`Compiler.PreMono.Fresh` does, and keep the state that results with the graph.
 
 -}
 type alias Assigned =
@@ -77,8 +77,7 @@ type Flags
 
 
 {-| The synthetic flags-init global and its annotation type, `() -> Environment`,
-after id assignment. The pre-mono passes keep a `Define`'s annotation, so the
-type is the one the node has in every later graph.
+after id assignment.
 -}
 type alias FlagsInit =
     { global : TOpt.Global
@@ -88,9 +87,8 @@ type alias FlagsInit =
 
 {-| Returns the `Assigned` form of `graph`: the flags of the entry named
 `entryPointName` in module `entryHome` are classified, the flags init node is
-inserted for an `Environment` program, then ids are assigned. The module is
-kept in the result as `entryHome`, so that the monomorphizer enters the same
-definition.
+inserted for an `Environment` program, then ids are assigned. The result keeps
+`entryHome`, but not `entryPointName`.
 
 The pair is passed to `AssignMVarIds.assignIds` as its `useSolverRoots` and
 `censusOn` arguments.
@@ -146,9 +144,9 @@ type FlagsKind
     | None
 
 
-{-| Returns the graph with a flags-init node added, and the kind of the entry's
-flags, as `classifyFlags` decides for the entry named `entryPointName`; a
-missing entry has `None`.
+{-| Returns the graph, with a flags-init node added for an `Environment` program,
+and the kind of the entry's flags, as `classifyFlags` decides for the entry named
+`entryPointName`; a missing entry has `None`.
 
 The entry is the `Define` or `TrackedDefine` with that name in `entryHome`.
 

@@ -4,31 +4,33 @@ module Compiler.Type.Constrain.Typed.Expression exposing (constrainDefWithIds, c
 tree of `Constraint`s, which `Compiler.Type.Solve` then solves. This module
 builds that tree for expressions and for local and top-level definitions, and
 while it does so it can note which solver variable stands for each node's type,
-so that every node's type can be read back after solving.
+so that the types of the nodes can be read back after solving.
 
 The same code serves both pathways. The typed pathway runs it with node
-recording on; the erased pathway runs it with recording off, and then the
-`NodeIds` operations it calls record nothing (`Compiler.Type.Constrain.Typed.NodeIds`
-owns the record). The constraints differ only in the placeholders described
-below, and check the same program either way.
+recording on, the erased pathway with recording off.
+`Compiler.Type.Constrain.Typed.NodeIds` owns the record and says what recording
+off still records. The constraints differ in the placeholders described below,
+which are made only with recording on.
 
-An _expectation_ (`Expected`) is the type an expression must have together with
-the reason it must have it, from which a type error is worded. A _rigid_ type
-variable is one named in an annotation; `rtv`, passed to almost every function
-here, maps those in scope to their types.
+An _expectation_ (`Expected`) is the type an expression must have, in most cases
+together with the reason it must have it, from which a type error is worded. A
+_rigid_ type variable is one named in an annotation; the parameter `rtv` of many
+functions here maps those in scope to their types.
 
 
 ## Recording a node's variable
 
-A _Group A_ node records a variable of its own with `NodeIds.recordNodeVar`.
-These are the integer literal, negation, operator application, function
-application, `if`, `case`, field access, record update, field accessor, list,
-tuple, record, anonymous function and the three kinds of `let`. Most record a
-fresh variable equated with the expectation; integer literals and negations
-record their `number` variable, applications their result variable, and field
-accesses their field variable. An `if` or `case` under a `FromAnnotation`
-expectation records the expected type's own variable when that type is a bare
-variable, and otherwise a fresh variable equated with it.
+A _Group A_ node records the variable for its own result with
+`NodeIds.recordNodeVar`. These are the integer literal, negation, operator
+application, function application, `if`, `case`, field access, record update,
+field accessor, list, tuple, record, anonymous function and the three kinds of
+`let`. For an integer literal or a negation it is the `number` variable, for an
+operator or function application the result variable, for a field access the
+field's variable, and for a record update the record's. An anonymous function
+records a fresh variable equated with the function type built from its parts. The
+others record a fresh variable equated with the expected type, except an `if` or
+`case` under a `FromAnnotation` expectation whose type is a bare variable, which
+records that variable.
 
 A _Group B_ node has no variable of its own: string, character, float and unit
 literals, shaders, and every `Var*` reference. With recording on,
@@ -42,20 +44,20 @@ row is checked against the row's annotation like a foreign function.
 
 ## Stack safety
 
-The compiled compiler overflows its stack on deep enough recursion. Most
-directions in which an expression nests are only as deep as written source,
-and are walked by direct recursion. The directions that can grow with the size
-of the data in a program are walked by _spines_ instead: the body of a `let`,
-the operands of an operator chain, the function or last argument of an
-application, the final branch of an `if`/`else if` ladder, and the record of a
-field-access chain.
+Recursion that is deep enough overflows the stack. Most directions in which an
+expression nests are walked by direct recursion, on the assumption that written
+source does not nest deeply in them. The directions in which long chains are
+expected are walked by _spines_ instead: the body of a `let`, the operands of an
+operator chain, the function or last argument of an application, the final
+`else` branch of an `if`, and the record of a field-access chain.
 
 A spine is a self-tail-recursive function, which Elm compiles into a loop. It
-descends the chain, at each level making and recording that level's variables
-and pushing a _frame_, the level's remaining work. It constrains the first node
-off the chain with `constrainWithIds`, then folds the frames back up, innermost
-first, with `IO.foldM`, giving the constraint a direct recursion would give.
-`DeepSpineStackSafetyTest` builds deep chains along these axes.
+descends the chain, making each level's variables, recording the node's, and
+pushing a _frame_, the level's remaining work, for a level it descends from. The
+frames are then folded back up, innermost first, with `IO.foldM`. The parts of a
+level that are off the chain are constrained by ordinary calls, either on the way
+down or when the level's frame is folded, so a chain that starts in one of them
+is walked by a nested spine, and that nesting does use stack.
 
 @docs constrainDefWithIds, constrainRecursiveDefsWithIds
 
@@ -89,11 +91,12 @@ import Utils.Main as Utils
 `bodyCon`, the constraint of the code that can see it.
 
 An unannotated definition gets fresh flexible variables for its arguments and
-result, and its type is generalized in `bodyCon`. For an annotated definition,
-each type variable of the annotation not already in `rtv` becomes a new rigid
-variable, recorded with `NodeIds.recordSchemeBinders` under the definition's
-name; the body is checked against the type left after one arrow per argument,
-with a `FromAnnotation` expectation.
+result, declared in a `CLet` around `bodyCon`, so that its type can be
+generalized there. For an annotated definition, each type variable of the
+annotation not already in `rtv` becomes a new rigid variable, recorded with
+`NodeIds.recordSchemeBinders` under the definition's name; the body is checked
+against the type left after one arrow per argument, with a `FromAnnotation`
+expectation.
 
 -}
 constrainDefWithIds : RigidTypeVar -> Can.Def -> Constraint -> IO Constraint
@@ -166,13 +169,13 @@ constrainDefWithIds rtv def bodyCon =
                     )
 
 
-{-| Builds the constraint for a group of mutually recursive definitions `defs`
-whose scope is `bodyCon`.
+{-| Builds the constraint for the recursive group of definitions `defs`, whose
+scope is `bodyCon`.
 
 Every annotated definition's type is in scope for the whole group and the body.
 The unannotated definitions are checked together against their own, not yet
-generalized, types, and are generalized only for the annotated definitions and
-`bodyCon`.
+generalized, types. Generalization of those types comes after that, for the
+annotated definitions and `bodyCon`.
 
 -}
 constrainRecursiveDefsWithIds : RigidTypeVar -> List Can.Def -> Constraint -> IO Constraint
@@ -185,15 +188,14 @@ annotated) or `flexInfo` (if not), then nests the two groups around `bodyCon`
 as `constrainRecursiveDefsWithIds` describes.
 
 Each unannotated definition's argument and result variables are added to the
-group's flexible variables, which the outer `CLet` built for `[]` declares
-once for the whole group. They are not declared in any definition's own
+group's flexible variables, which one `CLet`, built once `defs` is empty,
+declares for the whole group. They are not declared in any definition's own
 constraint: a `CLet` there would generalize them, and a use of an earlier
 member inside a later one would then get a fresh instance of its type instead
-of sharing it, which accepted ill-typed groups (stock Elm 0.19.1 threads them
-into the next definition's pattern state and has this bug). Each definition's
-pattern state starts empty, so its `CLet` declares only the variables its own
-argument patterns bind. An annotated definition's constraint is wrapped in a
-`CLet` that introduces its new rigid variables.
+of sharing it, so an ill-typed group could be accepted. For the same reason each
+definition's pattern state starts empty, so that its `CLet` declares only the
+variables made for its own argument patterns. An annotated definition's
+constraint is wrapped in a `CLet` that introduces its new rigid variables.
 
 -}
 recDefsHelpWithIds : RigidTypeVar -> List Can.Def -> Constraint -> Info -> Info -> IO Constraint
@@ -405,10 +407,9 @@ typedArgsHelpWithIds rtv name index args srcResultType state =
 {-| Builds the constraint that expression `expr` has the type `expected` asks for,
 recording its node's variable as the module docstring describes.
 
-Group A forms go to their own helpers, those that can nest down a spine axis
-go to their spine. A Group B form builds its own constraint here and hands it
-to `constrainGenericWithIds`. A kernel reference with a
-`Compiler.Type.KernelIntrinsics` row becomes a `CForeign` on the row's
+A Group A form goes to its own helper, or to its spine if it has one. A Group B
+form's own constraint is handed to `constrainGenericWithIds`. A kernel reference
+with a `Compiler.Type.KernelIntrinsics` row becomes a `CForeign` on the row's
 annotation; one without a row contributes no constraint of its own.
 
 -}
@@ -631,11 +632,11 @@ type alias LetFrame =
 {-| Builds the constraint for a chain of `let`s, nesting down the body, without
 using stack for its length.
 
-The innermost body is checked against the outermost expectation, as upstream
-does, so a mismatch between a `let`'s body and what is expected of it is
-reported at the body. Each level's fresh variable, recorded for its node, is
-then bound to the type the level's expectation asks for; that equation only
-binds a fresh variable, so it never fails and never reports.
+The innermost body is checked against the outermost expectation, so a mismatch
+between a `let`'s body and what is expected of it is reported at the body. Each
+level's fresh variable, recorded for its node, is then bound to the type the
+level's expectation asks for. Nothing else constrains that variable, so this
+equation reports no mismatch.
 
 -}
 constrainLetSpine : RigidTypeVar -> Can.Expr -> E.Expected Type -> IO Constraint
@@ -719,7 +720,7 @@ applyLetFrame rtv bodyCon frame =
             )
 
 
-{-| The type an expectation asks for, whatever its origin.
+{-| Returns the type an expectation asks for, whatever its origin.
 -}
 expectedType : E.Expected Type -> Type
 expectedType expected =
@@ -828,9 +829,9 @@ constrainBinopSpine rtv node expected s0 =
     IO.foldM (applyBinopFrame rtv) leafCon frames s1
 
 
-{-| Descends the operator chain from the given application, making and recording each level's
-variables and pushing a frame, and returns the constraint of the innermost
-level together with the frames, innermost first.
+{-| Descends the operator chain from the given application, making each level's
+variables and recording its answer variable, and returns the constraint of the
+innermost level together with the frames of the levels above it, innermost first.
 -}
 binopSpineGo : RigidTypeVar -> BinopNode -> E.Expected Type -> List BinopFrame -> IO.State -> ( IO.State, ( Constraint, List BinopFrame ) )
 binopSpineGo rtv { region, id, op, annotation, left, right } expected frames s0 =
@@ -1011,7 +1012,8 @@ last argument (`f (g (h x))`).
 At each level the spine descends into the function when it is an application,
 deferring the arguments. Otherwise it constrains the function and the
 arguments in order, and descends into the last argument when that is an
-application.
+application. Deferred arguments are constrained on the way back up by fresh
+calls to `constrainWithIds`, which cost stack.
 
 -}
 constrainCallSpine : RigidTypeVar -> CallNode -> E.Expected Type -> IO Constraint
@@ -1032,9 +1034,10 @@ type CallArgsOutcome
     | CallArgsDescend CallNode (E.Expected Type) CallFrame
 
 
-{-| Descends the application chain from the given application, making and recording each
-level's variables and pushing a frame, and returns the constraint of the
-innermost level together with the frames, innermost first.
+{-| Descends the application chain from the given application, making each
+level's variables and recording its result variable, and returns the constraint
+of the innermost level together with the frames of the levels above it,
+innermost first.
 -}
 callSpineGo : RigidTypeVar -> CallNode -> E.Expected Type -> List CallFrame -> IO.State -> ( IO.State, ( Constraint, List CallFrame ) )
 callSpineGo rtv { region, id, func, args } expected frames s0 =
@@ -1153,7 +1156,6 @@ applyCallFrame : RigidTypeVar -> Constraint -> CallFrame -> IO Constraint
 applyCallFrame rtv childCon frame =
     case frame of
         CallDeferArgs level args ->
-            -- childCon is the funcCon of the descended func; args were deferred.
             constrainCallArgsWithIds rtv level Index.first args [] [] []
                 |> IO.map
                     (\( argVars, argTypes, argCons ) ->
@@ -1242,8 +1244,8 @@ asIfNode (A.At region info) =
             Nothing
 
 
-{-| Builds the constraint for an `if`/`else if` ladder without using stack for its
-length, nesting down the final `else` branch.
+{-| Builds the constraint for a chain of `if`s, each the final `else` branch of
+the one before, without using stack for the number of `if`s.
 
 At each level it constrains the conditions as `Bool`, records the level's
 variable, constrains the earlier branches in order, and descends into the
@@ -1268,9 +1270,9 @@ type IfBranchesOutcome
     | IfBranchesDescend IfNode (E.Expected Type) IfFrame
 
 
-{-| Descends the `if` ladder from the given `if`, pushing a frame for each
-level, and returns the constraint of the innermost level together with the
-frames, innermost first.
+{-| Descends the chain of `if`s from the given `if`, and returns the constraint
+of the innermost level together with the frames of the levels above it,
+innermost first.
 -}
 ifSpineGo : RigidTypeVar -> IfNode -> E.Expected Type -> List IfFrame -> IO.State -> ( IO.State, ( Constraint, List IfFrame ) )
 ifSpineGo rtv { region, id, branches, finally } expected frames s0 =
@@ -1328,19 +1330,16 @@ ifSpineBranchesGo rtv mkExpected assemble index remaining finalExpr accCons s0 =
 {-| Returns the expectation for each branch of one `if` level, and the
 closure that assembles the level's constraint once all its branch constraints
 are known, for an `if` with node id `exprId` at `region` whose conditions gave
-`condCons`, under `expected`. On the typed pathway it records the level's node
-variable.
+`condCons`, under `expected`. It also records the level's node variable.
 
-This is a separate, non-recursive function on purpose: the two closures it
-returns outlive one step of `ifSpineGo`, and `ifSpineGo` is self-tail-recursive.
-Elm's JavaScript backend compiles such a function into a `while` loop whose
-parameters and `let` variables are reassigned on each step, and a closure
-created inside the loop sees the variables, not their values at creation. Built
-inside `ifSpineGo`, an outer level's `assemble` would read the innermost
-level's `condCons` and `expected`: the outer conditions would be dropped and
-the outer `if` tied to its own branch variable instead of its expectation.
-Closures built here capture this function's own parameters, which nothing
-reassigns.
+This is a separate, non-recursive function on purpose: the assembling closure
+can outlive one step of `ifSpineGo`, and `ifSpineGo` is self-tail-recursive.
+In JavaScript such a function is a `while` loop whose parameters and `let`
+variables are reassigned on each step, and a closure created inside the loop
+sees the variables, not their values at creation. Built inside `ifSpineGo`, an
+outer level's `assemble` would read the innermost level's `condCons` and
+`expected`. Closures built here capture this function's own parameters, which
+nothing reassigns.
 
 -}
 ifLevelExpectations : A.Region -> Int -> List Constraint -> E.Expected Type -> IO ( Index.ZeroBased -> E.Expected Type, List Constraint -> Constraint )
@@ -1643,12 +1642,10 @@ recorded for the node and equated with the function's own structural type,
 its parameters' types arrowed into its body's type.
 
 The recorded variable is not equated with `expected` directly. Where the
-expected type is an alias of a function type, or has aliases in its parameter
-positions, such as an annotation `Int -> Fn` with `Fn = Int -> Int`, a variable
-equated with it would join the alias's class and the node would read back as
-the alias (`TAlias Fn`), not as a function type. The structural type is equated
-with `expected` anyway, so the two still agree, and the node's type is the
-`TLambda` chain over the parameter and body types that POST\_007 requires.
+expected type is an alias of a function type, a variable equated with it would
+join the alias's class, and the node would read back as the alias (`TAlias`)
+instead of a function type (`TLambda`). The structural type is itself equated
+with `expected`, so the two still agree.
 
 -}
 constrainLambdaGroupAWithIds : RigidTypeVar -> A.Region -> Int -> List Can.Pattern -> Can.Expr -> E.Expected Type -> IO Constraint
@@ -1743,9 +1740,8 @@ type, and every branch must meet `expected`.
 Under a `FromAnnotation` expectation each branch is checked against the
 expected type, keeping the `FromAnnotation` reason, and the node records the
 expected type's own variable when that type is a bare variable, otherwise a
-fresh variable equated with it.
-Under any other expectation the branches share a fresh variable, recorded for
-the node and equated with `expected`.
+fresh variable equated with it. Under any other expectation the branches share a
+fresh variable, recorded for the node and equated with `expected`.
 
 -}
 constrainCaseWithIds : RigidTypeVar -> A.Region -> Int -> Can.Expr -> List Can.CaseBranch -> Expected Type -> IO Constraint

@@ -1,8 +1,9 @@
 module Compiler.IR.Mono.StableNamesTest exposing (suite)
 
-{-| Tests the naming rules of `Compiler.IR.Mono.StableNames` (NAME\_001): the
-formats of the stable and legacy symbols, `displayName`, `insertCafTag`, and
-`symbolOf`'s fallback to the legacy spec symbol.
+{-| The names the compiler gives to functions and types appear in its output, and a name that
+followed a whole-run counter would change with unrelated edits while each program still ran
+correctly. These tests check the naming rules of `Compiler.IR.Mono.StableNames` on symbols,
+registries and graph nodes built by hand. A _spec_ is one global at one type.
 
 What the tests establish:
 
@@ -10,9 +11,10 @@ What the tests establish:
     `_tail_<disp>$<k>$<enclosing>` and `_lazy<n>$<k>$<enclosing>`, with the
     inliner's counter digits dropped from the name.
   - "legacy tail and lazy symbols": the formats emitted with `names.stable`
-    off, which must stay byte for byte what the compiler emitted before.
+    off, with the inliner's counter digits and the op id kept. These formats are meant to
+    stay byte for byte as they are.
   - "displayName": trailing digits, then one trailing `_`, are dropped, and the
-    rest is sanitized, so the result never holds a `$`.
+    rest is sanitized, so a `$` in the name becomes `_dollar_`.
   - "specSymbol", "insertCafTag", "lambdaSymbol": the spec, CAF and lambda
     formats.
   - "symbolOf": a set `symbols` entry wins; an empty entry, or an index past
@@ -20,7 +22,8 @@ What the tests establish:
   - "assignSpecSymbols: a symbol depends only on its key": one key at two
     different SpecIds, among different other specs, and with its lambda-set
     member under two different ids that have the same token, gets one symbol,
-    of the form `<Mod>_<name>_$_<digits>`; a different type gives another.
+    of the form `<Mod>_<name>_$_<digits>`. Another member token gives another
+    symbol, and so does another type.
   - "assignSpecSymbols: clashing hashes are told apart in key order": two
     keys whose member tokens are equal but whose full renderings differ get
     `sym` and `sym_1`, the first in rendering order keeping `sym`, and one clash
@@ -32,18 +35,20 @@ What the tests establish:
   - "legacyLambdaSymbol": the legacy `<home>_lambda_<uid>`.
   - "lambdaSymbols: owner symbol and fold ordinal, not the uid": a closure is
     `<owner>_lambda_<k>`, `k` counting the owner's closures children first, so
-    swapping the uids of two closures swaps nothing in their names; an owner
-    without a stable symbol names none of its closures.
+    other uids, in the other order, give the same names; an owner without a
+    stable symbol names none of its closures.
   - "lambdaSymbols: a uid under two owners keeps the smaller symbol", counted
     once in `dupOwners`.
   - "lambdaCensus counts the closures without a stable symbol": the closures
     code generation would name by their legacy symbol.
-  - "typeKeyPair: the second lane is independent of the first": two records
-    whose one field names were chosen (by lattice reduction) to collide in
-    `StableHash` get the same `typeKey` and the same first lane, but different
-    second lanes, so their descriptor symbols differ; the first lane is
+  - "typeKeyPair: the second lane is independent of the first": two records that differ only in a
+    field name, `laneCollisionU` and `laneCollisionV`, get the same `typeKey` and the same first
+    lane, but different second lanes, so their descriptor symbols differ; the first lane is
     `typeKey` less 2^32.
   - "typeDescSymbol": two 13-digit lowercase hexadecimal lanes, zero-padded.
+
+Among what is not tested: `checkUnique`, `renderSpecKey` on its own, and
+`crossOwners` of `lambdaSymbols`.
 
 -}
 
@@ -58,6 +63,8 @@ import Kv
 import Test exposing (Test, describe, test)
 
 
+{-| The tests listed in the module docstring.
+-}
 suite : Test
 suite =
     describe "Compiler.IR.Mono.StableNames"
@@ -295,16 +302,22 @@ defineClosure uid body =
     Mono.MonoDefine (closure uid body) fnTy
 
 
+{-| The parameter `x` of `closure`, as an expression.
+-}
 varX : Mono.MonoExpr
 varX =
     Mono.MonoVarLocal "x" Mono.MString
 
 
+{-| The type `String -> String`, which `closure` gives its closures.
+-}
 fnTy : Mono.MonoType
 fnTy =
     Mono.mFunction Mono.topLegacy [ Mono.MString ] Mono.MString
 
 
+{-| The module `Data.Thing`, whose symbols start with `Data_Thing`.
+-}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "author", "proj" ) "Data.Thing"
@@ -336,16 +349,21 @@ registryOf entries =
 
 
 
-{-| Two field names of six characters each that `StableHash` hashes to the same
-state from any common starting state (found by lattice reduction on the
-differences of their code points), so record types differing only in them
-collide in the first lane of `typeKeyPair` and in `typeKey`.
+{-| A field name that collides with `laneCollisionV` in the first lane of `StableHash`: both are
+six characters long and lead from any one state to the same state. Record types that differ only
+in these two names so have the same `typeKey`.
+
+The pair was found by lattice reduction on the differences of the code points. It depends on the
+primes and multipliers of that lane, so another pair is needed if they change.
+
 -}
 laneCollisionU : String
 laneCollisionU =
     "\u{9C20}\u{9C20}\u{9C20}\u{9C20}\u{9C20}\u{9C20}"
 
 
+{-| The field name that collides with `laneCollisionU`.
+-}
 laneCollisionV : String
 laneCollisionV =
     "\u{9CC9}\u{9C06}\u{9BDB}\u{9B08}\u{9CA2}\u{9BE1}"

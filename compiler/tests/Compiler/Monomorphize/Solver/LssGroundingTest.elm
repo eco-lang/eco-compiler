@@ -4,10 +4,12 @@ module Compiler.Monomorphize.Solver.LssGroundingTest exposing (suite)
 as a function value one lambda-set member per layout it is used at.
 
 A lambda set is the annotation on a function type naming the function values
-that can flow through it, its members, each numbered by an interned member id
+that can flow through it, its members, each numbered by a member id
 (`Compiler.Monomorphize.Solver.Engine` owns the numbering). A slot is the member list of
 one arrow's set. An arrow's layout is its type with the lambda-set annotations
 in it disregarded, so two arrows that differ only in their sets share a layout.
+If grounding ignored the layout, uses of one polymorphic global at two types
+would share a member.
 
 A top-level global or constructor used as a function value, other than a global
 that aliases a kernel function, is first given a provisional member, whose key

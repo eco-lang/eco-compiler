@@ -15,9 +15,16 @@ It also compares `List.range 1 5000` with `List.range 1 4999`, which must be
 
 ## eco
 
-Exercises `eqHelp` in elm-kernel/src/core/Utils.cpp, fixed under plans/kernel-lib-bug-fixes.md (UTILS-05). It recurses at most 100 boxed levels and, like elm/core's JS `_Utils_eqHelp`, sets aside any pair met deeper; `equal` then compares each set-aside pair from depth 0, so `a == b` and `compare a b == EQ` agree on deep values. Before the fix it returned `True` past depth 100 without looking. The `eco.value.eq` op calls the same kernel, so this test covers it too.
+Exercises `eqHelp` in elm-kernel/src/core/Utils.cpp. It too stops recursing past a depth of 100: it
+sets the pair aside as if equal, and `equal` then compares each such pair from depth 0. Without that
+second step `aboveLimit` would be `True`, and `==` could disagree with `compare` on deep values that
+are comparable. A compiled `==` (the `eco.value.eq` op) falls back to the same kernel function, so
+it is covered too.
 
-Depth only grows through boxed fields: each `Wrap` costs one level, while `Leaf Int` holds an unboxed `Int` compared in place (only Int, Float and Char are unboxed in heap fields). So `nest N` bottoms out at depth N, and 90 and 120 sit clearly on either side of the bound. The long lists check that `Tag_Cons` walks the spine iteratively at one depth.
+A `Wrap` costs one level of depth, since its field is boxed, while the `Int` in a `Leaf` is stored
+raw and compared in place. So 90 and 120 lie on either side of the bound. The length of a list does
+not add to the depth, and the long lists check that a list far longer than the bound is still
+compared to its end.
 
 -}
 
@@ -30,11 +37,15 @@ Depth only grows through boxed fields: each `Wrap` costs one level, while `Leaf 
 import Html exposing (text)
 
 
+{-| A chain of `Wrap`s that ends in a `Leaf`.
+-}
 type Nest
     = Leaf Int
     | Wrap Nest
 
 
+{-| Returns `Leaf leaf` inside `n` `Wrap`s.
+-}
 nest : Int -> Int -> Nest
 nest n leaf =
     if n <= 0 then

@@ -1,24 +1,30 @@
 module Compiler.GenerateMlir.StoreTest exposing (suite)
 
-{-| Tests the file formats of the MLIR fragment cache
-(plans/incremental-front-end-04-mlir-fragment-cache.md C4): the entry of
-`Compiler.GenerateMlir.Store` and the key record
-`Compiler.GenerateMlir.UnitRecord`. The store on disk is tested by
-`test/scripts/check-unit-cache.sh`.
+{-| A build that took a damaged cache file for a good one could emit wrong code. These tests check
+the file formats of the MLIR fragment cache in memory: the entry and the pack of
+`Compiler.GenerateMlir.Store`, and the bytes of a `Compiler.GenerateMlir.UnitRecord`. The store on
+disk is checked by `test/scripts/check-unit-cache.py`.
+
+The fixture is one entry of the kind `UnitEntry` with a short payload, and `record`.
 
 What the tests establish:
 
   - "entry: round trip": a payload comes back under its kind, stamp and key.
-  - "entry: another name": it does not under another key or stamp, so an entry
+  - "entry: another name": it does not come back under another key or another stamp, so an entry
     file moved to another's name is not taken for it.
-  - "entry: cut short" and "entry: one byte changed": no prefix of the file and no
-    file with one byte changed gives a payload, whichever byte it is.
-  - "pack: round trip": the records of a packed payload come back under their keys.
-  - "record: round trip": every field and every form of type comes back; the
-    lambda set of a function comes back as top and a type variable as the first.
-  - "record: same bytes": two records whose types differ in lambda sets and
-    variable numbers only have the same bytes.
-  - "record: cut short": no prefix of a record's bytes decodes.
+  - "entry: cut short": no proper prefix of the file gives a payload.
+  - "entry: one byte changed": the file gives no payload when the lowest bit of one byte is changed,
+    whichever byte it is.
+  - "pack: round trip": three packed payloads, one of them empty and one under a key that is not
+    ASCII, come back under their keys.
+  - "record: round trip": the record comes back with its type variables replaced by the first of a
+    supply, and otherwise as it was.
+  - "record: same bytes": two records that differ only in the lambda set of a function type and in
+    the number of a type variable have the same bytes.
+  - "record: cut short": no proper prefix of a record's bytes decodes.
+
+Among what is not tested: an entry of the kind `StateEntry` or one read as another kind, and a pack
+that is cut short or damaged.
 
 -}
 
@@ -37,6 +43,8 @@ import Expect
 import Test exposing (Test, describe, test)
 
 
+{-| The tests listed in the module docstring.
+-}
 suite : Test
 suite =
     describe "Compiler.GenerateMlir.Store"
@@ -91,29 +99,37 @@ suite =
         ]
 
 
+{-| The stamp `entry` is written under: 32 hexadecimal digits, as the format requires.
+-}
 stamp : String
 stamp =
     Eco.Hash.bytes128 (stringBytes "stamp")
 
 
+{-| The key `entry` is written under, different from `stamp`.
+-}
 key : String
 key =
     Eco.Hash.bytes128 (stringBytes "key")
 
 
+{-| The payload of `entry`.
+-}
 payload : Bytes
 payload =
     stringBytes "the payload"
 
 
+{-| The bytes of an entry file that holds `payload`.
+-}
 entry : Bytes
 entry =
     Store.encodeEntry Store.UnitEntry stamp key payload
 
 
-{-| A record with every form of type that reaches code generation (a number
-variable does not, MONO\_002, and has the layout of `Int`), its type variables numbered `var` and its
-function type's lambda set `lambdas`.
+{-| Builds a record with a value in every field. Its types cover the forms of `MonoType` except a
+number variable, which should not reach code generation. Its type variables are numbered `var`, and
+its function type has the lambda set `lambdas`.
 -}
 record : TypeIds.MVarId -> Mono.LambdaSetAnno -> UnitRecord
 record var lambdas =
@@ -140,7 +156,7 @@ record var lambdas =
     }
 
 
-{-| The type variable `n` places after the first of a supply.
+{-| Returns the type variable `n` places after the first of a supply.
 -}
 nthVar : Int -> TypeIds.MVarId
 nthVar n =
@@ -151,17 +167,21 @@ nthVar n =
         Id.succ (nthVar (n - 1))
 
 
+{-| Returns the UTF-8 bytes of `s`.
+-}
 stringBytes : String -> Bytes
 stringBytes s =
     BE.encode (BE.string s)
 
 
+{-| Returns the first `n` bytes of `bytes`, or no bytes when there are fewer.
+-}
 take : Int -> Bytes -> Bytes
 take n bytes =
     BD.decode (BD.bytes n) bytes |> Maybe.withDefault (BE.encode (BE.sequence []))
 
 
-{-| `bytes` with the lowest bit of its byte `n` changed.
+{-| Returns `bytes` with the lowest bit of its byte `n`, counted from 0, changed.
 -}
 flipAt : Int -> Bytes -> Bytes
 flipAt n bytes =
@@ -183,6 +203,8 @@ flipAt n bytes =
         |> BE.encode
 
 
+{-| Returns the bytes as a list of numbers, which `Expect.equal` can compare and print.
+-}
 bytesOf : Bytes -> List Int
 bytesOf bytes =
     BD.decode

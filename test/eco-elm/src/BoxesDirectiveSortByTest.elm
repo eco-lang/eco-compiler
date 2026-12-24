@@ -1,9 +1,10 @@
 module BoxesDirectiveSortByTest exposing (main)
 
-{-| `List.sortBy` over Int elements (plans/primitive-boxing-elimination.md):
-before step 1 the kernel boxed every element to call the key function, which
-this test exposed with `-- BOXES: 0` and `-- XFAIL-BOXES:`; step 1 removed the
-boxes, and the expected failure with them.
+{-| `List.sortBy` over `Int`s sorts correctly and boxes no element to call the key function.
+
+The key function `negate` takes a raw `Int`, and the kernel must pass each element to it as one. The
+`BOXES` line fails if any `Int` is boxed. It is checked where the test runner counts boxes; the
+other runners check only the sorted list.
 
 -}
 

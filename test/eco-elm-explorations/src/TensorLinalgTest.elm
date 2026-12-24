@@ -1,8 +1,22 @@
 module TensorLinalgTest exposing (main)
 
-{-| `Tensor`'s linear algebra: `matmul`, `dot`, `outer` and `inverse` on F64, F32 and the integer types,
-with empty inner dimensions, a row swap, singular matrices and wrong shapes
-(plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md).
+{-| `Tensor` defines how its matrix product and inverse are computed, so that hosts agree, and a
+kernel that rounds differently may be wrong only in the last digits. The expected results are
+therefore printed in full. These tests check:
+
+  - `matmul` on `F64`, `F32`, `I32` and `U8`, with wrapping in the integer types, and zeros when
+    the inner dimension is 0;
+  - `dot` on `F64`, an empty tensor and `I64`, and `outer` on `F64` and `U8`;
+  - `inverse` on matrices that include one needing a row swap, one with two equal candidates for
+    the pivot, an `F32` one and an empty one;
+  - `inverse` giving `Nothing` for a singular matrix, an integer one, one that is not square and a
+    vector;
+  - a matrix times its inverse, which is the identity up to rounding.
+
+The matrix of "inverse FMA canary" has a second pivot of 2^-54 in exact arithmetic. It is 0, and
+the result `Nothing`, only if the product is rounded before the subtraction. A fused multiply-add,
+which rounds once, would give a `Just`.
+
 -}
 
 -- CHECK: matmul [2,3]x[3,2]: F64 [2,2] [58,64,139,154]
@@ -34,6 +48,9 @@ import Tensor exposing (DType(..), Tensor)
 import TensorTestHelp exposing (maybeT, run, show)
 
 
+{-| Returns the tensor `Tensor.fromList` makes, or an empty `F64` tensor when it refuses the
+arguments.
+-}
 t : DType -> List Int -> List Float -> Tensor
 t d s xs =
     Maybe.withDefault (Tensor.fromFloatList []) (Tensor.fromList d s xs)

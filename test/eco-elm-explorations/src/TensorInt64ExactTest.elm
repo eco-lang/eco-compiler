@@ -1,9 +1,10 @@
 module TensorInt64ExactTest exposing (main)
 
-{-| I64 elements above 2^53 enter through `fromIntList` and leave through `toIntList` exactly, and the I64
-clamp reads back as 2^63 - 1 (plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md, Design 3).
-On JavaScript an Elm Int is a double, so neither the literal 2^53 + 1 nor the clamped value can reach Elm
-exactly there; the JS kernel stores the BigInt it is given.
+{-| An `I64` element above 2^53 can be rounded if it passes through a `Float` on its way in or out,
+and the result still looks plausible. These tests check that such integers go through
+`fromIntList` and `toIntList` unchanged, up to both ends of the 64-bit range, and through a `cast`
+of an `I64` tensor to its own type. They also check that `fromList` clamps a `Float` out of range
+to the nearest end and turns NaN into 0, and that `add` wraps around.
 -}
 
 -- SKIP-JS: Elm's Int is a double on JavaScript, so Ints above 2^53 are not exact there
@@ -16,8 +17,11 @@ import Tensor exposing (DType(..))
 import TensorTestHelp exposing (run)
 
 
-{-| An Int read at run time, so that no compiler stage (Stage 1 runs on JavaScript) folds it through a
-double.
+{-| Returns the integer written in `s`, or 0 if there is none.
+
+The large numbers are strings read at run time because the compiler itself may run on JavaScript,
+where a literal above 2^53 could be rounded.
+
 -}
 int : String -> Int
 int s =

@@ -1,26 +1,21 @@
 module LssGapReturnedClosure exposing (main)
 
-{-| A function that returns a lambda capturing its argument, and a function argument passed on to `List.foldl`, are both called correctly.
+{-| A function that returns a lambda capturing its argument, and a function argument passed on to
+`List.foldl`, are both called correctly.
 
-`adder 3` returns `\y -> 3 + y`, and `applyIt` applies it to 4, logging 7. `sumWith (+) [ 1, 2, 3 ]`
-passes the operator `(+)` to `List.foldl` with a starting value of 0, logging 6.
+`adder 3` returns `\y -> 3 + y`, and `applyIt` applies it to 4, logging 7.
+`sumWith (+) [ 1, 2, 3 ]` passes the operator `(+)` to `List.foldl` with a starting value of 0,
+logging 6.
 
 ## eco
 
-Exercises two arrow positions that lambda-set specialization (LSS,
-plans/lss-lambda-set-specialization.md) does not stamp, isolated in one module. Run with
-`ECO_REPORT_LSS=1 ECO_REPORT_LSS_ARROW=1` and grep `^pos|` to read the census rows
-(path syntax: `a<n>` is argument n, `r` is the result).
+The program is a small case for lambda-set specialization, which tracks the functions that can
+reach each call. One function here is the result of a call, and the other is handed on by the
+function that receives it.
 
-The returned closure: `adder` has declared arity 1, so spine injection (LSS_013 in
-design_docs/invariants.csv) stamps only its head arrow; the arrow at `/r` belongs to the lambda
-`adder` produces. That slot is written only if the body-to-signature tie carries the fact, and
-otherwise zonks to an unwritten set variable, labelled `var` (recoverable) rather than top.
-
-The kernel-adjacent head: the `List.foldl` head reads top, from two sources in the monomorphizer.
-`deriveKernelAbiTypeWith` (compiler/src/Compiler/Monomorphize/Solver/Translate.elm) rebuilds the
-kernel type from the canonical type with top on every arrow, and the occurrence-keyed demand and
-body slots differ, so joining the stamped set with the unwritten slot gives top.
+Building with `ECO_REPORT_LSS=1 ECO_REPORT_LSS_ARROW=1` prints, in the lines that start with
+`pos|`, what the compiler knows about the function types in the types of compiled definitions. The
+test does not check them.
 
 -}
 

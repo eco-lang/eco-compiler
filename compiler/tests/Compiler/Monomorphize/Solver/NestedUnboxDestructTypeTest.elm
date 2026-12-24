@@ -1,25 +1,34 @@
 module Compiler.Monomorphize.Solver.NestedUnboxDestructTypeTest exposing (suite)
 
-{-| Pipeline reproduction of the wrong type monomorphization gives a `let`
-destructure that reaches a number-polymorphic value through two nested
-single-constructor wrappers (`(Outer (Inner y)) = o` with
-`o = Outer (Inner 1)` and `y` used as a `Float`).
+{-| Checks the type that monomorphization gives a `let` destructure which reaches a
+number-polymorphic value through two nested single-constructor wrappers:
+`(Outer (Inner y)) = o`, with `o = Outer (Inner 1)` and `y` used as a `Float`. If
+`y` were typed `MInt` there, `y + 0.5` would call the kernel function for adding
+floats with an integer operand, and code generation would crash with "Kernel
+signature mismatch for Elm\_Kernel\_Basics\_add\_Float".
+
+The typed optimizer is meant to give this shape: the name it binds to `o` keeps
+`o`'s scheme type `Outer number`, while `y` has a generalized number variable of
+its own, so the use of `y` as a `Float` does not reach `o` by itself.
+The solver engine builds one instance of the root `o` for each type at which a
+destructured number name is used (`refineRootInstance` in
+`Compiler.Monomorphize.Solver.Translate`). The shape is hard for it because the
+declared type of `Outer`'s field is `Inner a`, not a bare type parameter: where no
+instance can be built, `y` keeps the default type, `Int`.
+
+Each of the three tests compiles one fixture and requires at least one destructor
+whose path ends in an unbox step, and `MFloat` as both the path type and the
+destructor type of each such destructor. The fixtures destructure a name bound to
+the value, the constructed value itself, and a two-field constructor whose first
+field is `Inner a`.
 
 The tests run with the representation passes off
 (`TestPipeline.withoutReprPasses`): wrapper erasure removes the unbox steps
 they look at.
 
-The default solver engine (`TestPipeline.runToMono`) used to type the
-destructor `y` as `MInt` even though `y + 0.5` is `Float` arithmetic. The typed
-optimizer's output is as designed: `_v0 = o` keeps `o`'s scheme type
-`Outer number`, and `y` gets its own generalized `number1`. The solver builds
-one root instance per use type of a destructured number name
-(`refineRootInstance`), but its constructor-field helpers only handled a field
-whose declared type is a bare type parameter, so the field `Inner a` of
-`Outer` gave no `Float` instance and `y` kept the eager `Int`. A real build
-then crashed in codegen with "Kernel signature mismatch for
-Elm\_Kernel\_Basics\_add\_Float: existing (f64, f64 -> f64) vs new
-(i64, f64 -> f64)"; see test/eco-elm/src/NestedUnboxLetDestructFloatTest.elm.
+Among what is not tested: the substitution engine, and the code generated.
+`test/eco-elm/src/NestedUnboxLetDestructFloatTest.elm` compiles and runs a program
+with the first shape.
 
 -}
 
@@ -34,6 +43,10 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| Returns the source of a module that declares the wrapper types and a
+`testValue` with the bindings `body`, which must bind `y`, and the result
+`y + 0.5`.
+-}
 fixture : String -> String
 fixture body =
     """module Test exposing (..)
@@ -53,8 +66,8 @@ testValue =
 """
 
 
-{-| `(Outer (Inner y)) = o`: the field of `Outer` is `Inner a`, not a bare
-type parameter.
+{-| The pattern `(Outer (Inner y))` on a name bound to `Outer (Inner 1)`. The
+field of `Outer` is `Inner a`, not a bare type parameter.
 -}
 source : String
 source =
@@ -69,7 +82,8 @@ sourceDirect =
     fixture """        (Outer (Inner y)) = Outer (Inner 1)"""
 
 
-{-| A two-field (Normal) constructor whose first field is `Inner a`.
+{-| The pattern `(Two (Inner y) _)`, on a constructor with two fields, which is
+therefore not a wrapper; its first field is `Inner a`.
 -}
 sourceNormal : String
 sourceNormal =
@@ -77,8 +91,9 @@ sourceNormal =
         (Two (Inner y) _) = o"""
 
 
-{-| The (name, path type, destructor type) of every destructor whose path ends
-in a `MonoUnbox`.
+{-| Returns the name, path type and destructor type of every destructor, in the
+definitions and tail-recursive functions of the graph, whose path ends in a
+`MonoUnbox`.
 -}
 unboxDestructors : Mono.MonoGraph -> List ( String, Mono.MonoType, Mono.MonoType )
 unboxDestructors (Mono.MonoGraph g) =
@@ -107,8 +122,8 @@ unboxDestructors (Mono.MonoGraph g) =
         g.nodes
 
 
-{-| Every destructor of `y` must be read as an `MFloat`, through a path of
-type `MFloat`.
+{-| Returns a message for each destructor whose path type or own type is not
+`MFloat`, or one message when there are no destructors.
 -}
 problems : List ( String, Mono.MonoType, Mono.MonoType ) -> List String
 problems found =
@@ -127,6 +142,11 @@ problems found =
             found
 
 
+{-| Parses `src`, monomorphizes it with `run`, and passes when `problems` finds
+nothing wrong with its unbox destructors. `src` is parsed as a module of elm/core
+because such a module gets no default imports, and the test interfaces lack some of
+those.
+-}
 check : String -> (Src.Module -> Result String Mono.MonoGraph) -> () -> Expect.Expectation
 check src run _ =
     case Parse.fromByteString (Parse.Package Pkg.core) src of
@@ -142,6 +162,9 @@ check src run _ =
                     Expect.equal [] (problems (unboxDestructors graph))
 
 
+{-| One test per fixture, under the default configuration without the
+representation passes.
+-}
 suite : Test
 suite =
     Test.describe "nested Unbox let destructure of a number-polymorphic value used as Float"

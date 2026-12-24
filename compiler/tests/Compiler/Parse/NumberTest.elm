@@ -1,12 +1,14 @@
 module Compiler.Parse.NumberTest exposing (suite)
 
-{-| Tests for `Compiler.Parse.Number.number`, the parser for Elm numeric
-literals. They pin, for a few literals of each kind, the value the parser reads
-and the source text it keeps beside it, and the error it gives for a few
-literals Elm does not allow, such as ones containing an underscore.
+{-| Tests for `number` and `expressionNumber` of `Compiler.Parse.Number`, the
+parsers for Elm numeric literals. They pin, for a few literals of each kind, the
+value the parser reads and the source text it keeps beside it, and the error it
+gives for a few literals Elm does not allow, such as ones containing an
+underscore.
 
-Each test hands one literal, as the whole input, to `singleNumber` and compares
-the result. A successful result carries the value and the literal's source text.
+Each test hands one literal, as the whole input, to `singleNumber`, or to
+`singleExpressionNumber` in the last group, and compares the result. A
+successful result carries the value and the literal's source text.
 A failure carries the parser's `E.Number` error, without its row and column;
 input left over after a literal, and input the parser does not take as a number,
 are reported as separate failures, so they cannot be mistaken for a parser
@@ -31,11 +33,14 @@ What the tests establish:
     `0xFG` are `NumberHexDigit` errors.
   - `expressionNumber`, the parser of an expression's literal, keeps the
     literal's exact text, from which an expression's literal at `Float` reads its
-    value (plans/eco-0.3.0-elm-exp-issue-fixes.md F3). It wraps as `number` does.
+    value. It wraps as `number` does: `9223372036854775808` is -2^63 and
+    `0xFFFFFFFFFFFFFFFF` is -1.
 
 Among what is not tested: lower-case hexadecimal digits, a leading zero
 (`NumberNoLeadingZero`), a `.` with no digit after it (`NumberDot`), an
-exponent with no digits, and `precedence`.
+exponent with no digits, `precedence`, and the one difference between `number`
+and `expressionNumber`, a literal the host cannot hold exactly
+(`NumberInexactOnHost`).
 
 -}
 
@@ -46,8 +51,8 @@ import Expect
 import Test exposing (Test)
 
 
-{-| The number parser tests, in five groups: integer, float, hexadecimal,
-invalid and 64-bit literals.
+{-| The number parser tests, in six groups: integer, float, hexadecimal, invalid
+and 64-bit literals read by `number`, and literals read by `expressionNumber`.
 -}
 suite : Test
 suite =
@@ -182,10 +187,11 @@ suite =
         ]
 
 
-{-| Why `singleNumber` failed: the parser's own `E.Number` error, input the
-parser does not take as a number at all, or input left over after a literal
-the parser read successfully. Keeping the three apart means a parser that
-stopped early and succeeded cannot pass for one that rejected the literal.
+{-| Why `singleNumber` or `singleExpressionNumber` failed: the parser's own
+`E.Number` error, input the parser does not take as a number at all, or input
+left over after a literal the parser read successfully. Keeping the three
+apart means a parser that stopped early and succeeded cannot pass for one that
+rejected the literal.
 -}
 type SingleError
     = NumberError E.Number

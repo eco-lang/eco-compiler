@@ -7,15 +7,15 @@ module FlatArray exposing
     , map, indexedMap, foldl, foldr
     )
 
-{-| An immutable array kept in one flat block of memory.
+{-| Data that is built once and then read many times is best kept in one block, where reading an
+element is a single step. elm/core's `Array` is a tree of small blocks, which makes it cheap to
+change one element but means that a read may have to walk the tree. This module offers the one-block
+kind, an immutable `FlatArray`.
 
-Natively a `FlatArray` is a single heap array with its elements side by side (an Int, Float or Char
-array holds them unboxed), so `get` is one bounds check and one load, where elm/core's `Array` walks
-a tree. The price is that there is no cheap way to change one: every operation that builds a
-`FlatArray` copies all of it, so the API has no `set` or `push`. Build one at once, with `fromList`,
-`initialize` or `map`, and then read from it; for an array that changes, use `Array`.
-
-In a JavaScript build a `FlatArray` is a JavaScript array.
+The price is that there is no cheap way to change one: a `FlatArray` that differs in a single
+element is a new block with all the elements copied. The module therefore has no `set` or `push`.
+Build a `FlatArray` at once, with `fromList`, `initialize` or `map`, and then read from it; for an
+array that changes, use `Array`.
 
 
 # FlatArrays
@@ -53,7 +53,10 @@ import Array exposing (Array)
 import JsArray exposing (JsArray)
 
 
-{-| A fixed-length array of values of type `a`, stored flat.
+{-| An immutable array of values of type `a`, in which reading any element is a single step.
+
+Its length is fixed when it is made.
+
 -}
 type FlatArray a
     = FlatArray (JsArray a)
@@ -66,8 +69,8 @@ empty =
     FlatArray JsArray.empty
 
 
-{-| `initialize n f` is the array of length `n` whose element `i` is `f i`. A negative `n` gives the
-empty array.
+{-| Creates an array from a length and a function: `initialize n f` has `n` elements, and the one at
+index `i` is `f i`. A negative `n` gives the empty array.
 
     initialize 4 identity == fromList [ 0, 1, 2, 3 ]
 
@@ -83,8 +86,8 @@ initialize n f =
         FlatArray (JsArray.initialize n 0 f)
 
 
-{-| `repeat n x` is the array of length `n` whose every element is `x`. A negative `n` gives the empty
-array.
+{-| Creates an array of `n` elements that are all `x`, for `repeat n x`. A negative `n` gives the
+empty array.
 
     repeat 3 0 == fromList [ 0, 0, 0 ]
 
@@ -94,7 +97,7 @@ repeat n x =
     initialize n (\_ -> x)
 
 
-{-| The array of the list's elements, in order.
+{-| Creates an array of the elements of a list, in order.
 -}
 fromList : List a -> FlatArray a
 fromList list =
@@ -106,7 +109,7 @@ fromList list =
             FlatArray (Tuple.first (JsArray.initializeFromList (List.length list) list))
 
 
-{-| The `FlatArray` of an `Array`'s elements, in order.
+{-| Creates a `FlatArray` of the elements of an elm/core `Array`, in order.
 -}
 fromArray : Array a -> FlatArray a
 fromArray array =
@@ -121,21 +124,21 @@ fromArray array =
         FlatArray (Tuple.first (JsArray.initializeFromList n (Array.toList array)))
 
 
-{-| Whether the array has no elements.
+{-| Returns whether the array has no elements.
 -}
 isEmpty : FlatArray a -> Bool
 isEmpty (FlatArray array) =
     JsArray.length array == 0
 
 
-{-| The number of elements.
+{-| Returns the number of elements.
 -}
 length : FlatArray a -> Int
 length (FlatArray array) =
     JsArray.length array
 
 
-{-| The element at an index, or `Nothing` when the index is out of range.
+{-| Returns the element at an index, or `Nothing` when the index is out of range.
 
     get 0 (fromList [ 'a', 'b' ]) == Just 'a'
 
@@ -153,7 +156,8 @@ get index (FlatArray array) =
         Nothing
 
 
-{-| The elements of the first array followed by those of the second. Copies both.
+{-| Returns the elements of the first array followed by those of the second. If one of them is empty
+the result is the other, and nothing is copied.
 -}
 append : FlatArray a -> FlatArray a -> FlatArray a
 append (FlatArray first) (FlatArray second) =
@@ -167,8 +171,9 @@ append (FlatArray first) (FlatArray second) =
         FlatArray (JsArray.appendN (JsArray.length first + JsArray.length second) first second)
 
 
-{-| `slice start end array` is the elements from index `start` up to, but not including, index `end`.
-A negative index counts from the end, as in `Array.slice`, and the range is cut to the array.
+{-| Returns the elements from index `start` up to, but not including, index `end`, for
+`slice start end array`. A negative index counts from the end, as in `Array.slice`, and the range is
+cut to the array.
 
     slice 1 3 (fromList [ 0, 1, 2, 3, 4 ]) == fromList [ 1, 2 ]
 
@@ -197,6 +202,9 @@ slice start end (FlatArray array) =
         FlatArray (JsArray.slice from to array)
 
 
+{-| Returns the position from 0 to `len` that an index given to `slice` stands for in an array of
+length `len`: a negative index counts from the end, and one out of range moves to the nearer end.
+-}
 clampIndex : Int -> Int -> Int
 clampIndex len index =
     if index < 0 then
@@ -206,14 +214,14 @@ clampIndex len index =
         min len index
 
 
-{-| The elements as a list, in order.
+{-| Returns the elements as a list, in order.
 -}
 toList : FlatArray a -> List a
 toList (FlatArray array) =
     JsArray.foldr (::) [] array
 
 
-{-| The elements paired with their indexes, in order.
+{-| Returns a list of the elements paired with their indexes, in order.
 
     toIndexedList (fromList [ 'a', 'b' ]) == [ ( 0, 'a' ), ( 1, 'b' ) ]
 
@@ -227,28 +235,28 @@ toIndexedList (FlatArray array) =
         |> Tuple.second
 
 
-{-| The elements as an elm/core `Array`, in order.
+{-| Returns the elements as an elm/core `Array`, in order.
 -}
 toArray : FlatArray a -> Array a
 toArray (FlatArray array) =
     Array.initialize (JsArray.length array) (\i -> JsArray.unsafeGet i array)
 
 
-{-| The elements paired with their indexes as an elm/core `Array`, in order.
+{-| Returns an elm/core `Array` of the elements paired with their indexes, in order.
 -}
 toIndexedArray : FlatArray a -> Array ( Int, a )
 toIndexedArray (FlatArray array) =
     Array.initialize (JsArray.length array) (\i -> ( i, JsArray.unsafeGet i array ))
 
 
-{-| Apply a function to every element.
+{-| Returns the array of the results of applying a function to each element.
 -}
 map : (a -> b) -> FlatArray a -> FlatArray b
 map f (FlatArray array) =
     FlatArray (JsArray.map f array)
 
 
-{-| Apply a function to every element and its index.
+{-| Returns the array of the results of applying a function to each index and its element.
 
     indexedMap (\i x -> i * x) (fromList [ 5, 5, 5 ]) == fromList [ 0, 5, 10 ]
 
@@ -258,14 +266,14 @@ indexedMap f (FlatArray array) =
     FlatArray (JsArray.indexedMap f 0 array)
 
 
-{-| Reduce the array from the left (index 0 first).
+{-| Reduces the array to one value, taking the elements from first to last.
 -}
 foldl : (a -> b -> b) -> b -> FlatArray a -> b
 foldl f acc (FlatArray array) =
     JsArray.foldl f acc array
 
 
-{-| Reduce the array from the right (the last index first).
+{-| Reduces the array to one value, taking the elements from last to first.
 
     foldr (::) [] (fromList [ 1, 2, 3 ]) == [ 1, 2, 3 ]
 

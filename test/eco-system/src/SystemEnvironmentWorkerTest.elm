@@ -1,9 +1,12 @@
 module SystemEnvironmentWorkerTest exposing (main)
 
-{-| A `Platform.worker` whose flags are `()` reaches the program's environment through
-`System.environment`, and can use `FileSystem`, `Stream` on the standard streams, `Terminal` and
-`Http.Stream.task` (plans/compiler-io-on-eco-system.md P1.1, P1.4): the eco compiler is such a
-program.
+{-| A `Platform.worker` whose flags are `()` must still reach the program's environment, through
+`System.environment`, and be able to do IO with it. The eco compiler is such a program.
+
+The worker reads its own program file with `FileSystem`, asks `Terminal` whether standard output is
+a terminal (it is not under the test runner), makes a request with `Http.Stream.task`, and writes to
+both standard output and standard error with `Stream`.
+
 -}
 
 -- CHECK: args >= 1: True
@@ -27,6 +30,8 @@ import Terminal
 import TestServerConfig
 
 
+{-| Returns "True" or "False".
+-}
 boolString : Bool -> String
 boolString b =
     if b then
@@ -36,6 +41,9 @@ boolString b =
         "False"
 
 
+{-| A request to the test server for 16 bytes, giving the status code of the response as text, or
+"failed" when there is no response with a status.
+-}
 httpStatus : Task x String
 httpStatus =
     TestServerConfig.server
@@ -64,6 +72,9 @@ httpStatus =
             )
 
 
+{-| The work of the program: it gathers the results, then logs them on standard output and one more
+line on standard error.
+-}
 run : Task Never ()
 run =
     System.environment

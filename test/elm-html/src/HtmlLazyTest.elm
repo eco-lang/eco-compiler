@@ -1,6 +1,7 @@
 module HtmlLazyTest exposing (main)
 
-{-| `Html.Lazy.lazy` to `lazy8` call their view function with the arguments they were given, in order.
+{-| `Html.Lazy.lazy` to `lazy8` call their view function with the arguments they were given, in
+order.
 
 Each of the eight builds a node whose view function logs its arguments as a
 list, so `lazyN` must log `[1,..,N]`. When the view functions run, and so the

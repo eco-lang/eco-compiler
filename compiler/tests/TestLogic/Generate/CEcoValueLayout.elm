@@ -1,23 +1,22 @@
 module TestLogic.Generate.CEcoValueLayout exposing (expectValidCEcoValueLayout)
 
 {-| A checker for the rule that no type variable left open by
-monomorphization decides how a value is laid out at run time (MONO\_003 with
-MONO\_002).
+monomorphization decides how a value is laid out at run time, so that a
+variable that does fails a test instead of reaching code generation unnoticed.
 
 After monomorphization a `MonoType` can still contain a type variable, an
 `MVar`, with one of two constraints (`Compiler.IR.Mono`,
-`Constraint`). A `CEcoValue` variable stands for a value the back end always
-holds as a boxed `eco.value`, so it can sit anywhere, a constructor field or a
-function parameter included, without deciding a layout or a calling
-convention: MONO\_003 allows it. A `CNumber` variable is a `number` not yet
-decided between `Int` and `Float`, which are stored unboxed and differently,
-so it would decide layout; MONO\_002 and MONO\_028 require
-`Compiler.Monomorphize.Prune` to close every such variable before the graph
+`Constraint`). A `CEcoValue` variable that reaches the back end stands for a value
+held as a boxed `!eco.value`, so it may remain, in a constructor field or a
+function parameter too, without deciding a layout or a calling convention. A
+`CNumber` variable is a `number` not yet decided between `Int` and `Float`,
+which are stored unboxed and differently, so it would decide layout.
+`Compiler.Monomorphize.Prune` must close every such variable before the graph
 leaves monomorphization.
 
 `expectValidCEcoValueLayout` runs a source module through the test pipeline as
-far as monomorphization (`TestLogic.TestPipeline.runToMono`) and reports every
-`MVar _ CNumber`, at any depth, in:
+far as monomorphization (`TestLogic.TestPipeline.runToMono`) and reports each
+type that holds an `MVar _ CNumber`, at any depth, among:
 
   - each node's type, and the parameter types of tail functions;
   - each constructor node's field types, and the field types of every shape in
@@ -28,11 +27,15 @@ far as monomorphization (`TestLogic.TestPipeline.runToMono`) and reports every
     closure and let-bound tail definition, and the type of each destructor.
 
 The walk is built on the expression walk, not on the type walk
-(`MonoTraverse.anyNodeType` / `mapNodeTypes`) that `Prune` itself uses to
-close the variables, so it is an independent check of that closing.
+(`anyNodeType` and `mapNodeTypes` of `Compiler.IR.Mono.Traverse`) that `Prune`
+itself uses to close the variables, so it is an independent check of that closing.
 
-Not checked: decision-tree and destructor path types, call ABI records, and
-where a `CEcoValue` variable appears (which MONO\_003 allows anywhere).
+Among what is not checked:
+
+  - decision-tree and destructor path types, and call ABI records;
+  - a `CEcoValue` variable that monomorphization found to be a number after
+    stamping it. `Prune` closes those too, but the graph does not mark them;
+  - where a `CEcoValue` variable appears.
 
 -}
 
@@ -145,16 +148,17 @@ checkNode specId node =
                 ++ checkExprTree context expr
 
 
-{-| Returns the issues in every expression of `expr`, itself included: its
-type, and the parameter types of a closure or a let-bound tail definition, and
-the type of a destructor.
+{-| Returns the issues in every expression of `expr`, itself included, as
+`checkOneExpr` finds them.
 -}
 checkExprTree : String -> Mono.MonoExpr -> List String
 checkExprTree context expr =
     MonoTraverse.foldExpr (\e acc -> checkOneExpr context e ++ acc) [] expr
 
 
-{-| Returns the issues held directly by one expression, not by its children.
+{-| Returns the issues held directly by one expression, not by its children: in its
+type, in the parameter types of a closure or a let-bound tail definition, and in
+the type of a destructor.
 -}
 checkOneExpr : String -> Mono.MonoExpr -> List String
 checkOneExpr context expr =
@@ -195,7 +199,7 @@ checkType context monoType =
         []
 
 
-{-| True when `monoType` holds an `MVar _ CNumber` at any depth.
+{-| Returns whether `monoType` holds an `MVar _ CNumber` at any depth.
 -}
 hasNumberVar : Mono.MonoType -> Bool
 hasNumberVar monoType =

@@ -1,11 +1,22 @@
 module ParserSpanKernelsTest exposing (main)
 
-{-| elm/parser over its kernels, which eco compiles to span sequences (plans/eco-span-04 P5):
-`isSubChar` (`chompIf`, `chompWhile`, a callback op), `isSubString` (`symbol`, `keyword`, with rows
-and columns across newlines), `isAsciiCode`, `chompBase10`, `consumeBase` and `consumeBase16`
-(`int`, `number` with hexadecimal, octal and binary), over ASCII, non-ASCII and astral text (an
-astral Char is two units and one column), and failing parses, whose dead ends report their
-position. Only ASCII is printed. Recorded from Elm on node.
+{-| elm/parser reads its source through a few kernel functions, and eco compiles calls of them to
+code of its own. A mistake there would give wrong tokens, or a wrong row and column in an error,
+with no other sign. This program runs parsers that reach those kernels:
+
+  - `numbers`: `isAsciiCode`, `consumeBase` and `consumeBase16`, through `number` with decimal,
+    hexadecimal, octal and binary literals.
+  - `words`: `isSubChar`, through `chompIf` and `chompWhile`, over ASCII, `é` and U+1F600.
+  - `keywords`: `isSubString`, through `keyword` and `symbol`, with positions taken after newlines
+    and after a symbol that is not ASCII.
+  - `int`: `Parser.int` on a plain number.
+  - The three `fail` lines: the row and column of the dead ends of parses that fail.
+
+U+1F600 is two UTF-16 units but moves the column by one. Only ASCII is printed: a word is shown as
+its length. The expected output is what Elm gives on node.
+
+Among what is not tested: the kernel `chompBase10`, which elm/parser calls for the digits after a
+decimal point or in an exponent.
 
 -}
 
@@ -20,10 +31,14 @@ position. Only ASCII is printed. Recorded from Elm on node.
 import Parser exposing ((|.), (|=), Parser)
 
 
+{-| A row and a column, both counted from 1.
+-}
 type alias Pos =
     ( Int, Int )
 
 
+{-| A parser for a bracketed list of integers in any of the four bases, without floats.
+-}
 numbers : Parser (List Int)
 numbers =
     Parser.sequence
@@ -43,6 +58,9 @@ numbers =
         }
 
 
+{-| A parser for words separated by spaces and newlines: each word's length in UTF-16 units, then
+the position at the end.
+-}
 words : Parser ( List Int, Pos )
 words =
     Parser.loop []
@@ -59,6 +77,9 @@ words =
         |> Parser.andThen (\ws -> Parser.map (\p -> ( ws, p )) Parser.getPosition)
 
 
+{-| A parser for `let`, `==`, a symbol of `é`, U+1F600 and `x`, then `in`. It gives the position
+before each of the last three and the position at the end.
+-}
 keywords : Parser ( List Pos, Pos )
 keywords =
     Parser.succeed (\a b c d -> ( [ a, b, c ], d ))
@@ -75,6 +96,8 @@ keywords =
         |= Parser.getPosition
 
 
+{-| Returns the `row:column` of each dead end, joined by `;`, or `ok` for a parse that succeeded.
+-}
 deadEnds : Result (List Parser.DeadEnd) a -> String
 deadEnds r =
     case r of

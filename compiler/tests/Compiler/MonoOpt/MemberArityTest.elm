@@ -1,30 +1,28 @@
 module Compiler.MonoOpt.MemberArityTest exposing (suite)
 
-{-| Tests for `Compiler.MonoOpt.MemberArity.classify` and `setArity`, which
-read what the lambda set at the head of a callee's type says about the arity of
-the closure it holds.
+{-| A call through a function value can be split into stages if its lambda set, the set of
+functions the value can be, says how many arguments they take at once.
+`Compiler.MonoOpt.MemberArity` reads that number off the type of the callee. An answer where the
+functions differ, or where the set is not complete, would split a call in the wrong place.
 
-Each test builds a function type with `Mono.mFunction`, putting the annotation
-under test on its head arrow, and classifies it against a hand-made table of
-member arities. No graph is built, so `memberArities` itself is not tested
-here; the E2E tests in test/eco-mlir (StageHintLoopTest,
-StageHintOverApplyTest) cover it through the census and the emitted hint.
+Each test builds a function type with the annotation under test on its outermost arrow, and gives
+it to `classify` or `setArity` with a hand-made table of member arities. `memberArities`, which
+makes that table from a graph, is not tested here. The end-to-end programs `StageHintLoopTest` and
+`StageHintOverApplyTest` in test/eco-mlir exercise it: they check for a stage hint of 1 in the MLIR.
 
 The tests establish:
 
-  - ⊤, a set variable and a lower bound are not complete sets, and give no
-    arity.
-  - A complete set whose members all take one argument agrees on 1, whichever
-    of its members' entries say so.
-  - Members whose arities differ disagree, and a member with several arities
-    of its own disagrees with itself.
-  - A member with no entry is unresolved (`none`), and so is one with an
-    `Unknown` entry, which keeps its reason.
-  - A kernel member takes as many arguments as the type has once flattened:
-    2 on `Int -> Int -> Int`, given as two one-parameter stages. Next to a
-    member that takes 1 it disagrees.
-  - An empty set is `SetEmpty`, and `setArity` gives nothing for it or for an
-    agreed arity of 0.
+  - An unknown set, a set variable and a lower bound each get the class for a set that is not
+    complete.
+  - Two members that take one argument agree on 1, and `setArity` gives 1.
+  - Members that take 1 and 2 disagree, and so does a single member with both arities.
+  - A member with no entry makes the set unresolved with the reason `none`, and one with an
+    `Unknown` entry with that entry's reason.
+  - A kernel member takes as many arguments as the type has over all its stages, here 2. It agrees
+    with a member that takes 2 and disagrees with one that takes 1.
+  - An empty set is `SetEmpty`.
+  - `setArity` gives nothing for members that disagree, an unresolved set, an empty set, an agreed
+    arity of 0, and a type that is not a function.
 
 -}
 
@@ -36,14 +34,17 @@ import Set
 import Test exposing (Test, describe, test)
 
 
-{-| `Int -> Int -> Int` as two one-parameter stages, with `anno` on the head
-arrow.
+{-| Returns `Int -> Int -> Int` as two one-parameter stages, with `anno` on the
+outermost arrow.
 -}
 curried2 : Mono.LambdaSetAnno -> Mono.MonoType
 curried2 anno =
     Mono.mFunction anno [ Mono.MInt ] (Mono.mFunction (Mono.LSet []) [ Mono.MInt ] Mono.MInt)
 
 
+{-| The arities of the members the tests use. Member 5 is a kernel function and member 6 has no
+known arity. Member 99, used in one test, has no entry.
+-}
 arities : Dict Int MemberArity
 arities =
     Dict.fromList
@@ -57,11 +58,15 @@ arities =
         ]
 
 
+{-| Classifies `Int -> Int -> Int` with `anno` on its outermost arrow, against `arities`.
+-}
 classifyAnno : Mono.LambdaSetAnno -> SetClass
 classifyAnno anno =
     MemberArity.classify arities (curried2 anno)
 
 
+{-| The tests of `classify` and `setArity`.
+-}
 suite : Test
 suite =
     describe "MemberArity"

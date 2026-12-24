@@ -1,12 +1,20 @@
 module UnconsFormsTest exposing (main)
 
-{-| `case String.uncons s of` over every flat String form, which plans/native-vs-js-gaps.md N5 reads inline
-(the first code point through a span cursor, the rest a slice or UTF-8 view built in compiled code): an ASCII
-literal, a UTF-8 view (decoded from Bytes, 40 bytes), a UTF-16 leaf, large Strings past the large-object
-threshold (ASCII and UTF-16), a slice of a slice, one-unit Strings (the rest is empty), an astral code point
-first and last, and a lone low surrogate; and a rope, which keeps the runtime calls. Each walk gives the count
-of Chars and the sum of their codes, and the first step's rest is checked against `String.dropLeft`.
-Recorded from Elm on node.
+{-| eco compiles `case String.uncons s of` to inline code that reads the first code point and shares
+the rest of the String, with a separate reading for each flat form a String can have. This program
+takes apart an ASCII literal, 40 ASCII characters decoded from `Bytes` (meant to be a view of the
+bytes), short UTF-16 text, an ASCII and a UTF-16 String large enough for the native runtime to
+allocate them as large objects, a slice of a slice, one-unit Strings (whose rest is empty), an
+astral code point first and last, and a lone low surrogate.
+
+`walks` gives, for each String, the count of its Chars and the sum of their codes. `rests` gives the
+length of the first step's rest and whether it equals what `String.dropLeft` gives. The expected
+output is what Elm gives on node.
+
+Among what is not tested natively: a rope, a String kept as a tree of its pieces, which is read
+through runtime calls instead. The last String, 6,000 digits appended one at a time, was meant to be
+one. It is long enough for that on the JVM but not in the native runtime. `UnconsFusionTest` walks a
+rope.
 
 -}
 
@@ -17,6 +25,8 @@ import Bytes.Decode
 import Bytes.Encode
 
 
+{-| Takes `s` apart to its end, adding to the count of Chars and the sum of their codes.
+-}
 walk : String -> ( Int, Int ) -> ( Int, Int )
 walk s ( n, sum ) =
     case String.uncons s of
@@ -27,6 +37,9 @@ walk s ( n, sum ) =
             ( n, sum )
 
 
+{-| Returns the length of the rest after the first Char and whether it is the right text. The
+empty String gives `( -1, False )`.
+-}
 firstRest : String -> ( Int, Bool )
 firstRest s =
     case String.uncons s of
@@ -37,6 +50,8 @@ firstRest s =
             ( -1, False )
 
 
+{-| Returns `s` encoded as UTF-8 and decoded again, or `""` if the decoding fails.
+-}
 decoded : String -> String
 decoded s =
     Bytes.Decode.decode (Bytes.Decode.string (Bytes.Encode.getStringWidth s)) (Bytes.Encode.encode (Bytes.Encode.string s))

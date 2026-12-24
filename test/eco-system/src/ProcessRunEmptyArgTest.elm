@@ -1,13 +1,12 @@
 module ProcessRunEmptyArgTest exposing (main)
 
-{-| HEAP-01 (plans/kernel-lib-bug-fixes.md, group 10): `ChildProcess.run` with empty-string
+{-| Checks `ChildProcess.run` with empty-string arguments, which the child must get as empty
 arguments.
 
-The literal `""` is the embedded empty-String constant (HEAP_014). `listToStringVector`
-(eco-kernel/src/eco-kernel/KernelHelpers.hpp), which the run kernel uses for the arguments,
-passes each element to `Allocator::resolve`, which must never see an embedded constant: an
-assertion abort (asserts on) or a wild read. Fixed, the child gets empty arguments (plain POSIX
-behaviour).
+The empty String is a constant in eco's runtime and not a heap object. A kernel that followed the
+argument as an address, as it may for other Strings, would abort on an assertion or read stray
+memory. The first run prints an empty argument between brackets, and the second counts a single
+empty one.
 
 -}
 

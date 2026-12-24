@@ -1,13 +1,16 @@
 module ArrayCallbackOrderTest exposing (main)
 
-{-| The order in which `Array.map`, `indexedMap`, `initialize`, `foldl`, `foldr`, `toList` and
-`toIndexedList` call their function, seen through `Debug.log` (plans/eco-span-03-jsarray.md, P0).
-Each runs over an array of 3 elements (the tail only) and one of 40 (a full leaf and a tail of 8), so
-both the tree and the tail are walked. On the 40-element arrays only every seventh element is logged,
-which still shows the order. Then the results, so a callback applied in the wrong order or to the
-wrong element shows in either.
+{-| The order in which `Array.map`, `indexedMap`, `initialize`, `foldl` and `foldr` call their
+function, seen through `Debug.log`.
 
-Recorded from Elm on node.
+Each runs over an array of 3 elements, which is only a tail, and one of 40, which is a full leaf of
+32 and a tail of 8, so both the tree and the tail are walked. On the 40-element arrays every seventh
+element is logged, which still shows the order. `initialize` and `indexedMap` do the tail first. The
+`results` row prints the results, so that a function applied to the wrong element shows there even
+if the order is right. `toList` and `toIndexedList` take no function, and only their results are
+checked.
+
+The expected values are recorded from Elm on node.
 
 -}
 
@@ -63,16 +66,22 @@ Recorded from Elm on node.
 import Array exposing (Array)
 
 
+{-| Three elements, all in the tail.
+-}
 small : Array Int
 small =
     Array.fromList [ 10, 20, 30 ]
 
 
+{-| Forty elements, the multiples of 3 from 0: one full leaf and a tail of 8.
+-}
 big : Array Int
 big =
     Array.initialize 40 (\i -> i * 3)
 
 
+{-| Returns `x`, logging it under `tag` when `key` is a multiple of 7.
+-}
 logEvery : String -> Int -> Int -> Int
 logEvery tag key x =
     if modBy 7 key == 0 then

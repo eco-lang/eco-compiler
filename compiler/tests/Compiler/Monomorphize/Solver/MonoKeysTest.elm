@@ -1,37 +1,46 @@
 module Compiler.Monomorphize.Solver.MonoKeysTest exposing (suite)
 
-{-| Tests of the experimental stable monomorphization keys (`names.monoKeys`,
-NAME\_002, `Compiler.Monomorphize.Solver.MonoKeys`) and of the two-lane hash
-they are built from.
+{-| Tests of the experimental stable monomorphization keys, which `names.monoKeys`
+turns on (`Compiler.Monomorphize.Solver.MonoKeys`), and of the two-lane hash they are
+made of, `Wide` in `Compiler.Core.StableHash`. The keys are for recognising the
+same definition, specialization (_spec_) or lambda-set member in two builds. They
+change nothing that is emitted, so a key that took in a number of the run, or a
+source position, would go unnoticed without these tests.
+
+A definition's key is its _body hash_. A spec has a _filing key_, made from its
+global and the type it was created at, and a _record hash_, made from its
+translated node.
 
 What the tests establish:
 
-  - "wide hash": `StableHash`'s two-lane hash gives the numbers it is pinned
-    to (computed outside Elm by a transcription of the four lanes), hashes a
-    string by code point, separates strings, and gives every lane below 2^52.
-  - "census": on a program with lambdas, the keys census on the graph's
-    `nameCensus` has no collision, no fallback and no member cycle, keys every
-    spec, and records every spec.
+  - "wide hash": the hash gives the numbers written here, which were computed
+    outside Elm by a transcription of its four parts. They cover the empty
+    state, the empty string, a name, a string with a character above U+FFFF
+    (hashed by code point), the integers -5 and 5, and `"ab"`, `"c"` against
+    `"a"`, `"bc"`. Four of the hashes are checked to be in [0, 2^52).
+  - "census": on a program with lambdas, the graph's `nameCensus` counts no
+    collision, no fallback and no member cycle, at least one definition, member
+    and record, and no fewer specs than records.
   - "requires stable names": `names.monoKeys` with `names.stable` off is an
-    error.
-  - "dump": the dump has one `def` line per definition and one `spec` line
-    per recorded spec.
+    error that names `names.stable`.
+  - "dump": the dump has as many definitions, and as many specs, as the census
+    counts definitions and records.
   - "definition hash ignores other definitions": adding a definition (with a
-    lambda) before `fs` leaves both of `fs`'s body hashes as they were, though
-    `fs`'s lambdas and type variables get other run-wide ids. (Programs built
-    by `SourceBuilder` have no regions, so this does not test regions.)
-  - "filing keys survive an unrelated edit": adding a definition (with its own
-    lambda) leaves the filing key of every spec of the first program in the
-    second, including the specs of a definition whose lambdas got new run-wide
-    ids.
-  - "record hash survives an unrelated edit": `fs`'s specs keep their record
-    hashes when another definition is added after `fs`.
-  - "keys ignore source positions" (step N7): a program parsed from text, and
-    the same text with comment and blank lines inserted below its header and
-    every body indented four more columns, give every definition the same body
-    hash and every spec the same filing key and record hash, though the
-    position hashes of the dump's diagnostic column differ (so the positions
-    did move).
+    lambda) before `fs` leaves `fs`'s body hash and position hash as they were,
+    though `fs`'s lambdas and type variables get other run-wide ids. (Programs
+    built by `SourceBuilder` have no regions, so this does not test regions.)
+  - "filing keys survive an unrelated edit": after the same edit, the filing key
+    of every spec dumped for the first program is still there, including those of
+    `fs`, whose lambdas got new run-wide ids.
+  - "record hash survives an unrelated edit": `fs`'s specs keep their filing keys
+    and record hashes when another definition is added after `fs`.
+  - "keys ignore source positions": a program parsed from text, and the same text
+    with its positions moved by `shiftPositions`, give the same body hashes,
+    filing keys and record hashes, though the position hashes in the dump differ
+    (so the positions did move).
+
+Among what is not tested: the member keys in the dump, and record hashes when
+the added definition comes before `fs`.
 
 -}
 
@@ -63,6 +72,8 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The tests listed in the module docstring.
+-}
 suite : Test
 suite =
     describe "Compiler.Monomorphize.Solver.MonoKeys"
@@ -186,7 +197,8 @@ suite =
 
 
 {-| Parses a test program from text, as a module of elm/core so that the test
-interfaces resolve its imports.
+interfaces resolve its imports: such a module gets no default imports, and the
+test interfaces lack some of those.
 -}
 parseSource : String -> Result String Src.Module
 parseSource text =
@@ -194,9 +206,9 @@ parseSource text =
         |> Result.mapError (\_ -> "fixture does not parse")
 
 
-{-| `text` with comment and blank lines inserted after its first line and every
-indented line indented four more columns: every source position after the
-header moves, rows and columns, and nothing else changes.
+{-| Returns `text` with comment and blank lines inserted after its first line and
+every indented line indented four more columns. Everything after the header moves
+down, and what is on an indented line moves right too; the program stays the same.
 -}
 shiftPositions : String -> String
 shiftPositions text =
@@ -224,8 +236,8 @@ shiftPositions text =
 
 
 {-| A program with records, lambdas (one capturing), a case, a tuple, a
-let-bound function and calls of `List` kernels, each of which carries regions
-through monomorphization.
+let-bound function and calls of `List` functions, chosen as forms that carry
+regions through monomorphization.
 -}
 positionsSource : String
 positionsSource =
@@ -282,6 +294,9 @@ testValue =
 """
 
 
+{-| The tests of the two-lane hash, `StableHash.Wide`, against numbers computed
+outside Elm.
+-}
 wideHash : Test
 wideHash =
     let
@@ -316,17 +331,27 @@ wideHash =
 -- ====== THE DUMP ======
 
 
+{-| What the tests read of a keys dump. `defs` holds, by definition name, the body
+hash and the position hash. `specs` holds the specs by their global and filing
+key joined by a space, and `hash` is the record hash.
+-}
 type alias Dump =
     { defs : Dict.Dict String ( String, String )
     , specs : Dict.Dict String { global : String, key : String, hash : String }
     }
 
 
+{-| The settings under test: `names.monoKeys` with all three of its parts, on
+stable names. The dump's file name only has to be non-empty, since the test
+pipeline returns the text and writes no file.
+-}
 keysOn : Config.NamesConfig
 keysOn =
     { stable = True, typeDescs = False, monoKeys = True, monoKeysDump = "dump", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = Config.CacheOff, specState = Config.CacheOff }
 
 
+{-| Monomorphizes a program under `keysOn` and returns its keys dump.
+-}
 dumpOf : Src.Module -> Result String Dump
 dumpOf m =
     Pipeline.runSolverMonoKeys keysOn m
@@ -334,6 +359,9 @@ dumpOf m =
         |> Result.map parseDump
 
 
+{-| Reads the `def` and `spec` lines of a dump, whose columns are separated by
+tabs. Other lines, such as those of the members, are skipped.
+-}
 parseDump : String -> Dump
 parseDump text =
     List.foldl
@@ -356,11 +384,15 @@ parseDump text =
 -- ====== PROGRAMS ======
 
 
+{-| The source type `Int`.
+-}
 int : Src.Type
 int =
     tType "Int" []
 
 
+{-| The source type `Int -> Int`.
+-}
 intToInt : Src.Type
 intToInt =
     tLambda int int
@@ -392,17 +424,24 @@ hs =
     }
 
 
+{-| Builds `List.length (name y)`.
+-}
 lengthOf : String -> Src.Expr
 lengthOf name =
     callExpr (qualVarExpr "List" "length") [ callExpr (varExpr name) [ varExpr "y" ] ]
 
 
+{-| Builds `List.length (List.map (\h -> h 1) (name y))`.
+-}
 applyAll : String -> Src.Expr
 applyAll name =
     callExpr (qualVarExpr "List" "length")
         [ callExpr (qualVarExpr "List" "map") [ lambdaExpr [ pVar "h" ] (callExpr (varExpr "h") [ intExpr 1 ]), callExpr (varExpr name) [ varExpr "y" ] ] ]
 
 
+{-| A program of `fs` and a `testValue` that uses its list of functions twice, once
+for its length and once to call each function.
+-}
 lambdasA : Src.Module
 lambdasA =
     makeModuleWithTypedDefs "TestMod"

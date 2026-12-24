@@ -1,6 +1,7 @@
 module Bench exposing (main)
 
-{-| Compute benchmarks: pure computation, no IO, timed inside one running program.
+{-| This program times pure computation, to show how fast compiled Elm code runs. The computations do
+no IO, and they are timed from inside the running program.
 
     eco make src/Bench.elm --output=bench && ./bench
     or: eco run src/Bench.elm
@@ -13,30 +14,28 @@ module Bench exposing (main)
     ./bench --list --json                # the workloads as JSON
     ./bench --native-sizes               # every workload at its native size
 
-Each workload is a module exposing `bench : Int -> Bool`: it does its work at the given size and
-checks its own result, giving `True` if it is right. How each one checks is in its module's
-documentation: a closed form or an independent recomputation where there is one, otherwise
-known answers for the sizes that have them. It runs `--warmup` times untimed, then `--runs`
-times timed (the check included); the table shows the median, fastest and mean run in
-milliseconds (lower is better; `Time.now` has 1 ms resolution), and `--json` also gives each timed
-run's time in run order (`timesMs`). The program exits with status 1 if any run of
-any workload fails its check.
+A _workload_ is a function `Int -> Bool`: it does its work at the given size, checks its own result
+and returns whether the check passed. What it does and how it checks are described in the module that
+defines it. The checks differ in strength, and some hold only for certain sizes.
 
-Each workload has two default sizes. The JavaScript size (`size`) makes it take at least 200 ms on
-the official Elm compiler's JavaScript, each run in a process of its own (as `run.mjs` does), so that
-timer resolution and start-up costs stay small next to the work. The native size (`nativeSize`)
-makes it take about 100-200 ms on eco's native backend, which is much faster on most workloads.
-Without options the JavaScript size is used; `--native-sizes` takes the native one. `--list` shows
-both.
+A workload runs `--warmup` times untimed and then `--runs` times timed, with the check inside the
+timed part. The table shows the median, fastest and mean timed run in milliseconds, read from a clock
+with a resolution of 1 ms. `--json` also gives the time of each timed run, in the order they ran
+(`timesMs`).
 
-All the chosen workloads run one after another in this one program, so a workload's timings can
-depend on what ran before it (heap state, for one). `run.mjs` runs each workload in a program
-of its own.
+The program exits with status 1 if a timed run fails its check, and with status 2 if it cannot make
+sense of its arguments. The results of the warm-up runs are ignored.
 
-The first nine workloads are those of the alm compute benchmarks. The next seven are standard
-benchmarks from the Computer Language Benchmarks Game and the Programming Language Benchmarks
-suite: `--print` shows each one's exact text output, for comparing with the suite's reference
-files. n-queens counts the solutions of the n-queens puzzle.
+Each workload has two default sizes. The _JavaScript size_ is meant for runs whose times are
+compared with those of JavaScript, and the _native size_ for runs without JavaScript. The JavaScript
+size is used unless `--native-sizes` is given, and `NAME=SIZE` overrides either.
+
+The chosen workloads run one after another in this one program, so a workload's times can depend on
+what ran before it, through the state of the heap for one.
+
+Some workloads are standard benchmarks with a defined text output. `--print` writes that text for
+each workload named, so that it can be compared with a reference. A workload without such a text is
+run once, and `ok` or `WRONG` is printed. A failed check does not change the exit status here.
 
 -}
 
@@ -139,11 +138,16 @@ import WordFreq
 -- WORKLOADS
 
 
-{-| A workload has two default sizes. `size` makes it take at least 200 ms on the official Elm
-compiler's JavaScript, and is what every backend runs when the official compiler or eco's
-JavaScript is among them, so that the backends do the same work. `nativeSize` makes it take about
-100-200 ms on eco's native backend, and is what `--native-sizes` (and `run.mjs` when it runs eco
-native alone) uses. Where the native time at `size` is already in that range, the two are equal.
+{-| A benchmark and what is needed to list and run it.
+
+`bench` does the work at a given size and returns whether its check passed. `size` is the default
+JavaScript size and `nativeSize` the default native size, as the module docstring describes them; some
+workloads have the same number for both. What a size counts depends on the workload, and `about`
+often says it.
+
+`output` returns the benchmark's standard text output at a given size. It is `Nothing` for a workload
+that has none.
+
 -}
 type alias Workload =
     { name : String
@@ -155,15 +159,15 @@ type alias Workload =
     }
 
 
-{-| Every workload: the portable ones, then the eco-only ones.
+{-| All the workloads that can be chosen: the portable ones, then the eco-only ones.
 -}
 workloads : List Workload
 workloads =
     portableWorkloads ++ ecoOnlyWorkloads
 
 
-{-| The workloads that use only elm/core, elm/json, elm/bytes and elm/parser, which `ElmBench.elm`
-also runs on the official compiler.
+{-| The workloads that use none of eco's own packages, so that the official Elm compiler can build
+them too. `ElmBench` runs most of them as compiled by it.
 -}
 portableWorkloads : List Workload
 portableWorkloads =
@@ -341,9 +345,12 @@ portableWorkloads =
     ]
 
 
-{-| The workloads of eco/system's `FlatArray`, `SeqDict` and `SeqSet`, which the official compiler
-cannot build (they are eco/system modules). Each one that mirrors a portable workload takes that
-workload's default size, so the two figures can be compared.
+{-| The workloads whose modules use eco/system or eco/experimental, which the official Elm compiler
+cannot build.
+
+Many do the work of a portable workload on another container, such as a `FlatArray` in place of an
+`Array`. Such a pair can be compared at equal sizes. The native sizes of a pair can differ.
+
 -}
 ecoOnlyWorkloads : List Workload
 ecoOnlyWorkloads =
@@ -412,6 +419,15 @@ ecoOnlyWorkloads =
 -- OPTIONS
 
 
+{-| What the command line asks for.
+
+`warmup` and `runs` are the numbers of untimed and timed runs of each workload. `list` takes
+precedence over `print`, and with neither the workloads are timed.
+
+`selected` holds the workloads named, each with the size to run it at, in the order given. When it is
+empty all the workloads are timed, but `print` needs at least one.
+
+-}
 type alias Options =
     { warmup : Int
     , runs : Int
@@ -423,6 +439,13 @@ type alias Options =
     }
 
 
+{-| Returns `options` updated from the arguments `args`, or a message about the first argument that
+is wrong.
+
+`options.nativeSizes` must already be right, because a workload named without a size gets its default
+size as it is read. An option that needs a number and is the last argument is reported as unknown.
+
+-}
 parseArgs : List String -> Options -> Result String Options
 parseArgs args options =
     case args of
@@ -456,7 +479,9 @@ parseArgs args options =
                 selection options arg |> Result.andThen (\s -> parseArgs rest { options | selected = options.selected ++ [ s ] })
 
 
-{-| `NAME` or `NAME=SIZE`; a bare `NAME` takes the workload's default size (`defaultSize`).
+{-| Reads an argument of the form `NAME` or `NAME=SIZE` and returns the workload with the size to run
+it at, or a message if there is no such workload or the size is not a whole number of at least 1.
+Capital letters in the name are accepted. A bare `NAME` gets the size `defaultSize` returns.
 -}
 selection : Options -> String -> Result String ( Workload, Int )
 selection options arg =
@@ -482,7 +507,8 @@ selection options arg =
             Err ("unknown workload " ++ name ++ " (see --list)")
 
 
-{-| The size a workload runs at when none is given: its native size under `--native-sizes`.
+{-| Returns the size a workload runs at when none is given: its native size if `nativeSizes` is set,
+and its JavaScript size otherwise.
 -}
 defaultSize : Options -> Workload -> Int
 defaultSize options w =
@@ -493,6 +519,9 @@ defaultSize options w =
         w.size
 
 
+{-| Reads `s` as an Int that must be at least `least`. The message for any other text names the
+option or workload `what` that the number was for.
+-}
 count : String -> Int -> String -> Result String Int
 count what least s =
     case String.toInt s of
@@ -511,8 +540,8 @@ count what least s =
 -- TIMING
 
 
-{-| Run the workload once between two clock reads, giving the elapsed milliseconds and whether
-its check passed.
+{-| Runs a workload once between two clock reads, and gives the elapsed milliseconds and whether its
+check passed.
 -}
 timeOnce : (Int -> Bool) -> Int -> Task x ( Int, Bool )
 timeOnce bench size =
@@ -535,6 +564,12 @@ timeOnce bench size =
             )
 
 
+{-| What the timed runs of one workload gave. The times are in milliseconds.
+
+`ok` is `True` if every timed run passed its check. `times` holds the time of each timed run, in the
+order they ran.
+
+-}
 type alias Measurement =
     { ok : Bool
     , median : Float
@@ -544,6 +579,10 @@ type alias Measurement =
     }
 
 
+{-| Runs a workload at the given size, first `options.warmup` times untimed and then `options.runs`
+times timed, and gives the figures of the timed runs. A check that fails in a warm-up run is not
+reported.
+-}
 measure : Options -> Workload -> Int -> Task x Measurement
 measure options w size =
     Task.sequence (List.repeat options.warmup (timeOnce w.bench size))
@@ -566,6 +605,9 @@ measure options w size =
             )
 
 
+{-| Returns the median of a list of numbers in ascending order. For an even count it is the mean of
+the middle two.
+-}
 median : List Int -> Float
 median sorted =
     let
@@ -586,6 +628,10 @@ median sorted =
 -- OUTPUT
 
 
+{-| Returns one line of the results table, without a newline, from the texts of its six columns. A
+text shorter than its column is padded with spaces, and a longer one pushes the rest of the line to
+the right.
+-}
 row : String -> String -> String -> String -> String -> String -> String
 row name size check med fastest mean =
     String.padRight 17 ' ' name
@@ -596,6 +642,8 @@ row name size check med fastest mean =
         ++ String.padLeft 11 ' ' mean
 
 
+{-| The result of timing one workload, with the size it ran at.
+-}
 type alias Outcome =
     { workload : Workload
     , size : Int
@@ -603,7 +651,8 @@ type alias Outcome =
     }
 
 
-{-| Run one workload; in table mode, print its row as soon as it is done.
+{-| Times one workload at the given size and gives the result. Without `options.json` it also prints
+the workload's row of the table.
 -}
 runOne : System.Environment -> Options -> ( Workload, Int ) -> Task x Outcome
 runOne env options ( w, size ) =
@@ -623,6 +672,8 @@ runOne env options ( w, size ) =
             )
 
 
+{-| Returns the word printed for a check that passed or failed.
+-}
 checkText : Bool -> String
 checkText ok =
     if ok then
@@ -632,6 +683,9 @@ checkText ok =
         "WRONG"
 
 
+{-| Returns the results as JSON text: an object with the numbers of warm-up and timed runs, and a
+list of the workloads with their figures. The keys that hold times end in `Ms`, for milliseconds.
+-}
 encodeOutcomes : Options -> List Outcome -> String
 encodeOutcomes options outcomes =
     let
@@ -655,6 +709,14 @@ encodeOutcomes options outcomes =
         )
 
 
+{-| Times the selected workloads one after another, or all of them if none is selected, and prints
+the results to standard output.
+
+The table is printed a row at a time, as each workload finishes, and the JSON text once at the end. If
+a timed run failed its check, it prints the number of workloads with a wrong result to standard error
+and sets the exit code to 1.
+
+-}
 runAll : System.Environment -> Options -> Task x ()
 runAll env options =
     let
@@ -705,6 +767,12 @@ runAll env options =
             )
 
 
+{-| Prints all the workloads, whichever are selected, with both default sizes and what each one does.
+
+The output is a line of text for each, or with `options.json` a JSON object. The JSON also says which
+workloads are eco-only (`ecoOnly`).
+
+-}
 listWorkloads : System.Environment -> Options -> Task x ()
 listWorkloads env options =
     if options.json then
@@ -734,6 +802,13 @@ listWorkloads env options =
 
 
 
+{-| Prints the standard text output of each selected workload at its size. A workload that has none is
+run once, and the result of its check is printed.
+
+With no workload selected it prints a message to standard error and sets the exit code to 2. A check
+that fails leaves the exit code as it is.
+
+-}
 printOutputs : System.Environment -> Options -> Task x ()
 printOutputs env options =
     case options.selected of
@@ -760,6 +835,13 @@ printOutputs env options =
 -- MAIN
 
 
+{-| The program. It lists the workloads, prints their outputs or times them, as the arguments ask. For
+arguments it cannot read it prints a message to standard error and sets the exit code to 2.
+
+Without options there are 3 warm-up runs and 11 timed ones. `--native-sizes` is looked for before the
+arguments are read in order, so that it applies to workloads named before it too.
+
+-}
 main : Platform.Program System.Environment () ()
 main =
     System.simpleProgram

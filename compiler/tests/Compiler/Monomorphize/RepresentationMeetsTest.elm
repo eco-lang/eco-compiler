@@ -1,22 +1,29 @@
 module Compiler.Monomorphize.RepresentationMeetsTest exposing (suite)
 
-{-| Tests for the slot kinds and components of
-`Compiler.Monomorphize.RepresentationMeets` (plans/constructor-representation-levels.md
-unit V).
+{-| Tests of `Compiler.Monomorphize.RepresentationMeets`, which finds the _meets_ of
+a program, the places where one value has two types. A pass that changes how a type is
+represented relies on it: with a meet missed, one place could build a value
+in a form that another does not expect.
 
-The tests establish that only Int, Float and Char have unboxed slot kinds, that
-two types joined by a meet are in one component and a third joined to either is
-in it too, and that a type no meet involves is its own component.
+  - `slotKindOf` gives `Int`, `Float` and `Char` raw kinds of their own, and `Bool`,
+    `String` and a type variable the boxed kind.
+  - Two meets that share a type put their three types in one component, and a
+    type in no meet is a component by itself.
+  - `movesOnly` holds for a meet between a use of a kernel alias, `JsArray.push` or
+    `List.append`, and a type variable in the alias's node. It does not hold for a
+    `Debug` kernel, a kernel that `Visibility.kernelUse` does not list, a meet
+    with no kernel alias, a type variable inside a list, or a type variable on the
+    side of the use.
+  - A program that joins two lists of the wrapper `P Int` with `++` compiles with
+    `repr.validate` on, which makes a representation fault that the passes introduce a
+    compile error, and its MLIR names no constructor `P`.
 
-They also cover `movesOnly` (plans/constructor-representation-followups.md F4):
-it holds only for a type variable on the node side of a `global->` meet of a
-kernel alias that `Visibility.kernelUse` lists and that is not `Debug`. And a
-program that joins lists of a wrapper `P Int` with `++` compiles with
-`repr.validate` on, which fails the build on any violation, and builds no `P`.
-That test passes with `movesOnly` switched off too: in this environment the
-program has no type-variable meet. The E2E test `EraseWrapperMoveOnlyTest`
-(`CHECK-MLIR-NOT` of `P`'s and `Q`'s construction, both built before F4) is
-what shows the rule's effect.
+The test of `++` does not show that `movesOnly` has an effect, and would pass without
+it: the program has no meet with a type variable here. The dependencies of a test
+program are mocks, of which only `List.cons` and `List.map2` are kernel aliases. The
+program `test/elm/src/EraseWrapperMoveOnlyTest.elm` covers that effect.
+
+Among what is not tested: which meets `collect` finds in a graph, and `translate`.
 
 -}
 
@@ -42,11 +49,15 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| A type variable that stands for a boxed value.
+-}
 var : Mono.MonoType
 var =
     Mono.MVar TypeIds.firstMVarId Mono.CEcoValue
 
 
+{-| The tests that the module docstring lists.
+-}
 suite : Test
 suite =
     describe "Compiler.Monomorphize.RepresentationMeets"
@@ -97,6 +108,8 @@ suite =
         ]
 
 
+{-| The production configuration with `repr.validate` on.
+-}
 validating : Config.EcoConfig
 validating =
     let
@@ -109,7 +122,8 @@ validating =
     { cfg | repr = { repr | validate = True } }
 
 
-{-| `testValue = List.length ([ P 4 ] ++ [ P 5 ])`.
+{-| A module with `type P = P Int` and
+`testValue = List.length ([ P 4 ] ++ [ P 5 ])`.
 -}
 movedThroughAppend : Src.Module
 movedThroughAppend =

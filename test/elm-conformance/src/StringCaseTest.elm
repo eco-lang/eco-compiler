@@ -1,8 +1,12 @@
 module StringCaseTest exposing (main)
 
-{-| `String.toUpper` and `String.toLower`, inline for non-empty ASCII Strings (UTF-8 forms) since
-plans/eco-span-06-eta-expand.md E4: mixed case, digits and punctuation, `""`, a single letter, a long ASCII
-String, a non-ASCII (UTF-16) String and a rope, which call the kernel. Recorded from Elm on node.
+{-| eco compiles `String.toUpper` and `String.toLower` to inline code for a non-empty ASCII String
+and calls the kernel for any other. This program checks both functions on ASCII Strings with mixed
+case, digits and punctuation, on `""` and one letter, on 400 ASCII units, and on two Strings with an
+`é`. The expected output is what Elm gives on node.
+
+Among what is not tested: a rope, a String kept as a tree of its pieces. The String named `rope` was
+meant to be one, but at 409 units it is short enough for `++` to copy.
 
 -}
 

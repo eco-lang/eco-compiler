@@ -1,15 +1,25 @@
 module FunctionParameterSetShapesTest exposing (main)
 
-{-| Functions whose function parameter is called with two different functions.
+{-| A function that takes a function calls the right one when it is given two different ones,
+however the two reach it.
 
-Each value here pairs one way of delivering the two functions `inc` and `dec` to a function that
-takes a function (a tuple, a record, a non-tail recursion, two mutually recursive locals, ...) with
-one way of writing that function. In every one of them the native compiler once read the
-parameter's lambda set before the second function had been added to it, and called the first one
-in both places (LSS\_046). A name is the delivery followed by the consumer.
+The monomorphizer records the functions a parameter can be as its lambda set. If it reads that set
+before the second function has been added, it can compile a direct call of the first one, and the
+parameter then stands for that function in both places. Each logged value pairs one way of
+delivering `inc` and `dec` with one way of writing the function that consumes them, and a wrong
+delivery shows up as a wrong number. The shapes were chosen from generated combinations of delivery
+and consumer that a compiler with this fault got wrong, and the expected values are those of the
+stock Elm compiler.
 
-Picked from the 506 of 2,400 generated combinations that were wrong. The expected values are stock
-Elm's. See plans/incremental-front-end-05-skip-global-phase.md, "Parameter-set fix as landed".
+The start of a name is the delivery and the rest is the consumer:
+
+  - `tup` and `uset`: the parts of a tuple.
+  - `rec`: the fields of a record.
+  - `capt`: the parts of a tuple, with `dec` delivered from inside a local function.
+  - `capu` and `capn`: `inc` as a part of a tuple, and `dec` named inside a local function.
+  - `nt`: a recursion that is not a tail call and replaces `inc` with `dec` on the way.
+  - `mut`: two mutually recursive local functions, one of which replaces the function it is given
+    with `dec`.
 
 -}
 
@@ -41,18 +51,26 @@ Elm's. See plans/incremental-front-end-05-skip-global-phase.md, "Parameter-set f
 import Html exposing (text)
 
 
+{-| A type that holds two functions and a function that takes one. No test here uses it.
+-}
 type W
     = W (Int -> Int) ((Int -> Int) -> Int) (Int -> Int)
 
 
+{-| Returns `x + 1`.
+-}
 inc x =
     x + 1
 
 
+{-| Returns `x - 1`.
+-}
 dec x =
     x - 1
 
 
+{-| Returns a function that applies its argument to `n`, or to 3 when `n` is over 100.
+-}
 mk n =
     if n > 100 then
         \f -> f 3
@@ -61,6 +79,8 @@ mk n =
         \f -> f n
 
 
+{-| Returns a function that applies its argument to `n`, which it captures through a `let`.
+-}
 mku n =
     let
         m =
@@ -69,50 +89,74 @@ mku n =
     \f -> f m
 
 
+{-| Returns `f n`.
+-}
 app2 n f =
     f n
 
 
+{-| Returns `f n`, taking the function first.
+-}
 apply f n =
     f n
 
 
+{-| Applies `f` to 10.
+-}
 at10 f =
     f 10
 
 
+{-| Applies `f` to 3. No test here uses it.
+-}
 at3 f =
     f 3
 
 
+{-| Returns the function it is given.
+-}
 retf f =
     f
 
 
+{-| Returns `f a`.
+-}
 flip2 a f =
     f a
 
 
+{-| Returns `g h`. No test here uses it.
+-}
 on h g =
     g h
 
 
+{-| Calls `g` with `inc` and with `dec`. No test here uses it.
+-}
 use2 g =
     [ g inc, g dec ]
 
 
+{-| Calls `g` with `inc` and with `dec`. No test here uses it.
+-}
 useu g =
     [ g inc, g dec ]
 
 
+{-| Calls the function in a record with `inc` and with `dec`. No test here uses it.
+-}
 user r =
     [ r.g inc, r.g dec ]
 
 
+{-| Calls the middle part of a tuple with the first part and with the last.
+-}
 uset ( x, g, y ) =
     [ g x, g y ]
 
 
+{-| Calls `g` below a non-tail recursion that replaces `x` with `dec`. No test here uses it.
+-}
 goR n g x =
     if n <= 0 then
         g x
@@ -121,6 +165,8 @@ goR n g x =
         100 + goR (n - 1) g dec
 
 
+{-| Calls `g` below a mutual recursion with `odG`. No test here uses it.
+-}
 evG n g x =
     if n <= 0 then
         g x
@@ -129,6 +175,8 @@ evG n g x =
         100 + odG (n - 1) g dec
 
 
+{-| Calls `g` below a mutual recursion with `evG`. Only `evG` uses it.
+-}
 odG n g x =
     if n <= 0 then
         g x
@@ -137,10 +185,14 @@ odG n g x =
         200 + evG (n - 1) g inc
 
 
+{-| Delivers through a tuple to a lambda that passes its argument to `apply`.
+-}
 tupapp k =
     (\( x, g, y ) -> [ g x, g y ]) ( inc, \fn -> apply fn 10, dec )
 
 
+{-| Delivers through a tuple to a lambda chosen by a `case`.
+-}
 tupcase k =
     (\( x, g, y ) -> [ g x, g y ])
         ( inc
@@ -154,14 +206,20 @@ tupcase k =
         )
 
 
+{-| Delivers through a tuple, the last part first, to a lambda composed with `identity`.
+-}
 tuprcomp k =
     (\( x, g, y ) -> [ g y, g x ]) ( inc, identity >> (\fn -> fn 10), dec )
 
 
+{-| Delivers through a tuple, the last part first, to a lambda read from a record field.
+-}
 tuprfld k =
     (\( x, g, y ) -> [ g y, g x ]) ( inc, { c = \fn -> fn 10, n = 1 }.c, dec )
 
 
+{-| Delivers through a record to a lambda that gives its argument a local name.
+-}
 recflet k =
     (\r -> [ r.g r.a, r.g r.z ])
         { a = inc
@@ -176,14 +234,20 @@ recflet k =
         }
 
 
+{-| Delivers through a record to a lambda that passes its argument to `flip2`.
+-}
 recflip k =
     (\r -> [ r.g r.a, r.g r.z ]) { a = inc, g = \fn -> flip2 10 fn, z = dec }
 
 
+{-| Delivers through a tuple given to `uset`, to a lambda that passes its argument to `List.map`.
+-}
 usethof k =
     uset ( inc, \fn -> List.sum (List.map fn [ 10, 20 ]), dec )
 
 
+{-| Delivers through a tuple given to `uset`, to a lambda chosen by an `if`.
+-}
 usetiff k =
     uset
         ( inc
@@ -196,6 +260,9 @@ usetiff k =
         )
 
 
+{-| Delivers through a tuple, `dec` from inside a local function, to a lambda whose own local
+function captures its argument.
+-}
 captinner k =
     (\( x, g, y ) ->
         let
@@ -215,6 +282,8 @@ captinner k =
         )
 
 
+{-| Delivers through a tuple, `dec` from inside a local function, to a lambda taken from a `Just`.
+-}
 captjust k =
     (\( x, g, y ) ->
         let
@@ -226,6 +295,8 @@ captjust k =
         ( inc, Maybe.withDefault (\fn -> fn 11) (Just (\fn -> fn 10)), dec )
 
 
+{-| Delivers through a non-tail recursion to the top-level function `at10`.
+-}
 nt2glob k =
     let
         go n x =
@@ -238,6 +309,8 @@ nt2glob k =
     [ go 1 inc, go 0 inc ]
 
 
+{-| Delivers through a non-tail recursion to a lambda applied on the spot.
+-}
 nt2lam k =
     let
         go n x =
@@ -250,6 +323,8 @@ nt2lam k =
     [ go 1 inc, go 0 inc ]
 
 
+{-| Delivers through a record updated by a non-tail recursion, to a lambda that captures a number.
+-}
 ntrlet k =
     let
         go n r =
@@ -268,6 +343,8 @@ ntrlet k =
     [ go 1 { h = inc, m = 1 } ]
 
 
+{-| Delivers through a record updated by a non-tail recursion, to a local function.
+-}
 ntrloc k =
     let
         go n r =
@@ -286,6 +363,8 @@ ntrloc k =
     [ go 1 { h = inc, m = 1 } ]
 
 
+{-| Delivers through a recursion that builds a list, to a partially applied local function.
+-}
 ntlpap k =
     let
         go n g x =
@@ -305,6 +384,8 @@ ntlpap k =
         inc
 
 
+{-| Delivers through a recursion that builds a list, to a function returned by `mk`.
+-}
 ntmk k =
     let
         go n g x =
@@ -317,6 +398,8 @@ ntmk k =
     go 2 (mk 10) inc
 
 
+{-| Delivers through two mutually recursive local functions to a lambda with a local name.
+-}
 mutblocv k =
     let
         ev n x =
@@ -348,6 +431,8 @@ mutblocv k =
     [ ev 1 inc, ev 2 inc ]
 
 
+{-| Delivers through two mutually recursive local functions to a function returned by `mku`.
+-}
 mutbmku k =
     let
         ev n x =
@@ -367,6 +452,9 @@ mutbmku k =
     [ ev 1 inc, ev 2 inc ]
 
 
+{-| Delivers through two mutually recursive local functions to a lambda whose inner lambda captures
+its argument.
+-}
 mutcnest k =
     let
         ev n x =
@@ -386,6 +474,8 @@ mutcnest k =
     [ ev 1 inc, ev 2 inc, od 0 inc ]
 
 
+{-| Delivers through two mutually recursive local functions to `app2`.
+-}
 mutcpap k =
     let
         ev n x =
@@ -405,6 +495,9 @@ mutcpap k =
     [ ev 1 inc, ev 2 inc, od 0 inc ]
 
 
+{-| Delivers `dec` from inside a local function, to a lambda whose recursive local function captures
+its argument.
+-}
 capurec k =
     (\( x, g ) ->
         let
@@ -427,6 +520,8 @@ capurec k =
         )
 
 
+{-| Delivers `dec` from inside a local function, to a lambda that calls what `retf` returns.
+-}
 capuret k =
     (\( x, g ) ->
         let
@@ -438,6 +533,9 @@ capuret k =
         ( inc, \fn -> retf fn 10 )
 
 
+{-| Delivers `dec` from two local functions deep, to a lambda whose tail-recursive local function
+calls its argument twice.
+-}
 capntail k =
     (\( x, g ) ->
         let
@@ -464,6 +562,8 @@ capntail k =
         )
 
 
+{-| Delivers `dec` from two local functions deep, to a lambda that passes its argument to `apply`.
+-}
 capnapp k =
     (\( x, g ) ->
         let

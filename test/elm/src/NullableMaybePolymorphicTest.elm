@@ -1,12 +1,20 @@
 module NullableMaybePolymorphicTest exposing (main)
 
-{-| `Maybe` values through polymorphic helpers, `Maybe.map`/`andThen`/`withDefault`,
-three levels of nesting, record, list, tuple, unit, Bool and function payloads,
-inside a wrapper, and compared with `==`. elm/core's `Maybe` is never a tagged
-union (MONO_035): its `Nothing` is the `eco.constant Nothing` word, which carries
-no constructor index.
+{-| `Maybe` values survive polymorphic code, nesting and comparison for many kinds of payload.
 
-Expected output from elm make + node.
+The payloads are Strings, records, lists, tuples, `()`, Bools, functions and up to two further
+`Maybe`s. Most lists hold a `Nothing` beside a `Just` of an empty value, such as `Just ""` or
+`Just []`, because those are the ones a wrong representation would confuse. They go through
+`identity`, a polymorphic `pick`, `Maybe.map`, `Maybe.andThen`, `Maybe.withDefault`,
+`List.filterMap`, a wrapper type and `==`, and all but the functions are printed as well.
+
+The expected output is that of `elm make` and node.
+
+
+## eco
+
+elm/core's `Maybe` is never a tagged union (`Compiler.MonoOpt.TaggedUnions`): the word of its
+`Nothing` carries no constructor index, so code must not look for one there.
 
 -}
 
@@ -27,19 +35,27 @@ Expected output from elm make + node.
 import Html exposing (text)
 
 
+{-| A record payload whose fields can both be empty.
+-}
 type alias Rec =
     { name : String, tags : List String }
 
 
+{-| A wrapper with one field, which can be represented as the field itself.
+-}
 type Box a
     = Box a
 
 
+{-| Returns the wrapped value.
+-}
 unbox : Box a -> a
 unbox (Box a) =
     a
 
 
+{-| Returns `x` when `n` is 0 and `y` otherwise, without knowing the payload's type.
+-}
 pick : Int -> Maybe a -> Maybe a -> Maybe a
 pick n x y =
     if n == 0 then
@@ -49,6 +65,8 @@ pick n x y =
         y
 
 
+{-| Returns `"N"` for `Nothing`, and `"J"` followed by the String for a `Just`.
+-}
 describe : Maybe String -> String
 describe m =
     case m of
@@ -59,6 +77,8 @@ describe m =
             "J" ++ s
 
 
+{-| The three values most of the lines use: `Nothing`, `Just ""` and `Just "a"`.
+-}
 strs : List (Maybe String)
 strs =
     [ Nothing, Just "", Just "a" ]

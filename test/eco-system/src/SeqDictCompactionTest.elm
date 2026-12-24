@@ -1,10 +1,22 @@
 module SeqDictCompactionTest exposing (main)
 
-{-| SeqDict compacts its insertion-order array when, before a removal, fewer than half of its slots
-are live. A 10-entry dict compacts at its 7th removal (4 of 10 live). These checks cross that point
-through `remove`, through `update` to `Nothing` and inside `diff`, remove absent keys (before and
-after compaction), and then read the dict every way: order, lookups, size, equality with a freshly
-built dict, and appending after compaction.
+{-| Removing a key from a SeqDict leaves a gap in its insertion-order array. When, before a removal,
+fewer than half of the array's places are live, the array is compacted: the entries are renumbered
+and the trie is rebuilt to match. A fault there could lose or reorder entries, but only after many
+removals.
+
+A SeqDict of 10 entries is compacted at its 7th removal, when 4 of 10 places are live.
+
+  - `remove`, `removeReads`: the keys after each of 8 removals; then order, lookups, size, `==` with
+    a freshly built SeqDict, an insert at the end, and the removed keys being absent.
+  - `updateToNothing`, `updateReads`: 7 removals through `update`; then order, lookups and size.
+  - `diff`, `diffReads`: a `diff` by 5 keys, which rebuilds the SeqDict in one pass.
+  - `diffIncremental`: a `diff` by few enough keys to remove them one at a time, crossing the point
+    of compaction on the way.
+  - `absent`: removing a key that is not there changes nothing, before and after compaction.
+
+`updateReads` and `diffReads` drop the last result of `reads`, the `==` with a fresh SeqDict. That
+`==` still runs, and with `ECO_SEQDICT_VALIDATE=1` it checks the structure of both natively.
 
 -}
 
@@ -23,6 +35,8 @@ import System
 import Task
 
 
+{-| The keys 1 to 10, each mapped to ten times itself.
+-}
 ten : SeqDict Int Int
 ten =
     SeqDict.fromList (List.map (\i -> ( i, i * 10 )) (List.range 1 10))
@@ -33,6 +47,9 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Returns whether `d` has the keys `live` in that order, finds each with ten times itself as its
+value, has the right size, and equals a SeqDict built from `live`.
+-}
 reads : SeqDict Int Int -> List Int -> List Bool
 reads d live =
     [ SeqDict.keys d == live
@@ -42,6 +59,8 @@ reads d live =
     ]
 
 
+{-| Logs one line for each group of checks.
+-}
 report : () -> ()
 report () =
     let
@@ -87,8 +106,8 @@ report () =
         _ =
             Debug.log "diffReads" (List.take 3 (reads viaDiff [ 1, 3, 5, 7, 9 ]))
 
-        -- 200 entries, 95 removed (no compaction yet: 105 of 200 live), then a diff by 13 keys, small
-        -- enough to go one key at a time, which crosses the half-live point on the way
+        -- 200 entries, 95 removed (no compaction yet: 105 of 200 live), then a diff by 13 keys, few
+        -- enough to be removed one at a time, which crosses the half-live point on the way
         holed =
             List.foldl SeqDict.remove (SeqDict.fromList (List.map (\i -> ( i, i * 10 )) (List.range 1 200))) (List.range 1 95)
 

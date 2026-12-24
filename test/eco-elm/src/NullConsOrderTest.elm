@@ -7,13 +7,13 @@ are matched by them in a `case`.
 The tests compare `Int`s, `String`s, `Float`s and tuples with `compare`, and
 sort `[ 3, 1, 2 ]` with `List.sortWith compare`.
 
+
 ## eco
 
-Exercises null-constructor embedding (HEAP_044 in design_docs/invariants.csv;
-plans/null-cons-hpointer-embedding.md) across the kernel boundary. `Order` values are embedded
-constants on both sides: the kernel `compare` (elm-kernel/src/core/Utils.cpp) returns them and
-compiled Elm constructs them, so word equality and case dispatch only work if both use the same
-representation. The sort checks a kernel sort consuming orders from compiled code.
+A constructor without fields, such as `LT`, is represented by a constant word and not by a heap
+object. `Order` values are made both by compiled code and by the runtime's `compare`
+(`elm-kernel/src/core/Utils.cpp`), so equality and `case` work only if the two use the same words.
+The sort is meant to check `Order` values that a comparison function returns to a sort.
 
 -}
 
@@ -28,6 +28,8 @@ representation. The sort checks a kernel sort consuming orders from compiled cod
 import Html exposing (text)
 
 
+{-| Names an `Order` by matching it in a `case`.
+-}
 showOrder : Order -> String
 showOrder o =
     case o of

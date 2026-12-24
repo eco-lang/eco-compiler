@@ -1,19 +1,23 @@
 module Compiler.IR.Kernel.Intrinsics exposing (Intrinsic(..), Operation(..), CompareKind(..), kernelIntrinsicOn, kernelIntrinsic, kernelFloatConstant, mayCallKernel)
 
-{-| Which kernel calls are _intrinsics_: calls the MLIR back end lowers to an
-inline operation instead of a call to the kernel function.
+{-| Many kernel functions do so little that a call costs more than the work, so the
+MLIR back end can emit an inline operation in place of the call. The calls this
+module picks for that are called _intrinsics_.
 
 `kernelIntrinsicOn` makes that decision from the kernel function's home and
 name and the monomorphic types of its arguments and result. The decision is
-needed by the back end, which emits the operation, by the inliner, which prices an
-intrinsic call as an operation rather than a call, and by the constant-thunk
-analysis, which asks whether a call is pure arithmetic, so it lives here, below
-all three. `Compiler.GenerateMlir.Intrinsics` emits the MLIR for each
-`Operation`, and `Compiler.GenerateMlir.Expr` for `ConstructList`.
+needed by the back end, which emits the operation, by the inliner, which prices
+the call, and by the constant-thunk analysis, which asks whether a call is pure
+arithmetic, so it lives here, below all three.
+`Compiler.GenerateMlir.Intrinsics` emits the MLIR for each `Operation`, and
+`Compiler.GenerateMlir.Expr` for `ConstructList`.
 
-The decision is a whitelist: every shape not listed gets `Nothing` and stays
-an ordinary kernel call. Declining is always safe; choosing the wrong operation
-is not.
+A call of a function of elm/core itself can be asked about too, by its module name.
+That is why some names here, such as `min` and `max` of `Basics`, belong to
+functions that elm/core writes in Elm.
+
+The decision is a whitelist: every shape not listed gets `Nothing`. Declining is
+safe; choosing the wrong operation is not.
 
 This module reads no configuration and sees no SSA types. Where an intrinsic is
 also switched by a configuration flag, or needs the operands' SSA types to
@@ -45,9 +49,9 @@ the head slot of the new cell. It is kept apart from the other intrinsics, the
 `Operation`s, because it is the one whose operands may need boxing: an
 `Operation` takes each operand either as it is or unboxed.
 
-Where a constructor of `Operation` carries `op`, it is the name of the MLIR operation to
-emit, such as `"eco.int.add"`; the constructor says what kind of operands and
-result that operation has.
+Where a constructor of `Operation` carries `op`, it is the name of an MLIR
+operation, such as `"eco.int.add"`, except in `CompositeCompare`; the constructor
+says what kind of operands and result the intrinsic has.
 
 `UnaryInt`, `BinaryInt`, `UnaryFloat`, `BinaryFloat`, `UnaryBool` and
 `BinaryBool` take and give values of one type. `IntComparison`,
@@ -58,19 +62,22 @@ Bool, as does `FloatClassify` from one Float. `IntToFloat` is `toFloat`;
 `CharToInt` and `CharFromInt` are `Char.toCode` and `Char.fromCode`;
 `StringFromInt` and `StringFromFloat` are `String.fromNumber` at Int and Float;
 `StringLength` is `String.length`, `StringSlice` `String.slice` and
-`StringReverse` `String.reverse` (plans/eco-span-04: span sequences).
+`StringReverse` `String.reverse`.
 
-The `Array` constructors are the `JsArray` kernel functions: `ArrayGet` is
+The `Parser` constructors are kernel functions of elm/parser, each named after its
+function: `isAsciiCode`, `chompBase10`, `consumeBase`, `consumeBase16` and
+`isSubString`.
+
+The `Array` constructors are some of the `JsArray` kernel functions: `ArrayGet` is
 `unsafeGet`, `ArraySet` is `unsafeSet`, and the others share their names.
 Where one carries `elementMlirType`, it is the ABI type of the array's
 elements, which decides whether a slot is read or written unboxed and, for the
-ones that build an array, the new array's element kind (HEAP_046). Only
-`ArrayLength` does not need it.
+ones that build an array, the new array's element kind. Only `ArrayLength` does
+not need it.
 
 `AppendString` and `AppendList` are `++` on two Strings and on two Lists;
-`elemKind` is the lists' element slot kind (`MonoAbi.slotKind`), which code
-generation gives `eco.list.append` so the list template expands it
-(plans/native-vs-js-gaps.md N1).
+`elemKind` is the slot kind of the lists' elements, as
+`Compiler.IR.Mono.Abi.slotKind` gives it.
 
 `CompareToOrder` is `compare` on two values of the kind it carries, giving an
 `Order`. `StringOrderCompare` is `<`, `<=`, `>` or `>=` on two Strings: the
@@ -84,12 +91,14 @@ instead.
 `CompositeCompare` is `compare` (`op` `"compare"`, giving an `Order`) or `<`,
 `<=`, `>`, `>=` (`op` `"lt"`, `"le"`, `"gt"`, `"ge"`, giving a Bool) on two
 values of the tuple or list type `ty`, whose leaves are Int, Float, Char or
-String (`compositeComparable`). `StringAffix` is `String.startsWith` or, with
-`suffix`, `String.endsWith`; `CharCase` is `Char.toUpper` or, without `upper`,
-`Char.toLower`; `StringCase` is `String.toUpper` or `String.toLower`;
-`StringToInt` is `String.toInt`; and `StringCons` is `String.cons`, with the
-Char and the String. Each is a sequence that handles the common inputs inline
-and calls the kernel for the others (plans/eco-span-06-eta-expand.md, extension).
+String. It is emitted as a sequence that compares the values part by part.
+
+`StringAffix` is `String.startsWith` or, with `suffix`, `String.endsWith`;
+`CharCase` is `Char.toUpper` or, without `upper`, `Char.toLower`; `StringCase` is
+`String.toUpper` or, without `upper`, `String.toLower`; `StringToInt` is
+`String.toInt`; and `StringCons` is `String.cons`, with the Char and the String.
+Each is a sequence that handles the common inputs inline and calls the kernel for
+the others.
 
 -}
 type Intrinsic a
@@ -148,11 +157,10 @@ type Operation a
     | StringCons a a
 
 
-{-| Returns whether `operation` is emitted as a sequence that may still call
-its kernel for the inputs it does not handle inline (for `CompositeCompare`,
-one that may be larger than a call): the operations of the extension of
-plans/eco-span-06-eta-expand.md. A cost model counts these as calls, not as
-one inline operation.
+{-| Returns whether a cost model should count `operation` as a call and not as one
+inline operation. That is so for an operation emitted as a sequence that still
+calls its kernel for the inputs it does not handle inline, and for
+`CompositeCompare`, which calls no kernel but may be larger than a call.
 -}
 mayCallKernel : Operation a -> Bool
 mayCallKernel operation =
@@ -180,7 +188,8 @@ mayCallKernel operation =
 
 
 {-| The type of the two operands of a `compare` lowered to `CompareToOrder`,
-which selects the operation that compares them.
+which selects the operation that compares them. Each constructor names one type:
+Int, Float, Char or String.
 -}
 type CompareKind
     = CompareIntKind
@@ -194,17 +203,16 @@ type CompareKind
 
 
 {-| Returns the intrinsic that a call of kernel function `name` from kernel
-module `home` lowers to, or `Nothing` when the call stays a kernel call. Each
+module `home` can lower to, or `Nothing` when this module has none for it. Each
 of `args` is an argument the call supplies, paired with its monomorphic type;
 `resultType` is the type of the call's result.
 
 The intrinsic carries the arguments as its operands, in the kernel function's
-argument order, so it always has exactly the operands its operation takes.
+argument order.
 
 `home` is the bare module name, such as `"Basics"` or `"JsArray"`; the kernel
-prefix is not consulted. A call supplies at least one argument. A kernel used
-as a value is not a call; `kernelFloatConstant` says which of those are
-constants.
+prefix is not consulted. With no arguments the answer is `Nothing`, since a kernel
+used as a value is not a call; `kernelFloatConstant` has the values of two of those.
 
 -}
 kernelIntrinsicOn : Name.Name -> Name.Name -> List ( a, Mono.MonoType ) -> Mono.MonoType -> Maybe (Intrinsic a)
@@ -253,10 +261,6 @@ kernelIntrinsic home name argTypes resultType =
 {-| Returns the value of the kernel value `name` from kernel module `home` when
 it is a Float constant replaced by its value, `pi` or `e`, and `Nothing` for
 every other kernel value.
-
-They are reached only through `Basics.pi` and `Basics.e`, whose type is
-`Float`.
-
 -}
 kernelFloatConstant : Name.Name -> Name.Name -> Maybe Float
 kernelFloatConstant home name =
@@ -271,16 +275,15 @@ kernelFloatConstant home name =
             Nothing
 
 
-{-| Returns the intrinsic for a call of the `Basics` kernel function `name`:
-Int, Float and Bool arithmetic, comparison and conversion.
+{-| Returns the intrinsic for a call of the `Basics` function `name`: Int, Float
+and Bool arithmetic, comparison and conversion.
 
 Every arm is chosen by the name and the argument types alone, because the
 result type of a call can still be a type variable where the call sits in a
 polymorphic context. `logBase` has no intrinsic.
 
-`and` and `or` here are strict in both arguments. They are reached only for
-the functions themselves, such as `(&&)` passed as a value; the `&&` and `||`
-operators are short-circuited before this point.
+`and` and `or` here take both arguments evaluated, so they do not short-circuit as
+the `&&` and `||` operators do.
 
 -}
 basicsIntrinsic : Name.Name -> List ( a, Mono.MonoType ) -> Maybe (Operation a)
@@ -480,10 +483,9 @@ bitwiseIntrinsic name args =
             Nothing
 
 
-{-| Returns the operation for a call of eco/system's `Bitmap` kernel function `name`
-(`system-kernel/src/Bitmap.elm`) with Int arguments: `index` becomes
-`eco.int.bitmap_index` and `popCount32` becomes `eco.int.popcount32`, both
-lowered to a hardware population count.
+{-| Returns the operation for a call of eco/system's `Bitmap` kernel function
+`name` with Int arguments: `index` becomes `eco.int.bitmap_index` and `popCount32`
+becomes `eco.int.popcount32`.
 -}
 bitmapIntrinsic : Name.Name -> List ( a, Mono.MonoType ) -> Maybe (Operation a)
 bitmapIntrinsic name args =
@@ -501,18 +503,18 @@ bitmapIntrinsic name args =
 {-| Returns the intrinsic for a call of the `Utils` kernel function `name`:
 equality, ordering, `compare` and `++`.
 
-Int, Float and Char get their own comparison operations; Chars compare in
-code-point order (KERN\_008). Two Bools are compared as Bools. Two
-Strings get `StringEq` (plans/native-vs-js-gaps-2.md M4), and two other
-values of the same boxed type (see `boxedComparable`) get `ValueEq`; a type
-variable or a function type gets no intrinsic and stays a kernel call.
-`compare` is an intrinsic for Int, Float, Char and
-String, and ordering for String too; `compare` and ordering on a tuple or list
-of those are `CompositeCompare` when `compositeComparable` admits the type;
-every other boxed key stays a kernel call.
-`++` is an intrinsic for two Strings or two Lists, and for any other pair,
-including one with a type-variable operand, stays a kernel call, which chooses
-by the values at run time.
+For equality, Int, Float and Char have their own comparison operations, and two
+Bools give `BoolEq` and two Strings `StringEq`. Two other values of the same boxed
+type (see `boxedComparable`) give `ValueEq`. A type variable or a function type
+gives no intrinsic.
+
+`compare` and ordering are intrinsics for Int, Float, Char and String, with Chars
+in code-point order, and for a tuple or list of those when `compositeComparable`
+admits the type. Any other type stays a kernel call.
+
+`++` is an intrinsic for two Strings or two Lists. Any other pair, including one
+with a type-variable operand, stays a kernel call, which chooses by the values at
+run time.
 
 -}
 utilsIntrinsic : Name.Name -> List ( a, Mono.MonoType ) -> Maybe (Operation a)
@@ -724,9 +726,8 @@ stringIntrinsic name args =
             Nothing
 
 
-{-| Returns the intrinsic for elm/parser's kernel `name`: `isAsciiCode`,
-`chompBase10`, `consumeBase`, `consumeBase16` and `isSubString` read a String's
-units and become span sequences (plans/eco-span-04-string.md P5).
+{-| Returns the intrinsic for a call of elm/parser's kernel function `name`:
+`isAsciiCode`, `chompBase10`, `consumeBase`, `consumeBase16` or `isSubString`.
 -}
 parserIntrinsic : Name.Name -> List ( a, Mono.MonoType ) -> Maybe (Operation a)
 parserIntrinsic name args =
@@ -762,11 +763,11 @@ compositeCompare op x y a b =
         Nothing
 
 
-{-| Returns whether values of type `ty` are compared inline by
-`CompositeCompare`: a tuple or a list whose leaves are Int, Float, Char or
-String, with at most 8 leaves and lists nested at most 2 deep. A type variable
-anywhere rules it out: in a polymorphic kernel forwarder a `List a` may hold
-unboxed elements, which a read at a static kind would misread.
+{-| Returns whether values of type `ty` may be compared by `CompositeCompare`: a
+tuple or a list whose leaves are Int, Float, Char or String, with at most 8 leaves
+in the type and lists nested at most 2 deep. A type variable anywhere rules it
+out: in a polymorphic kernel forwarder a `List a` may hold unboxed elements, which
+a read at a static kind would misread.
 -}
 compositeComparable : Mono.MonoType -> Bool
 compositeComparable ty =
@@ -781,9 +782,9 @@ compositeComparable ty =
             False
 
 
-{-| The number of leaves of the comparable type `ty` and how deep its lists
-nest, or `Nothing` when part of it is not Int, Float, Char, String, a tuple or
-a list.
+{-| Returns the number of leaves of the comparable type `ty` and how deep its
+lists nest, or `Nothing` when part of it is not Int, Float, Char, String, a tuple
+or a list.
 -}
 comparableShape : Mono.MonoType -> Maybe { leaves : Int, lists : Int }
 comparableShape ty =
@@ -853,8 +854,8 @@ boxedComparable ty =
 
 
 {-| Returns `ArraySet` of `index`, `value` and `array` for an element of type
-`elt`, or `Nothing` when `elt` is a type variable, whose ABI type, and so the
-slot kind, is not known.
+`elt`, or `Nothing` when `elt` is a type variable, a `number` one included, which
+is not taken to settle the slot kind.
 -}
 concreteArraySet : Mono.MonoType -> a -> a -> a -> Maybe (Operation a)
 concreteArraySet elt index value array =
@@ -866,9 +867,10 @@ concreteArraySet elt index value array =
             Just (ArraySet { elementMlirType = MonoAbi.monoTypeToAbi elt } index value array)
 
 
-{-| Returns the element type of `ty` when it is a `JsArray` (elm/core's, or eco/system's, which is the
-same heap object on the same kernel) or an `Array` with its one type argument, and `Nothing` for any
-other type.
+{-| Returns the element type of `ty` when it is a custom type named `JsArray` or
+`Array` with one type argument, and `Nothing` for any other type. The module is not
+looked at: elm/core and eco/system each have a `JsArray`, and both are the same
+heap object with the same kernel.
 
 The element type of a `JsArray` call is read from here, because the array
 arguments of a `JsArray` function are specialized per element type while its
@@ -908,21 +910,21 @@ knownElementAbi elt =
 {-| Returns the intrinsic for a call of the `JsArray` kernel function `name`.
 
 The intrinsics that touch an element need its ABI type, because an Int, Float
-or Char element is stored unboxed. `unsafeGet` and `unsafeSet` take it from
-the array argument where they can (see `arrayElementType`).
+or Char element is stored unboxed. They take the element type from an array
+argument where there is one and it shows the type (see `arrayElementType`).
 
 `singleton`, `push`, `slice` and `appendN` build a new array whose element kind
-compiled code sets from that type (plans/eco-span-03 follow-up 2): they take it
-from the array argument or the result (`push` falls back on its value
-argument), and decline when it is a type variable, leaving the call to the
-kernel, which binds the kind from the elements at run time.
+compiled code sets from that type. `singleton` has no array argument and takes it
+from the result. `push` falls back on its value argument when the array does not
+show it, and `appendN` tries its second array after its first. All four decline
+when the type is a type variable other than `number`, leaving the call to the
+kernel.
 
 `unsafeGet` declines when the array's element is a type variable. When the
 array's element type cannot be read at all it falls back on the result type,
 but only when that is unboxed: the result of a function specialized on its own
 can be boxed although the element is not. `unsafeSet` falls back on the value
-argument, and declines only when that is also a type variable. `singleton`
-takes the element from its result, and `push` from its value argument.
+argument in both cases, and declines when that is a type variable too.
 
 -}
 jsArrayIntrinsic : Name.Name -> List ( a, Mono.MonoType ) -> Mono.MonoType -> Maybe (Operation a)

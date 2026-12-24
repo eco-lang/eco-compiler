@@ -1,8 +1,9 @@
 module ExitCode125Test exposing (main)
 
-{-| A program may end with exit status 125, the status `eco-run` gives its own start-up
-failures (plans/eco-run-jit.md 3.3). Every harness must report it as the program's status:
-the eco-run engines tell the two apart by the ready file (plans/eco-run-jit-10-parity-gate.md).
+{-| A program may end with status 125, which is also the status eco-run gives for its own failures.
+A test runner that went by the number alone would report this program as an eco-run failure, so it
+has to tell the two apart: test/aot\_e2e\_main.cpp does so by the file that eco-run writes when the
+program starts.
 -}
 
 -- CHECK: exiting with 125

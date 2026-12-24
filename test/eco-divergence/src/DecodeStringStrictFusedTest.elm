@@ -1,25 +1,34 @@
 module DecodeStringStrictFusedTest exposing (main)
 
-{-| Bytes.Decode.string strictness — FUSED (eco.string.utf8_decode -> elm_utf8_decode).
+{-| A native program can run `Bytes.Decode.string` in two ways, and both must be equally strict
+about UTF-8. This program tests the fused one: a decoder whose shape the compiler recognises becomes
+direct reads of the buffer, with `eco.string.utf8_decode` for a string. DecodeStringStrictKernelTest
+runs the same cases through the kernel function.
 
-Target semantics (shared by BOTH decode paths): `string n` succeeds only if
-the n bytes at the cursor lie inside the buffer AND are complete, valid
-UTF-8; it then advances exactly n. Anything else makes the whole decode
-Nothing. No byte outside [offset, offset+n) is ever read — in particular
-not past the end of the buffer, nor past the end of a slice into its
-parent. The sibling DecodeStringStrictKernelTest runs the identical case
-table through the kernel path; both must agree.
+On both paths `string n` must succeed only if the n bytes at the cursor lie inside the buffer and
+are complete, valid UTF-8, and must then advance by exactly n. Anything else makes the whole decode
+`Nothing`. No byte outside those n may be read, neither past the end of the buffer nor past the end
+of a slice into its parent.
 
-T1 truncated at buffer end, T2 truncated inside the range, T3 offset
-discipline, T4 slices, T5 large buffers, T6 padding sweep, T7 malformed
-UTF-8, T8 length-prefixed, T9 controls. Every line must say "ok".
+A case outside the group `t6` compares a decoded result with the expected one, and its line must say
+"ok". The two `t6` lines count the wrong results of sixteen decodes each, and must be 0. The first
+part of a case's name gives its group:
 
-Since 2026-12-02 the decodes in this file fuse to eco.string.utf8_decode: the
-reifier reads the inlined `string n`, `map` and `andThen` forms
-(Reify.reifyKernelRead, reifyInlinedCombinator). Before, the inliner expanded
-them first and the whole file ran the kernel path. The CHECK-MLIR line pins
-the fused path; the sibling DecodeStringStrictKernelTest still runs the
-kernel, and test/span-codegen/span_read_utf8_strict.mlir pins the lowering.
+  - `t1`: a sequence cut off by the end of the buffer.
+  - `t2`: a sequence cut off by the requested length, with its other bytes next in the buffer.
+  - `t3`: what follows a string, in `map2` and in `loop`, which shows how far it advanced.
+  - `t4`: a buffer that is itself a slice of a larger one. In the `cut` cases the parent holds the
+    byte that would complete the sequence.
+  - `t5`: buffers of about 9000 bytes.
+  - `t6`: 0 to 15 bytes of ASCII before a character, cut off or whole.
+  - `t7`: malformed UTF-8.
+  - `t8`: a length read from the data.
+  - `t9`: valid strings, an empty one, and a length that is too long or negative.
+
+The decoders are written out at each `D.decode` call so that the compiler can recognise them. The
+CHECK-MLIR line shows only that at least one was fused. The operation itself is tested by
+`test/span-codegen/span_read_utf8_strict.mlir`.
+
 -}
 
 -- DIVERGENCE: eco decodes UTF-8 strictly (overlong forms, surrogates, bad continuations fail); elm/bytes accepts them
@@ -82,21 +91,29 @@ import Bytes.Encode as E
 import Html exposing (text)
 
 
+{-| Returns a buffer holding exactly the given bytes.
+-}
 bs : List Int -> Bytes
 bs xs =
     E.encode (E.sequence (List.map E.unsignedInt8 xs))
 
 
+{-| 9000 ASCII characters, the start of each `big` buffer.
+-}
 bigA : String
 bigA =
     String.repeat 9000 "A"
 
 
+{-| Returns a buffer holding `bigA` followed by the bytes of `tail`.
+-}
 big : List Int -> Bytes
 big tail =
     E.encode (E.sequence (E.string bigA :: List.map E.unsignedInt8 tail))
 
 
+{-| Returns "ok" if the two results are equal, and otherwise "BAD got" with the actual one.
+-}
 verdict : Maybe a -> Maybe a -> String
 verdict actual expected =
     if actual == expected then

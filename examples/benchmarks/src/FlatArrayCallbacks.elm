@@ -8,11 +8,13 @@ module FlatArrayCallbacks exposing
     , benchMapUnknown
     )
 
-{-| `ArrayCallbacks`' work on eco/system's `FlatArray`: each workload does exactly what its `array-*`
-twin does, at the same sizes and with the same checks, with `FlatArray.map`, `indexedMap`,
-`initialize`, `foldl`, `foldr` and `toList` where the twin uses `Array`'s, so each pair's figures
-compare directly. A `FlatArray` is one flat `JsArray`, so a fold or map is one loop over it where
-`Array`'s walks the tree's leaves and then the tail:
+{-| These workloads do the work of `ArrayCallbacks` on eco/system's `FlatArray`, to show what a flat
+layout changes. Each takes a size and returns whether its results were right.
+
+A `FlatArray` keeps its elements in one block, so a fold or a map is one loop over it, where an
+`Array` is a tree of small blocks. Each workload here has a twin of the same name in
+`ArrayCallbacks`, and apart from `push` it uses the `FlatArray` function of the same name wherever
+the twin uses an `Array` one:
 
   - `benchFoldrInt` (flatarray-foldr-int): `foldr` with a lambda and with `(+)`, and `toList`.
   - `benchFoldlFloat` (flatarray-foldl-float): `foldl` with a `Float` accumulator.
@@ -21,28 +23,32 @@ compare directly. A `FlatArray` is one flat `JsArray`, so a fold or map is one l
   - `benchMapChar` (flatarray-map-char): `map` over a `FlatArray Char` to `Char`.
   - `benchMapCaptured` (flatarray-map-captured): `map` and `indexedMap` with lambdas that capture.
   - `benchMapUnknown` (flatarray-map-unknown): `map` with a callback taken from a list of three
-    functions, so no single function is known at the call.
+    functions.
 
-A `FlatArray` has no `push`: where the twin pushes one element on per pass, these append a
-one-element array, which copies the whole array once more per pass (`push`). Every other step is the
-twin's own.
+`FlatArray` has no `push`. Where a twin pushes an element, in `benchMapString` and `benchMapChar`,
+the workload here appends a one-element array, which copies the whole input once more per pass.
 
-Each builds its input once and then makes `passes` passes over it. A pass depends on its number (an
-initial accumulator, a pushed element or an added constant), so no two passes compute the same thing.
-Every result is checked exactly against a closed form or a recount over a `List`, which does not use
-the kernel under test. Every value stays below 2^53, so the checks are exact in JavaScript too.
+A workload builds its input once and then runs `passes` passes. The pass number enters each pass, as
+an initial accumulator, an appended element or an added constant. `benchMapUnknown` is the
+exception: each of its rounds maps the result of the round before.
+
+The expected results come from closed forms, or from a recount over a `List`. The checks are meant
+for sizes from 1 to 10,000,000, where the numbers stay below 2^53 and so are exact in JavaScript
+too.
 
 -}
 
 import FlatArray exposing (FlatArray)
 
 
+{-| The number of passes a workload makes, or of rounds in `benchMapUnknown`.
+-}
 passes : Int
 passes =
     10
 
 
-{-| 0 + 1 + ... + (n - 1).
+{-| Returns 0 + 1 + ... + (n - 1).
 -}
 triangle : Int -> Int
 triangle n =
@@ -60,7 +66,8 @@ passList =
     List.range 1 passes
 
 
-{-| `FlatArray.foldr` over `size` Ints with a lambda and with `(+)`, and the sum of `FlatArray.toList`.
+{-| Sums `size` Ints with `FlatArray.foldr`, once with a lambda and once with `(+)`, and again by
+folding the list that `FlatArray.toList` gives.
 -}
 benchFoldrInt : Int -> Bool
 benchFoldrInt size =
@@ -79,8 +86,8 @@ benchFoldrInt size =
     List.all passOk passList
 
 
-{-| `FlatArray.foldl` over `size` Floats with a `Float` accumulator. Every value is a multiple of 0.5 below
-2^53, so the sums are exact.
+{-| Sums the halves of `size` Floats with `FlatArray.foldl` and a `Float` accumulator. The halves
+are multiples of 0.5, so the sums are exact.
 -}
 benchFoldlFloat : Int -> Bool
 benchFoldlFloat size =
@@ -97,7 +104,8 @@ benchFoldlFloat size =
     List.all passOk passList
 
 
-{-| `FlatArray.foldl` over `size` Ints with a record accumulator, a new record per element.
+{-| Finds the sum and the largest of `size` Ints in one `FlatArray.foldl` whose accumulator is a
+record. The pass number is added to both.
 -}
 benchFoldlBoxedAcc : Int -> Bool
 benchFoldlBoxedAcc size =
@@ -118,22 +126,22 @@ benchFoldlBoxedAcc size =
     List.all passOk passList
 
 
-{-| `arr` with `x` added at the end: `Array.push`'s result, by copying.
+{-| Returns `arr` with `x` added at the end.
 -}
 push : a -> FlatArray a -> FlatArray a
 push x arr =
     FlatArray.append arr (FlatArray.repeat 1 x)
 
 
-{-| The number of characters in the decimal form of `i`.
+{-| Returns the number of characters in the decimal form of `i`.
 -}
 digits : Int -> Int
 digits i =
     String.length (String.fromInt i)
 
 
-{-| `FlatArray.map String.length` over `size` Strings, each pass with one more String pushed on, summed
-with `FlatArray.foldl (+)`. The expected sum is recounted over a `List`.
+{-| Maps `String.length` over `size` decimal Strings and sums the lengths, each pass first appending
+one more String to the same input. The expected sum is recounted over a `List`.
 -}
 benchMapString : Int -> Bool
 benchMapString size =
@@ -152,22 +160,22 @@ benchMapString size =
     List.all passOk passList
 
 
-{-| The upper-case form of a lower-case ASCII letter.
+{-| Returns the upper-case form of a lower-case ASCII letter.
 -}
 upper : Char -> Char
 upper c =
     Char.fromCode (Char.toCode c - 32)
 
 
-{-| The lower-case letter at position `i` of the cycle `a` to `z`.
+{-| Returns the lower-case letter at position `i` of the alphabet, repeated without end.
 -}
 letterAt : Int -> Char
 letterAt i =
     Char.fromCode (97 + modBy 26 i)
 
 
-{-| `FlatArray.map upper` over a `FlatArray Char` of `size` letters with one letter pushed on, then the
-upper-case `Q`s counted with `FlatArray.foldl`. The expected count is recounted over a `List`.
+{-| Maps `upper` over `size` letters and counts the `Q`s, each pass first appending one more letter
+to the same input. The expected count is recounted over a `List`.
 -}
 benchMapChar : Int -> Bool
 benchMapChar size =
@@ -206,8 +214,8 @@ benchMapChar size =
     List.all passOk passList
 
 
-{-| `FlatArray.map` and `FlatArray.indexedMap` over `size` Ints with lambdas that capture `k`, `j` and the
-pass number, summed with `FlatArray.foldl (+)`.
+{-| Maps `size` Ints with `FlatArray.map` and with `FlatArray.indexedMap`, and sums each result.
+The lambdas capture the pass number and one or two numbers worked out from `size`.
 -}
 benchMapCaptured : Int -> Bool
 benchMapCaptured size =
@@ -231,9 +239,8 @@ benchMapCaptured size =
     List.all passOk passList
 
 
-{-| `FlatArray.map` over `size` Ints with each of three functions from a list in turn, `passes` rounds.
-The callback at the `FlatArray.map` is any of the three, so no single one is known there. A round adds 2
-to every element.
+{-| Maps `size` Ints with each of three functions in turn, in `passes` rounds. One `FlatArray.map`
+serves all three, taking its callback from a list. A round adds 2 to every element.
 -}
 benchMapUnknown : Int -> Bool
 benchMapUnknown size =

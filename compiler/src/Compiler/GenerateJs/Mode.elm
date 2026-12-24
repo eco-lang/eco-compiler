@@ -8,9 +8,9 @@ needs to know which; this module is that choice.
 
 A `Mode` is `Dev` or `Prod`. A development build may also carry the type
 information the debugger needs, and `isDebug` asks whether it does. A
-production build carries a table of short field names: every record field name
-in the program, paired with a short JavaScript property name to write in its
-place, so that the output is smaller.
+production build carries a table of short field names, which pairs record field
+names with short JavaScript property names to write in their place, so that the
+output is smaller.
 
 That table is built by `shortenFieldNames` from how often each field name is
 used. The most used names get the shortest replacements.
@@ -110,8 +110,8 @@ addToShortNames fields acc =
     List.foldl addField acc fields
 
 
-{-| Gives `field` the next short name, the one numbered by how many names the
-table already holds (`count`; elm/core's `Dict.size` walks the whole tree).
+{-| Gives `field` the short name numbered `count`, the number of names given out
+so far, and adds one to that number.
 -}
 addField : Name.Name -> ( ShortFieldNames, Int ) -> ( ShortFieldNames, Int )
 addField field ( shortNames, count ) =

@@ -10,11 +10,12 @@ it the lambda `\x acc -> f x :: acc`. It is called with `double`, with
 
 ## eco
 
-Exercises capture-qualified lambda members (plans/lss-capture-qualified-members.md):
-`myFoldr` is specialized once for each of the three copies of the lambda
-`myMap` passes it, and each copy calls its function directly. The results must
-be the same as with one shared, generically dispatched `myFoldr`. The MLIR twin,
-which checks the direct calls, is test/eco-mlir/src/CaptureQualFoldTest.elm.
+The monomorphizer tells copies of one lambda apart by the functions they capture. The lambda in
+`myMap` captures `f`, so its copies for the three functions are different, and each can have a
+`myFoldr` of its own that calls it directly. If the copies were confused, one function's results
+would appear in another's line. The results must be those of one shared `myFoldr` that calls
+whatever function it is given. This test checks results only;
+test/eco-mlir/src/CaptureQualFoldTest.elm is the same program with checks on the calls in the MLIR.
 
 -}
 
@@ -25,6 +26,8 @@ which checks the direct calls, is test/eco-mlir/src/CaptureQualFoldTest.elm.
 import Html exposing (text)
 
 
+{-| Folds a list from the right, by plain recursion.
+-}
 myFoldr : (a -> b -> b) -> b -> List a -> b
 myFoldr fn acc xs =
     case xs of
@@ -35,21 +38,29 @@ myFoldr fn acc xs =
             fn y (myFoldr fn acc ys)
 
 
+{-| Maps `f` over a list with `myFoldr`. The lambda it passes captures `f`.
+-}
 myMap : (a -> b) -> List a -> List b
 myMap f xs =
     myFoldr (\x acc -> f x :: acc) [] xs
 
 
+{-| Returns `x * 2`.
+-}
 double : Int -> Int
 double x =
     x * 2
 
 
+{-| Returns `x * x`.
+-}
 square : Int -> Int
 square x =
     x * x
 
 
+{-| Adds `k` to each element, through a lambda that captures `k`.
+-}
 shiftAll : Int -> List Int -> List Int
 shiftAll k xs =
     myMap (\x -> x + k) xs

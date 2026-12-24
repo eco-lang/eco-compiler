@@ -15,15 +15,15 @@ capture layout and on their body fingerprint. The fingerprint is a
 serialization of the closure's info and body in which source regions are left
 out, and local names and the closure's own lambda ids are numbered by first
 appearance. The types of the expressions in the body are kept, annotations
-included. Without these tests, a stamp across two different bodies would go
-unnoticed until the wrong code ran.
+included. A stamp across two different bodies would show only when the wrong
+code ran.
 
-Each of the first three tests, and the fifth, runs `AbiCloning.abiCloningPass`, with its
-census and report switches on, over a graph of one `MonoDefine` node whose body is a list of three expressions: two
-closures carrying member 99991 with distinct lambda ids, each taking one `Int`
-parameter `x`, and one call that applies a local `h` to an `Int`, where `h` is
-a function whose lambda set is the singleton {99991}. The pass links the call
-to the closures by that member id alone. The graph is not a runnable program:
+Each of the first four tests runs `AbiCloning.abiCloningPass`, with its census
+and report switches on, over a graph of one `MonoDefine` node whose body is a
+list of three expressions: two closures carrying member 99991 with distinct
+lambda ids, each taking one `Int` parameter `x`, and one call that applies a
+local `h` to an `Int`, where `h` is a function whose lambda set is the singleton
+{99991}. That member id is what links the call to the closures. The graph is not a runnable program:
 the list is typed `List Int` whatever it holds, and `h` (and `k` in the second
 test) is bound nowhere. Only the counters the pass returns are inspected.
 
@@ -37,8 +37,8 @@ The tests establish:
     `Int -> Int`, the arrow annotated with the set {777} in one and {778} in
     the other: nothing is stamped, there is one body decline
     (`declinedBodyMismatch`) and no capture-layout decline, and the closures
-    still form one multi-instance group. Bodies that differ only in an inner
-    annotation therefore count as different.
+    still form one multi-instance group. Bodies that differ only in the member
+    an inner annotation names therefore count as different.
   - Two closures with the body `x`, one capturing an `Int` and the other a
     `String`: nothing is stamped, and there is one capture-layout decline
     (`declinedAbiMismatch`) and no body decline. The pass checks capture
@@ -47,8 +47,7 @@ The tests establish:
     one call recording a `printType` (`Box Int`, as `EraseWrappers` leaves on
     a call whose argument's wrapper it erased) and one not: nothing is
     stamped, and there is one body decline. Such closures print differently
-    though their code is otherwise equal (plans/eco-span-02-canonical-kinds.md
-    P7).
+    though their code is otherwise equal.
   - The second test's expressions, followed by calls through a two-member set,
     an `LTop` and an `LVar` callee, run once with the report switch on and
     once with it off: with it on, the six report tallies (`declineByMember`,
@@ -76,8 +75,8 @@ import Kv
 import Test exposing (Test)
 
 
-{-| The five tests described in the module docstring: one per pair of
-closures, and the report switch.
+{-| The five tests described in the module docstring: one for each of four pairs
+of closures, and one for the report switch.
 -}
 suite : Test
 suite =
@@ -207,8 +206,7 @@ member =
     99991
 
 
-{-| The module named in the closures' lambda ids. It is not the module of
-staging wrappers, so the closures do not block their member.
+{-| The module named in the closures' lambda ids.
 -}
 home : ModuleName.Canonical
 home =
@@ -255,7 +253,7 @@ annoRet mid =
     intFn (Mono.LSet [ mid ])
 
 
-{-| Returns the closure body `Debug.toString x` for the fifth test, whose call
+{-| Returns the closure body `Debug.toString x` for the fourth test, whose call
 records `printType`: the type it prints, from before `EraseWrappers` erased a
 wrapper (`Box Int` printed as `Box 1`, plain `Int` as `1`). Bodies that differ
 only there have the same layout but print differently.
@@ -329,8 +327,8 @@ statsOf =
 
 
 {-| Returns the counters from `AbiCloning.abiCloningPass`, run with its census
-and report switches on, over a graph whose one node is a `MonoDefine` of a list of `exprs`
-typed `List Int`. The rewritten graph is dropped. The registry is empty and no
+and report switches on, over a graph whose one node is a `MonoDefine` of a list
+of `exprs` typed `List Int`. The rewritten graph is dropped. The registry is empty and no
 member is blocked or has an origin, so the closures in `exprs` are all the
 pass has to resolve a call against.
 -}

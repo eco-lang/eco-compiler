@@ -1,9 +1,12 @@
 module SystemEmptyLoopIntMsgTest exposing (main)
 
-{-| `System.onEmptyEventLoop` with a message that is a raw Int (plans/primitive-boxing-zero.md §3.6):
-`type Msg = Tick Int` is a one-field wrapper that `EraseWrappers` erases, so the subscription's
-`OnEmptyEventLoop msg` holds the Int unboxed. The System manager keeps the stored message in its own
-kind and delivers it to `update` as it is, which logs the 3 it was given.
+{-| `System.onEmptyEventLoop` must deliver a message that is held as a raw Int.
+
+`type Msg = Tick Int` only wraps an Int, so `Compiler.MonoOpt.EraseWrappers` erases it and the
+subscription's `OnEmptyEventLoop msg` holds the Int unboxed. The System manager must store the
+message in its own kind, not assume a boxed value, and hand it to `update` as it is. `update` logs
+the 3 it was given, and no Int may be boxed on the way.
+
 -}
 
 -- BOXES: 0
@@ -13,6 +16,9 @@ kind and delivers it to `update` as it is, which logs the 3 it was given.
 import System
 
 
+{-| The program's one message, sent when the event loop is empty. It has one Int field and no other
+constructor so that it is erased to the Int.
+-}
 type Msg
     = Tick Int
 

@@ -1,10 +1,11 @@
 module Compiler.MonoOpt.PostSettleDevirtTest exposing (suite)
 
-{-| Pins the post-settle devirtualization in `Compiler.MonoOpt.AbiCloning`:
-the rewrite of a call through a known top-level function or constructor into a
-direct call of one specialization of it. Without these tests, a rewrite that
-skipped its arity guard, or chose the wrong specialization, would turn a call
-into a direct call of the wrong code.
+{-| Pins the post-settle devirtualization in `Compiler.MonoOpt.AbiCloning`: the
+rewrite of a call through a function value known to be one top-level function,
+constructor, kernel function or record accessor into a direct call of one
+specialization. Without these tests, a rewrite that skipped its arity guard, or
+chose the wrong specialization, would turn a call into a direct call of the
+wrong code.
 
 A call's callee type carries a lambda-set annotation on its arrow. When that
 annotation is `LSet [m]`, the only function value that can reach the call is
@@ -15,22 +16,26 @@ sites that the pass neither rewrites nor stamps. To stamp a call is to fill in
 its dispatch information while leaving the callee as it is; no test here
 stamps one. A graph's `lssMemberOrigins` says what a member that is not a
 lambda stands for: `OriginGlobal` a top-level function, `OriginCtor` a
-constructor. `Mono.eqLayout` compares two MonoTypes ignoring their lambda-set
+constructor, `OriginKernel` a kernel function, `OriginAccessor` a record
+accessor. A kernel function has no specialization of its own; a call of one goes
+to a _forwarder_, a specialization whose body only calls the kernel with its own
+parameters. `Mono.eqLayout` compares two MonoTypes ignoring their lambda-set
 annotations, so two types are _layout-equal_ when they differ at most in
 those. How the pass chooses a specialization is stated in `AbiCloning`; these
 tests check its outcomes.
 
-Each test runs `AbiCloning.abiCloningPass False True True` over a graph built by `run`.
-The two `True`s switch on the pass's census and its report tallies, extra
-diagnostic tallies that none of the counters asserted here depends on. The graph is one `MonoDefine` whose
-body is a list holding one call. The callee is the local variable `h`,
-annotated `LSet [member]`, applied to integer literals. No closure in any
-graph carries `member`, so every call is a no-instance site; one test puts a
-closure of another member in the list before the call, so the pass's closure
-index is not empty. The origin table maps `member` to `targetGlobal`, and the
-registry entries are listed in SpecId order.
-Registry types carry an unknown-set annotation, except `intFnMember`, which is
-the site's own type.
+Each test runs `AbiCloning.abiCloningPass False True True` over a graph built by
+`run` or `runNodes`. The two `True`s switch on the pass's census and its report
+tallies, extra diagnostic tallies that none of the counters asserted here
+depends on. The graph's first node is a `MonoDefine` whose body is a list
+holding one call; in the kernel tests, forwarders follow it. The callee is the
+local variable `h`, annotated `LSet [member]`, applied to integer literals. No
+closure in any graph carries `member`, so every call is a no-instance site; one
+test puts a closure of another member in the list before the call, so the pass's
+closure index is not empty. The origin table gives `member` the origin under
+test, which is `targetGlobal` for a function or constructor, and the registry
+entries are listed in SpecId order. Registry types carry an unknown-set
+annotation, except `intFnMember`, which is the site's own type.
 
   - An `OriginGlobal` member, a one-argument call, and one `Int -> Int` spec
     of the target: `devirtPost.fn` is 1, `devirtPost.ctor`,
@@ -57,28 +62,27 @@ the site's own type.
     call: the same outcome, `devirtPost.fn` 1, `declinedNoInstance` 0, callee
     SpecId 0.
 
-plans/eco-span-06 D1.1-D1.2 add kernel and accessor members:
+For kernel and accessor members:
 
   - An `OriginKernel` member, a two-argument call, and a forwarder at SpecId 1
-    (a closure whose body only calls the kernel with its parameters): the
-    callee becomes SpecId 1 and `devirtPost.fn` is 1.
+    of that kernel: the callee becomes SpecId 1, `devirtPost.fn` is 1 and
+    `declinedNoInstance` is 0.
   - Two forwarders of the kernel, at SpecIds 1 and 2, where spec 2's symbol
-    sorts first: the callee becomes SpecId 2. The forwarder is the least spec
-    symbol, not the smallest SpecId
-    (plans/incremental-front-end-03-order-free-output.md B4).
+    sorts first: the callee becomes SpecId 2. The choice goes by symbol, since
+    SpecIds depend on the order specializations are found in.
   - The same kernel with only a forwarder of another kernel: no rewrite, one
     `g1kernelNoFwd` in `siteDeclines`.
   - An under-applied kernel call (one argument, a two-parameter callee type): no
     rewrite, one `g1kernelUnpeelable`.
   - An `OriginAccessor` member with an accessor spec at SpecId 0: the callee
-    becomes SpecId 0.
+    becomes SpecId 0, `devirtPost.fn` is 1 and `declinedNoInstance` is 0.
 
 Among what is not tested: members of other origins (partial applications),
-over-application, a callee that is not a local variable,
-two specs both equal to the site's type, the type given to the rewritten
-callee, the pass with the census off or with no origins, and whether specs of
-another global are considered (`otherGlobal`'s spec at SpecId 0 would not
-change any outcome asserted here).
+over-application, a callee that is not a local variable, two specs both equal to
+the site's type, the type given to the rewritten callee, the pass with the
+census off or with no origins, and whether specs of another global are
+considered (`otherGlobal`'s spec at SpecId 0 would not change any outcome
+asserted here).
 
 -}
 
@@ -315,15 +319,15 @@ member =
     99991
 
 
-{-| The module that the fixture globals and `otherClosure`'s lambda belong to.
+{-| The module that the fixture's globals and lambdas belong to.
 -}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "author", "proj" ) "M"
 
 
-{-| The global that `member` stands for in every test, whose specs the pass
-chooses among.
+{-| The global that `member` stands for in the function and constructor tests,
+whose specs the pass chooses among.
 -}
 targetGlobal : Mono.Global
 targetGlobal =
@@ -331,7 +335,7 @@ targetGlobal =
 
 
 {-| A second global, whose spec sits at SpecId 0 in the two tests with several
-specs.
+specs of `targetGlobal`.
 -}
 otherGlobal : Mono.Global
 otherGlobal =
@@ -377,8 +381,8 @@ intFn2 =
     Mono.mFunction Mono.topLegacy [ Mono.MInt, Mono.MInt ] Mono.MInt
 
 
-{-| The callee type of the under-application call: two parameters in one stage,
-annotated `LSet [member]`.
+{-| The callee type of the under-application call and of the kernel calls: two
+parameters in one stage, annotated `LSet [member]`.
 -}
 intFn2use : Mono.MonoType
 intFn2use =
@@ -432,7 +436,8 @@ origins =
 
 
 {-| Builds a specialization registry in which entry i of `entries` is SpecId i
-and `Nothing` is an empty slot. Only `reverseMapping` and `nextId` are filled.
+and `Nothing` is an empty slot. Only `reverseMapping` and `nextId` are filled;
+the test with two forwarders adds the symbols itself.
 -}
 registryOf : List (Maybe ( Mono.Global, Mono.MonoType )) -> Mono.SpecializationRegistry
 registryOf entries =
@@ -470,7 +475,7 @@ firstCalleeSpec (Mono.MonoGraph record) =
             Nothing
 
 
-{-| The forwarder the pass makes of `name = Elm.Kernel.Basics.<name>` at
+{-| Builds a forwarder of the kernel `Elm.Kernel.Basics.<name>` at
 `Int -> Int -> Int`: a closure whose body only calls the kernel with its two
 parameters.
 -}
@@ -507,7 +512,8 @@ run memberOrigins registry exprs =
     runNodes memberOrigins registry [] exprs
 
 
-{-| `run` with `extra` nodes after the first, at SpecIds 1, 2, ....
+{-| Does what `run` does, with the nodes `extra` after the first, at SpecIds 1, 2
+and so on.
 -}
 runNodes : Dict.Dict Int Mono.MemberOrigin -> Mono.SpecializationRegistry -> List Mono.MonoNode -> List Mono.MonoExpr -> ( Mono.MonoGraph, AbiCloning.AbiCloningStats )
 runNodes memberOrigins registry extra exprs =

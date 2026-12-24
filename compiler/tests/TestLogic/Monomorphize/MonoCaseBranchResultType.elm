@@ -1,8 +1,10 @@
 module TestLogic.Monomorphize.MonoCaseBranchResultType exposing (expectMonoCaseBranchResultTypes, expectHonestJoinStaging, Violation)
 
 {-| Checks that every branch of every `case` in a monomorphized program has
-exactly the type the case records for itself, so that `Mono.typeOf` of a case
-expression is true of each of its branches.
+the type the case records for itself, so that `Mono.typeOf` of a case expression
+is true of each of its branches; and, for the graph after global optimization,
+that a call does not claim to know the stages of a function that comes out of
+branches staged differently.
 
 A `MonoCase` stores its result type in its last field, and `Mono.typeOf` of the
 case returns that stored type without looking at the branches. Anything that
@@ -17,22 +19,25 @@ sit in a leaf of the decision tree itself, as `Inline expr`. Each body's
 `Mono.typeOf` is compared with the stored type by `Mono.eqLayout`: the layout,
 including how each function type groups its parameters into stages, must
 agree. Lambda-set annotations are not compared. Under the solver engine they
-are per occurrence (LSS\_006), so a branch may carry a smaller set than the
+belong to each occurrence of a type, so a branch may carry a smaller set than the
 join it flows into, and a ⊤ carries a provenance code that differs between
 occurrences; neither is a staging or layout difference.
 
 `expectMonoCaseBranchResultTypes` checks the graph that
 `TestLogic.TestPipeline.runToMono` produces: the production monomorphizer's
-output, before inlining or any GlobalOpt pass has run (invariant MONO\_018).
-Every expression in every node that has a body is walked, so cases nested
-anywhere are checked too.
+output, before inlining or any global optimization pass has run. Every
+expression in every node that has a body is walked, so nested cases are checked
+too.
 
-After global optimization the equality no longer holds by design: a join's
-branches keep their own staging. `expectHonestJoinStaging` checks what GOPT\_003
-now requires instead, that no call claims a staging a join does not have.
+After global optimization the equality is not required: the branches of a
+_join_, a `case` or an `if` whose value is a function, keep their own staging.
+What is required instead is that no call relies on the branches agreeing when
+they do not, and `expectHonestJoinStaging` checks that for calls of a global.
 
-Among what is not checked: the branches of an `if`, and the types on the
-decision tree's paths.
+Among what is not checked: by `expectMonoCaseBranchResultTypes`, the branches of
+an `if` and the types on the decision tree's paths; by
+`expectHonestJoinStaging`, calls whose callee is not a global, and joins that are
+not directly the global's body or its closure's body.
 
 @docs expectMonoCaseBranchResultTypes, expectHonestJoinStaging, Violation
 
@@ -48,11 +53,16 @@ import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
-{-| One branch whose type differs from its case's stored result type.
+{-| One failure of either check. `context` starts with the node it was found
+in, by its index in the graph's node array.
 
-`context` names the node by its index in the graph's node array and ends with
-`jump=<n>` for a jump-list body or `inline-leaf` for an inline one. `message`
-gives both types as `Debug.toString` prints them.
+For a branch whose type differs from its case's stored result type, `context`
+ends with `jump=<n>` for a jump-list body or `inline-leaf` for an inline one, and
+`message` gives both types as `Debug.toString` prints them.
+
+For a call that claims a staging its callee's join does not have, `context` ends
+with the callee's SpecId, and `message` gives the stages claimed and the staging
+of each branch.
 
 -}
 type alias Violation =
@@ -62,8 +72,8 @@ type alias Violation =
 
 
 {-| Builds `srcModule` with `TestLogic.TestPipeline.runToMono` and passes when
-every case branch in the resulting graph, jump-list or inline, has a type `eqLayout`
-to its case's stored result type.
+every case branch in the resulting graph, jump-list or inline, has a type
+`eqLayout` to its case's stored result type.
 
 It fails with the pipeline's message if the build fails, and otherwise with
 every mismatch found, one paragraph each.
@@ -87,9 +97,9 @@ expectMonoCaseBranchResultTypes srcModule =
                 Expect.fail (formatViolations violations)
 
 
-{-| GOPT\_003 (plans/staging-honesty-and-production-test-pipeline.md P2.3):
-builds `srcModule` with `TestLogic.TestPipeline.runToGlobalOpt` and fails if a
-call claims a staging that the join its callee returns through does not have.
+{-| Builds `srcModule` with `TestLogic.TestPipeline.runToGlobalOpt` and fails if
+a call claims a staging that the join its callee returns through does not have.
+It fails with the pipeline's message if the build fails.
 
 After global optimization the branches of a function-valued `case` or `if`
 may be staged differently from one another and from the join's stored type:
@@ -97,8 +107,10 @@ nothing re-stages them to agree. What must hold is that no call relies on it.
 For every staged-curried call with `CallDirectKnownSegmentation` and a
 non-empty `remainingStageArities` (it claims to know the stages after the
 first) whose callee is a global, the global's body is followed to the join it
-returns through (the body itself, or the body of its closure); if that join's
-branches do not all have one natural staging, the call is a violation.
+returns through (the body itself, or the body of its closure). The call is a
+violation unless every branch of that join is a closure expression and all of
+them have the same _natural staging_: the closure's parameter count followed by
+the stages of its body's type.
 
 -}
 expectHonestJoinStaging : Src.Module -> Expectation
@@ -116,6 +128,11 @@ expectHonestJoinStaging srcModule =
                     Expect.fail (formatViolations violations)
 
 
+{-| Returns a violation for each call in the graph that claims to know its
+callee's later stages through a join whose branches do not agree on them, as
+`expectHonestJoinStaging` describes. Calls are looked for in define and
+tail-function nodes, and only such nodes are followed as callees.
+-}
 checkHonestJoinStaging : Mono.MonoGraph -> List Violation
 checkHonestJoinStaging (Mono.MonoGraph data) =
     let
@@ -130,7 +147,7 @@ checkHonestJoinStaging (Mono.MonoGraph data) =
                 _ ->
                     Nothing
 
-        -- The branches of the join a global's value returns through, if any.
+        -- Nothing when the global's value does not come straight from a join.
         joinBranches e =
             case e of
                 Mono.MonoClosure _ body _ ->
@@ -397,8 +414,8 @@ checkJumps ctx resultType jumps =
 
 
 {-| Returns the violations of every `Inline` leaf of `decider`: one if the
-leaf's body has a type not `eqLayout` to `resultType`, then those inside the body,
-all labelled with `inline-leaf` added to `ctx`.
+leaf's body has a type not `eqLayout` to `resultType`, then those inside the
+body, all labelled with `inline-leaf` added to `ctx`.
 
 A `Jump` leaf gives nothing here: the body it names is in the jump list, which
 `checkJumps` compares.

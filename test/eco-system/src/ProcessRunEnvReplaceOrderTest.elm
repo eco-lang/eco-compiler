@@ -1,9 +1,11 @@
 module ProcessRunEnvReplaceOrderTest exposing (main)
 
-{-| `run` with the environment replaced: the child sees exactly the given pairs, in
-order (plans/eco-system-library.md Phase 5 step 5.4). Split out of ProcessRunEnvCwdTest
-so that the JVM, where the JDK builds the child's environment from a hash map, can skip
-the order check alone.
+{-| Checks `ChildProcess.run` with the environment replaced: `env` prints exactly the two given
+pairs, in order, so nothing of the program's own environment has reached the child.
+
+This is apart from ProcessRunEnvCwdTest so that the JVM, where the JDK builds the child's
+environment from a hash map, can skip the check of the order alone.
+
 -}
 
 -- SKIP-JVM: environment order is the JDK's

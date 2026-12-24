@@ -1,21 +1,21 @@
 module TestLogic.Monomorphize.LambdaSetWellFormed exposing (expectLambdaSetsWellFormed, lambdaSetIssues)
 
-{-| Checks that every lambda-set annotation in a monomorphized program is one
-the representation allows: never the empty `LSet`, and with its members, when
-it lists any, in ascending order without repeats. The failure messages name
-this check `LSS_001`.
+{-| Checks that the lambda-set annotations in a monomorphized program are ones
+the representation allows: never the empty `LSet`, and with their members, when
+they list any, in ascending order without repeats.
 
 A _lambda set_ is the annotation on an arrow of a `MonoType`
 (`Compiler.IR.Mono.LambdaSetAnno`) naming the function values, its _members_,
 that can reach that arrow. `LSet` claims its member list is complete, `LPartial`
-lists some members as a lower bound, and `LTop` and `LVar` name none. LSS\_001
-says that in a pruned graph `LSet []` is unrepresentable: an unconstrained slot
-is read back as ⊤, never as an empty set. An empty `LSet` would claim that no
-function can arrive where one does, and a later pass that trusts the claim acts
-on nothing. LSS\_001 also says that `LSet` and `LPartial` member lists are
-ascending-sorted without duplicates by construction; the spec key and the set
-operations of `Compiler.IR.Mono` rely on it, so an unsorted list
-would key two equal sets apart.
+lists some members as a lower bound, and `LTop` and `LVar` name none.
+
+A pruned graph must not hold `LSet []`: an arrow nothing constrains is to be read
+back as one whose members are unknown, never as an empty set. An empty `LSet`
+would claim that no function can arrive where one does, and a later pass that
+trusts the claim acts on nothing. The member lists of `LSet` and `LPartial` are
+meant to be sorted and free of duplicates by construction; the spec key and the
+set operations of `Compiler.IR.Mono` rely on it, so an unsorted list would key
+two equal sets apart.
 
 The check compiles the program with `TestLogic.TestPipeline.runToGlobalOpt`
 (the production pipeline: the solver engine with lambda-set specialization,
@@ -31,19 +31,15 @@ list elements, tuple elements, record fields and custom-type arguments), in:
     and tail-recursive definitions' parameter types included
     (`Compiler.IR.Mono.Traverse.foldExpr` reaches the nested ones).
 
-The P tests `Compiler.Monomorphize.Solver.LssPapMembersTest` and
-`Compiler.Monomorphize.Solver.LssHonestSourcesPipelineTest` made the empty-set
-half of this check on the registry types of their own fixtures; this module
-makes it on every program it is given.
-
 `lambdaSetIssues` makes the same check on a graph a test has already built, so a
-P test that monomorphizes its fixture under its own configuration can apply it
-there.
+test that monomorphizes its fixtures under its own configuration can apply it
+there, as `Compiler.Monomorphize.Solver.LssPapMembersTest` and
+`Compiler.Monomorphize.Solver.LssHonestSourcesPipelineTest` do.
 
 Among what is not checked: types held only in a `CallInfo` or a capture ABI;
-that an `LVar` number is canonical (LSS\_001's walk-order numbering); and that a
-set's members are the right ones (LSS\_002, `TestLogic.Monomorphize.LambdaSetIntegrity`,
-checks one direction of that).
+that `LVar` numbers follow the order in which the type is walked, as the solver
+engine gives them out; and that a set's members are the right ones, one
+direction of which `TestLogic.Monomorphize.LambdaSetIntegrity` checks.
 
 -}
 
@@ -60,8 +56,8 @@ import TestLogic.TestPipeline as Pipeline
 {-| Compiles `srcModule` with `runToGlobalOpt` and passes when no annotation in
 either graph is an empty `LSet` or a member list that is not strictly
 ascending. It fails with the pipeline's message when compilation fails, and
-otherwise with one line per offending place, naming the graph, the place and
-the annotation.
+otherwise with one line per ill-formed annotation, for the first 20 at most,
+naming the graph, the place and what is wrong.
 -}
 expectLambdaSetsWellFormed : Src.Module -> Expectation
 expectLambdaSetsWellFormed srcModule =

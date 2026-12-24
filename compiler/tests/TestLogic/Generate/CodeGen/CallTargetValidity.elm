@@ -2,8 +2,8 @@ module TestLogic.Generate.CodeGen.CallTargetValidity exposing (expectCallTargetV
 
 {-| A call in the generated MLIR that names a function the module does not
 define, or that reaches an extern placeholder while a real definition of the
-same function exists, is a code generation error (CGEN\_044). This module checks
-the MLIR generated for one test program for both.
+same function exists, is a code generation error. This module checks the MLIR
+generated for one test program for both.
 
 The program is compiled to MLIR with `TestLogic.TestPipeline.runToMlir`. Every
 `eco.call` op, at any depth, is then looked up by its `callee` among the
@@ -15,20 +15,22 @@ definition.
 
 An _extern placeholder_ is the `func.func` that
 `Compiler.GenerateMlir.Functions.generateExtern` emits for a `MonoExtern` node
-of the monomorphized graph: a body that only returns a default value, standing
-in for an implementation the linker provides. It is recognised through the
+of the monomorphized graph, a global whose code is not in the graph. Its body
+only returns a default value, so a call that reaches it by mistake gets that
+value instead of a result. It is recognised through the
 graph, not by the shape of its body, so a real function whose body happens to
 fold to a constant is not mistaken for one. A function is matched to its node
 by its symbol: the placeholders are the symbols the registry gives the
-`MonoExtern` specs (`StableNames.symbolOf`, NAME\_001), so a symbol's suffix is
-never parsed; one that is not, such as a kernel declaration, is never a
-placeholder.
+`MonoExtern` specs (`StableNames.symbolOf`), so a symbol's suffix is never
+parsed to find one. A function whose symbol is not among them, such as a kernel
+declaration, is not a placeholder.
 
 The _base name_ of a symbol is the part before its last `_$_`, or the whole
-symbol when it has none. `Compiler.GenerateMlir.Functions` names a
-specialized function with its module-qualified name, then `_$_`, then the
-stable hash of its key (or, with `names.stable` off, its specialization id), so
-functions that share a base name are specializations of one source function.
+symbol when it has none. In the symbol of a specialization, `_$_` separates the
+name of the source function from the stable hash of the specialization's key (or,
+with `names.stable` off, its id), as `Compiler.IR.Mono.StableNames` describes.
+Specializations of one source function therefore share a base name,
+and so do the closures named after them.
 
 An `eco.call` with no `callee` attribute is not checked.
 
@@ -74,7 +76,7 @@ expectCallTargetValidity srcModule =
             violationsToExpectation (checkCallTargetValidity (externSymbols monoGraph) mlirModule)
 
 
-{-| The symbols of the `MonoExtern` nodes of `monoGraph`.
+{-| Returns the symbols of the `MonoExtern` nodes of `monoGraph`.
 -}
 externSymbols : Mono.MonoGraph -> Set String
 externSymbols (Mono.MonoGraph data) =

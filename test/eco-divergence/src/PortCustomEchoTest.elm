@@ -1,13 +1,14 @@
 port module PortCustomEchoTest exposing (main)
 
-{-| Custom types go out through a port and come back unchanged: a recursive one,
-one holding `Bytes`, and an opaque package type (`Time.Posix`, whose constructor
-`elm/time` does not expose).
+{-| Custom types go out through a port and come back unchanged: a recursive one, one holding
+`Bytes`, and `Time.Posix`, whose constructor `elm/time` does not expose.
 
-Native ports pass values in the heap's own layout (plans/native-port-values.md),
-so any custom type whose parts can cross may be a payload; Elm 0.19.1 and eco's
-JS target reject custom types. The harness echo feeds every `echoOut` payload
-back into `echoIn`.
+On the typed path (native and JVM output) a port carries the Elm value itself, so a payload may be
+a custom type; ports compiled to JavaScript reject it. The test harness sends each `echoOut`
+payload back into `echoIn`.
+
+The CHECK lines fix the whole tree, its sum and the time, and compare the tree and the time with
+the ones sent. Of the `Bytes` they fix only the widths.
 
 -}
 
@@ -24,17 +25,23 @@ import Platform
 import Time
 
 
+{-| A recursive payload type.
+-}
 type Tree
     = Leaf
     | Node Tree Int Tree
 
 
+{-| A payload type with `Bytes` in two of its constructors.
+-}
 type Blob
     = Blob Bytes
     | Named String Bytes
     | Empty
 
 
+{-| The type both ports carry.
+-}
 type alias Payload =
     { tree : Tree
     , blobs : List Blob
@@ -42,17 +49,25 @@ type alias Payload =
     }
 
 
+{-| Sends a payload to the harness, which sends it back on `echoIn`.
+-}
 port echoOut : Payload -> Cmd msg
 
 
+{-| Receives the payloads sent on `echoOut`.
+-}
 port echoIn : (Payload -> msg) -> Sub msg
 
 
+{-| Encodes each number as one unsigned byte.
+-}
 bytesOf : List Int -> Bytes
 bytesOf ns =
     Encode.encode (Encode.sequence (List.map Encode.unsignedInt8 ns))
 
 
+{-| The payload sent. Its tree has four nodes, and its blobs use each constructor of `Blob` once.
+-}
 payload : Payload
 payload =
     { tree = Node (Node Leaf 1 Leaf) 2 (Node Leaf 3 (Node Leaf 4 Leaf))
@@ -61,6 +76,8 @@ payload =
     }
 
 
+{-| Returns the sum of the numbers in a tree.
+-}
 sum : Tree -> Int
 sum tree =
     case tree of
@@ -71,7 +88,7 @@ sum tree =
             sum l + n + sum r
 
 
-{-| A Blob with its bytes as their width.
+{-| Returns the text of a blob, with the width of its bytes in place of the bytes.
 -}
 show : Blob -> String
 show blob =
@@ -86,6 +103,8 @@ show blob =
             "Empty"
 
 
+{-| A payload that has come back.
+-}
 type Msg
     = Got Payload
 

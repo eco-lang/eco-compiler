@@ -5,20 +5,21 @@ module Kv exposing
     , foldUnordered, map, fromList
     )
 
-{-| A dictionary of keys and values with no order: the fastest store of eco/system when nothing
-iterates it in a particular order.
+{-| A table used only for lookups need not remember an order of its entries. This module
+is a dictionary for that use: unlike `SeqDict`, it does not keep its entries in the order they were
+added, and unlike elm/core's `Dict`, it does not need keys that are `comparable`.
 
-Keys need not be comparable. Each operation hashes its key with eco's value hash (the one `Hash.Hashed` stores) and settles a match with
-`==`. In native code a function that uses one key in several of `get`, `member`, `insert`, `update`
-and `remove` hashes it once: the compiler inlines those operations and merges the repeated hashes of
-the key. A key built from [`Hash.Hashed`](Hash#Hashed) parts hashes in time proportional to its own
-number of fields.
+A key can be any value that `==` can compare. A key is found by its hash, the one
+[`Hash.Hashed`](Hash#Hashed) stores, and `==` then settles whether two keys with the same hash are
+equal. Hashing walks into the key, but seldom has to walk a `Hashed` inside it again, so wrapping a
+large part of a key can save time.
 
-`foldUnordered` visits the entries in no particular order. The order follows the keys' hashes, which
-differ between the native and JavaScript backends and between programs, so a result must not depend
-on it. Use `SeqDict` for insertion order, `Dict` for sorted order.
+`foldUnordered` visits the entries in no particular order. The order depends on the keys' hashes,
+whose numbers depend on the kernel that computes them, so a result must not depend on it. Use
+`SeqDict` for insertion order and `Dict` for sorted order.
 
-`==` on two `Kv`s is not meaningful, and `Debug.toString` of a `Kv` shows its internal structure.
+`==` on two `Kv`s compares how they are stored, so two with the same entries can be unequal.
+`Debug.toString` of a `Kv` shows its internal structure.
 
 
 # Dictionary
@@ -48,10 +49,9 @@ import FNV
 import JsArray exposing (JsArray)
 
 
-{-| A dictionary from keys `k` to values `v`.
+{-| A dictionary from keys `k` to values `v`, in which no two keys are equal by `==`.
 -}
 type Kv k v
-    -- The number of entries and the root of the hash trie, always a `Branch`.
     = Kv Int (Node k v)
 
 
@@ -61,15 +61,18 @@ type Entry k v
     = Entry Int k v
 
 
-{-| A node of the hash trie.
+{-| A node of the hash trie, the tree that finds an entry by the hash of its key. Each level of the
+tree goes by the next 5 bits of the hash, called a _chunk_, starting from the lowest. A dictionary
+is its number of entries and a root node, which is a `Branch`.
 
-A `Branch` holds a 32-bit bitmap of the 5-bit hash chunks present at its level and their slots, in
-bit order (`Bitmap.index` finds a slot). A `Collision` holds two or more entries whose 32-bit hashes
-are equal.
+A `Branch` holds a 32-bit bitmap of the chunks present at its level and one slot for each of them,
+in bit order (`Bitmap.index` finds a slot).
 
-A branch other than the root never holds no slot, a single `Data` or a single `Sub (Collision …)`
-(removal hoists those into the parent), and a collision sits at the shallowest level where its
-bucket holds only its own hash, as in `SeqDict`.
+A `Collision` holds two or more entries whose hashes are equal, and that hash.
+
+A branch below the root is never empty, and it never has a single `Data` or a single
+`Sub (Collision …)` as its only slot: a removal that would leave one puts that slot in the place of
+the branch.
 
 -}
 type Node k v
@@ -77,61 +80,63 @@ type Node k v
     | Collision Int (List (Entry k v))
 
 
-{-| A slot of a `Branch`: an entry, or a node one level down.
+{-| A slot of a `Branch`: an entry for `Data`, or a node one level down for `Sub`.
 -}
 type Slot k v
     = Data (Entry k v)
     | Sub (Node k v)
 
 
-{-| How many hash bits each level of the trie consumes.
+{-| The number of bits of the hash that each level of the trie goes by.
 -}
 shiftStep : Int
 shiftStep =
     5
 
 
-{-| The 5-bit chunk of `hash` at `shift`.
+{-| Returns the 5 bits of `hash` that start at bit `shift`, as a number from 0 to 31.
 -}
 chunkAt : Int -> Int -> Int
 chunkAt shift hash =
     Bitwise.and 31 (Bitwise.shiftRightZfBy shift hash)
 
 
+{-| Returns the stored hash of an entry's key.
+-}
 entryHash : Entry k v -> Int
 entryHash (Entry hash _ _) =
     hash
 
 
-{-| The empty dictionary.
+{-| A dictionary with no entries.
 -}
 empty : Kv k v
 empty =
     Kv 0 (Branch 0 JsArray.empty)
 
 
-{-| A dictionary of one key-value pair.
+{-| Creates a dictionary of one key-value pair.
 -}
 singleton : k -> v -> Kv k v
 singleton key value =
     insert key value empty
 
 
-{-| Whether the dictionary has no entries.
+{-| Returns whether the dictionary has no entries.
 -}
 isEmpty : Kv k v -> Bool
 isEmpty (Kv n _) =
     n == 0
 
 
-{-| The number of entries, without walking the dictionary.
+{-| Returns the number of entries, without walking the dictionary.
 -}
 size : Kv k v -> Int
 size (Kv n _) =
     n
 
 
-{-| The value of `key`, or `Nothing` when it is absent.
+{-| Returns the value of `key`, or `Nothing` when it is absent.
 -}
 get : k -> Kv k v -> Maybe v
 get key (Kv _ root) =
@@ -143,7 +148,7 @@ get key (Kv _ root) =
             Nothing
 
 
-{-| Whether `key` is present.
+{-| Returns whether `key` is present.
 -}
 member : k -> Kv k v -> Bool
 member key (Kv _ root) =
@@ -155,6 +160,8 @@ member key (Kv _ root) =
             False
 
 
+{-| Returns the entry of `key`, whose hash is `hash`, or `Nothing` when it is absent.
+-}
 getEntry : Int -> k -> Node k v -> Maybe (Entry k v)
 getEntry hash key root =
     case root of
@@ -169,6 +176,9 @@ getEntry hash key root =
                 Nothing
 
 
+{-| Returns the entry of `key` under a branch, given as its bitmap and slots, or `Nothing` when it
+is absent. `shift` is the first hash bit of the branch's level.
+-}
 getHelp : Int -> Int -> k -> Int -> JsArray (Slot k v) -> Maybe (Entry k v)
 getHelp shift hash key bitmap slots =
     let
@@ -181,7 +191,7 @@ getHelp shift hash key bitmap slots =
     else
         case JsArray.unsafeGet (Bitmap.index bitmap chunk) slots of
             Data ((Entry h k _) as entry) ->
-                -- The stored hash first: almost every mismatch costs one integer comparison.
+                -- The stored hash first: comparing two keys can cost far more.
                 if h == hash && k == key then
                     Just entry
 
@@ -199,6 +209,8 @@ getHelp shift hash key bitmap slots =
                     Nothing
 
 
+{-| Returns the entry of `key` in the list of a collision, or `Nothing` when it is absent.
+-}
 collisionFind : k -> List (Entry k v) -> Maybe (Entry k v)
 collisionFind key entries =
     case entries of
@@ -213,13 +225,17 @@ collisionFind key entries =
                 collisionFind key rest
 
 
-{-| Insert a key-value pair, replacing the value (and the key) of an equal key already present.
+{-| Returns the dictionary with a key-value pair added. If an equal key is present, both that key
+and its value are replaced.
 -}
 insert : k -> v -> Kv k v -> Kv k v
 insert key value (Kv n root) =
     insertWithHash (FNV.hash key) key value n root
 
 
+{-| Returns the dictionary of `n` entries and root `root` with a key-value pair added, as `insert`
+does, given the hash of the key.
+-}
 insertWithHash : Int -> k -> v -> Int -> Node k v -> Kv k v
 insertWithHash hash key value n root =
     case root of
@@ -239,8 +255,8 @@ insertWithHash hash key value n root =
             Kv n root
 
 
-{-| Inserts `entry` under the branch at `shift`. Returns whether the key is new, and the branch's new
-bitmap and slots.
+{-| Inserts `entry` under a branch, given as its bitmap and slots, whose level starts at hash bit
+`shift`. Returns whether the key is new, and the branch's new bitmap and slots.
 -}
 insertHelp : Int -> Entry k v -> Int -> JsArray (Slot k v) -> ( Bool, Int, JsArray (Slot k v) )
 insertHelp shift ((Entry hash key _) as entry) bitmap slots =
@@ -312,7 +328,8 @@ collisionInsert ((Entry _ key _) as entry) entries =
             ( True, entries ++ [ entry ] )
 
 
-{-| A branch at `shift` holding two entries with different hashes, nested while their chunks agree.
+{-| Builds a branch at `shift` holding two entries with different hashes, nested while their
+chunks agree.
 -}
 pairNode : Int -> Entry k v -> Entry k v -> Node k v
 pairNode shift a b =
@@ -330,8 +347,8 @@ pairNode shift a b =
         twoSlots ca (Data a) cb (Data b)
 
 
-{-| A branch at `shift` holding the collision of hash `h` and an entry with another hash, nested while
-their chunks agree.
+{-| Builds a branch at `shift` holding the collision of hash `h` and an entry with another hash,
+nested while their chunks agree.
 -}
 collisionAndEntry : Int -> Int -> List (Entry k v) -> Entry k v -> Node k v
 collisionAndEntry shift h entries entry =
@@ -349,6 +366,8 @@ collisionAndEntry shift h entries entry =
         twoSlots cc (Sub (Collision h entries)) ce (Data entry)
 
 
+{-| Builds a branch of two slots, `a` for chunk `ca` and `b` for chunk `cb`. The chunks must differ.
+-}
 twoSlots : Int -> Slot k v -> Int -> Slot k v -> Node k v
 twoSlots ca a cb b =
     let
@@ -362,13 +381,16 @@ twoSlots ca a cb b =
         Branch bitmap (JsArray.push a (JsArray.singleton b))
 
 
-{-| Remove `key`. An absent key leaves the dictionary as it is, with nothing copied.
+{-| Returns the dictionary without `key`. If the key is absent, the result is the dictionary itself,
+with nothing copied.
 -}
 remove : k -> Kv k v -> Kv k v
 remove key dict =
     removeWithHash (FNV.hash key) key dict
 
 
+{-| Returns the dictionary without `key`, as `remove` does, given the hash of the key.
+-}
 removeWithHash : Int -> k -> Kv k v -> Kv k v
 removeWithHash hash key ((Kv n root) as dict) =
     case root of
@@ -384,8 +406,8 @@ removeWithHash hash key ((Kv n root) as dict) =
             dict
 
 
-{-| The branch's new bitmap and slots after removing `key`, or `Nothing` when the key is absent.
-Every branch below the root is put back in canonical form (`normalize`).
+{-| Returns the new bitmap and slots of a branch after removing `key`, or `Nothing` when the key is
+absent. The branches below it on the way to the key are put back in the form that `Node` describes.
 -}
 removeHelp : Int -> Int -> k -> Int -> JsArray (Slot k v) -> Maybe ( Int, JsArray (Slot k v) )
 removeHelp shift hash key bitmap slots =
@@ -432,8 +454,8 @@ removeHelp shift hash key bitmap slots =
                     Nothing
 
 
-{-| The slot for a branch below the root after a removal: a branch left with a single `Data` or a
-single `Sub (Collision …)` is replaced by that slot.
+{-| Returns the slot for a branch below the root after a removal: a branch left with a
+single `Data` or a single `Sub (Collision …)` is replaced by that slot.
 -}
 normalize : Int -> JsArray (Slot k v) -> Slot k v
 normalize bitmap slots =
@@ -449,7 +471,7 @@ normalize bitmap slots =
         Sub (Branch bitmap slots)
 
 
-{-| The slot for a collision after a removal: one entry left becomes `Data`.
+{-| Returns the slot for a collision after a removal: if one entry is left, a `Data`.
 -}
 collisionSlot : Int -> List (Entry k v) -> Slot k v
 collisionSlot h entries =
@@ -461,8 +483,9 @@ collisionSlot h entries =
             Sub (Collision h entries)
 
 
-{-| Update the value of `key` with a function of its current value: `Nothing` in, the key is absent;
-`Nothing` out, it is removed. The key is hashed once.
+{-| Returns the dictionary with the value of `key` changed by a function. The function is given the
+current value, or `Nothing` if the key is absent. If it returns a value, the pair is inserted as
+`insert` does; if it returns `Nothing`, the key is removed. The key is hashed once.
 -}
 update : k -> (Maybe v -> Maybe v) -> Kv k v -> Kv k v
 update key fn ((Kv n root) as dict) =
@@ -491,14 +514,16 @@ update key fn ((Kv n root) as dict) =
             insertWithHash hash key value n root
 
 
-{-| Fold over the entries, visiting each once in no particular order: the result must not depend on
-the order (see the module's docs).
+{-| Reduces the entries to one value, visiting each once in no particular order. The order can
+differ between two dictionaries with the same entries, so the result must not depend on it.
 -}
 foldUnordered : (k -> v -> b -> b) -> b -> Kv k v -> b
 foldUnordered func acc (Kv _ root) =
     foldNode func acc root
 
 
+{-| Reduces the entries under a node to one value.
+-}
 foldNode : (k -> v -> b -> b) -> b -> Node k v -> b
 foldNode func acc node =
     case node of
@@ -519,13 +544,16 @@ foldNode func acc node =
             List.foldl (\(Entry _ k v) a -> func k v a) acc entries
 
 
-{-| Apply a function to every value. The keys and the shape are kept, so nothing is hashed.
+{-| Returns the dictionary with each value replaced by the result of applying a function to its key
+and the value. The keys stay as they are, so nothing is hashed.
 -}
 map : (k -> a -> b) -> Kv k a -> Kv k b
 map func (Kv n root) =
     Kv n (mapNode func root)
 
 
+{-| Returns a copy of a node with the function applied to each entry under it.
+-}
 mapNode : (k -> a -> b) -> Node k a -> Node k b
 mapNode func node =
     case node of
@@ -547,7 +575,8 @@ mapNode func node =
             Collision h (List.map (\(Entry eh k v) -> Entry eh k (func k v)) entries)
 
 
-{-| A dictionary of the pairs, a later pair replacing an earlier one with an equal key.
+{-| Creates a dictionary of the pairs in a list. A later pair replaces an earlier one with an equal
+key.
 -}
 fromList : List ( k, v ) -> Kv k v
 fromList pairs =

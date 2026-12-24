@@ -4,15 +4,13 @@ module Compiler.IR.Typed.TypeTable exposing
     , Decoded, decoder, refDecoder, decodedTypes
     )
 
-{-| A typed artifact repeats the same types many times over, and this
-module lets its encoding store each distinct type once and refer to it by
-number.
+{-| Each expression of a typed artifact carries a whole `Can.Type Name`, so the
+same types occur again and again, and this module lets an encoding store each
+distinct type once and refer to it by number.
 
-Each expression of a typed artifact carries a whole `Can.Type Name`, so the
-same types occur again and again in an encoding of it.
 A _type table_ is the list of the distinct types of one encoding, each
 identified by its position, its _id_. An encoding that uses one writes the
-table ahead of its body, and the body writes each type as its id, which is
+table ahead of its body, and the body writes a type as its id, which is
 called a _reference_.
 
 Two types share an entry exactly when they are equal under Elm's `==`, which
@@ -20,16 +18,16 @@ compares the data a type carries. The arrow slot of a `TLambda`, a record
 field's index, a record's extension variable, an alias's argument names and
 whether an alias body is `Holey` or `Filled` all keep types apart. A record's
 fields are a `Dict`, which `==` compares by its contents, so the order the
-fields were inserted in does not matter.
+fields were inserted in does not matter. Two entries can still be written alike,
+because `Can.arrowSlotToInt` keeps only the slot of an arrow stamped with a
+solver root; the other slots are read back as `NoArrow`.
 
-The table is filled in a `Builder` while the body is prepared: `intern` gives
-each type of the body its id as the body meets it, and the body keeps the id.
-Interning a type that is not yet present interns its children first and then
-gives the type the next id, so a row refers only to rows with smaller ids, and
-ids follow the order in which the body first finishes each type. `freeze`
-turns the builder into a `TypeTable`, against which `reference` writes the ids
-the body kept. Since every id comes from `intern`, the body cannot refer to a
-type the table lacks.
+The table is filled in a `Builder` while the body is prepared: `intern` and
+`internMeta` give a type its id as the body meets it, and the body keeps the id.
+A type that is not yet present has its children entered first and then gets the
+next id, so a row refers only to rows with smaller ids, and ids follow the order
+in which the body first finishes each type. `freeze` turns the builder into a
+`TypeTable`, against which `reference` writes the ids the body kept.
 
 The rows write their strings through a `Compiler.Core.StringTable`, and
 `collectStrings` gives those strings to the string collector.
@@ -41,15 +39,13 @@ the rows in id order. The width is 1, 2 or 4 bytes, by the rule
 back into a `Decoded` in one forward pass, and `refDecoder` reads a reference
 against it.
 
-A builder finds a type's id through the module's interned types
-(`Compiler.IR.Typed.TypeIntern`), which number each distinct type once: a
-type's interned id says which row it is, and an `Array` maps interned ids to
-row ids. The arrow-root stamping interns every node type as it stamps it and
-hands the builder those types, by root solver variable, as `TypeIds`
-(`fromIds`), so `internMeta` usually finds an expression's id with one pointer
-compare and no walk. A type it does not find there is interned structurally.
-Interned ids never reach the bytes: rows are numbered in the order the body
-first finishes each type, as described above.
+A builder finds a type's id through interned types
+(`Compiler.IR.Typed.TypeIntern`), which give each distinct type one _interned
+id_; the builder records which row each interned id was given. The types may have
+been interned before the builder is made: `TypeIds`, which `fromIds` takes, also
+lists types by root solver variable, and `internMeta` looks an expression's type
+up there before it interns the type part by part. Interned ids are not written:
+the ids in the encoding are those of the rows.
 
 
 # Building
@@ -127,17 +123,13 @@ A builder starts as `empty` or `fromIds` and grows by `add`, `intern` and
 `internMeta`. It holds each `==`-distinct type once, its ids run from 0 upward
 without gaps, and every type has a larger id than each of its children.
 
-It keeps the module's interned types, the stamped types of each root solver
-variable (indexed by the variable) with their interned ids, and for each
-interned id the row id it was given, or -1.
-
 -}
 type Builder
     = Builder
         { types : TypeIntern.Types
-        , byVar : Array (List ( Can.Type Name, Int ))
-        , rowOf : Array Int
-        , rev : List Entry
+        , byVar : Array (List ( Can.Type Name, Int )) -- by root variable, with interned ids
+        , rowOf : Array Int -- by interned id: the row's id, or -1 for no row
+        , rev : List Entry -- the rows, last first
         , count : Int
         }
 
@@ -149,30 +141,24 @@ empty =
     fromIds TypeIntern.emptyIds
 
 
-{-| The builder with no types in it that interns into `ids`, the interned
-types and the stamped types by root variable that the arrow-root stamping made
-for the module (`SolverRoots.stampAndInternNodes`).
+{-| Returns a builder with no types in it that interns into `ids`, such as the
+one `Compiler.Type.SolverRoots.stampAndInternNodes` makes for a module. The types
+in `ids` get a row only when they are interned here.
 -}
 fromIds : TypeIntern.TypeIds -> Builder
 fromIds ids =
     Builder { types = ids.types, byVar = ids.byVar, rowOf = Array.repeat (TypeIntern.size ids.types) (-1), rev = [], count = 0 }
 
 
-{-| Returns the number of distinct types interned so far.
-
-Test hook: no production code calls it. `TypeTableTest` measures builders with
-it.
-
+{-| Returns the number of distinct types in the builder. Exposed for tests.
 -}
 size : Builder -> Int
 size (Builder r) =
     r.count
 
 
-{-| Returns the builder with `t` interned, as `intern` does, without its id.
-
-Test hook: no production code calls it. `TypeTableTest` fills builders with it.
-
+{-| Returns the builder with `t` in it, as `intern` does, without the id of `t`.
+Exposed for tests.
 -}
 add : Can.Type Name -> Builder -> Builder
 add t b =
@@ -200,10 +186,8 @@ intern t (Builder r) =
 {-| Returns the id of `t`, the type of an expression whose root solver
 variable is `maybeVar`, and the builder with `t` in it, as `intern` does.
 
-When `t` is one of the types the stamping made for that variable, their
-interned id is used, found with `==`, which is one pointer compare when `t` is
-that very object, as it is for an expression the stamping typed. Otherwise
-`t` is interned structurally.
+When `t` equals one of the types the builder's `TypeIds` lists for that variable,
+the interned id listed there is used. Otherwise `t` is interned part by part.
 
 -}
 internMeta : Maybe Vars.Variable -> Can.Type Name -> Builder -> ( Int, Builder )
@@ -255,8 +239,8 @@ fileGid gid ((Builder r) as b) =
 
 
 {-| Adds the row of the interned type `gid`, which has none yet, after its
-children's rows, and returns its id. Every id the interner gave has a type, so
-the `Nothing` case never happens.
+children's rows, and returns its id. An id the builder's interner did not give
+adds nothing and returns 0.
 -}
 fileNew : Int -> Builder -> ( Int, Builder )
 fileNew gid ((Builder r) as b) =
@@ -478,10 +462,8 @@ widthFor count =
         4
 
 
-{-| Returns the id of `t` in the table, or `Nothing` if `t` was never interned.
-
-Test hook: no production code calls it. `TypeTableTest` checks ids with it.
-
+{-| Returns the id of `t` in the table, or `Nothing` if the table has no row for
+`t`. Exposed for tests.
 -}
 refMaybe : TypeTable -> Can.Type Name -> Maybe Int
 refMaybe (TypeTable r) t =
@@ -501,9 +483,9 @@ refMaybe (TypeTable r) t =
             Nothing
 
 
-{-| Encodes the id `id`, as `intern` gave it for the builder this table was
-frozen from, as a reference: an unsigned big-endian number of the table's
-reference width.
+{-| Encodes `id` as a reference: an unsigned big-endian number of the table's
+reference width. `id` must be one that `intern` or `internMeta` gave for the
+builder this table was frozen from, which is not checked.
 -}
 reference : TypeTable -> Int -> BE.Encoder
 reference (TypeTable r) id =
@@ -530,8 +512,8 @@ as an unsigned 32-bit big-endian number, and then the rows in id order.
 
 The strings in the rows are written with `StringTable.string` against the
 given string table. Unless that table is `disabled`, it must hold every string
-`collectStrings` gave the collector: a string it does not hold is written,
-without error, as index 0, which belongs to another string or to none.
+`collectStrings` gives the collector, because `StringTable.string` crashes on a
+string its table does not hold.
 
 -}
 encoder : StringTable -> TypeTable -> BE.Encoder
@@ -622,11 +604,7 @@ type Decoded
     = Decoded (Array (Can.Type Name)) Int
 
 
-{-| Returns the types of a decoded table, each at its id.
-
-Test hook: no production code calls it. `TypeTableTest` and
-`TypedOptimizedCodecTest` read decoded tables through it.
-
+{-| Returns the types of a decoded table, each at its id. Exposed for tests.
 -}
 decodedTypes : Decoded -> Array (Can.Type Name)
 decodedTypes (Decoded arr _) =

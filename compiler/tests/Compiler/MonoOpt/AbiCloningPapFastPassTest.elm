@@ -55,13 +55,11 @@ What the tests establish:
     field, one bound. It asserts one stamp, a `fastPapPrefix` of 1, a
     `captureAbi` of `[Int]`, `[Float]` and `shapeTy`, and a callee that is
     still a local variable.
-  - Test 9: the spec is a constructor with 25 `Int` fields, one bound. Once
-    the constructor function takes every field at its ABI (bug B1 of
-    `plans/wide-object-tail-kind-words.md`), a constructor of any width is
-    callable like a function, so the site is stamped. It asserts one stamp and
-    no `declinedNoInstance`. Today it fails (bug B9): the guard in
-    `Compiler.MonoOpt.AbiCloning` treats a constructor as callable only up
-    to 24 fields, so `stampedPapGlobal` is 0.
+  - Test 9: the spec is a constructor with 25 `Int` fields, one bound, at a
+    site applying the other 24. A constructor's function takes each field at
+    its ABI type, so a wide constructor can be called like another function
+    and the pass sets no limit on the width. It asserts one stamp and no
+    `declinedNoInstance`.
 
 The decline reasons in the test names (`papAmbiguous`, `papNonFn`, `papChar`,
 `papShapeMiss`) are not asserted; the tests read the counters, the stamped
@@ -300,9 +298,7 @@ suite =
                     ()
         , Test.test "9. §11.1 a constructor wider than 24 fields STAMPS (B1: the ctor function takes every field at its ABI)" <|
             \() ->
-                -- 25 Int fields, k = 1. B9: the 24-field guard in AbiCloning
-                -- declines this today; once the ctor function takes every
-                -- field at its ABI (B1) the width needs no guard.
+                -- 25 Int fields, one bound (k = 1).
                 let
                     fields =
                         List.repeat 25 Mono.MInt
@@ -436,8 +432,7 @@ specClosure paramTys ret =
 
 {-| Builds a call applying `argCount` integer literals to the local variable `h`
 of type `calleeTy`. The call's result type is the return of `calleeTy`'s first
-stage, which in test 5 is still a function. The third argument is ignored; it
-names k for the reader of each test.
+stage, which in test 5 is still a function.
 -}
 papSite : Int -> Mono.MonoType -> Mono.MonoExpr
 papSite argCount calleeTy =

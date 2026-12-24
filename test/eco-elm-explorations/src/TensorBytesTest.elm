@@ -1,8 +1,16 @@
 module TensorBytesTest exposing (main)
 
-{-| `Tensor.toBytes` and `Tensor.fromBytes`: little-endian elements without a header, every element type,
-width mismatches, Boolean bytes other than 0 read as 1, and a round trip through `Bytes.Decode`
-(plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md).
+{-| Bytes made by `Tensor.toBytes` may be read by another program, so a wrong byte order or
+element width would corrupt data without an error. These tests check:
+
+  - the octets `toBytes` writes for each element type, and for an empty tensor: little-endian,
+    with no header;
+  - tensors that go through `toBytes` and back through `Tensor.fromBytes`;
+  - `fromBytes` on bytes made with `Bytes.Encode`, where a `Boolean` byte other than 0 is read as
+    1;
+  - `Nothing` for too few bytes, too many bytes and a negative dimension;
+  - that `Bytes.Decode` reads the output of `toBytes`.
+
 -}
 
 -- CHECK: F64: [0,0,0,0,0,0,240,63,0,0,0,0,0,0,4,192]
@@ -31,11 +39,16 @@ import Tensor exposing (DType(..), Tensor)
 import TensorTestHelp exposing (ints, maybeT, run)
 
 
+{-| Returns the tensor `Tensor.fromList` makes, or an empty `F64` tensor when it refuses the
+arguments.
+-}
 t : DType -> List Int -> List Float -> Tensor
 t d s xs =
     Maybe.withDefault (Tensor.fromFloatList []) (Tensor.fromList d s xs)
 
 
+{-| Returns the bytes as a list of unsigned 8-bit integers, printed by `ints`.
+-}
 octets : Bytes -> String
 octets b =
     let

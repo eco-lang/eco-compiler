@@ -1,9 +1,8 @@
 module TestLogic.MonoOpt.PostPruneGraphClosed exposing (expectClosedAfterPrune)
 
-{-| Checks MONO\_011 on the graph after the post-inline prune: the graph is
-closed and hygienic, and the prune left no unreachable specialization behind,
-in its nodes or in its registry. The failure messages name this check
-`MONO_011`.
+{-| Checks the graph after the post-inline prune: that it is closed and
+hygienic, and that the prune left no unreachable specialization behind, in its
+nodes or in its registry.
 
 A _specialization_ (spec) is one node of the `MonoGraph`, numbered by its
 SpecId, the index of its slot in `nodes`; it is _live_ while that slot holds a
@@ -11,36 +10,35 @@ node. The post-monomorphization inliner (`Compiler.MonoOpt.InlineSimplify`)
 copies bodies into their callers and can leave a spec with no remaining
 reference; the post-inline prune (`Compiler.Monomorphize.Prune.pruneAfterInline`)
 then empties the slot of every spec not reachable from the roots: `main`'s spec
-and the flags init's spec. The
-risk is the prune removing a spec that a live body still names, or the inliner
-leaving a local that is no longer bound where it is used.
+and, if the program has one, the spec of its flags init. The risk is the prune
+removing a spec that a live body still names, or the inliner leaving a local
+that is no longer bound where it is used.
 
 `TestLogic.Generate.MonoGraphIntegrity.expectMonoGraphClosed` checks closedness
 on the graph `runToMono` returns, before the inliner and the post-inline prune.
 A build checks the pruned graph only under `mono.validate`
 (`Compiler.Pipeline.Steps.checkPruned`), which is off by default and so off in
-the test pipeline. The P test `Compiler.Monomorphize.PostInlinePruneTest` checks
-the dangling-reference half on three fixtures (its T5); this module checks every
-program it is given.
+the test pipeline. `Compiler.Monomorphize.PostInlinePruneTest` checks for
+dangling references on three fixtures of its own; this module checks any program
+it is given.
 
-The graphs are built as a default build builds them. The program is compiled
+The graphs are built with the settings an `--optimize` build starts from. The program is compiled
 with `TestLogic.TestPipeline.runToGlobalOpt`; the _pruned graph_ is its
-`monoGraph` put through `Steps.inline` and `Steps.prune` under
-`TestPipeline.productionConfig`, the two steps `runToGlobalOpt` runs before
-global optimization, and the _optimized graph_ is its `optimizedMonoGraph`.
+`monoGraph` put through `Steps.inline`, `Steps.knownCtorCase` and `Steps.prune`
+under `TestPipeline.productionConfig`, as `runToGlobalOpt` does before global
+optimization, and the _optimized graph_ is its `optimizedMonoGraph`.
 
 What a graph must satisfy:
 
   - _closed_: every SpecId a live node's body names with `MonoVarGlobal`, at any
-    depth, is live. The references are collected here with
-    `Compiler.IR.Mono.Traverse.foldExpr`, not with the `collectSpecEdges` the
-    prune walks, so a reference shape that collector misses shows up here as a
-    dangling one;
+    depth, is live. The references are collected here rather than with the
+    `collectSpecEdges` the prune uses, but both walk expressions with the same
+    fold of `Compiler.IR.Mono.Traverse`, so a sub-expression that fold misses is
+    missed here too;
   - _hygienic_: every `MonoVarLocal` is in scope where it occurs, under the rules
     of `MonoGraphIntegrity.localVarScopingChecks`;
   - _pruned_ (pruned graph only): every live spec is reachable from the roots
-    over those same references; with no `main` this is not checked, as the
-    prune then keeps every node;
+    over those same references;
   - _registry agrees_ (pruned graph only): a spec has a `reverseMapping` entry
     exactly when it is live.
 
@@ -48,9 +46,9 @@ What a graph must satisfy:
 optimization may add specs of its own and does not prune again, so on the
 optimized graph only closedness and hygiene are required.
 
-Among what is not checked: the flags init's SpecId itself
-(they are roots, not references); `callEdges`; and that a removed spec was
-really dead, beyond its not being named by a live body.
+Among what is not checked: that the roots themselves are live, since they are
+not references; `callEdges`; the SpecIds in a call's `CallInfo`; and that a
+removed spec was really dead, beyond its not being named by a live body.
 
 -}
 

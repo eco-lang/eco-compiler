@@ -1,10 +1,21 @@
 module MarkdownOptionsTest exposing (main)
 
-{-| `Markdown.Options` (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, M3-M5), natively and on the
-JVM: GitHub tables (aligned and unaligned) only with `tables`, soft breaks as `br` with `breaks`,
-strikethrough only with `githubFlavored`, marked's seven smartypants rules (not inside code), the sanitize
-link test, an HTML block under `sanitize`, and `defaultHighlighting`, which changes nothing. Each CHECK line
-is the text the package's `marked` gives (test/scripts/marked-reference.js --compare), inside the `div`.
+{-| Each field of `Markdown.Options` changes how a text is read or written, except
+`defaultHighlighting`, which has no effect on the output here. Natively and on the JVM the options
+are read by a kernel of eco's own, which could ignore one or confuse two of them.
+
+The cases cover:
+
+  - `githubFlavored`: tables, line breaks and strikethrough, each on and off;
+  - `smartypants`: dashes, single and double quotes and the ellipsis, and that a code span is left
+    alone;
+  - `sanitize`: links to `javascript:` and `vbscript:`, and an HTML block;
+  - `defaultHighlighting`: a fenced block with and without a language.
+
+The CHECK line of a case is the HTML that `marked`, the package's JavaScript parser, gives for the
+same text and options inside a `div`. The script test/scripts/marked-reference.js compares the
+two.
+
 -}
 
 -- SKIP-JS: markdown renders through marked inside a virtual-dom widget on the JS target, and Html.Dom serialises a widget as an empty div
@@ -42,6 +53,9 @@ import Stream
 import System
 
 
+{-| Builds `Markdown.Options` from its fields. The last two arguments are `sanitize` and
+`smartypants`.
+-}
 options : Maybe { tables : Bool, breaks : Bool } -> Maybe String -> Bool -> Bool -> Markdown.Options
 options githubFlavored defaultHighlighting sanitize smartypants =
     { githubFlavored = githubFlavored
@@ -51,6 +65,8 @@ options githubFlavored defaultHighlighting sanitize smartypants =
     }
 
 
+{-| The cases, each a label, the options and the markdown text.
+-}
 cases : List ( String, Markdown.Options, String )
 cases =
     [ ( "tables off", options (Just { tables = False, breaks = False }) Nothing True False, "a|b\n-|-\n1|2" )
@@ -81,8 +97,8 @@ cases =
     ]
 
 
-{-| One line per case: the label, then the serialised node with each newline written as \n, then a bar
-(so the CHECK line pins the whole text).
+{-| Returns the output line of a case: its label and the serialised node, with each newline
+written as `\n`. The bar at the end lets the CHECK line show where the text ends.
 -}
 render : ( String, Markdown.Options, String ) -> String
 render ( label, opts, markdown ) =

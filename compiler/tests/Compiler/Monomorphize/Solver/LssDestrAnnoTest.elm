@@ -6,15 +6,15 @@ constructor's registry entries with ⊤ for that field.
 
 A _lambda set_ is the annotation on the arrow of a monomorphized function type
 naming the function values that can reach it (`Mono.LambdaSetAnno`): `LSet`
-names them exactly, `LPartial` names some of them, `LVar` is not yet
-determined, and `LTop`, written ⊤, means the set was widened. Outside the
+says that none outside its list can, `LPartial` names some of them, `LVar` is
+not yet determined, and `LTop`, written ⊤, means the set is not known. Outside the
 analysis, `LVar` and `LTop` name no members, and only a one-member `LSet` is
 read as a single known callee. A _registry entry_ is one specialization of a
 global together with its type, as the monomorphized graph's
 `registry.reverseMapping` holds it.
 
 When a `case` branch binds a constructor's function-typed field to a variable,
-the solver engine first types the variable from its canonical type alone, which
+the solver engine first types the variable from its canonical type, which
 puts ⊤ on the arrows written in that type. It then recovers sets in two places:
 from the type of the value being destructured, followed down to the field (in
 `Compiler.Monomorphize.Solver.Translate`, the private `specializeDestructor`), and, once
@@ -23,7 +23,9 @@ from the union of all entries of that constructor (in
 `Compiler.Monomorphize.Solver.Monomorphize`, the private `settleCtorRows`). The first
 merge, and the building of that union, use `Mono.enrichAnnotations`; the union
 is written into each entry with `Mono.enrichAnnotationsTopOnly`, which leaves
-an `LVar` position of the entry as it is.
+an `LVar` position of the entry as it is. The first place finds sets that came
+in through the type's arguments, not one on an arrow of the constructor's own
+declaration, such as the fixture's `Int -> x`.
 
 The fixture is a module `Test` declaring `type PS x = Mk Int (Int -> x) | Nope`
 and four annotated definitions:

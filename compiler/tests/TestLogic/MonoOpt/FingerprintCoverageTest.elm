@@ -5,23 +5,23 @@ of every program in the standard catalogue after global optimization, so that
 the fingerprint is rendered for the closure bodies and call stamps real
 programs produce.
 
-ABI cloning compares fingerprints only when one member has two instances with
-different lambda ids in one layout group, a copy the post-monomorphization
-inliner rarely leaves, so without this test most of the renderer would run on
-no input at all. Taking the closures after global optimization means their
-calls carry the stamps ABI cloning gives them (closure kinds, capture ABIs,
-fast evaluators), which the fingerprint renders.
+ABI cloning compares fingerprints only when one member has two instances in one
+layout group, a copy the post-monomorphization inliner rarely leaves, so
+without this test much of the renderer would hardly run on catalogue programs.
+Taking the closures after global optimization means their calls carry the
+stamps ABI cloning gives them (closure kinds, capture ABIs, fast evaluators),
+which the fingerprint renders.
 
-For each program, `TestLogic.TestPipeline.runToGlobalOpt` must succeed, and
-for each closure found anywhere in the optimized graph's nodes, the
-fingerprint of the closure must equal the fingerprint of the same closure with
-its own lambda id moved to another home module, the uid kept. The fingerprint
-leaves out the home module of lambda ids, and keeps the uid only to number
-the ids in order of first appearance, so references to the closure from inside
-its own body (a self-recursive call's stamp) still match. Replacing the uid
-alone would not keep the fingerprint: such a reference would then name an id
-the closure no longer has. The programs are those `SourceIR.Suite.StandardTestSuites.expectSuite`
-supplies.
+For each program, `TestLogic.TestPipeline.runToGlobalOpt` must succeed, and for
+each closure found anywhere in the optimized graph's nodes, the fingerprint of
+the closure must equal the fingerprint of the same closure with its own lambda
+id moved to another home module, the uid kept. The fingerprint leaves out the
+home module of lambda ids, and numbers the ids of the closures it renders in
+order of first appearance, looking them up by uid, so references to the closure
+from inside its own body (a self-recursive call's stamp) still match. Replacing
+the uid alone could change the fingerprint: such a reference would then name an
+id the closure no longer has. The programs are those
+`SourceIR.Suite.StandardTestSuites.expectSuite` supplies.
 
 Among what is not tested: that closures with different code render
 differently, and copies whose ids differ in uid, which would need the
@@ -51,8 +51,9 @@ suite =
 
 
 {-| Passes when `srcModule` goes through global optimization and every
-closure's fingerprint is unchanged by a fresh lambda id; otherwise fails
-naming the first closure whose fingerprints differ.
+closure's fingerprint is unchanged when its lambda id moves to another home
+module. Otherwise fails with the pipeline's message, or with the fingerprint text
+of one closure for which they differ.
 -}
 expectCopyInvariant : Src.Module -> Expectation
 expectCopyInvariant srcModule =
@@ -106,7 +107,8 @@ collect acc expr =
             acc
 
 
-{-| The expressions a node holds.
+{-| Returns the expression a node holds, in a list, or no expression for a node
+kind that has none.
 -}
 nodeExprs : Mono.MonoNode -> List Mono.MonoExpr
 nodeExprs node =
@@ -127,7 +129,7 @@ nodeExprs node =
             []
 
 
-{-| The same lambda id in another home module.
+{-| Returns the lambda id with the same uid in a made-up home module.
 -}
 freshId : Mono.LambdaId -> Mono.LambdaId
 freshId (Mono.AnonymousLambda _ uid) =

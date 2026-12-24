@@ -12,15 +12,16 @@ accepts a container of type `!eco.value`, a boxed heap value. Three of them also
 accept a _promoted aggregate_, a tuple or custom value held as an SSA struct
 value rather than on the heap, but only the matching kind: a type named
 `eco.tuple2<...>` for `eco.project.tuple2`, `eco.tuple3<...>` for
-`eco.project.tuple3`, and `eco.custom<...>` for `eco.project.custom`. Record and
-list projections have no promoted form.
+`eco.project.tuple3`, and `eco.custom<...>` for `eco.project.custom`. The
+compiler generates no promoted record or list cell, so for those projections this
+check accepts only `!eco.value`.
 
 `expectProjectionContainerType` compiles a source module with
 `TestLogic.TestPipeline.runToMlir` and examines the `mlirModule` it returns, one
 top-level `func.func` at a time. For each function it collects the type of
 every SSA value defined inside it, from op results and block arguments at any
 depth. Each projection op in the function is then a violation if it does not
-have exactly one operand, or if its container's type is not one the op accepts.
+have exactly one operand, or if its container's type is not one of these.
 The container's type is looked up by name in that map, not read from the op's
 `_operand_types` attribute.
 
@@ -29,6 +30,9 @@ Among what is not checked:
   - a projection whose container is not defined inside the same function, which
     is skipped;
   - projection ops outside a top-level `func.func`;
+  - `eco.project.closure`, which reads a captured value out of a closure;
+  - a container whose name is defined at several types in one function, as sibling
+    regions may do: the projection is checked against the last of them only;
   - the projection's result type, and whether its field index fits the
     container.
 
@@ -56,7 +60,7 @@ import TestLogic.TestPipeline exposing (runToMlir)
 {-| Returns an expectation that compiles `srcModule` to MLIR and passes when no
 projection op in it has the wrong number of operands or a container of a type
 it does not accept. When `runToMlir` returns an error it fails with that error
-prefixed by `Compilation failed:`, and otherwise with the first violation found.
+prefixed by `Compilation failed:`, and otherwise with every violation found.
 -}
 expectProjectionContainerType : Src.Module -> Expectation
 expectProjectionContainerType srcModule =

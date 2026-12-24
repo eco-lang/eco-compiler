@@ -1,13 +1,15 @@
 module Compiler.GenerateMlir.StableNamesLocalityTest exposing (suite)
 
-{-| Tests that the names code generation mints are local (NAME\_001): adding an
-unrelated function to a module leaves the names minted for the other functions
-unchanged.
+{-| If adding a function to a module renamed the code of the others, output that did not otherwise
+change could not be recognised and reused, although the program would still run correctly. These
+tests compile two variants of a module to MLIR and compare the names in them. The naming rules are
+those of `Compiler.IR.Mono.StableNames`; a _spec_ is one global at one type, and a spec symbol ends
+in the hash of the spec's global and type.
 
-So far this covers the specializations (`<Mod>_<name>_$_<H>`), the closures
-(`<owner>_lambda_<k>`), the local tail-recursive functions (`_tail_`) and the
-type keys written in function bodies (`2^32 + H(layout key)`, CGEN\_099). Two
-variants of one module are compiled to MLIR with `Pipeline.runToMlirWith`:
+There are three pairs of variants. In each, the second variant defines one more function, before the
+others, and its `testValue` calls that function too.
+
+The first pair has local tail-recursive functions:
 
     f : Int -> Int
     f n =
@@ -21,16 +23,11 @@ variants of one module are compiled to MLIR with `Pipeline.runToMlirWith`:
     testValue y =
         f y
 
-and the same with `g`, which has a local tail-recursive function `loop` of its
-own, defined before `f`, and `testValue y = f y + g y`. `f` is used first, so
-`go` is minted before `loop` even when both are inlined into `testValue`.
+The second variant adds `g`, which has a local tail-recursive function `loop`, and has
+`testValue y = f y + g y`. `f` is called first there on purpose: if both calls are inlined into
+`testValue`, `go` is to be numbered before `loop`.
 
-A spec symbol ends in the hash of the spec's key, its global and its type, so
-it does not change when another function is added, even though the new function
-shifts every SpecId after it; and `testValue`'s symbol does not change although
-its body does.
-
-Closures are checked on a second pair of variants:
+The second pair has closures:
 
     fs : Int -> List (Int -> Int)
     fs k =
@@ -40,63 +37,54 @@ Closures are checked on a second pair of variants:
     testValue y =
         List.length (fs y)
 
-and the same with `hs m = [ \z -> z - m ]` defined before `fs`, and
-`testValue y = List.length (fs y) + List.length (hs y)`. A closure is named
-after the specialization whose final body holds it and its ordinal there, so
-`hs`'s closure, minted first in the second variant, renames none of `fs`'s.
+The second variant adds `hs m = [ \z -> z - m ]`, and has
+`testValue y = List.length (fs y) + List.length (hs y)`. `hs` is defined before `fs`, so that a
+counter running over the whole module would shift the numbers of `fs`'s closures.
 
-Type keys are checked on a third pair of variants:
+The third pair has types that a kernel call needs a type id for:
 
     dp : Int -> String
     dp n =
-        Debug.toString ( n, "a" )
+        Elm.Kernel.Debug.toString ( n, "a" )
 
     testValue : Int -> String
     testValue y =
         dp y
 
-and the same with `dq m = Debug.toString [ m ]`, whose `List Int` the first
-variant never registers, defined before `dp`, and `testValue y = dq y ++ dp y`.
-With dense first-use ids the new type would shift the id of `( Int, String )`;
-a type key depends only on its own type.
+The second variant adds `dq m = Elm.Kernel.Debug.toString [ m ]`, at the type `List Int`, and has
+`testValue y = dq y ++ dp y`. The new type is put first, so that ids given out in the order of first
+use would shift.
 
-What the tests establish:
+What the tests establish, under `Config.default` where no setting is named:
 
-  - "adding an unrelated function before f leaves f's tail symbols unchanged":
-    with `names.stable` on, the `_tail_` symbols other than `loop`'s are the
-    same in both variants, and there is at least one.
-  - "adding an unrelated function leaves the other spec symbols unchanged":
-    with `names.stable` on, every spec symbol of the first variant is a spec
-    symbol of the second, the first has one of `TestMod` (inlining may remove
-    `f`'s), and every spec symbol only the second has is `g`'s
-    (`TestMod_g_$_<H>`) or one of a global the first has no spec of (one only
-    `g` reaches, such as `Basics_mul`): no spec of the first changed its
-    symbol.
-  - "adding an unrelated function leaves the other lambda symbols unchanged":
-    with `names.stable` on, the first lambda variant has a `TestMod` closure,
-    every one has the form `<owner>_lambda_<digits>` with `<owner>` a
-    `TestMod` spec symbol (`TestMod_<name>_$_<digits>`), and each is a lambda
-    symbol of the second variant too.
-  - "adding an unrelated type leaves the other type keys unchanged": with
-    `names.stable` on and `names.typeDescs` off, the first type variant has an `arith.constant` marked
-    `eco.type_key`, every marked value is at least 2^32, and every one of the
-    first variant is one of the second, which has at least one more.
-  - "names.typeDescs: adding an unrelated type changes no function and no other
-    descriptor": with `names.typeDescs` on (CGEN\_109), every top-level op
-    of the first type variant other than `testValue`'s spec (the function the
-    edit changes) is in the second variant with the same text: every function
-    and every type descriptor; the first has at least one `eco.type_desc` and
-    one `eco.type_id`, the second has more descriptors, every op it adds is a
-    descriptor, a function (`dq`'s spec) or a declaration, and neither has an
-    `eco.type_table`, `type_keys` or `eco.type_key`. Under `names.stable`
-    alone (`names.typeDescs` off) the same edit changes the `eco.type_table`
-    op (the ranks shift).
-  - "names.stable off writes no type keys": with the switch off, the output
-    has neither `eco.type_key` nor `type_keys`.
-  - "names.stable off keeps the legacy tail symbol": with the switch off, each
-    `_tail_` symbol of `go` is `_tail_<name>_<digits>`, optionally with `$cap`.
-  - "names.stable off keeps the legacy lambda symbol": with the switch off,
-    each `TestMod` closure is `TestMod_lambda_<digits>`.
+  - "adding an unrelated function before f leaves f's tail symbols unchanged": the `_tail_` symbols
+    other than `loop`'s are the same in both variants, and there is at least one.
+  - "adding an unrelated function leaves the other spec symbols unchanged": every spec symbol of
+    the first variant is one of the second, at least one is of `TestMod` (not `f`'s in particular,
+    which inlining may remove), and a spec symbol that only the second has is `g`'s or that of a
+    global the first has no spec of, such as one that only `g` reaches.
+  - "adding an unrelated function leaves the other lambda symbols unchanged": the first variant
+    has a `TestMod` closure, the `TestMod` closures of both variants are named
+    `TestMod_<name>_$_<digits>_lambda_<digits>`, and those of the first are all in the second.
+  - "adding an unrelated type leaves the other type keys unchanged": with `names.typeDescs` off, the
+    first variant has an `arith.constant` marked `eco.type_key`, the marked values of both variants
+    are at least 2^32, those of the first are all in the second, and the second has at least one
+    more.
+  - "names.typeDescs: adding an unrelated type changes no function and no other descriptor": the
+    top-level ops of the first variant other than `testValue`'s spec are in the second with the
+    same text. The first has an `eco.type_desc` and an `eco.type_id`, and the second has more
+    descriptors. An op that only the second has is a descriptor, a spec of `testValue` or `dq`, or
+    private. Neither variant contains `eco.type_table`, `type_keys` or `eco.type_key`.
+  - "names.stable alone: adding an unrelated type changes the type table": with `names.typeDescs`
+    off, the first variant has one `eco.type_table`, and the second's differs from it.
+  - "names.stable off writes no type keys": with the switch off, the second variant of the third
+    pair contains `eco.type_table` and neither `eco.type_key` nor `type_keys`.
+  - "names.stable off keeps the legacy lambda symbol": with the switch off, each `TestMod` closure
+    is `TestMod_lambda_<digits>`.
+  - "names.stable off keeps the legacy tail symbol": with the switch off, each `_tail_` symbol of
+    `go` ends in `_<digits>`, or in that and `$cap`, and has no other `$`.
+
+Among what is not tested: the names of `VirtualDom.lazy` thunks and of hoisted constants.
 
 -}
 
@@ -128,6 +116,8 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The tests listed in the module docstring.
+-}
 suite : Test
 suite =
     describe "Compiler.GenerateMlir stable names: locality"
@@ -367,6 +357,9 @@ suite =
         ]
 
 
+{-| `Config.default` with `names.stable` and `names.typeDescs` off, so that names are numbered
+over the whole run.
+-}
 namesOff : Config.EcoConfig
 namesOff =
     let
@@ -399,9 +392,9 @@ typeDescsOn =
     { d | names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = Config.CacheOff, specState = Config.CacheOff } }
 
 
-{-| The text of each top-level op of the module text `mlir`: each starts on a
-line indented by exactly two spaces and runs to the next such line (or the
-module's closing brace).
+{-| Returns the text of each top-level op of the module text `mlir`. An op starts on a line indented
+by exactly two spaces, other than a closing `}` or a block label, and runs to the next such line or
+the module's closing brace.
 -}
 topLevelOps : String -> List String
 topLevelOps mlir =
@@ -438,8 +431,8 @@ topLevelOps mlir =
         |> List.reverse
 
 
-{-| Whether `sym` has the legacy form `_tail_<name>_<digits>`, optionally
-followed by `$cap`: no `$` other than that suffix, and digits after the last `_`.
+{-| Returns whether `sym`, which the caller knows to start with `_tail_go`, ends in `_` and digits
+as the legacy name does. A final `$cap` is ignored, and any other `$` gives `False`.
 -}
 isLegacyGoTail : String -> Bool
 isLegacyGoTail sym =
@@ -486,8 +479,8 @@ specSymbols mlir =
         |> Set.fromList
 
 
-{-| The `TestMod` closures defined in `mlir`: the `sym_name`s starting with
-`TestMod_` that hold `_lambda_`, without a `$cap` suffix.
+{-| Returns the symbols of the `TestMod` closures defined in `mlir`: the `sym_name`s that start with
+`TestMod_` and hold `_lambda_`, with a final `$cap` dropped.
 -}
 lambdaSymbols : String -> Set.Set String
 lambdaSymbols mlir =
@@ -527,6 +520,9 @@ isStableLambda sym =
             False
 
 
+{-| Returns the letters, digits, `_` and `$` that `s` starts with, looking at no more than 400
+characters.
+-}
 takeIdent : String -> String
 takeIdent s =
     let
@@ -545,11 +541,15 @@ takeIdent s =
     String.fromList (List.reverse (go (String.toList (String.left 400 s)) []))
 
 
+{-| The type `Int`.
+-}
 int : Src.Type
 int =
     tType "Int" []
 
 
+{-| `f`, whose local tail-recursive function `go` adds `n` to a sum `n` times.
+-}
 f : TypedDef
 f =
     { name = "f"
@@ -572,6 +572,8 @@ f =
     }
 
 
+{-| `g`, whose local tail-recursive function `loop` multiplies a product by `m`, `m` times.
+-}
 g : TypedDef
 g =
     { name = "g"
@@ -594,6 +596,8 @@ g =
     }
 
 
+{-| The first variant of the first pair: `f`, and `testValue y = f y`.
+-}
 programA : Src.Module
 programA =
     makeModuleWithTypedDefs "TestMod"
@@ -602,6 +606,8 @@ programA =
         ]
 
 
+{-| The second variant of the first pair: `g`, `f`, and `testValue y = f y + g y`.
+-}
 programB : Src.Module
 programB =
     makeModuleWithTypedDefs "TestMod"
@@ -615,6 +621,8 @@ programB =
         ]
 
 
+{-| The type `Int -> Int`.
+-}
 intToInt : Src.Type
 intToInt =
     tLambda int int
@@ -646,11 +654,15 @@ hs =
     }
 
 
+{-| Builds `List.length (name y)`.
+-}
 lengthOf : String -> Src.Expr
 lengthOf name =
     callExpr (qualVarExpr "List" "length") [ callExpr (varExpr name) [ varExpr "y" ] ]
 
 
+{-| The first variant of the second pair: `fs`, and `testValue y = List.length (fs y)`.
+-}
 lambdasA : Src.Module
 lambdasA =
     makeModuleWithTypedDefs "TestMod"
@@ -659,6 +671,9 @@ lambdasA =
         ]
 
 
+{-| The second variant of the second pair: `hs`, `fs`, and a `testValue` that adds the lengths of
+both lists.
+-}
 lambdasB : Src.Module
 lambdasB =
     makeModuleWithTypedDefs "TestMod"
@@ -695,6 +710,8 @@ typeKeyConstants mlir =
         |> Set.fromList
 
 
+{-| Returns the digits that `chars` starts with.
+-}
 takeWhileDigit : List Char -> List Char
 takeWhileDigit chars =
     case chars of
@@ -709,12 +726,14 @@ takeWhileDigit chars =
             []
 
 
+{-| The type `String`.
+-}
 str : Src.Type
 str =
     tType "String" []
 
 
-{-| `dp n = Debug.toString ( n, "a" )`.
+{-| `dp n = Elm.Kernel.Debug.toString ( n, "a" )`.
 -}
 dp : TypedDef
 dp =
@@ -725,7 +744,7 @@ dp =
     }
 
 
-{-| `dq m = Debug.toString [ m ]`.
+{-| `dq m = Elm.Kernel.Debug.toString [ m ]`.
 -}
 dq : TypedDef
 dq =
@@ -736,6 +755,8 @@ dq =
     }
 
 
+{-| The first variant of the third pair: `dp`, and `testValue y = dp y`.
+-}
 typesA : Src.Module
 typesA =
     makeModuleWithTypedDefs "TestMod"
@@ -744,6 +765,8 @@ typesA =
         ]
 
 
+{-| The second variant of the third pair: `dq`, `dp`, and `testValue y = dq y ++ dp y`.
+-}
 typesB : Src.Module
 typesB =
     makeModuleWithTypedDefs "TestMod"

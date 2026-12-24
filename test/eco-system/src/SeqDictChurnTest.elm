@@ -1,10 +1,23 @@
 module SeqDictChurnTest exposing (main)
 
-{-| SeqDicts with tens of thousands of entries, built while the program allocates (so collections run
-during the builds), and heavy removal churn, which compacts the insertion-order Array
-(`rebuildOnOverflow`): every lookup stays right, insertion order survives compaction, a compacted
-SeqDict holds the entries of one built fresh (its `==` is in SeqDictEqualityTest), and new keys still
-go to the end.
+{-| SeqDicts with tens of thousands of entries, and long runs of removals. A fault in a deep trie,
+or in the gaps that removals leave in the insertion-order array, might not show in a small
+dictionary. The sizes are meant to make garbage collections run during the builds.
+
+  - `built`, `stringKeys`: 50,000 Int keys and 20,000 String keys are all found, with their values.
+  - `afterRemovingOdds`, `orderAfterCompaction`, `firstAndLast`, `sameAsFresh`: with the 25,000 odd
+    keys removed, the even ones are found, the odd ones are not, the order is kept, and `toList`
+    gives what it gives for a SeqDict built without the odd keys (`==` on the SeqDicts themselves is
+    in SeqDictEqualityTest).
+  - `appendAfterCompaction`: a removed key that is inserted again goes to the end.
+  - `churnToEmpty`: 30,000 rounds of inserting a key and removing the one before it, then removing
+    the last, leave an empty SeqDict that still takes a new key.
+  - `setChurn`: a SeqSet from which old values are removed as new ones go in keeps the last 1,000,
+    in order.
+
+A SeqDict compacts its array when, before a removal, fewer than half of the places are live. Only
+`churnToEmpty` gets there: the removal of the odd keys and `setChurn` stop at about half, whatever
+the labels say. SeqDictCompactionTest is the test of compaction.
 
 -}
 
@@ -25,16 +38,22 @@ import System
 import Task
 
 
+{-| The number of entries in `ints`.
+-}
 n : Int
 n =
     50000
 
 
+{-| The keys 1 to `n` in order, each mapped to its double.
+-}
 ints : SeqDict Int Int
 ints =
     List.foldl (\i acc -> SeqDict.insert i (i * 2) acc) SeqDict.empty (List.range 1 n)
 
 
+{-| Returns the last three elements of a list, or the whole list when it is shorter.
+-}
 lastThree : List a -> List a
 lastThree xs =
     List.drop (List.length xs - 3) xs
@@ -45,6 +64,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Logs one line for each group of checks.
+-}
 report : () -> ()
 report () =
     let
@@ -59,7 +80,7 @@ report () =
             Debug.log "stringKeys"
                 ( SeqDict.size strs, List.all (\i -> SeqDict.get ("key-" ++ String.fromInt i) strs == Just i) (List.range 1 20000) )
 
-        -- Removing half the entries one at a time leaves holes until remove compacts the Array.
+        -- Leaves 25,000 gaps in the array: exactly half of it stays live, so it is never compacted.
         evens =
             List.foldl
                 (\i acc ->
@@ -97,7 +118,7 @@ report () =
         _ =
             Debug.log "appendAfterCompaction" (lastThree (SeqDict.keys (SeqDict.insert 1 2 evens)))
 
-        -- Insert and remove so many keys that the Array is rebuilt many times over.
+        -- At most two keys are live at a time, so the array is compacted many times over.
         churned =
             List.foldl (\i acc -> acc |> SeqDict.insert i i |> SeqDict.remove (i - 1)) SeqDict.empty (List.range 1 30000)
                 |> SeqDict.remove 30000

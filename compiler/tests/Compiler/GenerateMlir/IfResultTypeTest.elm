@@ -1,22 +1,21 @@
 module Compiler.GenerateMlir.IfResultTypeTest exposing (suite)
 
-{-| Tests that an `if` whose Elm type is Int, Float or Char declares that
-primitive as its `eco.case` result type, as a `case` does, so that a then
-branch of `!eco.value` is unboxed rather than the else branch boxed
-(plans/primitive-boxing-elimination.md step 2b, `Expr.generateIf`).
+{-| Tests that an `if` of type Int, Float or Char with a crash in its then branch
+boxes no value of that type. A needless box does not change what a program computes,
+only what it allocates.
 
-Each program is `f x = if x > k then Elm.Kernel.Debug.todo "x" else x` at Int,
-Float or Char, compiled to MLIR under the solver engine and the substitution
-engine, and the tests check that the MLIR boxes no `i64`, `f64` or `i32` at all
-(`testValue` only applies `f`).
+Each program has `f x = if x > k then Elm.Kernel.Debug.todo "x" else x` at Int, Float or
+Char, and a `testValue` that applies it. It is compiled to MLIR under the solver engine
+and under the substitution engine, and the tests check that the MLIR text has no
+`eco.box` of an `i64`, `f64` or `i32` respectively.
 
-These tests pin the outcome; they do not isolate step 2b. They pass with 2b's
-rule disabled too (checked 2026-12-08), because a direct `Debug.todo` call is
-already declared with the concrete result (`(!eco.value) -> i64`), so its then
-branch is never `!eco.value`. No kernel reachable in the test environment keeps
-a boxed type-variable result at an Int call without a variant; 2b is a safety
-net for such kernels (and for `Eco.Crash.crash` before step 2's variants), and
-the self-build census is its measure.
+`Compiler.GenerateMlir.Expr.generateIf` gives such an `if` the primitive type as its
+result type, so that a then branch of type `!eco.value` would be unboxed, and not the
+else branch boxed. These programs do not exercise that rule by itself: `Debug.todo` at a
+primitive type is called through a variant that returns the primitive, so neither
+branch is an `!eco.value`. They would pass without it. The rule is meant as a safety net
+for a kernel that has no such variant and returns a boxed value at a primitive type; the
+author found no such kernel that a program in this test environment can call.
 
 -}
 
@@ -43,6 +42,8 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The tests, one for each of the three types under each engine.
+-}
 suite : Test
 suite =
     describe "Compiler.GenerateMlir.Expr.generateIf result type (step 2b)"
@@ -77,8 +78,9 @@ expectNoPrimitiveBox ty result =
                 |> Expect.equal []
 
 
-{-| `f : T -> T`, `f x = if x > k then Elm.Kernel.Debug.todo "x" else x`, and
-`testValue : T -> T` applying it.
+{-| Returns the module that defines, for the type `T` named `typeName`, `f : T -> T`,
+`f x = if x > k then Elm.Kernel.Debug.todo "x" else x`, and
+`testValue : T -> T`, which applies `f` to its argument.
 -}
 programAt : String -> Src.Expr -> Src.Module
 programAt typeName k =

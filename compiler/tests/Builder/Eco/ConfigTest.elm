@@ -1,15 +1,14 @@
 module Builder.Eco.ConfigTest exposing (suite)
 
 {-| Checks the settings that the environment and the `eco make` command line set
-(`Builder.Eco.Config.subset` and `diagnostics`, plans/native-options-tidy-up.md
-step 4). Without these tests a variable could be renamed without its flag, a
-diagnostic could leave its `ECO_REPORT_` / `ECO_VALIDATE_` grouping, a retired
-variable could still be read, or a value could be accepted out of range, with
-nothing else failing. Reading the environment itself is IO and is not tested
-here.
+(`Builder.Eco.Config.subset` and `diagnostics`). Without these tests a setting
+could lose its flag, a diagnostic could leave its `ECO_REPORT_` /
+`ECO_VALIDATE_` grouping, a retired variable could still be read, or a value
+could be accepted out of range.
 
-There is no fixture: each test runs a setting's `parse` on a literal value and
-applies the change to `Config.default`.
+There is no fixture: the tests of names read the lists of settings, and the
+tests of values run a setting's `parse` on a literal value and apply the change
+to `Config.default`.
 
 What the tests establish:
 
@@ -17,13 +16,16 @@ What the tests establish:
     and every diagnostic's variable starts `ECO_REPORT_` or `ECO_VALIDATE_`.
   - No variable is read twice, and no variable of `retired` is read; each
     retired variable that names a replacement variable names one that is read.
-  - `ECO_OPT_LEVEL` takes 0 to 3 and refuses 4, -1 and `two`;
-    `ECO_SPLIT_CODEGEN` refuses a negative count; `ECO_PARALLEL_OPT` takes
-    `dev` in any case.
-  - A switch takes `1`, `TRUE`, `yes` and `on`, and `0`, `false`, `no` and
-    `off`, and refuses anything else.
+  - `ECO_OPT_LEVEL` takes 0 and 3 and refuses 4, -1 and `two`;
+    `ECO_SPLIT_CODEGEN` refuses -1; `ECO_PARALLEL_OPT` takes `Dev`, `none` and
+    `cgu`, and refuses `o1`.
+  - The switch `ECO_REPORT_GC` takes `1`, `TRUE`, `yes` and `on`, and `0`,
+    `false`, `no` and `off`, and refuses `maybe`.
   - `ECO_REPORT_BORROW` and `ECO_VALIDATE_BORROW` also switch borrow inference
     on; `ECO_REPORT_CTOR` takes a path and `0` unsets it.
+
+Among what is not tested: reading the environment itself, the warnings for
+refused values, and parsing the command line.
 
 -}
 
@@ -108,15 +110,16 @@ suite =
         ]
 
 
-{-| Every variable `subset` and `diagnostics` read.
+{-| The variables that the settings of `subset` and `diagnostics` read.
 -}
 readVars : List String
 readVars =
     List.map .env (EcoConfig.subset ++ EcoConfig.diagnostics)
 
 
-{-| The variable a retired variable's replacement text names, when it is
-`use ECO_...` (the rest names a key of `eco-config.json`).
+{-| Returns the variable a retired variable's advice names first, when the advice
+starts `use ECO_...`, without any `=value` after it. Other advice names a key of
+`eco-config.json` and gives `Nothing`.
 -}
 replacementVar : String -> Maybe String
 replacementVar instead =
@@ -132,7 +135,7 @@ replacementVar instead =
             Nothing
 
 
-{-| `Config.default` changed as the setting read from `var` changes it for the
+{-| Returns `Config.default` changed as the setting read from `var` changes it for the
 value `raw`, or `Nothing` when no setting reads `var` or the value is refused.
 -}
 applyEnv : String -> String -> Maybe Config.EcoConfig

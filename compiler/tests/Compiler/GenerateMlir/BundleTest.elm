@@ -1,18 +1,24 @@
 module Compiler.GenerateMlir.BundleTest exposing (suite)
 
-{-| Tests the bundle writer `Compiler.GenerateMlir.Bundle` and the 128-bit hash
-kernel it uses (plans/incremental-front-end-04-mlir-fragment-cache.md, steps C2
-and C3).
+{-| Tests the bundle writer `Compiler.GenerateMlir.Bundle` and the 128-bit hash it
+uses, `Eco.Hash.bytes128`. The back end reads a bundle with a parser of its own, so a
+mistake in the layout would otherwise show only when a program is lowered.
 
-What the tests establish:
+The fixtures are fragments of a few bytes that are not MLIR. The tests read a bundle
+back with a decoder written here from the format in the docstring of
+`Compiler.GenerateMlir.Bundle`.
 
-  - "bytes128": `Eco.Hash.bytes128` is MurmurHash3\_x86\_128 with seed 0, lanes
-    h1..h4 as 8 hex digits each: all zeros for no bytes, the reference value
-    for "a", and the reference value for a 33-byte input (two blocks and a tail).
-  - "encode: header and index": `"ECOB"`, the format version and the unit count;
-    each index entry's kind, bucket, name, offset, length and hash; the
-    fragments 8-aligned, in order, with their bytes at their offsets.
-  - "encode: no fragments": the header alone, padded to 8.
+  - "bytes128": the hash has the MurmurHash3 (`x86_128`, seed 0) value, in hexadecimal
+    digits, for no bytes, for "a", and for a 33-byte string, which is two
+    16-byte blocks and a tail.
+  - "encode: header and index": a bundle of two fragments starts with `"ECOB"`, the
+    format version and the count 2. Its index entries have, in order, the kind, name,
+    bucket, length and hash of the fragments given. Each offset is a multiple of 8, and
+    the fragment's bytes are at that offset.
+  - "encode: no fragments": the header has the count 0.
+
+Among what is not tested: `encodeFragment`, the total size of a bundle, the bytes
+used as padding, and the back end's reader.
 
 -}
 
@@ -25,6 +31,8 @@ import Expect
 import Test exposing (Test, describe, test)
 
 
+{-| The tests of the hash and of `Bundle.encode`.
+-}
 suite : Test
 suite =
     describe "Compiler.GenerateMlir.Bundle"
@@ -76,6 +84,9 @@ suite =
         ]
 
 
+{-| Returns the fragment of a unit, given as its kind, name and bucket, that holds
+the given byte values, with their hash.
+-}
 fragment : ( Int, String, Int ) -> List Int -> Bundle.Fragment
 fragment unit bytes =
     let
@@ -85,10 +96,16 @@ fragment unit bytes =
     { unit = unit, bytes = b, hash = Eco.Hash.bytes128 b }
 
 
+{-| One index entry of a bundle, as `decodeEntry` reads it. `offset` counts bytes from
+the start of the bundle, and `hash` is 32 lowercase hexadecimal digits.
+-}
 type alias Entry =
     { kind : Int, bucket : Int, name : String, offset : Int, length : Int, hash : String }
 
 
+{-| A decoder for the start of a bundle: its magic string, format version and fragment
+count, and then that many index entries. It does not read the fragments.
+-}
 decodeBundle : BD.Decoder ( ( String, Int, Int ), List Entry )
 decodeBundle =
     BD.map3 (\m v n -> ( m, v, n ))
@@ -108,6 +125,8 @@ decodeBundle =
             )
 
 
+{-| A decoder for one index entry.
+-}
 decodeEntry : BD.Decoder Entry
 decodeEntry =
     BD.map3 (\kind bucket nameLen -> ( kind, bucket, nameLen ))
@@ -124,11 +143,17 @@ decodeEntry =
             )
 
 
+{-| A decoder for eight bytes, the low byte first, as a number that is not negative. It
+is exact for values up to 2^53 when the tests run as JavaScript.
+-}
 u64 : BD.Decoder Int
 u64 =
     BD.map2 (\lo hi -> lo + hi * 4294967296) (BD.unsignedInt32 Bytes.LE) (BD.unsignedInt32 Bytes.LE)
 
 
+{-| Produces the step of a `BD.loop` that reads as many bytes as the count it starts
+with, and gives their hexadecimal digits in the order read.
+-}
 hexByte : ( Int, List String ) -> BD.Decoder (BD.Step ( Int, List String ) String)
 hexByte ( k, acc ) =
     if k == 0 then
@@ -138,16 +163,23 @@ hexByte ( k, acc ) =
         BD.map (\b -> BD.Loop ( k - 1, hex2 b :: acc )) BD.unsignedInt8
 
 
+{-| Returns a byte as two lowercase hexadecimal digits.
+-}
 hex2 : Int -> String
 hex2 b =
     String.fromList [ hexDigit (b // 16), hexDigit (modBy 16 b) ]
 
 
+{-| Returns the lowercase hexadecimal digit for a number from 0 to 15.
+-}
 hexDigit : Int -> Char
 hexDigit d =
     String.toList "0123456789abcdef" |> List.drop d |> List.head |> Maybe.withDefault '?'
 
 
+{-| Returns the values of the `length` bytes at `offset`, or `Nothing` when `bytes` ends
+before them.
+-}
 slice : Int -> Int -> Bytes -> Maybe (List Int)
 slice offset length bytes =
     BD.decode

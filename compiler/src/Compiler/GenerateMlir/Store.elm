@@ -7,15 +7,19 @@ module Compiler.GenerateMlir.Store exposing
     , encodePack, decodePack
     )
 
-{-| The MLIR fragment cache on disk
-(plans/incremental-front-end-04-mlir-fragment-cache.md, "What is written to the
-cache", step C4): an _action cache_, small entries found by the hash of the inputs they
-were made from, and a _content store_, fragments found by the hash of their
-own bytes.
+{-| A later build can use the MLIR of an earlier one again if it is kept on disk
+and a damaged file is not taken for a good one. This module is the store that
+does so. A _fragment_ is a piece of generated MLIR, and the store has two parts: an
+_action cache_, entries found by a key that says what they were made for, and a
+_content store_, fragments found by the hash of their own bytes.
 
-    <dir>/                                     eco-stuff/<ver>[/<builddir>]/mlir-cache
-      FORMAT                                   `layoutVersion`, for people; never read
-      <stamp>/                                 one directory per compiler build and configuration
+What is stored under one _stamp_ is not used under another. The stamp is a string
+made from the compiler build and its settings
+(`Compiler.GenerateMlir.Slices.stamp`), and each stamp has a directory of its own.
+
+    <root>/                                    the directory given to `open`
+      FORMAT                                   `layoutVersion`, for people; not read back
+      <stamp>/                                 the store of one stamp
         key/<xx>/<key>.ecuk                    an entry, `<xx>` the first two digits of `<key>`
         frag/<xx>/<hash>.mlirbc                a fragment, its bytes and nothing else
 
@@ -34,16 +38,15 @@ so a file that was cut short, changed, or moved to another entry's name is not
 taken for the entry. A fragment is named by the hash of its bytes, which is
 computed again when it is read.
 
-**Nothing here can fail a build.** An entry or fragment that is not there is
-`Missing`. One that fails its check is `Damaged`: it is removed, and the reader
-treats it as missing. A write that fails is reported as `False` and the build
-goes on without the entry.
+**An IO failure is a result, not a crash.** An entry or fragment that is not
+there or cannot be read is `Missing`. One that fails its check is `Damaged`, and
+is removed if possible. A write that fails gives `False`.
 
-**Two builds may use one store at a time.** A file is written under a
-temporary name that no other process uses and renamed into place, so a reader
-sees a whole file or none, and two builds that write one name write the same
-thing under it. Files are not flushed to the disk (a cold build of the compiler
-writes about 1,100): what a power failure leaves of them fails its check.
+**Two builds may use one store at a time.** A file is written under a temporary
+name that was free and then moved into place, so a reader sees a whole file or
+none. When two builds write one name, the file moved last stays. Files are not
+flushed to the disk, so a power failure can damage one; the check finds that when
+the file is read.
 
 @docs Store, open, pathOf
 @docs Found, Kind
@@ -68,7 +71,8 @@ import Task exposing (Task)
 import Utils.Main as Utils
 
 
-{-| A store opened for one stamp: `dir` is the stamp's directory.
+{-| A store opened for one stamp. `dir` is the stamp's own directory, not the
+root given to `open`.
 -}
 type alias Store =
     { dir : FilePath
@@ -76,7 +80,15 @@ type alias Store =
     }
 
 
-{-| The result of looking a file up. `Damaged` files have been removed.
+{-| The result of looking a file up.
+
+`Found` carries what was read, once it has passed its check.
+
+`Missing` means that there is no such file, or that it cannot be read.
+
+`Damaged` means that the file was read and failed its check. It has been removed
+if that was possible.
+
 -}
 type Found a
     = Found a
@@ -84,11 +96,16 @@ type Found a
     | Damaged
 
 
-{-| What an entry holds. New kinds are added here with a number of their own.
+{-| What an entry holds. The kind is written in the entry, and one read as
+another kind fails its check.
 
-`UnitEntry` is a unit's key record (`Compiler.GenerateMlir.UnitRecord`), found
-by its unit key. `StateEntry` is the state file of an entry point
-(`Compiler.Monomorphize.Solver.SpecState`), found by the hash of its name.
+`UnitEntry` is the record of an output unit
+(`Compiler.GenerateMlir.UnitRecord`), found by a hash of what the unit is
+generated from.
+
+`StateEntry` is the state that monomorphization keeps between builds for an entry
+point (`Compiler.Monomorphize.Solver.SpecState`), found by a hash of the name of
+the entry module. So a later build can write another state under the same key.
 
 -}
 type Kind
@@ -96,6 +113,10 @@ type Kind
     | StateEntry
 
 
+{-| Returns the number that stands for `kind` in an entry's header. Each kind
+needs a number of its own, and changing one makes the stored entries of that kind
+fail their check.
+-}
 kindTag : Kind -> Int
 kindTag kind =
     case kind of
@@ -106,20 +127,23 @@ kindTag kind =
             2
 
 
-{-| The version of the directory layout and of the entry header.
+{-| The version of the directory layout and of the entry header. An entry whose
+header has another version fails its check.
 -}
 layoutVersion : Int
 layoutVersion =
     1
 
 
+{-| The four characters an entry's file starts with, which mark it as one.
+-}
 magic : String
 magic =
     "ECUK"
 
 
-{-| Opens the store in the directory `root` for `stamp`, creating it, or gives
-`Nothing` when it cannot be created or the stamp is empty.
+{-| Opens the store in the directory `root` for `stamp`, creating it if needed, or
+gives `Nothing` when it cannot be created or the stamp is empty.
 -}
 open : FilePath -> String -> Task Never (Maybe Store)
 open root stamp =
@@ -143,7 +167,8 @@ open root stamp =
                 )
 
 
-{-| Writes `FORMAT` if there is no such file.
+{-| Writes `FORMAT` in the directory `root` if there is no such file, and returns
+whether it is there.
 -}
 writeFormat : FilePath -> Task Never Bool
 writeFormat root =
@@ -163,18 +188,24 @@ writeFormat root =
             )
 
 
-{-| The path of an entry (`key`, `.ecuk`) or a fragment (`frag`, `.mlirbc`).
+{-| Returns the path of the file `name`, a key or a hash, in the folder `folder`
+of the store. The `folder` is `"key"` for an entry and `"frag"` for a fragment, and
+the `extension`, with its dot, `".ecuk"` or `".mlirbc"`.
 -}
 pathOf : Store -> String -> String -> String -> FilePath
 pathOf store folder name extension =
     String.concat [ store.dir, "/", folder, "/", String.left 2 name, "/", name, extension ]
 
 
+{-| Returns the path of the entry `key`.
+-}
 entryPath : Store -> String -> FilePath
 entryPath store key =
     pathOf store "key" key ".ecuk"
 
 
+{-| Returns the path of the fragment whose bytes hash to `hash`.
+-}
 fragmentPath : Store -> String -> FilePath
 fragmentPath store hash =
     pathOf store "frag" hash ".mlirbc"
@@ -184,8 +215,9 @@ fragmentPath store hash =
 -- ====== ENTRIES ======
 
 
-{-| Reads the payload of the entry `key` and decodes it with `decode`. A payload
-`decode` gives `Nothing` for is `Damaged` too.
+{-| Reads the payload of the entry `key` and decodes it with `decode`. An entry
+whose payload `decode` gives `Nothing` for is `Damaged` too, and so is removed if
+possible.
 -}
 readEntry : Store -> Kind -> String -> (Bytes -> Maybe a) -> Task Never (Found a)
 readEntry store kind key decode =
@@ -196,15 +228,19 @@ readEntry store kind key decode =
         )
 
 
-{-| Writes the entry `key`, replacing what is there, and returns whether it is
-written.
+{-| Writes the entry `key`, replacing what is there, and returns whether that
+succeeded.
 -}
 writeEntry : Store -> Kind -> String -> Bytes -> Task Never Bool
 writeEntry store kind key payload =
     writeFile (entryPath store key) (encodeEntry kind store.stamp key payload)
 
 
-{-| The bytes of an entry's file.
+{-| Builds the bytes of an entry's file.
+
+`decodeEntry` reads `stamp` and `key` as 32 bytes each, so an entry with one of
+another length cannot be read back. Nothing here checks that.
+
 -}
 encodeEntry : Kind -> String -> String -> Bytes -> Bytes
 encodeEntry kind stamp key payload =
@@ -222,8 +258,8 @@ encodeEntry kind stamp key payload =
         )
 
 
-{-| The payload of an entry's file `bytes`, when it is a whole entry of this
-kind, stamp and key.
+{-| Returns the payload of an entry's file `bytes`, or `Nothing` unless it is a
+whole entry of this kind, stamp and key.
 -}
 decodeEntry : Kind -> String -> String -> Bytes -> Maybe Bytes
 decodeEntry kind stamp key bytes =
@@ -267,9 +303,9 @@ decodeEntry kind stamp key bytes =
 -- ====== PACKED ENTRIES ======
 
 
-{-| A payload that holds many small records, each under a key of its own, for a
-kind with too many records for a file each (plan 05's spec records, about
-53,000). The entry around it is checked and removed as a whole.
+{-| Builds a payload that holds many small records, each under a key of its own,
+where a file for each would be too many. The entry around it is checked, and
+removed when damaged, as a whole.
 -}
 encodePack : List ( String, Bytes ) -> Bytes
 encodePack records =
@@ -289,7 +325,9 @@ encodePack records =
         )
 
 
-{-| The records of a packed payload, by key.
+{-| Returns the records of a payload made by `encodePack`, by key, or `Nothing`
+when the bytes cannot be read as one. Of several records under one key the last
+is kept, and bytes left over after the records are ignored.
 -}
 decodePack : Bytes -> Maybe (Dict String Bytes)
 decodePack payload =
@@ -323,7 +361,8 @@ decodePack payload =
 -- ====== FRAGMENTS ======
 
 
-{-| Reads the fragment whose bytes hash to `hash`.
+{-| Reads the fragment whose bytes hash to `hash`, as `Eco.Hash.bytes128` hashes
+them.
 -}
 readFragment : Store -> String -> Task Never (Found Bytes)
 readFragment store hash =
@@ -337,8 +376,9 @@ readFragment store hash =
         )
 
 
-{-| Writes a fragment under the hash of its bytes, which the caller has
-computed, and returns whether it is written.
+{-| Writes a fragment under `hash`, and returns whether that succeeded. `hash`
+must be the `Eco.Hash.bytes128` of `bytes`. That is not checked here, but
+`readFragment` finds a fragment written under another hash `Damaged`.
 -}
 writeFragment : Store -> String -> Bytes -> Task Never Bool
 writeFragment store hash bytes =
@@ -349,6 +389,10 @@ writeFragment store hash bytes =
 -- ====== FILES ======
 
 
+{-| Reads the file at `path` and gives what `check` makes of its bytes. When
+`check` gives `Nothing`, the file is removed if possible and the result is
+`Damaged`.
+-}
 readChecked : FilePath -> (Bytes -> Maybe a) -> Task Never (Found a)
 readChecked path check =
     Utils.readBytesIfPossible path
@@ -369,8 +413,9 @@ readChecked path check =
             )
 
 
-{-| Writes a file and, when that fails, makes its directory and tries once
-more: the directories of a store are made as they are needed.
+{-| Writes a file and returns whether that succeeded. When the first try fails, it
+makes the file's directory and tries once more, because the directories inside a
+store are made only as they are needed.
 -}
 writeFile : FilePath -> Bytes -> Task Never Bool
 writeFile path bytes =

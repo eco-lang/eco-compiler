@@ -1,14 +1,16 @@
 module Compiler.MonoOpt.GenCallCensus exposing (census, render)
 
-{-| Counts the calls the compiler could not make directly, by what kind of
+{-| Counts the calls that global optimization leaves generic, by what kind of
 expression supplies the function being called, so that a report can show where
-generic calls come from.
+such calls come from.
 
-After GlobalOpt every staged-curried call (`Mono.StageCurried`) carries a
-`CallKind`. Two of the kinds are generic: `CallSegmentationUnknown` and
-`CallGenericApply`, both described by `Compiler.IR.Mono`. In both the
-runtime, not the compiler, decides when the closure has all its arguments.
-`census` counts each such call under its kind and a tag for its callee, the
+`Compiler.MonoOpt.GlobalOptimize` gives calls their `Mono.CallKind`. Two kinds
+are called generic here: `CallSegmentationUnknown` and `CallGenericApply`, both
+described by `Compiler.IR.Mono`. A generic call that `Compiler.MonoOpt.AbiCloning`
+has stamped with a target is counted like any other.
+
+`census` counts each generic call whose callee takes its arguments stage by
+stage (`Mono.StageCurried`), under its kind and a tag for its callee, the
 expression in function position:
 
   - `param`: a local variable whose name is bound as a parameter somewhere in
@@ -24,16 +26,18 @@ Each such call is also counted under `lss<Class>:<tag>`, the class saying what
 the lambda set on its callee's type (`Mono.headAnno`) knows about the closures
 that can be called (`Compiler.MonoOpt.MemberArity.classify`):
 
-  - `lssTop`, `lssVar`, `lssPartial`: the set is ⊤, a set variable, or only a
-    lower bound, so it names no complete set of closures; `lssTopWhy+<label>`
-    counts the ⊤s by provenance;
+  - `lssTop`, `lssVar`, `lssPartial`: the set is ⊤ (unknown), a set variable, or
+    only a lower bound, so it names no complete set of closures. A callee whose
+    type is not a function counts as ⊤. `lssTopWhy+<label>` counts the ⊤s by
+    the label of their provenance code, over all tags;
   - `lssUnresolved`: a complete set with a member whose arity is not known;
-    `lssUnresolvedWhy+<why>` counts them by reason;
+    `lssUnresolvedWhy+<why>` counts these by reason, over all tags;
   - `lssEmpty`: a complete set with no members;
-  - `lssDisagree`: a complete set whose members' arities differ;
-  - `lssExact`, `lssOver`, `lssUnder`: a complete set whose members all take
-    the same number of arguments, which the call supplies exactly, more of, or
-    fewer of.
+  - `lssDisagree`: a complete set for which more than one arity was found;
+  - `lssExact`, `lssOver`, `lssUnder`: a complete set with one arity for all its
+    members, of which the call supplies exactly as many arguments, more, or
+    fewer. The arity is the number of arguments a function takes before it
+    returns something.
 
 The count reads the graph and changes nothing.
 
@@ -83,10 +87,13 @@ calleeTag params callee =
             "other"
 
 
-{-| Counts the generic staged-curried calls in the graph, keyed
+{-| Counts the generic staged-curried calls in the graph. Each is counted under
 `<kind>:<tag>`, where the kind is `segunk` for `CallSegmentationUnknown` and
-`generic` for `CallGenericApply`. A key that no call produced is absent rather
-than zero.
+`generic` for `CallGenericApply`, and again under the `lss` keys that the module
+docstring lists. A key that no call produced is absent rather than zero.
+
+`arities` holds the arity of each lambda-set member, as
+`Compiler.MonoOpt.MemberArity.memberArities` finds it.
 
 Only nodes with a body are walked: definitions, tail functions and ports. The
 parameter names used for the `param` tag are collected once per node, from its
@@ -164,8 +171,9 @@ census arities (Mono.MonoGraph mono) =
         mono.nodes
 
 
-{-| The keys a generic call through `callee` with `argCount` arguments adds
-for the lambda set on the callee's type, as the module docstring describes.
+{-| Returns the keys that a generic call through `callee`, tagged `tag`, with
+`argCount` arguments is counted under for the lambda set on the callee's type,
+as the module docstring describes.
 -}
 lssKeys : Dict Int MemberArity.MemberArity -> String -> Mono.MonoExpr -> Int -> List String
 lssKeys arities tag callee argCount =

@@ -3,26 +3,29 @@ module Compiler.GenerateMlir.Bundle exposing
     , magic, formatVersion
     )
 
-{-| The front end's bytecode output as a _bundle_ of fragments
-(plans/incremental-front-end-04-mlir-fragment-cache.md, "The output: a
-bundle", step C2).
+{-| The bytecode of one part of a program can be kept from one build to the next
+only if it does not depend on the other parts. This module encodes each part
+separately, and defines the file that holds them all.
 
-Each output unit (`Compiler.GenerateMlir.Units`) is encoded as one MLIR
-bytecode module of its own, a _fragment_, with its own string, type and
-attribute tables. A fragment parses on its own but does not verify on its own:
-calls into other units have no local declaration. The back end's loader
-(`eco::loadProgramModule`, runtime/src/codegen/EcoProgramModule.h) splices the
-fragments' top-level ops into one module in bundle order, keeping the first of
-the copies of a kernel declaration, type descriptor or re-queued lambda that
-several units carry, and verifies the result once.
+The parts are the output units of `Compiler.GenerateMlir.Units`. A _fragment_ is
+one unit encoded as an MLIR bytecode module of its own, with its own string, type
+and attribute tables. A fragment can be parsed alone, but it need not pass MLIR's
+verifier alone, because it may refer to symbols that other fragments define. A
+_bundle_ is a file of fragments behind an index.
 
-The file, all integers little-endian:
+The reader is the back end's `eco::loadProgramModule`
+(runtime/src/codegen/EcoProgramModule.h). It moves the top-level ops of the
+fragments into one module, in the order of the bundle. Where fragments define
+the same symbol, it keeps the first op and fails if another differs from it in
+more than source locations.
+
+The file, with its integers little-endian:
 
     "ECOB"                      4 bytes
     version                     u32, `formatVersion`
     nUnits                      u32
-    per unit, in unit order (`Units.UnitId`, the link unit last):
-        kind                    u32  (the UnitId's first component)
+    per fragment, in the order given to `encode`:
+        kind                    u32  (the `Units.UnitId`'s first component)
         bucket                  u32  (its third)
         nameLength              u32
         name                    nameLength bytes of UTF-8 (its second)
@@ -30,12 +33,10 @@ The file, all integers little-endian:
         length                  u64
         hash                    16 bytes, `Eco.Hash.bytes128` of the fragment's bytes
     zero bytes to a multiple of 8
-    the fragments, each starting at a multiple of 8, zero bytes between
+    the fragments, each followed by zero bytes to a multiple of 8
 
-The header holds no timestamp, path, cache key or stamp, so the bundle is a
-pure function of the fragments (P9), and a build with the fragment cache on,
-off or on the JS host writes the same file. The fragment hash is for the front
-end; the back end recomputes what it keys on.
+The file's contents depend only on the fragments and their order. The reader
+does not compare a fragment with its hash.
 
 @docs Fragment, encodeFragment, encode
 @docs magic, formatVersion
@@ -51,8 +52,8 @@ import Mlir.Loc as Loc
 import Mlir.Mlir exposing (MlirOp)
 
 
-{-| One unit's fragment: its id, its bytecode module, and the hash of the
-module's bytes (`Eco.Hash.bytes128`).
+{-| One unit's fragment: the unit's id, its bytecode module, and the hash of the
+module's bytes, in the hexadecimal digits of `Eco.Hash.bytes128`.
 -}
 type alias Fragment =
     { unit : Units.UnitId
@@ -61,20 +62,24 @@ type alias Fragment =
     }
 
 
-{-| The first four bytes of a bundle. -}
+{-| The first four bytes of a bundle, by which the reader tells one from a single
+MLIR module.
+-}
 magic : String
 magic =
     "ECOB"
 
 
-{-| The version of the bundle format this module writes. -}
+{-| The version of the bundle format this module writes. The reader refuses a
+bundle with any version but the one it knows, so the two must change together.
+-}
 formatVersion : Int
 formatVersion =
     1
 
 
-{-| Encodes the ops of the unit `unit` as one bytecode module, with encoder
-tables of its own.
+{-| Encodes `ops`, the top-level ops of the unit `unit`, as one bytecode module
+with tables of its own, and hashes it.
 -}
 encodeFragment : Units.UnitId -> List MlirOp -> Fragment
 encodeFragment unit ops =
@@ -85,7 +90,9 @@ encodeFragment unit ops =
     { unit = unit, bytes = bytes, hash = Eco.Hash.bytes128 bytes }
 
 
-{-| The bundle of `fragments`, which are in unit order. -}
+{-| Returns the bundle of `fragments`, in the order given, in the format the
+module docstring describes.
+-}
 encode : List Fragment -> Bytes
 encode fragments =
     let
@@ -138,6 +145,9 @@ encode fragments =
         )
 
 
+{-| Produces the encoder for one fragment's index entry: its unit's kind, name and
+bucket, the offset and length of its bytes in the file, and its hash.
+-}
 indexEntry : Int -> String -> Int -> Int -> Int -> String -> BE.Encoder
 indexEntry kind name bucket offset len hashHex =
     BE.sequence
@@ -151,17 +161,28 @@ indexEntry kind name bucket offset len hashHex =
         ]
 
 
+{-| Produces the encoder for `n` as four bytes, the low byte first.
+-}
 u32 : Int -> BE.Encoder
 u32 n =
     BE.unsignedInt32 Bytes.LE n
 
 
+{-| Produces the encoder for `n`, which must not be negative, as eight bytes, the
+low byte first.
+-}
 u64 : Int -> BE.Encoder
 u64 n =
     BE.sequence [ u32 (modBy 4294967296 n), u32 (n // 4294967296) ]
 
 
-{-| The bytes a string of hex digits spells, two digits a byte. -}
+{-| Produces the encoder for the bytes that `hex` spells, two hexadecimal digits a
+byte.
+
+The digits `a` to `f` must be in lower case: any other character that is not a
+decimal digit is read as 0. The last digit of an odd number of them is dropped.
+
+-}
 hexBytes : String -> BE.Encoder
 hexBytes hex =
     let
@@ -190,11 +211,16 @@ hexBytes hex =
     BE.sequence (go (String.toList hex) [])
 
 
+{-| Produces the encoder for `n` zero bytes.
+-}
 padding : Int -> BE.Encoder
 padding n =
     BE.sequence (List.repeat n (BE.unsignedInt8 0))
 
 
+{-| Returns the smallest multiple of 8 that is not below `n`, for an `n` that is not
+negative.
+-}
 align8 : Int -> Int
 align8 n =
     ((n + 7) // 8) * 8

@@ -1,14 +1,18 @@
 module ListTemplateCalleeTest exposing (main)
 
-{-| The callback of a List template op (plans/eco-span-05) is named as its `callee` even when the
-template's body holds no call of it: lambda-set specialization makes the call in elm/core's body direct
-and the inliner pastes the callee in, so AbiCloning reads the callee from the callback parameter's type
-(`listCallbacks`). Each fold here is called directly:
+{-| The op a `List` fold compiles to should name the function it folds with as its `callee`, so that
+the back end can call it directly. If it does not, the fold applies a closure for each element and
+still gives the same result. Lambda-set specialization and inlining can leave no call of the
+callback in the fold's body, so `Compiler.MonoOpt.AbiCloning` reads the callee from the type of the
+callback parameter.
 
-  - `(+)` and `(::)`, kernel functions, as the specialization that forwards to the kernel;
-  - `Set.insert`, a global, as its specialization (`Set.fromList` is a `List.foldl`).
+The MLIR lines check the callees of four folds:
 
-The results are checked too.
+  - `(+)` at Int and at Float, and `(::)`: each is a kernel function, and the callee is the
+    specialization of the elm/core function that stands for it;
+  - `Set.insert`, folded with by `Set.fromList`.
+
+The other lines check the results of the folds.
 
 -}
 

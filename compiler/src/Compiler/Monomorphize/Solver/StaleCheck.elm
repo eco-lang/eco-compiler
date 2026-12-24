@@ -4,32 +4,48 @@ module Compiler.Monomorphize.Solver.StaleCheck exposing
     , liveMemberSet, directMembers, closeMembers, showType
     )
 
-{-| The stale-demand check of the solver engine and its probes
-(plans/incremental-front-end-05-skip-global-phase.md, step M-1). Test only: with
-`Config.TestConfig` at its defaults nothing here does any work.
+{-| The solver's output should not depend on the order in which it takes its work,
+and this module looks for one way in which it could.
 
-The solver's output must not depend on the order it takes its work items in
-(MONO\_039). One way it could is a _stale demand_: a translation of a spec that is
-later superseded by another translation of it, or a saturation pass that is
-discarded, has already demanded other specs, and what it demanded stays in
-their stored types. With `test.staleCheck` on, the engine logs every demand
-(`Engine.StaleLog`), and `report` counts at the end of the drain what no final
-translation of a reachable spec accounts for. The counts go to the `NAMES` line
-of `--stats` as `sd...`, with example rows in the names dump. These must be 0:
+The solver translates one _specialization_ (spec), a global at one type, at a
+time. A translation _demands_ others: it asks for a global at a type. A demand is
+_stale_ when it comes from a translation that does not count in the end: one
+_superseded_ by a later translation of the same spec, a pass that was discarded, or
+one of a spec that no root reaches. If a stale demand left a mark on the type stored
+for a spec, the result could depend on what happened to be translated first.
 
-  - `sdRetransChecked`: specs translated more than once (MONO\_040), and
-    `sdMultiIn`, `sdGrew`, the same seen from the stored types.
-  - `sdEndUncSup`, `sdEndUncDead`: demands of a superseded or unreachable
-    translation that the final demands of the same spec do not cover.
-  - `sdEndNoFinal`, `sdSupOnlyLive`: reachable specs no final translation
+The check keeps a log (`Engine.StaleLog`) and reads it when the solver has no work
+left. `report` compares the logged demands with the _final_ ones, those of each
+spec's latest translation and of the roots, and gives counts and example rows. These
+counts are expected to be 0 when there is no spec budget (`lss.maxSpecsPerGlobal`)
+and no fault is injected:
+
+  - `sdRetransChecked` counts the translations of a spec that had been translated
+    before, `sdMultiIn` the reachable specs whose translation was started more than
+    once, and `sdGrew` the demands that changed the stored type of a spec already
+    scheduled.
+  - `sdEndUncSup`, `sdEndUncDead` and `sdEndNoFinal` count stale demands for
+    reachable specs. In the first two the type asked for is not covered by the final
+    demands that roots and reachable specs made; the spec that asked is reachable in
+    `sdEndUncSup` and not in `sdEndUncDead`. In the third there are no such final
     demands.
-  - `sdSccCand`: reachable specs whose stored type has `Int` where every demand
-    from outside the spec's own cycle has an open number.
-  - `sdInNotKey`, `sdSetCand`, `sdDemandNotKey`: specs translated from, or
-    demanded at, a type with another key than the one they were filed under.
+  - `sdSupOnlyLive` counts the reachable specs that were demanded, but by no final
+    demand.
+  - `sdSccCand` counts the reachable specs, roots excepted, whose stored type has
+    `Int` where the final demands of roots and reachable specs, those from the spec's own
+    cycle of demands left out, leave a number open.
+  - `sdInNotKey` counts the reachable specs whose latest translation started from a
+    type with another spec key than the one they were filed under, `sdSetCand` those
+    of them whose type adds to the lambda sets of that key, and `sdDemandNotKey` the
+    specs demanded at a type with another key.
 
-`test.inject` breaks the bookkeeping or the solver on purpose, to show that the
-counts can be other than 0.
+The log is kept with `test.staleCheck` or `test.loopCheck` on. The reads and writes
+of each item are also filed without them, when `Engine.StaleLog.facts` is set.
+
+With `test.inject` set, `commit` and `inject` can make a fault on purpose, to show that
+the counts can be other than 0. `liveMemberSet` finds the lambda-set members that specs
+mention, directly or through the keys of other members, and `pruneDeadMembers` takes the
+others out of the member table.
 
 
 # The log
@@ -57,7 +73,9 @@ import Kv
 
 
 
-{-| Notes that a translation of `specId` starts from the stored type `stored`.
+{-| Returns the log at the start of a translation of `specId`: the current item's
+reads and writes are emptied and, with the log on, its stored type `stored` is noted.
+With neither `on` nor `facts` the log is unchanged.
 -}
 startItem : Mono.SpecId -> Mono.MonoType -> Engine.StaleLog -> Engine.StaleLog
 startItem specId stored l =
@@ -71,9 +89,8 @@ startItem specId stored l =
         l
 
 
-{-| Files the demands made so far in the current item, whose translation pass is
-discarded (`Monomorphize.specializeNodeSaturating`), as demands that are never
-final.
+{-| Returns the log after a pass over the current item was discarded: the demands
+made in it are filed as stale. Its reads and writes stay with the item.
 -}
 discardPass : Maybe Mono.SpecId -> Engine.StaleLog -> Engine.StaleLog
 discardPass currentSpecId l =
@@ -88,8 +105,13 @@ discardPass currentSpecId l =
     }
 
 
-{-| The log after the translation of `specId` produced `monoNode`: its demands are
-compared with those of its previous translation, if any, and become its latest.
+{-| Returns the log of `s` after the translation of `specId` gave `monoNode`.
+
+With the log on, the item's demands, reads and writes become those of the spec's
+latest translation. If it had been translated before, the demands of the time before
+are compared with the new ones, and those not covered are counted. With only `facts`
+set, just the reads and writes are filed, each only if there are any.
+
 -}
 commit : Mono.SpecId -> Mono.MonoNode -> S -> Engine.StaleLog
 commit specId monoNode s =
@@ -166,8 +188,7 @@ commit specId monoNode s =
             , serial = serial
             , all =
                 let
-                    -- Positive control (`test.inject` bit 1): the accounting fault that every
-                    -- translation is logged as superseded; the root demands stay final.
+                    -- With bit 1 of `test.inject` the translation is logged as if superseded.
                     logged =
                         if Bitwise.and s.env.test.inject 1 /= 0 then
                             -4
@@ -210,9 +231,16 @@ commit specId monoNode s =
         }
 
 
-{-| The positive control for lambda sets (`test.inject` bit 2): after the first translation of a
-spec, the stored type of each spec it demanded gets one more member in every lambda set, as if a
-superseded translation had joined a wider set, and that spec is marked dirty.
+{-| Returns the state with a fault injected, when the log is on, bit 2 of
+`test.inject` is set and `specId` had not been translated before. The state is
+otherwise unchanged.
+
+The fault imitates a stale demand with too wide a lambda set. For each demand of the
+current item whose type names a member, the interned member with the highest id is
+added to the stored type of the demanded spec by `addMember`. If that changes the type,
+the spec is marked dirty, and the demand is logged as a stale one with the same member
+added.
+
 -}
 inject : Mono.SpecId -> S -> S
 inject specId s =
@@ -249,6 +277,9 @@ inject specId s =
             s.staleLog.cur
 
 
+{-| Returns the type with member `m` added to its complete lambda sets, those of
+arrows inside tuples and records excepted.
+-}
 addMember : Int -> Mono.MonoType -> Mono.MonoType
 addMember m t =
     let
@@ -282,15 +313,36 @@ addMember m t =
             t
 
 
-{-| The end-of-drain stale-demand census and example rows.
+{-| Returns the counts of the check by name, and rows of examples. `live` holds the
+specs reachable from `roots`, and `s` is the state once no work is left.
 
-A demand is _final_ when it is a root demand or was made by the latest translation of its
-demander, and _final-live_ when its demander is also reachable from the roots. For each live
-spec, every demand ever joined into it that is not final-live must be covered by the join of its
-final-live demands (`sdEndUnc*` counts those that are not). `sdSupOnly` counts specs that only
-superseded translations demanded (`sdSupOnlyLive` of them reachable); `sdDead` the specs with a
-node that the roots do not reach; `sdCompUnc` the earlier node types of a live spec not covered
-by its final node type joined with its final-live demands.
+A demand is _final_ when a root made it or the latest translation of the spec that
+made it did, and _final-live_ when that spec is also reachable. A demand for a
+reachable spec that is not final-live should be covered by the join of its final-live
+ones.
+
+The module docstring describes the counts that are expected to be 0. Among the others:
+
+  - `sdItems` counts the finished translations, `sdDemands` the logged demands,
+    `sdSatDiscarded` those of discarded passes, and `sdNodes` and `sdDead` the specs
+    with a node and those of them that are not reachable.
+  - `sdRetransUnc` counts the demands of a spec's previous translation that the next
+    one did not cover, `sdRetransUncNoTarget` those whose target it did not demand at
+    all, and `sdRetransWithUnc` the translations after which there were any.
+  - `sdSupOnly` counts the demanded specs without a final demand, reachable or not,
+    `sdLiveNoFinal` the demanded specs that are reachable, are no root and have no
+    final-live demand, and `sdEndUncSpecs` the different specs that the demands counted
+    in `sdEndUncSup`, `sdEndUncDead` and `sdEndNoFinal` were for.
+  - `sdCompUnc` counts the earlier node types of reachable specs that the latest node
+    type joined with the final-live demands does not cover.
+  - `sdSccInternalOnly` counts the reachable specs, roots excepted, with no final-live
+    demand from outside their own cycle, and `sdSccs` the strongly connected components of the
+    final-live demands.
+  - `sdVarSharing` counts the reachable specs demanded at types that share type
+    variables in different ways (`varPattern`).
+  - `sdMembers` counts the interned members, `sdLiveMembers` the members in
+    `liveMemberSet`, and `sdDeadMembers` the interned ones that are not in it.
+
 -}
 report : List Mono.SpecId -> BitSet.BitSet -> S -> ( Dict.Dict String Int, List String )
 report roots live s =
@@ -464,11 +516,8 @@ report roots live s =
         liveMembers =
             liveMemberSet live s
 
-        -- Lambda sets (and everything else the spec key sees): the key each spec was filed under
-        -- is the one thing every demand on it agrees on, inside its own cycle or not. A live
-        -- spec whose final translation started from a type with another key took something in
-        -- that is not in its demands (`inNotKey`); `setCand` are those with a lambda set wider
-        -- than the join of all final live demands.
+        -- The type in the key each spec was filed under. A translation that starts from a type
+        -- with another key took in something that the key does not have.
         filed =
             List.foldl (\( Mono.SpecKey _ t, i ) acc -> Dict.insert i t acc) Dict.empty (Mono.specKeyMapToList s.registry.mapping)
 
@@ -548,8 +597,6 @@ report roots live s =
                 ++ List.map (\( i, t, k ) -> "stale in-not-key " ++ specName s i ++ " in=" ++ showType t ++ " key=" ++ showType k) (List.take 100 inNotKey)
                 ++ List.map (\( i, ( p, q ) ) -> "stale var-sharing " ++ specName s i ++ " " ++ String.join "," (List.map String.fromInt p) ++ " | " ++ String.join "," (List.map String.fromInt q)) (List.take 100 (Dict.toList varSharing))
 
-        -- The reference join without demands made from inside the target's own
-        -- strongly connected component of the final, live demand graph.
         finalLive =
             List.filter isFinalLive l.all
 
@@ -580,6 +627,7 @@ report roots live s =
         comp =
             components succs preds
 
+        -- `jFinal` without the demands from inside the target's own component.
         jExt =
             List.foldl
                 (\d acc ->
@@ -648,8 +696,9 @@ report roots live s =
     ( census, List.reverse l.examples ++ List.take 200 ex ++ growRows ++ supRows ++ List.take 200 sccRows ++ deadMemberRows )
 
 
-{-| The probe `test.pruneDead`: the member table restricted to the members live specs reference
-(`liveMemberSet`), as if no dead spec or superseded translation had minted anything.
+{-| Returns the state with the entries of members outside `liveMemberSet live` removed
+from the member table. The numbers of families, the widened keys of specs, the root
+lambdas and the intern logs are left as they are.
 -}
 pruneDeadMembers : BitSet.BitSet -> S -> S
 pruneDeadMembers live s =
@@ -677,9 +726,8 @@ pruneDeadMembers live s =
     }
 
 
-{-| The member ids referenced from the live specs: every lambda-set member in the types of their
-nodes' expressions and of their registry entries, every closure's own member, closed under the
-members and types their member keys mention.
+{-| Returns the ids of the members that the specs in `live` mention, for those with a slot
+in `S.nodes`, filled or not: the `directMembers` of each, and what `closeMembers` adds.
 -}
 liveMemberSet : BitSet.BitSet -> S -> Dict.Dict Int ()
 liveMemberSet live s =
@@ -699,7 +747,9 @@ liveMemberSet live s =
         |> closeMembers s
 
 
-{-| Adds the members spec `specId`'s node and registry entry name.
+{-| Returns `members` with those that spec `specId` names itself: in the lambda sets
+of its registry type, its node's type and parameters, and the types of the expressions
+and closure parameters in its node, and as the member of a closure there.
 -}
 directMembers : S -> Mono.SpecId -> Dict.Dict Int () -> Dict.Dict Int ()
 directMembers s specId members =
@@ -762,7 +812,9 @@ directMembers s specId members =
             withNode
 
 
-{-| Closes a set of members under the members their keys mention.
+{-| Returns `direct` with the members that their keys mention added, and those that
+these mention in turn. A key mentions the members in its qualifying type and those in
+its capture signature. A family in a signature stands for its interned members.
 -}
 closeMembers : S -> Dict.Dict Int () -> Dict.Dict Int ()
 closeMembers s direct =
@@ -836,8 +888,8 @@ closeMembers s direct =
     close (Dict.keys direct) direct
 
 
-{-| Tells whether a type mentions a type variable or an arrow with a lambda set or
-a set variable (`Monomorphize.pickAdversarial`).
+{-| Returns whether a type contains a type variable, or an arrow whose lambda set is
+not ⊤.
 -}
 mentionsOpen : Mono.MonoType -> Bool
 mentionsOpen t =
@@ -867,8 +919,9 @@ mentionsOpen t =
             False
 
 
-{-| Strongly connected components (Kosaraju, iterative) of the graph given by `succs` and its
-reverse `preds`: node to component number.
+{-| Returns the number of the strongly connected component of each node of the graph
+`succs`, by Kosaraju's algorithm. `preds` must be the same graph with its edges
+reversed.
 -}
 components : Dict.Dict Int (List Int) -> Dict.Dict Int (List Int) -> Dict.Dict Int Int
 components succs preds =
@@ -936,13 +989,16 @@ components succs preds =
         |> Tuple.second
 
 
-{-| Joins each demanded type into the entry of its target, as the registry joins demands.
+{-| Returns the table with each demanded type joined into the entry of its target.
 -}
 joinByTarget : List ( Int, Mono.MonoType ) -> Dict.Dict Int Mono.MonoType -> Dict.Dict Int Mono.MonoType
 joinByTarget demands acc0 =
     List.foldl (\( t, d ) acc -> joinInto t d acc) acc0 demands
 
 
+{-| Returns the table with `d` joined into the entry of `t` by
+`Registry.joinStored`, or stored there if it had none.
+-}
 joinInto : Int -> Mono.MonoType -> Dict.Dict Int Mono.MonoType -> Dict.Dict Int Mono.MonoType
 joinInto t d acc =
     Dict.update t
@@ -957,20 +1013,24 @@ joinInto t d acc =
         acc
 
 
-{-| Whether demand `d` adds nothing to the join `j`.
+{-| Returns whether joining demand `d` into `j` changes nothing.
 -}
 covers : Mono.MonoType -> Mono.MonoType -> Bool
 covers j d =
     j == d || not (Tuple.first (Registry.joinStored j d))
 
 
+{-| Returns whether two types have the same spec key.
+-}
 sameKey : Mono.MonoType -> Mono.MonoType -> Bool
 sameKey a b =
     a == b || Mono.specKeyMapGet (Mono.SpecKey (Mono.Accessor "") b) (Mono.specKeyMapInsert (Mono.SpecKey (Mono.Accessor "") a) () Mono.specKeyMapEmpty) /= Nothing
 
 
-{-| The ids of a type's variables, renumbered 0, 1, ... by first appearance: which of its open
-positions share one variable. The spec key does not see it.
+{-| Returns the type variables of a type, one entry for each occurrence, the last
+occurrence first. A variable is written as a number, counted from 0 in the order in
+which they first occur, so equal lists mean that the same occurrences share a variable.
+The spec key does not show this.
 -}
 varPattern : Mono.MonoType -> List Int
 varPattern t0 =
@@ -1015,6 +1075,9 @@ varPattern t0 =
         |> Tuple.second
 
 
+{-| Returns the text the rows use for a spec: its global, `#` and its id, or `ROOT`
+for a negative id.
+-}
 specName : S -> Int -> String
 specName s sid =
     if sid < 0 then
@@ -1029,6 +1092,10 @@ specName s sid =
                 "#" ++ String.fromInt sid
 
 
+{-| Returns an example row for a demand for `target` at `d` made by `from`. `kind`
+names what is wrong with it, and `mj` is the join that does not cover it, if there is
+one.
+-}
 example : S -> String -> Int -> Int -> Mono.MonoType -> Maybe Mono.MonoType -> String
 example s kind from target d mj =
     "stale "
@@ -1048,6 +1115,10 @@ example s kind from target d mj =
            )
 
 
+{-| Returns text to append to a row about target `t`, which a spec's new translation no
+longer demands: the type stored for `t`, and the demands in `newD` for specs of the same
+global.
+-}
 sameGlobal : S -> Int -> List ( Int, Mono.MonoType ) -> String
 sameGlobal s t newD =
     let
@@ -1068,7 +1139,9 @@ sameGlobal s t newD =
             )
 
 
-{-| A type as text, for the rows of the checks.
+{-| Returns a type as text for the rows. Lambda-set members are written by their ids. A
+record is written by `Mono.toComparableMonoType`, and a custom type that is not inside one
+by its name without its module.
 -}
 showType : Mono.MonoType -> String
 showType t =
@@ -1107,6 +1180,10 @@ showType t =
             Mono.toComparableMonoType t
 
 
+{-| Returns a lambda-set annotation as text: `T` and the provenance code for ⊤, `v` and
+the number for a variable, and the member ids in braces for a set, with `+` at the end
+of a partial one.
+-}
 showAnno : Mono.LambdaSetAnno -> String
 showAnno anno =
     case anno of

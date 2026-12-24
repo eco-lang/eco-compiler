@@ -1,15 +1,13 @@
 port module PortBytesNestedNativeTest exposing (main)
 
-{-| `Bytes` nested inside another port payload type (a record field, a list, a
-`Maybe`) goes out and comes back unchanged.
+{-| `Bytes` inside other payload types, here a list and a `Maybe` in a record, go out through a
+port and come back. On the typed path (native and JVM output) a port carries the Elm value itself,
+so `Bytes` may be nested in a payload; a fault in how such a payload is kept or sent back would
+show as lost or altered bytes.
 
-Native ports pass values in the heap's own layout (plans/native-port-values.md),
-so `Bytes` may sit anywhere in a payload; before, a native port carried JSON text
-and rejected this payload with a PORT ERROR. The harness echo
-(test/ElmE2ETestBase.hpp `installPortEchoBounce` under the JIT,
-test/aot_port_host.cpp under AOT) feeds every `echoOut` payload back into
-`echoIn`; the two ports have the same type, so the value is kept and sent back
-as it is.
+The test harness sends each `echoOut` payload back into `echoIn`. The two ports have the same
+type, so the value is not converted on the way. The CHECK lines fix the contents of every chunk,
+an empty one among them, and of the trailer.
 
 -}
 
@@ -23,6 +21,8 @@ import Bytes.Encode as Encode
 import Platform
 
 
+{-| The payload: `Bytes` in a list and in a `Maybe`, beside a plain `String`.
+-}
 type alias Frames =
     { label : String
     , chunks : List Bytes
@@ -30,22 +30,30 @@ type alias Frames =
     }
 
 
+{-| Sends a payload to the harness, which sends it back on `echoIn`.
+-}
 port echoOut : Frames -> Cmd msg
 
 
+{-| Receives the payloads sent on `echoOut`.
+-}
 port echoIn : (Frames -> msg) -> Sub msg
 
 
+{-| A payload that has come back.
+-}
 type Msg
     = Got Frames
 
 
+{-| Encodes each number as one unsigned byte.
+-}
 bytesOf : List Int -> Bytes
 bytesOf ns =
     Encode.encode (Encode.sequence (List.map Encode.unsignedInt8 ns))
 
 
-{-| The bytes as a list of unsigned 8-bit values.
+{-| Returns the bytes as a list of unsigned 8-bit values.
 -}
 toList : Bytes -> List Int
 toList bytes =
@@ -61,6 +69,8 @@ toList bytes =
         |> Maybe.withDefault []
 
 
+{-| The payload sent: chunks of two, zero and three bytes, and a one-byte trailer.
+-}
 frames : Frames
 frames =
     { label = "frames"
@@ -69,6 +79,8 @@ frames =
     }
 
 
+{-| Logs the number of chunks and sends `frames`.
+-}
 init : () -> ( (), Cmd Msg )
 init _ =
     let
@@ -78,6 +90,8 @@ init _ =
     ( (), echoOut frames )
 
 
+{-| Logs the payload that came back, with its `Bytes` as lists of numbers.
+-}
 update : Msg -> () -> ( (), Cmd Msg )
 update msg model =
     case msg of

@@ -14,9 +14,14 @@ with `Compiler.Type.Constrain.Typed.Module.constrainWithIds` and solves them
 with `Compiler.Type.Solve.runWithIds`, which also returns `nodeTypes`: an array
 indexed by node id holding, for each id, `Maybe` the type the solver found. A
 _node id_ is the integer that every canonical expression and pattern carries.
-If the two paths disagreed, a module could be accepted on one and rejected on
-the other; these expectations exist to catch that, and to catch the typed path
-leaving an expression with no type.
+
+Both paths generate constraints with the same code, run with the recording of
+node variables off for the erased path and on for the typed one. Recording also
+adds to the constraint a placeholder variable, equated with the expected type,
+for each expression that has no variable of its own. If the two paths
+disagreed, a module could be accepted on one and rejected on the other; these
+expectations exist to catch that, and to catch the typed path leaving an
+expression with no type.
 
 The expectations run the two paths on one canonical module. The paths
 _agree_ in exactly two cases:
@@ -144,8 +149,8 @@ the same way on the erased and the typed path.
 
 It canonicalizes as package `eco/example` against
 `Compiler.Elm.Interface.Basic.testIfaces`, and fails with the error count and
-a description of the first error if canonicalization fails. Otherwise it
-makes the comparison of `expectEquivalentTypeCheckingCanonical`.
+a description of each error if canonicalization fails. Otherwise it makes the
+comparison of `expectEquivalentTypeCheckingCanonical`.
 
 -}
 expectEquivalentTypeChecking : Src.Module -> Expect.Expectation
@@ -217,7 +222,7 @@ expectFromParity parity =
 
 
 {-| Canonicalizes `srcModule` as package `eco/example` against
-`Basic.testIfaces`, or describes the count and first error of a failure.
+`Basic.testIfaces`, or gives the number of errors and a description of each.
 -}
 canonicalize : Src.Module -> Result String Can.Module
 canonicalize srcModule =
@@ -241,8 +246,8 @@ canonicalize srcModule =
 {-| Runs both paths on `modul` and compares them, giving how they agreed or a
 description of how they differ.
 
-When both accept, the annotations they infer must be equal, compared as
-printed `(name, annotation)` lists, and every expression and pattern id in the
+When both accept, the annotations they infer must be equal, compared name by
+name as `compareAnnotations` does, and every expression and pattern id in the
 module must have a `Just` entry in the typed path's `nodeTypes`. When both
 reject, the errors must match pairwise as `compareTypeErrors` decides, and be
 as many.

@@ -7,11 +7,11 @@ module FileSystem.Handle exposing
     )
 
 {-| A program sometimes needs to keep a file open: to read and write it at chosen offsets, or to
-go on acting on the file it opened after that file's path has been renamed or replaced. This
-module does that with a [Handle](#Handle), which stands for one open file. Most programs need only
-[FileSystem](FileSystem), whose tasks, apart from the file streams, each open and close whatever
-they need; [FileSystem.writeFileWith](FileSystem#writeFileWith) also covers durable and exclusive
-writes.
+go on reading and writing the file it opened after that file's path has been renamed or replaced.
+This module does that with a [Handle](#Handle), which stands for one open file. Most programs need
+only [FileSystem](FileSystem), whose tasks, apart from the file streams, each open and close
+whatever they need; [FileSystem.writeFileWith](FileSystem#writeFileWith) also covers durable and
+exclusive writes.
 
 A handle's type records what it may be used for. In `Handle readAccess writeAccess`, the reading
 functions accept a handle only if the first parameter is [ReadAccess](#ReadAccess), and the
@@ -21,11 +21,11 @@ that opened the file decides both, [makeReadOnly](#makeReadOnly) and
 task that changes the file succeeds with the handle it was given, so that calls on one file can be
 chained.
 
-Reads and writes say where in the file they act, as a byte offset from its start. Apart from
-[writeFromOffset](#writeFromOffset) with a negative offset, nothing here reads or moves a current
-position in the file. [read](#read) reads the whole file and [write](#write) writes at offset 0,
-so two `write`s overwrite each other rather than appending. To read or write a file from start to
-end in pieces, use [FileSystem.readFileStream](FileSystem#readFileStream) and
+Reads and writes say where in the file they act, as a byte offset from its start. An open file also
+has a current position, but only [writeFromOffset](#writeFromOffset) with a negative offset uses it.
+[read](#read) reads the whole file and [write](#write) writes at offset 0, so two `write`s
+overwrite each other rather than appending. To read or write a file from start to end in pieces,
+use [FileSystem.readFileStream](FileSystem#readFileStream) and
 [FileSystem.writeFileStream](FileSystem#writeFileStream).
 
 A handle stays open until [close](#close). An operation on it started after that fails with
@@ -34,11 +34,12 @@ file's number to another file.
 
 A task that fails, fails with a [FileSystem.Error](FileSystem#Error). When opening fails,
 [errorPath](FileSystem#errorPath) is the path that was being opened; for every operation on a
-handle it is [Path.empty](Path#empty). The path to open reaches the operating system as
+handle it is [Path.empty](Path#empty). The file opened is the one at the path as
 [Path.toPosixString](Path#toPosixString) prints it.
 
-On the native backend under Windows, opening a file fails with
-[NotSupported](FileSystem#ErrorKind), so no handle can be obtained there.
+On the native backend under Windows, a file can be opened, written with [write](#write) and
+[writeFromOffset](#writeFromOffset), flushed with [sync](#sync), and closed. The other tasks fail
+there with [NotSupported](FileSystem#ErrorKind).
 
 @docs Handle, ReadableHandle, WriteableHandle, ReadWriteableHandle, ReadAccess, WriteAccess, makeReadOnly, makeWriteOnly
 
@@ -49,6 +50,9 @@ On the native backend under Windows, opening a file fails with
 
 
 ## File metadata
+
+On the JVM these four tasks act on whatever is at the path the handle was opened with, at the time
+they run. If the open file has been renamed or replaced, that is not the open file.
 
 @docs metadata, changeAccess, changeOwner, changeTimes
 
@@ -176,10 +180,11 @@ path. It opens the file for reading as well as writing, whichever function opens
 program must be allowed to read the file too.
 
 `ExpectNotExisting` creates the file, and fails with [FileExists](FileSystem#ErrorKind) if
-anything already exists at the path. The operating system checks and creates in one step (`O_EXCL`), so of two programs creating
-the same file at most one succeeds.
+anything already exists at the path. The operating system checks and creates in one step, so of two
+programs creating the same file at most one succeeds.
 
-A file that opening creates gets the mode `666`, less the bits the process's umask removes.
+Except on Windows, a file that opening creates gets the mode `666`, less the bits the process's
+umask removes.
 
 -}
 type OpenForWriteBehaviour
@@ -230,10 +235,10 @@ openForReadAndWrite behaviour path =
 
 {-| Closes the file.
 
-The handle, and every copy of it, counts as closed from then on, even if closing fails. An
-operation on it started afterwards, a second `close` included, fails with
-[HandleClosed](FileSystem#ErrorKind). The file is closed once the operations on the handle
-started before `close` have finished.
+The handle, and every copy of it, counts as closed from then on, even if the operating system
+reports an error in closing the file. An operation on it started afterwards, a second `close`
+included, fails with [HandleClosed](FileSystem#ErrorKind). The file is closed once the operations
+on the handle started before `close` have finished.
 
 -}
 close : Handle a b -> Task FileSystem.Error ()
@@ -250,7 +255,8 @@ close handle =
 [FileSystem.Metadata](FileSystem#Metadata) describes.
 
 Its `entityType` is never `Symlink`: opening a path that names a symbolic link opens the entity
-the link points to.
+the link points to. On the JVM the metadata is that of the entity now at the path the handle was
+opened with.
 
 -}
 metadata : ReadableHandle a -> Task FileSystem.Error FileSystem.Metadata
@@ -260,7 +266,8 @@ metadata handle =
         |> handleError
 
 
-{-| Sets the access permissions of the open file, for its owner, its group and everyone else.
+{-| Sets the access permissions of the open file, for its owner, its group and everyone else. On
+the JVM it sets those of the entity now at the path the handle was opened with.
 
 Each list becomes one octal digit of the file mode, as in
 [FileSystem.changeAccess](FileSystem#changeAccess), so
@@ -284,7 +291,8 @@ changeAccess permissions handle =
         |> Task.map (\_ -> handle)
 
 
-{-| Sets the user and group that own the open file, given as numeric ids.
+{-| Sets the user and group that own the open file, given as numeric ids. On the JVM it sets those
+of the entity now at the path the handle was opened with.
 -}
 changeOwner : { userID : Int, groupID : Int } -> WriteableHandle a -> Task FileSystem.Error (WriteableHandle a)
 changeOwner ids handle =
@@ -293,13 +301,11 @@ changeOwner ids handle =
         |> Task.map (\_ -> handle)
 
 
-{-| Sets the last access and last modification times of the open file.
+{-| Sets the last access and last modification times of the open file. On the JVM it sets those of
+the entity now at the path the handle was opened with.
 
-The times are set in whole seconds, as for [FileSystem.changeTimes](FileSystem#changeTimes): each
-is sent as its milliseconds divided by 1000 with `//`, which rounds down for times after 1970 and
-toward zero for times before. On the JS backend `//` gives a 32-bit result, so a time from
-2038-01-19T03:14:08Z on, or at or before 1901-12-13T20:45:51Z, is sent wrapped round into that
-range, and a different time is set.
+The times are set in whole seconds, and on JavaScript some times are not set as given, both as
+[FileSystem.changeTimes](FileSystem#changeTimes) describes.
 
 -}
 changeTimes : { lastAccessed : Time.Posix, lastModified : Time.Posix } -> WriteableHandle a -> Task FileSystem.Error (WriteableHandle a)
@@ -315,7 +321,8 @@ changeTimes times handle =
 -- READING
 
 
-{-| Reads the whole file, from its first byte to its end.
+{-| Reads the whole file, from its first byte to its end. On the JVM the limit that
+[readFromOffset](#readFromOffset) describes applies.
 -}
 read : ReadableHandle a -> Task FileSystem.Error Bytes
 read handle =
@@ -326,6 +333,9 @@ read handle =
 
 Fewer bytes come back if the end of the file comes first, and none if `offset` is at or past it.
 A negative `length` reads to the end of the file, and a negative `offset` reads from the start.
+
+On the JVM one read gives at most 2,147,483,631 bytes, just under 2 GiB, and succeeds with that
+many when there are more.
 
 -}
 readFromOffset : ReadableHandle a -> { offset : Int, length : Int } -> Task FileSystem.Error Bytes
@@ -353,10 +363,14 @@ write handle bytes =
 {-| Writes the bytes into the file starting `offset` bytes from its start, overwriting what is
 there.
 
-A negative `offset` writes at the open file's current position instead. That position is the
-start of the file when it is opened, and only a write with a negative offset moves it, to just
-past the bytes written. So a sequence of such writes, each started after the one before has
-succeeded, through any copies of the handle, puts its bytes one after another.
+A negative `offset` writes at the open file's current position instead, and moves the position to
+just past the bytes written. The position is the start of the file when it is opened, and a write
+at an offset leaves it where it is. So a sequence of writes with a negative offset, each started
+after the one before has succeeded, through any copies of the handle, puts its bytes one after
+another.
+
+[truncate](#truncate) leaves the position where it is, except that on the JVM a position past the
+new end of a file that is made shorter moves back to that end.
 
 -}
 writeFromOffset : WriteableHandle a -> Int -> Bytes -> Task FileSystem.Error (WriteableHandle a)
@@ -369,8 +383,8 @@ writeFromOffset handle offset bytes =
 {-| Sets the size of the file to `length` bytes. A longer file loses the bytes past `length`, and a
 shorter one is extended with zero bytes.
 
-A negative `length` fails with [InvalidInput](FileSystem#ErrorKind) on the native backend, and empties the file on the JS
-backend.
+A negative `length` fails with [InvalidInput](FileSystem#ErrorKind) natively and on the JVM, and
+empties the file on JavaScript.
 
 -}
 truncate : Int -> WriteableHandle a -> Task FileSystem.Error (WriteableHandle a)
@@ -381,7 +395,7 @@ truncate length handle =
 
 
 {-| Flushes the file's changes, its data and its metadata, from the operating system's buffers to
-the storage device (`fsync`), and succeeds once the operating system reports them written.
+the storage device, and succeeds once the operating system reports them written.
 -}
 sync : WriteableHandle a -> Task FileSystem.Error (WriteableHandle a)
 sync handle =
@@ -390,12 +404,11 @@ sync handle =
         |> Task.map (\_ -> handle)
 
 
-{-| Flushes the file's data to the storage device, as [sync](#sync) does, but with `fdatasync`,
-which may leave metadata that reading the data back does not need, such as the times, unwritten.
+{-| Flushes the file's data to the storage device, as [sync](#sync) does, but may leave metadata
+that reading the data back does not need, such as the times, unwritten.
 
-On the native backend under macOS it asks instead for `F_FULLFSYNC`, which also flushes the
-storage device's own cache, and uses `fsync` if that fails; [sync](#sync) there uses `fsync`
-alone.
+On the native backend under macOS it asks for `F_FULLFSYNC`, which also flushes the storage
+device's own cache, and uses `fsync` if that fails; [sync](#sync) there uses `fsync` alone.
 
 -}
 syncData : WriteableHandle a -> Task FileSystem.Error (WriteableHandle a)
@@ -463,11 +476,12 @@ entityFromInt n =
 
 
 -- KERNELS
--- The annotations fix the kernel ABI: the C++ and JS kernels take and return exactly these
+-- The annotations fix the kernel ABI: the C++, Java and JS kernels take and return exactly these
 -- shapes. A failure is a ( code, message ) pair. A handle is an opaque id that `open` returns,
--- never reused; the kernels map it to the file descriptor. Every binding that takes a handle
--- fails with "EBADF", without reaching the operating system, unless `open` returned it and
--- `close` has not yet been asked to close it.
+-- never reused; the kernels map it to the open file. The Java kernel also keeps the path given to
+-- `open`, and `fstat`, `fchmod`, `fchown` and `futimes` act on that path there. Every
+-- binding that takes a handle fails with "EBADF", without reaching the operating system, unless
+-- `open` returned it and `close` has not yet been asked to close it.
 
 
 {-| Opens the file at the POSIX path given second with the open mode given first, and returns
@@ -518,7 +532,7 @@ kFutimes =
 
 {-| Reads from an open handle at the offset given second (0 when it is negative) as many
 bytes as the third argument says, stopping at the end of the file, or to the end of the file when
-the third argument is negative.
+the third argument is negative. On the JVM one read gives at most 2,147,483,631 bytes.
 -}
 kReadFromOffset : Int -> Int -> Int -> Task ( String, String ) Bytes
 kReadFromOffset =
@@ -540,15 +554,15 @@ kFtruncate =
     Eco.Kernel.FileSystem.ftruncate
 
 
-{-| Flushes an open handle's data and metadata to the storage device (`fsync`).
+{-| Flushes an open handle's data and metadata to the storage device.
 -}
 kFsync : Int -> Task ( String, String ) ()
 kFsync =
     Eco.Kernel.FileSystem.fsync
 
 
-{-| Flushes an open handle's data to the storage device (`fdatasync`; natively on macOS,
-`F_FULLFSYNC`, falling back to `fsync`).
+{-| Flushes an open handle's data to the storage device. Some of the metadata may be left
+unwritten.
 -}
 kFdatasync : Int -> Task ( String, String ) ()
 kFdatasync =

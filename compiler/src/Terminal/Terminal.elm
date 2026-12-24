@@ -11,12 +11,11 @@ of the program names and hands it the rest of the command line, and it offers
 the builders that describe a command's flags and positional arguments.
 
 The descriptions built here (`Flags` and `Args`, with the types in
-`Terminal.Terminal.Internal`) do not parse anything. They are used for help
-text, the overview of all commands, and suggestions for a mistyped flag. Each
-command parses its own arguments in its `run` function, which is written
-separately, so a command's description and its parsing agree only because they
-are kept in agreement by hand; `Terminal.Terminal.Internal` explains this
-split.
+`Terminal.Terminal.Internal`) do not parse anything. They are for help text, the
+overview of all commands, and errors about a flag that is unknown or repeated.
+Parsing is left to a command's `run` function, and nothing here
+checks that a command's description and its parsing agree;
+`Terminal.Terminal.Internal` explains this split.
 
 A _registration_ is a `Maybe Command`: `enabled` makes a command available, and
 `disabled` stands in place of a command that is kept in the code but left out
@@ -71,13 +70,13 @@ command registrations.
 With no arguments, or with `--help` as the only argument, it shows the overview
 of the enabled commands. With `--version` as the only argument it prints
 `Compiler.Elm.Version_Build.userFacing` to stdout and exits with code 0.
-Otherwise the first argument names the command, and an unknown name is reported
-with suggestions. If `--help` is any of the remaining arguments before the first
-`--` (`wantsHelp`), the command's help is shown; a `--help` after it belongs to
-the program `eco run` starts. Otherwise the command's `run` is given the remaining arguments,
-and either the task it returns runs or the parse error it returns is reported.
-Help, the overview and the error messages are printed and exited with as
-`Terminal.Terminal.Error` describes.
+Otherwise the first argument names the command, and an unknown name is reported,
+with similar command names if there are any. If `--help` is among the remaining
+arguments before the first `--` (`wantsHelp`), the command's help is shown; a
+`--help` after the `--` is left to the command. Otherwise the command's `run` is
+given the remaining arguments, and either the task it returns runs or the parse
+error it returns is reported. Help, the overview and the error messages are
+printed, and the program exits, as `Terminal.Terminal.Error` describes.
 
 -}
 app : D.Doc -> D.Doc -> List (Maybe Command) -> Task Never ()
@@ -124,10 +123,9 @@ app intro outro registrations =
 -- ====== THE PROGRAM'S ARGUMENTS ======
 
 
-{-| Splits a command's arguments at the first `--`: the arguments before it, and
-those after it, which belong to the program `eco run` starts. The `--` itself is
-in neither list. Without a `--`, the second list is empty. Later `--` and empty
-strings are kept.
+{-| Splits a command's arguments at the first `--` into those before it and those
+after it. The `--` itself is in neither list. Without a `--`, the second list is
+empty. Later `--` and empty strings are kept.
 -}
 splitAtSeparator : List String -> ( List String, List String )
 splitAtSeparator chunks =
@@ -150,8 +148,8 @@ splitAtSeparatorHelp revBefore chunks =
             splitAtSeparatorHelp (arg :: revBefore) rest
 
 
-{-| Whether the arguments ask for the command's help: `--help` among the
-arguments before the first `--`.
+{-| Tells whether the arguments ask for the command's help, by a `--help` before
+the first `--`.
 -}
 wantsHelp : List String -> Bool
 wantsHelp chunks =
@@ -213,7 +211,7 @@ more f fs =
 
 {-| Creates the description of a flag that takes a value, from the flag's name
 without its leading dashes, the description of its kind of value, and the
-sentence shown for it in help.
+text shown for it in help.
 -}
 flag : String -> Parser -> String -> Flag
 flag =
@@ -221,7 +219,7 @@ flag =
 
 
 {-| Creates the description of a flag that takes no value and is either present
-or absent, from the flag's name without its leading dashes and the sentence
+or absent, from the flag's name without its leading dashes and the text
 shown for it in help.
 -}
 onOff : String -> String -> Flag
@@ -266,11 +264,8 @@ dotdotdot requiredArgs repeatedArg =
 
 
 {-| Returns an arguments description whose alternatives are those of every
-description in the list, in list order.
-
-When the arguments fit none of the alternatives, the error holds one problem
-per alternative, and `Terminal.Terminal.Error` shows the most relevant one.
-
+description in the list, in list order. Help shows a usage line for each
+alternative.
 -}
 oneOf : List Args -> Args
 oneOf listOfArgs =

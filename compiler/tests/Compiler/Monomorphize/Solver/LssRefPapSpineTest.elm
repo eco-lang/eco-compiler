@@ -229,9 +229,8 @@ runWith srcModule =
         defaults =
             Config.defaultLss
     in
-    -- NoPreMono (plans/staging-honesty-and-production-test-pipeline.md P1.4): this pins an LSS
-    -- analysis rule on a hand-written shape that pre-mono alias forwarding / eta-expansion
-    -- rewrite before the solver sees it.
+    -- Without the pre-monomorphization passes: the tests need the fixture's hand-written shape, and
+    -- alias forwarding or eta-expansion would rewrite it before the solver sees it.
     Pipeline.runSolverMonoWithLimitsNoPreMono Config.defaultLimits
         { defaults | enabled = True }
         srcModule

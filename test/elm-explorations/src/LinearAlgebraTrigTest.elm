@@ -1,10 +1,11 @@
 module LinearAlgebraTrigTest exposing (main)
 
 {-| The three functions of elm-explorations/linear-algebra that call tan, sin or cos:
-`Matrix4.makePerspective`, `makeRotate` and `rotate`. Natively and on the JVM they use the platform's
-library, as `Basics.tan/sin/cos` do, so they may differ from node in the last bit (ruling M6 of
-plans/eco-0.3.0-elm-explorations.md); every element is printed rounded to 12 decimal places. The
-expected output is stock Elm's.
+`Math.Matrix4.makePerspective`, `makeRotate` and `rotate`.
+
+Natively and on the JVM they use the platform's library, as `Basics.tan`, `sin` and `cos` do, so
+they may differ from node in the last bit. Every number is therefore printed rounded to 12 decimal
+places. The expected output is stock Elm's.
 
 -}
 
@@ -20,12 +21,14 @@ import Math.Matrix4 as M4 exposing (Mat4)
 import Math.Vector3 as V3 exposing (vec3)
 
 
+{-| Rounds to 12 decimal places.
+-}
 round12 : Float -> Float
 round12 x =
     toFloat (round (x * 1.0e12)) / 1.0e12
 
 
-{-| The 16 elements of `mat`, column-major, rounded.
+{-| Returns the 16 elements of `mat` in column-major order, each rounded by `round12`.
 -}
 elements : Mat4 -> List Float
 elements mat =
@@ -36,6 +39,8 @@ elements mat =
     List.map round12 [ r.m11, r.m21, r.m31, r.m41, r.m12, r.m22, r.m32, r.m42, r.m13, r.m23, r.m33, r.m43, r.m14, r.m24, r.m34, r.m44 ]
 
 
+{-| A matrix with no zero element, for `rotate` to act on.
+-}
 m : Mat4
 m =
     M4.fromRecord
@@ -55,6 +60,8 @@ main =
         }
 
 
+{-| Logs the values that the expected output lists.
+-}
 report : ()
 report =
     let

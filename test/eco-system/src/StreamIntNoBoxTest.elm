@@ -1,10 +1,12 @@
 module StreamIntNoBoxTest exposing (main)
 
-{-| Int values through in-memory streams (plans/primitive-boxing-elimination.md
-step 7): `Stream.fromList` enqueues them raw (`enqueue_Int`), the stream's queues
-keep them raw, and `read` hands them to Elm raw (its Task records the kind). A
-custom transformation with an Int state (`custom_Int`) keeps its state raw and
-its outputs raw. Nothing is boxed.
+{-| An Int that passes through an in-memory stream stays a raw machine number: in the call that
+enqueues it, in the stream's queues, and in the result of the read. The same holds for the state and
+the outputs of a custom transformation whose state is an Int. If a step on the way boxed the Ints,
+the program would give the same results and only be slower.
+
+The `BOXES` line is therefore the main check: it is the number of boxed Ints, Floats and Chars the
+program may allocate. Only the JIT harness counts them. The other lines check the sums.
 
 -}
 
@@ -20,11 +22,16 @@ import System
 import Task exposing (Task)
 
 
+{-| Returns the sum of the Ints a stream gives until it closes.
+-}
 sumAll : Stream.Readable Int -> Task Stream.Error Int
 sumAll r =
     Stream.readUntilClosed (\v acc -> Ok (acc + v)) 0 r
 
 
+{-| The running sums of 1 to 4, from a custom transformation with an Int state that sends each new
+state.
+-}
 running : Task Stream.Error (List Int)
 running =
     T.custom (\acc v -> T.Send { state = acc + v, send = [ acc + v ] }) 0

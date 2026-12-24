@@ -1,19 +1,26 @@
 module Compiler.GenerateMlir.HashedSpineTest exposing (suite)
 
-{-| Tests `Compiler.GenerateMlir.HashedSpine` on hand-built monomorphized expressions
-(plans/hashed-result-workers.md).
+{-| Tests `Compiler.GenerateMlir.HashedSpine`, which moves a `Hash.hashed` call to the
+constructor calls that build its argument, on hand-built monomorphized expressions. A
+value is the same with or without the move, so a program's results would not show
+that the move had stopped happening.
 
-  - `push` puts the `Hash.hashed` call on both branches of an `if` and gives the `if` the type
-    `Hashed T`, leaving its condition alone; on a `case`'s inline leaf and on its shared branches,
-    leaving a jump; and leaves a self tail call as it is.
-  - `worthPushing` holds for an `if` of a custom type with a constructor branch, and not for one
-    whose branches are only variables, nor for an `if` of type `Int`.
-  - `promote` gives a worker to a function whose result is hashed and that builds a constructor, but
-    not to one hashed alike whose result is only a variable (demanded, not kept); not to one
-    `excluded` names; and to nothing while `hashedSpine` is off.
+The type is `T`, a custom type with a constructor `A Int`.
 
-Among what is not tested: the generated MLIR (the E2E tests `test/eco-system/src/HashedSpineTest.elm`
-and `HashedWorkerTest.elm` check it, with the values), and `census`.
+  - `push` puts the `Hash.hashed` call on both branches of an `if`, gives the `if` the
+    type `Hashed T` and leaves its condition alone. On a `case` it puts the call on the
+    inline leaf and on the shared branch, and leaves a jump as it is. It leaves a self tail
+    call as it is.
+  - `worthPushing` holds for an `if` of type `T` with a constructor call in a branch, and
+    not for one whose branches are variables, nor for an `if` of type `Int`.
+  - `promote` gives a worker to a function whose result is hashed and that builds a
+    constructor. A function whose result is hashed but is only a variable is counted in
+    `demanded` and gets no worker. The builder gets none when `excluded` holds for it, and
+    nothing is promoted or counted while `hashedSpine` is off.
+
+Among what is not tested: `push` through a `let` or a destructuring, promotion through
+a chain of calls, and `census`; nor the generated MLIR and the values, which
+`test/eco-system/src/HashedSpineTest.elm` and `HashedWorkerTest.elm` check.
 
 -}
 
@@ -29,6 +36,8 @@ import Kv
 import Test exposing (Test)
 
 
+{-| The tests of `push`, `worthPushing` and `promote`.
+-}
 suite : Test
 suite =
     Test.describe "Compiler.GenerateMlir.HashedSpine"
@@ -92,26 +101,36 @@ suite =
 -- ====== FIXTURES ======
 
 
+{-| Returns the keys of a table in ascending order.
+-}
 keys : Kv.Kv Int a -> List Int
 keys kv =
     List.sort (Kv.foldUnordered (\k _ acc -> k :: acc) [] kv)
 
 
+{-| The module `Main`, which defines `T` and the functions.
+-}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical Pkg.dummyName "Main"
 
 
+{-| The custom type `T`.
+-}
 tT : Mono.MonoType
 tT =
     Mono.mCustom home "T" []
 
 
+{-| The type `Hashed T`.
+-}
 hashedT : Mono.MonoType
 hashedT =
     Mono.mCustom (ModuleName.Canonical Pkg.dummyName "Hash") "Hashed" [ tT ]
 
 
+{-| The call of `Hash.hashed` at `T -> Hashed T`, without its argument.
+-}
 template : HashedSpine.Template
 template =
     let
@@ -125,11 +144,15 @@ template =
     }
 
 
+{-| Returns the call of `Hash.hashed` on `arg`, as `push template` makes it on a leaf.
+-}
 hashedOf : Mono.MonoExpr -> Mono.MonoExpr
 hashedOf arg =
     Mono.MonoCall template.region template.func [ arg ] template.resultType template.callInfo
 
 
+{-| The call information of a direct call with all the arguments.
+-}
 directInfo : Mono.CallInfo
 directInfo =
     let
@@ -139,16 +162,22 @@ directInfo =
     { info | callKind = Mono.CallDirectKnownSegmentation, isSingleStageSaturated = True }
 
 
+{-| The SpecId of the constructor `A`, its index in `nodes`.
+-}
 ctorSpec : Int
 ctorSpec =
     2
 
 
+{-| The table of constructor shapes by SpecId, which holds only `A Int`.
+-}
 ctorBySpec : Kv.Kv Int Mono.CtorShape
 ctorBySpec =
     Kv.insert ctorSpec { name = "A", tag = 0, fieldTypes = [ Mono.MInt ] } Kv.empty
 
 
+{-| Returns the call `A n`.
+-}
 ctorCall : Int -> Mono.MonoExpr
 ctorCall n =
     Mono.MonoCall A.zero
@@ -158,21 +187,30 @@ ctorCall n =
         directInfo
 
 
+{-| The Bool variable `c`, the condition of the `if`s.
+-}
 cond : Mono.MonoExpr
 cond =
     Mono.MonoVarLocal "c" Mono.MBool
 
 
+{-| The variable `t` of type `T`, a leaf that builds nothing.
+-}
 tVar : Mono.MonoExpr
 tVar =
     Mono.MonoVarLocal "t" tT
 
 
+{-| The expression `if c then A 1 else t`.
+-}
 ifExpr : Mono.MonoExpr
 ifExpr =
     Mono.MonoIf [ ( cond, ctorCall 1 ) ] tVar tT
 
 
+{-| A `case` on `x` whose decision tree is one leaf holding `A 1`, with `A 2` as a shared
+branch that nothing jumps to.
+-}
 caseExpr : Mono.MonoExpr
 caseExpr =
     Mono.MonoCase "x"
@@ -182,16 +220,22 @@ caseExpr =
         tT
 
 
+{-| The SpecId of the function whose body is `ifExpr`, its index in `nodes`.
+-}
 builderSpec : Int
 builderSpec =
     1
 
 
+{-| The SpecId of the function whose result is only a variable, its index in `nodes`.
+-}
 passThroughSpec : Int
 passThroughSpec =
     3
 
 
+{-| Returns the call of the function `specId` on 0, with the result type `T`.
+-}
 callOf : Int -> Mono.MonoExpr
 callOf specId =
     Mono.MonoCall A.zero
@@ -201,6 +245,9 @@ callOf specId =
         directInfo
 
 
+{-| Returns the definition of a function `Int -> T` with the given body, whose lambda has
+the id `uid`.
+-}
 closureOf : Int -> Mono.MonoExpr -> Mono.MonoNode
 closureOf uid body =
     Mono.MonoDefine
@@ -219,8 +266,9 @@ closureOf uid body =
         (Mono.mFunction Mono.topPoison [ Mono.MInt ] tT)
 
 
-{-| 0: main, hashing a call of each function; 1: a builder whose `if` builds a constructor; 2: the
-constructor; 3: a pass-through whose result is only its variable.
+{-| The nodes of the program that `promote` is tested on, by SpecId. Node 0 is a pair of
+the `Hash.hashed` of a call of each function. Node 1 is the builder, node 2 the constructor
+`A`, and node 3 the pass-through.
 -}
 nodes : Array.Array (Maybe Mono.MonoNode)
 nodes =

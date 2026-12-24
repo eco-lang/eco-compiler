@@ -1,12 +1,11 @@
 module Compiler.MonoOpt.InlineSimplifyNamesTest exposing (suite)
 
-{-| The fresh names of the post-monomorphization inliner, `mono_inline_<n>`, are
-numbered per node (plans/incremental-front-end-03-order-free-output.md, step
-B2): the counter starts again in each node and is kept across that node's
-rounds.
+{-| The post-monomorphization inliner, `Compiler.MonoOpt.InlineSimplify`, gives the names it binds
+in a copied body fresh names, `mono_inline_<n>`. The numbers are counted per node of the graph. If
+two binders of one node got the same number, one could hide the other; if the count ran on from
+node to node, the names in one function would depend on the others.
 
-The fixture (`TestLogic.TestPipeline.runToMono`, then
-`Compiler.MonoOpt.InlineSimplify.optimize` with a post-mono threshold of 40):
+The fixture, inlined with a cost threshold of 40:
 
     twice : Int -> Int
     twice x =
@@ -24,15 +23,14 @@ The fixture (`TestLogic.TestPipeline.runToMono`, then
     testValue =
         go 7
 
-In `go`, the first round inlines `wrap`; the second inlines the two calls of
-`twice` that `wrap`'s body brought. Arguments used twice keep their
-`let`s, so the fresh names survive simplification. The tests establish:
+Inlining `wrap` into `go` brings two calls of `twice` with it, which are inlined there too. `wrap`
+and `twice` use their parameters twice, so that the `let` of an argument that is computed, and its
+fresh name with it, survives simplification. The tests establish:
 
-  - in every node, no two `mono_inline_<n>` binders are equal, though `twice`
-    was inlined into `go` in two rounds;
-  - every node's binders are the same under the order-shuffle switch with
-    seeds 0 to 6 (`test.shuffle`), which permute the order the inliner rewrites
-    the nodes in: a node's names do not depend on the other nodes.
+  - no node binds the same `mono_inline_<n>` twice, and `go` binds at least two of them;
+  - the names each node binds are the same under the seeds 0 to 6 of the setting `test.shuffle`.
+    A seed other than 0 permutes the node numbers, and so can change the order the inliner takes
+    the nodes in.
 
 -}
 
@@ -60,6 +58,8 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The two tests of the module docstring.
+-}
 suite : Test
 suite =
     Test.describe "mono_inline_<n> names are per node (plans/incremental-front-end-03 B2)"
@@ -79,7 +79,7 @@ suite =
                         Expect.all
                             [ \_ -> Expect.equal [] dups
                             , \_ ->
-                                -- Round 1 binds `wrap`'s argument, round 2 `twice (n + 1)`'s: fresh names from both rounds in `go`.
+                                -- With fewer, the check above says nothing about `go`.
                                 bindersOf "Test_go_" a.monoGraph
                                     |> List.filter isFresh
                                     |> List.length
@@ -99,11 +99,15 @@ suite =
         ]
 
 
+{-| Tells whether a name starts as the inliner's fresh names do.
+-}
 isFresh : String -> Bool
 isFresh =
     String.startsWith "mono_inline_"
 
 
+{-| Tells whether a name occurs more than once in `names`.
+-}
 hasDuplicate : List String -> Bool
 hasDuplicate names =
     case List.sort names of
@@ -115,8 +119,8 @@ hasDuplicate names =
                 |> Tuple.second
 
 
-{-| Every node's binders (let, destructuring, local tail function and its
-parameters, closure parameters), by spec symbol.
+{-| Returns the names bound in each function or value definition of the graph, paired with the
+symbol of its specialization. The parameters of a tail function are included.
 -}
 nodeBinders : Mono.MonoGraph -> List ( String, List String )
 nodeBinders (Mono.MonoGraph g) =
@@ -135,6 +139,8 @@ nodeBinders (Mono.MonoGraph g) =
             )
 
 
+{-| Returns the names bound in the definitions whose symbol starts with `prefix`.
+-}
 bindersOf : String -> Mono.MonoGraph -> List String
 bindersOf prefix graph =
     nodeBinders graph
@@ -142,6 +148,9 @@ bindersOf prefix graph =
         |> List.concatMap Tuple.second
 
 
+{-| Returns the names that `let`s, destructurings, local tail functions with their parameters, and
+closure parameters bind in an expression.
+-}
 binders : Mono.MonoExpr -> List String
 binders =
     Traverse.foldExpr
@@ -165,8 +174,8 @@ binders =
         []
 
 
-{-| The fixture monomorphized under `test.shuffle` `seed` (`runToMonoWith`),
-then through the inliner (`inlineConfig`).
+{-| Returns the graph of the fixture, monomorphized with `test.shuffle` set to `seed` and then
+inlined with `inlineConfig`.
 -}
 inlined : Int -> Result String { monoGraph : Mono.MonoGraph }
 inlined seed =
@@ -174,7 +183,7 @@ inlined seed =
         |> Result.map (\a -> { monoGraph = Tuple.first (MonoInlineSimplify.optimize inlineConfig a.monoGraph) })
 
 
-{-| `Config.default.inline` with a threshold high enough for `wrap` to be inlined.
+{-| The default inliner settings with a threshold high enough for `wrap` to be inlined.
 -}
 inlineConfig : Config.InlineConfig
 inlineConfig =
@@ -185,8 +194,8 @@ inlineConfig =
     { d | postMonoThreshold = 40 }
 
 
-{-| `test.shuffle` set to `seed` (`Compiler.Monomorphize.Shuffle`): SpecIds,
-so the order nodes are rewritten in, permuted.
+{-| Returns the production configuration with `test.shuffle` set to `seed`, which permutes the
+SpecIds as `Compiler.Monomorphize.Shuffle` describes.
 -}
 shuffled : Int -> Config.EcoConfig
 shuffled seed =
@@ -200,7 +209,7 @@ shuffled seed =
     { d | test = { t | shuffle = seed } }
 
 
-{-| The fixture of the module comment.
+{-| The program shown in the module docstring.
 -}
 fixture : Src.Module
 fixture =

@@ -1,13 +1,17 @@
 module TemplateCallbackFunctionValueTest exposing (main)
 
-{-| A top-level function defined by an `if` on two lambdas, passed as the callback of a JsArray,
-String or List template (plans/eco-span-03, 04, 05). Global optimization moves such a definition into a
-CAF, and its specialization takes one argument and applies the CAF's closure, so it is not a callee the
-template may call directly with all of the callback's arguments: AbiCloning must not stamp it.
-`Array.foldl` used to name it as its callee, and lowering then crashed on the call's argument count.
+{-| Code generation can replace a call of an array, `String` or `List` function by a _template_, a
+loop that calls the callback's code directly. That is right only when the code is known and takes
+all of the callback's arguments at once.
 
-`step x acc = x - acc`: foldl over [1,2,3] from 0 is 1, 1, 2; foldr is 3, -1, 2. `double` doubles,
-`next` moves a Char on by one code point.
+The callbacks here are top-level functions defined by an `if` on two functions. The compiler moves
+such a definition into a top-level value that is computed once and holds the chosen closure. What
+is left under the name `step` takes one argument and applies that closure, while a fold passes two.
+`Compiler.MonoOpt.AbiCloning` must not name it as a template's callee: with `step` named for
+`Array.foldl`, the call would have the wrong number of arguments and lowering would crash.
+
+`step x acc` is `x - acc`, so over [1,2,3] from 0 `foldl` goes through 1, 1, 2 and `foldr` through
+3, -1, 2.
 
 -}
 
@@ -22,6 +26,9 @@ import Array
 import Html exposing (text)
 
 
+{-| Returns the sum of 1 to `n`. A recursive call in the condition of each callback's `if`, meant to
+keep the choice of lambda from being made at compile time.
+-}
 sumTo : Int -> Int
 sumTo n =
     if n <= 0 then
@@ -31,6 +38,8 @@ sumTo n =
         n + sumTo (n - 1)
 
 
+{-| Subtracts the accumulator from the element: the condition is false, as `sumTo 3` is 6.
+-}
 step : Int -> Int -> Int
 step =
     if sumTo 3 > 20 then
@@ -40,6 +49,8 @@ step =
         \a b -> a - b
 
 
+{-| Doubles its argument, by the second lambda of its `if`.
+-}
 double : Int -> Int
 double =
     if sumTo 3 > 20 then
@@ -49,6 +60,8 @@ double =
         \a -> a * 2
 
 
+{-| Returns the character one code point on, by the second branch of its `if`.
+-}
 next : Char -> Char
 next =
     if sumTo 3 > 20 then

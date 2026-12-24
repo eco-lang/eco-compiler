@@ -1,39 +1,55 @@
 module DecodeFailureInCombinatorTest exposing (main)
 
-{-| A decoder that fails inside a combinator, by running out of bytes, by `Bytes.Decode.fail`, or by invalid UTF-8, makes the whole `decode` return `Nothing`, and later decodes still work.
+{-| A decoder that fails inside a combinator, by running out of bytes, by `Bytes.Decode.fail`, or by
+invalid UTF-8, makes the whole `decode` return `Nothing`, and later decodes still work.
 
-Every decoder runs through `run`, which passes it through `hide` before calling `decode` on the given bytes. Each entry of `results` compares one decode with the expected `Maybe` and logs `"ok"` on a match; `bad` lists the labels of the entries that did not match, and is expected to be empty.
+Every decoder runs through `run`, which passes it through `hide` before calling `decode` on the
+given bytes. Each entry of `results` compares one decode with the expected `Maybe` and logs `"ok"`
+on a match; `bad` lists the labels of the entries that did not match, and is expected to be empty.
 
 What the tests establish:
 
-  - `map_oob`, `map2_first_oob`, `map2_second_oob`, `map3_last_oob`, `map4_last_oob`, `map5_last_oob`: `map` through `map5` give `Nothing` when the bytes run out before the first or the last of their decoders.
-  - `andThen_first_oob`, `andThen_second_oob`: `andThen` gives `Nothing` when the bytes run out before the first decoder, or in the decoder chosen from its result (a length of 5 with one byte left).
+  - `map_oob`, `map2_first_oob`, `map2_second_oob`, `map3_last_oob`, `map4_last_oob`,
+    `map5_last_oob`: `map` through `map5` give `Nothing` when the bytes run out before the first or
+    the last of their decoders.
+  - `andThen_first_oob`, `andThen_second_oob`: `andThen` gives `Nothing` when the bytes run out
+    before the first decoder, or in the decoder chosen from its result (a length of 5 with one byte
+    left).
   - `loop_body_oob`: a three-step `loop` over two bytes gives `Nothing`.
-  - `fail_in_map2`, `fail_in_map`, `fail_from_callback`, `fail_in_loop_step`: `fail` as an argument of `map2` or `map`, returned from an `andThen` callback followed by a `map`, or returned in the middle of a loop, gives `Nothing`.
+  - `fail_in_map2`, `fail_in_map`, `fail_from_callback`, `fail_in_loop_step`: `fail` as an argument
+    of `map2` or `map`, returned from an `andThen` callback followed by a `map`, or returned in the
+    middle of a loop, gives `Nothing`.
   - `string_invalid_in_map2`: `string 1` on the lone byte `0x80` fails inside `map2`.
-  - `string_trunc_in_loop`: a loop of length-prefixed strings fails when the second string is the single byte `0xC3`, the start of a two-byte character.
-  - `nested_inner_fails`, `nested_outer_fails_after_inner_ok`: a `decode` run inside an `andThen` callback can fail without failing the outer decode (giving `Just Nothing`), and an outer decode can fail after an inner one succeeded.
-  - `ok_map2`, `ok_map5`, `ok_loop`, `ok_callback`, `ok_nested`: the same combinators succeed with the expected values when the bytes are sufficient.
-  - `gc_pressure_failures`: 400 decodes whose `map` callbacks build large strings, each failing on a missing third byte, all give `Nothing`.
+  - `string_trunc_in_loop`: a loop of length-prefixed strings fails when the second string is the
+    single byte `0xC3`, the start of a two-byte character.
+  - `nested_inner_fails`, `nested_outer_fails_after_inner_ok`: a `decode` run inside an `andThen`
+    callback can fail without failing the outer decode (giving `Just Nothing`), and an outer decode
+    can fail after an inner one succeeded.
+  - `ok_map2`, `ok_map5`, `ok_loop`, `ok_callback`, `ok_nested`: the same combinators succeed with
+    the expected values when the bytes are sufficient.
+  - `gc_pressure_failures`: 400 decodes whose `map` callbacks build large strings, each failing on a
+    missing third byte, all give `Nothing`.
   - `repeated_failures`: 5000 four-step loops over three bytes all give `Nothing`.
-  - `after_failures_ok`: after those failures, a two-step loop over sufficient bytes decodes `[ ( 1, 2 ), ( 3, 4 ) ]`.
+  - `after_failures_ok`: after those failures, a two-step loop over sufficient bytes decodes
+    `[ ( 1, 2 ), ( 3, 4 ) ]`.
 
-Among what is not tested: the signed integer and float decoders, and big-endian reads under a combinator.
+Among what is not tested: the signed integer and float decoders, and big-endian reads under a
+combinator.
 
 ## eco
 
-Exercises the kernel (non-fused) decode-failure unwind of the bytes decode failure work
-(plans/bytes-decode-failure-unwind.md). A failing primitive read or `fail` throws a C++
-`BytesDecodeFailure` that `Elm_Kernel_Bytes_decode` in elm-kernel/src/bytes/BytesExports.cpp
-catches, as elm/bytes' JS throws and `_Bytes_decode` catches. Before that, the read returned the
-`Nothing` constant where `map`, `map2`, `andThen` and `loop` destructure an (offset, value)
-tuple, and the program crashed with SIGSEGV.
+These are the failures of the ordinary, unfused decoder. A failing read or `fail` in the native
+kernel throws a C++ exception, `BytesDecodeFailure`, which `Elm_Kernel_Bytes_decode` in
+`elm-kernel/src/bytes/BytesExports.cpp` catches. The combinators take apart the (offset, value) pair
+that a decoder returns, so a read that returned a `Nothing` to them instead could crash the program.
 
-`hide` selects the decoder at run time so the bytes fusion reifier
-(compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm) cannot resolve it; the
-CHECK-MLIR-NOT lines assert no fused read (`eco.span.read`, `eco.span.extract`, `eco.string.utf8_decode`) appears. The GC-pressure and repeated-failure
-lines would surface a leaked kernel root-stack record or scratch entry as a crash or a wrong
-value.
+The exception skips the code that would release the garbage collector's records of live values, and
+the kernel restores those itself. `gc_pressure_failures`, `repeated_failures` and
+`after_failures_ok` run many failures, so that a record left behind can show up as a crash or a
+wrong value.
+
+`hide` keeps the decoders from being fused, and the CHECK-MLIR-NOT lines assert that the program has
+no fused read.
 
 -}
 
@@ -73,6 +89,8 @@ import Bytes.Encode as E
 import Html exposing (text)
 
 
+{-| Encodes each number as one unsigned byte.
+-}
 bs : List Int -> Bytes
 bs xs =
     E.encode (E.sequence (List.map E.unsignedInt8 xs))
@@ -92,11 +110,15 @@ hide b d =
             D.fail
 
 
+{-| Decodes `b` with `d`, hidden from the compiler by `hide`.
+-}
 run : D.Decoder a -> Bytes -> Maybe a
 run d b =
     D.decode (hide b d) b
 
 
+{-| Returns `"ok"` when the two results are equal, and a text with the actual one otherwise.
+-}
 verdict : Maybe a -> Maybe a -> String
 verdict actual expected =
     if actual == expected then
@@ -106,11 +128,15 @@ verdict actual expected =
         "BAD got " ++ Debug.toString actual
 
 
+{-| A decoder for a little-endian 16-bit integer, which needs two bytes.
+-}
 u16 : D.Decoder Int
 u16 =
     D.unsignedInt16 Bytes.LE
 
 
+{-| Produces a decoder for `count` items, in read order, written as a `loop`.
+-}
 countLoop : Int -> D.Decoder a -> D.Decoder (List a)
 countLoop count item =
     D.loop ( count, [] )

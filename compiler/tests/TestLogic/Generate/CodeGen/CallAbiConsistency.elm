@@ -53,8 +53,8 @@ import TestLogic.TestPipeline exposing (runToMlir)
 documentation describes.
 
 It fails if compilation fails, and otherwise if any checked call has the wrong
-number of operands or an operand of the wrong type. Only the first such
-violation is reported.
+number of operands or an operand of the wrong type, reporting one violation for
+each such call.
 
 -}
 expectCallAbiConsistency : Src.Module -> Expectation

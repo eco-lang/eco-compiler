@@ -14,19 +14,19 @@ walking that body.
 
 A _lambda set_ is the set of function values that can flow through one arrow of
 a type. The solver's store gives each arrow a _set slot_, and a slot holds
-_members_: integer ids, each naming one function value, interned from string
-keys by `Compiler.Monomorphize.Solver.Engine`. The key's prefix says what kind of value
-it names: `l|` a source lambda, `g|` a global, `c|` an enum or box
-constructor, `k|` a kernel, `a|` a record accessor, and `p|<global>|<d>` a
-partial application of a global with `d` arguments supplied. A slot can
-instead be ⊤, the set that may hold anything, which is always sound and only
-loses precision. What a slot can hold and how writes combine is
-`Compiler.Monomorphize.Solver.Store`'s to say.
+_members_: integer ids, each naming one function value. Most are interned from
+an `Engine.MemberKey`, written here as `Engine.memberKeyToString` renders it:
+`g|` a global, `c|` a constructor referenced as an enum or a box, `k|` a kernel,
+`a|` a record accessor, and `p|<global>|<d>` a partial application of a global
+with `d` arguments supplied. A source lambda is named inside a signature by its
+raw id (`Engine.srcLambdaKey`), which is not interned. A slot can instead be ⊤,
+the set that may hold anything, which is sound and loses precision. What a slot
+can hold and how writes combine is `Compiler.Monomorphize.Solver.Store`'s to say.
 
-A slot that is not ⊤ claims to list every function that can reach its arrow,
-and a later stage may turn a call through a one-member set into a direct call.
-Much of this module is therefore deciding, where a set might be incomplete,
-whether to publish it or make it ⊤.
+A set that reads back as a list of members claims to be complete, and a later
+stage may turn a call through a one-member set into a direct call. Much of this
+module is therefore deciding, where a set might be incomplete, whether to
+publish it or make it ⊤.
 
 A definition's signature is an `Engine.LssSignature`, one `Engine.ArrowFact`
 per arrow of its _signature source type_. That type is the definition's stored
@@ -45,25 +45,30 @@ is asked for, and every member's signature is memoized in `lssSignatures`.
 The signatures of the globals a unit references are computed first, so that
 the unit itself is inferred inside one scratch store (`Engine.withScratchStore`)
 with no other inference nested in it. Every member's signature source type is
-loaded through that store's shared memo, so a recursive or sibling reference
-unifies with the member's own slots. Asking for the signature of a unit that is
+loaded through that store's shared memo, so a recursive or sibling call can
+connect to the member's own slots. Asking for the signature of a unit that is
 still being inferred crashes.
 
 Most of the file is the body walk, `walkExpr`. It is a fold over the typed
 expression that loads types and writes set facts; it translates nothing and
-creates no specializations. Lambda literals and references to named functions
-write their own member ids into their type's slots, a call applies its callee's
-signature, an `if` or `case` joins its branches into one result, and a `let`
-joins its right-hand side into the name's type. Each walked expression hands
-its parent a `WalkPoint`, which says whether the sets it carries are known to be
-complete.
+creates no specializations. In the ordinary case, lambda literals and references
+to named functions write their own member ids into their type's slots, a call of
+a global applies the global's signature, an `if` or `case` joins its branches into
+one result, and a `let` joins its right-hand side into the name's type. Where the
+functions of a part are not known, sets can be made ⊤ instead. Each walked expression
+hands its parent a `WalkPoint`, which says whether the sets it carries may be
+joined with others as they are.
 
-After the walk, each member's slots are read back into facts. Where a slot's
-contents arrive over a deferred inclusion edge from another of the same
-signature's slots, the fact records that ordinal in `sources`, and the caller
-installs the edge in its own store; members from any other inflow are copied
-into the fact. An empty fact means only that the body added nothing visible to
-that arrow, not that no function reaches it.
+After the walk, each member's slots are read back into facts. Members can reach a slot over
+deferred inclusion edges. In a fact that is not ⊤, an edge from another of the same signature's
+slots is recorded as that slot's ordinal in `sources`, and the caller installs the edge in its own
+store. Members that arrive in another way are copied into the fact, without the id of the lambda
+that is the definition's whole body. An empty fact does not say that no function reaches the
+arrow, and a caller that meets one writes no member there. Where the functions on the arrow would
+come out of the definition's body, that could make another set look complete, so
+`sealSignature` makes such a fact ⊤. Among the facts that can stay empty are
+those of functions the callers pass in, and of the definition itself and its
+partial applications.
 
 The module also exposes the helpers that write member ids along a type's
 arrows and the arity queries.
@@ -144,7 +149,7 @@ signatureFor global s0 =
 
 
 {-| Does what `signatureFor` does for a global whose id is already in hand
-(`Engine.globalRef`), so that a path that has the id need not look it up again.
+(`Engine.globalRef`).
 -}
 signatureForRef : Engine.GlobalRef -> Engine.S -> ( Engine.LssSignature, Engine.S )
 signatureForRef ref s0 =
@@ -251,15 +256,15 @@ injectLambdaMemberQualified arity srcLam funcVar s0 =
             s1
 
 
-{-| Mints a source lambda's member id with `Engine.lambdaInstanceMemberId`,
+{-| Gets a source lambda's member id with `Engine.lambdaInstanceMemberId`,
 writes it along `funcVar`'s result spine, and returns it. A lambda with no
 source id writes nothing and returns `Nothing`.
 
 The id is written into the first `arity` arrows, `arity` being the lambda's
 parameter count, except for a lambda that is the root of its definition and so
 was given its global's `g|` id. That id names the unapplied global, so it is
-written on the head arrow only, and the deeper arrows, which hold partial
-applications of the global, get its `p|` ids (`injectFoldedSuccessors`).
+written on the head arrow only, and the rest of those `arity` arrows, which hold
+partial applications of the global, get its `p|` ids.
 
 -}
 injectLambdaMemberQualifiedId : Int -> Maybe TypeIds.SrcLambdaId -> Vars.Variable -> Engine.S -> ( Maybe Int, Engine.S )
@@ -290,8 +295,9 @@ injectLambdaMemberQualifiedId arity srcLam funcVar s0 =
 
 
 {-| Returns the type whose arrows `global`'s signature ordinals count: its
-stored annotation if it has one, else `fallbackType`. Inference and every call
-site go through this, so that both count the same arrows.
+stored annotation if it has one, else `fallbackType`. Inference, `applyCalleeAt`
+and `connectRefSignature` choose a global's type here, so for an annotated global
+they count the same arrows.
 -}
 sigSourceTypeFor : TOpt.Global -> Can.Type TypeIds.MVarId -> Engine.S -> Can.Type TypeIds.MVarId
 sigSourceTypeFor global fallbackType s =
@@ -408,30 +414,29 @@ installSources ordinals slots dst s0 =
 
 
 {-| Makes ⊤ every unwritten set slot of `v`, the type of a function value or of
-a value holding functions, at an arrow the value _produces_ (LSS_045).
+a value holding functions, at an arrow the value _produces_.
 
 A slot that no one wrote and a slot whose functions are unknown look the same
 in the store, and a join of either with a slot that has members keeps just
-those members, which then read back as a complete set. So whoever puts a value
-into the store writes its members, and calls this for the arrows it knows
-nothing about.
+those members, which then read back as a complete set. This marks the arrows
+whose functions are unknown, once the members that are known have been written.
 
 An arrow is produced when the functions on it come from the value: the value
 itself, what it returns, and what it passes to a function it is given. The
 other arrows are _consumed_: the functions on them come from the value's
 callers, who write them. The first `skip` arrows of the result spine are left
-as they are; they hold the value and its partial applications, which the caller
-of this function names itself.
+as they are. They are meant to be the ones that hold the value itself and its
+partial applications, whose members are written separately.
 
-A slot with deferred edges is left alone, because reading it already gives ⊤
-when it has members and one of its sources is unwritten.
+A slot with deferred edges is left alone: an unwritten slot among its sources
+already keeps its members from reading back as a complete set.
 
 A written slot is left alone too, so `v` must be a type only this value has
 written. The type of a use can share its slots with other values' types, and
 then what is written there says nothing about this one: use `topProduced`.
 
-`loadedFrom` is the canonical type `v` was loaded from, when the caller has it
-(`arrowPolarities`).
+`loadedFrom` is the canonical type `v` was loaded from, when the caller has it.
+It only saves work: an alias known to hold no arrow is not walked.
 
 -}
 sealProduced : Int -> Maybe (Can.Type TypeIds.MVarId) -> Vars.Variable -> Engine.S -> Engine.S
@@ -577,7 +582,14 @@ arrowPolaritiesGo aliasMemo store pending seen acc =
                             arrowPolaritiesGo aliasMemo store rest seen acc
 
 
-{-| What `aliasBody` finds: the type holds no arrow, or the type to go on with.
+{-| What `aliasBody` finds behind a canonical type that may be an alias.
+
+`NoArrows` means the type is known to hold no arrow, so its Point need not be
+walked.
+
+`Body` carries the type to go on with, which is not an alias, or `Nothing` when
+the type is not known.
+
 -}
 type AliasBody
     = NoArrows
@@ -607,8 +619,8 @@ aliasBody aliasMemo maybeType =
             Body maybeType
 
 
-{-| The child Points of a structure, in the order `arrowPolaritiesGo` visits
-them; an arrow's are its argument and result.
+{-| Returns the child Points of a structure; a `FunL` arrow's are its argument
+and result. A `Fun1` arrow, which has no set slot, gives none.
 -}
 flatParts : Vars.FlatType -> List Vars.Variable
 flatParts flat =
@@ -629,8 +641,9 @@ flatParts flat =
             []
 
 
-{-| The canonical types of a structure's parts, in the order of `flatParts`.
-It is empty for an unknown type.
+{-| Returns the canonical types of the parts of a custom type, tuple or closed
+record, in the order of `flatParts`. Any other type, or an unknown one, gives
+none.
 -}
 canParts : Maybe (Can.Type TypeIds.MVarId) -> List (Can.Type TypeIds.MVarId)
 canParts maybeType =
@@ -666,11 +679,11 @@ pendParts produced types parts rest =
         List.map (pend Nothing) parts ++ rest
 
 
-{-| Writes into `useVar`, the loaded type of a use of a value, the sets of the
-value's own type `ownVar`, after sealing the arrows that type produces
-(`sealProduced`). `ownVar` is sealed and not `useVar`, whose slots may already
-hold another value's members. Only set slots are connected; the types are not
-unified.
+{-| Joins the arrow sets of `useVar`, the loaded type of a use of a value, with
+those of the value's own type `ownVar` (`joinArrowSets`), after sealing the
+arrows that type produces (`sealProduced`). `ownVar` is sealed and not `useVar`,
+whose slots may already hold another value's members. Only set slots are
+connected; the types are not unified.
 -}
 publishValue : Vars.Variable -> Vars.Variable -> Engine.S -> Engine.S
 publishValue ownVar useVar s0 =
@@ -684,10 +697,16 @@ arity, which hold the functions its body returns.
 
 A call gets these from the signature it instantiates. A reference has to be
 given them too, or the functions `g` returns would be missing from a set that
-other values reach (LSS_045). Nothing is done for the common type whose only
-arrows are those of the spine up to the declared arity.
+other values reach. Usually the type's only arrows are those of the spine up to
+the declared arity, and there is nothing to do.
 
-`fallbackType` is the reference's type, used where `g` has no annotation.
+A reference to a member of the unit being inferred is joined with that member's
+own slots. For any other global, an arrow that the reference produces and that is
+still unwritten is then made ⊤ (`sealProduced`), except those of the spine up to
+the declared arity.
+
+`fallbackType` is the reference's type. It also stands for the annotation where
+`g` has none.
 
 -}
 connectRefSignature : TOpt.Global -> Can.Type TypeIds.MVarId -> Vars.Variable -> Engine.S -> Engine.S
@@ -711,8 +730,9 @@ connectRefSignature g fallbackType useVar s0 =
 
 
 {-| Connects with `connect` the parameters of two function types for the first
-`n` arrows, and then what the two return, leaving the sets of those `n` arrows
-themselves unconnected.
+`n` arrows, but not those arrows' own sets, and then what is left of the two
+types. When one of them has fewer than `n` arrows, what is left where it runs out
+is connected whole, arrows included.
 -}
 connectPastSpine : (Vars.Variable -> Vars.Variable -> Engine.S -> Engine.S) -> Int -> Vars.Variable -> Vars.Variable -> Engine.S -> Engine.S
 connectPastSpine connect n own use s0 =
@@ -729,7 +749,7 @@ connectPastSpine connect n own use s0 =
                 connectPastSpine connect (n - 1) ownRes useRes (connect ownArg useArg s0)
 
             _ ->
-                -- The type variable that is the callee's result stands for the rest of the use's type.
+                -- One of the two types has no arrow here.
                 connect own use s0
 
 
@@ -746,7 +766,8 @@ unifyOrPoison a b s0 =
 
 
 {-| Tells whether a function type has an arrow other than the first `arity`
-arrows of its result spine.
+arrows of its result spine. The spine is not followed into a `Holey` alias, and
+any arrow in one counts.
 -}
 arrowBeyondSpine : Int -> Can.Type TypeIds.MVarId -> Bool
 arrowBeyondSpine arity t =
@@ -771,8 +792,7 @@ arrowBeyondSpine arity t =
 
 {-| One definition of an inference unit: the global, the type its signature is
 read from, and the body to walk, which is `Nothing` for a node with no
-expression to walk (a constructor, enum, box or manager node, or an unknown
-global).
+expression to walk, such as a constructor or a port, and for an unknown global.
 
 `tailArgs` is non-empty only for a tail-recursive member of a cycle. Its body
 is typed at the function's result while `sigType` is the whole function type,
@@ -787,12 +807,12 @@ type alias UnitMember =
     }
 
 
-{-| Infers the signatures of the whole unit `global` belongs to, memoizes each
-member's, and returns `global`'s.
+{-| Infers the signatures of the whole unit the global `ref` belongs to, memoizes
+each member's, and returns that of `ref`.
 
-The unit's members are marked as in progress for the duration. A `global` that
-is not itself one of the members, a cycle group's handle, is given a trivial
-placeholder.
+The unit's members are marked as in progress for the duration. When `ref` is
+not itself one of the members, as a cycle group's handle is not, it is given a
+trivial placeholder.
 
 -}
 inferUnit : Engine.GlobalRef -> Engine.S -> ( Engine.LssSignature, Engine.S )
@@ -849,12 +869,12 @@ memberIds members s0 =
         members
 
 
-{-| Returns the members of the inference unit `global` belongs to: every value
-and function definition of a `TOpt.Cycle`, or the one definition otherwise.
-`global` is never a `Link`, which `signatureFor` follows first.
+{-| Returns the members of the inference unit the global `ref` belongs to: every
+value and function definition of a `TOpt.Cycle`, or the one definition
+otherwise.
 
-A constructor, enum, box, manager, kernel, link or unknown global becomes a
-member with no body, which contributes nothing to its signature.
+A global with no expression to walk, such as a constructor, a port or one with
+no node, becomes a member with no body.
 
 -}
 resolveUnit : Engine.GlobalRef -> Engine.S -> ( List UnitMember, Engine.S )
@@ -916,7 +936,7 @@ resolveUnit ref s0 =
                     ( [ memberOf global canType Nothing s0 ], s0 )
 
                 TOpt.Link _ ->
-                    -- `signatureFor` follows a link before inferring, and no link targets a link.
+                    -- Not reached: `signatureForRef` follows links before inferring.
                     ( [ memberOf global Can.TUnit Nothing s0 ], s0 )
 
                 TOpt.Manager ->
@@ -1012,8 +1032,9 @@ collectReferencedGlobals expr acc =
 
 
 {-| Infers the signatures of `members` inside the current scratch store: loads
-each member's signature type through the shared memo, walks the bodies, and
-reads the slots back into signatures, in member order.
+each member's signature type through the shared memo, walks the bodies, reads
+the slots back into signatures, in member order, and seals them
+(`sealSignature`).
 
 Under `lss.qCensus`, the unit's recorded constraints are then compared with the
 store's answer and counted, and the constraint log is cleared, so that the same
@@ -1054,13 +1075,15 @@ inferUnitInScratch members s0 =
 
 
 {-| Makes ⊤ every fact of a member's signature that is empty at an arrow the
-member produces (`sealProduced`) past its declared `arity`: a function reaches
-the arrow and the walk did not see which. A caller that meets an empty fact
-writes nothing, and other values it joins there would read as the whole set.
+member produces (`sealProduced`), other than the first `arity` arrows of its
+result spine: a function may reach the arrow that the walk did not see. A caller
+that meets an empty fact writes no member there, and other values it joins there
+would read as the whole set.
 
-A fact stays empty when its slot is unified with one the callers write or with
-the member itself. `root` and `slots` are the member's type `sigType` as loaded and its
-arrow slots, in ordinal order, in the store the signature was read from.
+A fact stays empty when its slot is unified with that of an arrow the member
+does not produce, or with one of those first `arity` arrows. `root` and `slots`
+are the member's type `sigType` as loaded and its arrow slots, in ordinal order,
+in the store the signature was read from.
 
 -}
 sealSignature : Int -> Can.Type TypeIds.MVarId -> Vars.Variable -> Array Vars.Variable -> Engine.S -> Engine.LssSignature -> Engine.LssSignature
@@ -1134,8 +1157,8 @@ it is one.
 
 This id is removed from the member's facts when they are read back. A
 reference to the definition already names it with its `g|` member, and keeping
-the raw id would make the signature of every definition with a parameter
-non-trivial. Ids of lambdas inside the body are kept.
+the raw id would make the signature of every such definition non-trivial. Ids of
+lambdas inside the body are kept.
 
 -}
 selfIdOf : UnitMember -> Maybe Int
@@ -1152,9 +1175,10 @@ selfIdOf m =
 
 
 {-| Walks each member's body and joins the value it hands back into the member's
-loaded signature type, binding a tail-recursive member's arguments to that
-type's first arrows and joining at the arrow after them. A member with no body
-is only counted, under `lss.report`.
+loaded signature type. A tail-recursive member's arguments are bound to that
+type's first arrows, and its body is joined into what the type returns after
+them. The functions of an untracked body flow in as `flowUntracked` describes.
+A member with no body is only counted, under `lss.report`.
 -}
 walkMembers : List ( UnitMember, ( TOpt.Global, Vars.Variable, Array Vars.Variable ) ) -> Engine.S -> Engine.S
 walkMembers pairs s0 =
@@ -1203,9 +1227,10 @@ zonkSignatures pending acc s0 =
                     zonkSignatures rest (( gkey, sig ) :: acc) (censusSigFacts gkey sig s1)
 
 
-{-| Counts, under `lss.report`, every fact of `g`'s non-trivial signature that is
-not the default, one key per ordinal, naming its member count and class, its
-source count, whether it is ⊤ and its `rep`.
+{-| Counts, under `lss.report`, the facts of `g`'s signature as it was read back,
+before `sealSignature`. For a signature that is not trivial, every fact that is
+not the default is counted, one key per ordinal, naming its member count and
+class, its source count, whether it is ⊤ and its `rep`.
 -}
 censusSigFacts : TOpt.Global -> Engine.LssSignature -> Engine.S -> Engine.S
 censusSigFacts g sig s =
@@ -1270,9 +1295,9 @@ Each fact's `rep` is the smallest ordinal whose slot is unified with this one.
 A ⊤ slot gives a ⊤ fact of the same kind with no members. A slot with members
 gives them, unless there are more than `lss.maxSetSize` (when that is above 0),
 which gives ⊤. A slot with deferred edges is resolved by `sigResolveEdges`. An
-unwritten slot gives the default fact. The signature is trivial when every fact
-is the default, and its `residual` pairs the `rep` of each fact that carries
-members with those members.
+unwritten slot gives a fact with nothing but its `rep`. The signature is trivial
+when every fact is like that and has its own ordinal as `rep`. Its `residual`
+pairs the `rep` of each fact that carries members with those members.
 
 -}
 zonkSigGo : Maybe Int -> Array Vars.Variable -> Int -> List ( Int, Vars.Variable ) -> List Engine.ArrowFact -> Engine.S -> ( Engine.LssSignature, Engine.S )
@@ -1374,9 +1399,10 @@ zonkSigGo selfId slots n pending factsRev s0 =
                                     zonkSigGo selfId slots n rest (done :: factsRev) s5
 
 
-{-| Counts, under `lss.report`, a finished signature of `n` arrows by its number
-of arrows and by class: `arrowfree` for no arrows, `allflex` for a trivial
-signature, `hasTop` for one with a ⊤ fact, and `carrying` for the rest.
+{-| Counts, under `lss.report`, a signature of `n` arrows as it was read back,
+before `sealSignature`, by its number of arrows and by class: `arrowfree` for no
+arrows, `allflex` for a trivial signature, `hasTop` for one with a ⊤ fact, and
+`carrying` for the rest.
 -}
 censusSignature : Int -> List Engine.ArrowFact -> Bool -> Engine.S -> Engine.S
 censusSignature n facts trivial s =
@@ -1409,13 +1435,13 @@ from `srcs`, into the members and source ordinals of its fact.
 The edges are followed transitively. A slot unified with the slot of another
 ordinal is _promoted_: the ordinal goes into `sources` and the slot is not
 followed further, because the caller installs that edge itself. Any other slot
-is _internalized_: its members are collected and its own edges followed.
-Reaching a ⊤ slot, or a slot that is not a lambda set, makes the fact ⊤.
+is _internalized_: its members are collected and its own edges followed. An
+internalized slot that is ⊤, or is not a lambda set, makes the fact ⊤.
 
-Reaching an unwritten slot makes the fact ⊤ too when it would otherwise carry
-any members or source ordinals: values can arrive through that slot that
-neither the members nor the caller's edges account for, so a non-empty fact
-would claim a completeness it does not have. A fact that would be empty stays
+An internalized slot that is unwritten makes the fact ⊤ too when it would
+otherwise carry any members or source ordinals: values can arrive through that
+slot that neither the members nor the caller's edges account for, so a non-empty
+fact would claim a completeness it does not have. A fact that would be empty stays
 empty. `selfId` is removed from the collected members.
 
 -}
@@ -1460,8 +1486,9 @@ censusMixedSig members s =
 
 
 {-| Follows the deferred edges in `pending`, skipping visited slots, and returns
-the members and promoted ordinals collected so far (or `Nothing` once a ⊤ or
-non-set slot is reached), with whether an unwritten slot was crossed.
+the members and promoted ordinals collected so far, with whether an internalized
+slot was unwritten. The first part is `Nothing` once an internalized slot is ⊤ or
+not a lambda set (`sigResolveEdges`).
 -}
 sigEdgesGo : Array Vars.Variable -> Int -> List Vars.Variable -> List Int -> List Int -> List Int -> Bool -> Engine.S -> ( ( Maybe ( List Int, List Int ), Bool ), Engine.S )
 sigEdgesGo slots i pending visited accMembers accOrdinals sawFlex s0 =
@@ -1616,8 +1643,9 @@ repOrdinalGo slot i below s0 =
 
 {-| The names in scope during the walk that have a loaded type: let-bound names,
 and the parameters of lambdas and tail-recursive definitions, each mapped to
-the Point its type was loaded at. A use of the name joins its own type's set
-slots with that Point's.
+the Point of its type. A name bound by a pattern is not among them. A use of a
+name whose type mentions an arrow joins its own type's set slots with that
+Point's.
 -}
 type alias LetEnv =
     Dict Name Vars.Variable
@@ -1625,7 +1653,7 @@ type alias LetEnv =
 
 {-| What the walk of one expression hands its parent: the Point at which it
 loaded the expression's type, if any, and whether the sets in that type's slots
-can be trusted to list every function the value can hold.
+may be joined with those of other values as they are.
 
 The distinction matters where several values meet in one result, an `if` or
 `case` _hub_. Joining a branch whose sets may be incomplete with a branch that
@@ -1633,24 +1661,24 @@ has members would publish a set that looks complete and is not, so the hub
 joins its branches only when every branch is honest or a self call, and
 otherwise makes its arrows ⊤.
 
-`WpHonest` carries a Point whose sets are complete or ⊤: a lambda literal, a
-reference to a named function, a hub, a literal whose arrow-bearing parts are
-all honest, or a kernel boundary whose result was made ⊤. A use of a name in
-the `LetEnv` is also classed `WpHonest`, whatever its right-hand side was, so
-its sets may be incomplete.
+`WpHonest` carries a Point whose sets are taken to be complete or ⊤. Among such
+expressions are a lambda literal, a reference to a named function, a hub, a
+record, tuple or list literal whose arrow-bearing parts are all honest, a field of
+an honest record, and a kernel call whose result was made ⊤. The walk does not establish this for
+all of them. For one, a lambda whose body is an opaque call is `WpHonest`.
 
-`WpOpaque` carries a Point whose sets may be missing members: the result of a
-call, whose callee's signature can leave an arrow empty, or a literal with a
-part that is not honest. Joining it alone into a slot is still sound, because
-an empty set slot is not read as complete.
+`WpOpaque` carries a Point whose sets may be missing members, as they can be
+after a call whose callee's signature leaves an arrow empty. Where it left a slot
+unwritten, joining it alone into an unwritten slot leaves that one reading back
+as unwritten, not as a complete set.
 
 `WpSelf` is a tail call of the enclosing tail-recursive definition. Its value
 is one of the values the other branches produce, so a hub skips it.
 
 `WpNone` has no Point: the value's type has no arrow where one is looked for,
-or it is a form the walk does not track, such as a record field access, a
-pattern-bound name, an enum or box constructor call, or a literal with LSS
-disabled. A hub with such a branch is made ⊤.
+or the expression is one the walk does not track, such as a pattern-bound name,
+a field access on one, or a call of a box constructor. A hub with such a branch
+is made ⊤ when its own type mentions an arrow.
 
 -}
 type WalkPoint
@@ -1682,14 +1710,17 @@ wpPoint wp =
 it hands its parent.
 
 A lambda literal writes its own member along its type. A reference to a
-global, constructor, kernel or accessor writes its member on its type's head
-arrow, and for a global or constructor the members of its partial applications
-go on the arrows below, up to its declared arity. A call applies its
+global, constructor, kernel or accessor whose type is an arrow writes its member
+on that head arrow, and for a global or constructor the members of its partial
+applications go on the arrows below, up to its declared arity. A call applies its
 callee (`walkCall`) and then walks the callee and arguments as values. A `let`
-joins the right-hand side's flow into the name's loaded type and walks the body
-with the name in scope. An `if` or `case` joins its branches (`joinCfHub`), and
-a record, tuple, list or update joins its parts (`walkLiteral`). Anything else
-only has its children walked.
+joins the Point its right-hand side's walk gave, if any, into the name's loaded
+type, and hands on what the walk of its body gives, with the name in scope. An
+`if` or `case` joins its
+branches (`joinCfHub`), a record, tuple, list or update joins its parts
+(`walkLiteral`), and a field access joins the field (`walkAccess`). A tail call
+has its arguments walked and is `WpSelf`. A number, a string and a reference to
+a `Debug` function are among the forms that only give `WpNone`.
 
 -}
 walkExpr : LetEnv -> TOpt.Expr TypeIds.MVarId -> Engine.S -> ( WalkPoint, Engine.S )
@@ -1739,7 +1770,7 @@ walkExpr letEnv expr s0 =
 
         TOpt.VarCycle _ home name meta ->
             -- The `g|` member goes on the head arrow only; the arrows below
-            -- hold partial applications, which have `p|` members.
+            -- hold other values.
             withRefSignature (TOpt.Global home name)
                 meta
                 (withPapSuccessors (TOpt.Global home name)
@@ -1779,7 +1810,7 @@ walkExpr letEnv expr s0 =
                 TOpt.TailDef _ name args rhs defType _ ->
                     -- The rhs is typed at the result while `defType` is the
                     -- whole function type, so the arguments are bound to the
-                    -- first arrows and the rhs is joined at the arrow after.
+                    -- first arrows and the rhs is joined into what follows them.
                     case Store.loadTypeS defType s0 of
                         ( rhsVar, s1 ) ->
                             let
@@ -1841,16 +1872,16 @@ walkExpr letEnv expr s0 =
             walkLiteral letEnv "update" (List.map (\( ln, e ) -> ( A.toValue ln, e )) (DMap.toList fields)) (Just record) meta s0
 
         _ ->
-            -- Types inside one definition already share their Points
-            -- through the memo, so these forms add no set facts.
+            -- Literals, `VarDebug`, `Unit` and `Shader`: none has a child.
             case walkChildren letEnv (directChildren expr) s0 of
                 s1 ->
                     ( WpNone, s1 )
 
 
 {-| Walks a field access: the record's field and the access hold the same
-functions, so their sets are joined. The access is as honest as the record, and
-`WpNone` when the record's walk gave no Point.
+functions, so their sets are joined. The access is as honest as the record. It
+is `WpNone` when its type mentions no arrow, or when the record's walk gave no
+Point with such a field.
 -}
 walkAccess : LetEnv -> TOpt.Expr TypeIds.MVarId -> Name -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( WalkPoint, Engine.S )
 walkAccess letEnv record fieldName meta s0 =
@@ -1901,8 +1932,8 @@ untracked expr wp =
 
 {-| Walks a lambda literal: loads its type, writes its raw member id along the
 first arrows of that type (one per parameter), binds the parameters to those
-arrows' argument types, walks the body, and joins the body's value into the
-arrow after the last parameter. The lambda is `WpHonest`.
+arrows' argument types, walks the body, and joins the body's value into what the
+type returns after the last parameter. The lambda is `WpHonest`.
 -}
 walkFunction : List Name -> Maybe TypeIds.SrcLambdaId -> TOpt.Expr TypeIds.MVarId -> TOpt.Meta TypeIds.MVarId -> LetEnv -> Engine.S -> ( WalkPoint, Engine.S )
 walkFunction paramNames srcLam body meta letEnv s0 =
@@ -1930,9 +1961,9 @@ walkFunction paramNames srcLam body meta letEnv s0 =
 
 
 {-| Makes the functions of an untracked expression (`untracked`) flow into `dst`
-through a deferred edge from the slots of the expression's own type. When no one
-writes those slots, `dst` reads back as ⊤ if it has members and as empty if it
-has none, and `sealSignature` makes an empty arrow of a signature ⊤.
+from the slots of the expression's own type (`flowArrowSets`). An edge from a slot
+that no one writes keeps the known members of a slot in `dst` from reading back as
+a complete set.
 -}
 flowUntracked : TOpt.Expr TypeIds.MVarId -> WalkPoint -> Vars.Variable -> Engine.S -> Engine.S
 flowUntracked expr wp dst s0 =
@@ -1946,14 +1977,13 @@ flowUntracked expr wp dst s0 =
 
 
 {-| Walks a record, tuple, list or record update (`form` names which), whose
-parts are `elems`, keyed by field name or position, plus the updated record
-`maybeBase`.
+parts are `elems`, each with a key, which for a record or an update is the field
+name, plus the updated record `maybeBase`.
 
-With LSS enabled, the literal's type is loaded and each part's value is joined
-into the part of that type it fills (`joinLiteralElems`), the updated record
-into the whole. The result is `WpHonest` when the base, if any, is honest and
-every part whose type mentions an arrow is honest, and `WpOpaque` otherwise.
-The walk runs only with LSS enabled (`signatureFor`).
+The literal's type is loaded and each part's value is joined into the part of
+that type it fills (`joinLiteralElems`), the updated record into the whole. The
+result is `WpHonest` when the base, if any, is honest and every part whose type
+mentions an arrow is honest, and `WpOpaque` otherwise.
 
 -}
 walkLiteral : LetEnv -> String -> List ( String, TOpt.Expr TypeIds.MVarId ) -> Maybe (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( WalkPoint, Engine.S )
@@ -2103,9 +2133,8 @@ censusLitShapeMiss form s =
 {-| Joins each walk point's Point into its paired slot. The flag tells that the
 part is untracked (`untracked`), and then the slot's arrows are made ⊤, since
 the other parts' members would otherwise read as complete. An opaque part's
-sets may be incomplete, so they flow in through a deferred edge, which reads
-back as ⊤ where the part's own slot is unwritten. A pair with no slot or no
-Point is skipped.
+sets may be incomplete, so they flow in with `flowArrowSetsSig`. A pair with no
+slot, or a tracked part with no Point, is skipped.
 -}
 joinKeyedSlots : List ( Maybe Vars.Variable, ( Bool, WalkPoint ) ) -> Engine.S -> Engine.S
 joinKeyedSlots pairs s0 =
@@ -2138,9 +2167,9 @@ hands its parent. The callee and arguments themselves are walked by the caller.
 A global or cycle member is applied through its signature (`applyCalleeAt`), a
 kernel through what `KernelSetFacts` records about it (`kernelCallBoundary`),
 and a let-bound or parameter name through its loaded type (`localCalleeJoin`).
-A `Debug` function makes the arrows of every argument and of the result ⊤. A
-box constructor, or any other callee not listed, gives `WpNone`; an enum
-constructor takes no arguments, so it is never a callee.
+A `Debug` function makes the arrows of every argument and of the result ⊤. Any
+other callee, a box constructor or a `VarLocal` (not a `TrackedVarLocal`) among
+them, joins nothing and gives `WpNone`.
 
 -}
 walkCall : LetEnv -> TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( WalkPoint, Engine.S )
@@ -2159,12 +2188,9 @@ walkCall letEnv func args meta s0 =
             poisonCallBoundary args meta s0
 
         TOpt.TrackedVarLocal _ name _ ->
-            -- An untracked `VarLocal` is generated code's argument or record operand, never a callee.
             localCalleeJoin letEnv name args meta s0
 
         TOpt.VarBox _ _ _ ->
-            -- The payload's members reach the constructed value through
-            -- the arguments' walk, not through the callee.
             ( WpNone, s0 )
 
         _ ->
@@ -2174,16 +2200,16 @@ walkCall letEnv func args meta s0 =
 {-| Applies the global `g` to `args` at a call of type `meta.tipe`, joining the
 callee's parameters with the arguments and its remaining type with the call's,
 and writes the `p|` members of a partial application (`injectPapMemberInfer`).
-The result is `WpOpaque`, or `WpNone` when the callee is inert
-(`calleeInert`).
+The result is `WpOpaque`, except that it is `WpNone` when the callee is inert
+(`calleeInert`) and `WpHonest` when the call is poisoned, as described below.
 
 A member of the unit being inferred is loaded through the shared memo, so the
 call unifies with that member's own signature slots. When that unification
-makes the member's type infinite, as a polymorphically recursive call does
+makes the member's type infinite, as a polymorphically recursive call can
 (the member called at `List a` from inside its own unit), it is dropped and
 the call is poisoned instead (`poisonCallBoundary`, with the member's own
-arrows ⊤ too). Any other global is loaded as a fresh instantiation with its
-signature applied.
+arrows ⊤ too). Any other global that is not inert is loaded as a fresh
+instantiation with its signature applied.
 
 -}
 applyCalleeAt : TOpt.Global -> Can.Type TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( WalkPoint, Engine.S )
@@ -2202,12 +2228,7 @@ applyCalleeAt g funcFallbackType args meta s0 =
                                 injectPapMemberInfer g (List.length args) callVar s3
 
                             ( True, _ ) ->
-                                -- Polymorphic recursion (F7): the call uses the member at an
-                                -- instance of its own type, such as `List a` for `a`, and
-                                -- unifying it with the member's shared signature type made that
-                                -- type infinite. The unification is dropped (the store before it
-                                -- is kept) and the call is made opaque instead: the member's
-                                -- arrows and the call's arguments and result are ⊤.
+                                -- Continues from `s1`, the state before the unification.
                                 poisonCallBoundary args meta (Store.poisonArrowSets funcVar s1)
 
     else
@@ -2224,9 +2245,9 @@ applyCalleeAt g funcFallbackType args meta s0 =
                                     injectPapMemberInfer g (List.length args) callVar s3
 
 
-{-| Tells whether applying a callee could not touch any set slot: its signature
-is trivial, so no fact is written, and neither the call's type nor any
-argument's type mentions an arrow, so unifying them connects no slot.
+{-| Tells whether a call can be skipped as touching no set slot: the callee's
+signature is trivial, so there is no fact to write, and neither the call's type
+nor any argument's type mentions an arrow (`canTypeMentionsArrow`).
 -}
 calleeInert : Engine.LssSignature -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> Bool
 calleeInert sig args meta =
@@ -2241,10 +2262,10 @@ callVar`.
 
 When `g`'s declared arity is above `argCount`, the call's value is a partial
 application: its head arrow gets the `p|<g>|<argCount>` member, and each arrow
-below gets the member of the partial application with one more argument, up to
-the declared arity. The `g|` member of `g` itself is never written here, since
-it names the unapplied global. Nothing is written for a saturated call. The
-walk that calls it runs only with LSS enabled.
+below gets the member of the partial application with one more argument, as long
+as that is still below the declared arity. The `g|` member of `g` itself is not
+written here, since it names the unapplied global. Nothing is written for a
+saturated call.
 
 -}
 injectPapMemberInfer : TOpt.Global -> Int -> Vars.Variable -> Engine.S -> ( WalkPoint, Engine.S )
@@ -2269,9 +2290,9 @@ types, and the rest of the callee type with the call's own type, returning the
 call's loaded type. The unifications are best effort, so a mismatch is
 discarded.
 
-The callee type is unified whole, so when `funcVar` is a Point shared with
-other uses, those uses' types are merged. `applyCalleeAt` relies on this for a
-member of the unit being inferred, whose Point comes from the shared memo.
+The callee type is unified whole, so where it shares type variables or set slots
+with other uses, those uses' types change too. `applyCalleeAt` relies on this for
+a member of the unit being inferred, which it loads through the shared memos.
 
 -}
 unifyCallShape : Vars.Variable -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( Vars.Variable, Engine.S )
@@ -2367,8 +2388,9 @@ when the call's type mentions an arrow, the rest of that type flows into the
 call's loaded type, which is returned as `WpOpaque`.
 
 The name's Point is shared by all its uses, so only set slots are connected;
-the types themselves are never unified. A name not in scope,
-a type that runs out of arrows, or an arrow-free call gives `WpNone`.
+the types themselves are never unified. A name not in `letEnv`, such as one a
+pattern binds, a type that runs out of arrows, or an arrow-free call gives
+`WpNone`.
 
 -}
 localCalleeJoin : LetEnv -> Name -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( WalkPoint, Engine.S )
@@ -2456,8 +2478,8 @@ row. Each `PSFOpaque` parameter has its argument's arrows made ⊤, and a
 `PSFApplies` parameter is left alone. The call's arrows are made ⊤, giving
 `WpHonest`.
 
-The `widenedByKernel` counter is bumped once when anything was made ⊤, which a
-`Positional` row always does.
+The `widenedByKernel` counter is bumped once for a poisoned call and once for a
+call a `Positional` row was applied to.
 
 -}
 kernelCallBoundary : Name -> Name -> Name -> TOpt.Meta TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( WalkPoint, Engine.S )
@@ -2563,13 +2585,14 @@ standaloneMember key =
 
 
 {-| Returns the number of parameters `g` is declared with, following its `Link`
-node, if it has one. No link targets a link.
+node, if it has one.
 
-A constructor gives its arity, which may be 0, and a box gives 1. A definition
-whose body is a lambda gives the lambda's parameter count, and a member of a
-cycle the count of its own definition. A kernel alias gives the length of the
-outer arrow spine of the kernel's type. Every other case, including a
-definition with no parameters and an unknown global, gives 1.
+A `Ctor` node gives the constructor's arity, which may be 0, and a box gives 1.
+A definition whose body is a lambda gives the lambda's parameter count, and a
+member of a cycle the count of its own definition. A kernel alias gives the
+length of the outer arrow spine of the kernel's type. Every other case, including
+an enum constructor, a definition with no parameters and an unknown global,
+gives 1.
 
 -}
 declaredArityOf : TOpt.Global -> Engine.S -> Int
@@ -2656,8 +2679,10 @@ lambdaArity body =
             Nothing
 
 
-{-| Returns the number of arrows along a canonical type's outer spine, following
-aliases: 2 for `a -> b -> c`, and 3 for `(a -> b) -> List a -> List b -> c`.
+{-| Returns the number of arrows along a canonical type's outer spine: 2 for
+`a -> b -> c`, and 3 for `(a -> b) -> List a -> List b -> c`. An alias is followed
+to its body, but the body of a `Holey` one is read without the alias's arguments,
+so an arrow that an argument would add to the spine is not counted.
 -}
 canTypeArrowSpine : Can.Type TypeIds.MVarId -> Int
 canTypeArrowSpine t =
@@ -2748,8 +2773,8 @@ kernelAliasOfNode node s =
 {-| Returns, for every kernel that has a kernel alias among `nodes` (a definition
 whose body is exactly the kernel, `log = Elm.Kernel.Debug.log`), each alias's
 name with the arity it declares: the arrows along the outer spine of the alias
-body's type, aliases followed (`defineBodyArity`). `kernelDeclaredArity` reads
-it.
+body's type. Type aliases on the spine are followed, a `Holey` one without its
+arguments. `kernelDeclaredArity` reads the result.
 -}
 kernelAliasArities : List ( TOpt.Global, TOpt.Node TypeIds.MVarId ) -> Dict ( String, String, String ) (List ( String, Int ))
 kernelAliasArities nodes =
@@ -2775,12 +2800,12 @@ kernelAliasArities nodes =
         nodes
 
 
-{-| Returns the declared arity of a kernel, the number of arguments it takes
-(MONO_037): for a `Debug` kernel the one Elm's `Debug` API fixes
+{-| Returns the declared arity of a kernel, the number of arguments it takes:
+for a `Debug` kernel the one Elm's `Debug` API fixes
 (`Compiler.IR.Kernel.Abi.debugArity`), and for any other kernel the arity its
-kernel aliases declare (`kernelAliasArities`). A kernel with no alias gives
-`Nothing`, and its reference's type stands for its arity. Aliases that declare
-different arities make this crash, naming them, when the arity is asked for.
+kernel aliases declare (`kernelAliasArities`). A `Debug` kernel that `debugArity`
+does not know, or another kernel with no alias, gives `Nothing`. Aliases that
+declare different arities make this crash, naming them.
 -}
 kernelDeclaredArity : ( Name, Name, Name ) -> Engine.S -> Maybe Int
 kernelDeclaredArity (( kernelPrefix, home, name ) as kernelId) s =
@@ -2817,9 +2842,8 @@ that type is an arrow, mints its member with `mint`, writes it on the head
 arrow of the loaded type, and returns that type as `WpHonest`. Otherwise
 nothing is minted and the result is `WpNone`.
 
-Only the head arrow is written. A name, unlike a lambda literal, has no
-parameter count at hand, and the arrows below the head hold partial
-applications or a returned function, which are other values.
+Only the head arrow is written. The arrows below it hold partial applications or
+a returned function, which are other values.
 
 -}
 standaloneMemberWith : (Engine.S -> ( Int, Engine.S )) -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( WalkPoint, Engine.S )
@@ -3045,9 +3069,9 @@ papSuccWrite mid rest seen res c0 =
 The walk stops early at a result that is not an arrow with a set slot, or at a
 Point already passed.
 
-A value applied to fewer arguments than its parameter count is, for this
-purpose, the same value, so `mid` names those arrows too. The bound matters
-because a type cannot tell parameters from a returned function:
+With an `arity` above 1, `mid` also names the value applied to fewer arguments
+than its parameter count. The bound matters because a type cannot tell parameters
+from a returned function:
 `f : Int -> (Int -> Int)` with one parameter returns some other function at its
 second arrow, which `mid` must not name. Argument arrows are never written;
 they hold the caller's values.
@@ -3126,12 +3150,13 @@ joinLetUse letEnv name meta s0 =
 {-| Walks the types `a` and `b` side by side and unifies the set slots of the
 arrows found at matching positions, without unifying the types themselves.
 
-Where the two sides stop matching, because one is a type variable, they are
+Where the two sides stop matching, because either is a type variable, they are
 arrows of different kinds, or they have different shapes, every arrow set under
 both is made ⊤ and `onPoison` is applied, and that branch is not walked
 further. An empty record against any other structure, or unit against unit,
 matches with nothing to join. Records join only the fields they share, then
-their extensions. The mono store holds no alias content.
+their extensions. Two custom types join their arguments in order, without a look
+at the types' names. The mono store holds no alias content.
 
 -}
 joinArrowSets : (Engine.S -> Engine.S) -> Vars.Variable -> Vars.Variable -> Engine.S -> Engine.S
@@ -3198,8 +3223,8 @@ joinArrowSets onPoison a b s0 =
             poisonBoth onPoison a b s1
 
 
-{-| Does what `joinArrowSets` does, counting each place it makes sets ⊤ in
-`widenedByCf` under `lss.report`.
+{-| Does what `joinArrowSets` does, counting each place where the two sides stop
+matching in `widenedByCf` under `lss.report`.
 -}
 joinArrowSetsSig : Vars.Variable -> Vars.Variable -> Engine.S -> Engine.S
 joinArrowSetsSig =
@@ -3212,10 +3237,10 @@ inclusion edge from `src`'s set slot to `dst`'s (`Store.addSlotSource`), so
 `dst`'s set includes `src`'s without the two being made equal.
 
 Results are walked in the same direction and arguments in the opposite one,
-since the functions a caller of `dst` passes in reach `src`'s parameters. At a
-custom type, tuple or record the variance of the parts is not known, so the
-whole of that part is joined symmetrically by `joinArrowSets` instead. A
-mismatch, an empty record or unit is handled as `joinArrowSets` handles it.
+since the functions a caller of `dst` passes in reach `src`'s parameters. A
+custom type, tuple or record has no such direction here: the whole of it is
+joined symmetrically by `joinArrowSets`. A mismatch, an empty record or unit is
+handled as `joinArrowSets` handles it.
 
 -}
 flowArrowSets : (Engine.S -> Engine.S) -> Vars.Variable -> Vars.Variable -> Engine.S -> Engine.S
@@ -3289,8 +3314,7 @@ degradeToSymmetric onPoison src dst s0 =
 
 
 {-| Tells whether the type in the store under `root` contains an arrow, with or
-without a set slot, looking through type arguments, tuples, records and
-aliases, and visiting each Point once.
+without a set slot, looking through type arguments, tuples and records.
 -}
 storeMentionsArrow : Vars.Variable -> Engine.S -> ( Bool, Engine.S )
 storeMentionsArrow root s0 =
@@ -3345,8 +3369,8 @@ storeMentionsArrowGo pending visited s0 =
                         storeMentionsArrowGo rest visited1 s1
 
 
-{-| Does what `flowArrowSets` does, counting each place it makes sets ⊤ in
-`widenedByCf` under `lss.report`.
+{-| Does what `flowArrowSets` does, counting each place where the two sides stop
+matching in `widenedByCf` under `lss.report`.
 -}
 flowArrowSetsSig : Vars.Variable -> Vars.Variable -> Engine.S -> Engine.S
 flowArrowSetsSig =
@@ -3439,9 +3463,10 @@ canTypeIsArrow t =
             False
 
 
-{-| Tells whether a canonical type contains an arrow anywhere, looking through
-type arguments, records, tuples, and both the body and the arguments of an
-alias. A type variable counts as no arrow, though it may stand for a function.
+{-| Tells whether a canonical type contains an arrow, looking through type
+arguments, records, tuples, and both the body and the arguments of an alias. A
+custom type is judged by its arguments, not by what its constructors hold. A type
+variable counts as no arrow, though it may stand for a function.
 -}
 canTypeMentionsArrow : Can.Type TypeIds.MVarId -> Bool
 canTypeMentionsArrow t =
@@ -3474,7 +3499,7 @@ canTypeMentionsArrow t =
 {-| Binds each of `names` in `letEnv` to the argument type of the next arrow along
 `v`'s spine. Returns the extended environment and the rest of the type after
 the last name, or `Nothing` with only the names bound so far when the spine
-runs out of arrows or reaches a Point already passed. The store is read, not written.
+runs out of arrows or reaches a Point already passed.
 -}
 bindParamsFromSpine : List Name -> Vars.Variable -> Dict Int () -> LetEnv -> Engine.S -> ( LetEnv, Maybe Vars.Variable, Engine.S )
 bindParamsFromSpine names v seen letEnv s0 =
@@ -3513,11 +3538,10 @@ bindParamsFromSpine names v seen letEnv s0 =
 into one loaded result type, the hub, and returns it as `WpHonest`.
 
 When every branch is `WpHonest` or `WpSelf`, each honest branch's functions
-flow into the hub (`flowArrowSets`), so the hub's sets are the union of the
-branches'. Otherwise the hub's arrows are made ⊤ and counted in `widenedByCf`
-under `lss.report`, since a branch that may be incomplete would make that union
-look complete when it is not. A result type with no arrow gives `WpNone` and
-loads nothing.
+flow into the hub (`flowArrowSets`), so the hub's sets include the branches'.
+Otherwise the hub's arrows are made ⊤, counted once in `widenedByCf` under
+`lss.report`, since the functions of some branch may not be known. A result type
+with no arrow gives `WpNone` and loads nothing.
 
 -}
 joinCfHub : List WalkPoint -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( WalkPoint, Engine.S )

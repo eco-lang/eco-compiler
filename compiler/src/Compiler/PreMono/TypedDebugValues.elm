@@ -3,52 +3,43 @@ module Compiler.PreMono.TypedDebugValues exposing
     , run
     )
 
-{-| Rewrites `Debug.toString` and `Debug.log` used as function values into
-lambdas around saturated calls, before monomorphization, so that they print
-through the type table like direct calls
-(plans/constructor-representation-followups.md F3).
+{-| `Debug.toString` and `Debug.log` need the type of the value they show to
+print its constructor and field names. A call that supplies all their arguments
+is compiled with that type. A function value made from the kernel alone, as in
+`List.map Debug.toString xs`, is not. This pass runs before monomorphization
+and turns such function values into lambdas around a full call.
 
-A saturated `Debug.toString x` or `Debug.log label x` is lowered with the type
-of `x`, so it prints constructor and field names. A `Debug` kernel used as a
-value is lowered as a closure over the kernel's untyped symbol, which prints a
-custom value as `Ctor0 …` and a record as `{ f0 = … }`. This pass gives every
-such value the shape a user's `show = Debug.toString` already has after
-monomorphization: a function whose body is a saturated call.
+`Debug.toString` takes one argument and `Debug.log` two. The rules are applied
+bottom-up:
 
-The rules, applied bottom-up in every expression of every node:
+  - `Debug.toString` that is not the function of a call becomes
+    `\_dbgN -> Debug.toString _dbgN`.
+  - `Debug.log` that is not the function of a call becomes
+    `\_dbgN _dbgM -> Debug.log _dbgN _dbgM`.
+  - `Debug.log label`, with one argument, becomes `\_dbgN -> Debug.log label _dbgN`.
+    A label that is a call, for example, is bound first, as in
+    `let _dbgM = label in …`, so that it is evaluated once, outside the lambda.
+    A string literal or a local variable is used in the lambda as it stands.
+  - `(Debug.log label) x more…` becomes the one call `Debug.log label x more…`.
 
-  - `Debug.log label` applied to more arguments (`(Debug.log label) x more…`) is
-    flattened into the one call `Debug.log label x more…`, which `Translate`
-    splits after `x` when there is more (MONO_037);
-  - `Debug.toString` not in call position becomes `\_dbgN -> Debug.toString _dbgN`;
-  - `Debug.log` not in call position becomes
-    `\_dbgN _dbgM -> Debug.log _dbgN _dbgM`;
-  - `Debug.log label` (one argument) becomes `\_dbgN -> Debug.log label _dbgN`,
-    with a `label` that is not a literal or a variable bound outside the lambda
-    first (`let _dbgN = label in …`), so it is evaluated once: it may itself
-    call `Debug.log`.
+A call that already has all its arguments keeps its form. `Debug.todo` is not
+rewritten here.
 
-Saturated calls and `Debug.todo` are left alone. A `Debug` function is matched
-in three forms: `TOpt.VarDebug`, which user code holds; a direct kernel
-reference `Elm.Kernel.Debug.toString`/`log` (`TOpt.VarKernel`), except a node
-whose whole body is such a reference (a kernel alias, such as elm/core's own
-`toString = Elm.Kernel.Debug.toString`); and a `TOpt.VarGlobal` to such a kernel
-alias in another package (`AliasForward.aliasMap` gives `ToKernel` with home
-`Debug`), such as elm-explorations/test's `Test.Internal.toString`, whose lambda
-then calls the alias, as a direct saturated call of it does.
-`TypedKernelValues` leaves every `Debug` alias to this pass.
+A reference to one of the two functions is recognised in three forms:
+`TOpt.VarDebug`, a direct reference to the kernel (`TOpt.VarKernel` with the
+home `Debug`), and a `TOpt.VarGlobal` that `AliasForward.aliasMap` resolves to
+that kernel. The new lambda calls the reference in the form it had. A `Define`
+or `TrackedDefine` whose whole body is a `TOpt.VarKernel` is not rewritten.
 
-A `VarDebug` carries its type at the use, as a kernel reference does, and the
-lambda's parameters and result take that type with new arrow slots but the same
-variables (`Fresh.freshenArrows`): its variables are the enclosing definition's
-own, so the lambda is specialized with its context even
-where it is returned from another lambda (`\_ -> Debug.log`). It used to carry
-`Debug`'s generic annotation, which this pass freshened, and such a lambda was
-specialized with its types erased (plans/eco-span-02-canonical-kinds.md P7).
+The first three rules need the type at the use to have exactly as many arrows
+along its spine as the function has arguments, not counting arrows inside a type
+alias. Where the count differs, as for `Debug.log` used to log a function, the
+expression keeps its form.
 
-Every node this pass builds goes through `Fresh.mintNewNode`, and a type it
-places at a new position has its arrow slots cleared first, as in
-`Compiler.PreMono.EtaExpand`.
+A lambda is typed from the reference's type at the use. `Fresh.freshenArrows`
+gives that type new arrow ids and leaves its type variables those of the
+enclosing definition, and `Fresh.mintNewNode` gives the lambda its own ids.
+The number in a `_dbgN` name counts up through the whole graph.
 
 @docs Metrics, emptyMetrics
 @docs run
@@ -73,8 +64,12 @@ import Kv exposing (Kv)
 -- ====== METRICS ======
 
 
-{-| What one run did: `rewritten` counts the `Debug` values turned into lambdas,
-`flattened` the `(Debug.log label) x` calls made saturated.
+{-| What one run did.
+
+`rewritten` counts the function values and the one-argument calls of `Debug.log`
+turned into lambdas. `flattened` counts the calls `(Debug.log label) x` merged
+into one.
+
 -}
 type alias Metrics =
     { rewritten : Int
@@ -89,6 +84,10 @@ emptyMetrics =
     { rewritten = 0, flattened = 0 }
 
 
+{-| The state threaded through the walk: the id state, the number for the next
+`_dbg` name, the counts so far, and the alias definitions of the graph with
+their targets.
+-}
 type alias Ctx =
     { state : AssignMVarIds.GlobalMVarState
     , fresh : Int
@@ -101,8 +100,8 @@ type alias Ctx =
 -- ====== THE PASS ======
 
 
-{-| Rewrites every node of `graph`, and returns the graph, the advanced id
-state, and the metrics.
+{-| Rewrites the function values of `graph` as the module docstring describes, and
+returns the graph, the advanced id state and the counts.
 -}
 run :
     AssignMVarIds.GlobalMVarState
@@ -124,6 +123,10 @@ run state graph =
     ( TOpt.GlobalGraph newNodes fields annotations schemeRoots, ctx1.state, ctx1.metrics )
 
 
+{-| Rewrites the expressions of a `Define`, a `TrackedDefine` or a `Cycle`. A
+`Define` or `TrackedDefine` whose whole body is a kernel reference is returned as
+it is, and so is a node of any other kind.
+-}
 rewriteNode : Ctx -> TOpt.Node TypeIds.MVarId -> ( TOpt.Node TypeIds.MVarId, Ctx )
 rewriteNode ctx node =
     case node of
@@ -153,6 +156,8 @@ rewriteNode ctx node =
             ( node, ctx )
 
 
+{-| Rewrites the body of a definition.
+-}
 rewriteDef : Ctx -> TOpt.Def TypeIds.MVarId -> ( TOpt.Def TypeIds.MVarId, Ctx )
 rewriteDef ctx def =
     case def of
@@ -163,8 +168,8 @@ rewriteDef ctx def =
             Tuple.mapFirst (\b -> TOpt.TailDef region name args b tipe tvar) (rewriteExpr ctx body)
 
 
-{-| Rewrites `expr`, its children first. A `Debug.toString` or `Debug.log` that
-is not the function of a call becomes a lambda (`valueLambda`); calls are handled
+{-| Rewrites `expr`, its children first. A `Debug.toString` or `Debug.log` that is
+not the function of a call becomes a lambda (`valueLambda`), and a call is built
 by `rewriteCall`.
 -}
 rewriteExpr : Ctx -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
@@ -322,9 +327,9 @@ rewriteExpr ctx expr =
             ( expr, ctx )
 
 
-{-| Rewrites the function of a call. A `Debug` reference there is a call, not a
-value, and stays; so does the `Debug.log label` of `(Debug.log label) x`, whose
-label is rewritten, so that `rewriteCall` can flatten it.
+{-| Rewrites the function of a call. A `Debug.toString` or `Debug.log` reference
+stays as it is. In a `Debug.log label` only the label is rewritten, so that
+`rewriteCall` can merge the two calls.
 -}
 rewriteCallee : Ctx -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 rewriteCallee ctx func =
@@ -343,8 +348,9 @@ rewriteCallee ctx func =
             rewriteExpr ctx func
 
 
-{-| Builds the call of `func` to `args`, applying the flattening and the
-partial-application rule.
+{-| Builds the call of `func` to `args`, which have been rewritten already. A call
+of `Debug.log label` is merged by `flatten`, and a `Debug.log` with one argument
+becomes a lambda by `partialLog`.
 -}
 rewriteCall : Ctx -> A.Region -> TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 rewriteCall ctx region func args meta =
@@ -369,10 +375,9 @@ rewriteCall ctx region func args meta =
                     ( TOpt.Call region func args meta, ctx )
 
 
-{-| `Debug.log label x more…` from `(Debug.log label) x more…`: one flat call.
-A call with arguments past `x` is left whole for `Translate` to split at
-`Debug.log`'s declared arity (MONO_037), which evaluates every argument before
-the call, as Elm does.
+{-| Builds the call `Debug.log label x more…` from `(Debug.log label) x more…`,
+where `dbg` is the reference to `Debug.log`. Any arguments past `x` stay in the
+one call, although `Debug.log` takes two.
 -}
 flatten : Ctx -> A.Region -> TOpt.Expr TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 flatten ctx region dbg label x more meta =
@@ -381,8 +386,11 @@ flatten ctx region dbg label x more meta =
     )
 
 
-{-| A reference to `Debug.toString` or `Debug.log`, in any of its three forms,
-with its name, its meta, and a way to rebuild it with another meta.
+{-| A reference to `Debug.toString` or `Debug.log`, in any of its three forms.
+
+`name` is the kernel's name, `toString` or `log`, also when the reference is to
+an alias. `rebuild` makes the same reference with another meta.
+
 -}
 type alias DebugRef =
     { name : Name
@@ -391,6 +399,9 @@ type alias DebugRef =
     }
 
 
+{-| Returns `expr` as a `DebugRef` when it is a reference to `Debug.toString` or
+`Debug.log`, directly or through an alias, and `Nothing` otherwise.
+-}
 debugRef : Ctx -> TOpt.Expr TypeIds.MVarId -> Maybe DebugRef
 debugRef ctx expr =
     case expr of
@@ -424,8 +435,8 @@ debugRef ctx expr =
             Nothing
 
 
-{-| `expr` rewritten by `valueLambda` when it is a `Debug.toString` or
-`Debug.log` reference, else `expr` itself.
+{-| Returns the lambda that `valueLambda` makes when `expr` is a `Debug.toString`
+or `Debug.log` reference, and `expr` itself otherwise.
 -}
 valueOrSelf : Ctx -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 valueOrSelf ctx expr =
@@ -437,9 +448,10 @@ valueOrSelf ctx expr =
             ( expr, ctx )
 
 
-{-| `\_dbgN -> Debug.toString _dbgN` for "toString", or
-`\_dbgN _dbgM -> Debug.log _dbgN _dbgM` for "log". A reference whose type is
-not the expected arrow spine is left as it is (`original`).
+{-| Builds `\_dbgN -> Debug.toString _dbgN` or
+`\_dbgN _dbgM -> Debug.log _dbgN _dbgM` for the reference `ref`. Returns
+`original` when the reference's type does not have exactly that many arguments
+along its spine.
 -}
 valueLambda : Ctx -> DebugRef -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 valueLambda ctx ref original =
@@ -477,8 +489,10 @@ valueLambda ctx ref original =
         mint (bump (\m -> { m | rewritten = m.rewritten + 1 }) ctx1) lambda
 
 
-{-| `\_dbgN -> Debug.log label _dbgN` for the one-argument call `Debug.log label`,
-with a non-trivial `label` let-bound outside the lambda.
+{-| Builds `\_dbgN -> Debug.log label _dbgN` for the call `Debug.log label`, with
+a label that is not `trivial` bound by a `let` outside the lambda. The call is
+rebuilt as it was when the reference's type does not have exactly two arguments
+along its spine.
 -}
 partialLog : Ctx -> A.Region -> DebugRef -> TOpt.Expr TypeIds.MVarId -> TOpt.Meta TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 partialLog ctx region ref label callMeta =
@@ -527,8 +541,9 @@ partialLog ctx region ref label callMeta =
             ( TOpt.Call region (ref.rebuild ref.meta) [ label ] callMeta, ctx )
 
 
-{-| Whether evaluating `expr` again inside a lambda costs nothing and has no
-effect: a literal, or a reference to a variable or a global.
+{-| Returns whether `partialLog` copies the label `expr` into the lambda instead
+of binding it: a string, character, integer or float literal, a local variable,
+or a `TOpt.VarGlobal`.
 -}
 trivial : TOpt.Expr TypeIds.MVarId -> Bool
 trivial expr =
@@ -562,6 +577,9 @@ trivial expr =
 -- ====== HELPERS ======
 
 
+{-| Gives the new nodes of `expr` their lambda and arrow ids
+(`Fresh.mintNewNode`), advancing the id state in the context.
+-}
 mint : Ctx -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 mint ctx expr =
     let
@@ -571,17 +589,22 @@ mint ctx expr =
     ( minted, { ctx | state = state1 } )
 
 
+{-| Returns the context with `f` applied to its metrics.
+-}
 bump : (Metrics -> Metrics) -> Ctx -> Ctx
 bump f ctx =
     { ctx | metrics = f ctx.metrics }
 
 
+{-| Returns a meta with the type `tipe` and no solver variable.
+-}
 plainMeta : Can.Type TypeIds.MVarId -> TOpt.Meta TypeIds.MVarId
 plainMeta tipe =
     { tipe = tipe, tvar = Nothing }
 
 
-{-| The parameter types and the final result of an arrow spine.
+{-| Returns the parameter types and the final result of a function type. A type
+alias is not looked into, so it ends the spine.
 -}
 spine : Can.Type TypeIds.MVarId -> ( List (Can.Type TypeIds.MVarId), Can.Type TypeIds.MVarId )
 spine tipe =
@@ -597,6 +620,9 @@ spine tipe =
             ( [], tipe )
 
 
+{-| Makes one parameter with a new `_dbg` name for each of `types`, in order. The
+types have their arrow slots cleared (`clearArrows`).
+-}
 freshBinders : Ctx -> List (Can.Type TypeIds.MVarId) -> ( List ( Name, Can.Type TypeIds.MVarId ), Ctx )
 freshBinders ctx types =
     List.foldl
@@ -606,11 +632,16 @@ freshBinders ctx types =
         |> Tuple.mapFirst List.reverse
 
 
+{-| Returns a reference to a parameter that `freshBinders` made.
+-}
 binderRef : ( Name, Can.Type TypeIds.MVarId ) -> TOpt.Expr TypeIds.MVarId
 binderRef ( name, tipe ) =
     TOpt.VarLocal name (plainMeta tipe)
 
 
+{-| Applies `f` to each item from first to last, passing the context along, and
+returns the results in the same order.
+-}
 mapList : Ctx -> List a -> (Ctx -> a -> ( b, Ctx )) -> ( List b, Ctx )
 mapList ctx items f =
     List.foldl
@@ -626,6 +657,8 @@ mapList ctx items f =
         |> Tuple.mapFirst List.reverse
 
 
+{-| Does what `mapList` does, for a list that is not empty.
+-}
 mapNonempty : Ctx -> NE.Nonempty a -> (Ctx -> a -> ( b, Ctx )) -> ( NE.Nonempty b, Ctx )
 mapNonempty ctx (NE.Nonempty x xs) f =
     let
@@ -638,6 +671,9 @@ mapNonempty ctx (NE.Nonempty x xs) f =
     ( NE.Nonempty y ys, ctx2 )
 
 
+{-| Rewrites the branch bodies held in a decision tree. The bodies its jumps lead
+to are in the `Case` node's jump list and are not reached from here.
+-}
 rewriteDecider : Ctx -> TOpt.Decider (TOpt.Choice TypeIds.MVarId) -> ( TOpt.Decider (TOpt.Choice TypeIds.MVarId), Ctx )
 rewriteDecider ctx decider =
     case decider of
@@ -668,8 +704,8 @@ rewriteDecider ctx decider =
             ( TOpt.FanOut path newBranches newFallback, ctx2 )
 
 
-{-| `tipe` with every arrow slot cleared, so that `Fresh.mintNewNode` gives each
-a fresh id at its new position. Type-variable ids are kept.
+{-| Returns `tipe` with each arrow slot in it cleared, so that `Fresh.mintNewNode`
+gives the arrows new ids at the type's new position. Type variables are kept.
 -}
 clearArrows : Can.Type TypeIds.MVarId -> Can.Type TypeIds.MVarId
 clearArrows tipe =

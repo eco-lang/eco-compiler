@@ -7,17 +7,22 @@ module SeqDict exposing
     , foldl, foldr, map, filter, filterMap, partition
     )
 
-{-| A dictionary mapping unique keys to values where insertion order is preserved for functions like foldl and toList.
+{-| Some dictionaries are read back in the order they were filled, or have keys that elm/core's
+`Dict` does not take because they are not `comparable`. This module is a dictionary for both: a key
+can be any value that `==` can compare, and `foldl` and `toList` give the entries in insertion
+order.
 
-`Debug.toString` of a `SeqDict` shows its internal structure, which is not specified and may change;
-print `toList` instead.
+A new key goes at the end of that order. Inserting a key that is present keeps its place, and a key
+that was removed and is inserted again goes at the end.
 
-Each operation hashes its key with eco's value hash (the one `Hash.Hashed` stores). In native code a function that uses one key in
-several of `get`, `member`, `insert` and `remove` (on one dict or several) hashes it once: the
-compiler inlines those operations and merges the repeated hashes of the key.
+A key is found by its hash, the one [`Hash.Hashed`](Hash#Hashed) stores, and `==` then settles
+whether two keys with the same hash are equal. Hashing walks into the key.
+[`HashedDict`](HashedDict) keeps each key together with its hash, so that a large key need not be
+walked at each operation.
 
-A structured key (a list, a record, a tree) costs a walk of up to 256 parts on every operation;
-`HashedDict` keeps keys as `Hash.Hashed` values, hashed once.
+`==` on two `SeqDict`s compares their entries in insertion order; `unorderedEquals` ignores the
+order. `Debug.toString` of a `SeqDict` shows its internal structure, which may change; print
+`toList` instead.
 
 
 # Seq Dictionary
@@ -49,7 +54,6 @@ A structured key (a list, a record, a tree) costs a walk of up to 256 parts on e
 
 @docs foldl, foldr, map, filter, filterMap, partition
 
-
 -}
 
 import Array exposing (Array)
@@ -60,40 +64,37 @@ import JsArray exposing (JsArray)
 import SeqDictTrie
 
 
-{-| A dictionary of keys and values. So a `(Dict String User)` is a dictionary
-that lets you look up a `String` (such as user names) and find the associated
-`User`.
-
-This implementation differs from the one in core in that keys don't have to
-be comparable, and that operations like foldl and foldr iterates the key-value
-pairs in insertion order instead of sorted order.
-
+{-| A dictionary from keys `k` to values `v`, in which no two keys are equal by `==`, and which
+keeps its entries in insertion order.
 -}
 type
     SeqDict k v
-    -- The root of the hash trie, always a `Branch`, and the entries in insertion order. Every entry
-    -- object is shared by the two: the trie finds a key, the order array iterates.
-    -- plans/seq-data-structures-performance.md §4 describes the layout and its invariants, and
-    -- runtime/src/allocator/SeqDictLayout.hpp and src/Eco/Kernel/FNV.js read the order array.
+    -- The root of the hash trie, which is a `Branch`, and the entries in insertion order. The two
+    -- share the `Entry` objects: the trie finds a key, the order array iterates. The runtimes' `==`
+    -- and value hash know this constructor by name or tag and read the order array and the fields
+    -- of `Entry` by position, so the layout must change in step with them.
     = SeqDict_elm_builtin (Node k v) (IntDict k v)
 
 
-{-| One key-value pair: the key's hash, the pair's index in the order array, the key and the value.
+{-| One key-value pair: the hash of the key, the index of the pair in the order array, the key and
+the value.
 -}
 type Entry k v
     = Entry Int Int k v
 
 
-{-| A node of the hash trie.
+{-| A node of the hash trie, the tree that finds an entry by the hash of its key. Each level of the
+tree goes by the next 5 bits of the hash, called a _chunk_, starting from the lowest.
 
-A `Branch` holds a 32-bit bitmap of the 5-bit hash chunks present at its level and their slots, in
-bit order (`Bitmap.index` finds a slot). A `Collision` holds two or more entries whose 32-bit hashes
-are equal, in ascending index order.
+A `Branch` holds a 32-bit bitmap of the chunks present at its level and one slot for each of them,
+in bit order (`Bitmap.index` finds a slot).
 
-The trie is canonical: a branch other than the root never holds no slot, a single `Data` or a
-single `Sub (Collision …)` (removal hoists those into the parent), and a collision sits at the
-shallowest level where its bucket holds only its own hash. So the shape depends only on the keys
-and their indices, not on the operations that built it.
+A `Collision` holds two or more entries whose hashes are equal, in ascending index order, and that
+hash.
+
+A branch below the root is never empty, and it never has a single `Data` or a single
+`Sub (Collision …)` as its only slot: a removal that would leave one puts that slot in the place of
+the branch.
 
 -}
 type Node k v
@@ -101,59 +102,63 @@ type Node k v
     | Collision Int (List (Entry k v))
 
 
-{-| A slot of a `Branch`: an entry, or a node one level down.
+{-| A slot of a `Branch`: an entry for `Data`, or a node one level down for `Sub`.
 -}
 type Slot k v
     = Data (Entry k v)
     | Sub (Node k v)
 
 
-{-| How many hash bits each level of the trie consumes.
+{-| The number of bits of the hash that each level of the trie goes by.
 -}
 shiftStep : Int
 shiftStep =
     5
 
 
-{-| The mask of one level's bits: 31.
+{-| The mask that keeps one chunk of a hash, its lowest `shiftStep` bits.
 -}
 bitMask : Int
 bitMask =
     31
 
 
-{-| The 5-bit chunk of `hash` at `shift`.
+{-| Returns the 5 bits of `hash` that start at bit `shift`, as a number from 0 to 31.
 -}
 chunkAt : Int -> Int -> Int
 chunkAt shift hash =
     Bitwise.and bitMask (Bitwise.shiftRightZfBy shift hash)
 
 
+{-| Returns the stored hash of an entry's key.
+-}
 entryHash : Entry k v -> Int
 entryHash (Entry hash _ _ _) =
     hash
 
 
-{-| The empty dictionary.
+{-| A dictionary with no entries.
 -}
 empty : SeqDict k v
 empty =
     SeqDict_elm_builtin emptyRoot intDictEmpty
 
 
+{-| The root of a dictionary with no entries.
+-}
 emptyRoot : Node k v
 emptyRoot =
     Branch 0 JsArray.empty
 
 
-{-| Create a dictionary with one key-value pair.
+{-| Creates a dictionary of one key-value pair.
 -}
 singleton : k -> v -> SeqDict k v
 singleton key val =
     insert key val empty
 
 
-{-| Determine if a dictionary is empty.
+{-| Returns whether the dictionary has no entries.
 
     isEmpty empty == True
 
@@ -163,16 +168,14 @@ isEmpty (SeqDict_elm_builtin _ order) =
     order.size == 0
 
 
-{-| Determine the number of key-value pairs in the dictionary.
+{-| Returns the number of entries, without walking the dictionary.
 -}
 size : SeqDict k v -> Int
 size (SeqDict_elm_builtin _ order) =
     order.size
 
 
-{-| Get the value associated with a key. If the key is not found, return
-`Nothing`. This is useful when you are not sure if a key will be in the
-dictionary.
+{-| Returns the value of `key`, or `Nothing` when the key is absent.
 
     animals = fromList [ ("Tom", Cat), ("Jerry", Mouse) ]
 
@@ -191,9 +194,9 @@ get key (SeqDict_elm_builtin root _) =
             Nothing
 
 
-{-| The key stored in the dictionary that equals `key`, with its value. The stored key may be a
-different object from `key`, which matters when keys are shared or canonical: `HashedSet.find` and
-`HashedSet.intern` hand back the stored element.
+{-| Returns the stored key that equals `key`, with its value, or `Nothing` when the key is absent.
+The stored key may be a different object from `key`, which matters to a program that shares one copy
+of each key.
 
     lookup "Tom" (fromList [ ( "Tom", 1 ) ]) == Just ( "Tom", 1 )
 
@@ -208,7 +211,7 @@ lookup key (SeqDict_elm_builtin root _) =
             Nothing
 
 
-{-| The entry of `key`, whose hash is `hash`, under the root `root`.
+{-| Returns the entry of `key`, whose hash is `hash`, or `Nothing` when it is absent.
 -}
 getEntry : Int -> k -> Node k v -> Maybe (Entry k v)
 getEntry hash key root =
@@ -224,6 +227,9 @@ getEntry hash key root =
                 Nothing
 
 
+{-| Returns the entry of `key` under a branch, given as its bitmap and slots, or `Nothing` when it
+is absent. `shift` is the first hash bit of the branch's level.
+-}
 getHelp : Int -> Int -> k -> Int -> JsArray (Slot k v) -> Maybe (Entry k v)
 getHelp shift hash key bitmap slots =
     let
@@ -236,7 +242,7 @@ getHelp shift hash key bitmap slots =
     else
         case JsArray.unsafeGet (Bitmap.index bitmap chunk) slots of
             Data ((Entry h _ k _) as entry) ->
-                -- The stored hash first: almost every mismatch costs one integer comparison.
+                -- The stored hash first: comparing two keys can cost far more.
                 if h == hash && k == key then
                     Just entry
 
@@ -254,6 +260,8 @@ getHelp shift hash key bitmap slots =
                     Nothing
 
 
+{-| Returns the entry of `key` in the list of a collision, or `Nothing` when it is absent.
+-}
 collisionFind : k -> List (Entry k v) -> Maybe (Entry k v)
 collisionFind key entries =
     case entries of
@@ -268,7 +276,7 @@ collisionFind key entries =
                 collisionFind key rest
 
 
-{-| Determine if a key is in a dictionary.
+{-| Returns whether `key` is present.
 -}
 member : k -> SeqDict k v -> Bool
 member key (SeqDict_elm_builtin root _) =
@@ -280,16 +288,16 @@ member key (SeqDict_elm_builtin root _) =
             False
 
 
-{-| Insert a key-value pair into the dictionary. Replaces value when there is
-a collision.
+{-| Returns the dictionary with a key-value pair added at the end of the order. If an equal key is
+present, both that key and its value are replaced, and the pair keeps its place in the order.
 -}
 insert : k -> v -> SeqDict k v -> SeqDict k v
 insert key value (SeqDict_elm_builtin root order) =
     insertWithHash (FNV.hash key) key value root order
 
 
-{-| Inserts `key`, whose hash is `hash`. A present key keeps its index and gets the new key object
-and value; a new key is pushed onto the order array.
+{-| Returns the dictionary of root `root` and entries `order` with a key-value pair added, as
+`insert` does, given the hash of the key.
 -}
 insertWithHash : Int -> k -> v -> Node k v -> IntDict k v -> SeqDict k v
 insertWithHash hash key value root order =
@@ -306,6 +314,10 @@ insertWithHash hash key value root order =
             SeqDict_elm_builtin root order
 
 
+{-| Inserts a key-value pair under a branch, given as its bitmap and slots, whose level starts at
+hash bit `shift`. Returns the branch's new bitmap and slots, and the entries in insertion order with
+the pair pushed or put in the place of the old one.
+-}
 insertHelp : Int -> Int -> k -> v -> Int -> JsArray (Slot k v) -> IntDict k v -> ( Int, JsArray (Slot k v), IntDict k v )
 insertHelp shift hash key value bitmap slots order =
     let
@@ -373,8 +385,8 @@ insertHelp shift hash key value bitmap slots order =
                     ( bitmap, JsArray.unsafeSet pos (Sub (collisionAndEntry (shift + shiftStep) h entries entry)) slots, intDictPush entry order )
 
 
-{-| Replaces `key`'s entry in a collision list, keeping its index and place, or appends a new entry
-(it has the highest index, so the list stays in index order).
+{-| Replaces the entry of `key` in a collision list, keeping its index and place, or appends a new
+entry. A new entry has the highest index, so the list stays in index order.
 -}
 collisionInsert : Int -> k -> v -> List (Entry k v) -> IntDict k v -> ( List (Entry k v), IntDict k v )
 collisionInsert hash key value entries order =
@@ -404,7 +416,8 @@ collisionInsert hash key value entries order =
             ( entries ++ [ entry ], intDictPush entry order )
 
 
-{-| A branch at `shift` holding two entries with different hashes, nested while their chunks agree.
+{-| Returns the branch for the level at hash bit `shift` that holds two entries with different
+hashes, nested as long as their chunks agree.
 -}
 pairNode : Int -> Entry k v -> Entry k v -> Node k v
 pairNode shift a b =
@@ -422,8 +435,8 @@ pairNode shift a b =
         twoSlots ca (Data a) cb (Data b)
 
 
-{-| A branch at `shift` holding the collision of hash `h` and an entry with another hash, nested while
-their chunks agree.
+{-| Returns the branch for the level at hash bit `shift` that holds the collision of hash `h` and an
+entry with another hash, nested as long as their chunks agree.
 -}
 collisionAndEntry : Int -> Int -> List (Entry k v) -> Entry k v -> Node k v
 collisionAndEntry shift h entries entry =
@@ -441,6 +454,9 @@ collisionAndEntry shift h entries entry =
         twoSlots cc (Sub (Collision h entries)) ce (Data entry)
 
 
+{-| Returns a branch of two slots, `a` for chunk `ca` and `b` for chunk `cb`. The chunks must
+differ.
+-}
 twoSlots : Int -> Slot k v -> Int -> Slot k v -> Node k v
 twoSlots ca a cb b =
     let
@@ -454,8 +470,8 @@ twoSlots ca a cb b =
         Branch bitmap (JsArray.push a (JsArray.singleton b))
 
 
-{-| Compacts the order array when, before a removal, fewer than half of its slots are live:
-renumbers the live entries and rebuilds the trie structurally (`rebuildWith`).
+{-| Returns the dictionary with the gaps that removals left in the order array closed, if fewer than
+half of the array's places hold an entry, and otherwise the dictionary itself.
 -}
 rebuildOnOverflow : SeqDict k v -> SeqDict k v
 rebuildOnOverflow ((SeqDict_elm_builtin root order) as dict) =
@@ -466,20 +482,23 @@ rebuildOnOverflow ((SeqDict_elm_builtin root order) as dict) =
         dict
 
 
+{-| Returns the dictionary with a key-value pair added, as `insert` does, given the hash of the key.
+-}
 insertEntry : Int -> k -> v -> SeqDict k v -> SeqDict k v
 insertEntry hash key value (SeqDict_elm_builtin root order) =
     insertWithHash hash key value root order
 
 
-{-| Remove a key-value pair from a dictionary. If the key is not found,
-no changes are made.
+{-| Returns the dictionary without `key`. The other entries keep their order, and an absent key
+changes nothing.
 -}
 remove : k -> SeqDict k v -> SeqDict k v
 remove key dict =
     removeWithHash (FNV.hash key) key (rebuildOnOverflow dict)
 
 
-{-| Removes `key`, whose hash is `hash`; an absent key leaves the dict as it is, with nothing copied.
+{-| Returns the dictionary without `key`, given the hash of the key, or the same dictionary, not a
+copy, when the key is absent.
 -}
 removeWithHash : Int -> k -> SeqDict k v -> SeqDict k v
 removeWithHash hash key ((SeqDict_elm_builtin root order) as dict) =
@@ -496,8 +515,9 @@ removeWithHash hash key ((SeqDict_elm_builtin root order) as dict) =
             dict
 
 
-{-| Returns the removed entry's index and the branch's new bitmap and slots, or `Nothing` when the
-key is absent. Every branch below the root is put back in canonical form (`normalize`).
+{-| Removes `key` from under a branch, given as its bitmap and slots, whose level starts at hash bit
+`shift`. Returns the index of the removed entry and the branch's new bitmap and slots, or `Nothing`
+when the key is absent. If this branch is not the root, the caller passes it through `normalize`.
 -}
 removeHelp : Int -> Int -> k -> Int -> JsArray (Slot k v) -> Maybe ( Int, Int, JsArray (Slot k v) )
 removeHelp shift hash key bitmap slots =
@@ -548,8 +568,8 @@ removeHelp shift hash key bitmap slots =
                     Nothing
 
 
-{-| The slot for a branch below the root after a removal: a branch left with a single `Data` or a
-single `Sub (Collision …)` is replaced by that slot.
+{-| Returns the slot for a branch below the root after a removal. If a single `Data` or a single
+`Sub (Collision …)` is left in the branch, that is the slot; otherwise the slot holds the branch.
 -}
 normalize : Int -> JsArray (Slot k v) -> Slot k v
 normalize bitmap slots =
@@ -565,7 +585,8 @@ normalize bitmap slots =
         Sub (Branch bitmap slots)
 
 
-{-| The slot for a collision after a removal: one entry left becomes `Data`.
+{-| Returns the slot for a collision after a removal: `Data` if one entry is left, and otherwise the
+collision.
 -}
 collisionSlot : Int -> List (Entry k v) -> Slot k v
 collisionSlot h entries =
@@ -577,10 +598,9 @@ collisionSlot h entries =
             Sub (Collision h entries)
 
 
-{-| Update the value of a dictionary for a specific key with a given function.
-The given function gets the current value as a parameter and its return value
-determines if the value is updated or removed. New key-value pairs can be
-inserted too.
+{-| Returns the dictionary with the entry of `key` set by a function, which is given the current
+value or `Nothing`. A `Just` is inserted, as [`insert`](#insert) does, and `Nothing` removes the
+key.
 -}
 update : k -> (Maybe v -> Maybe v) -> SeqDict k v -> SeqDict k v
 update key fn ((SeqDict_elm_builtin root order) as dict) =
@@ -604,7 +624,9 @@ update key fn ((SeqDict_elm_builtin root order) as dict) =
             insertWithHash hash key value root order
 
 
-{-| Update the value of a dictionary _only_ if the specified key is present in the dictionary.
+{-| Returns the dictionary with the value of `key` changed by a function, or the same dictionary
+when the key is absent. The stored key is replaced by `key`, and the entry keeps its place in the
+order.
 -}
 updateIfExists : k -> (v -> v) -> SeqDict k v -> SeqDict k v
 updateIfExists key fn ((SeqDict_elm_builtin root order) as dict) =
@@ -624,11 +646,12 @@ updateIfExists key fn ((SeqDict_elm_builtin root order) as dict) =
 -- STRUCTURAL REBUILD
 
 
-{-| The dictionary of the entries `pick` keeps, renumbered 0, 1, 2… in insertion order: `pick` is
-called once per entry, in insertion order, and `Just value` keeps the entry with that value. The
-trie is rebuilt structurally (`remapNode`): one pass over the old trie, each node copied once,
-dropped entries left out and the canonical form restored, with no hashing and no path copying.
-Compaction, `filter`, `filterMap`, `partition`, `intersect` and bulk `diff` use it.
+{-| Returns a dictionary of the entries for which `pick` gives a `Just`, with that value, in the
+same order. `pick` is called once for each entry, in insertion order.
+
+The kept entries are numbered from 0, which leaves no gaps in the order array. The trie is rebuilt
+in one pass over the old one (`remapSlots`), without hashing a key.
+
 -}
 rebuildWith : (Entry k a -> Maybe b) -> Node k a -> IntDict k a -> SeqDict k b
 rebuildWith pick root order =
@@ -660,8 +683,8 @@ rebuildWith pick root order =
         { size = count, array = Array.fromList (List.reverse keptRev) }
 
 
-{-| The root with every entry replaced by `remap` (a flat array) at its old index (`Nothing` drops it). The root
-stays a `Branch`, whatever it holds.
+{-| Returns the root with each entry replaced by the one that `remap` holds at its old index, or
+dropped where that is `Nothing`.
 -}
 remapRoot : JsArray (Maybe (Entry k b)) -> Node k a -> Node k b
 remapRoot remap root =
@@ -677,13 +700,16 @@ remapRoot remap root =
             emptyRoot
 
 
+{-| Returns the array of a list of at most 32 slots.
+-}
 slotArray : List (Slot k v) -> JsArray (Slot k v)
 slotArray slots =
     Tuple.first (JsArray.initializeFromList 32 slots)
 
 
-{-| Walks the chunks 0-31 of a branch, `j` being the index of the next slot, and collects the
-remapped slots that remain, with their bitmap.
+{-| Returns the bitmap and the slots of a branch after remapping, without the slots in which nothing
+remains. It goes through the chunks from `chunk` to 31; `j` is the index of the next slot of the old
+branch, and `newBitmap` and `acc` hold the result so far, `acc` in reverse.
 -}
 remapSlots : JsArray (Maybe (Entry k b)) -> Int -> JsArray (Slot k a) -> Int -> Int -> Int -> List (Slot k b) -> ( Int, List (Slot k b) )
 remapSlots remap bitmap slots chunk j newBitmap acc =
@@ -701,17 +727,20 @@ remapSlots remap bitmap slots chunk j newBitmap acc =
         else
             case remapSlot remap (JsArray.unsafeGet j slots) of
                 Sub (Branch 0 _) ->
-                    -- nothing remains of the slot (`gone`)
+                    -- This is `gone`: nothing remains of the slot.
                     remapSlots remap bitmap slots (chunk + 1) (j + 1) newBitmap acc
 
                 slot ->
                     remapSlots remap bitmap slots (chunk + 1) (j + 1) (Bitwise.or newBitmap bit) (slot :: acc)
 
 
-{-| A slot below the root after remapping, in canonical form, or `gone` when nothing in it remains:
-a branch left with one `Data` or one collision is replaced by it, a collision left with one entry
-becomes `Data`. (It returns a `Slot`, not a `Maybe Slot`: a nullable `Maybe (Slot k v)` would make
-`Slot` a nullable payload, which the tagged-union pass excludes, MONO_035.)
+{-| Returns a slot below the root after remapping, or `gone` when nothing in it remains. A branch
+left with a single `Data` or a single `Sub (Collision …)` is replaced by that slot, and a collision
+left with one entry becomes `Data`.
+
+The result is not a `Maybe (Slot k b)`, because a `Maybe` of a `Slot` can keep the compiler from
+choosing the representation of `Slot` in which a slot needs no object of its own.
+
 -}
 remapSlot : JsArray (Maybe (Entry k b)) -> Slot k a -> Slot k b
 remapSlot remap slot =
@@ -750,20 +779,22 @@ remapSlot remap slot =
                     Sub (Collision h kept)
 
 
-{-| The slot `remapSlot` gives when nothing remains: an empty branch, which never otherwise appears
-below the root.
+{-| The slot `remapSlot` gives when nothing remains: an empty branch, which no trie has below its
+root.
 -}
 gone : Slot k v
 gone =
     Sub emptyRoot
 
 
+{-| Returns what `remap` holds at an entry's index.
+-}
 remapEntry : JsArray (Maybe (Entry k b)) -> Entry k a -> Maybe (Entry k b)
 remapEntry remap (Entry _ index _ _) =
     JsArray.unsafeGet index remap
 
 
-{-| A flat array of `list`, which has `length` elements: indexed in one step, unlike an `Array`.
+{-| Returns the array of a list whose length is `length`. Reading an element of it walks no tree.
 -}
 flatArray : Int -> List a -> JsArray a
 flatArray length list =
@@ -772,23 +803,24 @@ flatArray length list =
 -- LISTS
 
 
-{-| Convert an association list into a dictionary.
+{-| Creates a dictionary from a list of key-value pairs, inserted in the order of the list. When a
+key occurs more than once, it has the place of the first occurrence and the value of the last.
 -}
 fromList : List ( k, v ) -> SeqDict k v
 fromList list =
     List.foldl (\( key, value ) acc -> insert key value acc) empty list
 
 
-{-| Convert a dictionary into an association list of key-value pairs.
+{-| Returns the key-value pairs in insertion order.
 -}
 toList : SeqDict k v -> List ( k, v )
 toList (SeqDict_elm_builtin _ order) =
     intDictFoldr (\(Entry _ _ key value) acc -> ( key, value ) :: acc) [] order
 
 
-{-| Get all of the keys in a dictionary.
+{-| Returns the keys in insertion order.
 
-       keys (fromList [(0,"Alice"),(1,"Bob")]) == [0,1]
+    keys (fromList [ ( 0, "Alice" ), ( 1, "Bob" ) ]) == [ 0, 1 ]
 
 -}
 keys : SeqDict k v -> List k
@@ -796,9 +828,9 @@ keys (SeqDict_elm_builtin _ order) =
     intDictFoldr (\(Entry _ _ key _) acc -> key :: acc) [] order
 
 
-{-| Get all of the values in a dictionary as a List.
+{-| Returns the values in the insertion order of their keys.
 
-       values (fromList [(0,"Alice"),(1,"Bob")]) == ["Alice", "Bob"]
+    values (fromList [ ( 0, "Alice" ), ( 1, "Bob" ) ]) == [ "Alice", "Bob" ]
 
 -}
 values : SeqDict k v -> List v
@@ -810,24 +842,22 @@ values (SeqDict_elm_builtin _ order) =
 -- TRANSFORM
 
 
-{-| Fold over the key-value pairs in a dictionary in the order the key was
-first inserted.
+{-| Folds over the key-value pairs in insertion order.
 -}
 foldl : (k -> v -> b -> b) -> b -> SeqDict k v -> b
 foldl fn acc (SeqDict_elm_builtin _ order) =
     intDictFoldl (\(Entry _ _ key value) acc2 -> fn key value acc2) acc order
 
 
-{-| Fold over the key-value pairs in a dictionary in the reverse order the key
-was first inserted.
+{-| Folds over the key-value pairs in reverse insertion order, from the last to the first.
 -}
 foldr : (k -> v -> b -> b) -> b -> SeqDict k v -> b
 foldr fn acc (SeqDict_elm_builtin _ order) =
     intDictFoldr (\(Entry _ _ key value) acc2 -> fn key value acc2) acc order
 
 
-{-| Apply a function to all values in a dictionary. The function is called once per entry, in
-insertion order.
+{-| Returns the dictionary with each value replaced by the result of a function of the key and the
+value. The function is called once for each entry, in insertion order.
 -}
 map : (k -> a -> b) -> SeqDict k a -> SeqDict k b
 map fn (SeqDict_elm_builtin root order) =
@@ -838,16 +868,16 @@ map fn (SeqDict_elm_builtin root order) =
     SeqDict_elm_builtin (remapTrie (flatArray (Array.length newArray) (Array.toList newArray)) gone root) { size = order.size, array = newArray }
 
 
-{-| Copies the trie's shape, replacing every entry by the entry at its index in `newArray`, in the
-kernel (`SeqDictTrie.remap`: no closure call per slot). `gone` tells the native kernel how the result's
-slots are represented, as `probe`.
+{-| Returns a copy of the trie `root` with each entry replaced by the one at its index in
+`newArray`. `probe` is a slot of the result's type that holds a node; its contents are not used
+(`SeqDictTrie.remap`).
 -}
 remapTrie : JsArray (Maybe (Entry k b)) -> Slot k b -> Node k a -> Node k b
 remapTrie newArray probe root =
     SeqDictTrie.remap newArray probe root
 
 
-{-| Keep a key-value pair when it satisfies a predicate.
+{-| Returns the dictionary of the key-value pairs that satisfy a predicate, in the same order.
 -}
 filter : (k -> v -> Bool) -> SeqDict k v -> SeqDict k v
 filter predicate (SeqDict_elm_builtin root order) =
@@ -863,21 +893,21 @@ filter predicate (SeqDict_elm_builtin root order) =
         order
 
 
-{-| Filter out certain key-value pairs while also mapping over the values.
+{-| Returns the dictionary of the keys for which a function gives a `Just`, with the values it
+gives, in the same order.
 -}
 filterMap : (k -> v -> Maybe v2) -> SeqDict k v -> SeqDict k v2
 filterMap mapFunc (SeqDict_elm_builtin root order) =
     rebuildWith (\(Entry _ _ key value) -> mapFunc key value) root order
 
 
-{-| Partition a dictionary according to a predicate. The first dictionary
-contains all key-value pairs which satisfy the predicate, and the second
-contains the rest.
+{-| Splits a dictionary by a predicate: the first result has the key-value pairs that satisfy it and
+the second has the rest, both in the same order as before.
 -}
 partition : (k -> v -> Bool) -> SeqDict k v -> ( SeqDict k v, SeqDict k v )
 partition predicate (SeqDict_elm_builtin root order) =
     let
-        -- the predicate, once per entry in insertion order
+        -- Computed first, so that the predicate is called once for each entry, not twice.
         flags =
             Array.map (Maybe.map (\(Entry _ _ key value) -> predicate key value)) order.array
 
@@ -894,24 +924,27 @@ partition predicate (SeqDict_elm_builtin root order) =
 -- COMBINE
 
 
-{-| Combine two dictionaries. If there is a collision, preference is given
-to the first dictionary.
+{-| Combines two dictionaries. For a key in both, the key and the value of the first are kept.
+
+The entries of the second dictionary come first in the result, in their order, and then those whose
+keys only the first has.
+
 -}
 union : SeqDict k v -> SeqDict k v -> SeqDict k v
 union (SeqDict_elm_builtin _ t1Order) t2 =
     intDictFoldl (\(Entry hash _ key value) acc -> insertEntry hash key value acc) t2 t1Order
 
 
-{-| Below this size ratio `diff` removes one key at a time; above it, it rebuilds the result
-structurally.
+{-| The size ratio of the two dictionaries from which `diff` removes the keys one at a time. If the
+first is less than this many times as large as the second, `diff` rebuilds the result in one pass.
 -}
 bulkRatio : Int
 bulkRatio =
     8
 
 
-{-| Keep a key-value pair when its key appears in the second Dictionary.
-Preference is given to values in the first Dictionary.
+{-| Returns the key-value pairs of the first dictionary whose keys are also in the second, in the
+order of the first.
 -}
 intersect : SeqDict k v -> SeqDict k v1 -> SeqDict k v
 intersect (SeqDict_elm_builtin t1Root t1Order) (SeqDict_elm_builtin t2Root _) =
@@ -928,8 +961,8 @@ intersect (SeqDict_elm_builtin t1Root t1Order) (SeqDict_elm_builtin t2Root _) =
         t1Order
 
 
-{-| Check if two dictionaries are equal regardless what order items were inserted.
-Note that this is not the same as writing `dict1 == dict2`. Insertion order matters when using `==`.
+{-| Returns whether two dictionaries have the same keys with equal values, whatever the insertion
+order. `==` also compares the order.
 
     dict1 = SeqDict.fromList [ ( "A", 1 ), ( "B", 2 ) ]
     dict2 = SeqDict.fromList [ ( "B", 2 ), ( "A", 1 ) ]
@@ -961,11 +994,17 @@ unorderedEquals ((SeqDict_elm_builtin root1 _) as dict1) ((SeqDict_elm_builtin _
         False
 
 
+{-| Returns whether all elements of an array satisfy a predicate, trying them from the last to the
+first.
+-}
 arrayAll : (a -> Bool) -> Array a -> Bool
 arrayAll func array =
     arrayAllHelp (Array.length array - 1) func array
 
 
+{-| Returns whether the elements from `index` down to the first satisfy a predicate. An index
+outside the array ends the walk with `True`.
+-}
 arrayAllHelp : Int -> (a -> Bool) -> Array a -> Bool
 arrayAllHelp index func array =
     case Array.get index array of
@@ -980,7 +1019,8 @@ arrayAllHelp index func array =
             True
 
 
-{-| Keep a key-value pair when its key does not appear in the second Dictionary.
+{-| Returns the key-value pairs of the first dictionary whose keys are not in the second, in the
+order of the first.
 -}
 diff : SeqDict k v -> SeqDict k v1 -> SeqDict k v
 diff ((SeqDict_elm_builtin t1Root t1Order) as t1) (SeqDict_elm_builtin t2Root t2Order) =
@@ -1001,16 +1041,11 @@ diff ((SeqDict_elm_builtin t1Root t1Order) as t1) (SeqDict_elm_builtin t2Root t2
             t1Order
 
 
-{-| The most general way of combining two dictionaries. You provide three
-accumulators for when a given key appears:
+{-| Folds over the keys of two dictionaries, with one function for a key that is only in the left
+dictionary, one for a key in both, and one for a key only in the right.
 
-1.  Only in the left dictionary.
-2.  In both dictionaries.
-3.  Only in the right dictionary.
-
-You then traverse all the keys by insertion order, starting with the left
-dictionary and then the right dictionary (keys that appear in both are
-skipped for the right dictionary)
+The keys of the left dictionary come first, in its insertion order, and then the keys that only the
+right one has, in its order. For a key in both, the function is given the left dictionary's key.
 
 -}
 merge :
@@ -1039,10 +1074,10 @@ merge leftStep bothStep rightStep (SeqDict_elm_builtin _ leftOrder) rightDict in
     intDictFoldl (\(Entry _ _ key value) acc -> rightStep key value acc) acc2 rightOrder
 
 
-{-| INT DICT
+{-| The entries of a dictionary in insertion order, in what this module calls the order array.
 
-The entries in insertion order: an entry's index is its place in `array`, and a removed entry leaves
-`Nothing`. `size` counts the entries that are present.
+The index in an `Entry` is its place in `array`. A removed entry leaves a `Nothing` there, a gap,
+and `size` counts the entries without the gaps.
 
 -}
 type alias IntDict k v =
@@ -1051,6 +1086,8 @@ type alias IntDict k v =
     }
 
 
+{-| An order array with no entries.
+-}
 intDictEmpty : IntDict k v
 intDictEmpty =
     { size = 0
@@ -1058,6 +1095,8 @@ intDictEmpty =
     }
 
 
+{-| Adds an entry at the end. Its index must be the length of the array, which nothing checks.
+-}
 intDictPush : Entry k v -> IntDict k v -> IntDict k v
 intDictPush entry dict =
     { size = dict.size + 1
@@ -1074,6 +1113,8 @@ intDictSet ((Entry _ index _ _) as entry) dict =
     }
 
 
+{-| Removes the entry at an index, leaving a gap. There must be an entry at that index.
+-}
 intDictRemove : Int -> IntDict k v -> IntDict k v
 intDictRemove index dict =
     { size = dict.size - 1
@@ -1081,6 +1122,8 @@ intDictRemove index dict =
     }
 
 
+{-| Folds over the entries in insertion order.
+-}
 intDictFoldl : (Entry k v -> acc -> acc) -> acc -> IntDict k v -> acc
 intDictFoldl func baseCase dict =
     Array.foldl
@@ -1096,6 +1139,8 @@ intDictFoldl func baseCase dict =
         dict.array
 
 
+{-| Folds over the entries in reverse insertion order.
+-}
 intDictFoldr : (Entry k v -> acc -> acc) -> acc -> IntDict k v -> acc
 intDictFoldr func baseCase dict =
     Array.foldr

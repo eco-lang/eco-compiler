@@ -15,8 +15,8 @@ case with the message "fixture failed to parse". Each is a module named `Test`
 that defines `testValue`; its imports, including the default ones the parser
 adds, are replaced by those of `makeModule`, `Basics` and `List`. Most of them
 declare `type alias Fn = Int -> Int`, so that a definition annotated
-`Int -> Fn` but written with one parameter has a deficit of one and is
-η-expanded.
+`Int -> Fn` but written with one parameter has a deficit of one, which
+η-expansion fills where it judges the body cheap to repeat.
 
 The cases, by label:
 
@@ -27,9 +27,11 @@ The cases, by label:
     η-expansion mints the whole rewritten body, so each of those node kinds
     passes through `mintExpr`.
   - "eta-expanded cycle members": `ping` and `pong`, annotated `Int -> Fn`,
-    call each other, so they form a cycle. Each is a `case` whose branches end
-    in a partial application of `add` or a call of the other, and both gain a
-    parameter.
+    call each other, so they form a cycle. Each is a `case` with one branch that
+    is a partial application of `add` and one that calls the other. Both have a
+    deficit of one, but neither is expanded under `Compiler.Config.default`: the
+    call of the other has all the arguments it is written with, and the body of
+    the other is over the budget `inline.etaThreshold`.
   - "eta-expanded cycle values": `viaCall`, annotated `Fn`, and `viaLambda`, a
     lambda annotated `Int -> Int -> Int`, are zero-argument members of a cycle
     with the function `step`. Both have a deficit, which is counted but not
@@ -47,35 +49,32 @@ The cases, by label:
     access, a float, a character and a tuple destructuring) around a `case`
     whose branches are partial applications, so it is expanded; `loop` binds
     a local tail-recursive function first, which is not cheap, so it is not.
-
   - "lambda at a function alias": `pong : Int -> Fn`, with
     `type alias Fn = Int -> Int`, returns one of two lambda literals at the
-    alias's type. Before finding F3 was fixed each lambda's node type was
-    `TAlias Fn`, breaking POST\_007; it is now the `TLambda` chain
-    `Int -> Int`.
-
+    alias's type. The node type of each lambda must be the function type
+    `Int -> Int` itself, not the alias `Fn`.
   - "recursive lambda at a function alias": `ping : Int -> Fn` returns a
-    lambda in one branch and calls itself in the other, the program finding
-    F3 was found with. Its call `ping 3 4` passes more arguments than `ping`
-    has parameters; before finding F6 was fixed, global optimization claimed
-    the stages of `ping`'s result from its type through that join, breaking
-    GOPT\_003.
-
+    lambda in one branch and calls itself in the other. The lambda's node type
+    must be `Int -> Int` here too. The call `ping 3 4` passes more arguments than
+    `ping` has parameters, so it applies `ping`'s result. That result comes from
+    a join of two branches, and global optimization must not claim from its type
+    alone how many arguments it takes at a time.
   - "shader in an eta-expanded body": `withShader : Int -> Fn`, written with
     one parameter, is a `let` around a local function whose body binds a GLSL
-    shader, from `Compiler.PreMono.ShaderTest`. It was the shader case of
-    `SourceIR.MonoFailsCases`, rejected by monomorphization, until a shader
-    became a call of the kernel `Elm.Kernel.WebGL.shader`
-    (plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md, W1).
+    shader. Monomorphization turns a shader into a call of the kernel
+    `Elm.Kernel.WebGL.shader`. `Compiler.PreMono.ShaderTest` checks on the same
+    program that η-expansion rewrites `withShader`.
 
 All cases run inside one test through `Compiler.BulkCheck.bulkCheck`, which
 stops at the first case that fails and reports its label.
 
 Among what is not tested: the pre-mono inliner
-(`Compiler.PreMono.InlineSimplify`), which runs only under `inline.preMono`,
-`Fresh.assertMinted`, which runs only under `mono.validate`, and a declared
-arity over `HeapLimits.maxStageArity`, whose 2,048-arrow type makes every
-suite take minutes.
+(`Compiler.PreMono.InlineSimplify`), which the pipeline runs only under
+`inline.preMono`; `Fresh.assertMinted`, which it runs only under
+`mono.validate`; and a declared arity over `HeapLimits.maxStageArity`. A type
+with that many arrows is so slow to check that every suite running these cases
+would take minutes, so `Compiler.PreMono.EtaExpandStageCapTest` has that program
+to itself.
 
 -}
 
@@ -207,8 +206,8 @@ testValue =
 """
 
 
-{-| Two mutually recursive definitions, each with a deficit of one, whose
-branches end in a partial application of `add`.
+{-| Two mutually recursive definitions, each with a deficit of one. In each, one
+branch is a partial application of `add` and the other calls the other definition.
 -}
 etaCycleMembers : String
 etaCycleMembers =
@@ -252,8 +251,8 @@ testValue =
 
 
 {-| A recursive function returning a lambda literal at the type `Fn`, an alias
-of a function type: the program finding F3 was found with, and an instance of
-finding F6.
+of a function type, in one branch and calling itself in the other. `testValue`
+calls it with one argument more than it has parameters.
 -}
 lambdaAtFunctionAlias : String
 lambdaAtFunctionAlias =
@@ -281,8 +280,7 @@ testValue =
 
 
 {-| Two lambda literals returned at the type `Fn`, an alias of a function type.
-Each lambda's node type must be the `TLambda` chain `Int -> Int`, not
-`TAlias Fn` (POST\_007, finding F3).
+Each lambda's node type must be the function type `Int -> Int`, not the alias.
 -}
 lambdaAtFunctionAliasNonRecursive : String
 lambdaAtFunctionAliasNonRecursive =
@@ -461,9 +459,9 @@ testValue =
 {-| `mk`, annotated `Int -> Fn` and written with one parameter, is a `let`
 chain whose bound expressions are all cheap to repeat: an enumeration
 constructor, a record, a record update, a field access, a float, a character
-and a tuple destructuring. Its body is a partial application of `add`, so the
-whole definition is expanded. `loop`, annotated `Int -> Fn`, binds a local
-tail-recursive function first, which is not cheap, so it is not expanded.
+and a tuple destructuring. The chain ends in a `case` whose branches are partial
+applications of `add`, so the whole definition is expanded. `loop`, annotated `Int -> Fn`, binds a
+local tail-recursive function first, which is not cheap, so it is not expanded.
 -}
 etaCheapLetChain : String
 etaCheapLetChain =

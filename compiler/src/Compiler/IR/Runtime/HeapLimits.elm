@@ -5,18 +5,23 @@ that the compiler can reject such a program with an error instead of producing
 code the runtime cannot represent.
 
 Every closure, custom type value and record on the Eco heap records, for each of
-its slots, whether the slot holds a pointer or an unboxed Int, Float or Char.
-Those per-slot kinds live in a fixed number of header bits plus a bounded number
-of extra "tail kind words" after the fields, and that bound fixes the most slots
-an object can have. A constructor without fields is no heap object at all but a
-constant word, which has room for only so large a declaration index. The runtime
-defines the same four numbers in `runtime/src/allocator/Heap.hpp`
-(`CLOSURE_MAX_ARITY`, `CUSTOM_MAX_FIELDS`, `RECORD_MAX_FIELDS`,
-`NULL_CONS_MAX`); the two definitions must be kept equal by hand.
+its slots, whether the slot holds a boxed value or an unboxed Int, Float or Char.
+Those per-slot kinds live in a fixed number of header bits plus extra "tail kind
+words" after the slots. The widths of the header fields that count the slots or
+the tail kind words bound how many slots an object can have.
 
-The module imports nothing, so any phase of the compiler can use it, and the
-limit checks in canonicalization, the optimizer and the MLIR generator all read
-their numbers from here.
+A custom type value stored as a heap object holds a 16-bit constructor tag, some
+of whose values are reserved. The tag is usually the constructor's declaration
+index, its position in its type counting from zero
+(`Compiler.IR.Runtime.CtorTag.effective` has the exceptions). A constructor
+without fields is no heap object but a constant word, which has only 10 bits for
+the index.
+
+The runtime defines the same limits in `runtime/src/allocator/Heap.hpp`:
+`CLOSURE_MAX_ARITY`, `CUSTOM_MAX_FIELDS`, `RECORD_MAX_FIELDS` and
+`NULL_CONS_MAX` equal the first four numbers here, and `CTOR_RESERVED_MIN` is one
+more than `maxCtorIndex`. Nothing in the compiler checks that they agree, so a
+change to one side must be made to the other by hand.
 
 @docs maxStageArity, maxCtorFields, maxRecordFields, maxNullaryCtorIndex, maxCtorIndex
 
@@ -24,7 +29,7 @@ their numbers from here.
 
 
 {-| The largest stage arity a closure may have: its parameters plus its captured
-variables. The closure header's `max_values` field is 11 bits, and 2047 is
+variables. It is the most the closure's 11-bit `max_values` field can hold, and
 `CLOSURE_MAX_ARITY` in the runtime.
 -}
 maxStageArity : Int
@@ -33,18 +38,19 @@ maxStageArity =
 
 
 {-| The most fields a custom type variant may have: 24 slots whose kinds live in
-the Custom header bitmap plus at most 63 tail kind words of 32 slots each.
-2040 is `CUSTOM_MAX_FIELDS` in the runtime.
+the object's own bitmap plus at most 63 tail kind words of 32 slots each. It is
+`CUSTOM_MAX_FIELDS` in the runtime.
 -}
 maxCtorFields : Int
 maxCtorFields =
     2040
 
 
-{-| The most fields a record may have: 32 header slots plus at most 63 tail
-kind words. 2047 (not 2048) is `RECORD_MAX_FIELDS` in the runtime, so a
-record alias's constructor function (arity = field count) also fits
-`maxStageArity`.
+{-| The most fields a record may have. The object's own bitmap holds the kinds of
+32 slots and at most 63 tail kind words hold 32 each, which would allow 2048. The
+limit is one less so that a record alias's constructor function, which takes one
+argument per field, also fits `maxStageArity`. It is `RECORD_MAX_FIELDS` in the
+runtime.
 -}
 maxRecordFields : Int
 maxRecordFields =
@@ -52,9 +58,10 @@ maxRecordFields =
 
 
 {-| The largest declaration index, counting from zero, a constructor without
-fields may have. Such a value is not a heap object but a constant word holding
-its index in a 10-bit field (HEAP\_044), so 1023 is the runtime's
-`NULL_CONS_MAX`. A constructor with fields has no such limit.
+fields may have. Such a value is not a heap object but a constant word with a
+10-bit field for the index, and this is the most that field can hold. It is
+`NULL_CONS_MAX` in the runtime. The index of a constructor with fields is limited
+only by `maxCtorIndex`.
 -}
 maxNullaryCtorIndex : Int
 maxNullaryCtorIndex =
@@ -62,10 +69,10 @@ maxNullaryCtorIndex =
 
 
 {-| The largest declaration index, counting from zero, any constructor may have.
-A heap Custom's 16-bit constructor tag holds the index, and the tags from
-0xFFF0 up are reserved for objects the runtime recognises without their type
-(the Json kernel's Value forms, Dynamic, SeqDict, the Empty constant's tag, Dict
-nodes and more; `CTOR_RESERVED_MIN` in the runtime's `Heap.hpp`).
+The index is usually the 16-bit constructor tag of a heap object, and the tags
+above this one are reserved for values the runtime recognises without knowing
+their type, such as the nodes of a `Dict`. The first reserved tag is
+`CTOR_RESERVED_MIN` in the runtime.
 -}
 maxCtorIndex : Int
 maxCtorIndex =

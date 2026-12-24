@@ -1,13 +1,17 @@
 module PolymorphicLocalBoxedIntChoiceTest exposing (main)
 
-{-| A second program that boxes an Int and stops, with a local function used at two function types.
+{-| Generic local functions used at function types must not make the program box an Int. This
+program does: it is marked as an expected failure, because the native runtime aborts with "a boxed
+Int was created".
 
-As in PolymorphicLocalBoxedIntTest it aborts with "a boxed Int was created" (REP\_BOX\_002), and
-with lambda sets off too. The parentheses around `Maybe.withDefault pg (Just pg)` matter: without them,
-as elm-format writes it, the program is right.
-Found by the generated programs of 2026-12-23, older than the parameter-set fix and not caused by
-lambda sets being read early; see plans/incremental-front-end-05-skip-global-phase.md,
-"Parameter-set fix as landed". The program is a reduced random one, so its names mean nothing.
+The shape under test is in `v20`, which uses local functions that ignore an argument, such as `q3`
+and `q19`, beside `Maybe.withDefault` at a function type. The brackets around
+`Maybe.withDefault pg (Just pg)` are part of it. They make the call of the result a call of its own,
+and without them the program does not fail. Do not run elm-format on this file: it removes them.
+
+The names carry no meaning, and some of the helpers are not used. `PolymorphicLocalBoxedIntTest` is
+another program with the same failure. The fault is thought to lie in how generic local functions
+are specialized, not in lambda sets, because the program also fails with lambda sets off.
 
 -}
 
@@ -18,22 +22,32 @@ lambda sets being read early; see plans/incremental-front-end-05-skip-global-pha
 import Html exposing (text)
 
 
+{-| Three functions of different types held in one constructor.
+-}
 type W
     = W (Int -> Int) ((Int -> Int) -> Int) (Int -> Int)
 
 
+{-| Adds 1.
+-}
 inc x =
     x + 1
 
 
+{-| Subtracts 1.
+-}
 dec x =
     x - 1
 
 
+{-| Doubles, modulo 1000.
+-}
 dbl x =
     modBy 1000 (x * 2)
 
 
+{-| Triples, modulo 1000. A condition picks the function, so it is not known by name.
+-}
 thr =
     if String.length "abc" > 2 then
         \x -> modBy 1000 (x * 3)
@@ -42,50 +56,74 @@ thr =
         inc
 
 
+{-| Adds ten times `b` to `a`, modulo 100000.
+-}
 add a b =
     modBy 100000 (a + b * 10)
 
 
+{-| Subtracts `b` from `a`.
+-}
 sub a b =
     a - b
 
 
+{-| Applies `f` to 3.
+-}
 at3 f =
     f 3
 
 
+{-| Applies `f` to 10.
+-}
 at10 f =
     f 10
 
 
+{-| Applies `f` to `n`.
+-}
 app2 n f =
     f n
 
 
+{-| Applies `g` to `inc`.
+-}
 h1 g =
     g inc
 
 
+{-| Applies `g` to `dec` and to `dbl` and adds the results.
+-}
 h2 g =
     g dec + g dbl
 
 
+{-| Applies `g` and then `f`.
+-}
 comp f g x =
     f (g x)
 
 
+{-| Applies `f` twice.
+-}
 twice f x =
     f (f x)
 
 
+{-| Applies `f` to the sum of `a` and `b`.
+-}
 gf1 f a b =
     f (a + b)
 
 
+{-| Applies `k` to `x`.
+-}
 on x k =
     k x
 
 
+{-| Applies `k` to `x`, naming the result first.
+-}
 onU x k =
     let
         r =
@@ -94,6 +132,8 @@ onU x k =
     r
 
 
+{-| Computes `2 * pf (k + k) + 5` when `pf` is `inc` and `pg` is `at3`, as `main` calls it.
+-}
 v20 k pf pg =
     let
         q1 x2 =

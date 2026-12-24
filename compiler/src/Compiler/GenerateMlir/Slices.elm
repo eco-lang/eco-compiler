@@ -5,54 +5,54 @@ module Compiler.GenerateMlir.Slices exposing
     , opHash, hashBytes
     )
 
-{-| Fingerprints and slices for the fragment cache
-(plans/incremental-front-end-04-mlir-fragment-cache.md, "The reuse check:
-slices", step C3). They key the fragment cache (`Compiler.GenerateMlir.Store`),
-which is off by default, and are written to the slice dump
-(`names.slicesDump`), to see what an edit regenerates and why.
+{-| The MLIR generated for a part of the program can be taken from an earlier build
+only if nothing that it is made from has changed. This module turns what it is made
+from into a hash, so that the question becomes whether two hashes are equal.
 
-A spec's **slice hash** is a hash of everything its code generation can read,
-in the plan's components:
+An _output unit_ (`Compiler.GenerateMlir.Units`) is the part that is reused. Its key,
+the _unit key_, is a hash of what the code of its specializations (_specs_) is
+generated from. The key finds the unit's entry in the fragment cache
+(`Compiler.GenerateMlir.Store`), and is written to the slice dump
+(`names.slicesDump`), which shows what an edit changes and why. Both are off by
+default.
 
-1.  its optimized node, with every SpecId written as the spec's stable symbol,
-    every closure by its stable lambda symbol, and no source position (code
-    generation passes regions through but never writes them), no lambda-set
-    annotation, type-variable id, source-lambda id or LSS member id (code
-    generation reads none of them);
-2.  its identity: symbol, unit, and whether it is the program's `main`;
-3.  its own rows in the code-generation tables: struct-return, parameter-split,
-    hashed worker, arity-0 constant (which kind, and its payload: a constant
-    thunk's body), constructor, list template;
-4.  for every spec its node or rows reference, its "shallow" entry: symbol,
-    signature and the same rows (`Shallow`);
-5.  the bodies code generation copies into it, transitively: the shallow
-    entries of the specs referenced by the rows of the specs in 4 (a constant
-    thunk's body is emitted at each reference), and so on; and, when the node
-    calls `Bytes.encode` (bytes encoder fusion), the inlinable bodies
-    (`Ctx.inlineBodies`) of every spec reached, likewise;
-    5b. the stable symbols of the closures in 1, 3, 4 and 5 (a closure's symbol
-    comes from its owner's final body). The kernel declarations a unit emits
-    are a function of its nodes and of the compiler (gc-leaf is a function of
-    the symbol since C2), so 1 and the stamp cover them;
-6.  the layout of every custom type: constructor shapes, constructors before
-    erasure, erasure, nullable and tagged representation. It is part of each
-    type's digest (`typeDigest`), so every mention of a type in 1, 3, 4 and 5
-    carries it. The descriptors themselves are in the descriptor pool's
-    units, which are content-keyed;
-7.  the stamp (`stamp`).
+The key is made of a _slice hash_ for each spec. If code generation reads something for
+the spec that its slice hash does not cover, old code can be reused by mistake. The
+reverse error is harmless: when a hash changes and the code would not, a reuse is missed.
 
-The **unit key** is the hash of the stamp, the unit's label and the sorted list
-of (symbol, slice hash) of its specs. A slice hash is an action key, a hash of
-inputs: two slices that generate the same code only cost a missed reuse. The
-type descriptor pool's units and the link unit are regenerated on every build
-and keyed by their content (`contentUnitKey`).
+A slice hash is made of these components, each hashed on its own, and the stamp:
 
-Each component is encoded with `Bytes.Encode` and hashed with
-`Eco.Hash.bytes128` (128 bits; D4). The encoder is one-way: it only has to
-write different bytes for different inputs, which the tags before every
-constructor and the lengths before every list and string ensure. A type is
-written as its digest, a hash of its children's digests, computed once per
-distinct type and build (`Memo`); a referenced spec's entry likewise.
+  - `c1`, the spec's optimized node. SpecIds are written as the specs' stable
+    symbols. Some parts that code generation does not read are left out, such as source
+    positions, lambda sets and the ids of type variables.
+  - `c2`, its identity: its symbol, its unit, and whether it is the program's `main`.
+  - `c3`, its _rows_, the entries for it in six of the code generator's tables: result
+    promotion, parameter promotion, hashed worker, arity-0 constant, constructor and
+    list template.
+  - `c4`, the _shallow entry_ of each other spec that the node or the rows refer to:
+    the symbol, the signature and the rows of that spec (`Shallow`).
+  - `c5`, the shallow entries of the further specs that the rows of those specs lead to.
+    The body of a constant thunk (`Compiler.GenerateMlir.ConstThunks`), which is copied
+    into the spec's code, is in its rows, and can refer to such specs. When the node calls
+    `Bytes.encode`, whose fusion looks into the bodies of functions (`Ctx.inlineBodies`),
+    those bodies are here too, for the specs reached, and are followed in the same way.
+  - `c5b`, the stable symbols of the closures met in the others.
+
+The layout of a custom type is not a component. It is part of the _digest_ by which a
+type is written (`typeDigest`), so a type mentioned in a component brings it along. The
+layout names the types of the constructors' fields, but not the layouts of those types.
+
+The _stamp_ (`stamp`) stands for the compiler and its settings. The unit key is the
+hash of the stamp, the unit's label, and the symbols and slice hashes of its specs in
+symbol order.
+
+The units of the type descriptor pool and the link unit have no such key. They are
+generated in every build, and `contentUnitKey` makes a key with their contents instead.
+
+What is hashed is written with `Bytes.Encode` and never read back. The tags and lengths
+in it are there to keep different inputs from being written as the same bytes. They do
+not help with a large Int: it is written as a 64-bit float, so two different Ints beyond
+2^53 can be written alike.
 
 @docs Stamp, stamp, cacheFormatVersion
 @docs Memo, emptyMemo
@@ -92,25 +92,31 @@ import Set exposing (Set)
 -- ====== THE STAMP ======
 
 
-{-| The version of the cache's key format: bump it whenever what a slice
-covers or how it is encoded changes.
+{-| The version of what a slice covers and how it is encoded, which is part of the
+stamp. It must be raised when either changes.
 -}
 cacheFormatVersion : Int
 cacheFormatVersion =
     1
 
 
-{-| Component 7: the compiler's build id (`Eco.Hash.executableHash`, empty on
-the JS and JVM hosts, where the cache is off), `Config.hash` (which covers the
-mode and every artifact-affecting setting), and the cache format version. The
-seeds of the order-shuffle gate are left out of it: the output must not depend
-on them (MONO\_039), so a unit stored under one is the unit under another, and
-the gate can check just that.
+{-| A hash that stands for the compiler and its settings, as 32 hex digits. `stamp` says
+what is in it. Code made under one stamp is not taken for code made under another.
 -}
 type alias Stamp =
     String
 
 
+{-| Returns the stamp of this compiler with the settings `ecoConfig`: the hash of the
+cache format version, `Eco.Hash.executableHash` and `Config.hash`.
+
+On a host with no executable to hash, `executableHash` is empty and the stamp does not
+tell compilers apart. A setting that `Config.hash` leaves out does not change the
+stamp. Neither do the two shuffle settings of `test`, which are reset first: the output
+is not meant to depend on them, and with a common stamp the cache can be used to check
+that.
+
+-}
 stamp : Config.EcoConfig -> Stamp
 stamp ecoConfig =
     let
@@ -130,27 +136,29 @@ stamp ecoConfig =
 -- ====== HASHING ======
 
 
-{-| The 128-bit hash of some bytes, as 32 hex digits. -}
+{-| Returns the 128-bit hash of some bytes, as 32 hex digits.
+-}
 hashBytes : Bytes -> String
 hashBytes =
     Eco.Hash.bytes128
 
 
+{-| Returns the hash of what the encoders write, one after the other.
+-}
 hashEncoders : List BE.Encoder -> String
 hashEncoders encs =
     hashBytes (BE.encode (BE.sequence encs))
 
 
-{-| The hash of one top-level op, for the key record: the hash of its printed
-text.
+{-| Returns the hash of a top-level op, taken from its printed text.
 -}
 opHash : MlirOp -> String
 opHash op =
     hashBytes (BE.encode (BE.string (Pretty.ppTopLevelOp op)))
 
 
-{-| The key of a unit that is regenerated on every build, from the hashes of
-its ops: the type descriptor pool's units and the link unit.
+{-| Returns a key for a unit made from the stamp, the unit's label and the hashes of its
+ops (`opHash`), in order. It is for units that have no slices.
 -}
 contentUnitKey : Stamp -> Units.UnitId -> List String -> String
 contentUnitKey stampHash unit opHashes =
@@ -161,9 +169,13 @@ contentUnitKey stampHash unit opHashes =
 -- ====== THE UNIT ======
 
 
-{-| What is remembered across specs and units, so that each is computed once
-per build: the digest of every type met (`typeDigest`), and the "shallow" and
-inline entries of every referenced spec (`Shallow`).
+{-| What has been computed so far and can be used again for other specs and units of
+the same program.
+
+`types` holds the digests of types with the layouts in them, and `shapes` those
+without. `shallow` and `inline` hold entries by SpecId: the shallow entry of a spec, and
+the entry made from its inlinable body.
+
 -}
 type alias Memo =
     { types : Kv Mono.MonoType String
@@ -173,16 +185,19 @@ type alias Memo =
     }
 
 
+{-| The memo to start a program with.
+-}
 emptyMemo : Memo
 emptyMemo =
     { types = Kv.empty, shapes = Kv.empty, shallow = Dict.empty, inline = Dict.empty }
 
 
-{-| What a spec contributes to the slices of the specs that reference it: the
-hash of its symbol, signature and table rows (component 4), the specs those
-rows' expressions reference (a constant thunk's body is copied into every
-referencing spec, so its references are followed, component 5), and its
-closures' symbols.
+{-| What a spec contributes to the slice of a spec that refers to it.
+
+The shallow entry of a spec covers its symbol, signature and rows. Its inline entry
+covers its symbol and its inlinable body. `refs` are the other specs referred to in what
+the entry covers, and `lambdas` the symbols of the closures in it.
+
 -}
 type alias Shallow =
     { hash : String
@@ -191,11 +206,13 @@ type alias Shallow =
     }
 
 
-{-| One unit's slices: its key and the dump rows of its specs, each
-`spec <unit> <symbol> <slice> <c1> <c2> <c3> <c4> <c5> <c5b> <bodies>`
-(component 6 is part of every type's digest, so of 1, 3, 4 and 5). `bodies` is
-the symbols of the specs whose bodies code generation copies into this one:
-constant thunks it reaches and, with a `Bytes.encode` call, inlinable bodies.
+{-| The key of a unit, and the lines of the slice dump for its specs.
+
+A line has these columns, separated by tabs: `spec`, the unit's label, the spec's
+symbol, its slice hash, the components `c1`, `c2`, `c3`, `c4`, `c5` and `c5b`, and the
+symbols of the specs whose bodies code generation may copy into this one, separated by
+commas.
+
 -}
 type alias UnitSlices =
     { key : String
@@ -203,9 +220,9 @@ type alias UnitSlices =
     }
 
 
-{-| The slices of the specs `specs` of the unit `unit`, from the code
-generation context `ctx` as the tables left it. Without `withRows`, `rows` is
-empty.
+{-| Returns the key of the unit `unit` with the specs `specs`, and the memo extended.
+`ctx` is the context with the code generator's tables in it. The dump lines are left
+empty unless `withRows` is set.
 -}
 unitSlices : Bool -> Stamp -> Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> Memo -> ( UnitSlices, Memo )
 unitSlices withRows stampHash ctx unit specs memo0 =
@@ -246,6 +263,10 @@ unitSlices withRows stampHash ctx unit specs memo0 =
     ( { key = key, rows = List.reverse revRows }, memoOut )
 
 
+{-| The slice hash of one spec, with the components it is made of, as the module
+docstring names them. `bodies` are the specs whose bodies code generation may copy into
+this one.
+-}
 type alias SpecSlice =
     { symbol : String
     , slice : String
@@ -259,6 +280,9 @@ type alias SpecSlice =
     }
 
 
+{-| Returns the slice of the spec `specId`, whose node is `node` and whose unit has the
+label `label`, and the memo extended.
+-}
 specSlice : Stamp -> Ctx.Context -> String -> Int -> Mono.MonoNode -> Memo -> ( SpecSlice, Memo )
 specSlice stampHash ctx label specId node memo0 =
     let
@@ -287,9 +311,6 @@ specSlice stampHash ctx label specId node memo0 =
         direct =
             Set.remove specId (Set.union nodeAcc.st.specs rowsAcc.st.specs)
 
-        -- Component 4: the direct references. Component 5: the specs reached
-        -- through the bodies code generation copies in (constant thunks,
-        -- and with a `Bytes.encode` call the inlinable bodies), transitively.
         cl =
             closure ctx nodeAcc.st.bytesEncode direct rowsAcc.st.memo
 
@@ -308,6 +329,13 @@ specSlice stampHash ctx label specId node memo0 =
     ( { symbol = symbol, slice = slice, c1 = c1, c2 = c2, c3 = c3, c4 = c4, c5 = c5, c5b = c5b, bodies = cl.bodies }, cl.memo )
 
 
+{-| What `closure` finds by following references from one spec.
+
+`direct` are the hashes of the shallow entries of the specs it refers to itself, and
+`copied` those of the other entries. `lambdas` are the symbols of the closures in both,
+and `bodies` the specs whose bodies code generation may copy.
+
+-}
 type alias Closure =
     { direct : List String
     , copied : List String
@@ -317,11 +345,13 @@ type alias Closure =
     }
 
 
-{-| Components 4 and 5 of a spec whose node and rows reference `direct`: the
-sorted shallow hashes of the direct references, and the sorted shallow hashes
-of every other spec reached through the references of their rows (the bodies
-of constant thunks), and, with `bytesEncode`, through inlinable bodies (their
-inline entries, `ctx.inlineBodies`), transitively.
+{-| Follows the references from a spec that refers to the specs `direct`.
+
+The specs an entry refers to are followed in turn. The shallow entry of a spec in `direct`
+is a direct one, and that of any other spec reached is a copied one. The inline entries,
+which are used only when `bytesEncode` is set, are copied ones. Both lists of hashes are
+sorted.
+
 -}
 closure : Ctx.Context -> Bool -> Set Int -> Memo -> Closure
 closure ctx bytesEncode direct memo0 =
@@ -382,7 +412,8 @@ closure ctx bytesEncode direct memo0 =
     { result | direct = List.sort result.direct, copied = List.sort result.copied }
 
 
-{-| Whether code generation emits the body of `ref` at each reference.
+{-| Returns whether `ref` is a constant thunk, whose body code generation emits at a
+reference to it.
 -}
 isConstThunk : Ctx.Context -> Int -> Bool
 isConstThunk ctx ref =
@@ -394,8 +425,9 @@ isConstThunk ctx ref =
             False
 
 
-{-| The shallow entry of `ref`, from the memo or computed: its symbol,
-signature and rows. -}
+{-| Returns the shallow entry of `ref`, from the memo if it is there, and the memo
+with it.
+-}
 shallowOf : Ctx.Context -> Int -> Memo -> ( Shallow, Memo )
 shallowOf ctx ref memo =
     case Dict.get ref memo.shallow of
@@ -416,7 +448,9 @@ shallowOf ctx ref memo =
             ( sh, { memo | shallow = Dict.insert ref sh acc.st.memo.shallow, types = acc.st.memo.types, shapes = acc.st.memo.shapes } )
 
 
-{-| The inline entry of `ref`: its inlinable body, when it has one. -}
+{-| Returns the inline entry of `ref`, or `Nothing` when it has no inlinable body, and
+the memo with it.
+-}
 inlineOf : Ctx.Context -> Int -> Memo -> ( Maybe Shallow, Memo )
 inlineOf ctx ref memo =
     case Dict.get ref ctx.inlineBodies of
@@ -442,6 +476,9 @@ inlineOf ctx ref memo =
                     ( Just sh, { memo | inline = Dict.insert ref sh acc.st.memo.inline, types = acc.st.memo.types, shapes = acc.st.memo.shapes } )
 
 
+{-| Returns the entry for `ref` made from what a walk collected. Its `refs` do not hold
+`ref` itself.
+-}
 accShallow : Int -> Acc -> Shallow
 accShallow ref acc =
     { hash = hashEncoders (List.reverse acc.enc)
@@ -454,9 +491,11 @@ accShallow ref acc =
 -- ====== THE ACCUMULATOR ======
 
 
-{-| What a walk collects: the encoders written so far (newest first), and the
-rest of its state (`St`), apart so that writing an encoder copies a record of
-two fields.
+{-| What a walk over a part of the program has collected.
+
+`enc` holds the encoders, newest first. The rest of the state is kept apart in `st`, so
+that adding an encoder copies a record of two fields only.
+
 -}
 type alias Acc =
     { enc : List BE.Encoder
@@ -464,9 +503,12 @@ type alias Acc =
     }
 
 
-{-| The specs referenced, the counter-generated local names met (see `nameE`),
-the closures' stable symbols, whether a call of
-`Bytes.encode` was met, and the memo.
+{-| What a walk has collected beside the encoders.
+
+`specs` are the specs referred to, and `lambdas` the symbols of the closures met.
+`counterNames` numbers the local names that `nameE` replaces. `bytesEncode` is set once a
+call of `Bytes.encode` has been met.
+
 -}
 type alias St =
     { specs : Set Int
@@ -477,26 +519,36 @@ type alias St =
     }
 
 
+{-| Returns the state at the start of a walk.
+-}
 emptyAcc : Memo -> Acc
 emptyAcc memo =
     { enc = [], st = { specs = Set.empty, counterNames = Dict.empty, lambdas = [], bytesEncode = False, memo = memo } }
 
 
+{-| Adds an encoder.
+-}
 put : BE.Encoder -> Acc -> Acc
 put e acc =
     { acc | enc = e :: acc.enc }
 
 
+{-| Encodes a string, after its length.
+-}
 str : String -> BE.Encoder
 str s =
     BE.sequence [ BE.unsignedInt32 Bytes.LE (String.length s), BE.string s ]
 
 
+{-| Encodes an Int as a 64-bit float, which is exact up to 2^53.
+-}
 int : Int -> BE.Encoder
 int n =
     BE.float64 Bytes.LE (toFloat n)
 
 
+{-| Encodes a Bool as one byte.
+-}
 bool : Bool -> BE.Encoder
 bool b =
     BE.unsignedInt8
@@ -508,36 +560,47 @@ bool b =
         )
 
 
+{-| Adds a one-byte tag, which tells the alternatives of a type apart.
+-}
 tag : Int -> Acc -> Acc
 tag n =
     put (BE.unsignedInt8 n)
 
 
+{-| Adds a string, as `str` encodes it.
+-}
 strE : String -> Acc -> Acc
 strE s acc =
     { acc | enc = BE.string s :: BE.unsignedInt32 Bytes.LE (String.length s) :: acc.enc }
 
 
+{-| Adds an Int, as `int` encodes it.
+-}
 intE : Int -> Acc -> Acc
 intE n =
     put (int n)
 
 
+{-| Adds a Bool.
+-}
 boolE : Bool -> Acc -> Acc
 boolE b =
     put (bool b)
 
 
+{-| Adds the length of a list, then each element by `f`.
+-}
 listE : (a -> Acc -> Acc) -> List a -> Acc -> Acc
 listE f xs acc =
     List.foldl f (intE (List.length xs) acc) xs
 
 
-{-| A local name. A name made by a counter that runs over the whole program
-(`$ka<n>`, the solver's eta-expanded kernel arguments; `mono_cse_<n>`, common
-subexpression elimination's bindings) is written as its ordinal among such
-names in this walk, so that an edit elsewhere that shifts the counter does not
-change the slice: code generation never writes a local name into the bytecode.
+{-| Adds a local name.
+
+A name in which `counterName` finds a number is written as its position among such names
+in this walk, so that a counter that has shifted does not change the slice.
+This takes it that such a name does not show in the generated code.
+
 -}
 nameE : String -> Acc -> Acc
 nameE n acc =
@@ -562,6 +625,10 @@ nameE n acc =
             acc |> tag 0 |> strE n
 
 
+{-| Returns the number in a name of the form `$ka<n>` or `mono_cse_<n>`, and `Nothing` for
+any other name. The solver engine makes names of the first form for arguments of a kernel
+call, and common subexpression elimination those of the second.
+-}
 counterName : String -> Maybe Int
 counterName n =
     if String.startsWith "$ka" n then
@@ -574,6 +641,8 @@ counterName n =
         Nothing
 
 
+{-| Adds a tag that tells `Just` from `Nothing`, and the value by `f` if there is one.
+-}
 maybeE : (a -> Acc -> Acc) -> Maybe a -> Acc -> Acc
 maybeE f m acc =
     case m of
@@ -588,7 +657,8 @@ maybeE f m acc =
 -- ====== TYPES ======
 
 
-{-| A type, by its digest (`typeDigest`). -}
+{-| Adds a type, by its digest (`typeDigest`).
+-}
 typeE : Ctx.Context -> Mono.MonoType -> Acc -> Acc
 typeE ctx t acc =
     case primitiveDigest t of
@@ -606,6 +676,9 @@ typeE ctx t acc =
             strE d { acc | st = { st | memo = memo1 } }
 
 
+{-| Returns the digest, a letter, of a primitive type, Unit or a type variable, and
+`Nothing` for any other type. A type variable is known by its constraint alone.
+-}
 primitiveDigest : Mono.MonoType -> Maybe String
 primitiveDigest t =
     case t of
@@ -637,26 +710,30 @@ primitiveDigest t =
             Nothing
 
 
-{-| The digest of `t`, from the memo or computed from its children's: the hash
-of its structure (custom types by home and name, type variables by constraint,
-function types without their lambda set), and for a custom type also its
-layout (`layoutHash`, component 6), so every mention of a type carries the
-layouts of the custom types in it.
+{-| Returns the digest of `t`, from the memo if it is there, and the memo with it.
+
+Unless `primitiveDigest` gives it, the digest is a hash of the type's structure, made
+from the digests of the types in it. A custom type counts by its home, name and arguments,
+and by its layout (`layoutHash`). A function type counts without its lambda set.
+
 -}
 typeDigest : Ctx.Context -> Mono.MonoType -> Memo -> ( String, Memo )
 typeDigest ctx t memo =
     digestWith (Just ctx) t memo
 
 
-{-| The digest of `t` without layouts (`Nothing` for the context): the
-structure alone, which `layoutHash` uses for constructor fields (a recursive
-type's fields hold the type itself).
+{-| Returns the digest of `t` without layouts, and the memo with it. It is for the
+fields of a constructor: a recursive type has itself in a field, so a layout made from
+layouts would never end.
 -}
 shapeDigest : Mono.MonoType -> Memo -> ( String, Memo )
 shapeDigest t memo =
     digestWith Nothing t memo
 
 
+{-| Returns the digest of `t`, with layouts from the context if one is given and
+without them otherwise, and the memo with it.
+-}
 digestWith : Maybe Ctx.Context -> Mono.MonoType -> Memo -> ( String, Memo )
 digestWith maybeCtx t memo =
     let
@@ -737,14 +814,16 @@ digestWith maybeCtx t memo =
                             ( digest, { memo1 | shapes = Kv.insert t digest memo1.shapes } )
 
 
+{-| Adds the name of a module, with its package.
+-}
 canonicalE : ModuleName.Canonical -> Acc -> Acc
 canonicalE (ModuleName.Canonical ( author, project ) moduleName) acc =
     acc |> strE author |> strE project |> strE moduleName
 
 
-{-| Component 6 for one custom type: its constructor shapes, its constructors
-before erasure, whether it was erased, and its nullable and tagged
-representation.
+{-| Returns the hash of how the custom type `t` is represented, and the memo extended.
+It covers the shapes of its constructors, those from before wrapper types were erased,
+whether it was erased itself, and how it is represented if it is nullable or tagged.
 -}
 layoutHash : Ctx.Context -> Mono.MonoType -> Memo -> ( String, Memo )
 layoutHash ctx t memo0 =
@@ -776,11 +855,15 @@ layoutHash ctx t memo0 =
     ( hashEncoders (List.reverse laid.enc), laid.st.memo )
 
 
+{-| Adds a null word.
+-}
 nullWordE : Mono.NullWord -> Acc -> Acc
 nullWordE w acc =
     acc |> boolE w.nullCons |> intE w.index
 
 
+{-| Adds the form a constructor of a tagged union takes.
+-}
 tagFormE : Mono.TagForm -> Acc -> Acc
 tagFormE form =
     tag
@@ -800,8 +883,8 @@ tagFormE form =
 -- ====== TABLE ROWS ======
 
 
-{-| Component 3 for `specId` (and part of its shallow entry when referenced):
-its rows in the code-generation tables.
+{-| Adds the rows of `specId`: for each table that `c3` in the module docstring lists,
+the entry for it, or a tag that there is none.
 -}
 rowsE : Ctx.Context -> Int -> Acc -> Acc
 rowsE ctx specId acc =
@@ -814,6 +897,8 @@ rowsE ctx specId acc =
         |> maybeE (listTemplateE ctx) (Dict.get specId ctx.listTemplates.bySpec)
 
 
+{-| Adds the result promotion of a spec.
+-}
 sretE : Ctx.Context -> Ctx.SretInfo -> Acc -> Acc
 sretE ctx info acc =
     acc
@@ -822,6 +907,8 @@ sretE ctx info acc =
         |> maybeE (ctorShapeE ctx) info.ctor
 
 
+{-| Adds the layout of a tuple.
+-}
 tupleLayoutE : Ctx.Context -> Types.TupleLayout -> Acc -> Acc
 tupleLayoutE ctx layout acc =
     acc
@@ -829,6 +916,8 @@ tupleLayoutE ctx layout acc =
         |> listE (\( t, unboxed ) a -> a |> typeE ctx t |> boolE unboxed) (Mono.tupleToList layout.elements)
 
 
+{-| Adds the promotion of one parameter.
+-}
 slotPlanE : Ctx.Context -> Ctx.SlotPlan -> Acc -> Acc
 slotPlanE ctx plan acc =
     (case plan.spec of
@@ -845,16 +934,23 @@ slotPlanE ctx plan acc =
         |> listE mlirTypeE plan.slotTypes
 
 
+{-| Adds an MLIR type, by its text.
+-}
 mlirTypeE : MlirType -> Acc -> Acc
 mlirTypeE t =
     strE (Types.mlirTypeToString t)
 
 
+{-| Adds the template of a hashed worker, without its source region.
+-}
 hashedE : Ctx.Context -> HashedSpine.Template -> Acc -> Acc
 hashedE ctx template acc =
     acc |> exprE ctx template.func |> typeE ctx template.resultType |> callInfoE ctx template.callInfo
 
 
+{-| Adds what a reference to an arity-0 spec emits. For a constant thunk that is its
+body, so the specs the body refers to are collected.
+-}
 arity0E : Ctx.Context -> Ctx.Arity0Ref -> Acc -> Acc
 arity0E ctx ref acc =
     case ref of
@@ -871,11 +967,15 @@ arity0E ctx ref acc =
             acc |> tag 4 |> exprE ctx body
 
 
+{-| Adds the shape of a constructor.
+-}
 ctorShapeE : Ctx.Context -> Mono.CtorShape -> Acc -> Acc
 ctorShapeE ctx sh acc =
     acc |> strE sh.name |> intE sh.tag |> listE (typeE ctx) sh.fieldTypes
 
 
+{-| Adds the list template of a spec.
+-}
 listTemplateE : Ctx.Context -> ListTemplate.Info -> Acc -> Acc
 listTemplateE ctx info acc =
     acc
@@ -885,6 +985,8 @@ listTemplateE ctx info acc =
         |> intE info.resultKind
 
 
+{-| Returns a name for a list operation, different for each.
+-}
 listOpName : ListTemplate.Op -> String
 listOpName op =
     case op of
@@ -931,7 +1033,8 @@ listOpName op =
             "drop"
 
 
-{-| A referenced spec's signature (component 4). -}
+{-| Adds the signature of `specId`, or a tag that it has none.
+-}
 signatureE : Ctx.Context -> Int -> Acc -> Acc
 signatureE ctx specId acc =
     case Array.get specId ctx.signatures of
@@ -946,7 +1049,8 @@ signatureE ctx specId acc =
 -- ====== NODES ======
 
 
-{-| A spec reference: its stable symbol, collected for component 4. -}
+{-| Adds a reference to a spec, by its symbol, and collects the spec.
+-}
 specE : Ctx.Context -> Int -> Acc -> Acc
 specE ctx specId acc =
     let
@@ -956,8 +1060,8 @@ specE ctx specId acc =
     strE (StableNames.symbolOf ctx.registry specId) { acc | st = { st | specs = Set.insert specId st.specs } }
 
 
-{-| A closure's identity: its stable lambda symbol (NAME\_001), or its home
-and number when it has none.
+{-| Adds a closure's identity: its stable symbol, which is also collected, or its home
+module and number when it has none.
 -}
 lambdaE : Ctx.Context -> Mono.LambdaId -> Acc -> Acc
 lambdaE ctx (Mono.AnonymousLambda home uid) acc =
@@ -973,6 +1077,8 @@ lambdaE ctx (Mono.AnonymousLambda home uid) acc =
             acc |> tag 2 |> canonicalE home |> intE uid
 
 
+{-| Adds the node of a spec.
+-}
 nodeE : Ctx.Context -> Mono.MonoNode -> Acc -> Acc
 nodeE ctx node acc =
     case node of
@@ -1001,11 +1107,16 @@ nodeE ctx node acc =
             acc |> tag 8 |> exprE ctx e |> typeE ctx t
 
 
+{-| Adds a parameter, with its type.
+-}
 paramE : Ctx.Context -> ( String, Mono.MonoType ) -> Acc -> Acc
 paramE ctx ( n, t ) acc =
     acc |> nameE n |> typeE ctx t
 
 
+{-| Adds an expression, and collects the specs and closures in it and whether it calls
+`Bytes.encode`. Source regions are left out.
+-}
 exprE : Ctx.Context -> Mono.MonoExpr -> Acc -> Acc
 exprE ctx e acc =
     case e of
@@ -1078,8 +1189,8 @@ exprE ctx e acc =
             acc |> tag 18 |> strE n |> typeE ctx t
 
 
-{-| Whether `f` is `Bytes.Encode.encode` (the kernel, or the elm/bytes
-global), the call bytes encoder fusion rewrites (`Expr.tryBytesEncodeFusion`).
+{-| Returns whether `f` is `Bytes.Encode.encode`, as the elm/bytes global or as the
+kernel function it stands for.
 -}
 isBytesEncode : Ctx.Context -> Mono.MonoExpr -> Bool
 isBytesEncode ctx f =
@@ -1099,6 +1210,8 @@ isBytesEncode ctx f =
             False
 
 
+{-| Adds a literal. A Float is written as its text.
+-}
 literalE : Mono.Literal -> Acc -> Acc
 literalE lit acc =
     case lit of
@@ -1118,6 +1231,8 @@ literalE lit acc =
             acc |> tag 5 |> strE s
 
 
+{-| Adds a `let` definition.
+-}
 defE : Ctx.Context -> Mono.MonoDef -> Acc -> Acc
 defE ctx d acc =
     case d of
@@ -1128,6 +1243,8 @@ defE ctx d acc =
             acc |> tag 2 |> nameE n |> listE (paramE ctx) params |> exprE ctx body
 
 
+{-| Adds a closure's `ClosureInfo`, without the source lambda and the lambda-set member.
+-}
 closureInfoE : Ctx.Context -> Mono.ClosureInfo -> Acc -> Acc
 closureInfoE ctx info acc =
     acc
@@ -1138,16 +1255,23 @@ closureInfoE ctx info acc =
         |> maybeE (captureAbiE ctx) info.captureAbi
 
 
+{-| Adds a closure kind.
+-}
 closureKindE : Mono.ClosureKind -> Acc -> Acc
 closureKindE (Mono.Known (Mono.ClosureKindId k)) =
     intE k
 
 
+{-| Adds the types of a closure's captures, parameters and result.
+-}
 captureAbiE : Ctx.Context -> Mono.CaptureABI -> Acc -> Acc
 captureAbiE ctx abi acc =
     acc |> listE (typeE ctx) abi.captureTypes |> listE (typeE ctx) abi.paramTypes |> typeE ctx abi.returnType
 
 
+{-| Adds a call's `CallInfo`. The field `closureKind` is left out, because code generation
+reads it on a closure (`ClosureInfo`) and not on a call.
+-}
 callInfoE : Ctx.Context -> Mono.CallInfo -> Acc -> Acc
 callInfoE ctx info acc =
     acc
@@ -1163,7 +1287,6 @@ callInfoE ctx info acc =
         |> boolE info.isSingleStageSaturated
         |> intE info.initialRemaining
         |> listE intE info.remainingStageArities
-        -- closureKind: not read on a call, only on a closure (`ClosureInfo`)
         |> maybeE (captureAbiE ctx) info.captureAbi
         |> maybeE (\lid a -> fastRefE ctx lid info.fastEvaluatorSpec a) info.fastEvaluator
         |> maybeE (specE ctx)
@@ -1194,9 +1317,9 @@ callInfoE ctx info acc =
         |> maybeE (callbackStampE ctx) info.callbackStamp
 
 
-{-| A reference to a closure's code (`Expr.fastRefBaseName`): by the spec
-when it has one, and only then by the lambda's symbol (the lambda id is not
-read when the spec is set, and a lambda that is gone has no stable symbol).
+{-| Adds a reference to a closure's code: by the spec when one is given, and otherwise by
+the lambda. The lambda id is not written beside a spec, because code generation does not
+read it then, and the lambda may have no symbol.
 -}
 fastRefE : Ctx.Context -> Mono.LambdaId -> Maybe Int -> Acc -> Acc
 fastRefE ctx lid maybeSpec acc =
@@ -1208,6 +1331,8 @@ fastRefE ctx lid maybeSpec acc =
             acc |> tag 2 |> lambdaE ctx lid
 
 
+{-| Adds what the optimizer proved about a callback.
+-}
 callbackStampE : Ctx.Context -> Mono.CallbackStamp -> Acc -> Acc
 callbackStampE ctx stampV acc =
     case stampV of
@@ -1221,6 +1346,8 @@ callbackStampE ctx stampV acc =
             acc |> tag 3 |> specE ctx specId |> listE (typeE ctx) types
 
 
+{-| Adds the kind of container a path step reads from.
+-}
 containerE : Mono.ContainerKind -> Acc -> Acc
 containerE kind acc =
     case kind of
@@ -1237,6 +1364,8 @@ containerE kind acc =
             acc |> tag 4 |> strE n
 
 
+{-| Adds the path of a destructuring.
+-}
 pathE : Ctx.Context -> Mono.MonoPath -> Acc -> Acc
 pathE ctx path acc =
     case path of
@@ -1253,6 +1382,8 @@ pathE ctx path acc =
             acc |> tag 4 |> nameE n |> typeE ctx t
 
 
+{-| Adds a path of a decision tree.
+-}
 dtPathE : Ctx.Context -> Mono.MonoDtPath -> Acc -> Acc
 dtPathE ctx path acc =
     case path of
@@ -1266,6 +1397,8 @@ dtPathE ctx path acc =
             acc |> tag 3 |> typeE ctx t |> dtPathE ctx rest
 
 
+{-| Adds how the constructors of a type are represented in patterns.
+-}
 ctorOptsE : Can.CtorOpts -> Acc -> Acc
 ctorOptsE opts =
     tag
@@ -1281,6 +1414,8 @@ ctorOptsE opts =
         )
 
 
+{-| Adds a test of a decision tree's chain.
+-}
 testE : DTest.Test -> Acc -> Acc
 testE test acc =
     case test of
@@ -1306,6 +1441,8 @@ testE test acc =
             acc |> tag 7 |> boolE b
 
 
+{-| Adds a test of a decision tree's fan-out.
+-}
 fanTestE : DTest.FanTest -> Acc -> Acc
 fanTestE test acc =
     case test of
@@ -1322,6 +1459,8 @@ fanTestE test acc =
             acc |> tag 4 |> strE s
 
 
+{-| Adds a decision tree, with the expressions in its leaves.
+-}
 deciderE : Ctx.Context -> Mono.Decider Mono.MonoChoice -> Acc -> Acc
 deciderE ctx decider acc =
     case decider of

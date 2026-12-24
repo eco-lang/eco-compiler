@@ -1,11 +1,15 @@
 module TestLogic.Monomorphize.DebugPolymorphism exposing (expectDebugPolymorphismResolved)
 
-{-| A `Debug` kernel function such as `Debug.log` or `Debug.toString` accepts a
-value of any type. MONO\_009 says monomorphization keeps such a kernel
-polymorphic: the type of a `Debug` kernel reference is derived from its
-canonical type with an empty substitution, its type variables kept as
-`CEcoValue` variables (always-boxed values) that do not affect the calling
-convention.
+{-| Checks that the type monomorphization gives a `Debug` kernel reference fits
+the arguments the kernel is called with. A function such as `Debug.log` or
+`Debug.toString` accepts a value of any type, so a type variable in the type of a
+`Debug` kernel reference is meant to stay a `CEcoValue` variable (a value that is
+always boxed), whatever type it stands for at that use.
+
+What must not happen is that such a variable is kept as a `number` variable.
+`Compiler.Monomorphize.Prune` closes number variables to `MInt`, so in a
+specialization at `Float` the reference would claim an `Int` parameter while a
+`Float` is passed.
 
 `expectDebugPolymorphismResolved` runs a test program to the monomorphized
 graph with `TestLogic.TestPipeline.runToMono` and visits every expression of
@@ -13,18 +17,15 @@ every node that has one, at any depth (including the branches held inline in a
 `case` decision tree, through `MonoTraverse.foldExpr`). At each call whose
 function is a `Debug` kernel reference it pairs the parameter types of the
 reference's type (all stages, in order) with the call's arguments, and reports
-a parameter that does not agree with the argument's type, where a `CEcoValue`
-variable, at any depth of the parameter's type, agrees with anything and every
+a parameter that does not agree with the argument's type. A `CEcoValue`
+variable, at any depth of the parameter's type, agrees with anything; every
 other part must be what is actually passed.
 
-A violation is what a `number` variable kept at a `Debug` reference turns into:
-`Compiler.Monomorphize.Prune` closes every variable whose id is a number
-variable to `MInt`, so in a specialization at `Float` the reference would claim
-an `Int` parameter while a `Float` is passed.
-
-Among what is not checked: `Debug` references that are not called directly
-(passed as a function value), whose parameters meet no argument here; and the
-values `Debug` functions print or return, since nothing is run.
+Among what is not checked: that a parameter is still a variable, since one of
+the argument's own type agrees too; `Debug` references that are not called directly
+(passed as a function value), whose parameters meet no argument here; the
+substitution engine, which `runToMono` does not use; and the values `Debug`
+functions print or return, since nothing is run.
 
 -}
 

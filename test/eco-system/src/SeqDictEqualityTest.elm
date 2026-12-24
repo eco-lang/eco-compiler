@@ -2,12 +2,20 @@ module SeqDictEqualityTest exposing (main)
 
 {-| `==` on SeqDicts and SeqSets compares their entries in insertion order, not their insides.
 
-Removing an entry leaves a hole in a SeqDict's insertion-order Array, so a SeqDict that had an entry
-removed and one built without it hold the same entries but differ structurally; they must be equal.
-The same entries in another order, or different entries, are not equal. SeqDicts nested in other
-values, and Dicts and SeqDicts used as keys, compare the same way. Natively this is eco's `==`
-(`seqDictEq`); on JavaScript it is the kernel override `compiler/kernel-overrides/SeqDictEquality.js`
-with eco/system's FNV kernel (plans/js-kernel-overrides.md, section 5).
+Removing an entry leaves a gap in a SeqDict's insertion-order array, so a SeqDict that had an entry
+removed and one built without it hold the same entries but differ in structure. A `==` that compared
+field by field would call them different. Natively the comparison is `seqDictEq`
+(elm-kernel/src/core/Utils.cpp); on JavaScript it is the kernel override
+compiler/kernel-overrides/SeqDictEquality.js, which uses eco/system's FNV kernel.
+
+  - `hole`, `holeSet`: equal with and without a gap, for a SeqDict and a SeqSet.
+  - `order`, `value`: the same entries in another order, or one other value, are not equal.
+  - `nested`: SeqDicts inside a `Just`, a tuple and a list compare the same way.
+  - `dictKey`, `dictKeyOrder`: equal Dicts filled in different orders are one key. (The two Dicts
+    here end up with the same tree, so equal Dicts with different trees are not tested.)
+  - `seqDictKey`: a SeqDict with a gap and its equal without one are one key.
+  - `compacted`: a SeqDict from which 900 of 1,000 entries were removed, which compacts the array on
+    the way and leaves some gaps at the end, equals a fresh one, and so does the SeqSet of its keys.
 
 -}
 
@@ -34,6 +42,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Logs one line for each group of checks.
+-}
 report : () -> ()
 report () =
     let
@@ -58,7 +68,8 @@ report () =
         _ =
             Debug.log "nested" (Just ( withHole, [ withHole ] ) == Just ( withoutHole, [ withoutHole ] ))
 
-        -- Equal Dicts built in different orders have different trees, so they must also hash alike.
+        -- Dicts filled in different orders can differ in their trees, and must still hash alike.
+        -- These two, of three keys, have the same tree.
         keyA =
             Dict.fromList [ ( 1, "x" ), ( 2, "y" ), ( 3, "z" ) ]
 
@@ -83,7 +94,7 @@ report () =
             Debug.log "seqDictKey"
                 (SeqDict.get (SeqDict.fromList [ ( 1, "a" ), ( 3, "c" ) ]) (SeqDict.singleton withHole "s"))
 
-        -- Removing most entries compacts the insertion-order Array, leaving some holes; equal anyway.
+        -- The removals compact the array several times; those after the last compaction leave gaps.
         compacted =
             List.foldl SeqDict.remove (SeqDict.fromList (List.map (\i -> ( i, i )) (List.range 1 1000))) (List.range 1 900)
 

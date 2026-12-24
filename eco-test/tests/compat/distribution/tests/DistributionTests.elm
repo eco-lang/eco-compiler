@@ -1,7 +1,9 @@
 module DistributionTests exposing (suite)
 
-{-| `Test.fuzzWith` with distributions. Each classifier is true for every input or for none, so the counts, and
-whether an expected distribution holds, do not depend on the inputs drawn (ruling M2).
+{-| `Test.fuzzWith` with distributions, reported or expected. Each classifier is true for every
+input or for none, so the counts, and whether an expected distribution holds, do not depend on the
+inputs drawn. They must not, because native and JVM workers draw other inputs than JavaScript for
+the same seed.
 -}
 
 import Expect
@@ -10,6 +12,9 @@ import Test exposing (Test, describe, fuzzWith)
 import Test.Distribution
 
 
+{-| Two passing tests, one that fails only because its expected distribution does not hold, and two
+whose property is false.
+-}
 suite : Test
 suite =
     describe "Distribution"

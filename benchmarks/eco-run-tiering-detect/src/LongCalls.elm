@@ -1,11 +1,14 @@
 module LongCalls exposing (main)
 
-{-| A separator workload of the detector comparison
-(plans/eco-run-tiering-06x5-counting-detector.md, W6a): few long calls. `loop` is one
-tail-recursive function, compiled to a loop, that runs for about a second at `-O0`; `main` calls
-it 8 times. A sampler sees it after a few milliseconds of CPU; an entry counter sees 8 calls.
+{-| Separates two ways for a runtime to find the function that is worth optimizing: sampling what is
+running, and counting how often each function is entered.
 
-    LongCalls [iterations per call]      default 150000000
+The program makes few calls, and each one is long. `loop` calls itself only in tail position, so it
+is compiled to a loop and entered once per call from `round`. `main` makes 8 such calls. A sampler
+can find `loop` during the first of them, while an entry counter has seen only 8 entries by the end.
+
+The program's one argument is the number that each call of `loop` counts up to. Without it, or if it
+is not an integer, the number is 150000000.
 
 -}
 
@@ -14,6 +17,9 @@ import System
 import Task
 
 
+{-| Folds the numbers from `i` up to, but not including, `n` into `acc`, modulo 1000003. Returns
+`acc` unchanged when `i` is not below `n`.
+-}
 loop : Int -> Int -> Int -> Int
 loop n i acc =
     if i >= n then
@@ -23,7 +29,8 @@ loop n i acc =
         loop n (i + 1) (modBy 1000003 (acc * 31 + i))
 
 
-{-| One call of `loop`, behind a branch on a runtime value.
+{-| Calls `loop` once, up to `n`. The parity of `r + acc` decides whether it starts from `r` and
+`acc` or from one more than each.
 -}
 round : Int -> Int -> Int -> Int
 round n r acc =
@@ -34,6 +41,9 @@ round n r acc =
         loop n (r + 1) (acc + 1)
 
 
+{-| A program that makes the 8 calls, each given the result of the one before, and prints `sum` and
+the last result.
+-}
 main : Platform.Program System.Environment () ()
 main =
     System.simpleProgram

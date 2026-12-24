@@ -25,33 +25,36 @@ names, such as `close` and `listen`, so import them qualified:
     import Socket.Tcp
 
 Once a connection exists, everything that happens to its data happens on its streams, and a
-failure there is a `Stream.Error`, as the [`Stream`](Stream) module describes. When the
-connection itself fails, a read or write fails with `Stream.Failed`, and
+failure there is a `Stream.Error`, as the [`Stream`](Stream) module describes. When a TCP or
+Unix domain connection itself fails, a read or write fails with `Stream.Failed`, and
 [`fromStreamFailure`](#fromStreamFailure) reads that failure back as an [`Error`](#Error); a
 connection reset, for example, is a read whose failure has the kind
 [`ConnectionReset`](#ErrorKind). This module's `Error` is otherwise for tasks such as
 connecting, listening, accepting and looking up names.
+
 Ending one direction only, by closing the writable while the readable stays open, is a
 _half-close_: the peer reads to the end of the data and can still reply. A connection is
 released once both of its streams have ended, or at once by [`close`](#close) or
-[`reset`](#reset); a connection that the program simply forgets is not closed for it. An open connection on which no operation is waiting does not keep the
-program running; an open [`Listener`](#Listener) keeps it running only while an
-[`accept`](#accept) is waiting or an [`onConnection`](#onConnection) subscription exists. Held
-connections do not keep it running.
+[`reset`](#reset); a connection that the program simply forgets is not closed for it. An open
+connection on which no operation is waiting does not keep the program running; an open
+[`Listener`](#Listener) keeps it running only while an [`accept`](#accept) is waiting or an
+[`onConnection`](#onConnection) subscription exists.
 
 A listener hands out the connections that clients make to it, through [`accept`](#accept) and
 [`onConnection`](#onConnection), by one rule. A new connection goes to the oldest waiting
 `accept` (a _parked_ accept); if there is none, to every `onConnection` subscription to that
-listener, all of which receive the same `Connection`; and if there is neither, it is _held_
-until the next `accept` or subscription, which takes the held connections oldest first. Where a
-held connection waits depends on the backend. On the JavaScript backend the kernel accepts every
-connection at once and holds up to the listener's `backlog`, at least 1 (511 for a Unix domain
-listener), closing the newest beyond that. On the native backend a listener accepts only while
-an `accept` is parked or a subscription exists, so a connection that arrives while there is
-neither waits in the operating system's listen queue.
+listener, all of which receive the same `Connection`; and if there is neither, it is _held_. The
+next `accept` takes the oldest held connection, and a new subscription takes all of them, oldest
+first. Held connections do not keep the program running.
 
-On native Windows, sockets are not supported: lookup, connecting and listening fail with
-[`NotSupported`](#ErrorKind), and an `onConnection` subscription is a fatal error.
+Where a held connection waits depends on the backend. On the JavaScript backend the kernel
+accepts connections as they arrive and holds up to the listener's `backlog`, at least 1 (511 for
+a Unix domain listener), closing the newest beyond that. On the native and JVM backends a
+listener accepts only while an `accept` is parked or a subscription exists, so a connection that
+arrives while there is neither waits in the operating system's listen queue.
+
+On native Windows, sockets are not supported, and an `onConnection` subscription is a fatal
+error.
 
 
 ## Connections
@@ -100,7 +103,7 @@ import Task exposing (Task)
 -- CONNECTIONS
 
 
-{-| An open stream connection to a peer, over TCP, a Unix domain socket or TLS.
+{-| A stream connection to a peer, over TCP, a Unix domain socket or TLS.
 
 A connection is made by `Socket.Tcp.connect`, `Socket.Tcp.connectToHost`, `Socket.Unix.connect`
 or `Socket.Tls.connect`, or received from a [`Listener`](#Listener). Read what the peer sends
@@ -117,11 +120,12 @@ type alias Connection =
 {-| Returns the stream of bytes the peer sends. A read fails with `Stream.Closed` once the peer
 has finished sending and everything it sent has been read.
 
-A read that fails because of the connection fails with `Stream.Failed`, and
-[`fromStreamFailure`](#fromStreamFailure) gives the [`Error`](#Error): for example the kind
-[`ConnectionReset`](#ErrorKind) when the peer reset the connection, [`Cancelled`](#ErrorKind)
-after [`close`](#close) or [`reset`](#reset), and [`ConnectionTakenOver`](#ErrorKind) once
-`WebSocket.receiveUpgrade` has taken the connection over.
+On a TCP or Unix domain connection, a read that fails because of the connection fails with
+`Stream.Failed`, and [`fromStreamFailure`](#fromStreamFailure) gives the [`Error`](#Error): for
+example the kind [`ConnectionReset`](#ErrorKind) when the peer reset the connection,
+[`Cancelled`](#ErrorKind) after [`close`](#close) or [`reset`](#reset), and
+[`ConnectionTakenOver`](#ErrorKind) once `WebSocket.receiveUpgrade` has taken the connection
+over.
 
 -}
 readable : Connection -> Stream.Readable Bytes
@@ -133,10 +137,12 @@ readable (Internal.Connection c) =
 
 Closing it with `Stream.closeWritable` sends the end of the data (on a TLS connection, a TLS
 `close_notify` and then the end of the data) once everything written before it has been passed
-on, and leaves the readable open: a half-close. A write that fails because of the connection
-fails with `Stream.Failed`, and [`fromStreamFailure`](#fromStreamFailure) gives the
-[`Error`](#Error): for example the kind [`ConnectionReset`](#ErrorKind) when the peer is gone
-(EPIPE), or [`Cancelled`](#ErrorKind) after [`close`](#close) or [`reset`](#reset).
+on, and leaves the readable open: a half-close.
+
+On a TCP or Unix domain connection, a write that fails because of the connection fails with
+`Stream.Failed`, and [`fromStreamFailure`](#fromStreamFailure) gives the [`Error`](#Error): for
+example the kind [`ConnectionReset`](#ErrorKind) when the peer is gone (EPIPE), or
+[`Cancelled`](#ErrorKind) after [`close`](#close) or [`reset`](#reset).
 
 -}
 writable : Connection -> Stream.Writable Bytes
@@ -147,9 +153,8 @@ writable (Internal.Connection c) =
 {-| Returns this end of the connection, as it was when the connection was made.
 
 On a Unix domain connection the server side's local endpoint is the path its listener listens on,
-and the client side's is the empty path. An IP address whose text from the kernel does not parse
-becomes the unspecified address; for example, on the JavaScript backend an address Node does not
-report is `0.0.0.0` with port 0.
+and the client side's is the empty path. An IP endpoint that the kernel could not read is given
+as `0.0.0.0` with port 0.
 
 -}
 localEndpoint : Connection -> Endpoint
@@ -160,8 +165,8 @@ localEndpoint (Internal.Connection c) =
 {-| Returns the peer's end of the connection, as it was when the connection was made.
 
 On a Unix domain connection the client side's remote endpoint is the path it connected to, and
-the server side's is the empty path. As for [`localEndpoint`](#localEndpoint), an IP address whose
-text from the kernel does not parse becomes the unspecified address.
+the server side's is the empty path. As for [`localEndpoint`](#localEndpoint), an IP endpoint
+that the kernel could not read is given as `0.0.0.0` with port 0.
 
 -}
 remoteEndpoint : Connection -> Endpoint
@@ -173,10 +178,10 @@ remoteEndpoint (Internal.Connection c) =
 
 Reads and writes waiting on its streams fail with `Stream.Failed`, a failure whose
 [`Error`](#Error) has the kind [`Cancelled`](#ErrorKind), and so do later ones on a stream that
-had not already ended. Bytes still queued in the writable are
-dropped; the socket is closed, and what the operating system has already taken is left to it to
-send. On Linux a socket closed with received data that was never read sends the peer a reset
-instead of the end of the data. A TLS connection is closed without a TLS `close_notify`.
+had not already ended. Bytes still queued in the writable are dropped; the socket is closed, and
+what the operating system has already taken is left to it to send. On Linux a socket closed with
+received data that was never read sends the peer a reset instead of the end of the data. A TLS
+connection is closed without a TLS `close_notify`.
 
 Closing a connection that is already closed does nothing. For an orderly end, close the
 [`writable`](#writable) and read the [`readable`](#readable) to its end instead.
@@ -225,7 +230,7 @@ listenerEndpoint (Internal.Listener l) =
 
 {-| Waits for the listener's next connection.
 
-A held connection, the oldest first, is returned at once. Otherwise the task is parked, and a
+The oldest held connection is handed out first. When none is held, the task is parked, and a
 new connection goes to the oldest parked `accept` before any [`onConnection`](#onConnection)
 subscription sees it.
 
@@ -259,10 +264,10 @@ onConnection (Internal.Listener l) toMsg =
 
 {-| Stops listening.
 
-Parked [`accept`](#accept) tasks fail with [`Cancelled`](#ErrorKind), and connections the listener received
-but has not handed out are closed. Connections already handed out stay open. The task succeeds
-once the listening socket has been closed, so the address can be listened on again at once; a
-Unix domain listener removes its socket file first.
+Parked [`accept`](#accept) tasks fail with [`Cancelled`](#ErrorKind), and connections the
+listener received but has not handed out are closed. Connections already handed out stay open.
+The task succeeds once the listening socket has been closed, so that the address can be listened
+on again. A Unix domain listener's socket file is removed before the task succeeds.
 
 Closing a listener that is already closed does nothing.
 
@@ -277,14 +282,15 @@ closeListener (Internal.Listener l) =
 -- NAME LOOKUP
 
 
-{-| Looks up the IP addresses of a host name, in the order the system resolver returns them,
+{-| Looks up the IP addresses of a host name, in the order the backend's resolver returns them,
 with duplicates removed.
 
     Socket.lookup "localhost"
 
-An IP address literal such as `"127.0.0.1"` gives that address. A name with no addresses fails
+Looking up `"127.0.0.1"` gives that address. A name with no addresses fails
 with [`HostNotFound`](#ErrorKind), and so does `""`, without asking the resolver. A temporary
-failure of the resolver fails with [`HostLookupTryAgain`](#ErrorKind).
+failure of the resolver fails with [`HostLookupTryAgain`](#ErrorKind), except on the JVM backend,
+which cannot tell why a lookup failed and reports `HostNotFound`.
 
 -}
 lookup : String -> Task Error (List Address)
@@ -301,9 +307,8 @@ lookup name =
 {-| A failed socket operation: what kind of failure it was, and a message for people to read.
 
 This is the error of the transports: this module, [`Socket.Tcp`](Socket-Tcp),
-[`Socket.Unix`](Socket-Unix) and [`Socket.Udp`](Socket-Udp). TCP, Unix domain sockets and UDP
-are alternative transports that share one connection type and the functions of this module, so
-they share this one error, and each of them meets only some of its kinds.
+[`Socket.Unix`](Socket-Unix) and [`Socket.Udp`](Socket-Udp). Each of them meets only some of its
+kinds.
 
 Protocols layered on a socket have their own error types, which wrap this one:
 [`Socket.Tls.Error`](Socket-Tls#Error) has a `SocketError` case for failures below TLS, and
@@ -325,7 +330,7 @@ failure gets can depend on the operating system and the backend, and a kind may 
 than one of them, so that a program need not tell them apart.
 
   - `ConnectionRefused`: nothing listens at the address connected to (ECONNREFUSED). For a Unix
-    domain socket, a socket file exists at the path but nobody listens on it.
+    domain socket, a file exists at the path but nobody listens on it.
   - `ConnectionReset`: the peer reset the connection or is gone (ECONNRESET, EPIPE). A connection
     that is reset after it has been handed out fails on its streams instead, with a failure that
     [`fromStreamFailure`](#fromStreamFailure) reads as this kind.
@@ -340,27 +345,26 @@ than one of them, so that a program need not tell them apart.
     destination is given to an IPv4 UDP socket.
   - `HostNotFound`: a host name could not be resolved (ENOTFOUND, EAI_FAIL).
   - `HostLookupTryAgain`: the resolver failed for now and the lookup may succeed if tried again
-    (EAI_AGAIN).
+    (`EAI_AGAIN`). The JVM backend reports `HostNotFound` instead.
   - `PermissionDenied`: the operating system refused the operation (EACCES, EPERM), for example
     listening on a privileged port, or broadcasting a UDP datagram without `broadcast = True`.
-    A Unix domain socket path that cannot be used for lack of permission is an
-    `AddressPathFailed` instead.
+    For a Unix domain socket's path, EACCES gives an `AddressPathFailed` instead.
   - `Cancelled`: the operation was cancelled (ECANCELED), for example an [`accept`](#accept)
     whose listener was closed, or a read on a connection closed with [`close`](#close).
   - `Busy`: something else is using the resource (EBUSY), for example a stream that a waiting
     read or write holds.
   - `InvalidInput`: an argument cannot be used (EINVAL), for example the peer credentials of a
     connection that is not a Unix domain connection.
-  - `NotSupported`: the operation is not supported here (ENOTSUP), for example any socket on
-    native Windows, or reading peer credentials where the system cannot.
+  - `NotSupported`: the operation is not supported here (ENOTSUP), for example a TCP connect on
+    native Windows, or reading peer credentials where the backend cannot.
   - `MessageTooLarge`: a UDP datagram is too large to send (EMSGSIZE).
   - `ListenQueueFull`: the operating system's queue of connections waiting on a listener is full
-    (EAGAIN), as when connecting to a Unix domain socket on Linux.
+    (EAGAIN), as can happen when connecting to a Unix domain socket.
   - `AddressPathFailed kind`: a Unix domain socket's path failed as a file path would, with the
     [`FileSystem.ErrorKind`](FileSystem#ErrorKind) it would have there:
     `NoSuchFileOrDirectory` (ENOENT: nothing at the path on connect, a missing parent directory
     on listen), `NotADirectory` (ENOTDIR), `LinkLoop` (ELOOP), `ReadOnlyFileSystem` (EROFS),
-    `PathTooLong` (ENAMETOOLONG: longer than 107 bytes on Linux, 103 on macOS), or
+    `PathTooLong` (ENAMETOOLONG: on Linux, longer than 107 bytes), or
     `PermissionDenied` (EACCES on the socket file or its directory).
   - `ConnectionTakenOver`: the connection's streams were taken over by another owner, such as
     `WebSocket.receiveUpgrade`; only stream failures have this kind.
@@ -479,8 +483,8 @@ errorKind (Internal.Error e) =
                 OtherSocketError code
 
 
-{-| Returns a description of the error for people to read: the code the backend reported,
-`": "`, and the message, as in `"ECONNREFUSED: connect ECONNREFUSED 127.0.0.1:4000"`.
+{-| Returns a description of the error for people to read: its code, `": "`, and its message,
+as in `"ECONNREFUSED: connect ECONNREFUSED 127.0.0.1:4000"`.
 -}
 errorToString : Error -> String
 errorToString (Internal.Error e) =
@@ -488,15 +492,16 @@ errorToString (Internal.Error e) =
 
 
 {-| Reads the failure of a socket connection's stream back as an [`Error`](#Error), or returns
-`Nothing` for a failure that some other kind of stream made.
+`Nothing` for any other failure, such as one of TLS itself.
 
-A read or write on a connection's [`readable`](#readable) or [`writable`](#writable) that fails
-because of the connection fails with `Stream.Failed`, and this gives its error, for example:
+The errors it gives include:
 
   - the kind [`ConnectionReset`](#ErrorKind) when the peer reset the connection or is gone;
   - [`Cancelled`](#ErrorKind) after [`close`](#close) or [`reset`](#reset);
   - [`ConnectionTakenOver`](#ErrorKind) once `WebSocket.receiveUpgrade` has taken the
     connection over.
+
+To describe any stream error:
 
     case error of
         Stream.Failed failure ->
@@ -525,10 +530,11 @@ fromStreamFailure (Stream.Internal.Failure f) =
 
 -- EFFECT MANAGER
 --
--- The Elm manager below runs only on the JavaScript backend. The native backend ignores it
--- and runs the C++ manager registered as "Socket" (src/eco-system/Socket/SocketManager.cpp),
--- which reads `MySub` values by constructor layout: SocketManager.hpp mirrors `OnConnection`
--- and its two fields, so the two must be kept in sync.
+-- The Elm manager below runs only on the JavaScript backend. The native and JVM backends ignore
+-- it and run managers of their own, registered as "Socket": SocketManager.cpp in
+-- src/eco-system/Socket/ and SocketManager.java in jvm/src/eco/kernel/system/io/net/. Both read
+-- `MySub` values by constructor layout, and SocketManager.hpp mirrors `OnConnection` and its two
+-- fields, so all of them must be kept in sync.
 
 
 {-| A subscription to the connections of the listener with the given id, with the tagger that
@@ -692,8 +698,8 @@ kReset =
 
 
 
--- JavaScript-only kernels, used by the effect-manager bodies above. The native backend does not
--- run those bodies, so these have no C++ counterpart.
+-- JavaScript-only kernels, used by the effect-manager bodies above. The native and JVM backends
+-- do not run those bodies, so these have no C++ or Java counterpart.
 
 
 {-| Returns a task that never completes and, while it runs, passes every connection of the

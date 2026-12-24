@@ -3,16 +3,19 @@ module Interned exposing
     , empty, intern, value, hashed, id, size, byId
     )
 
-{-| Values interned into a table that numbers them: hash-consing with dense ids.
+{-| Comparing large values, or using them as keys, is slow when it is done often. This module gives
+each distinct value a small number, its _id_, which can be compared or used as a key instead.
 
-An `Interner a` holds one canonical copy of each distinct value interned into it, as a `Hashed a`, and
-numbers them 0 upward in interning order. `intern` is the only way to make an `Interned a`, so two
-`Interned` values from one interner have equal ids exactly when their values are equal: a side table
-keyed by `id` is an `Array`, and an interned value built from interned parts (by their ids) is
-hash-consed bottom-up.
+An [`Interner`](#Interner) is a table of values. To _intern_ a value is to look it up there, adding
+it if no equal value is present. The first copy interned is the _canonical_ one, which later equal
+values are answered with. Ids count up from 0 in the order the values were added, so data about
+interned values can be kept in an `Array` indexed by id. A structure whose nodes name their parts by
+id can be interned from the bottom up.
 
-`intern` probes with the value's hash (eco's value hash: a key built from `Int`s, `String`s and other
-small fields hashes in time proportional to its own fields) and makes the `Hashed` copy only on a miss.
+An interner is immutable, so adding a value gives a new one. Ids can be compared when they come from
+one line of interners, each made from the one before. Two different values added to the same
+interner separately, giving two new interners, get the same id, and nothing in an
+[`Interned`](#Interned) tells which interner it came from.
 
 
 # Types
@@ -31,13 +34,20 @@ import Hash exposing (Hashed)
 import Kv exposing (Kv)
 
 
-{-| A value interned by an `Interner`: its id and its canonical copy.
+{-| A value that has been interned, with its id. [`intern`](#intern) makes one, and
+[`byId`](#byId) finds one again.
+
+Within one line of interners, two of these whose values are equal by `==` have the same id, and two
+with the same id hold the same copy.
+
 -}
 type Interned a
     = Interned Int (Hashed a)
 
 
-{-| A table of canonical values: each distinct value interned, by value and by id.
+{-| A table of distinct values, numbered from 0 in the order they were added. No two of its values
+are equal by `==`. It starts as [`empty`](#empty) and grows by [`intern`](#intern); values are never
+removed.
 -}
 type Interner a
     = Interner (Kv a (Interned a)) (Array (Interned a))
@@ -50,7 +60,9 @@ empty =
     Interner Kv.empty Array.empty
 
 
-{-| Returns the canonical `Interned` of `x`, adding it with the next id if it is new.
+{-| Returns the interned form of `x`, and the interner that holds it. If a value equal to `x` is
+present, that one is returned and the interner is unchanged. Otherwise `x` is added with the next
+id.
 -}
 intern : a -> Interner a -> ( Interned a, Interner a )
 intern x ((Interner byValue byIndex) as interner) =
@@ -67,37 +79,36 @@ intern x ((Interner byValue byIndex) as interner) =
             ( i, Interner (Kv.insert x i byValue) (Array.push i byIndex) )
 
 
-{-| The interned value.
+{-| Returns the canonical copy of the value.
 -}
 value : Interned a -> a
 value (Interned _ h) =
     Hash.value h
 
 
-{-| The interned value's canonical `Hashed` copy, the one the interner holds: a node of a hash-consed
-structure can keep its children as these, and each child is then one shared object that hashes by its
-stored hash.
+{-| Returns the canonical copy of the value, paired with its hash. A larger structure can keep its
+parts as these, so that hashing it seldom has to walk a part again, as [`Hash`](Hash) describes.
 -}
 hashed : Interned a -> Hashed a
 hashed (Interned _ h) =
     h
 
 
-{-| The id: 0 upward in interning order, unique to the value within its interner.
+{-| Returns the id, which is the number of values that were in the interner when this one was added.
 -}
 id : Interned a -> Int
 id (Interned i _) =
     i
 
 
-{-| The number of distinct values interned.
+{-| Returns the number of values in the interner, which is also the next id.
 -}
 size : Interner a -> Int
 size (Interner _ byIndex) =
     Array.length byIndex
 
 
-{-| The interned value with id `i`, if there is one.
+{-| Returns the interned value with id `i`, or `Nothing` if the interner has none.
 -}
 byId : Int -> Interner a -> Maybe (Interned a)
 byId i (Interner _ byIndex) =

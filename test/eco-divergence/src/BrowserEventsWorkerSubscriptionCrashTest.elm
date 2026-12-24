@@ -1,14 +1,15 @@
 module BrowserEventsWorkerSubscriptionCrashTest exposing (main)
 
-{-| A known compiler bug, kept as a test until it is fixed. A worker whose
-subscriptions use `Browser.Events.onVisibilityChange` crashes the monomorphizer:
-the record expression built for the subscription has a type that is not an
-`MRecord` (MONO_001). Elm 0.19.1 compiles this program. Found while porting the
-JVM backend; the crash is the same under the default configuration and the JVM
-profile, so it is not a JVM bug.
+{-| A known compiler bug, kept as a test until it is fixed. A worker whose subscriptions use
+`Browser.Events.onVisibilityChange` crashes the compiler while it generates MLIR:
+`Expr.getRecordFields` is given the type of a record expression, built for the subscription, and it
+is not a record type. Elm 0.19.1 compiles this program. The default configuration and the JVM
+backend's crash in the same way, so the bug does not belong to one backend.
 
-When the bug is fixed the program compiles, this test fails, and it should
-become an ordinary test that runs the worker.
+The test passes while the compiler fails with the message of the CHECK line. Once the bug is fixed
+the program compiles and the test fails; it should then become an ordinary test that runs the
+worker.
+
 -}
 
 -- DIVERGENCE: Elm 0.19.1 compiles this program; eco crashes in the monomorphizer (known bug)
@@ -18,6 +19,8 @@ become an ordinary test that runs the worker.
 import Browser.Events as Ev
 
 
+{-| The message for a change of visibility.
+-}
 type Msg
     = M
 

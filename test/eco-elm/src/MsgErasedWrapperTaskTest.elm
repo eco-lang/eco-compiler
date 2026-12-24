@@ -1,8 +1,11 @@
 module MsgErasedWrapperTaskTest exposing (main)
 
-{-| An erased one-field message wrapper of a Float (plans/primitive-boxing-zero.md §3): `type Msg = Add
-Float` is erased, so `Task.perform Add` makes raw Float messages, and `Cmd.map` of an inner `Task.perform`
-whose messages are Ints maps them into it. Each message reaches `update` raw. Nothing is boxed.
+{-| Messages of a type that only wraps a Float reach `update` without being boxed.
+
+`Msg` has one constructor with one field, so the compiler represents an `Add` as its Float alone.
+One command makes such messages with `Task.perform Add`, and the other maps the Int message of an
+inner `Task.perform` into one. The CHECK lines expect 1.5, 4 and their sum. The `BOXES`
+line allows no boxed Int, Float or Char in the run.
 
 -}
 
@@ -15,6 +18,8 @@ import Platform
 import Task
 
 
+{-| An amount to add to the model.
+-}
 type Msg
     = Add Float
 

@@ -1,8 +1,9 @@
 port module TensorPortTypeTest exposing (main)
 
-{-| PORT TYPE (native only): a port whose payload holds a `Tensor`, a type whose values the runtime can
-neither read nor build (`Visibility.opaqueTypes`;
-plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md).
+{-| In a native or JVM program a port carries an Elm value and not JSON, and the other side reads
+it by its type. The declaration of `Tensor` does not describe its values, so for these programs the
+compiler must refuse a port whose payload holds a tensor, here inside a `List`. The assertions
+check that the error is a PORT TYPE one and names the port and the type.
 -}
 
 -- SKIP-JS: native ports reject opaque payload types; JavaScript passes any value through
@@ -15,6 +16,8 @@ import Platform
 import Tensor exposing (Tensor)
 
 
+{-| The port that the compiler must reject.
+-}
 port tensors : List Tensor -> Cmd msg
 
 

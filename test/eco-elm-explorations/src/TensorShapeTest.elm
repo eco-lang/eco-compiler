@@ -1,7 +1,10 @@
 module TensorShapeTest exposing (main)
 
-{-| `Tensor`'s shape operations: `get`, `reshape`, `transpose`, `slice` and `concat`, valid and each
-`Nothing` case (plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md).
+{-| The shape operations of `Tensor` move elements by index arithmetic, where a mistake can give a
+valid tensor with elements in the wrong places. These tests check the shape and the elements after
+`reshape`, `transpose`, `slice` and `concat`, and single elements read with `get`. For each
+function but `transpose`, which cannot fail, they also check `Nothing` for invalid arguments, such
+as an index out of range or tensors whose shapes do not fit together.
 -}
 
 -- CHECK: m23: F64 [2,3] [1,2,3,4,5,6]
@@ -41,11 +44,15 @@ import Tensor exposing (DType(..), Tensor)
 import TensorTestHelp exposing (maybeT, run, show)
 
 
+{-| A matrix of 2 rows and 3 columns, holding 1 to 6 in row-major order.
+-}
 m23 : Tensor
 m23 =
     Maybe.withDefault (Tensor.fromFloatList []) (Tensor.fromList F64 [ 2, 3 ] [ 1, 2, 3, 4, 5, 6 ])
 
 
+{-| An `I32` tensor of shape `[2,3,4]` in which each element is its own row-major position.
+-}
 t234 : Tensor
 t234 =
     Maybe.withDefault (Tensor.fromFloatList []) (Tensor.fromList I32 [ 2, 3, 4 ] (List.map toFloat (List.range 0 23)))

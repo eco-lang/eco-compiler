@@ -1,11 +1,21 @@
 module DynamicInspectTest exposing (main)
 
-{-| eco/system's `Dynamic` taken apart (plans/dynamic.md): `inspect`, `field`, `ctorName` and `elements` at
-every kind of value, including optimised representations (an erased wrapper in a record, a nullable
-Maybe, a tagged union); `inspect` of a Json Value, of a Dynamic inside a Dynamic and of a function is
-`SOpaque`; `toString` prints as `Debug.toString` does; `describe` and `name` at every kind of type.
+{-| A `Dynamic` can be taken apart by code that does not know its type, and a wrong answer there
+would be a plausible value of the wrong kind. These tests check `inspect`, `field`, `ctorName`,
+`elements`, `toString`, `describe` and `typeName`.
 
-Each line prints True on both backends: under JavaScript the stubs' answers are checked instead.
+  - `inspect` is checked on primitives, containers, records and custom types.
+  - The optimised forms are types that the native back end, as configured by default, represents
+    specially: a wrapper around a Float held in a record, a `Maybe String`, and a type that mixes
+    bare constructors with one that carries an Int.
+  - A `Json.Encode.Value`, a Dynamic in a Dynamic and a function must inspect as `SOpaque`.
+  - `toString` is compared with `Debug.toString` for a record and a `Dict`, and with a literal for a
+    list.
+  - `describe` and `typeName` are checked on a few types each, including the type of `[]`, whose
+    element type is a variable, for `describe`.
+
+Under JavaScript, where a Dynamic does not know its type, a line checks the answer given there or
+is simply `True`.
 
 -}
 
@@ -28,16 +38,22 @@ import System
 import Task
 
 
+{-| A custom type whose constructors carry a Float, nothing and a record.
+-}
 type Shape
     = Circle Float
     | Square
     | Box { w : Int, h : Int }
 
 
+{-| A wrapper around a Float.
+-}
 type Temp
     = Temp Float
 
 
+{-| A custom type that mixes bare constructors with one that carries an Int.
+-}
 type Colour
     = Red
     | Green
@@ -49,12 +65,15 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
-{-| The Ints a list of Dynamics holds, natively. -}
+{-| Returns the Ints among some Dynamics. Under JavaScript there are none.
+-}
 ints : List Dynamic.Dynamic -> List Int
 ints ds =
     List.filterMap (Dynamic.to >> Result.toMaybe) ds
 
 
+{-| Returns `nativeCheck` where Dynamics know their types, and `jsCheck` under JavaScript.
+-}
 native : Bool -> Bool -> Bool
 native nativeCheck jsCheck =
     if Dynamic.isSupported then
@@ -64,6 +83,8 @@ native nativeCheck jsCheck =
         jsCheck
 
 
+{-| Logs the results that the output checks expect to be `True`.
+-}
 report : () -> ()
 report () =
     let
@@ -277,6 +298,8 @@ report () =
     ()
 
 
+{-| Returns whether `t` is a list type whose element type describes as `elem`.
+-}
 isListOf : TypeDesc -> TypeDesc -> Bool
 isListOf elem t =
     case t of
@@ -287,6 +310,8 @@ isListOf elem t =
             False
 
 
+{-| Returns whether `t` is a list type whose element type nothing fixed.
+-}
 isListOfVar : TypeDesc -> Bool
 isListOfVar t =
     case t of
@@ -297,16 +322,22 @@ isListOfVar t =
             False
 
 
+{-| `Nothing` at a type fixed by the annotation.
+-}
 nothingInt : Maybe Int
 nothingInt =
     Nothing
 
 
+{-| `Nothing` at a type fixed by the annotation.
+-}
 nothingString : Maybe String
 nothingString =
     Nothing
 
 
+{-| An `Err` whose `Ok` type is fixed by the annotation.
+-}
 errString : Result String Int
 errString =
     Err "e"

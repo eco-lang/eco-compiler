@@ -1,14 +1,17 @@
 module BytesDecodeStringTest exposing (main)
 
-{-| `Bytes.Decode.string` reads back what `Bytes.Encode.string` wrote, for characters of every UTF-8
-length: 1 byte (`a`), 2 (`é`), 3 (`€`) and 4 (`𝄞`, outside the Basic Multilingual Plane, so two UTF-16
-units), mixed, empty, and in a String of 10,000 characters.
+{-| `Bytes.Decode.string` reads back what `Bytes.Encode.string` wrote, for characters of each UTF-8
+length: 1 byte (`a`), 2 (`é`), 3 (`€`) and 4 (`𝄞`, outside the Basic Multilingual Plane, so two
+UTF-16 units), mixed, empty, and in a String of 10,000 characters.
 
-On JavaScript, `_Bytes_read_string` is eco's kernel override (compiler/kernel-overrides/
-BytesReadString.js, plans/js-kernel-overrides.md), which builds the String from an array instead of
-by `+=`; this pins that it decodes exactly as elm/bytes does. Each line logs the encoded width, the
-decoded String's code points, and whether it equals the original. Only ASCII is printed, as the
-recorded expectations require.
+In eco's JavaScript output `_Bytes_read_string` is a kernel override
+(compiler/kernel-overrides/BytesReadString.js). It builds the String from an array instead of by
+`+=`, because V8 can run out of memory on the long chain of pieces that `+=` leaves. This test
+guards against the override decoding differently from elm/bytes. Each line but the last logs the
+encoded width, the decoded String's code points, and whether it equals the original; `long` logs the
+number of characters in place of the code points. Only ASCII is printed, as the recorded
+expectations require.
+
 -}
 
 -- CHECK: a: (1,[97],True)
@@ -24,6 +27,8 @@ import Bytes.Decode as Decode
 import Bytes.Encode as Encode
 
 
+{-| Returns the encoded width of `s` in bytes, and `s` encoded and decoded again.
+-}
 roundTrip : String -> ( Int, Maybe String )
 roundTrip s =
     let
@@ -33,6 +38,8 @@ roundTrip s =
     ( Bytes.width bytes, Decode.decode (Decode.string (Bytes.width bytes)) bytes )
 
 
+{-| Logs the round trip of `s` under `label`, with `[ -1 ]` for the code points if decoding failed.
+-}
 report : String -> String -> ()
 report label s =
     let

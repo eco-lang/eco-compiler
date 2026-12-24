@@ -1,23 +1,26 @@
 module Compiler.ConfigCompilerSwitchesTest exposing (suite)
 
-{-| Checks the configuration of the phase-5 compiler switches
-(plans/jvm-phase5-05-compiler-switches.md): `stringTemplates`, which follows
-`spanIntrinsics` unless the file sets it, and `valueEqTypes`.
+{-| Checks two compiler switches of `Compiler.Config`: `stringTemplates`, which
+follows `spanIntrinsics` unless the file sets it, and `valueEqTypes`.
+`Config.hash` is the cache key, so a switch missing from it would let a build
+reuse artifacts compiled under the other setting, and a needless token would
+rebuild them.
+
+The fixtures are short JSON documents written inline.
 
 What the tests establish:
 
-  - Neither switch changes `Config.default` or its `hash` (H15): the default
-    has `stringTemplates = Nothing`, `stringTemplatesOn` is `True` because
-    `spanIntrinsics` is, and `valueEqTypes` is off, with no `stmpl` or `veqty`
-    token.
+  - `Config.default` has `stringTemplates = Nothing`, `stringTemplatesOn` is
+    `True` for it because `spanIntrinsics` is on, and `valueEqTypes` is off. Its
+    hash has no `stmpl` or `veqty` token, and an empty file decodes to it.
   - `stringTemplates` follows `spanIntrinsics` when the file does not set it,
     and has a hash token only when its effective value differs from
     `spanIntrinsics`: `stmpl=1` when on with spans off, `stmpl=0` when off with
     spans on.
-  - `valueEqTypes` is read from the file and has the token `veqty=1` only when
-    on.
-  - The JVM profile turns `stringTemplates` on (phase 5 flip 2) and
-    `valueEqTypes` on (flip 3).
+  - `valueEqTypes` is read from the file. On, it has the token `veqty=1`; set
+    off, it leaves the default's hash.
+  - The JVM profile turns `stringTemplates` on, with `spanIntrinsics` off, and
+    `valueEqTypes` on, and its hash has both tokens.
 
 -}
 
@@ -27,7 +30,9 @@ import Expect
 import Test exposing (Test, describe, test)
 
 
-{-| The configuration a JSON text decodes to, or the default when it does not.
+{-| Returns the configuration that `text` decodes to, or the default when it does
+not decode. A test that expects the default therefore does not show that the text
+decoded.
 -}
 decode : String -> Config.EcoConfig
 decode text =
@@ -35,14 +40,14 @@ decode text =
         |> Result.withDefault Config.default
 
 
-{-| Whether `token` is one of the `|`-separated tokens of `cfg`'s hash.
+{-| Tells whether `token` is one of the `|`-separated tokens of `cfg`'s hash.
 -}
 hasToken : String -> Config.EcoConfig -> Bool
 hasToken token cfg =
     List.member token (String.split "|" (Config.hash cfg))
 
 
-{-| Whether any hash token of `cfg` starts with `prefix`.
+{-| Tells whether any hash token of `cfg` starts with `prefix`.
 -}
 hasTokenPrefix : String -> Config.EcoConfig -> Bool
 hasTokenPrefix prefix cfg =

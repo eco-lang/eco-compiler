@@ -5,57 +5,61 @@ module Compiler.Canonicalize.Expression exposing
     , tooManyParams
     )
 
-{-| Turns the parsed form of an expression into its canonical form, in which
-every name is resolved to what it refers to, every operator chain is grouped by
-precedence, every `let` is split into the groups of bindings that depend on one
-another, and every node carries an id.
+{-| The parser leaves an expression's names unresolved, its operator chains flat
+and its `let` definitions in source order. This module settles all three. It
+turns the parsed form of an expression into its canonical form, in which names
+are resolved to what they refer to, operators are grouped by precedence, a `let`
+is split into the groups of bindings that depend on one another, and every node
+carries an id.
 
 The walk also records each expression's _free locals_: the local and top-level
 value names it mentions (not constructors or operators), each with how often it
 is used. References to imported, kernel and `Debug` values are not recorded. A
-use is either _direct_, evaluated when the enclosing definition is evaluated,
-or _delayed_, inside a lambda or inside the body of a `let` definition that has
-parameters, and so evaluated only when that function is called. Free locals
-are what the dependencies between `let` bindings are read from, and, through the split into direct and
-delayed uses, what tells a recursive value that can never be computed from a
-recursive function. They travel in the info slot of the `EResult`. An
-expression that binds names (a lambda, a case branch, a `let`, a definition's
-parameters) runs its body from an empty map, removes the bound names, and adds
-what is left to the enclosing map.
+use is _delayed_ when it is inside a lambda, or inside the body of a `let`
+definition that has parameters, and so is evaluated only if that function is
+called. Any other use is _direct_. The dependencies between `let` bindings are
+read from the free locals, whichever kind the uses are. The split into two kinds
+is for `Compiler.Canonicalize.Module`, which rejects a cycle of top-level values
+only when it is made of direct uses. Free locals
+travel in the info slot of the `EResult`. An expression that binds names (a
+lambda, a case branch, a `let`, a definition's parameters) runs its body from an
+empty map, removes the bound names, and adds what is left to the enclosing map.
 
-Name resolution follows `env`. A reference to a value whose home is `Debug`
-becomes `VarDebug`, carrying the home of the module being canonicalized. A
-qualified reference whose qualifier is no import but the name of a kernel
+Name resolution follows `env`. A reference to an imported value whose home is
+`Debug` becomes `VarDebug`, carrying the home of the module being canonicalized.
+A lowercase name whose qualifier is not in `env` but is the name of a kernel
 module (`Elm.Kernel.X` or `Eco.Kernel.X`) becomes `VarKernel` when the module
 being canonicalized belongs to a kernel package (`Pkg.isKernel`), without any
 check that the name exists; anywhere else it is `NotFoundVar`.
 
-The parser leaves an operator chain such as `a + b * c` flat. Each operator is
-looked up for its precedence and associativity and the chain is regrouped:
-higher precedence binds tighter, and two operators of equal precedence group to
-the left when both are left-associative and to the right when both are
-right-associative. Any other pair of equal precedence is an `Error.Binop`.
+Each operator of a chain such as `a + b * c` is looked up for its precedence and
+associativity and the chain is regrouped: higher precedence binds tighter, and
+two operators of equal precedence group to the left when both are
+left-associative and to the right when both are right-associative. When two
+operators of equal precedence have to be grouped and are neither, the chain is
+an `Error.Binop`.
 
 The names one `let` binds must be distinct. Each binding becomes a node of a
 dependency graph, keyed by its name and depending on its free locals. A
 destructuring such as `( a, b ) = e` binds several names, so its node is keyed
 by `Name.fromManyNames` of them, and each name it binds gets a stand-in node, an
 _edge_, that depends on that key. The strongly connected components of the
-graph, dependencies first, become nested `Let`, `LetDestruct` and `LetRec`
-nodes with the first outermost. A recursive group is accepted only when every
+graph, dependencies first, give the order in which `Let`, `LetDestruct` and
+`LetRec` nodes are nested, from the outermost in; an edge alone produces no
+node. A recursive group is accepted only when every
 member is a definition with parameters; a member without parameters, or a
 destructuring, makes it a `RecursiveLet` error.
 
 Each node takes its id from the `IdState` threaded through the walk, and not
-always in pre-order. Most nodes take theirs before their children. An operator
-node takes its id when its chain is regrouped, after every operand, and `Let`,
-`LetDestruct` and `LetRec` take theirs after the definitions and the body,
-innermost first. Parentheses produce no node.
+always in pre-order. Most expression nodes take theirs before their children. An
+operator node takes its id when its chain is regrouped, after the operands of
+the whole chain, and `Let`, `LetDestruct` and `LetRec` take theirs after the
+definitions and the body, innermost first. Parentheses produce no node.
 
 Some expressions exceed what Eco's heap can represent (see
-`Compiler.IR.Runtime.HeapLimits`) and are `TooLarge` errors: a record with more than
-`maxRecordFields` fields, a function or lambda with more than `maxStageArity`
-parameters, and a closure whose parameters and captured locals together exceed
+`Compiler.IR.Runtime.HeapLimits`) and are `TooLarge` errors: a record with more
+than `maxRecordFields` fields, a `let` function or lambda with more than
+`maxStageArity` parameters, and a closure whose parameters and captured locals together exceed
 `maxStageArity`. A tuple of more than three elements is a
 `TupleLargerThanThree` error.
 
@@ -673,12 +677,13 @@ traverseCaseBranchesWithIds env state0 branches =
 -- ====== CANONICALIZE BINOPS ======
 
 
-{-| Canonicalizes the operator chain `firstOp`, `ops` followed by `final` and groups it
-by precedence and associativity, as the module docstring describes. Each operand
-is canonicalized whole, left to right, before any operator node is made, so an
-operand that is itself a parenthesised chain stays one unit. An operator that is
-not in scope fails at its own region; two operators that cannot be grouped fail
-with `Error.Binop` at `overallRegion`, the region of the whole chain.
+{-| Canonicalizes the operator chain `firstOp`, `ops` followed by `final` and
+groups it by precedence and associativity, as the module docstring describes.
+Each operand is canonicalized whole, left to right, before any operator node of
+this chain is made, so an operand that is itself a parenthesised chain stays one
+unit. An operator that is not in scope fails at its own region; two operators
+that cannot be grouped fail with `Error.Binop` at `overallRegion`, the region of
+the whole chain.
 -}
 canonicalizeBinopsWithIds :
     A.Region
@@ -786,7 +791,8 @@ applied to its left operand, followed by `middle` and `final`.
 
 An operator of higher precedence than `rootOp` is grouped into its right
 operand first. One of equal precedence groups with it to the left or to the
-right by their associativity. The first operator of lower precedence ends it:
+right by their associativity, or gives `ErrorWithIds` when these differ or
+neither associates. The first operator of lower precedence ends it:
 the result is `MoreWithIds`, with the node built so far as the first operand of
 the rest of the chain. Reaching the end of the chain gives `DoneWithIds`.
 
@@ -907,9 +913,9 @@ composeBinopStep outerMakeBinop op expr =
 
 The definitions are canonicalized first, in order, then the body, all with
 every name the `let` binds in scope. A name bound twice is a `DuplicatePattern`
-error. Free locals of the definitions and the body, apart from the bound names, are added
-to the enclosing map with the kind of use they had there; every use inside a
-definition with parameters is delayed.
+error. Free locals of the definitions and the body, apart from the bound names,
+are added to the enclosing map with the kind of use they had there; every use
+inside a definition with parameters is delayed.
 
 -}
 canonicalizeLetWithIds : A.Region -> Env.Env -> IdState -> List (A.Located Src.Def) -> Src.Expr -> EResult FreeLocals w ( Can.Expr, IdState )
@@ -1117,9 +1123,9 @@ addDefNodesWithIds env state nodes (A.At _ def) =
 `HeapLimits.maxStageArity` and adds its `Define` node to `nodes`.
 
 With an annotation the result is a `TypedDef` whose parameters are paired with
-the annotation's argument types; without one it is a `Def`. The body's free locals,
-less the parameters, are added to the enclosing map: as they are when there
-are no parameters, all as delayed uses otherwise.
+the annotation's argument types; without one it is a `Def`. The body's free
+locals, less the parameters, are added to the enclosing map: as they are when
+there are no parameters, all as delayed uses otherwise.
 
 -}
 addDefineNodesWithIds : Env.Env -> IdState -> List Node -> A.Located Name -> List (Src.C1 Src.Pattern) -> Src.Expr -> Maybe (Src.C1 (Src.C2 Src.Type)) -> EResult FreeLocals w ( List Node, IdState )
@@ -1208,8 +1214,8 @@ locals `freeLocals` (its own parameters already removed) fits within
 Its slots are its parameters plus its captured variables, which are the free
 locals that `env`, the scope around the closure, binds as `Env.Local`, so
 top-level values do not count. A `let` function's own name is in scope as a
-local, so it counts when the function refers to itself, which overcounts by one
-at most. A definition with no parameters is not a closure and always passes.
+local, so it counts when the function refers to itself. A definition with no parameters
+is not a closure and always passes.
 
 -}
 checkClosureSlots : Env.Env -> A.Region -> Maybe Name -> List arg -> FreeLocals -> a -> EResult i w a
@@ -1366,7 +1372,8 @@ order in front of those already in `defs`, when every member is a definition
 with parameters.
 
 The first member without parameters, or the first `Edge`, makes the group a
-`RecursiveLet` error naming that member and the other members.
+`RecursiveLet` error with that member's name and the names of the others. A
+`Destruct` has no name of its own and is left out.
 
 -}
 checkCycle : List Binding -> List Can.Def -> EResult i w (List Can.Def)
@@ -1575,9 +1582,9 @@ delayedUsageWithIds (ReportingResult.RResult k) =
         )
 
 
-{-| Runs the canonicalization of a body in which the names
-`andThenings` are bound, from an empty map of free locals, and returns its
-value together with its free locals less those names.
+{-| Runs the canonicalization of a body in which the names `andThenings` are
+bound, from an empty map of free locals, and returns its value together with its
+free locals less those names.
 
 The caller's info slot is passed through unchanged, so the returned free
 locals reach the enclosing map only through what the caller does with them. If
@@ -1607,8 +1614,9 @@ verifyBindingsWithIds andThenings (ReportingResult.RResult k) =
 
 A local or top-level name is recorded as one direct use. A name imported from
 `Debug` becomes `VarDebug` carrying the home of the module being
-canonicalized, and any other imported name `VarForeign`. A name more than one
-import provides is an `AmbiguousVar` error, and an unknown one `NotFoundVar`.
+canonicalized, and any other imported name `VarForeign`. A name imported from
+more than one home module is an `AmbiguousVar` error, and an unknown one
+`NotFoundVar`.
 
 -}
 findVar : A.Region -> Env.Env -> Name -> EResult FreeLocals w Can.Expr_
@@ -1640,7 +1648,7 @@ findVar region env name =
 
 {-| Resolves the lowercase name `name` qualified by `prefix`, found at `region`.
 
-When `prefix` is an import, the name resolves as an imported name does in
+When `prefix` is a qualifier in `env`, the name resolves as an imported name does in
 `findVar`. When it is not, and it is the name of a kernel module (`Elm.Kernel.X`
 or `Eco.Kernel.X`) while the module being canonicalized belongs to a kernel
 package, the result is `VarKernel` for the name, whatever it is. Otherwise the

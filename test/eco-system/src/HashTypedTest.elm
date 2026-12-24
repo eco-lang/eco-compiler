@@ -1,16 +1,20 @@
 module HashTypedTest exposing (main)
 
-{-| The value hash of a tuple or record is computed by the compiler's typed hash: an `eco.hash.mix` chain
-over its fields, nested tuples and records unrolled, and every other field (a list, a custom type in
-any representation, unit) handed to the walker resumed from the chain's state (`eco.hash.walk`,
-plans/seq-data-structures-performance.md D2). It must give the number the runtime walker gives for
-the same value, bounds included: `viaKernel` reads the stored hash of `Hash.hashed x`, which the kernel
-computes with the walker (`TestHash.hash` reads a hash as `SeqSet` computes it, inline at a known type). `nested` mixes lists, tagged and nullary constructors, Maybe of a record and
-records in tuples; `bounds` nests tuples past depth 16 and puts a 300-element list (which uses up the
-walker's 256 items) before fields that must then be skipped; `hashed` hashes `Hash.Hashed` values on
-their own and as fields, read inline from the object's stored hash (eco.hash and eco.hash.mix of kind
-`hashed`), its last check a negative control. Every comparison must be `True`. On JavaScript both sides
-are the JavaScript kernel.
+{-| Checks the hash of tuples and records, which natively has two implementations. Where the type
+is known, compiled code hashes the fields one by one and leaves a list or a custom type to the
+runtime. Elsewhere the runtime walks the whole value. If they gave different numbers, a value could
+be missing from a `SeqDict` that holds it. On JavaScript both sides of each comparison are the same
+kernel function.
+
+Each comparison but the last of `hashed` is of `TestHash.hash` of a value with `viaKernel` of an
+equal one.
+
+  - `tuples`, `records` and `built` have fields of primitive types and Strings.
+  - `nested` has lists, custom types, records and tuples inside one another.
+  - `bounds` reaches the limits at which a hash stops: 16 levels of nesting, with a deeper tower of
+    tuples, and 256 items, with a list of 255 or 300 elements before other fields.
+  - `hashed` has `Hash.Hashed` values, alone and as fields. Its last check is that tuples of
+    different `Hashed` hash differently.
 
 -}
 
@@ -32,6 +36,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| A recursive type with a constant and with Float, Int and String fields.
+-}
 type Shape
     = Circle Float
     | Square Int
@@ -39,23 +45,29 @@ type Shape
     | Named String Shape
 
 
+{-| A record with a String, a custom type and a list, used as a field of larger values.
+-}
 type alias Inner =
     { label : String, shape : Shape, tags : List String }
 
 
+{-| Puts `t` one level deeper, in a tuple after `n`.
+-}
 deep : Int -> b -> ( Int, b )
 deep n t =
     ( n, t )
 
 
-{-| The runtime walker's hash of `x`: the stored hash of a `Hashed` the kernel builds (`x` is a variable
-here, so `hashed` is the kernel call, which walks it).
+{-| Returns the hash of `x` as the kernel computes it: the hash that `Hash.hashed` stores. For the
+tuples, records and `Hashed` values given to it here, `Hash.hashed` is a kernel call.
 -}
 viaKernel : a -> Int
 viaKernel x =
     TestHash.hash (hashed x)
 
 
+{-| Logs what the `CHECK` lines compare.
+-}
 report : () -> ()
 report () =
     let

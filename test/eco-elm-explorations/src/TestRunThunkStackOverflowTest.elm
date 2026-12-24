@@ -1,10 +1,10 @@
 module TestRunThunkStackOverflowTest exposing (main)
 
-{-| A test whose code recurses without bound, run through `Test.Runner`, fails
-with "This test failed because it threw an exception" and the run goes on
-(plans/eco-0.3.0-elm-explorations-05-test-kernels.md, step 5, ruling M1: the JVM's
-`runThunk` catches the `StackOverflowError`; JavaScript catches the RangeError).
-Natively the process dies of the overflow.
+{-| A test that recurses without bound should fail by itself and not take the rest of the run with
+it. On JavaScript and the JVM the kernel function that `Test.Runner` calls a test through,
+`runThunk`, catches the overflow. The assertions check that the overflowing test fails with the
+same message on both, and that the test after it still runs and passes. Native code cannot catch a
+stack overflow, so there the test is expected to fail.
 -}
 
 -- XFAIL-NATIVE: native ends the process by design (D8): unbounded recursion overflows the stack; the JVM (M1) and JS catch
@@ -18,6 +18,9 @@ import Test exposing (Test, describe, test)
 import Test.Runner
 
 
+{-| Recurses on `n + 1` until `n` is negative. The call is not a tail call, so from 0 up it
+exhausts the stack unless an optimizer removes the recursion.
+-}
 depth : Int -> Int
 depth n =
     if n < 0 then
@@ -27,6 +30,8 @@ depth n =
         1 + depth (n + 1)
 
 
+{-| A test that overflows the stack, then one that passes.
+-}
 suite : Test
 suite =
     describe "stack"
@@ -35,6 +40,8 @@ suite =
         ]
 
 
+{-| Runs a test and logs its label with the failure text, or `pass`, of each of its expectations.
+-}
 outcome : Test.Runner.Runner -> ()
 outcome runner =
     Debug.log (Maybe.withDefault "" (List.head runner.labels))
@@ -42,6 +49,8 @@ outcome runner =
         |> always ()
 
 
+{-| Runs the tests of `suite` in order and logs the outcome of each.
+-}
 run : () -> ()
 run _ =
     case Test.Runner.fromTest 100 (Random.initialSeed 42) suite of

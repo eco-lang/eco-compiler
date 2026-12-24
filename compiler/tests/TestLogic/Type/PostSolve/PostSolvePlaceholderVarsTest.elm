@@ -2,8 +2,9 @@ module TestLogic.Type.PostSolve.PostSolvePlaceholderVarsTest exposing (suite)
 
 {-| Catches a `Compiler.Type.PostSolve` that writes a type variable of its own
 into a function type, one taken neither from the solver's result nor from an
-annotation. Such a variable is called a _placeholder_ here, and the rule that
-no node other than a kernel reference may have one is invariant POST\_009.
+annotation. Such a variable is called a _placeholder_ here. It is an ordinary
+`Can.TVar`, so nothing in the type tells the phases after PostSolve that it is
+not one of the program's own.
 
 The solver records an optional type for each node id of a module, expressions
 and patterns alike, and PostSolve rewrites some of those entries, as the
@@ -19,22 +20,27 @@ pre-type. For a node with no pre-type, the legitimate variables are those
 in scope from the annotations around it, as
 `PostSolveInvariantHelpers.enclosingAnnotationVars` gives them: the scheme of
 its top-level definition and the annotations of the definitions around it. A
-pattern with no pre-type has none. POST\_009 holds when,
-for every node with a post-type except a kernel reference (a `Can.VarKernel`),
-every variable in function position in its post-type is legitimate.
+pattern with no pre-type has none. The rule under test is that, for every node
+with a post-type except a kernel reference (a `Can.VarKernel`), every variable
+in function position in its post-type is legitimate.
 
 Every variable in function position in a type also occurs in that type, so a
-node with a pre-type that PostSolve leaves unchanged cannot break POST\_009. The
+node with a pre-type that PostSolve leaves unchanged cannot break the rule. The
 non-kernel nodes PostSolve changes are string, character and float literals and
 unit, and the types it gives them contain no variables. Against the present
 PostSolve, then, a program fails here only if it fails to compile.
 
-The fixture is the standard catalogue of test programs that
-`SourceIR.Suite.StandardTestSuites.expectSuite` supplies, each compiled as far
-as PostSolve by `CompileThroughPostSolve.compileToPostSolve`.
+The programs are those of the standard catalogue
+(`SourceIR.Suite.StandardTestSuites`), those of `SourceIR.MainFailsCases`,
+which typed optimization rejects, and those of `SourceIR.MonoFailsCases` that
+`expectBeforeMonoSuite` gives, which monomorphization rejects. The stages this
+check runs accept the last two groups, and they hold what the standard
+catalogue cannot, such as polymorphic recursion over a non-regular type. Each
+program is compiled as far as PostSolve by
+`CompileThroughPostSolve.compileToPostSolve`.
 
   - `suite` checks, for each program, that it compiles through PostSolve and
-    that POST\_009 holds for it. A failure lists each offending node with its
+    that the rule holds for it. A failure lists each offending node with its
     id, expression form, post-type and placeholder variables.
 
 Among what is not tested:
@@ -44,12 +50,6 @@ Among what is not tested:
   - The types of kernel references.
   - Where a legitimate variable appears: one that occurs anywhere in the
     pre-type is accepted anywhere in the function types of the post-type.
-
-It also runs over the programs of `SourceIR.MainFailsCases`, which typed
-optimization rejects, and those of `SourceIR.MonoFailsCases`
-(`expectBeforeMonoSuite`), which monomorphization rejects: every stage this
-check looks at accepts them, and they hold what the standard catalogue cannot,
-such as polymorphic recursion over a non-regular type.
 
 -}
 
@@ -72,8 +72,8 @@ import TestLogic.Type.PostSolve.PostSolveInvariantHelpers as Helpers
 import TestLogic.Type.PostSolve.PostSolveNonRegressionInvariants as Invariants
 
 
-{-| One node that breaks POST\_009, with what the failure message reports about
-it.
+{-| One node with a placeholder variable in function position, with what the
+failure message reports about it.
 
 `kind` is the name of the node's expression form, or `"Unknown"` for an id that
 is not an expression, such as a pattern's. `placeholderVars` are the variables
@@ -90,8 +90,7 @@ type alias Violation =
     }
 
 
-{-| The test group that checks POST\_009 for each program of the standard
-catalogue.
+{-| `expectNoPlaceholderVars` over the programs of the three catalogues.
 -}
 suite : Test
 suite =
@@ -102,8 +101,8 @@ suite =
         ]
 
 
-{-| Compiles `srcModule` through PostSolve and passes when POST\_009 holds for
-it.
+{-| Compiles `srcModule` through PostSolve and passes when no node, other than
+a kernel reference, has a placeholder variable in function position.
 
 A compilation failure fails with the test pipeline's error message. Otherwise
 each node with a post-type, except a kernel reference, is checked by

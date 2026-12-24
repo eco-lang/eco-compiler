@@ -24,13 +24,13 @@ projection that gives two different keys the same value makes them collide,
 and the later insert replaces the earlier one.
 
 Entries are ordered by their projected keys: `keys`, `values`, `toList` and
-`foldl` go lowest first, `foldr` highest first. That is neither the order of
-insertion nor the order of any `k -> k -> Order` function: all five take such a
-function and ignore it.
+`foldl` go lowest first, `foldr` highest first. That order does not
+depend on the order of insertion.
 
 Nothing records which projection a dictionary was built with. Every call on
-one dictionary must pass the same projection; a different one files and looks
-up entries under different keys, and no error is reported.
+one dictionary must pass the same projection, and `union` and `diff` need two
+dictionaries built with the same one. Breaking this rule files and looks up
+entries under the wrong keys, and no error is reported.
 
 `getProjected` takes a key that the caller has already projected, and
 `mapAccumL` hands each entry's projected key to its function, so that a whole-map
@@ -206,16 +206,14 @@ mapAccumL alter initial (D dict) =
         |> Tuple.mapFirst D
 
 
-{-| Folds `func` over the entries in ascending order of their projected keys,
-lowest first. The ordering function is ignored.
+{-| Folds `func` over the entries in ascending order of their projected keys.
 -}
 foldl : (k -> v -> b -> b) -> b -> Dict c k v -> b
 foldl func initialResult (D dict) =
     Dict.foldl (\_ ( key, value ) result -> func key value result) initialResult dict
 
 
-{-| Folds `func` over the entries in descending order of their projected keys,
-highest first. The ordering function is ignored.
+{-| Folds `func` over the entries in descending order of their projected keys.
 -}
 foldr : (k -> v -> b -> b) -> b -> Dict c k v -> b
 foldr func initialResult (D dict) =
@@ -234,8 +232,7 @@ filter isGood (D dict) =
 -- ====== LISTS ======
 
 
-{-| Returns the stored keys in ascending order of their projections. The
-ordering function is ignored.
+{-| Returns the stored keys in ascending order of their projections.
 -}
 keys : Dict c k v -> List k
 keys (D dict) =
@@ -243,8 +240,7 @@ keys (D dict) =
         |> List.map Tuple.first
 
 
-{-| Returns the values in ascending order of their entries' projected keys. The
-ordering function is ignored.
+{-| Returns the values in ascending order of their entries' projected keys.
 -}
 values : Dict c k v -> List v
 values (D dict) =
@@ -253,7 +249,7 @@ values (D dict) =
 
 
 {-| Returns the entries as key-value pairs in ascending order of their projected
-keys. The ordering function is ignored.
+keys.
 -}
 toList : Dict c k v -> List ( k, v )
 toList (D dict) =

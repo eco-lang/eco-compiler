@@ -54,9 +54,9 @@ Most of the file is binary codecs. Types, annotations, aliases and unions each
 have a codec with an `S` suffix, which writes every string through a
 `StringTable` as `Compiler.Core.StringTable` describes, and a plain codec, which
 is the `S` codec with `StringTable.disabled` and so writes every string inline.
-For annotations, types and unions, a `collectStringsFrom*` function gives a
-`StringTable.Collector` every string the `S` encoder will write, so that the
-table can be built first. Expressions, patterns and definitions have only a
+For types and unions, `collectStringsFromType` and `collectStringsFromUnion`
+give a `StringTable.Collector` every string the `S` encoder will write, so that
+the table can be built first. Expressions, patterns and definitions have only a
 plain codec, reached through `fieldUpdateEncoder`.
 
 
@@ -154,9 +154,9 @@ The variable references differ in where the name was found, and each carries
 what later phases need to know about it. `VarLocal` is a name bound inside the
 definition being canonicalized, by an argument, a pattern or a `let`.
 `VarTopLevel` is a top-level value of the module being canonicalized, with
-that module's home. `VarKernel` is a function of a kernel module, given as the
+that module's home. `VarKernel` is a reference into a kernel module, given as the
 kernel prefix (`Elm` or `Eco`), the rest of the module name (`List` for
-`Elm.Kernel.List`) and the function name; the canonicalizer produces it only in
+`Elm.Kernel.List`) and the name within it; the canonicalizer produces it only in
 a module of a kernel package. `VarForeign` is a value imported from another
 module, other than a `Debug` value, with its annotation. `VarCtor` is a
 constructor reference, local or imported, with its custom type's `CtorOpts`,
@@ -173,14 +173,21 @@ annotation.
 
 `Chr` and `Str` hold the literal in escaped form, not the value it denotes;
 `Compiler.Parse.String` produces that form. `Int` holds an integer literal's
-value at type `Int` (its digits modulo 2^64, `Data.Int64`) and, when that value
-does not also give its meaning at type `Float`, a `WideInt`. `Negate` is a unary
-minus.
+value at type `Int`, as `Data.Int64` describes it, and a `WideInt` when that
+`Int` does not say everything the literal means. `Float` holds the value of a
+literal, and `List` the elements of a list literal. `Unit` is `()`. `Negate` is
+a unary minus.
+
+`Lambda` holds the argument patterns and the body of an anonymous function, and
+`Call` a function and the arguments it is applied to. `Case` holds the
+expression being matched and the branches, in source order.
 
 `If` holds the `if` and `else if` conditions, each paired with its branch, in
-order, and then the final `else` branch. `Let` binds one definition, `LetRec`
-a group of definitions that may refer to one another, and `LetDestruct` a
-pattern to the value of an expression, before the body that follows.
+order, and then the final `else` branch. `Let` binds one definition that does
+not refer to itself, and `LetRec` a recursive group: one definition that refers
+to itself, or several that refer to one another, each with at least one
+argument. `LetDestruct` binds a pattern to the value of an expression. All three
+end with a body in which the names are in scope.
 
 `Accessor` is a field-access function such as `.name`. `Access` reads one
 field of a record expression. `Update` holds the record being updated and the
@@ -188,9 +195,8 @@ new value of each named field, and `Record` the fields of a record literal;
 both are keyed by field name, and each key keeps the region of the name.
 
 `Tuple` holds the first and second elements and the third of a three-element
-tuple, if any.
-`Shader` holds the source text of a GLSL shader and the types of its
-attributes, uniforms and varyings, in the forms `Compiler.IR.Source.Shader`
+tuple, if any. `Shader` holds the source text of a GLSL shader and the types of
+its attributes, uniforms and varyings, in the forms `Compiler.IR.Source.Shader`
 describes.
 
 -}
@@ -266,7 +272,7 @@ type Def
 `DeclareRec` holds a group of definitions that refer to one another, as its
 first definition and the rest. A single definition that refers to itself is
 a `DeclareRec` with no further definitions. `Compiler.Canonicalize.Module`
-forms the groups.
+forms the groups, and puts each one after the groups it refers to.
 
 `SaveTheEnvironment` ends the list and carries nothing.
 
@@ -298,13 +304,16 @@ type alias PatternInfo =
 {-| One node of a canonical pattern: which kind of pattern it is, with its
 parts.
 
-`PAnything` is `_`. `PRecord` holds the names of the fields a record pattern
-such as `{ x, y }` binds. `PAlias` is a pattern followed by `as` and a name.
+`PAnything` is `_`, `PVar` a name that matches anything, and `PUnit` is `()`.
+`PRecord` holds the names of the fields a record pattern such as `{ x, y }`
+binds. `PAlias` is a pattern followed by `as` and a name.
 `PTuple` holds the first and second elements and the third of a
-three-element tuple pattern, if any, and `PCons` the head and tail patterns of `::`.
+three-element tuple pattern, if any. `PList` holds the element patterns of a
+list pattern in brackets, and `PCons` the head and tail patterns of `::`.
 
 `PChr` and `PStr` hold the literal in escaped form, as `Chr` and `Str` do.
-The `Bool` of `PStr` is `True` for a triple-quoted string.
+The `Bool` of `PStr` is `True` for a triple-quoted string. `PInt` holds the
+literal's exact value at type `Int`, as `Data.Int64` describes it.
 
 `PBool` is a `True` or `False` pattern: a constructor pattern for
 `Basics.Bool`, with the declaration of `Bool` and which of the two it is.
@@ -377,6 +386,8 @@ of several arguments is a chain of them. Its first field is the arrow slot,
 whose meaning `Compiler.Core.TypeIds.ArrowSlot` describes; `tLambda` builds an
 arrow with no identity.
 
+`TVar` is a type variable, and `TUnit` the type `()`.
+
 `TType` is a named type other than an alias, by home and name, applied to its
 arguments.
 
@@ -387,7 +398,7 @@ an extensible record type such as `{ r | x : Int }`, or `Nothing`.
 three-element tuple type, if any.
 
 `TAlias` is a use of a type alias: its home and name, each of the alias's
-parameter names paired with the type given for it at this use, and the
+parameters paired with the type given for it at this use, and the
 aliased type as an `AliasType`.
 
 -}
@@ -459,11 +470,10 @@ noArrow =
 
 {-| The aliased type at one use of a type alias, in one of two forms.
 
-A `Holey` body is written in terms of the alias's own parameter names, which
-the use's argument list in `TAlias` gives types to. Those names are bound by
-the alias, not free in the type, and the body mentions only the parameters it
-uses, so a phantom parameter does not appear in it. `Compiler.Canonicalize.Type`
-builds every alias named in a type this way.
+A `Holey` body is written in terms of the alias's own parameters, which the
+use's argument list in `TAlias` gives types to. Those parameters are bound by
+the alias, not free in the type. `Compiler.Canonicalize.Type` builds every alias
+named in a source type this way.
 
 A `Filled` body has the use's argument types already put in place of the
 parameters. It is the form of the result type of a record alias's
@@ -667,9 +677,9 @@ type Effects
 
 An `Incoming` port's annotated type ends in `Sub msg` and it receives values;
 an `Outgoing` port's ends in `Cmd msg` and it sends them. In both, `func` is
-the port's whole annotated type, `payload` the value it carries, taken from
-that type with every alias expanded, and `freeVars` the type variables of the
-annotation.
+the port's whole annotated type, `payload` the type of the value it carries,
+taken from `func` with every alias expanded, and `freeVars` the type variables
+of the annotation.
 
 -}
 type Port
@@ -689,12 +699,13 @@ type Port
 `Compiler.Canonicalize.Effects.checkPayload` accepts it: `Int`, `Float`,
 `Bool`, `String`, `Json.Encode.Value`, `Bytes.Bytes`, unit, a `Maybe`, `List`
 or `Array` of a payload, a tuple of payloads (the first two elements, then the
-rest), and a closed record whose fields are payloads. A record field keeps its
-`FieldType` index.
+third if any), and a closed record whose fields are payloads. A record field
+keeps its `FieldType` position.
 
-`PayloadNative` is a type only native code carries (`Char`, or a named type
-none of the others names, such as `Dict`, `Set`, a custom type or `Dynamic`),
-kept as written; `checkPayload` accepts it only for `NativePorts`.
+`PayloadNative` holds any other named type, such as `Char`, `Dict`, `Set` or a
+custom type, whose type arguments are payloads. `checkPayload` accepts it only
+for `NativePorts`.
+
 -}
 type Payload
     = PayloadInt
@@ -713,7 +724,7 @@ type Payload
 
 
 {-| Returns the canonical type a payload stands for, with no aliases outside
-the type of a `PayloadNative`, which is returned as written.
+the type of a `PayloadNative`, which is returned unchanged.
 -}
 payloadType : Payload -> Type Name
 payloadType payload =
@@ -772,8 +783,8 @@ type Manager
 -- ====== Serialization ======
 
 
-{-| Encodes an annotation with every string written inline, as
-`annotationEncoderS` does with `StringTable.disabled`.
+{-| Encodes an annotation with every string written inline: the names of its
+type variables, in ascending order, then its type as `typeEncoder` writes it.
 -}
 annotationEncoder : Annotation Name -> Bytes.Encode.Encoder
 annotationEncoder =
@@ -877,7 +888,18 @@ aliasDecoderS st =
         (typeDecoderS st)
 
 
-{-| Encodes a type as `typeEncoderS` does, with every string written inline.
+{-| Encodes a type with every string written inline.
+
+Each constructor is written as a one-byte tag, then its fields in order: 0 for
+`TLambda`, 1 `TVar`, 2 `TType`, 3 `TRecord`, 4 `TUnit`, 5 `TTuple` and 6
+`TAlias`. A record's fields are written in ascending order of name, each with
+its position. An alias's body is written after a byte that is 0 for `Holey`
+and 1 for `Filled`.
+
+A `TLambda`'s arrow slot is written as the integer `arrowSlotToInt` gives. So a
+`SolverRoot` with a non-negative index is kept, and an `Arrow` is written, like
+`NoArrow`, as no identity.
+
 -}
 typeEncoder : Type Name -> Bytes.Encode.Encoder
 typeEncoder =
@@ -891,19 +913,8 @@ typeDecoder =
     typeDecoderS StringTable.disabled
 
 
-{-| Encodes a type with the strings written through `st`.
-
-Each constructor is written as a one-byte tag, then its fields in order: 0 for
-`TLambda`, 1 `TVar`, 2 `TType`, 3 `TRecord`, 4 `TUnit`, 5 `TTuple` and 6
-`TAlias`. A record's fields are written in ascending order of name, each with
-its position. An alias's body is written after a byte that is 0 for `Holey`
-and 1 for `Filled`.
-
-A `TLambda`'s arrow slot is written as `arrowSlotToInt` gives it, as an
-8-byte float like every `Int` written with `BE.int`. So a `SolverRoot` with a
-non-negative index is kept, and an `Arrow` is written, like `NoArrow`, as no
-identity.
-
+{-| Encodes a type in the format `typeEncoder` describes, with the strings
+written through `st`.
 -}
 typeEncoderS : StringTable -> Type Name -> Bytes.Encode.Encoder
 typeEncoderS st type_ =
@@ -1177,8 +1188,7 @@ ctorOptsDecoder =
 
 {-| Encodes a field update: the region of the field's name in the fixed
 encoding of `Compiler.Core.Annotation.regionEncoder`, then the new value
-with the expression codec, which writes every string inline. Within a record
-literal or a record update, each field name is written with its region.
+with every string written inline.
 -}
 fieldUpdateEncoder : FieldUpdate -> Bytes.Encode.Encoder
 fieldUpdateEncoder (FieldUpdate fieldRegion expr) =
@@ -1198,24 +1208,19 @@ fieldUpdateDecoder =
 
 
 {-| What an integer literal means beyond the `Int` beside it, for a literal
-whose `Int` does not tell it all (plans/eco-0.3.0-elm-exp-issue-fixes.md F3).
+whose `Int` does not say everything.
 
-An integer literal (no `.`, no exponent) has type `number`, so it can be used
-at `Int` or at `Float`; which one is known only once its type is, after type
-checking or at monomorphization. At `Int` it means its digits modulo 2^64 as
-two's complement (decision D1). At `Float` it means its exact value, rounded once
-to the nearest Float. The two differ from `toFloat` of the `Int` only for a
-literal of 2^63 or more, and the JavaScript-hosted compiler also cannot hold
-every `Int`. So a literal has a `WideInt` exactly when
+An integer literal has type `number`, so it can be used at `Int` or at `Float`,
+and which one is known only once its type is. `Data.Int64` describes its value
+at each. A literal carries a `WideInt` when its value at `Float` is not
+`toFloat` of its `Int`, as for a literal of 2^63 or more, or when the host that
+runs the compiler could not hold its value at `Int` exactly. A literal below
+2^53 has none.
 
-  - `float`, its value at `Float` (`Data.Int64.literalToFloat`), is not
-    `toFloat` of its `Int`, or
-  - `intExact` is `False`: the host could not hold its `Int` value exactly
-    (under JavaScript, more than 53 significant bits), so the `Int` beside it
-    is only the nearest the host holds. Its use at type `Int` is then an error,
-    reported at monomorphization; JavaScript output has no exact `Int` to lose.
-
-A literal below 2^53 never has one.
+`float` is the literal's value at `Float`. `intExact` is `False` when the `Int`
+beside it is only the nearest one the host holds, which can happen when the
+compiler runs under JavaScript. Monomorphization then stops the compile at a use
+of the literal at `Int`, with `inexactIntLiteralMessage`.
 
 -}
 type alias WideInt =
@@ -1224,7 +1229,7 @@ type alias WideInt =
     }
 
 
-{-| The value at type `Float` of an integer literal with the given `Int` and
+{-| Returns the value at type `Float` of an integer literal with the given `Int` and
 `WideInt`.
 -}
 intLiteralAsFloat : Int -> Maybe WideInt -> Float
@@ -1237,9 +1242,8 @@ intLiteralAsFloat int wide =
             toFloat int
 
 
-{-| Whether the `Int` of an integer literal with the given `WideInt` is its
-exact value at type `Int`: false only for a literal the JavaScript-hosted
-compiler could not hold, whose use at `Int` monomorphization reports.
+{-| Tells whether the `Int` of an integer literal with the given `WideInt` is
+its exact value at type `Int`, not the nearest one the host could hold.
 -}
 intLiteralIsExact : Maybe WideInt -> Bool
 intLiteralIsExact wide =
@@ -1251,8 +1255,9 @@ intLiteralIsExact wide =
             True
 
 
-{-| The message with which monomorphization stops at a use at type `Int` of an
-integer literal whose `Int` is not exact (`intLiteralIsExact`), at `region`.
+{-| Builds the message with which monomorphization stops at a use at type `Int` of an
+integer literal whose `Int` is not exact (`intLiteralIsExact`). It names the
+start of `region`.
 -}
 inexactIntLiteralMessage : A.Region -> String
 inexactIntLiteralMessage (A.Region (A.Position row col) _) =
@@ -1317,11 +1322,8 @@ exprInfoDecoder =
 
 {-| Encodes an expression node as a one-byte tag, 0 to 27 in the order the
 constructors are listed in the `case`, followed by its fields, with every
-string written inline.
-
-`Record` and `Update` write each field's name without the region its key
-carries, although `expr_Decoder` reads a located name there.
-
+string written inline. `Record` and `Update` write each field's name with its
+region.
 -}
 expr_Encoder : Expr_ -> Bytes.Encode.Encoder
 expr_Encoder expr_ =
@@ -1977,7 +1979,7 @@ caseBranchDecoder =
 -- ====== STRING COLLECTORS ======
 
 
-{-| Gives the collector `acc` every string `typeEncoderS` writes for the type:
+{-| Gives the collector `acc` every string the encoding of the type holds:
 type variable names, the homes and names of named types and aliases, record
 field names and extension variables, alias parameter names, and every string
 of an alias's body. Which of them `acc` keeps is its own rule.

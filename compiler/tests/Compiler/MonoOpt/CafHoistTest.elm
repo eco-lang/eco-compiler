@@ -12,7 +12,7 @@ and to replace the subexpression with a `MonoVarGlobal` naming that spec. A
 spec is one node of the `MonoGraph`, numbered by its position. The counters
 the tests read are the fields of `CafHoist.Stats`.
 
-The fixture is `testGraph`, built by hand so that the tests control exactly
+The first fixture is `testGraph`, built by hand so that the tests control exactly
 which subexpressions are closed. It has three specs, numbered 0 to 2, each a
 function of one `String` parameter whose body is a `String.append` kernel call
 of a closed subexpression and the parameter. That call reads the parameter, so
@@ -36,14 +36,14 @@ The tests establish:
     minted and nothing is replaced.
   - With room for no hoists, nothing is minted and `skippedBudget` is at
     least 1.
-  - OPT\_DEBUG\_ORDER\_001, on a second fixture, `debugGraph`, with hoisting on
-    (minimum size 3, room for 100 hoists): a closed call of a global function
-    that calls `Debug.log` is not hoisted, nor is one of a global that calls
-    such a global, nor one of the `Debug.log` kernel itself. All three are
-    counted in `skippedDebug`, and their bodies are left exactly as they were.
+  - Calls that log are left where they are, since moving one could change when
+    and how often it logs. On a second fixture, `debugGraph`, with a minimum
+    size of 3 and room for 100 hoists, a closed call of a global function that
+    calls `Debug.log` is not hoisted, nor is one of a global that calls such a
+    global, nor one of the `Debug.log` kernel itself. All three are counted
+    in `skippedDebug`, and their bodies are left exactly as they were.
     A closed call of a global function that does not log, in the same graph,
     is hoisted, so the exclusion is not simply rejecting every global call.
-
   - Data-only mode (`dataOnly`, minimum size 3), on a third fixture,
     `dataGraph`, whose specs 0 and 1 are the constructors `Word String` and
     `Gap`: the closed list `[ Word "a", Gap ]` in a function body is hoisted
@@ -51,16 +51,16 @@ The tests establish:
     `( "a", "b" )`. The closed call `closedCall`, the constructor application
     `Word "a"` alone (it holds no list, tuple or record), and a list holding a
     call are left where they are.
-  - Content names (plans/incremental-front-end-03-order-free-output.md B5): with
-    stable symbols in the registry, the hoisted list's symbol is
-    `CafHoist_hoist_$_<H>`, the same when a fourth spec whose symbol sorts first
-    shares the list (which would have become the owner under the old
-    `<owner>_hoist_<k>` naming), and different for different data.
+  - In data-only mode with stable symbols in the registry, the hoisted list's
+    symbol starts with `CafHoist_hoist_$_`. It is the same when a fourth spec,
+    whose symbol sorts first, contains the list too, so it is not taken from
+    the least symbol among the specs that share the list. It differs for a list
+    of the same two items in the other order.
 
 Among what is not tested: candidates that contain a closure, which are minted
 once per site rather than shared; the exclusions for function-typed and
-`elm/bytes` candidates; tail-function bodies and closure
-capture expressions; an eligible subexpression inside an ineligible one; the
+`elm/bytes` candidates; tail-function bodies and closure capture expressions;
+an eligible subexpression inside a closed one that an exclusion rejects; the
 names given to new specs in `reverseMapping`; the crash on a registry whose
 size does not match the node count; and the `origNodes` counter.
 
@@ -175,15 +175,14 @@ suite =
 -- ====== SYNTHETIC GRAPH ======
 
 
-{-| The module the fixture's three functions and their lambdas are named in.
-No test depends on which module it is.
+{-| The module the fixtures' globals and lambdas are named in.
 -}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "author", "proj" ) "M"
 
 
-{-| The `String` type, used for the fixture's parameters, string literals and
+{-| The `String` type, used for the fixtures' parameters, string literals and
 `String` results.
 -}
 strTy : Mono.MonoType
@@ -191,8 +190,8 @@ strTy =
     Mono.MString
 
 
-{-| The type `String -> String`, given to the three specs, their closures and
-all three kernel references.
+{-| The type `String -> String`, given to the function specs, their closures and
+the references to the three `String` kernels.
 
 That is not the real type of any of the three kernels. It does not matter
 here, because `CafHoist.run` judges a call by the result type recorded on the
@@ -276,7 +275,8 @@ funcNode uid param closed =
         fnTy
 
 
-{-| The three-spec graph every test runs on. Spec 0 (`f`) and spec 1 (`h`)
+{-| The three-spec graph of the tests on hoisting calls, sharing them, the size
+floor and the hoist budget. The other fixtures are updates of it. Spec 0 (`f`) and spec 1 (`h`)
 both contain `closedCall`, and spec 2 (`n`) contains `closedScalarCall`.
 
 `registry.nextId` is 3 and `registry.reverseMapping` has three entries, one
@@ -359,7 +359,7 @@ helperNode uid body =
         fnTy
 
 
-{-| The closed call `callee "ab"` of a global spec, with result type `String`.
+{-| Builds the closed call of spec `sid` on `"ab"`, with result type `String`.
 It counts three nodes: the call, the global reference and the literal.
 -}
 closedGlobalCall : Int -> Mono.MonoExpr
@@ -449,7 +449,8 @@ debugGraph =
 -- ====== DATA-ONLY FIXTURE ======
 
 
-{-| The data-only tests: what the mode moves and what it leaves.
+{-| The data-only tests: what the mode moves, what it leaves, and the content
+names.
 -}
 dataOnlyTests : Test
 dataOnlyTests =
@@ -507,7 +508,7 @@ dataOnlyTests =
         ]
 
 
-{-| The content-name tests of the module docstring.
+{-| The tests of the symbols given to specs hoisted in data-only mode.
 -}
 contentNameTests : Test
 contentNameTests =
@@ -559,7 +560,7 @@ contentNameTests =
         ]
 
 
-{-| The graph with `syms` as its registry's symbols.
+{-| Returns the graph with `syms` as its registry's symbols.
 -}
 withSymbols : List String -> Mono.MonoGraph -> Mono.MonoGraph
 withSymbols syms (Mono.MonoGraph g) =
@@ -595,8 +596,8 @@ wordGapList =
     Mono.MonoList A.zero [ wordA, Mono.MonoVarGlobal A.zero 1 tokenTy ] (Mono.mList tokenTy)
 
 
-{-| A graph of the constructors `Word String` (spec 0) and `Gap` (spec 1) and a
-function (spec 2) whose body is `bodyUsing "x" closed`.
+{-| Builds a graph of the constructors `Word String` (spec 0) and `Gap` (spec 1)
+and a function (spec 2) whose body is `bodyUsing "x" closed`.
 -}
 dataGraph : Mono.MonoExpr -> Mono.MonoGraph
 dataGraph closed =

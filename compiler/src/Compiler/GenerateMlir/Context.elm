@@ -9,12 +9,11 @@ module Compiler.GenerateMlir.Context exposing
     , PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec(..), SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref(..), withArity0BySpec, withCtorCensus, withReprInfo, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted, withHashedPromoted
     )
 
-{-| MLIR code generation is a pure fold over each function's expression
-tree, so every piece of state it needs travels in one record, the `Context`,
-threaded through every generator. This module defines that record and the
-operations that read and update it.
+{-| MLIR code generation is written as pure functions, so the state it needs
+travels in one record, the `Context`, that they take and return. This module
+defines that record and operations that read and update it.
 
-The state falls into four kinds.
+Most of the state is of four kinds.
 
   - Counters. `freshVar` and `freshOpId` hand out the next SSA variable name
     (`%N`) and operation id (`opN`) from a counter.
@@ -22,31 +21,35 @@ The state falls into four kinds.
     holds its value and that variable's MLIR type. MLIR regions scope SSA
     values: a value defined in one alternative of a branch is not visible in
     a sibling alternative, nor after the branch op. `ctxForSiblingRegion` and
-    `ctxAfterBranchOp` carry the counters and accumulators forward across a
-    branch while putting the scope back.
-  - Accumulators. Lambdas and functions to emit later, the kernel
-    declarations the module will need, the eco/system effect managers
-    reached, and the debug type graph, all collected as code is generated.
-  - Tables installed once at codegen entry and only read afterwards: the
-    function signatures, the inlinable bodies, the constructor shapes, the
-    three constant maps, the `$sret` and `$psplit` promotions, the project
-    configuration and the `List.map` templates. The signature table is
-    passed to `initContext`; the others start empty (or at their default)
-    and a `with*` function installs each.
+    `ctxAfterBranchOp` therefore put `varMappings` back as it was before the
+    branch, while they carry the counters and accumulators forward.
+  - Accumulators, collected as code is generated: lambdas and functions to emit
+    later, the kernel functions used, the eco/system effect managers reached,
+    and the types to describe to the runtime.
+  - Tables made before code is generated: among them the function signatures,
+    the inlinable bodies, the constructor shapes, what a reference to a constant
+    emits (`Arity0Ref`), the functions that get workers, and the project
+    configuration. `initContext` takes the signatures and the constructor
+    shapes; `with*` functions install the others.
 
 A _signature table_ is an `Array` indexed by SpecId, holding the parameter and
-result types of each callable node; `buildSignatures` makes it.
+result types of each specialization's node; `buildSignatures` makes it.
 
-A _kernel declaration_ is the `func.func private` that the emitted module
-needs for every kernel symbol it calls. Each symbol has exactly one ABI: a
-second registration with different argument or result types crashes the
-compile.
+A _worker_ is a second function made for a specialization, with another calling
+convention. A `$sret` worker returns the fields of its result as separate
+results (`SretInfo`), a `$psplit` worker takes some parameters as their fields
+(`PsplitInfo`), and a `$hashed` worker returns its result hashed
+(`Compiler.GenerateMlir.HashedSpine`).
 
-The debug type graph gives every `MonoType` printed by `eco.dbg` a numeric
-TypeId; `getOrCreateTypeIdForMonoType` registers the types reached from a
-type before the type itself. With `names.typeDescs` on, the TypeId is only a
-handle inside code generation: what the output names a type by is its
-descriptor symbol (`typeDescSymbolOf`, `typeIdAttr`).
+A _kernel declaration_ is the private `func.func` emitted for a kernel function
+that the code uses. A context holds one ABI per kernel symbol: recording a
+symbol again with different argument or result types crashes the compile.
+
+The _type registry_ holds the types to describe to the runtime, such as the type
+of a value given to `Debug.toString`. It gives each a number, its TypeId
+(`getOrCreateTypeIdForMonoType`), and `Compiler.GenerateMlir.TypeTable` writes the
+descriptions. How the output refers to a type depends on the configuration;
+`typeIdAttr` gives the right form.
 
 
 # Types
@@ -115,16 +118,14 @@ import System.Crash exposing (crash)
 -- ====== CONTEXT ======
 
 
-{-| The parameter and result types of one callable node, as code generation
-sees it.
+{-| The parameter and result types of one specialization's node, or of a kernel
+function, as code generation sees them.
 
-`returnType` is what a call that supplies all of `paramTypes` returns, which
-for a staged definition is itself a function type (see `residualResultType`).
-A definition or port whose body is not a closure or tail-recursive
-function, an enum, and an extern or effect-manager leaf whose type is not a
-function, has no parameters. `evaluatorBoxesAll` is `True`
-only for externs and effect-manager leaves, whose closure evaluator takes
-every parameter as `!eco.value`.
+`paramTypes` is empty for a `MonoDefine` whose expression is not a closure, even
+one whose type is a function type. `returnType` is what a call that supplies all of
+`paramTypes` returns, which can itself be a function type (see
+`residualResultType`). `evaluatorBoxesAll` marks externs and effect-manager
+leaves.
 
 -}
 type alias FuncSignature =
@@ -160,15 +161,14 @@ type SplitSpec
 
 
 {-| The result promotion of one function that has a `$sret` worker: a
-version of the function that returns each field of its tuple result as a
-separate result instead of one boxed tuple.
+version of the function that returns each field of its result, a tuple or a
+constructor, as a separate result instead of one boxed value.
 
 `slotTypes` are the MLIR types of those results, in the order of `layout`.
 
-`ctor` is `Just` the constructor when the result is a custom type with one
-constructor of two or three fields (plans/constructor-representation-levels.md
-S1): its fields are then laid out and returned as a tuple's, a result leaf is a
-call of that constructor, and the shim rebuilds the custom value.
+`ctor` is `Nothing` for a tuple. It is `Just` the constructor when the result is
+a custom type with one constructor of two or three fields. Its fields are then
+laid out and returned as a tuple's, so `layout` is a tuple layout here too.
 
 -}
 type alias SretInfo =
@@ -178,13 +178,20 @@ type alias SretInfo =
     }
 
 
-{-| What a reference to an arity-0 spec emits in place of a call.
+{-| What a reference to an arity-0 specialization emits in place of a call.
 
-`NullWordRef` is the null word of the nullary constructor of a nullable type
-(HEAP_085); `NullConsRef` the tag of a nullary constructor or enum that is a
-null-cons constant; `ConstCtorRef` marks a nullary constructor that is a
-well-known constant (`Nothing`); `ConstThunkRef` carries the body of a
-constant thunk. A spec that several apply to gets the first in that order.
+`NullWordRef` is for the nullary constructor of a nullable type, and carries the
+constant word that stands for it.
+
+`NullConsRef` is for a nullary constructor held as a null-cons constant
+(`Compiler.IR.Runtime.CtorTag`), and carries its tag.
+
+`ConstCtorRef` is for `Maybe`'s `Nothing`, emitted as its constant.
+
+`ConstThunkRef` is for a constant thunk (`Compiler.GenerateMlir.ConstThunks`),
+and carries the body to emit.
+
+Where several apply to a specialization, the first in this order is meant.
 
 -}
 type Arity0Ref
@@ -282,32 +289,33 @@ type alias VarInfo =
 
 
 {-| The state threaded through code generation; the module docstring
-describes its four kinds of field.
+describes its main kinds of field.
 
 Several fields mean more than their names say. `signatures` is the signature
 table. `currentLetSiblings` maps the names bound by the let chain being
 generated to their placeholder SSA variables, so that its bindings can refer
-to one another. `fwdRefdLetNames` holds the names of that chain referred to
-by an earlier binding of it; it is computed only when the chain holds a tuple
-or constructor that could be promoted, and is empty otherwise.
-`tailRecLetBody` is the real loop body while the lets of a tail-recursive
-step are generated, and `Nothing` otherwise. `splitAggParams` holds the
-scalar-split values in scope, by name: tail-loop parameters, `$psplit`
-worker parameters and promoted let bindings. `sretTailLayout` is set only
-while the result of a `$sret` worker's body is generated.
+to one another. `fwdRefdLetNames` holds names of that chain referred to by an
+earlier binding of it, which must not be held as value aggregates; it is
+gathered only when `aggPromote` is on and the chain has a candidate for that.
+`tailRecLetBody` can hold the real body of a let in a tail-recursive loop, while
+that let is generated with an empty body in its place. `splitAggParams` holds the
+scalar-split values in scope, by name: tail-loop parameters, `$psplit` worker
+parameters and let-bound results of `$sret` workers. `sretTailLayout` is `Just`
+while an expression whose value a `$sret` worker returns is generated, and
+`sretTailCtor` is then the constructor of `SretInfo.ctor`, if there is one.
 
-`arity0BySpec` lets a reference to an arity-0 spec emit its constant value,
-or a constant thunk's body, in place of a call; the spec's own function is
-still emitted. It holds one `Arity0Ref` per such spec (see there for which one
-a spec gets when several apply).
+`arity0BySpec` lets a reference to an arity-0 specialization emit its constant
+value, or a constant thunk's body, in place of a call; the specialization's own
+function is still emitted.
 
-`listTemplates` holds the elm/core `List` specs compiled as one `eco.list.*`
-template op (`Compiler.MonoOpt.ListTemplate`); it is empty when `list.chunks`
-is off.
+`listTemplates` holds the elm/core `List` specializations compiled as one
+`eco.list.*` template op (`Compiler.MonoOpt.ListTemplate`).
 
-`entryMainSpec` is the SpecId of the program's `main` (`MonoGraph`'s
-`StaticMain`), the one global whose node is generated as the entry; a `main`
+`entryMainSpec` is the SpecId of the program's `main` (`Mono.MainInfo`); a `main`
 of any other module is an ordinary top-level value.
+
+`nullable` and `tagged` are the tables of `Mono.ReprInfo` with those names, and
+the type registry holds them too.
 
 -}
 type alias Context =
@@ -322,12 +330,12 @@ type alias Context =
     , kernelDecls : Dict.Dict String KernelDeclInfo -- by symbol name
     , ecoSystemManagers : Set.Set String -- home modules of the eco/system effect-manager leaves reached
     , typeRegistry : TypeRegistry
-    , decoderExprs : Dict.Dict String Mono.MonoExpr -- let-bound expressions, by name, for decoder fusion
+    , decoderExprs : Dict.Dict String Mono.MonoExpr -- let-bound expressions, by name, for bytes fusion
     , currentFuncName : String -- for crash messages, and the enclosing symbol of stable `_tail_`/`_lazy` names
-    , localFnOrdinal : Int -- the next ordinal of a `_tail_`/`_lazy` name in `currentFuncName` (NAME_001)
-    , localEvaluatorParams : Dict.Dict String (List MlirType) -- a local naming a known function -> its evaluator\'s parameter types
+    , localFnOrdinal : Int -- the next ordinal of a `_tail_`/`_lazy` name in `currentFuncName`
+    , localEvaluatorParams : Dict.Dict String (List MlirType) -- of the function a local names
     , inlineBodies : Dict.Dict Int ( List ( Name.Name, Mono.MonoType ), Mono.MonoExpr )
-    , lambdaSymbols : Dict.Dict Int String -- LambdaId uid -> stable lambda symbol (NAME_001); empty with names.stable off
+    , lambdaSymbols : Dict.Dict Int String -- LambdaId uid -> stable lambda symbol
     , ctorBySpec : Kv Int Mono.CtorShape
     , arity0BySpec : Kv Int Arity0Ref
     , fwdRefdLetNames : Set.Set String
@@ -337,7 +345,7 @@ type alias Context =
     , psplitPromoted : Dict.Dict Int PsplitInfo
     , hashedPromoted : Kv Int HashedSpine.Template -- the specs with a `$hashed` worker (Compiler.GenerateMlir.HashedSpine)
     , sretTailLayout : Maybe Types.TupleLayout
-    , sretTailCtor : Maybe Name.Name -- the constructor of a custom `$sret` result (S1), with `sretTailLayout`
+    , sretTailCtor : Maybe Name.Name -- goes with `sretTailLayout`
     , ecoConfig : Config.EcoConfig
     , listTemplates : ListTemplate.Templates
     , entryMainSpec : Maybe Mono.SpecId
@@ -347,41 +355,35 @@ type alias Context =
     }
 
 
-{-| The debug type graph built so far: a TypeId for every registered
-`MonoType`, as `eco.dbg` uses for typed printing.
+{-| The types registered so far, each under a TypeId, and what is needed to
+describe them.
 
-With `names.stable` on (NAME\_001, CGEN\_099) a TypeId is the type's stable
-key, `StableNames.typeKey` (at least 2^32); a key another type already holds
-(`typeKeysUsed`) crashes the compile, so `typeKeyCollisions` stays 0. `Compiler.GenerateMlir.TypeTable` writes the table's own
-ids as ranks in key order and lists the keys in `type_keys`, and the backend's
-`EcoDensifyTypeIds` rewrites the keys written in function bodies to those
-ranks. With it off a TypeId is the dense first-use index, `nextTypeId`, which
-counts the registered types either way.
+What a TypeId is depends on the configuration.
 
-With `names.typeDescs` on as well (CGEN\_109) a TypeId is the dense first-use
-index again, but it never reaches the output: it is a handle for
-`typeDescPairs`, which maps it to the type's descriptor key
-(`StableNames.typeKeyPair`), and every site writes the key's symbol
-(`typeIdAttr`, `typeDescSymbolOf`). There is no probing: a second layout key
-with a pair another type holds (`typePairsUsed`) crashes the compile, and
-`typeKeyCollisions` counts the types whose first lane alone another type
-already holds (`typeKeysUsed` then holds first lanes), for information.
+  - With type descriptors on (`typeDescsOn`), it is a handle that never reaches
+    the output, numbered from 0 in order of registration. `typeDescPairs` maps it
+    to the type's descriptor key (`StableNames.typeKeyPair`), and the output names
+    the type by that key's symbol (`typeDescSymbolOf`). A second type with a key
+    already in `typePairsUsed` crashes the compile. `typeKeysUsed` holds the first
+    halves of the keys, and `typeKeyCollisions` counts the types whose first half
+    another type already had, for information.
+  - With `names.stable` on but descriptors off, it is the type's stable key,
+    `StableNames.typeKey`, which is at least 2^32. A key that another type already
+    holds (`typeKeysUsed`) crashes the compile.
+  - With `names.stable` off, it is numbered from 0 in order of registration.
 
-`typeInfos` lists the registered types newest first. `ctorShapes` gives the
-constructors of each custom type, so that their field types are registered
-too.
+`nextTypeId` counts the registered types in each case. `typeInfos` lists them,
+newest first. Types that differ only in lambda sets, or in anything else that
+`Mono.LayoutMap` ignores, are one registered type.
 
-`printShapes` and `erasedKeys` are the graph's `repr` tables from
-`EraseWrappers` (MONO_031): the constructors of the types as they were before
-erasure, and the types it erased. The debug type graph describes a type by
-`printShapes` first, so that a `Debug.toString` type from before erasure
-(`CallInfo.printType`) is described in full, and an erased type as a wrapper.
-Neither is used for heap layout, which reads `ctorShapes` only.
+`ctorShapes` holds constructors of custom types, by type. `printShapes`,
+`erasedKeys`, `nullable` and `tagged` are the tables of `Mono.ReprInfo`, and
+`erasable` is made from the first two. `printShapes` holds the constructors as
+they were before wrapper types were erased, so that `Debug.toString` can print the
+wrappers.
 
-`used`, when it is `Just`, collects the types asked for since it was last
-emptied, by TypeId: the types one output unit names, for its key record in the
-fragment cache (`Compiler.GenerateMlir.UnitRecord`). It is `Nothing`, and costs
-nothing, when the cache is off.
+`used`, when it is `Just`, collects by TypeId the types asked for since it was
+last emptied (`collectUsedTypes`).
 
 -}
 type alias TypeRegistry =
@@ -398,20 +400,20 @@ type alias TypeRegistry =
     , erasable : EraseWrappers.Erasable
     , nullable : Mono.LayoutMap Mono.NullableInfo
     , tagged : Mono.LayoutMap (List ( Name.Name, Mono.TagForm ))
-    , repOverride : Dict.Dict Int Mono.MonoType -- test.permutePicks bit 2 only: the last-seen member of each class
-    , repSwaps : Int -- test.permutePicks bit 2 only: times a later member differing from the representative was seen
+    , repOverride : Dict.Dict Int Mono.MonoType -- see `noteRepresentative`
+    , repSwaps : Int -- how many times the probe changed a representative
     , used : Maybe (Dict.Dict Int Mono.MonoType)
     }
 
 
-{-| The registered types, each with its representative: the first registered,
-or under the probe `test.permutePicks` bit 2 the last seen.
+{-| Returns the registered types, each with its _representative_: of the
+types that share its TypeId, the first registered, or one that can have been met
+later when the bit of value 2 is set in `test.permutePicks`.
 
-Which member of a class is taken cannot reach the output. A class is one layout
-(`Mono.eqLayout`), and every reader of a representative (`TypeTable`) hashes its
-layout key or reads only its shape, field names and ABI, which the members of a
-class share; what they differ in, lambda sets and boxed variables' ids, no
-reader looks at. The probe swaps the representative and the gate compares.
+The choice is not meant to reach the output, although types that share a TypeId
+can differ, for example in lambda sets. The `test.permutePicks` bit is a probe for
+this: a build with it set should give the same output.
+
 -}
 typeInfosResolved : TypeRegistry -> List ( Int, Mono.MonoType )
 typeInfosResolved reg =
@@ -422,9 +424,9 @@ typeInfosResolved reg =
         List.map (\( tid, mt ) -> ( tid, Dict.get tid reg.repOverride |> Maybe.withDefault mt )) reg.typeInfos
 
 
-{-| Under the probe `test.permutePicks` bit 2, makes `mt` the representative of
-its (already registered) class `typeId`, counting a swap when it differs from
-the current one.
+{-| Makes `mt` the representative of the registered type `typeId`, counting a swap
+when it differs from the current one. Does nothing unless the bit of value 2 is
+set in `test.permutePicks`.
 -}
 noteRepresentative : Mono.MonoType -> Int -> Context -> Context
 noteRepresentative mt typeId c =
@@ -465,9 +467,9 @@ type alias PendingLambda =
 
 
 {-| Creates a context with zeroed counters, empty scope and accumulators, the
-given signature table, and the given constructor shapes in its type graph.
-Every other table is empty, `ecoConfig` is `Config.default` and
-`listTemplates` is `ListTemplate.empty`, until a `with*` function installs it.
+given registry of specializations and signature table, and the given constructor
+shapes in its type registry. The other tables are empty and `ecoConfig` is
+`Config.default`, until a `with*` function installs them.
 -}
 initContext : Mono.SpecializationRegistry -> Array (Maybe FuncSignature) -> Mono.LayoutMap (List Mono.CtorShape) -> Context
 initContext registry signatures initialCtorShapes =
@@ -510,19 +512,17 @@ initContext registry signatures initialCtorShapes =
     }
 
 
-{-| Returns the context with the table of inlinable function bodies
-installed: for each SpecId, the parameters and body of the function. Bytes
-encoder fusion reads it to see into the functions an encoder calls.
+{-| Returns the context with the table of inlinable bodies installed: the
+parameters and body of a specialization, by SpecId. Bytes encoder fusion reads it
+to see into the functions an encoder calls.
 -}
 withInlineBodies : Dict.Dict Int ( List ( Name.Name, Mono.MonoType ), Mono.MonoExpr ) -> Context -> Context
 withInlineBodies bodies ctx =
     { ctx | inlineBodies = bodies }
 
 
-{-| Returns the context with the stable lambda symbols installed: for each
-closure's LambdaId uid, the symbol `<owner>_lambda_<k>` it is emitted under
-(`Compiler.IR.Mono.StableNames.lambdaSymbols`, NAME\_001). A uid missing from
-the table is emitted under its legacy name `<home>_lambda_<uid>`.
+{-| Returns the context with the stable lambda symbols installed, keyed by
+LambdaId uid (`Compiler.IR.Mono.StableNames.lambdaSymbols`).
 -}
 withLambdaSymbols : Dict.Dict Int String -> Context -> Context
 withLambdaSymbols symbols ctx =
@@ -537,7 +537,7 @@ withCtorCensus table ctx =
     { ctx | ctorCensus = table }
 
 
-{-| Returns the context with the constructor shape of each constructor spec
+{-| Returns the context with the constructor shapes of the `MonoCtor` nodes
 installed, keyed by SpecId.
 -}
 withCtorBySpec : Kv Int Mono.CtorShape -> Context -> Context
@@ -560,7 +560,8 @@ withEcoConfig cfg ctx =
     { ctx | ecoConfig = cfg }
 
 
-{-| Returns the context with the `List.map` template table installed.
+{-| Returns the context with the table of `List` templates installed
+(`Compiler.MonoOpt.ListTemplate`).
 -}
 withListTemplates : ListTemplate.Templates -> Context -> Context
 withListTemplates t ctx =
@@ -574,7 +575,8 @@ withEntryMain (Mono.StaticMain specId) ctx =
     { ctx | entryMainSpec = Just specId }
 
 
-{-| The type graph with no types registered and TypeIds starting at 0.
+{-| The type registry with no types registered, no tables and TypeIds starting
+at 0.
 -}
 emptyTypeRegistry : TypeRegistry
 emptyTypeRegistry =
@@ -597,8 +599,9 @@ emptyTypeRegistry =
     }
 
 
-{-| Returns the constructors the debug type graph describes the custom type
-`mt` with: from `printShapes` when it has the type, else from `ctorShapes`.
+{-| Returns the constructors that the custom type `mt` is described with: from
+`printShapes` when it has the type, else from `ctorShapes`. The list is empty when
+neither has it.
 -}
 printShapesOf : TypeRegistry -> Mono.MonoType -> List Mono.CtorShape
 printShapesOf reg mt =
@@ -610,8 +613,8 @@ printShapesOf reg mt =
             Mono.layoutMapGet mt reg.ctorShapes |> Maybe.withDefault []
 
 
-{-| Returns the context with the graph's `repr` tables from `EraseWrappers`
-installed in its type registry.
+{-| Returns the context with the graph's tables of changed representations
+installed, in the context and in its type registry.
 -}
 withReprInfo : Mono.ReprInfo -> Context -> Context
 withReprInfo repr ctx =
@@ -633,8 +636,8 @@ withReprInfo repr ctx =
     }
 
 
-{-| The wrappers `EraseWrappers` erased, each with the field type it became,
-from the graph's `repr` tables.
+{-| Returns the erased wrapper types, each with its field's type from before
+erasure, in the form `EraseWrappers.eraseType` takes.
 -}
 erasableOf : Mono.ReprInfo -> EraseWrappers.Erasable
 erasableOf repr =
@@ -657,9 +660,9 @@ erasableOf repr =
         |> EraseWrappers.erasableFromList
 
 
-{-| Returns the declaration index and form of the constructor `ctorName` of `t`
-when `t` is a tagged union (`Compiler.MonoOpt.TaggedUnions`, HEAP_086), and
-`Nothing` otherwise.
+{-| Returns the tag and form of the constructor `ctorName` of `t` when `t` is a
+tagged union (`Mono.TagForm`), and `Nothing` when it is not or has no such
+constructor.
 -}
 tagFormOf : Context -> Mono.MonoType -> Name.Name -> Maybe ( Int, Mono.TagForm )
 tagFormOf ctx t ctorName =
@@ -686,7 +689,7 @@ tagFormOf ctx t ctorName =
             Nothing
 
 
-{-| Returns whether `t` is a tagged union (HEAP_086).
+{-| Returns whether `t` is a tagged union (`Mono.TagForm`).
 -}
 isTagged : Context -> Mono.MonoType -> Bool
 isTagged ctx t =
@@ -698,9 +701,9 @@ isTagged ctx t =
             False
 
 
-{-| Returns the constructor forms of the type `printType` of the debug type graph
-when its erased form is a tagged union (HEAP_086), as `nullableOfPrintType`
-does for nullable types (and, as there, `Nothing` for an erased wrapper).
+{-| Returns the constructor forms of `printType`, a registered type that can
+mention erased wrapper types, when its erased form is a tagged union. Returns
+`Nothing` otherwise, and also when `printType` is itself an erased wrapper.
 -}
 taggedOfPrintType : TypeRegistry -> Mono.MonoType -> Maybe (List ( Name.Name, Mono.TagForm ))
 taggedOfPrintType reg printType =
@@ -716,13 +719,14 @@ taggedOfPrintType reg printType =
             Nothing
 
 
-{-| Returns how the type `printType` of the debug type graph is represented when
-its erased form (`EraseWrappers.eraseType`) is nullable: a type registered for
-printing keeps its erased wrappers (`Maybe (Box String)`), while `nullable` is
-keyed by the types after erasure (`Maybe String`). An erased wrapper is
-`Nothing`: it is described as a wrapper (`TKWrapper`), and its field's type
-carries the representation, so `W` of `type W = W (Maybe String)` still prints
-its constructor although its erased form is nullable.
+{-| Returns how `printType`, a registered type that can mention erased wrapper
+types, is represented when its erased form is nullable. The lookup needs the
+erased form, since `nullable` holds `Maybe String` and not `Maybe (Box String)`.
+
+Returns `Nothing` for any other type, and when `printType` is itself an erased wrapper. Its field's type
+carries the representation, so `type W = W (Maybe String)` is described as a
+wrapper although its erased form is nullable.
+
 -}
 nullableOfPrintType : TypeRegistry -> Mono.MonoType -> Maybe Mono.NullableInfo
 nullableOfPrintType reg printType =
@@ -738,8 +742,8 @@ nullableOfPrintType reg printType =
             Nothing
 
 
-{-| Returns how the type `t` is represented when `NullableMaybe` made it
-nullable (REP_CONSTANT_003), and `Nothing` otherwise.
+{-| Returns how the type `t` is represented when `Compiler.MonoOpt.NullableMaybe`
+made it nullable, and `Nothing` otherwise.
 -}
 nullableInfo : Context -> Mono.MonoType -> Maybe Mono.NullableInfo
 nullableInfo ctx t =
@@ -753,12 +757,12 @@ nullableInfo ctx t =
 
 {-| Returns the TypeId of `monoType`, registering it first if it is new.
 
-Registering a type registers the new types reached from it first, so they
-get smaller TypeIds than it does. The nested types of a custom
-type are its type arguments and its constructors' field types, leaving out a
-field of the custom type itself. The types are explored with an explicit
-worklist rather than by recursion, so a deeply nested type does not
-overflow the stack.
+Registering a type also registers the new types reached from it, before the type
+itself. From a custom type these are its type arguments and the field types of the
+constructors it is described with (`printShapesOf`).
+
+Crashes the compile on a clash of the keys that the configuration tells types
+apart by (see `TypeRegistry`).
 
 -}
 getOrCreateTypeIdForMonoType : Mono.MonoType -> Context -> ( Int, Context )
@@ -822,11 +826,8 @@ getOrCreateTypeIdForMonoType monoType ctx =
                 reg =
                     c.typeRegistry
 
-                -- With names.typeDescs: the descriptor key, never probed
-                -- (CGEN_114). Else the stable key (NAME_001), a clash of which
-                -- crashes: probing past it would make the key depend on which
-                -- type was registered first (plans/incremental-front-end-03-order-free-output.md
-                -- B6). With names.stable off, the dense first-use index.
+                -- A clash crashes, here and in typeIdNoDesc: trying another key would make a
+                -- type's key depend on which type was registered first.
                 descPair =
                     if Config.typeDescsOn c.ecoConfig.names then
                         let
@@ -968,8 +969,8 @@ getOrCreateTypeIdForMonoType monoType ctx =
                     crash "Context.getOrCreateTypeIdForMonoType: a type was not registered by its own registration"
 
 
-{-| Adds `monoType`, whose TypeId is `typeId`, to the types asked for
-(`TypeRegistry.used`), when they are collected.
+{-| Returns the context with `monoType`, whose TypeId is `typeId`, added to the
+types asked for (`TypeRegistry.used`) if they are being collected.
 -}
 noteUsed : Mono.MonoType -> Int -> Context -> Context
 noteUsed monoType typeId ctx =
@@ -989,8 +990,8 @@ noteUsed monoType typeId ctx =
                 { ctx | typeRegistry = { reg | used = Just (Dict.insert typeId monoType used) } }
 
 
-{-| `ctx` with the types asked for (`TypeRegistry.used`) collected from here on,
-starting from none.
+{-| Returns the context collecting the types asked for from here on, starting from
+none (see `usedTypes`).
 -}
 collectUsedTypes : Context -> Context
 collectUsedTypes ctx =
@@ -1001,9 +1002,13 @@ collectUsedTypes ctx =
     { ctx | typeRegistry = { reg | used = Just Dict.empty } }
 
 
-{-| The types asked for since `collectUsedTypes`, in the order of their
-descriptor keys, which does not depend on what else the build registered. Needs
-`names.typeDescs`.
+{-| Returns the types that `getOrCreateTypeIdForMonoType` was asked for since
+`collectUsedTypes`. A type registered only because one asked for refers to it is
+left out. The list is empty when types are not being collected.
+
+They are in the order of their descriptor keys, which does not depend on what
+else was registered. That order needs type descriptors to be on (`typeDescsOn`).
+
 -}
 usedTypes : Context -> List Mono.MonoType
 usedTypes ctx =
@@ -1014,18 +1019,17 @@ usedTypes ctx =
         |> List.map Tuple.second
 
 
-{-| Whether code generation writes type descriptors (`names.typeDescs` with
-`names.stable`, CGEN\_109, `Config.typeDescsOn`) rather than a type table.
+{-| Returns whether the output describes types by type descriptors, one op per
+type, rather than by one type table (`Config.typeDescsOn`).
 -}
 typeDescsOn : Context -> Bool
 typeDescsOn ctx =
     Config.typeDescsOn ctx.ecoConfig.names
 
 
-{-| The descriptor symbol (`__eco_type_<A>_<B>`, CGEN\_109) of the type whose
-TypeId is `typeId`, with `names.typeDescs` on. Crashes on a TypeId that has no
-descriptor key: one not from `getOrCreateTypeIdForMonoType`, or any TypeId
-with the flag off.
+{-| Returns the descriptor symbol, `__eco_type_<A>_<B>`, of the type whose TypeId is
+`typeId`. Crashes on a TypeId that has no descriptor key: one not from
+`getOrCreateTypeIdForMonoType`, or any TypeId with type descriptors off.
 -}
 typeDescSymbolOf : Context -> Int -> String
 typeDescSymbolOf ctx typeId =
@@ -1037,9 +1041,9 @@ typeDescSymbolOf ctx typeId =
             crash ("Context.typeDescSymbolOf: type id " ++ String.fromInt typeId ++ " has no type descriptor (CGEN_114)")
 
 
-{-| How an attribute names the type whose TypeId is `typeId`: its descriptor
-symbol with `names.typeDescs` on (CGEN\_109), otherwise the TypeId itself as
-an untyped integer (a key with `names.stable` on, CGEN\_099).
+{-| Returns the attribute that names the type whose TypeId is `typeId`: a reference
+to its descriptor's symbol with type descriptors on, otherwise the TypeId itself
+as an untyped integer.
 -}
 typeIdAttr : Context -> Int -> MlirAttr
 typeIdAttr ctx typeId =
@@ -1149,11 +1153,9 @@ addDecoderExpr name expr ctx =
 {-| The declaration recorded for one kernel symbol: its ABI argument and
 result types, and whether it is a gc-leaf.
 
-`gcLeaf` is `True` only when the kernel's row in `KernelFacts` is
-`gcLeafEligible`; it is `False` for a kernel with no row. Both registrations
-look the row up from the symbol (`kernelGcLeafOfSymbol`), through
-`KernelFacts.lookupSymbol`, which drops an `_Int`, `_Float` or `_Char` suffix,
-so the fact is a function of the symbol (plans/incremental-front-end-04-mlir-fragment-cache.md C2).
+`gcLeaf` is `True` when the kernel has a row in `Compiler.IR.Kernel.Facts` that is
+`gcLeafEligible`: no garbage collection can happen during a call. It is `False` for
+a kernel with no row.
 
 -}
 type alias KernelDeclInfo =
@@ -1165,9 +1167,7 @@ type alias KernelDeclInfo =
 
 
 {-| Returns the context with kernel symbol `name` recorded as a declaration
-whose ABI is the call site's own MLIR types. It is a gc-leaf when the symbol's
-`KernelFacts` row (`kernelGcLeafOfSymbol`) is `gcLeafEligible`, as for
-`registerKernelInstance`.
+whose ABI is the call site's own MLIR types.
 
 Crashes the compile if `name` is already recorded with different argument or
 result types.
@@ -1183,11 +1183,9 @@ registerKernelCall ctx name callSiteArgTypes callSiteReturnType =
         }
 
 
-{-| Whether the declaration of the kernel symbol `name` is a gc-leaf: its
-`KernelFacts` row (`KernelFacts.lookupSymbol`, which drops an ABI suffix) is
-`gcLeafEligible`. A function of the symbol alone, so that every output unit
-that declares the kernel writes the same declaration
-(plans/incremental-front-end-04-mlir-fragment-cache.md C2).
+{-| Returns whether the kernel symbol `name` is a gc-leaf (see `KernelDeclInfo`).
+The answer depends on the symbol alone, so output units that declare the same
+kernel agree on it.
 -}
 kernelGcLeafOfSymbol : String -> Bool
 kernelGcLeafOfSymbol name =
@@ -1197,9 +1195,7 @@ kernelGcLeafOfSymbol name =
 
 
 {-| Returns the ABI that `KernelAbi.deriveKernelInstanceAbi` gives the kernel
-instance `key`, and the context with its declaration recorded. The
-declaration is a gc-leaf when the `KernelFacts` row of its symbol is
-`gcLeafEligible` (`kernelGcLeafOfSymbol`).
+instance `key`, and the context with its declaration recorded.
 
 Crashes the compile if the symbol is already recorded with different
 argument or result types.
@@ -1296,9 +1292,8 @@ residualResultType numParams monoType =
             monoType
 
 
-{-| Returns the result type of the outermost stage of a function type (which
-may itself be a function type), or the type itself when it is not a function
-type. A closure's type is always a function type.
+{-| Returns the direct result type of a function type, which may itself be a
+function type, or the type itself when it is not a function type.
 -}
 closureResultType : Mono.MonoType -> Mono.MonoType
 closureResultType monoType =
@@ -1312,11 +1307,11 @@ closureResultType monoType =
 
 {-| Returns the signature of `node`.
 
-A closure or tail-recursive function takes its own parameters, and its
-result is the residual result type. Any other definition or port, and an
-enum, has no parameters; a constructor's parameters are its field types; an
-extern or manager leaf of function type takes all its arrows as parameters,
-and one of any other type has none.
+A definition or port that is a closure, and a `MonoTailFunc`, take their own
+parameters, and the result is the residual result type. Any other definition or
+port, and an enum, has no parameters; a constructor's parameters are its field
+types; an extern or manager leaf of function type takes all its arrows as
+parameters, and one of any other type has none.
 
 -}
 extractNodeSignature : Mono.MonoNode -> FuncSignature
@@ -1399,8 +1394,8 @@ buildSignatures nodes =
     Array.map (Maybe.map extractNodeSignature) nodes
 
 
-{-| Returns the signature of the node of `specId`. Every SpecId that reaches
-code generation has a node (MONO\_011), so a missing one crashes the compile.
+{-| Returns the signature of the node of `specId`. A SpecId without a node crashes
+the compile.
 -}
 signatureOf : Int -> Context -> FuncSignature
 signatureOf specId ctx =

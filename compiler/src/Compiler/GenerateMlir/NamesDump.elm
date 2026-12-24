@@ -3,38 +3,43 @@ module Compiler.GenerateMlir.NamesDump exposing
     , globalName
     )
 
-{-| The names dump (`names.dump`): one tab-separated line per name the front
-end mints for an emitted entity, `kind key owner name [extra]`, sorted, so that
-two builds can be compared name by name (the locality gate of
-plans/incremental-front-end-01-stable-names.md, step N8:
-`design_docs/incremental-builds/experiments/names-locality/`).
+{-| A small edit to a program should leave the names of unrelated emitted code
+alone, and a list of those names from each of two builds shows whether it did.
+This module makes that list, the _names dump_, from the names that the front end
+makes up for specializations, closures, local functions and types. The setting
+`names.dump` asks for it.
 
-The kinds, and what `key` and `owner` are for each:
+The line for a name reads `kind key owner name`, with a further column on some
+lines. The columns are separated by tabs and the lines are sorted. The kinds, and
+what `key` and `owner` are for each:
 
-  - `spec`: a specialization named by `StableNames.specSymbol`; the key is its
-    hash (the symbol's suffix after `_$_`), the owner its global
-    (`<author>/<project>/<Module>.<name>`, or `accessor:<field>`). With the
-    solver engine the extra column is `shape=<S> in=<tokens>`
+  - `spec`: a specialization with a stable symbol, when that symbol has none of the
+    forms below. The key is the part of the symbol after its last `_$_`, and the
+    owner is its global (`globalName`). The further column, `shape=<S> in=<names>`,
+    is there when monomorphization supplied it
     (`Compiler.Monomorphize.Solver.MemberNames.dumpRows`).
-  - `caf`: a CAF global optimization split off a define; the owner is the
-    define's symbol.
-  - `hoist`: a CAF hoisted out of specs; the key is its ordinal among its
-    owner's hoists, the owner the owning spec's symbol.
-  - `legacy`: a spec with no stable symbol (expected never with `names.stable`
-    on); the key is its SpecId.
-  - `lambda`: a closure, `<owner>_lambda_<k>`; the key is `k`, the owner the
-    symbol of the spec whose final body holds it.
-  - `tail` and `lazy`: a local tail-recursive function or a lazy thunk; the key
-    is `<disp>$<k>` (`<arity>$<k>` for a thunk), the owner the enclosing
-    function's symbol.
-  - `typekey`: a type registered for the type table; the key is its unprobed
-    stable key (`StableNames.typeKey`), the owner `-`, and the name the id code
-    generation wrote (its descriptor symbol with `names.typeDescs`).
-  - `srclambda`: not emitted, but the identity monomorphization writes a source
-    lambda by inside member keys (`FreeLocals.lambdaHolders`); the owner is its
-    holder.
+  - `caf`: a CAF that global optimization split off a define. The key is as for
+    `spec`, and the owner is the define's symbol.
+  - `hoist`: a CAF hoisted out of specializations and named by its owner,
+    `<owner>_hoist_<k>`. The key is `k` and the owner the owning specialization's
+    symbol. A hoisted CAF named by its content has a `spec` line instead.
+  - `legacy`: a specialization without a stable symbol. The key is its SpecId and
+    the owner its global.
+  - `lambda`: a closure, `<owner>_lambda_<k>`. The key is `k` and the owner the
+    symbol of the specialization that holds it.
+  - `tail` and `lazy`, with `names.stable` on: a local tail-recursive function,
+    `_tail_<disp>$<k>$<owner>`, and a `VirtualDom.lazy` thunk,
+    `_lazy<n>$<k>$<owner>`. The key is `<disp>$<k>` or `<n>$<k>`, and the owner the
+    enclosing function's symbol.
+  - `typekey`: a type registered for the runtime. The key is its stable key
+    (`StableNames.typeKey`), the owner `-`, and the name what the output calls the
+    type: its descriptor symbol with type descriptors on, and its TypeId otherwise.
+  - `srclambda`: a lambda of the source. The key and the name are the name that
+    monomorphization gives it inside the keys it hashes, which is not an emitted
+    name, and the owner is the global that holds it.
 
-The dump is written only on request and changes nothing that is emitted.
+Whether a stable symbol gets a `spec`, a `caf` or a `hoist` line is read off its
+spelling. A value whose own name ends in `_caf` can therefore get a `caf` line.
 
 @docs graphRows, trailerRows, localRows, typeRows, render
 @docs globalName
@@ -51,7 +56,8 @@ import Mlir.Mlir exposing (MlirAttr(..), MlirOp)
 import Set
 
 
-{-| A global's name as the dump writes it.
+{-| Returns a global's name as the dump writes it: `<author>/<project>/<Module>.<name>`,
+or `accessor:<field>` for a record accessor.
 -}
 globalName : Mono.Global -> String
 globalName global =
@@ -63,14 +69,18 @@ globalName global =
             "accessor:" ++ field
 
 
+{-| Joins the columns of one line with tabs.
+-}
 row : List String -> String
 row =
     String.join "\t"
 
 
-{-| The rows of the specs and closures of the final graph: one per spec with a
-node (`spec`, `caf`, `hoist` or `legacy`) and one per closure
-(`StableNames.lambdaSymbols`, as code generation names them).
+{-| Returns the rows of the specializations and closures of the final graph: one
+per specialization with a node (`spec`, `caf`, `hoist` or `legacy`) and one per
+symbol that `StableNames.lambdaSymbols` gives a closure. That includes the closure
+that is a definition's whole body, which is emitted under the specialization's own
+symbol.
 -}
 graphRows : Mono.MonoGraph -> List String
 graphRows (Mono.MonoGraph { nodes, registry }) =
@@ -150,27 +160,25 @@ graphRows (Mono.MonoGraph { nodes, registry }) =
     specRows ++ lambdaRows
 
 
-{-| The rows code generation alone knows, from the context after the lambdas
-and `lambdaSymbols`, the symbols of the functions generated for them: one per
-local tail-recursive function and lazy thunk (by its emitted `func.func`
-symbol, a `$cap` suffix dropped), and one per registered type.
+{-| Returns the rows that are known only once code is generated: the `localRows` of
+`lambdaSymbols`, the symbols of the functions generated for lambdas, and the
+`typeRows` of `ctx`.
 -}
 trailerRows : Ctx.Context -> List String -> List String
 trailerRows ctx lambdaSymbols =
     localRows lambdaSymbols ++ typeRows ctx
 
 
-{-| The rows of `trailerRows` of the local functions among `lambdaSymbols`. -}
+{-| Returns the `tail` and `lazy` rows made from `lambdaSymbols` by their spelling.
+A `$cap` at the end of a symbol is dropped first.
+-}
 localRows : List String -> List String
 localRows lambdaSymbols =
     lambdaSymbols
         |> List.filterMap (\name -> localRow (dropSuffix "$cap" name))
 
 
-{-| The rows of `trailerRows` of the types registered in `ctx`. With output
-units that are fragments of their own (plans/incremental-front-end-04-mlir-fragment-cache.md
-C2) each unit has its own registry, and the rows of all of them together are
-the program's (`render` drops the repeats).
+{-| Returns the rows of the types registered in `ctx`, one per type.
 -}
 typeRows : Ctx.Context -> List String
 typeRows ctx =
@@ -188,8 +196,9 @@ typeRows ctx =
         ctx.typeRegistry.typeIds
 
 
-{-| The row of a local function's symbol `_tail_<disp>$<k>$<enclosing>` or
-`_lazy<n>$<k>$<enclosing>`; `Nothing` for any other symbol.
+{-| Returns the row of a local function's symbol, `_tail_<disp>$<k>$<enclosing>` or
+`_lazy<n>$<k>$<enclosing>`. Returns `Nothing` for a symbol that begins with neither
+`_tail_` nor `_lazy`.
 -}
 localRow : String -> Maybe String
 localRow name =
@@ -212,9 +221,13 @@ localRow name =
         Nothing
 
 
-{-| The dump's text: `monoRows` (`MemberNames.dumpRows`: `srclambda` rows,
-and `@spec` rows whose extra column is appended to the `spec` row of the same
-symbol) and the other rows, deduplicated and sorted, one per line.
+{-| Returns the dump's text: the rows of `monoRows` and `rows`, sorted, with
+duplicates dropped, one per line.
+
+A row of `monoRows` that begins with `@spec` is not a line of its own. It holds a
+symbol and an extra column, which is appended to the `spec` row of that symbol in
+`rows`, if there is one.
+
 -}
 render : List String -> List String -> String
 render monoRows rows =
@@ -252,7 +265,7 @@ render monoRows rows =
         |> String.concat
 
 
-{-| The symbol's part after its last `_$_`, or `-`.
+{-| Returns the part of a symbol after its last `_$_`, or `-` when it has none.
 -}
 suffix : String -> String
 suffix sym =
@@ -264,7 +277,8 @@ suffix sym =
             "-"
 
 
-{-| Splits at the last occurrence of `sep`.
+{-| Splits `s` at the last occurrence of `sep`, which is in neither part. Returns
+`Nothing` when `sep` does not occur.
 -}
 splitLast : String -> String -> Maybe ( String, String )
 splitLast sep s =
@@ -276,6 +290,8 @@ splitLast sep s =
             Nothing
 
 
+{-| Returns `s` without `sfx` at its end, or `s` itself when it does not end so.
+-}
 dropSuffix : String -> String -> String
 dropSuffix sfx s =
     if String.endsWith sfx s then

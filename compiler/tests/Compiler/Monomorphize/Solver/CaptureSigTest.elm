@@ -1,19 +1,23 @@
 module Compiler.Monomorphize.Solver.CaptureSigTest exposing (suite)
 
-{-| Tests `Engine.parseCaptureSig`, which reads back the capture signature
-`Engine.renderCaptureSig` writes into a lambda member's key, so that the stable
-spec symbols of NAME\_001 (`Compiler.Monomorphize.Solver.MemberNames`) can name
-the signature's members by their keys instead of their ids.
+{-| Tests of `Engine.parseCaptureSig`, which reads back the capture signature that
+`Engine.renderCaptureSig` writes into the key of a lambda member.
+
+A capture signature is text that names the function values a lambda captures by ids, which depend on
+the order the solver works in. `Compiler.Monomorphize.Solver.MemberNames` parses it to replace those
+ids by tokens made from the members' keys, so that a specialization's symbol does not depend on
+them. A signature it could not parse would be hashed with its ids, and `MemberNames.nameSpecs` would
+then crash.
 
 What the tests establish:
 
-  - "round trip": for a signature rendered from captures with a complete set
-    (one member named by its family), a partial set, a ⊤ arrow, a set variable
-    and a capture with no arrow, `parseCaptureSig` then `printCaptureSig`
-    gives the rendered string back.
+  - "round trip": a signature is rendered from four captures: one with a complete set, one of whose
+    members is written by its family; one with a partial set and a ⊤ arrow in its argument; one with
+    a set variable; and one with no arrow. `parseCaptureSig` then `printCaptureSig` gives the
+    rendered string back.
   - "parsed form": a literal signature parses to the expected entries.
-  - "empty and malformed": the empty signature parses to no entries, and
-    strings not of the form give `Nothing`.
+  - "empty and malformed": the empty signature parses to no entries, and six malformed strings give
+    `Nothing`.
 
 -}
 
@@ -24,6 +28,8 @@ import Kv
 import Test exposing (Test, describe, test)
 
 
+{-| The three tests of `Engine.parseCaptureSig`.
+-}
 suite : Test
 suite =
     describe "Compiler.Monomorphize.Solver.Engine.parseCaptureSig"

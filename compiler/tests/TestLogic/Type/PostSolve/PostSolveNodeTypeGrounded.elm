@@ -4,12 +4,10 @@ module TestLogic.Type.PostSolve.PostSolveNodeTypeGrounded exposing
     , formatViolations
     )
 
-{-| Checks that, after PostSolve, an expression's type mentions no type variable
-that nothing in scope accounts for.
-
-Such a variable is quantified by no type scheme enclosing the expression. The
-test suite treats any such variable as a defect in PostSolve, and this module
-finds the nodes where one occurs.
+{-| Finds the expressions whose type, after PostSolve, mentions a type variable
+that no definition or destructuring `let` around the expression binds. Such a
+variable is taken as a sign that the solver or PostSolve has leaked a variable of
+its own into the node types.
 
 A node type is the type recorded for one expression or pattern, held in an
 array indexed by the node's id. `check` takes two such arrays for one module:
@@ -22,7 +20,7 @@ no post-PostSolve type, is not checked.
 The check rests on an environment: the set of type-variable names in scope at a
 node. Each top-level declaration starts from an empty environment, and a
 definition adds its binders for its own body and, in a `let`, for the `let`
-body. A definition's binders are:
+body. The binders of a definition, top-level or in a `let`, are:
 
   - for a `TypedDef`, the variables of its annotation;
   - for a `Def` whose name has an entry in `annotations`, the variables that
@@ -41,11 +39,12 @@ variable. A type-class variable is any name that starts with `number`,
 `comparable`, `appendable` or `compappend`. This is a prefix match, so a
 variable named `numberOfX` is exempt too.
 
-Some kinds of node are not checked themselves, although the nodes inside them
-are: kernel, local, top-level, foreign, operator, debug and constructor
-variables; accessors; list, record and tuple literals; lambdas; and calls whose
-function is a kernel, top-level, foreign, operator or constructor variable. A
-call through any other function, such as a local variable, is checked.
+Patterns are not checked. Some kinds of expression are not checked themselves,
+although the expressions inside them are: kernel, local, top-level, foreign,
+operator, debug and constructor variables; accessors; list, record and tuple
+literals; lambdas; and calls whose function is a kernel, top-level, foreign,
+operator or constructor variable. A call through any other function, such as a
+local variable, is checked.
 
 The variables of a type are its `TVar`s and its records' extension variables.
 A `Filled` alias contributes the variables of its body, and a `Holey` alias

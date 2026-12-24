@@ -1,13 +1,22 @@
 module SeqDictSemanticsTest exposing (main)
 
-{-| Which key object and value SeqDict keeps, and in which order, when keys are equal under `==` but
-distinguishable: `0` and `-0` are equal Floats, told apart by `1 / k` (`Infinity` against
-`-Infinity`). Pins the rules of plans/seq-data-structures-performance.md §3.1: inserting a present
-key keeps its place and stores the new key object; `update` and `updateIfExists` store the argument
-key; `fromList` keeps the first position and the last key and value; `union` takes the first dict's
-key and value at the second dict's position and appends the first dict's other keys; `intersect` and
-`diff` keep the first dict's keys, values and order; `merge` after removals; `filter`, `filterMap`
-and `partition` on dicts with holes; `SeqSet.map` collapsing images; `NaN` keys are never found.
+{-| Two keys can be equal by `==` and still be told apart, and then it matters which of them a
+SeqDict keeps. The checks of that use the Floats 0 and -0, which are equal but give `Infinity` and
+`-Infinity` as `1 / k`, and log that inverse in place of the key.
+
+  - `insertPresent`, `update`, `updateIfExists`: a present key keeps its place, and the key given in
+    the call replaces the stored one.
+  - `fromListDuplicates`: the place of the first occurrence, the key and value of the last.
+  - `union`: the first dictionary's key and value at the second's position, then the first's other
+    entries.
+  - `intersect`, `diff`: the first dictionary's keys and values; `intersect` is tried both ways
+    round.
+  - `mergeAfterRemovals`: `merge` of two dictionaries that had entries removed.
+  - `filterHoles`, `filterMapHoles`, `partitionHoles`: `filter`, `filterMap` and `partition` on a
+    SeqDict with gaps left by removals.
+  - `seqSetMap`: when `SeqSet.map` gives equal results, the last is kept, in the place of the first.
+  - `nan`: a `NaN` key is never found, since it does not equal itself, so inserting it twice gives
+    two entries, and removing it removes neither.
 
 -}
 
@@ -32,11 +41,15 @@ import System
 import Task
 
 
+{-| The Float -0, which equals 0 and whose inverse is `-Infinity`.
+-}
 negZero : Float
 negZero =
     -0.0
 
 
+{-| Returns the pairs with each key `k` replaced by `1 / k`, which shows the sign of a zero.
+-}
 inverse : List ( Float, v ) -> List ( Float, v )
 inverse =
     List.map (\( k, v ) -> ( 1 / k, v ))
@@ -47,6 +60,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Logs one line for each group of checks.
+-}
 report : () -> ()
 report () =
     let

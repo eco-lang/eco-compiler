@@ -5,16 +5,25 @@ module Compiler.IR.Kernel.Abi exposing
     , hasAnyFreeVar
     )
 
-{-| What decides which kernel references keep a boxed ABI, independent of how
-the ABI type is built. A kernel whose canonical type has no type variable has
-one signature; a kernel with a type variable, or any kernel of a module in
-`alwaysPolymorphicModules`, has one boxed root implementation. The kernels in
-`suffixSelectingKernels` are the exception: a caller may keep the concrete
-call-site type, so that a C++ variant can be picked.
+{-| A kernel function is not written in Elm, so it cannot be specialized to the
+types of each use as an Elm function is. This module holds the facts that decide
+which type variables of a kernel stay boxed at a use. They are apart from the
+code that builds types from them, `Compiler.Monomorphize.KernelAbi`, so that
+passes before monomorphization can read them too.
 
-`Compiler.Monomorphize.KernelAbi` builds the ABI types from these facts; the
-passes before monomorphization use them to decide which kernel references can
-be forwarded.
+The _ABI_ of a kernel reference is here the type that monomorphization gives it.
+The facts give three cases:
+
+  - A kernel with a type variable in its canonical type (`hasAnyFreeVar`), and
+    any kernel of a module in `alwaysPolymorphicModules`, has each type variable
+    boxed.
+  - A kernel in `suffixSelectingKernels` may have the concrete types of the use
+    instead, so that a variant of it made for Int, Float or Char can be chosen.
+  - Any other kernel has its own type.
+
+Two more facts are about how many arguments a kernel takes. `debugArity` gives
+that number for the `Debug` kernels, and `coercionKernels` lists the kernels
+that need no call when they are given only their first argument.
 
 
 # Kernel Tables
@@ -51,27 +60,21 @@ import Maybe.Extra as Maybe
 -- ============================================================================
 
 
-{-| The kernels, as `( home, name )` pairs, for which a call site may keep its
-concrete call-site type instead of the boxed ABI that
-`canTypeToMonoType_preserveVars` builds. The exact condition is the callers'. A kernel outside
-this set never reaches its `_Int`, `_Float` or `_Char` variant, because by the
-time the symbol is chosen the element type is already `CEcoValue`.
+{-| The kernels, as `( home, name )` pairs, whose references may keep the
+concrete types of their use where the type variables would otherwise be boxed.
+The monomorphization engines set the exact condition.
 
-Two kinds of kernel are listed. Element-aware container kernels (`List.cons`,
-`List.map2` to `map5`, `Json.wrap`, the `JsArray` element kernels, `MVar.put`)
-use the concrete element type. `List.mapN` is listed so that a reference that
-is not a saturated call (the alias body `map2 = Elm.Kernel.List.map2`, which a
-`List.map2` passed as a value reaches) keeps its result element too: the
-kernel builds the list in that element's kind, which no callback closure can
-supply when its own result is boxed, as a polymorphic-result kernel's is. Primitive-specialized kernels (the `Utils` comparisons, `Basics.add`,
-`sub`, `mul` and `pow`, `String.fromNumber`) have per-type C++ variants.
-`Scheduler.succeed` and `fail` have variants that build a Task holding an Int,
-Float or Char payload raw, and `Json.succeed` and `decodeNull` variants that
-build a decoder holding its value raw (plans/eco-span-02-canonical-kinds.md, G3).
+Each has variants for two or three of Int, Float and Char, whose symbols end in
+`_Int`, `_Float` or `_Char`. `Compiler.GenerateMlir.KernelAbi` chooses the
+symbol, and uses the one without a suffix where no variant matches, as for
+`Utils.compare` at `String`. Kernels that are not listed can have variants
+too: for some, such as `Crash.crash`, that module chooses one from the types of
+the call.
 
-The symbol choice is `Compiler.GenerateMlir.KernelAbi`'s; where no variant
-matches the types (e.g. `Utils.compare` at `String`) the boxed root symbol is
-used.
+`List.map2` to `map5` have variants by the element type of the list they build.
+A saturated call takes that type from its own result. They are listed so that a
+reference that is not a saturated call, such as the body of
+`map2 = Elm.Kernel.List.map2`, can keep it too.
 
 -}
 suffixSelectingKernels : EverySet (List String) ( String, String )
@@ -106,15 +109,14 @@ suffixSelectingKernels =
         ]
 
 
-{-| The suffix-selecting kernels whose variants share the boxed root's ABI:
-the concrete type may only refine what lies inside an argument or result,
-never make a top-level argument or the result an `Int`, `Float` or `Char`.
-`List.map2` to `map5` are the members; their variants differ only in the
-element kind of the list they build. A caller keeps the concrete type of such
-a kernel only where its top-level ABI is the boxed one
-(`Compiler.Monomorphize.KernelAbi.sameTopLevelAbi`). A raw kernel reference
-in a kernel module has no signature, so its type comes from the use alone and
-can make an argument an `Int`, which would give the kernel a second ABI.
+{-| The suffix-selecting kernels whose variants take and return boxed values, as
+the kernel without a suffix does. Their variants differ in the element type of
+the list they build, not in how arguments are passed.
+
+Where the type variables of a reference to one would otherwise be boxed, it
+keeps the concrete types of its use only if
+`Compiler.Monomorphize.KernelAbi.sameTopLevelAbi` holds between the two types.
+
 -}
 boxedAbiKernels : EverySet (List String) ( String, String )
 boxedAbiKernels =
@@ -126,26 +128,22 @@ boxedAbiKernels =
         ]
 
 
-{-| The _coercion kernels_, as `( home, name )` pairs (MONO\_037's exception,
-plans/eco-0.3.0-elm-exp-issue-fixes.md F5): a kernel of declared arity 2 whose
-first argument already is the Elm closure it stands for, so that the kernel
-applied to that one argument is that closure, and applied to two it is the
-closure applied to the second. `HtmlAsJson.taggerFunction tagger` is the tagger
-of an `Html.map` (a `Tagger`, which is the Elm function itself on every backend:
-JS returns `tagger.a`, the function).
+{-| The _coercion kernels_, as `( home, name )` pairs: kernels of two arguments
+whose first argument is a function under another type, and which apply it to the
+second. Given the first argument alone, such a kernel stands for that function.
+`HtmlAsJson.taggerFunction : Tagger -> (a -> msg)` is one, since natively and on
+the JVM a `Tagger` is the Elm function itself.
 
-Such a kernel applied to exactly one argument is not eta-expanded by
-`Compiler.PreMono.TypedKernelValues`, and code generation lowers the call to the
-argument's value (`Compiler.GenerateMlir.Expr.generateCoercionKernelCall`): in
-SSA the value is unchanged (a closure is always `!eco.value`), only its Elm type
-changes, from `Tagger` to `a -> msg`. Whoever applies the closure then applies
-the real one, whose parameter kinds are its own: the Json kernel's callback
-application passes the message in its own kind, so a message type that the
-kernel's signature makes up (`a`) is never consulted there. A saturated call,
-or the kernel used as a value, is an ordinary kernel call.
+A call with exactly one argument is therefore compiled to the argument, and only
+its Elm type changes. `Compiler.PreMono.TypedKernelValues` leaves such a call as
+it is, where it can make a lambda of another kernel's: the lambda would take
+its parameter at the type `a` has in the call, which the signature leaves
+unconnected to the function's own. With two arguments, it is an ordinary kernel
+call.
 
-A kernel belongs here only if its first argument is the closure on every backend
-(native, JVM and JS) and the call with one argument has no effect.
+A kernel belongs here only if its first argument is the function itself in both
+the C++ and the Java kernel. The JavaScript back end does not read this table.
+
 -}
 coercionKernels : EverySet (List String) ( String, String )
 coercionKernels =
@@ -162,8 +160,9 @@ isCoercionKernel home name =
     EverySet.member comparePair ( home, name ) coercionKernels
 
 
-{-| The modules whose kernels always get `PreserveVars`, even when the kernel's
-type has no type variable. The one member is `Debug`.
+{-| The modules whose kernels get the mode
+`Compiler.Monomorphize.KernelAbi.PreserveVars` even when the type at hand has no
+type variable.
 -}
 alwaysPolymorphicModules : EverySet (List String) String
 alwaysPolymorphicModules =

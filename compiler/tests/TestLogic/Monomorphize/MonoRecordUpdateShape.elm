@@ -24,8 +24,9 @@ case decision trees. Each `MonoRecordUpdate` whose input record has an
 
 Among what is not checked: field types are not compared, only field names; an
 update whose input record's type is not an `MRecord`, such as a type variable,
-is skipped; and the graph is the substitution engine's output before global
-optimization, so neither the solver engine nor the optimized graph is examined.
+is skipped; and the graph is the solver engine's output before global
+optimization, so neither the substitution engine nor the optimized graph is
+examined.
 
 @docs expectMonoRecordUpdateShape, Violation
 

@@ -1,12 +1,20 @@
 module JsonRawPayloadTest exposing (main)
 
-{-| Json decoders over Int, Float and Char values, read by compiled code (plans/eco-span-02, G3:
-the decoder interpreter carries each value with its slot kind instead of boxing it). Covers `int`
-and `float` under `list`, `array`, `field`, `index`, `at`, `oneOf`, `map`, `map2` to `map8` with
-mixed argument types, `andThen`, `keyValuePairs`, `dict`, `maybe`, `nullable`; `succeed` and `null`
-saturated and as function values; and `decodeValue` over encoder-built values.
+{-| Json decoders that give Int, Float and Char values, with the results read by compiled code.
 
-Recorded from Elm on node.
+eco's native decoder carries each value in its own kind, raw for these three types, and does not box
+it on the way. A combinator that lost the kind would give a wrong number or read one as a pointer.
+The rows decode such values:
+
+  - through `list`, `array`, `field`, `index`, `at`, `oneOf`, `map`, `andThen`, `keyValuePairs`,
+    `dict`, `maybe` and `nullable`, and through `map2`, `map3` and `map8` with arguments of mixed
+    types;
+  - from `succeed` and `null`, called with their value and passed to `List.map` as functions;
+  - with `decodeValue`, from Values that `Json.Encode` built.
+
+Among what is not tested: `map4` to `map7`.
+
+The expected values are recorded from Elm on node.
 
 -}
 
@@ -51,6 +59,8 @@ import Json.Decode as D
 import Json.Encode as E
 
 
+{-| Returns `ok` and the value as `f` writes it, or `err` for any decoding error.
+-}
 show : Result D.Error a -> (a -> String) -> String
 show r f =
     case r of
@@ -61,16 +71,22 @@ show r f =
             "err"
 
 
+{-| Returns the numbers separated by commas.
+-}
 ints : List Int -> String
 ints =
     List.map String.fromInt >> String.join ","
 
 
+{-| Returns the numbers separated by commas.
+-}
 floats : List Float -> String
 floats =
     List.map String.fromFloat >> String.join ","
 
 
+{-| What the `map8` row decodes: eight fields, raw and boxed ones mixed.
+-}
 type alias Rec =
     { a : Int, b : Float, c : String, d : Int, e : Float, f : Char, g : Bool, h : Int }
 

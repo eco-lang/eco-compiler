@@ -8,9 +8,9 @@ variable, and renaming a `case` branch that holds one when
 
 The program is the source text of a module named `Test`, parsed as an
 application module. `pick n` is a `case` on `n` whose two branches are lambdas
-over an `Int`; the first branch's body is a `let` that defines a constant and
-returns a shader paired with it, so that the search for the constant's solver
-variable passes the shader first, and the second returns another shader paired
+over a number; the first branch's body is a `let` that defines a local `k` and
+returns a shader paired with it, so that the search for the solver variable of
+`k` passes the shader first, and the second returns another shader paired
 with its parameter. `testValue` takes the second element of `pick 0 1`.
 Default imports of modules that `Compiler.Elm.Interface.Basic.testIfaces`
 lacks are dropped. The test passes when

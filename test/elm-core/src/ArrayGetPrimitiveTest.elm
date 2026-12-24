@@ -1,18 +1,17 @@
 module ArrayGetPrimitiveTest exposing (main)
 
-{-| `Array.get` and `Array.length` on arrays of `Int`, `Float`, `Char`, `String`
-and functions, built by `fromList`, `initialize`, `repeat`, `push`, `set`,
-`append` and `slice`, at an index in the tail (below 32), at index 35 (in a
-tree leaf, past the first 32 elements) and out of range.
+{-| `Array.get` reads its element with an inline load of the raw slot when the element is an `Int`,
+`Float` or `Char`. That is sound only because each function that builds an array stores such
+elements raw. This program reads arrays of those types, and of `String` and functions, built by
+`fromList`, `initialize`, `repeat`, `push`, `set`, `append` and `slice`. `intLength` checks
+`Array.length`.
 
-## eco
+An `Array` holds its elements in a tree of leaves of 32 and a tail with the last ones. Most of the
+arrays have about 40 elements, so an index below 32 is read from the tree and one like 35 from the
+tail. `ints` has 100, and index 35 is in its second leaf. Several lines also read out of range.
 
-`Array.get` calls the `Elm.JsArray.unsafeGet` alias, which compiles to an inline
-`eco.span.load` (plans/constructor-representation-followups.md F5b; `eco.array.get`
-before plans/eco-span-03 follow-up 2): a plain
-load of the raw slot for a primitive element, sound because a primitive
-`JsArray` is always of its primitive kind (HEAP_046). An `Array (Int -> Int)`
-keeps its ordinary path (its result is a function).
+Reading a function from an array is meant to take the ordinary path instead of the inline load,
+because the result of the call is itself a function.
 
 -}
 
@@ -32,6 +31,8 @@ import Array exposing (Array)
 import Html exposing (text)
 
 
+{-| Returns `Array.get` of `arr` at each of the `indices`.
+-}
 gets : List Int -> Array a -> List (Maybe a)
 gets indices arr =
     List.map (\i -> Array.get i arr) indices

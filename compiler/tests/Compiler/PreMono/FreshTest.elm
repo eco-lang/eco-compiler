@@ -17,7 +17,8 @@ source. The allocator the `freshenCopy` and `mintNewNode` tests start from,
 `state0` (the `number` test through `numberVarState`), has its lambda and arrow
 supplies moved on to 10, past the fixtures' hand-picked lambda ids 0 and 1 and
 arrow ids 0 to 2, so a correctly minted id cannot coincide with an original
-one. Its type variable supply stands at 1, because one variable was assigned
+one. (The substitution test's own arrow id, 99, is far beyond what its copy could
+mint.) Its type variable supply stands at 1, because one variable was assigned
 the first `MVarId`, which is the id the fixtures' type variables use. The ids
 are read back by walkers written in this module, which descend only into
 functions, calls and lists. The arrow id and type variable walkers read only
@@ -48,11 +49,11 @@ What the tests establish:
     with lambda id 0 and arrow id 0. Only the `Err` is checked, so the test
     does not show which of the two repeats is caught.
 
-Among what is not tested: `freshenType`; copying a `TrackedFunction`, a record,
-an alias, a tuple or a record extension variable; the types of parameters and
-`let` definitions, which the walkers do not read; `mintNewNode` on a
-`SolverRoot` arrow; a repeated arrow id on its own; and any graph node other
-than a single `Define`.
+Among what is not tested: `freshenType` and `freshenArrows`; copying a
+`TrackedFunction`, a record, an alias, a tuple or a record extension variable;
+the types of parameters and `let` definitions, which the walkers do not read;
+`mintNewNode` on a `SolverRoot` arrow; a repeated arrow id on its own; and any
+graph node other than a single `Define`.
 
 -}
 

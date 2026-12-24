@@ -1,18 +1,27 @@
 module Data.Int64Test exposing (suite)
 
-{-| Tests for `Data.Int64`. They hold on both hosts the compiler runs on, the
-JavaScript one (where an `Int` is a double) and the native one (64-bit), so
-none uses a value needing more than 53 significant bits as an `Int`.
+{-| Tests for `Data.Int64`, which reads integer literals. If it were wrong on one
+host, the compiler would read a large literal as a different number there, and
+compile a different program, without an error.
 
-`fromLiteral` reads decimal and `0x` literal text modulo 2^64 as two's
-complement: sign-extended masks, all ones (-1), -2^63, and a wrap past 2^64
-(to 0) are exact, and so is 2^53. `toWords` splits a value into unsigned 32-bit
-words, and `fromWords` inverts it.
+The expected values hold on each host the compiler runs on: JavaScript, where an
+`Int` is a double, and native and the JVM, where it is 64 bits. So no test uses a
+value needing more than 53 significant bits as an `Int`.
 
-`fromLiteralNearest` gives the double nearest to a value `fromLiteral` cannot
-hold, and the value itself where it can. `literalToFloat` gives a literal's exact value, with no wrap, correctly
-rounded (ties to even), in decimal and hexadecimal, up to Infinity beyond the
-Float range (plans/eco-0.3.0-elm-exp-issue-fixes.md F3).
+  - `fromLiteral` reads decimal and `0x` literal text modulo 2^64 as two's
+    complement. Sign-extended masks, all ones (-1), -2^63, a wrap at 2^64 (to 0),
+    and 2^53 come out exact, as do three smaller literals, one of them with
+    hexadecimal digits in both cases.
+  - `toWords` splits -1, -2^63 and 5000000000 into unsigned 32-bit words, and
+    `fromWords` gives -2^30 back from its words.
+  - `fromLiteralNearest` gives the value itself for two literals that
+    `fromLiteral` can hold.
+  - `literalToFloat` gives a literal's exact value, with no wrap, rounded to the
+    nearest Float with ties to even, in decimal and hexadecimal: around 2^53, 2^63
+    and 2^64, at the largest Float, and as Infinity for 10^400.
+
+Among what is not tested: a literal that a JavaScript host cannot hold, for which
+`fromLiteral` gives `Nothing` and `fromLiteralNearest` the nearest double.
 
 -}
 
@@ -21,12 +30,16 @@ import Expect
 import Test exposing (Test)
 
 
+{-| Checks that `fromLiteral` of `text` is `expected`.
+-}
 lit : String -> Maybe Int -> Test
 lit text expected =
     Test.test ("fromLiteral " ++ text) <|
         \_ -> Int64.fromLiteral text |> Expect.equal expected
 
 
+{-| The tests of the functions the module docstring lists.
+-}
 suite : Test
 suite =
     Test.describe "Data.Int64"
@@ -73,8 +86,8 @@ suite =
         ]
 
 
-{-| `fromLiteralNearest` of `text` is `expected`: exact where `fromLiteral` is,
-else the double nearest to the 64-bit value.
+{-| Checks that `fromLiteralNearest` of `text` is `expected`. The literals used are
+ones that `fromLiteral` can hold on every host.
 -}
 nearest : String -> Int -> Test
 nearest text expected =
@@ -82,9 +95,10 @@ nearest text expected =
         \_ -> Int64.fromLiteralNearest text |> Expect.equal expected
 
 
-{-| `literalToFloat` of `text` is `expected`, exactly: the literal's value with no
-wrap, rounded once to the nearest Float, ties to even (2^53 + 1 and 2^63 + 1024
-are ties and round down to the even neighbour; 2^63 + 1025 rounds up).
+{-| Checks that `literalToFloat` of `text` is `expected`, exactly: the literal's
+value with no wrap, rounded once to the nearest Float, ties to even. 2^53 + 1 and
+2^63 + 1024 are ties and round down to the even neighbour, the tie 2^53 + 3 rounds
+up to it, and 2^63 + 1025, just above a tie, rounds up.
 -}
 asFloat : String -> Float -> Test
 asFloat text expected =

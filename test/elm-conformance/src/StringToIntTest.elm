@@ -1,9 +1,12 @@
 module StringToIntTest exposing (main)
 
-{-| `String.toInt`, inline for flat Strings of 1 to 18 units since plans/eco-span-06-eta-expand.md E5:
-signs (`+5`, `-5`, `+`, `-`, `+-5`, `--5`), leading zeros, spaces, other characters, `""`, non-ASCII
-digits, a UTF-16 String, and 15-digit values (near 2^53 JavaScript's own result is inexact; longer values
-are in `test/eco-mlir`'s `KernelSequenceTest`). Recorded from Elm on node.
+{-| eco compiles `String.toInt` to inline code for a flat String of 1 to 18 units, which has to
+accept and refuse the same texts as elm/core. This program checks signs (`+5`, `-5`, `+`, `-`,
+`+-5`, `--5`), leading zeros, spaces, other characters, `""`, a digit that is not ASCII, a String
+with an `é`, a hexadecimal literal, and values of up to 15 digits.
+
+Longer values are left out because JavaScript's own result is inexact near 2^53. They are in
+`test/eco-mlir`'s `KernelSequenceTest`. The expected output is what Elm gives on node.
 
 -}
 

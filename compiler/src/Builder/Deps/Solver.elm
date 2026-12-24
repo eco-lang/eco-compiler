@@ -7,40 +7,47 @@ module Builder.Deps.Solver exposing
     , envEncoder, envDecoder
     )
 
-{-| A project names the packages it needs with version constraints, and each of
-those packages names its own; this module picks one version of every package
-involved so that all of those constraints hold at once.
+{-| A package says in its `elm.json` which versions of other packages it works
+with. Given constraints on some packages, this module looks for one version of
+every package involved such that those constraints, and the ones the chosen
+versions bring with them, hold at once. It does not try every combination, so it
+can report that there is no solution when one exists.
 
-A _constraint_ is a range of versions (`Compiler.Elm.Constraint`). Every package
-version carries two kinds of them in its `elm.json`: the range of Elm versions it
-works with, and a range for each package it depends on. The solver learns a
-version's constraints only by reading that `elm.json`, so solving and fetching
-are interleaved: a version's `elm.json` is read, usually from the package cache
-or the package website, when the search considers that version.
+A _constraint_ is a range of versions (`Compiler.Elm.Constraint`). From the
+`elm.json` of a package version the solver takes the range of Elm versions it
+works with and a range for each package it depends on, but not the ranges of its
+test dependencies. A version's constraints are known only once that `elm.json`
+has been read, so solving and fetching are interleaved: a version's `elm.json`
+is read, usually from the package cache or the package website, when the search
+considers that version.
 
-The search is a backtracking depth-first search. It keeps a set of _pending_
-packages, each with the constraint it must satisfy, and a set of _solved_ ones,
-each with its chosen version. It takes the pending package whose name sorts
-first and tries the registry's versions of it that satisfy its constraint, in
-the order the registry lists them. A candidate is rejected unless its Elm
-range admits a supported Elm (`Compiler.Elm.Constraint.goodElm`). Otherwise its
-dependency constraints are merged into the pending set. A merge fails, and the
-search _backtracks_ to the next candidate, when a dependency is already solved at
-a version outside the new range, or when two ranges for the same pending package
-have no overlap. When no candidate is left the failure passes up to the previous
-choice. The search ends when nothing is pending.
+The search keeps a set of _pending_ packages, each with the constraint it must
+satisfy, and a set of _solved_ ones, each with its chosen version. It takes the
+pending package whose name sorts first and tries the registry's versions of it
+that satisfy its constraint, in the order the registry lists them. A candidate
+is rejected unless its Elm range admits a supported Elm
+(`Compiler.Elm.Constraint.goodElm`). Otherwise its dependency constraints are
+merged into the pending set. A merge fails when a dependency is already solved
+at a version outside the new range, or when `Compiler.Elm.Constraint.intersect`
+gives `Nothing` for two ranges on the same pending package. The search succeeds
+when nothing is pending.
+
+A step that meets a dead end, such as a failed merge, _backtracks_, and the next
+candidate for the same package, if any, is tried. The first candidate whose own
+constraints merge is final: when a later package runs out of candidates, the
+versions already chosen are not revised, and the whole search backtracks. Only
+`addToApp` then searches again, under other constraints.
 
 Two things change what the search may use. A _local package_ is one linked into
 the package cache from a directory on disk (`Builder.Stuff.localPackageSource`);
-the solver offers it only at version 1.0.0 and reads its `elm.json` from that
+the solver offers it only at version 1.0.0 and looks for its `elm.json` in that
 directory. And whether the solver is _online_ (`Connection`) decides what it may
 use: offline, a version is eligible only if its `elm.json` and its `src`
 directory are already on disk where the solver looks for them (the package
 cache, or a local package's own directory).
 
-Most of this file is that search, written in a small state monad, `Solver`,
-whose state carries the constraints read so far. Every entry point solves while
-holding the package cache's registry lock (`Builder.Stuff.withRegistryLock`).
+The search is written in a small state monad, `Solver`, whose state carries the
+constraints read so far.
 
 
 # Solver Types
@@ -98,12 +105,17 @@ import Utils.Main as Utils
 
 
 {-| A step of the dependency search, which runs as a task and ends in one of
-three ways: it succeeds with a value, it backtracks so that the next alternative
-is tried, or it fails with an `Exit.Solver` error that ends the whole search.
+three ways: it succeeds with a value, it backtracks, or it fails with an
+`Exit.Solver` error that ends the whole search.
+
+A step that backtracks has met a dead end. If it is one of several alternatives
+and not the last, the next one is tried; otherwise the step it is part of
+backtracks too. A step that has succeeded is not run again when a later one
+backtracks.
 
 A failure is not a backtrack. A package `elm.json` that cannot be downloaded or
 decoded fails the search, while an unmet constraint, or a version that is
-unavailable offline or not in the registry, backtracks.
+unavailable offline, backtracks.
 
 -}
 type Solver a
@@ -112,8 +124,8 @@ type Solver a
 
 {-| The outcome of running one `Solver` step, with the state it leaves.
 
-`ISOk` is success with a value. `ISBack` means no choice made by this step
-works and the caller's next alternative should be tried. `ISErr` ends the
+`ISOk` is success with a value. `ISBack` means that the step met a dead end, so
+that an alternative to it, if there is one, should be tried. `ISErr` ends the
 search.
 
 -}
@@ -124,7 +136,7 @@ type InnerSolver a
 
 
 {-| What the search carries from step to step: where to read packages from and
-the constraints of every package version read so far.
+the constraints learned so far.
 
 `cDict` maps a package name and version, in their comparable forms, to that
 version's constraints.
@@ -138,8 +150,8 @@ type alias StateData =
     }
 
 
-{-| The state a `Solver` runs in. Each entry point starts one with no package
-versions read yet.
+{-| The state a `Solver` runs in. Each solve starts with one in which no package
+version has been read yet.
 -}
 type State
     = State StateData
@@ -174,14 +186,15 @@ type Connection
 
 `SolverOk` carries the solution.
 
-`NoSolution` and `NoOfflineSolution` both mean the search ran out of
-alternatives. Which one is returned depends only on the connection the solve
-ran with, `Online` or `Offline`, not on why the search failed.
+`NoSolution` and `NoOfflineSolution` both mean that the search met a dead end.
+A solution may still exist, since the search does not revise a version it has
+accepted. Which of the two is returned depends only on the connection the
+solve ran with, `Online` or `Offline`, not on why the search failed.
 
 `SolverErr` means the search stopped on an error: a package `elm.json` that
-could not be downloaded, or that did not decode as a package outline. An
-`elm.json` read from disk that does not decode is deleted before this is
-returned.
+could not be downloaded, or that did not decode as a package outline. A copy in
+the package cache that does not decode is deleted before this is returned; the
+`elm.json` of a local package is kept.
 
 -}
 type SolverResult a
@@ -249,22 +262,26 @@ noSolution connection =
 version before the change, every dependency version after it, and the
 application outline rewritten to the new versions.
 
-In the rewritten outline, the direct dependencies keep the packages the old
-outline listed as direct, with the change applied. The indirect dependencies
-are what the direct ones need and are not themselves direct. The test
-dependencies, direct and indirect, are the rest of the solution.
+In the rewritten outline, the direct dependencies and the direct test
+dependencies are the packages the old outline listed as such, with the change
+applied. The indirect dependencies are what the direct ones need and are not
+themselves direct; a direct test dependency that a direct one needs is listed
+there too. The indirect test dependencies are the rest of the solution.
 
 -}
 type AppSolution
     = AppSolution (Dict Pkg.Name V.Version) (Dict Pkg.Name V.Version) Outline.AppOutline
 
 
-{-| Returns `visited` extended with every package reachable from `unvisited`
-through the dependency constraints in `constraints`, each at its version in
-`solution`.
+{-| Returns `visited` extended with the packages in `unvisited`, each at the
+version it is paired with, and with those reached from them through the
+dependency constraints in `constraints`, each at its version in `solution`.
 
-A dependency that is not in `solution` is not followed. The packages in
-`unvisited` are added even if `solution` does not contain them.
+A dependency that is not in `solution` is not followed, and nor are the
+dependencies of a package already in `visited`.
+
+The program crashes if `constraints` has no entry for a package version it
+adds.
 
 -}
 getTransitive :
@@ -305,11 +322,12 @@ getTransitive constraints solution unvisited visited =
 {-| Solves the application's dependencies with `pkg` added at any version,
 and returns the old and new versions with the rewritten outline.
 
-The other packages are held as tightly as a solution allows. Each of these is
-tried in turn, and the first that solves is used: every current dependency,
-direct and indirect, at its exact version; the direct ones at their exact
-versions; the direct ones up to their next minor version; up to their next
-major version; and the direct ones at any version.
+The other packages are held tightly at first. Up to five searches are made, with
+these constraints in turn, and the first that finds a solution is used: every
+current dependency, direct and indirect, at its exact version; the direct ones
+at their exact versions; the direct ones up to their next minor version; up to
+their next major version; and the direct ones at any version from 1.0.0. The
+direct ones include the direct test dependencies.
 
 When `forTest` is true, `pkg` becomes a direct test dependency; otherwise it
 becomes a direct dependency and is removed from the direct test dependencies.
@@ -396,7 +414,7 @@ ones, and returns the old and new versions with the rewritten outline.
 Every other direct dependency, test ones included, is held at its exact
 version. Indirect dependencies are not constrained, so they are re-solved, and
 one that nothing needs any more drops out. If something else still needs `pkg`,
-it stays, as an indirect dependency.
+it stays, as an indirect dependency or an indirect test dependency.
 
 -}
 removeFromApp : Stuff.PackageCache -> Connection -> Registry.Registry -> Pkg.Name -> Outline.AppOutline -> Task Never (SolverResult AppSolution)
@@ -456,6 +474,8 @@ removeFromApp cache connection registry pkg (Outline.AppOutline appData) =
 {-| Produces the search for a version of every package in `constraints`, and of
 every package they depend on, that satisfies all of the constraints. Each
 solved package comes with the dependency constraints of its chosen version.
+As `exploreGoals` describes, the search can backtrack although a solution
+exists.
 -}
 try : Dict Pkg.Name C.Constraint -> Solver (Dict Pkg.Name Details)
 try constraints =
@@ -484,6 +504,11 @@ type Goals
 {-| Produces the search that solves every pending package in `Goals`, taking them
 in name order and trying each one's eligible versions in registry order, and returns
 the solved set.
+
+The first version that `addVersion` accepts is final. If a package solved later
+has no version left to try, the whole search backtracks, without trying another
+version of the packages before it.
+
 -}
 exploreGoals : Goals -> Solver (Dict Pkg.Name Details)
 exploreGoals (Goals pending solved) =
@@ -506,10 +531,12 @@ exploreGoals (Goals pending solved) =
                 |> andThen (\goals2 -> exploreGoals goals2)
 
 
-{-| Produces the step that solves `name` at `version`: it backtracks if that
-version's Elm range admits no supported Elm or a dependency constraint cannot be
-merged in, and otherwise returns the goals with the dependency constraints added
-to the pending set.
+{-| Produces the step that solves `name` at `version` and returns the goals with
+that version's dependency constraints merged in by `addConstraint`.
+
+It backtracks if the version's Elm range admits no supported Elm, if a
+dependency constraint cannot be merged in, or if `getConstraints` does.
+
 -}
 addVersion : Goals -> Pkg.Name -> V.Version -> Solver Goals
 addVersion (Goals pending solved) name version =
@@ -531,9 +558,11 @@ addVersion (Goals pending solved) name version =
 {-| Produces the step that adds the constraint `newConstraint` on `name` to the
 pending constraints `unsolved`.
 
-It backtracks if `name` is already solved at a version outside the constraint,
-or if the constraint and the pending one for `name` do not overlap. A pending
-constraint is replaced by the intersection of the two.
+If `name` is already solved, nothing is added, and the step backtracks when the
+solved version is outside the constraint. If `name` is pending, its constraint
+is replaced by the intersection of the two, which may be one that no version
+satisfies, and the step backtracks when `Compiler.Elm.Constraint.intersect`
+gives `Nothing`.
 
 -}
 addConstraint : Dict Pkg.Name Details -> Dict Pkg.Name C.Constraint -> ( Pkg.Name, C.Constraint ) -> Solver (Dict Pkg.Name C.Constraint)
@@ -610,8 +639,9 @@ getRelevantVersions name constraint =
 `elm.json` the first time and remembering it in the state.
 
 The `elm.json` is read from the local package's directory for a local package,
-and from the package cache otherwise. When it is not there, it is downloaded and
-written to that same place; offline, a missing one backtracks instead.
+and from the package cache otherwise. When it is not there, it is downloaded
+and, if it decodes, written to that same place. Offline, the step backtracks
+instead when it is not there or there is no `src` directory beside it.
 
 -}
 getConstraints : Pkg.Name -> V.Version -> Solver Constraints
@@ -729,8 +759,8 @@ parseAndValidateCachedConstraints ctx bytes =
                     |> Task.map (\_ -> ISErr (Exit.SolverBadCacheData ctx.pkg ctx.vsn))
 
 
-{-| The decoding error of a local package's `elm.json` text, or `Nothing` when it
-decodes as an outline but not as a package one.
+{-| Returns the decoding error of a local package's `elm.json` text, or `Nothing`
+when it decodes as an outline, as an application's does.
 -}
 localOutlineError : String -> Maybe (D.Error Exit.OutlineProblem)
 localOutlineError bytes =
@@ -884,8 +914,8 @@ type Env
 {-| Builds the solver environment: an HTTP manager, the package cache with the
 local packages `locals` linked in, and the registry.
 
-With no registry in the cache, the registry is downloaded, and a failure is the
-error returned. With one, it is refreshed as `policy` and
+With no usable registry in the cache, the registry is downloaded, and a failure
+is the error returned. With one, it is refreshed as `policy` and
 `Builder.Deps.Registry.update` decide; if the refresh fails, the cached registry
 is used and the environment is `Offline`. Otherwise the environment is
 `Online`.
@@ -907,8 +937,8 @@ forkHttpManagerAndInitCache policy locals mvar =
         |> Task.andThen (\cache -> initEnvWithCache policy cache mvar)
 
 
-{-| Builds the environment over `cache`, reading its registry while holding
-the registry lock.
+{-| Builds the environment over `cache`, starting from the registry cached
+there, if any.
 -}
 initEnvWithCache : Registry.RegistryPolicy -> Stuff.PackageCache -> IO.MVar Http.Manager -> Task Never (Result Exit.RegistryProblem Env)
 initEnvWithCache policy cache mvar =
@@ -1044,8 +1074,10 @@ andThen callback (Solver solverA) =
 
 
 {-| Produces a step that tries `solver`, then each of `solvers` in turn while the
-one before backtracks. Each alternative starts from the state the previous one
-backtracked with. An error stops the search.
+one before backtracks, and ends as the last one tried does. Each alternative
+starts from the state the previous one backtracked with. An error stops the
+search. What follows this step is not part of the alternatives, so a backtrack
+there does not come back to try the next one.
 -}
 oneOf : Solver a -> List (Solver a) -> Solver a
 oneOf ((Solver solverHead) as solver) solvers =
@@ -1075,7 +1107,7 @@ oneOf ((Solver solverHead) as solver) solvers =
                             )
 
 
-{-| A step that backtracks, so that the next alternative is tried.
+{-| A step that backtracks.
 -}
 backtrack : Solver a
 backtrack =
@@ -1096,7 +1128,7 @@ foldM f b =
 -- ====== ENCODERS and DECODERS ======
 
 
-{-| A binary encoder for an environment, which `envDecoder` reads back.
+{-| Produces a binary encoder for an environment, which `envDecoder` reads back.
 -}
 envEncoder : Env -> Bytes.Encode.Encoder
 envEncoder (Env env) =

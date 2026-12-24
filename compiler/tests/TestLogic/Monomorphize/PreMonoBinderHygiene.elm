@@ -1,46 +1,45 @@
 module TestLogic.Monomorphize.PreMonoBinderHygiene exposing (expectPreMonoBinderHygiene)
 
-{-| Checks that after the pre-monomorphization passes no local binder in a
-definition's body binds a name that is already in scope there: the passes
-never introduce _binder capture_.
+{-| Checks that the pre-monomorphization passes never introduce _binder
+capture_: a local binder in a definition's body whose name is already in scope
+there.
 
 Elm forbids shadowing, so a type-checked program never binds a local name that
 an enclosing scope of the same definition already binds. The
-pre-monomorphization passes (`Compiler.Pipeline.Steps.preMono`: alias
-forwarding, η-expansion to declared arity, and the pre-mono inliner
-`Compiler.PreMono.InlineSimplify`) rewrite bodies, and the inliner copies one
-definition's body into another's. A copy whose binders are not renamed can put
-two binders of one name in one scope chain, so that inside the inner one the
-outer is shadowed and a use meant for the outer reads the inner: binder
-capture. `InlineSimplify` avoids it by appending one suffix, `_pi` and a number
-unique to the copy, to every local name in the copied body. The P test
-`Compiler.PreMono.InlineSimplifyDestructCaptureTest` pins that on one program
-whose copied body binds by destructuring; this module checks every program it
-is given.
+pre-monomorphization passes (`Compiler.Pipeline.Steps.preMono`) rewrite bodies,
+and one of them, the pre-mono inliner `Compiler.PreMono.InlineSimplify`, copies
+one definition's body into another's. A copy whose binders are not renamed can
+put two binders of one name in one scope chain, so that inside the inner one
+the outer is shadowed and a use meant for the outer reads the inner.
+`InlineSimplify` avoids it by appending one suffix, `_pi` and a number that
+differs between the copies in one definition, to every local name in the copied
+body. `Compiler.PreMono.InlineSimplifyDestructCaptureTest` pins that on one
+program whose copied body binds by destructuring; this module checks whatever
+program it is given.
 
 The graph is built with `TestLogic.TestPipeline.runToAssigned` (the typed graph
-with its ids, as a build gives it to the pre-monomorphization passes) and then
-put through `Steps.preMono` twice, from the same input:
+with its ids, the kind a build gives to the pre-monomorphization passes) and
+then put through `Steps.preMono` twice, from the same input:
 
-  - under `TestPipeline.productionConfig`, which runs alias forwarding and
-    η-expansion but not the pre-mono inliner (`inline.preMono` is off by
-    default);
-  - under the same configuration with `inline.preMono` switched on, as the P
-    test runs it, so the inliner's copies are checked too.
+  - under `TestPipeline.productionConfig`, which runs the other passes, among
+    them alias forwarding and η-expansion to declared arity, but not the
+    pre-mono inliner (`inline.preMono` is off by default);
+  - under the same configuration with `inline.preMono` switched on, so that the
+    inliner's copies are checked too.
 
-In each result every `Define`, `TrackedDefine`, port and `Cycle` body is walked
-with the set of local names in scope, which starts empty for each top-level
-definition (top-level names are globals, `VarGlobal`, and never locals). A
-_binder_ is a `let` definition's name, a tail-recursive local definition's
-parameters, a destructuring's name, and a `Function` or `TrackedFunction`
-parameter. A binder is _captured_ when its name is already in scope, or is bound twice in
-one parameter list. A `let` definition's name is in scope in its
+In each result every `Define`, `TrackedDefine` and `Cycle` body is walked with
+the set of local names in scope, which starts empty for each top-level
+definition (top-level names are globals and never locals). A _binder_ is a
+`let` definition's name, a parameter of a tail-recursive definition, a
+destructuring's name, or a `Function` or `TrackedFunction` parameter. A binder
+is _captured_ when its name is already in scope, or is bound twice in one
+parameter list. A `let` definition's name is in scope in its
 own bound expression (it may be recursive) and in the `let` body; a parameter in
 its function's body; a destructuring's name in the destructuring's body.
 Sibling scopes are independent: the two branches of an `if`, the branches of a
 `case` (its jump list and the bodies its decision tree holds inline) and the
-arguments of a call may each bind the same name, which the P test's own count
-would have flagged although it is not capture.
+arguments of a call may each bind the same name. That is not capture, although a
+plain count of the names a body binds would show the name twice.
 
 The check fails on a captured binder the passes _introduced_: per top-level
 global, the captured names of the result beyond those the same walk finds in
@@ -72,10 +71,9 @@ import TestLogic.TestPipeline as Pipeline
 {-| Compiles `srcModule` to the prepared graph, runs the pre-monomorphization
 passes on it under both configurations the module docstring names, and passes
 when neither result has a captured binder the input did not already have. It
-fails with
-the pipeline's message when the program does not get that far, and otherwise
-with one line per captured binder, naming the configuration, the definition and
-the name.
+fails with the pipeline's message when the program does not get that far, and
+otherwise with one line for each of the first 20 captured binders, naming the
+configuration, the definition and the name.
 -}
 expectPreMonoBinderHygiene : Src.Module -> Expectation
 expectPreMonoBinderHygiene srcModule =

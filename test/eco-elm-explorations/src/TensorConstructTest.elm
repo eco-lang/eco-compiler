@@ -1,9 +1,15 @@
 module TensorConstructTest exposing (main)
 
-{-| `Tensor`'s constructors, valid and each `Nothing` case, and the conversion table of
-plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md (Design 3): NaN, ±Infinity, 2^31,
--2^31 - 1, 2^63 (a Float literal with an exponent), 255.9, -1 and -0.5 written into each element
-type and read back as Floats.
+{-| A `Tensor` constructor must refuse a shape or a length that does not fit, and must convert
+each number to the element type in the same way on every host. These tests check:
+
+  - `fromList`, `fromIntList`, `fromFloatList`, `zeros`, `fill` and `range` on valid arguments;
+  - `Nothing` for invalid arguments of `fromList`, `fromIntList`, `zeros` and `range`, such as nine
+    dimensions or a step of 0;
+  - `fromIntList` wrapping `Int`s that do not fit into `I32` or `U8`, and rounding one for `F32`;
+  - the numbers of `inputs` written into each element type and read back as `Float`s;
+  - `toIntList` of an `F64` tensor, `size` and `dtype`.
+
 -}
 
 -- CHECK: fromList: Just F64 [2,2] [1,2,3,4]
@@ -54,11 +60,17 @@ import Tensor exposing (DType(..))
 import TensorTestHelp exposing (floats, maybeT, run, show)
 
 
+{-| Numbers that some element type cannot hold: NaN, the infinities, whole numbers just outside
+the range of `I32` or `I64`, fractions and negative numbers. 2^63 is written with an exponent on
+purpose, which makes it a `Float` literal.
+-}
 inputs : List Float
 inputs =
     [ 0 / 0, 1 / 0, -1 / 0, 2147483648, -2147483649, 9.223372036854775808e18, 255.9, -1, -0.5 ]
 
 
+{-| Returns a line, labelled `name`, with the tensor of element type `t` made from `inputs`.
+-}
 conversion : DType -> String -> String
 conversion t name =
     name ++ ": " ++ maybeT (Tensor.fromList t [ List.length inputs ] inputs)

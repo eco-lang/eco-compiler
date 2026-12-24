@@ -5,68 +5,51 @@ module Compiler.Monomorphize.Solver.MonoKeys exposing
     , hasPart, showKey
     )
 
-{-| The stable identifiers that incremental monomorphization would need, and a
-proof that they can be computed during the solve (`names.monoKeys`, NAME\_002).
-This is an experiment: it changes nothing the monomorphizer decides or emits
-(the pre-mono passes number their fresh locals per definition under the flag,
-which is the only change to what is emitted). It computes four kinds of key
-and folds every work item's node into a record hash, then reports a census
-and, on request, a dump. Nothing is cached or reused.
+{-| The solver numbers what it works on in the order it meets it, so its numbers
+mean nothing in another build. This module gives _stable keys_ in their place,
+hashes made from what a thing is, by which two builds can recognise the same thing.
+They can be computed while the solver is still running.
 
-K1, definitions: the normalised body hash of every definition of the graph
-monomorphization consumes (`Compiler.IR.Typed.BodyHash`).
+A _specialization_ (spec) is one global at one type. A function type can carry a
+_lambda set_, the functions that can be its value, which are its _members_. Specs
+and members are numbers in the solver, and so are type variables and lambdas. The
+keys, each a pair of numbers from `Compiler.Core.StableHash`, are these:
 
-K2, specs: a spec's _filing key_ is its global and the type the registry filed
-it under when it was created (`Engine.recordFilingType`): the demanded type
-(`getOrCreateSpecIdKeyed`'s `keyType`, which under the default unlimited
-budget is the demand itself, and past a budget its widened form), compared as
-the registry compares keys (`Mono.specKeyType`). It is written as the global's
-name and the type's hash in spec-key form (`keyTypeHash`): every `MVar _
-CEcoValue` alike, `MVar _ CNumber` as `Int`, every ⊤ alike, `LPartial` as
-`LSet`, `LVar n` kept, and a lambda set's members by their K4 keys, sorted.
-So a filing key holds no `SpecId` and no member id, and it exists when the
-spec is created, unlike the part 01 spec hash, which reads the final stored
-type.
+  - `specKey` gives a spec's _filing key_, made from its global and the type it was
+    filed under when it was created. Later changes of its stored type do not
+    change it.
+  - `keyTypeHash` gives the key of a type, which leaves out the ids of type
+    variables, whether an open number is already `Int`, the provenance of a ⊤ and
+    whether a set is partial.
+  - `memberKey` gives the key of a member, made from its key in the engine's member
+    table (`Engine.MemberKey`), with the types, members and specs inside it written
+    by their own keys. A source lambda is written by its _holder name_, which says
+    where in its top-level definition it is
+    (`Compiler.IR.Typed.FreeLocals.lambdaHolders`).
+  - `familyNumberKey` gives the key of a _family_, a lambda's member key without its
+    capture signature, the part that has the lambda sets of what it captures.
 
-K3, lambdas: a closure's `LambdaId` (a run-wide counter) is written inside its
-item's record as the ordinal of its first mention in a pre-order walk of the
-item's node; the item's filing key qualifies it. A re-translated (dirty) spec
-is walked again at the end of its new item, so its lambdas are numbered from
-its new node, whatever ids the run gave them.
+The section headings call filing keys K2 and member keys K4.
 
-K4, members and families: a member's key is the hash of its full interned key
-(`Engine.MemberKey`), with every nested member, family and spec written by its
-own key: a global, constructor, kernel, accessor or partial application by
-name; a ground member by its global and qualifier; a lambda instance by its
-source lambda's holder name (`FreeLocals.lambdaHolders`), its qualifier, its
-instance tag and its capture signature parsed back (`Engine.parseCaptureSig`),
-each set's keys sorted; a `QualType` qualifier by its type in spec-key form; a
-`QualSpecId` qualifier by that spec's filing key; an un-interned source-lambda
-id by its holder name. A member reached again while its key is being computed
-is written as a cycle marker and counted (`memberCycles`). `memberTree` gives
-the same key as a tree, its nested members expanded.
+A member met again while its own key is being computed is written as a marker and
+counted in `memberCycles`. An id for which there is nothing stable to write is counted
+in `fallbacks`, and two members, or two specs, with one key in `collisions`. All three
+counts are in `Engine.MonoKeysCensus`.
 
-The record form of an item (when its node is stored, `Monomorphize.finishNode`)
-is the hash of its filing key and of its node, where every `SpecId` is written
-by its filing key (and collected as a reference), every `LambdaId` by its K3
-ordinal, every member by its K4 key, every type variable id by the ordinal of
-its first occurrence in the node, and every `$ka<n>` local (a run-wide counter
-of the translation, MONO\_037) by the ordinal of its first occurrence. Source
-regions are left out, as in the body hash (`Compiler.IR.Typed.BodyHash` says
-why no position reaches the emitted code), so an edit above a definition in
-its module changes none of its records. Types
-are hashed one hash-consed node at a time and memoized when they hold no type
-variable. A re-translated spec's record replaces its first one
-(`retranslated`); the re-translation reuses its first translation's lambda
-member ids (`LssMemberTable.firstMint`), so its record says what this run's
-history made of it.
+`names.monoKeys` turns on more, by the parts chosen in `names.monoKeysParts`: 1 the
+body hashes of the definitions (`Compiler.IR.Typed.BodyHash`), 2 the key of each interned
+member, and 4 a _record_ for each spec the solver translates. A record has
+the spec's filing key, a hash of its node and the filing keys of the specs the node
+refers to. In the hash, specs and members are written by their keys. Type variables,
+closures and the locals named `$ka<n>`, whose numbers come from counters of the run,
+are written by an _ordinal_, their place in the order in which the walk first meets
+them. Source regions are left out. `finish` gives the counts and, on request, a text of
+the keys. The walk over the node is the longest section of this file.
 
-Every key is a two-lane `StableHash.Wide` hash (104 bits); `collisions` counts
-two different ids (members, or specs' filing keys) with one key, and
-`fallbacks` every id that could not be written by a key: a member with no key
-and no holder, a family with no key, a spec with no filing type, a capture
-signature that does not parse, a source lambda with no holder, a `LambdaId`
-not defined in its item. Both are expected to be 0.
+@docs init, endItem, drainLogs, finish
+@docs memberKey, specKey, familyNumberKey, keyTypeHash, monoGlobalName
+@docs KeyTree, memberTree, renderTree
+@docs hasPart, showKey
 
 -}
 
@@ -91,14 +74,14 @@ import Hash exposing (Hashed)
 import Kv
 
 
-{-| Tells whether part `p` (1, 2 or 4) is chosen in `parts`.
+{-| Returns whether part `p` (1, 2 or 4) is chosen in the bitmask `parts`.
 -}
 hasPart : Int -> Int -> Bool
 hasPart p parts =
     modBy 2 (parts // p) == 1
 
 
-{-| A key as the dump writes it: its two lanes joined by `.`.
+{-| Returns a key as text: its two numbers joined by `.`.
 -}
 showKey : ( Int, Int ) -> String
 showKey ( a, b ) =
@@ -109,8 +92,9 @@ showKey ( a, b ) =
 -- ====== SETUP AND DRIVER ======
 
 
-{-| The experiment's state at the start of a run over `nodes`, the graph
-monomorphization consumes: holder names, and with part 1 the body hashes.
+{-| Creates the state for a run over the definitions `nodes`, turned on, with the
+parts `cfg` chooses. It has the holder names of source lambdas and, with part 1, the
+body hashes. Position hashes are added to these when a dump is asked for.
 -}
 init : Config.NamesConfig -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> MonoKeys
 init cfg nodes =
@@ -138,10 +122,9 @@ init cfg nodes =
     }
 
 
-{-| Ends the work item of `specId`, whose node is `node`, when the experiment
-is on: drains the member table's logs into the inversions; with part 2 keys
-every member interned since the last item; with part 4 computes the item's
-record and stores it under `specId`, replacing an earlier one.
+{-| Returns the state after the translation of `specId` gave `node`: what
+`drainLogs` makes of it, with part 4 also holding the spec's record. The record
+replaces an earlier one of the same spec. With the keys off the state is unchanged.
 -}
 endItem : Mono.SpecId -> Mono.MonoNode -> S -> S
 endItem specId node s =
@@ -157,8 +140,10 @@ endItem specId node s =
         s1
 
 
-{-| Moves the member table's logs into the inversions and, with part 2, keys
-every member interned since the last call.
+{-| Moves the members and families interned since the last call from the member
+table's logs to the key state, where `memberKey` and `familyNumberKey` look them up.
+With part 2 it also computes the keys of these members. With the keys off the state is
+unchanged.
 -}
 drainLogs : S -> S
 drainLogs s =
@@ -199,12 +184,18 @@ drainLogs s =
         }
 
 
-{-| The census entries for the `NAMES` line, and, when `dump` says so, the
-dump: one line per definition (name, body hash, and the position hash that
-`init` computed in the same walk, `-` for a link), one per spec record
-(global, filing key, record hash, number of references, their filing keys) and one per keyed
-member (key, and the key as a tree three levels deep, `memberTree`), each group
-sorted.
+{-| Returns the counts by name, `mk` in front of each, and, if `dump` is set, the
+keys as lines of text with columns separated by tabs:
+
+  - `def`, a definition's name, its body hash, and its position hash or `-` if it has
+    none;
+  - `spec`, a spec's global, its filing key, the hash of its record, the number of
+    filing keys it refers to, and these keys;
+  - `member`, a member's key, and the key as a tree three levels deep (`memberTree`).
+
+There is one line for each body hash, record and member key in `mk`, sorted within
+each group.
+
 -}
 finish : Bool -> Mono.SpecializationRegistry -> MonoKeys -> ( Dict String Int, Maybe String )
 finish dump reg mk =
@@ -268,26 +259,35 @@ finish dump reg mk =
 -- ====== HASH ACCUMULATION ======
 
 
+{-| A key part of the way through being hashed: the hash so far, and the key state
+with its memos and counts.
+-}
 type alias KAcc =
     ( SH.Wide, MonoKeys )
 
 
+{-| Folds in a number that must be in the range `StableHash.wordW` takes.
+-}
 kword : Int -> KAcc -> KAcc
 kword n ( h, mk ) =
     ( SH.wordW n h, mk )
 
 
+{-| Folds in any `Int`.
+-}
 kint : Int -> KAcc -> KAcc
 kint n ( h, mk ) =
     ( SH.intW n h, mk )
 
 
+{-| Folds in a string.
+-}
 kstr : String -> KAcc -> KAcc
 kstr s ( h, mk ) =
     ( SH.stringW s h, mk )
 
 
-{-| Folds in the key a function of the state gives.
+{-| Folds in the key that `f` gives, and keeps the state it returns.
 -}
 kthen : (MonoKeys -> ( ( Int, Int ), MonoKeys )) -> KAcc -> KAcc
 kthen f ( h, mk ) =
@@ -296,7 +296,8 @@ kthen f ( h, mk ) =
             ( SH.pairW p h, mk1 )
 
 
-{-| Folds in a set of keys, sorted, after its size.
+{-| Folds in the number of keys and then the keys in sorted order, so that the order
+of the list does not show.
 -}
 kset : List (MonoKeys -> ( ( Int, Int ), MonoKeys )) -> KAcc -> KAcc
 kset fs ( h, mk ) =
@@ -307,41 +308,58 @@ kset fs ( h, mk ) =
     ( List.foldl SH.pairW (SH.wordW (List.length keys) h) (List.sort keys), mk1 )
 
 
+{-| Returns the finished key and the state.
+-}
 kfinish : KAcc -> ( ( Int, Int ), MonoKeys )
 kfinish ( h, mk ) =
     ( SH.finishW h, mk )
 
 
+{-| Starts a key with `tag`, which tells what kind of thing it is of.
+-}
 start : Int -> MonoKeys -> KAcc
 start tag mk =
     ( SH.wordW tag SH.initW, mk )
 
 
+{-| Returns the state with its counts changed by `f`.
+-}
 bump : (Engine.MonoKeysCensus -> Engine.MonoKeysCensus) -> MonoKeys -> MonoKeys
 bump f mk =
     { mk | census = f mk.census }
 
 
+{-| Counts one id or text that had no stable form.
+-}
 fallback : MonoKeys -> MonoKeys
 fallback =
     bump (\c -> { c | fallbacks = c.fallbacks + 1 })
 
 
+{-| Folds in a marker for something with no stable form, and counts it.
+-}
 kfallback : KAcc -> KAcc
 kfallback ( h, mk ) =
     ( SH.wordW 999 h, fallback mk )
 
 
+{-| Folds in a module: author, project and module name.
+-}
 canonicalW : ModuleName.Canonical -> KAcc -> KAcc
 canonicalW (ModuleName.Canonical ( author, project ) moduleName) acc =
     acc |> kstr author |> kstr project |> kstr moduleName
 
 
+{-| Folds in a global of the typed graph: its module and name.
+-}
 tglobalW : TOpt.Global -> KAcc -> KAcc
 tglobalW (TOpt.Global home name) acc =
     acc |> canonicalW home |> kstr name
 
 
+{-| Folds in a global of the monomorphized program: a definition's module and name,
+or an accessor's field.
+-}
 monoGlobalW : Mono.Global -> KAcc -> KAcc
 monoGlobalW g acc =
     case g of
@@ -352,7 +370,8 @@ monoGlobalW g acc =
             acc |> kword 2 |> kstr field
 
 
-{-| A global's name as the keys write it.
+{-| Returns a global's name as text: `<author>/<project>/<Module>.<name>`, or
+`.<field>` for an accessor.
 -}
 monoGlobalName : Mono.Global -> String
 monoGlobalName g =
@@ -368,8 +387,13 @@ monoGlobalName g =
 -- ====== K4: MEMBER KEYS ======
 
 
-{-| Returns the key of member `mid` (K4), memoized. `reg` gives the globals of
-specs a `QualSpecId` names.
+{-| Returns the key of member `mid`, and the state after it. `reg` is used for a member
+key that names a spec.
+
+An interned member is known once `drainLogs` has moved it to the state. A source
+lambda's own id gets a key made from its holder name. Any other id gets a key made from
+the number, which is not stable, and is counted in `fallbacks`.
+
 -}
 memberKey : Mono.SpecializationRegistry -> Int -> MonoKeys -> ( ( Int, Int ), MonoKeys )
 memberKey reg mid mk =
@@ -403,8 +427,8 @@ memberKey reg mid mk =
                                 ( SH.finishW (SH.intW mid (SH.wordW 997 SH.initW)), fallback mk )
 
 
-{-| Memoizes a member's key and checks it against the keys of the other
-members.
+{-| Returns the state with `h` kept as the key of member `mid`. If another member had
+that key first, a collision is counted.
 -}
 noteMember : Int -> ( Int, Int ) -> MonoKeys -> MonoKeys
 noteMember mid h mk =
@@ -441,6 +465,8 @@ noteMember mid h mk =
     }
 
 
+{-| Returns the key made from an interned member key.
+-}
 keyHash : Mono.SpecializationRegistry -> Engine.MemberKey -> MonoKeys -> ( ( Int, Int ), MonoKeys )
 keyHash reg key mk =
     kfinish
@@ -475,8 +501,8 @@ keyHash reg key mk =
         )
 
 
-{-| The key of a family key: its source lambda's holder name, its qualifier and
-its instance tag.
+{-| Returns the key of a family, made from its source lambda's holder name, its
+qualifier and its instance tag.
 -}
 familyHash : Mono.SpecializationRegistry -> Engine.FamilyKey -> MonoKeys -> ( ( Int, Int ), MonoKeys )
 familyHash reg (Engine.FamilyKey raw q tag) mk =
@@ -487,6 +513,9 @@ familyHash reg (Engine.FamilyKey raw q tag) mk =
         |> kfinish
 
 
+{-| Folds in the holder name of source lambda `raw`, or the fallback marker if it has
+none.
+-}
 holderW : Int -> KAcc -> KAcc
 holderW raw (( _, mk ) as acc) =
     case Dict.get raw mk.holders of
@@ -497,6 +526,8 @@ holderW raw (( _, mk ) as acc) =
             kfallback acc
 
 
+{-| Folds in a qualifier: a type by its key, or a spec by its filing key.
+-}
 qualW : Mono.SpecializationRegistry -> Engine.KeyQualifier -> KAcc -> KAcc
 qualW reg q acc =
     case q of
@@ -507,7 +538,9 @@ qualW reg q acc =
             acc |> kword 2 |> kthen (specKey reg specId)
 
 
-{-| The key of family number `fam`, memoized.
+{-| Returns the key of the family with the number `fam`, and the state after it. A
+family that `drainLogs` has not moved to the state gets a key made from the
+number, which is not stable, and is counted in `fallbacks`.
 -}
 familyNumberKey : Mono.SpecializationRegistry -> Int -> MonoKeys -> ( ( Int, Int ), MonoKeys )
 familyNumberKey reg fam mk =
@@ -526,8 +559,9 @@ familyNumberKey reg fam mk =
                     ( SH.finishW (SH.intW fam (SH.wordW 996 SH.initW)), fallback mk )
 
 
-{-| A capture signature, parsed: each entry's name, then its tokens, each set's
-members and families by their keys, sorted.
+{-| Folds in a capture signature, with the members and families in it written by
+their keys, sorted within each set. One that does not parse is folded in as text after
+the fallback marker.
 -}
 sigW : Mono.SpecializationRegistry -> String -> KAcc -> KAcc
 sigW reg sig acc =
@@ -577,8 +611,13 @@ sigW reg sig acc =
 -- ====== K2: FILING KEYS ======
 
 
-{-| Returns the filing key of spec `specId` (K2), memoized: its global and the
-type it was filed under, in spec-key form.
+{-| Returns the filing key of spec `specId`, made from its global in `reg` and the
+type it was filed under, and the state after it.
+
+If the type was not recorded, the stored type in `reg` is used. If `reg` has no entry
+for the spec, the key is made from the number, which is not stable. Both are counted in
+`fallbacks`.
+
 -}
 specKey : Mono.SpecializationRegistry -> Int -> MonoKeys -> ( ( Int, Int ), MonoKeys )
 specKey reg specId mk =
@@ -613,6 +652,9 @@ specKey reg specId mk =
                     ( SH.finishW (SH.intW specId (SH.wordW 995 SH.initW)), fallback mk )
 
 
+{-| Returns the state with `h` kept as the filing key of `specId`. If another spec had
+that key first, a collision is counted.
+-}
 noteSpec : Int -> ( Int, Int ) -> MonoKeys -> MonoKeys
 noteSpec specId h mk =
     let
@@ -648,13 +690,19 @@ noteSpec specId h mk =
     }
 
 
+{-| Returns the key made from `tag` alone, for a type without parts.
+-}
 leaf : Int -> ( Int, Int )
 leaf tag =
     SH.finishW (SH.wordW tag SH.initW)
 
 
-{-| Returns the hash of a type in spec-key form (see the module docs), each
-hash-consed child memoized.
+{-| Returns the key of a type, and the state with the keys of its child types kept.
+
+All boxed type variables are alike, an open number is `Int`, all ⊤s are alike, and a
+partial set is like a complete one. A set variable keeps its number. The members of a
+set are written by their keys, sorted.
+
 -}
 keyTypeHash : Mono.SpecializationRegistry -> Mono.MonoType -> MonoKeys -> ( ( Int, Int ), MonoKeys )
 keyTypeHash reg t mk =
@@ -716,6 +764,8 @@ keyTypeHash reg t mk =
                 |> kfinish
 
 
+{-| Returns the key of a child type, from the memo when it is there.
+-}
 keyTypeHashed : Mono.SpecializationRegistry -> Hashed Mono.MonoType -> MonoKeys -> ( ( Int, Int ), MonoKeys )
 keyTypeHashed reg ht mk =
     case Kv.get ht mk.keyTypes of
@@ -732,9 +782,16 @@ keyTypeHashed reg ht mk =
 -- ====== THE KEY AS A TREE ======
 
 
-{-| A member key written out as a tree: a node's label and its children, or a
-reference to a member already being expanded (`KCycle`, how many levels up),
-or a leaf.
+{-| A member's key written out for a person to read.
+
+`KNode` is a part of the key with parts of its own. Its label says what the part is, or
+is the name of a captured local.
+
+`KLeaf` is a part written as text.
+
+`KCycle` stands for a member that is already being written out further up. It carries
+how many members up, 1 being the nearest.
+
 -}
 type KeyTree
     = KNode String (List KeyTree)
@@ -742,15 +799,17 @@ type KeyTree
     | KCycle Int
 
 
-{-| Returns member `mid`'s key as a tree, nested members, families and specs
-expanded down to `depth` levels and below that written by their hashes. Its
-hash is `memberKey`'s: the tree is the key, the hash a digest of it.
+{-| Returns member `mid`'s key as a tree with up to `depth` levels of members written out,
+`mid` being the first. A member below that is `#` and its key, or a `KCycle`. Types and
+specs are written by their keys at every level.
 -}
 memberTree : Mono.SpecializationRegistry -> MonoKeys -> Int -> Int -> KeyTree
 memberTree reg mk depth mid =
     memberTreeGo reg mk depth [] mid
 
 
+{-| Returns `memberTree` of a member inside the members `seen`, the nearest first.
+-}
 memberTreeGo : Mono.SpecializationRegistry -> MonoKeys -> Int -> List Int -> Int -> KeyTree
 memberTreeGo reg mk depth seen mid =
     if List.member mid seen then
@@ -864,7 +923,8 @@ memberTreeGo reg mk depth seen mid =
                         KLeaf ("?" ++ String.fromInt mid)
 
 
-{-| How many levels up the member being expanded again was entered.
+{-| Returns the place of `mid` in `seen`, counted from 1. If it is not there, the result
+is the length of `seen`.
 -}
 distance : Int -> List Int -> Int
 distance mid seen =
@@ -880,7 +940,8 @@ distance mid seen =
                 1 + distance mid rest
 
 
-{-| Writes a key tree on one line: `label(child child ...)`.
+{-| Returns a key tree as text on one line: `label(child child ...)` for a node, and
+`^` and the number for a `KCycle`.
 -}
 renderTree : KeyTree -> String
 renderTree tree =
@@ -899,13 +960,20 @@ renderTree tree =
 -- ====== THE RECORD FORM OF AN ITEM ======
 
 
-{-| What the walk of one item's node threads: the hash, the run's key state,
-and the item's own numberings and references.
+{-| The state of the walk over one node.
+
+`RAcc` holds the hash so far, and the ordinals and references found up to there.
+
 -}
 type RAcc
     = RAcc SH.Wide Item
 
 
+{-| What the walk over one node has found so far, beside its hash: the ordinals given to
+type variables (`mvars`), closures (`lambdas`) and `$ka<n>` locals (`kaNames`), each
+with the next one to give, and the filing keys of the specs referred to (`refs`). `mk` is
+the key state of the run.
+-}
 type alias Item =
     { mk : MonoKeys
     , mvars : Dict Int Int
@@ -918,21 +986,29 @@ type alias Item =
     }
 
 
+{-| Folds in a number that must be in the range `StableHash.wordW` takes.
+-}
 rword : Int -> RAcc -> RAcc
 rword n (RAcc h it) =
     RAcc (SH.wordW n h) it
 
 
+{-| Folds in any `Int`.
+-}
 rint : Int -> RAcc -> RAcc
 rint n (RAcc h it) =
     RAcc (SH.intW n h) it
 
 
+{-| Folds in a string.
+-}
 rstr : String -> RAcc -> RAcc
 rstr s (RAcc h it) =
     RAcc (SH.stringW s h) it
 
 
+{-| Folds in a `Bool`.
+-}
 rbool : Bool -> RAcc -> RAcc
 rbool b =
     rword
@@ -944,11 +1020,15 @@ rbool b =
         )
 
 
+{-| Folds in the length of a list, then each element by `f`.
+-}
 rlist : (a -> RAcc -> RAcc) -> List a -> RAcc -> RAcc
 rlist f xs acc =
     List.foldl f (rword (List.length xs) acc) xs
 
 
+{-| Folds in whether there is a value, then the value by `f`.
+-}
 rmaybe : (a -> RAcc -> RAcc) -> Maybe a -> RAcc -> RAcc
 rmaybe f m acc =
     case m of
@@ -959,7 +1039,8 @@ rmaybe f m acc =
             f x (rword 1 acc)
 
 
-{-| Folds in a key a function of the run's key state gives.
+{-| Folds in the key that `f` gives from the run's key state, and keeps the state it
+returns.
 -}
 rkey : (MonoKeys -> ( ( Int, Int ), MonoKeys )) -> RAcc -> RAcc
 rkey f (RAcc h it) =
@@ -968,12 +1049,15 @@ rkey f (RAcc h it) =
             RAcc (SH.pairW k h) { it | mk = mk1 }
 
 
+{-| Folds in a marker for something with no stable form, and counts it.
+-}
 rfallback : RAcc -> RAcc
 rfallback (RAcc h it) =
     RAcc (SH.wordW 999 h) { it | mk = fallback it.mk }
 
 
-{-| Records `( key, mk )` as the item's record under `specId`.
+{-| Returns the key state with the record of `specId`, whose node is `node`. A spec that
+has a record already is counted in `retranslated`, and any other in `records`.
 -}
 recordItem : Mono.SpecializationRegistry -> Mono.SpecId -> Mono.MonoNode -> MonoKeys -> MonoKeys
 recordItem reg specId node mk0 =
@@ -1018,12 +1102,15 @@ recordItem reg specId node mk0 =
     }
 
 
+{-| Folds in a module: author, project and module name.
+-}
 rcanonical : ModuleName.Canonical -> RAcc -> RAcc
 rcanonical (ModuleName.Canonical ( author, project ) moduleName) acc =
     acc |> rstr author |> rstr project |> rstr moduleName
 
 
-{-| A local name; a `$ka<n>` (a run-wide counter) by its ordinal in the item.
+{-| Folds in a local's name. A name `$ka<n>`, whose number comes from a counter of the
+run, is written by its ordinal in the node.
 -}
 rname : String -> RAcc -> RAcc
 rname n ((RAcc h it) as acc) =
@@ -1039,7 +1126,7 @@ rname n ((RAcc h it) as acc) =
         rstr n (rword 4 acc)
 
 
-{-| A spec reference: its filing key, collected as a reference.
+{-| Folds in a reference to a spec by its filing key, and adds the key to the references.
 -}
 rspec : Mono.SpecializationRegistry -> Mono.SpecId -> RAcc -> RAcc
 rspec reg specId (RAcc h it) =
@@ -1048,7 +1135,7 @@ rspec reg specId (RAcc h it) =
             RAcc (SH.pairW k h) { it | mk = mk1, refs = Dict.insert k () it.refs }
 
 
-{-| A closure's `LambdaId` (K3): the ordinal of its first mention in the item.
+{-| Folds in a closure's `LambdaId` by its ordinal in the node.
 -}
 rlambda : Mono.LambdaId -> RAcc -> RAcc
 rlambda (Mono.AnonymousLambda home uid) (RAcc h it) =
@@ -1064,8 +1151,8 @@ rlambda (Mono.AnonymousLambda home uid) (RAcc h it) =
             RAcc (SH.wordW it.nextLambda h) { it | lambdas = Dict.insert key it.nextLambda it.lambdas, nextLambda = it.nextLambda + 1 }
 
 
-{-| A `LambdaId` named by a call site: its ordinal when its closure is in this
-item (it was mentioned before), a fallback otherwise.
+{-| Folds in a `LambdaId` that a call names: its ordinal if the walk has met it already,
+and the fallback marker otherwise.
 -}
 rlambdaRef : Mono.LambdaId -> RAcc -> RAcc
 rlambdaRef ((Mono.AnonymousLambda home uid) as lid) ((RAcc _ it) as acc) =
@@ -1076,12 +1163,15 @@ rlambdaRef ((Mono.AnonymousLambda home uid) as lid) ((RAcc _ it) as acc) =
         rfallback acc
 
 
+{-| Folds in a member by its key.
+-}
 rmember : Mono.SpecializationRegistry -> Int -> RAcc -> RAcc
 rmember reg mid =
     rkey (memberKey reg mid)
 
 
-{-| A source-lambda id outside a lambda set: its holder name.
+{-| Folds in a source lambda's id by its holder name, or the fallback marker if it has
+none.
 -}
 rsrcLambda : TypeIds.SrcLambdaId -> RAcc -> RAcc
 rsrcLambda lam ((RAcc _ it) as acc) =
@@ -1093,9 +1183,8 @@ rsrcLambda lam ((RAcc _ it) as acc) =
             rfallback acc
 
 
-{-| A type exactly as the node holds it: type variable ids by their ordinal in
-the item, with their constraints; ⊤ with its provenance code; `LSet` and
-`LPartial` told apart, their members by their keys, sorted.
+{-| Folds in a type with what `keyTypeHash` leaves out: each type variable's ordinal and
+constraint, the provenance code of a ⊤, and whether a set is partial.
 -}
 rtype : Mono.SpecializationRegistry -> Mono.MonoType -> RAcc -> RAcc
 rtype reg t (RAcc h it) =
@@ -1104,6 +1193,9 @@ rtype reg t (RAcc h it) =
             RAcc (SH.pairW k h) it1
 
 
+{-| Returns the hash `rtype` folds in for a type, whether the type has no type variable,
+and the item after it.
+-}
 exactType : Mono.SpecializationRegistry -> Mono.MonoType -> Item -> ( ( Int, Int ), Bool, Item )
 exactType reg t it =
     let
@@ -1202,6 +1294,8 @@ exactType reg t it =
                 )
 
 
+{-| Folds in the members of a set by their keys, sorted.
+-}
 rmembers : Mono.SpecializationRegistry -> List Int -> RAcc -> RAcc
 rmembers reg ms (RAcc h it) =
     case kset (List.map (memberKey reg) ms) ( h, it.mk ) of
@@ -1209,6 +1303,9 @@ rmembers reg ms (RAcc h it) =
             RAcc h1 { it | mk = mk1 }
 
 
+{-| Returns `exactType` of a child type, from the memo when it is there. Only a type
+without type variables is kept, since the hash of any other depends on the ordinals.
+-}
 exactChild : Mono.SpecializationRegistry -> Hashed Mono.MonoType -> Item -> ( ( Int, Int ), Bool, Item )
 exactChild reg ht it =
     case Kv.get ht it.mk.nodeTypes of
@@ -1229,6 +1326,8 @@ exactChild reg ht it =
                         ( k, False, it1 )
 
 
+{-| Folds in a node.
+-}
 nodeR : Mono.SpecializationRegistry -> Mono.MonoNode -> RAcc -> RAcc
 nodeR reg node acc =
     case node of
@@ -1257,11 +1356,15 @@ nodeR reg node acc =
             acc |> rword 8 |> exprR reg e |> rtype reg t
 
 
+{-| Folds in a parameter: its name and type.
+-}
 paramR : Mono.SpecializationRegistry -> ( String, Mono.MonoType ) -> RAcc -> RAcc
 paramR reg ( n, t ) acc =
     acc |> rname n |> rtype reg t
 
 
+{-| Folds in an expression, without its source regions.
+-}
 exprR : Mono.SpecializationRegistry -> Mono.MonoExpr -> RAcc -> RAcc
 exprR reg e acc =
     case e of
@@ -1320,6 +1423,8 @@ exprR reg e acc =
             acc |> rword 18 |> rstr n |> rtype reg t
 
 
+{-| Folds in a literal.
+-}
 literalR : Mono.Literal -> RAcc -> RAcc
 literalR lit acc =
     case lit of
@@ -1339,6 +1444,8 @@ literalR lit acc =
             acc |> rword 5 |> rstr s
 
 
+{-| Folds in a local definition.
+-}
 defR : Mono.SpecializationRegistry -> Mono.MonoDef -> RAcc -> RAcc
 defR reg d acc =
     case d of
@@ -1349,6 +1456,8 @@ defR reg d acc =
             acc |> rword 2 |> rname n |> rlist (paramR reg) params |> exprR reg body
 
 
+{-| Folds in what a closure expression records beside its body.
+-}
 closureInfoR : Mono.SpecializationRegistry -> Mono.ClosureInfo -> RAcc -> RAcc
 closureInfoR reg info acc =
     acc
@@ -1361,16 +1470,22 @@ closureInfoR reg info acc =
         |> rmaybe (captureAbiR reg) info.captureAbi
 
 
+{-| Folds in a closure kind by its number.
+-}
 closureKindR : Mono.ClosureKind -> RAcc -> RAcc
 closureKindR (Mono.Known (Mono.ClosureKindId k)) =
     rint k
 
 
+{-| Folds in the types of a capture ABI.
+-}
 captureAbiR : Mono.SpecializationRegistry -> Mono.CaptureABI -> RAcc -> RAcc
 captureAbiR reg abi acc =
     acc |> rlist (rtype reg) abi.captureTypes |> rlist (rtype reg) abi.paramTypes |> rtype reg abi.returnType
 
 
+{-| Folds in what a call records beside its callee, arguments and type.
+-}
 callInfoR : Mono.SpecializationRegistry -> Mono.CallInfo -> RAcc -> RAcc
 callInfoR reg info acc =
     acc
@@ -1411,6 +1526,8 @@ callInfoR reg info acc =
         |> rmaybe (callbackStampR reg) info.callbackStamp
 
 
+{-| Folds in a callback stamp, the code a call's callback argument is known to be.
+-}
 callbackStampR : Mono.SpecializationRegistry -> Mono.CallbackStamp -> RAcc -> RAcc
 callbackStampR reg stamp acc =
     case stamp of
@@ -1424,6 +1541,8 @@ callbackStampR reg stamp acc =
             acc |> rword 3 |> rspec reg specId |> rlist (rtype reg) types
 
 
+{-| Folds in the kind of container that a path step reads from.
+-}
 containerR : Mono.ContainerKind -> RAcc -> RAcc
 containerR kind acc =
     case kind of
@@ -1440,6 +1559,8 @@ containerR kind acc =
             acc |> rword 4 |> rstr n
 
 
+{-| Folds in the path of a destructuring, from the last step to the root.
+-}
 pathR : Mono.SpecializationRegistry -> Mono.MonoPath -> RAcc -> RAcc
 pathR reg path acc =
     case path of
@@ -1456,6 +1577,8 @@ pathR reg path acc =
             acc |> rword 4 |> rname n |> rtype reg t
 
 
+{-| Folds in the path of a decision-tree test, from the last step to the root.
+-}
 dtPathR : Mono.SpecializationRegistry -> Mono.MonoDtPath -> RAcc -> RAcc
 dtPathR reg path acc =
     case path of
@@ -1469,6 +1592,8 @@ dtPathR reg path acc =
             acc |> rword 3 |> rtype reg t |> dtPathR reg rest
 
 
+{-| Folds in which form of union a tested constructor belongs to.
+-}
 ctorOptsR : Can.CtorOpts -> RAcc -> RAcc
 ctorOptsR opts =
     rword
@@ -1484,6 +1609,8 @@ ctorOptsR opts =
         )
 
 
+{-| Folds in a test of a decision tree's chain.
+-}
 testR : DTest.Test -> RAcc -> RAcc
 testR test acc =
     case test of
@@ -1509,6 +1636,8 @@ testR test acc =
             acc |> rword 7 |> rbool b
 
 
+{-| Folds in the test of one branch of a decision tree's fan-out.
+-}
 fanTestR : DTest.FanTest -> RAcc -> RAcc
 fanTestR test acc =
     case test of
@@ -1525,6 +1654,8 @@ fanTestR test acc =
             acc |> rword 4 |> rstr s
 
 
+{-| Folds in a decision tree, with the expressions in its leaves.
+-}
 deciderR : Mono.SpecializationRegistry -> Mono.Decider Mono.MonoChoice -> RAcc -> RAcc
 deciderR reg decider acc =
     case decider of

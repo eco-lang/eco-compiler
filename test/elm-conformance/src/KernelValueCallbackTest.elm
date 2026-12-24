@@ -1,12 +1,18 @@
 module KernelValueCallbackTest exposing (main)
 
-{-| Polymorphic kernels used as function values at Int, Float and Char, with their results read
-by compiled code (plans/eco-span-02, G2). Before the typed kernel values pass, such a closure took
-or returned its type variable boxed (`Json.Decode.succeed` as a value was
-`(!eco.value) -> !eco.value` at Int); the runtime converted at each call. Every closure here must
-give the same results under every compiler. `Debug.log` is a control: it was already typed.
+{-| Polymorphic kernels used as function values at Int, Float and Char, with their results read by
+compiled code.
 
-Recorded from Elm on node.
+Such a kernel takes and returns the values of its type variables boxed, while compiled code expects
+a function on Int, Float or Char to use raw ones. `Compiler.PreMono.TypedKernelValues` makes a typed
+lambda for the kernel. A closure made without it takes and returns boxed values, and relies on the
+runtime to convert them at each call. The results must be the same either way. The kernels are
+`Json.Decode.succeed` and `null`, `Task.succeed` and `fail`, and `Debug.todo`, which is only
+selected in a branch that is not taken. The `String.foldl` and `foldr` rows are partial applications
+whose accumulators are Int, Float and Char. `Debug.log` is a control: another pass gives it its
+type.
+
+The expected values are recorded from Elm on node.
 
 -}
 
@@ -33,26 +39,39 @@ import Json.Decode as D
 import Task
 
 
+{-| The Int values the kernels are applied to.
+-}
 ints : List Int
 ints =
     [ 3, 4, 5 ]
 
 
+{-| The Float values the kernels are applied to.
+-}
 floats : List Float
 floats =
     [ 1.5, 2.25 ]
 
 
+{-| The Char values the kernels are applied to.
+-}
 chars : List Char
 chars =
     [ 'a', 'b', 'c' ]
 
 
+{-| Runs `decoder` on the JSON text `null`, which suits `succeed` and `null` decoders.
+-}
 runAll : D.Decoder a -> Maybe a
 runAll decoder =
     D.decodeString decoder "null" |> Result.toMaybe
 
 
+{-| The results of the four task sequences.
+
+`Recovered` carries the values of the failed tasks, doubled by the error handler.
+
+-}
 type Msg
     = GotInts (List Int)
     | GotFloats (List Float)

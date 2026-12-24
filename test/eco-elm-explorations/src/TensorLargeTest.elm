@@ -1,8 +1,14 @@
 module TensorLargeTest exposing (main)
 
-{-| A 10^6-element F64 tensor through `add`, `reshape` and `sum` 50 times
-(plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md; 8 MB tensors exercise plan 02's large
-object placement and their reclamation by minor collections). Only the result is checked.
+{-| Each tensor here has 1,000,000 `F64` elements, about 8 MB, far above the size from which the
+native runtime allocates an object as a large one. The program makes many of them in turn, and
+most soon become garbage, so an error in how such objects are placed or reclaimed could lose
+elements or exhaust memory. Their reclamation by minor collections is what the program is meant to
+exercise.
+
+It adds 0.5 to every element 50 times, reshaping along the way, and the assertions check the size,
+sum and shape of the final tensor. They do not check how much memory is used.
+
 -}
 
 -- CHECK: size: 1000000
@@ -13,11 +19,16 @@ import Tensor exposing (DType(..), Tensor)
 import TensorTestHelp exposing (ints, run)
 
 
+{-| The tensor added at each step. Despite the name, its elements are 0.5.
+-}
 ones : Tensor
 ones =
     Maybe.withDefault (Tensor.fromFloatList []) (Tensor.fill F64 [ 1000000 ] 0.5)
 
 
+{-| Returns `acc` with `ones` added, of shape `[1000,1000]` when `i` is even and `[1000000]` when
+it is odd.
+-}
 step : Int -> Tensor -> Tensor
 step i acc =
     let

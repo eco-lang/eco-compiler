@@ -1,12 +1,19 @@
 module TestLogic.Generate.CodeGen.TypeDescsTest exposing (suite)
 
-{-| The `names.typeDescs` variants of the type-table uniqueness (CGEN\_035), dbg
-type id (CGEN\_036) and type-table metadata checks, with the descriptor-to-table
-oracle (CGEN\_109), on every program of the standard `SourceIR` catalogue
-(`SourceIR.Suite.StandardTestSuites.expectSuite`), as
-`TestLogic.Generate.CodeGen.TypeDescs.expectTypeDescs` lists them. One suite
-compiles each program once with the switch on and once with it off, rather than
-three suites compiling it three times.
+{-| Runs the type descriptor checks on every program in the standard catalogue, so
+that a compiler change which leaves a descriptor out, names it wrongly or describes
+its type differently from the type table fails a test on many programs rather than
+on a hand-picked few.
+
+The fixture is the catalogue of source programs that
+`SourceIR.Suite.StandardTestSuites` gathers. What is checked of each is listed in
+`TestLogic.Generate.CodeGen.TypeDescs`: the descriptors' names and order, the
+references to them, their metadata, and their agreement with the type table of the
+same program.
+
+These are one suite, not one for each group of checks, so that a program is compiled
+only twice, once with `names.typeDescs` on and once with it off.
+
 -}
 
 import SourceIR.Suite.StandardTestSuites as StandardTestSuites
@@ -14,7 +21,8 @@ import Test exposing (Test)
 import TestLogic.Generate.CodeGen.TypeDescs exposing (expectTypeDescs)
 
 
-{-| The standard catalogue run through `expectTypeDescs`.
+{-| A test group that checks each program of the standard catalogue with
+`expectTypeDescs`.
 -}
 suite : Test
 suite =

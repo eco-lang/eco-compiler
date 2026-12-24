@@ -3,8 +3,9 @@ module TestLogic.Generate.MonoFunctionArity exposing (expectFunctionArityMatches
 {-| Checks a program that has been through the global optimizer for functions
 whose parameter lists disagree with the arity of their types, and for calls
 that pass a function more arguments than its type accepts. Without it, a
-monomorphized graph in which the two disagree would pass unnoticed to code
-generation.
+monomorphized graph in which the two disagree could pass unnoticed to code
+generation: a build looks for closures and tail functions of the wrong arity
+only when `mono.validate` is on, and it is off by default.
 
 In the monomorphized IR (`Compiler.IR.Mono`) a function type is an
 `MFunction` holding a list of parameter types and a result type, and that
@@ -31,8 +32,8 @@ reports:
     count different from the stage arity of the node's type;
   - a `MonoTailFunc` node whose parameter count differs from the stage arity
     of its type. The global optimizer re-types a tail function so that its
-    first stage holds exactly its parameters (GOPT\_001,
-    `Staging.regroup`), so a tail function that returns a
+    first stage holds exactly its parameters
+    (`Compiler.MonoOpt.Staging.regroup`), so a tail function that returns a
     function has a later stage of its own;
   - a `MonoCall` with more arguments than the flattened arity of its callee's
     type, when that arity is above 0. A call with fewer arguments, a partial

@@ -1,16 +1,18 @@
 module Compiler.GenerateMlir.ArrayGetIntrinsicTest exposing (suite)
 
-{-| Tests that a call of elm/core's `Elm.JsArray.unsafeGet` alias on a `JsArray Int`
-is emitted as an inline `eco.span.load` over an `!eco.span.cursor<array, int>` (the
-`eco.array.get` of before plans/eco-span-03 follow-up 2), not as a call of the alias's shared
-specialization and the boxing kernel (plans/constructor-representation-followups.md
-F5b, `Expr.coreIntrinsicHome`).
+{-| Tests that reading an element of a `JsArray Int` through `Elm.JsArray.unsafeGet`
+is emitted as an inline load. That function is an alias of the kernel function of
+the same name, and the intrinsics are listed under the kernel's module, `JsArray`.
+If `Compiler.GenerateMlir.Expr.coreIntrinsicHome` did not map the alias's module to
+it, the program would still be correct, but the read would be a call.
 
-The program reads element 1 of `JsArray.push 5 (JsArray.push 4 JsArray.empty)`. It is compiled
-with the post-mono inliner off: with it on, the inliner inlines the alias into a
-direct kernel call, which already reaches the intrinsic, so only the alias call
-itself shows whether the alias's module is matched against the `JsArray`
-intrinsics.
+The program reads element 1 of `JsArray.push 5 (JsArray.push 4 JsArray.empty)`. It is
+compiled with the post-monomorphization inliner off, so that the inliner cannot
+replace the call of the alias by a call of the kernel, which needs no such mapping.
+
+The one test checks that the MLIR text has an `eco.span.load` and the cursor type
+`eco.span.cursor<array, int>`, and does not mention `Elm_Kernel_JsArray_unsafeGet_Int`,
+the kernel's variant for an Int index.
 
 -}
 
@@ -29,6 +31,8 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The test that the read is inline.
+-}
 suite : Test
 suite =
     describe "Compiler.GenerateMlir: Elm.JsArray alias calls reach the JsArray intrinsics"
@@ -48,6 +52,8 @@ suite =
         ]
 
 
+{-| The production configuration with the post-monomorphization inliner off.
+-}
 noPostMonoInline : Config.EcoConfig
 noPostMonoInline =
     let
@@ -60,7 +66,8 @@ noPostMonoInline =
     { cfg | inline = { inline | postMono = False } }
 
 
-{-| `testValue = JsArray.unsafeGet 1 (JsArray.push 5 (JsArray.push 4 JsArray.empty))`.
+{-| The module `TestMod`, whose one definition is
+`testValue = JsArray.unsafeGet 1 (JsArray.push 5 (JsArray.push 4 JsArray.empty))`.
 -}
 program =
     let

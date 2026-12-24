@@ -6,10 +6,11 @@ closure reads: `scale` is read inside the `List.foldl` callback that computes th
 ## eco
 
 The fused path compiles the item's writes from its body, and the closure that defines the lambda
-must be generated too (PR #54 part 1). Substituting `scale` into the nested callback would change
-that callback's body but not its lambda id, so generating the lambda as written as well would give
-one id two bodies (MONO_019); `Reify.letInNode` binds `scale` around the write instead and leaves
-the callback as written (plans/fused-encoder-item-bindings.md).
+must be generated too, so the nested callback is reached from both. One lambda id must identify one
+body. Substituting `scale` into the callback for the fused path would change its body but not its
+id, and one id would then have two bodies. `letInNode`
+(compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm) binds `scale` around the write instead
+and leaves the callback as written.
 
 -}
 
@@ -21,10 +22,14 @@ import Bytes.Encode as E
 import Html exposing (text)
 
 
+{-| One element of the encoded list. It is written as one number, the sum of `vs` times twice `k`.
+-}
 type alias Item =
     { k : Int, vs : List Int }
 
 
+{-| Encodes each item as 32 bits, with a lambda written at the `List.map` call.
+-}
 encodeItems : List Item -> Bytes
 encodeItems items =
     E.encode
@@ -42,6 +47,8 @@ encodeItems items =
         )
 
 
+{-| Reads back two 32-bit numbers, or gives `[]` if the decode fails.
+-}
 decodeTwo : Bytes -> List Int
 decodeTwo bytes =
     D.decode (D.map2 (\a b -> [ a, b ]) (D.unsignedInt32 BE) (D.unsignedInt32 BE)) bytes

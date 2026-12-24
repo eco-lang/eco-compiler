@@ -1,17 +1,17 @@
 module Compiler.MonoOpt.CseTest exposing (suite)
 
-{-| Tests for `Compiler.MonoOpt.Cse.run`, chiefly its hash mode
-(plans/seqdict-hash-once-per-function.md): repeated `FNV.hash` calls of one
-value in a function body are bound once, seeing through the `let` aliases the
-inliner introduces, and never merged when an alias would change which variable
-is meant.
+{-| Tests for `Compiler.MonoOpt.Cse.run`, chiefly its hash mode, which binds
+repeated `FNV.hash` calls of one value in a function body once. The calls can name
+the value through different _aliases_, names bound by `let a = k`, whose _root_ is
+`k`; inlining introduces such names. A fault in following them would either leave a
+hash computed twice or merge the hashes of two different values.
 
 Each case runs the pass on a one-spec graph, `graphOf body`, built by hand so
 that the test controls exactly which variables are aliases. The body is a
-nullary `MonoDefine`; the variables it reads (`k`, `j`, `c`, `other`) are free,
-which the pass does not mind. `hash v` is `FNV.hash v` with the kernel key the
+nullary `MonoDefine`; variables such as `k`, `j` and `c` are free in it, which the
+pass does not mind. `hash v` is `FNV.hash v` with the kernel key the
 pass looks for, `( "Eco", "FNV", "hash" )`. After the pass, `hashArgs` lists the
-argument of every hash call left in the body, in tree order, so a merge shows
+variable each hash call left in the body is given, in tree order, so a merge shows
 as one call fewer, and a merge bound with the root shows as the root's name.
 
 The tests establish, in `HashOnly` mode unless said otherwise:
@@ -28,13 +28,14 @@ The tests establish, in `HashOnly` mode unless said otherwise:
   - An alias whose name is rebound by a non-alias `let`, or whose root is
     rebound by a local tail function's parameter or by a closure's parameter,
     is not followed past the rebinding.
-  - Inside a closure the alias map is empty: two hashes of a captured alias are
-    merged as a hash of the alias, never of a root the closure does not see.
-  - A body with one hash call is left as it was; a hash of a call, not of a
+  - Inside a closure the alias map is empty: two hashes of an alias bound
+    outside it are merged as a hash of the alias, not of its root, which the
+    closure might not capture.
+  - The hash call of a body with only one still names the alias; a hash of a call, not of a
     variable, is not a candidate; a repeated pure call other than a hash is not
     merged in `HashOnly` mode but is in `General` mode, which also merges
     aliased hashes.
-  - `hashGroups` counts the hash groups.
+  - Two aliased hashes of one root give a `hashGroups` and a `hashMerged` of 1.
 
 Among what is not tested: hash calls in `case` decision trees, destructuring
 binders, tail-function bodies as spec nodes (`MonoTailFunc`), and the
@@ -126,7 +127,7 @@ suite =
         ]
 
 
-{-| A test that runs the hash mode on `body` and expects the hash arguments
+{-| Builds a test that runs the hash mode on `body` and expects the hash arguments
 `expected` to be left, in tree order.
 -}
 argsAfter : String -> MonoExpr -> List String -> Test
@@ -135,11 +136,16 @@ argsAfter name body expected =
         \_ -> Expect.equal expected (hashArgsAfter Cse.HashOnly body)
 
 
+{-| Returns settings for `mode` with no cost floor and room for 64 groups in a body.
+-}
 config : Cse.Mode -> Cse.Config
 config mode =
     { minCost = 0, maxPerDef = 64, mode = mode }
 
 
+{-| Returns `body` as the pass leaves it, or `MonoUnit`, which holds no call, if the
+definition is gone.
+-}
 bodyAfter : Cse.Mode -> MonoExpr -> MonoExpr
 bodyAfter mode body =
     case Cse.run (config mode) (graphOf body) of
@@ -152,6 +158,8 @@ bodyAfter mode body =
                     MonoUnit
 
 
+{-| Returns the `hashArgs` of `body` after the pass.
+-}
 hashArgsAfter : Cse.Mode -> MonoExpr -> List String
 hashArgsAfter mode body =
     hashArgs (bodyAfter mode body)
@@ -161,38 +169,51 @@ hashArgsAfter mode body =
 -- FIXTURE
 
 
+{-| The module the fixture's global and closures are named in.
+-}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "author", "proj" ) "M"
 
 
+{-| The type of the variables that are hashed or compared.
+-}
 valTy : Mono.MonoType
 valTy =
     Mono.MString
 
 
+{-| The type given to the body and to the lists, `let`s and `if`s in it, whatever
+they hold.
+-}
 bodyTy : Mono.MonoType
 bodyTy =
     Mono.mList Mono.MInt
 
 
+{-| The reference to the kernel function behind `FNV.hash`.
+-}
 hashKernel : MonoExpr
 hashKernel =
     MonoVarKernel A.zero "Eco" "FNV" "hash" (Mono.mFunction Mono.topLegacy [ valTy ] Mono.MInt)
 
 
+{-| Builds the call `FNV.hash v` of the local variable `v`.
+-}
 hash : String -> MonoExpr
 hash v =
     MonoCall A.zero hashKernel [ local v ] Mono.MInt Mono.defaultCallInfo
 
 
+{-| Builds a reference to the local variable `v`.
+-}
 local : String -> MonoExpr
 local v =
     MonoVarLocal v valTy
 
 
-{-| A call of the global `name` with no arguments' worth of meaning: a call the
-pass will not treat as a hash, standing for "some other value".
+{-| Builds a call of spec 0 on the local variable `name`. It is not a hash, and
+stands for some other value.
 -}
 call : String -> MonoExpr
 call name =
@@ -211,31 +232,44 @@ compareAB =
         Mono.defaultCallInfo
 
 
+{-| Builds `let n = m in body`, which makes `n` an alias of the variable `m`.
+-}
 alias : String -> String -> MonoExpr -> MonoExpr
 alias n m body =
     MonoLet (Mono.MonoDef n (local m)) body bodyTy
 
 
+{-| Builds `let n = bound in body`.
+-}
 letIn : String -> MonoExpr -> MonoExpr -> MonoExpr
 letIn n bound body =
     MonoLet (Mono.MonoDef n bound) body bodyTy
 
 
+{-| Builds a `let` of the local tail function `name`, with the one parameter `param`
+and the body `bound`. The `let`'s own body is the variable `k`.
+-}
 tailDef : String -> String -> MonoExpr -> MonoExpr
 tailDef name param bound =
     MonoLet (Mono.MonoTailDef name [ ( param, valTy ) ] bound) (local "k") bodyTy
 
 
+{-| Builds a list of `items`, all of which are evaluated whenever the list is.
+-}
 list : List MonoExpr -> MonoExpr
 list items =
     MonoList A.zero items bodyTy
 
 
+{-| Builds `if c then yes else no`.
+-}
 ifThen : MonoExpr -> MonoExpr -> MonoExpr
 ifThen yes no =
     MonoIf [ ( MonoVarLocal "c" Mono.MBool, yes ) ] no bodyTy
 
 
+{-| Builds a closure `\param -> body` that lists no captures.
+-}
 closure : String -> MonoExpr -> MonoExpr
 closure param body =
     MonoClosure
@@ -251,7 +285,7 @@ closure param body =
         (Mono.mFunction Mono.topLegacy [ valTy ] bodyTy)
 
 
-{-| A one-spec graph whose spec 0 is a nullary `MonoDefine` of `body`.
+{-| Builds a one-spec graph whose spec 0 is a nullary `MonoDefine` of `body`.
 -}
 graphOf : MonoExpr -> Mono.MonoGraph
 graphOf body =
@@ -287,7 +321,7 @@ graphOf body =
 -- INSPECTION
 
 
-{-| The argument names of the hash calls in `e`, in tree order (bound
+{-| Returns the names of the variables hashed in `e`, in tree order (bound
 expression before body, elements left to right).
 -}
 hashArgs : MonoExpr -> List String
@@ -300,7 +334,7 @@ hashArgs e =
             List.concatMap hashArgs (children e)
 
 
-{-| The number of hash calls in `e`, whatever their argument.
+{-| Returns the number of hash calls in `e`, whatever their argument.
 -}
 hashCalls : MonoExpr -> Int
 hashCalls e =
@@ -312,6 +346,8 @@ hashCalls e =
             List.sum (List.map hashCalls (children e))
 
 
+{-| Returns the number of `Utils.compare` calls in `e`, without looking inside one.
+-}
 compareCalls : MonoExpr -> Int
 compareCalls e =
     case e of
@@ -322,6 +358,9 @@ compareCalls e =
             List.sum (List.map compareCalls (children e))
 
 
+{-| Returns the direct subexpressions of `e` in tree order, for the kinds of expression
+the fixtures build, and nothing for other kinds.
+-}
 children : MonoExpr -> List MonoExpr
 children e =
     case e of

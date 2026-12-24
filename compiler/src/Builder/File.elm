@@ -7,18 +7,19 @@ module Builder.File exposing
     , withStreamingWriter
     )
 
-{-| The builder keeps caches on disk and decides what to rebuild by comparing
-files, and this module is the small set of file operations it does that with.
+{-| The builder keeps caches on disk and decides what to rebuild partly by when
+files were last changed. This module is the small set of file operations it does
+that with.
 
 Three facts shape the module. A cache file may be missing or damaged, and either
 way the builder should rebuild rather than stop, so `readBinary` treats both as
-absent. Every other read or write here is expected to succeed, and an IO error
-crashes the program instead of being returned. And a package's source is text,
-so it is copied as UTF-8 strings, and only the files a build needs are kept:
-`src/`, `elm.json`, `LICENSE` and `README.md`.
+absent. Most other reads and writes here are expected to succeed, and an IO error
+crashes the program; `readUtf8OrError` is the one that returns the error instead.
+And a package's source is taken to be text, so it is copied as UTF-8 strings, and
+only `src/`, `elm.json`, `LICENSE` and `README.md` are kept.
 
-A modification time (`Time`) is what staleness is judged by. It is stored in
-cache files as a count of milliseconds since the epoch.
+A modification time (`Time`) helps to tell whether a file has changed. It is
+stored in cache files as a count of milliseconds since the epoch.
 
 
 # File Modification Time
@@ -87,8 +88,8 @@ getTime path =
     Task.map Time (Utils.dirGetModificationTime path)
 
 
-{-| The modification time at the epoch, 0 milliseconds. It stands in where
-there is no file to take a time from.
+{-| The modification time at the epoch, 0 milliseconds, for use where no file's
+time is at hand.
 -}
 zeroTime : Time
 zeroTime =
@@ -114,12 +115,12 @@ writeBinary toEncoder path value =
 
 
 {-| Reads and decodes the file at `path`, giving `Nothing` when there is no
-file there, when it cannot be read, or when `decoder` fails on it.
+file there, when it cannot be read, or when `decoder` fails on it. The result
+does not tell a damaged file from a missing one.
 
-In the last two cases a "Corrupt File" box naming the path and the error is
-printed to stderr first. Its byte offset is always 0, because
-`Utils.Main.binaryDecodeFileOrFail` reports no position. A caller cannot tell a
-damaged file from a missing one.
+When there is a file but reading or decoding it fails, a "Corrupt File" box
+naming the path and the error is printed to stderr first. Its byte offset is
+always 0, the only position `Utils.Main.binaryDecodeFileOrFail` gives.
 
 -}
 readBinary : Bytes.Decode.Decoder a -> FilePath -> Task Never (Maybe a)
@@ -202,8 +203,10 @@ readUtf8 path =
 
 
 {-| Reads the file at `path` as a UTF-8 string, failing with the `IOError` when it
-cannot be read. An invalid UTF-8 sequence reads as U+FFFD, as `Codec.Utf8.decode`
-describes.
+cannot be read. An empty `path` fails with `FileNotFound ""`.
+
+Invalid UTF-8 is not an error. `Codec.Utf8.decode` describes the text it gives.
+
 -}
 readUtf8OrError : FilePath -> Task IOError String
 readUtf8OrError path =
@@ -223,9 +226,10 @@ readUtf8OrError path =
 {-| Unpacks a package archive into `destination`, keeping only `src/`,
 `elm.json`, `LICENSE` and `README.md`.
 
-The first entry of the archive is taken to be its root directory, and its path
-is cut from the front of every other entry's path. The files are written as
-UTF-8 text. An empty archive writes nothing.
+The first entry of the archive is taken to be its root directory and is not
+written. As many characters as its path has are cut from the front of each other
+entry's path. The files are written as UTF-8 text. An empty archive writes
+nothing.
 
 -}
 writePackage : FilePath -> Zip.Archive -> Task Never ()
@@ -277,13 +281,12 @@ writeEntry destination root entry =
 
 {-| Copies a package's source from the directory `source` into
 `destination`, keeping the same files as `writePackage`: `elm.json`, `LICENSE`,
-`README.md` and everything under `src/`. Nothing else is copied, so build
-artifacts in `source` are left behind and the package is built afresh from the
-copy. This lets a package whose source may be read-only, such as an installed
-kernel, be built in a writable cache.
+`README.md` and the files under `src/`. Build artifacts beside them are left
+behind, so the copy can be built afresh, and `source` itself is not written to.
 
 Any of the four that does not exist is skipped. Files are copied as UTF-8 text,
-and the program crashes on an IO error.
+so one that is not valid UTF-8 may be changed by the copy. The program crashes on
+an IO error.
 
 -}
 copyPackageSource : FilePath -> FilePath -> Task Never ()
@@ -295,20 +298,19 @@ copyPackageSource source destination =
         [ "elm.json", "LICENSE", "README.md", "src" ]
 
 
-{-| Computes a short string that changes when the package source in `source`
-changes. It is built from the relative path, size and modification time of
-`elm.json` and of every file under `src/`, sorted by path, and records how many
-files there were and two hashes of that list. An edit that changes a file's size
-or modification time, an addition, a removal or a rename changes it, barring a
-hash collision. `LICENSE` and `README.md` are not part of it.
+{-| Computes a short string for telling whether the package source in `source`
+has changed. It is built from the relative path, size and modification time of
+`elm.json` and of the files under `src/`, sorted by path, and records how many
+files there were and two hashes of that list. Changing a file's size or
+modification time, or adding, removing or renaming a file, gives another string,
+barring a hash collision. File contents are not read, and `LICENSE` and
+`README.md` are not part of it.
 
 A missing `elm.json` or `src/` is skipped rather than reported, so a directory
 with neither still gets a fingerprint.
 
-The hashes are the narrow `Eco.Hash.stringWithSeed`, whose results the
-`Eco.Hash` docstring says agree between the compiler's builds for strings with
-no character above U+FFFF, so for such paths a fingerprint written by one build
-matches the one another computes.
+The hashes are made by `Eco.Hash.stringWithSeed`, one of those that the
+`Eco.Hash` docstring says may be compared between programs.
 
 -}
 fingerprintPackageSource : FilePath -> Task Never String
@@ -415,7 +417,8 @@ copyPath source destination =
 -- ====== EXISTS ======
 
 
-{-| Tells whether a file exists at `path`.
+{-| Tells whether a file exists at `path`. A directory is not a file here, and a
+path that cannot be examined counts as having none.
 -}
 exists : FilePath -> Task Never Bool
 exists path =
@@ -426,7 +429,8 @@ exists path =
 -- ====== REMOVE FILES ======
 
 
-{-| Removes the file at `path`, doing nothing when there is no file there.
+{-| Removes the file at `path`, doing nothing when there is no file there. The
+program crashes if a file that is there cannot be removed.
 -}
 remove : FilePath -> Task Never ()
 remove path =
@@ -445,11 +449,12 @@ remove path =
 -- ====== STREAMING ======
 
 
-{-| Opens `path` for writing, runs `callback` with a function that appends a
-string to the file, closes the file, and gives the callback's result.
+{-| Opens `path` for writing, emptying a file already there, runs `callback` with
+a function that appends a string to the file as UTF-8, closes the file, and gives
+the callback's result. The program crashes on an IO error.
 
-The program crashes on an IO error, and a crash inside `callback` leaves the
-file unclosed.
+The strings follow one another in the file when each append is started after the
+one before has finished.
 
 -}
 withStreamingWriter :

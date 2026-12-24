@@ -1,8 +1,12 @@
 module ProcessRunSignalledTest exposing (main)
 
-{-| A program killed by a signal reports -1, as node does (plans/eco-system-library.md
-Phase 5 step 5.4, E.4). Split out of ProcessRunExitCodeTest so that the JVM, where the JDK
-reports a death by signal n as exit status 128+n, can skip this case alone.
+{-| A program killed by a signal has no exit code of its own, so `ChildProcess.run` fails with a
+`ProgramError` whose `exitCode` is -1, as in node. The test runs a shell that kills itself with
+`SIGKILL` and checks that code.
+
+It is separate from ProcessRunExitCodeTest so that the JVM can skip this case alone: the JDK reports
+a death by signal n as exit status 128+n.
+
 -}
 
 -- SKIP-JVM: death by signal is exit 128+n on the JVM (JDK)

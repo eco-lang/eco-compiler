@@ -1,11 +1,11 @@
 module EraseWrapperSetDictTest exposing (main)
 
-{-| elm/core's `Set`, itself a wrapper around a `Dict`, and a `Dict` whose
-values are wrappers, under `EraseWrappers` (plans/constructor-representation-levels.md
-E1a): set operations, set equality (two sets built in different orders, whose
-trees may differ, are equal), membership, folding, and `Dict` lookups and
-updates of wrapped values. The results are the same whether or not the wrappers
-are erased.
+{-| elm/core's `Set`, itself a wrapper around a `Dict`, and a `Dict` whose values are wrappers give
+the same results whether or not the compiler holds those wrappers as their bare field.
+
+The checks cover set operations, membership and printing, equality of sets, and `Dict` lookup,
+update, fold and equality with wrapped values. The equal sets, and the equal dicts, are built in
+different orders, because the trees inside may then differ although the contents do not.
 
 -}
 
@@ -25,10 +25,14 @@ import Html exposing (text)
 import Set
 
 
+{-| A wrapper of a `String`, used as the value type of the `Dict`.
+-}
 type Tag
     = Tag String
 
 
+{-| Returns the string inside a `Tag`.
+-}
 unTag : Tag -> String
 unTag (Tag s) =
     s

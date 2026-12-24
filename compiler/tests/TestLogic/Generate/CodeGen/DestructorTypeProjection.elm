@@ -11,14 +11,13 @@ A field of type `Int`, `Float` or `Char` can be stored unboxed in a
 constructor, as `i64`, `f64` or `i32`; `TestLogic.Generate.CodeGen.Invariants`
 calls these types _unboxable_. When generated code destructures such a value,
 the `eco.project.custom` op that reads the field should give the field at its
-own type. A projection whose result an `eco.unbox` immediately turns into
-the primitive is taken here as the sign that destructuring did not use the
-field's specialised type. This module calls
-that pair a _spurious unbox_: an `eco.unbox` with one operand and one result,
-whose result type is unboxable and whose operand is the result of an
+own type. A projection whose result an `eco.unbox` turns into the primitive is
+taken here as the sign that destructuring did not use the field's specialised
+type. This module calls that pair a _spurious unbox_: an `eco.unbox` with one operand and one
+result, whose result type is unboxable and whose operand is the result of an
 `eco.project.custom`. Every Int, Float and Char constructor field is stored
 unboxed whatever its index (`Compiler.GenerateMlir.Types.computeCtorLayout`
-has no index cap, HEAP\_019), so the rule applies at every `field_index`.
+has no index cap), so the rule applies at every `field_index`.
 
 `expectDestructorTypeProjection` compiles a source module and fails when the
 generated MLIR holds a spurious unbox. `countProjectionUnboxSequences` counts the
@@ -27,9 +26,9 @@ count with the number it expects, and `countCustomProjections` counts the
 `eco.project.custom` ops, so that a focused test can make sure its match was
 not optimised away.
 
-Both search every op nested inside the module's top-level `func.func` ops,
-and find the op that defines an `eco.unbox` operand by its SSA name within the
-same function. An operand that no op in the function defines, such as a
+The search for spurious unboxes covers every op nested inside the module's
+top-level `func.func` ops, and finds the op that defines an `eco.unbox` operand
+by its SSA name within the same function. An operand that no op in the function defines, such as a
 function or block argument, is never reported.
 
 `checkRecordFieldProjection` checks records for a _raw read of a boxed field_:
@@ -38,18 +37,19 @@ reports every `eco.project.record` from a heap object of a field the layout
 stores boxed whose result is an unboxable primitive (reading a boxed pointer as
 a primitive loads the pointer's bits). Because it reads the layout from `Types`
 rather than assuming a fixed slot cap, it stays valid as the layout changes;
-with no index cap, a primitive record field is never boxed. `countRecordProjections` counts the `eco.project.record` ops, so that
-a focused test can make sure its record pattern was not optimised away.
+with no index cap, an Int, Float or Char record field is never boxed.
+`countRecordProjections` counts the `eco.project.record` ops, so that a focused
+test can make sure its record pattern was not optimised away.
 `hasProjectionOf` and `hasRecordProjectionOf` ask whether the module reads a
 given field index at a given result type, so that a focused test can pin the
 type a wide object's field is projected at.
 
 Among what is not checked (by `checkDestructorTypeProjection`): projections out
-of records, tuples and lists; the
-result type the `eco.project.custom` itself declares; and which constructor is
-projected, so a field whose type is not unboxable (and is therefore boxed) but
-is then unboxed would be reported. Such an unbox would be
-a type error, since an `eco.unbox` result is a primitive.
+of records, tuples and lists; the result type the `eco.project.custom` itself
+declares; an `eco.unbox` to `i1`, which is how a Bool field, always stored
+boxed, is read as a raw Bool; and which constructor is projected, so a field
+that is rightly boxed but is then unboxed to `i64`, `f64` or `i32` would be
+reported. Such an unbox would be a type error in any case.
 
 @docs expectDestructorTypeProjection, checkDestructorTypeProjection, countProjectionUnboxSequences, countCustomProjections
 @docs checkRecordFieldProjection, countRecordProjections
@@ -83,8 +83,8 @@ spurious unbox.
 It fails with a message starting `Compilation failed:` when
 compilation fails. Otherwise it fails as
 `TestLogic.Generate.CodeGen.Invariants.violationsToExpectation` describes,
-naming the `eco.project.custom` op of the first spurious unbox and the type it
-was unboxed to.
+naming for each spurious unbox its `eco.project.custom` op and the type it was
+unboxed to.
 
 -}
 expectDestructorTypeProjection : Src.Module -> Expectation
@@ -246,8 +246,8 @@ checkForSpuriousUnbox definingOps unboxOp =
 
 
 {-| Returns whether `op` is an `eco.project.custom`, the op that reads one field
-of a custom-type value. Any field may be stored unboxed: constructor layouts
-have no index cap (HEAP\_019).
+of a custom-type value. Its `field_index` does not matter: constructor layouts
+have no index cap, so a field at any index may be stored unboxed.
 -}
 isCustomProjection : MlirOp -> Bool
 isCustomProjection op =
@@ -281,6 +281,9 @@ hasRecordProjectionOf =
     hasProjectionNamed "eco.project.record"
 
 
+{-| Returns whether the module holds, at any depth, an op named `opName` whose
+`field_index` is `index` and whose single result has type `ty`.
+-}
 hasProjectionNamed : String -> Int -> MlirType -> MlirModule -> Bool
 hasProjectionNamed opName index ty mlirModule =
     findOpsNamed opName mlirModule

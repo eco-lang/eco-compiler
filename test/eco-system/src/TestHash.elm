@@ -1,17 +1,21 @@
 module TestHash exposing (hash, sameHash)
 
-{-| eco's value hash of a value, for tests: eco/system's `Hash` does not expose it
-(plans/hashed-self-hashing-constructors.md Phase 6), so it is read from the one entry of a `SeqSet`
-holding the value, which `SeqSet` hashes with the same kernel (`FNV.hash`, inline at a known type as
-`Hash.hash` was). `Debug.toString` of a `SeqSet` shows its internal structure, whose entry is
-`Entry <hash> <order> <element> True`. Tests only; -1 if the structure ever changes. It prints the value, so keep it to small ones; for two
-equal values of any size use `sameHash`.
-
+{-| Tests of eco's value hash need the hash of a value, which eco/system's `Hash` does not expose.
+This module, for tests only, gets it from a `SeqSet`, which hashes its elements with `FNV.hash`. In
+native code that hash can be computed inline where the type of the element is known.
 -}
 
 import SeqSet
 
 
+{-| Returns the hash of `x`, or -1 if it cannot be found.
+
+It is read from the text `Debug.toString` gives for a `SeqSet` holding only `x`. That text shows the
+set's internal structure, where the entry of `x` is `Entry <hash> <order> <element> True`; the -1 is
+for the case that the structure changes. The text contains the whole value, so keep `x` small. For
+two equal values of any size use `sameHash`.
+
+-}
 hash : a -> Int
 hash x =
     case String.split "Entry " (Debug.toString (SeqSet.insert x SeqSet.empty)) of
@@ -34,6 +38,8 @@ sameHash a b =
     SeqSet.member b (SeqSet.insert a SeqSet.empty)
 
 
+{-| Returns the digits at the start of `chars`, up to the first character that is not one.
+-}
 takeDigits : List Char -> List Char
 takeDigits chars =
     case chars of

@@ -4,9 +4,11 @@ module Compiler.GenerateMlir.KernelAbi exposing
     , deriveKernelInstanceAbi, callInstanceResultType, callInstanceArgTypes, selectsByResult
     )
 
-{-| A kernel function is implemented in C++, and the MLIR backend must declare
-and call it with exactly the C symbol and argument types the C++ side exports.
-This module decides both, for one use of a kernel at one set of types.
+{-| A kernel function is implemented outside Elm, under a fixed symbol and with
+fixed argument and result types, and generated code has to call it by exactly
+those. This module decides both for one use of a kernel at one set of types, except
+where the code that generates a call writes the symbol out itself, as for a call of
+`Debug.toString`.
 
 A _kernel instance_ is one kernel, named by `(prefix, home, name)`, used at one
 list of monomorphized argument types and one result type. The same kernel used
@@ -14,48 +16,39 @@ at different types is a different instance, and may need a different symbol or
 different ABI types. `KernelInstanceKey` names an instance, and
 `deriveKernelInstanceAbi` turns it into a `KernelInstanceAbi`.
 
-Two independent decisions are made for an instance.
+The symbol and the ABI types are two independent decisions.
 
-The symbol is `<prefix>_Kernel_<home>_<name>`. For a fixed list of
-`(home, name)` pairs, a primitive argument type selects a C++ variant whose
-symbol carries a `_Int`, `_Float` or `_Char` suffix: `Utils.compare`, `equal`,
-`notEqual`, `lt`, `le`, `gt` and `ge` on two arguments of the same primitive
-type; `String.fromNumber` and `Json.wrap` by their argument; `Basics.add`,
-`sub`, `mul` and `pow` on two Ints or two Floats; `List.cons` by its head;
-`JsArray.singleton`, `push` and `unsafeSet` by the element; `Scheduler.succeed`
-and `fail` and `Json.succeed` and `decodeNull` by the payload; `MVar.put` by the value; and `JsArray.unsafeGet`, `slice`, `appendN`, `initialize`,
-`initializeFromList` and `indexedMap`, which take `_Int` from an Int
-parameter. `JsArray.map`, `initialize`, `indexedMap` and `initializeFromList`
-also take a second suffix, `_Int`, `_Float` or `_Char`, from the element type
-of the array they return (as in `Elm_Kernel_JsArray_map_Int` and
-`Elm_Kernel_JsArray_initialize_Int_Float`): those variants store every
-element in that slot kind, which is how code compiled for an `Array Int`,
-`Array Float` or `Array Char` reads it, whatever kind the closure returns its
-result in. `List.map2` to `map5` take the same suffix from the element type of
-the list they return (as in `Elm_Kernel_List_map2_Int`), for the same reason:
-code compiled for a `List Int` reads each head as a raw Int (HEAP\_046). Every
-other instance keeps the unsuffixed symbol. The match is on `home`, `name`, the
-argument types and, for those eight, the result type; `prefix` is not
-consulted.
+The symbol is `<prefix>_Kernel_<home>_<name>`, the _root symbol_. Some kernels
+also have _variants_, made for an Int, a Float or a Char, whose symbols add the
+suffix `_Int`, `_Float` or `_Char` to it. What selects a variant depends on the
+kernel:
 
-A kernel whose type variable is used at an Int, Float or Char also gets the
-variant that takes or returns that primitive raw, chosen here from the call's
-own types (plans/primitive-boxing-elimination.md, REP\_BOX\_001), so that no
-primitive is boxed only to pass through the kernel's boxed root. Where the
-variable occurs only in the result (`Crash.crash`), the call's result type
-selects (`callInstanceResultType`); where it occurs in a parameter
-(`Scheduler.succeed` reached through an erased wrapper, for example), the
-call's argument types select (`callInstanceArgTypes`). Neither changes the
-monomorphizers, so both engines generate the same calls.
+  - The type of an argument, as for `List.cons` by the head, or the type two
+    arguments share, as for `Utils.compare`.
+  - The element type of the list or array the kernel returns, as for `List.map2`
+    and `JsArray.map`.
+  - The type of the result itself, as for `Crash.crash`.
+
+`JsArray.initialize`, `indexedMap` and `initializeFromList` can have two suffixes:
+`_Int` for their Int parameters, and then one for the element type, as in
+`Elm_Kernel_JsArray_initialize_Int_Float`. The `case` in the code of
+`kernelInstanceSymbol` lists the kernels for which this module selects a variant.
+It looks at `home` and `name` and not at `prefix`, and it gives an instance it does
+not list the root symbol.
 
 The ABI types are `Types.monoTypeToAbi` of each argument type and of the
 result type, whatever the symbol. An unsuffixed symbol therefore does not mean
 boxed arguments: an Int argument of an unsuffixed kernel is still an `i64`.
 
-This module is distinct from `Compiler.Monomorphize.KernelAbi`, which decides,
-independently of the backend, which type variables of a kernel's type stay
-boxed. The types chosen here are MLIR types, so this half belongs to the
-backend.
+A kernel's type can have a boxed type variable where a call has an Int, a Float
+or a Char. `callInstanceResultType` and `callInstanceArgTypes` put the call's own
+type into the instance in some of those places, so that the variant made for that
+type is selected. A value that the variant takes or returns raw is then not boxed
+for the call.
+
+This module is distinct from `Compiler.Monomorphize.KernelAbi`, which helps to
+decide, before code generation, which type variables of a kernel's type are
+boxed.
 
 
 # Backend ABI Policy
@@ -87,8 +80,7 @@ import Mlir.Mlir exposing (MlirType)
 There is one rule, `ElmDerived`: each argument and the result take the ABI type
 `Types.monoTypeToAbi` gives for its monomorphized type, so Int is `i64`, Float
 `f64`, Char `i32`, a `number` type variable `i64`, and every other type
-`!eco.value`. A kernel with no Int, Float or Char argument or result type
-therefore gets an all-`!eco.value` ABI under the same rule.
+`!eco.value`.
 
 -}
 type KernelBackendAbiPolicy
@@ -108,7 +100,7 @@ kernelBackendAbiPolicy =
 
 {-| One kernel at one set of monomorphized types: a kernel instance.
 
-`prefix`, `home` and `name` are the three parts of the unsuffixed C symbol,
+`prefix`, `home` and `name` are the three parts of the root symbol,
 `<prefix>_Kernel_<home>_<name>`, as in `Elm_Kernel_List_cons`.
 
 -}
@@ -121,7 +113,7 @@ type alias KernelInstanceKey =
     }
 
 
-{-| The C symbol and the MLIR ABI types with which one kernel instance is
+{-| The symbol and the MLIR ABI types with which one kernel instance is
 declared and called.
 -}
 type alias KernelInstanceAbi =
@@ -131,11 +123,11 @@ type alias KernelInstanceAbi =
     }
 
 
-{-| Returns the C symbol and MLIR ABI types for a kernel instance.
+{-| Returns the symbol and MLIR ABI types for a kernel instance.
 
 The symbol is `<prefix>_Kernel_<home>_<name>`, with a `_Int`, `_Float` or
-`_Char` suffix for the `(home, name)` pairs and argument types listed in this
-module's docstring. The ABI types are `Types.monoTypeToAbi` of each argument
+`_Char` suffix, or two, where the kernel has a variant for the instance's types,
+as this module's docstring describes. The ABI types are `Types.monoTypeToAbi` of each argument
 type and of the result type (the `ElmDerived` policy), chosen independently of
 the symbol, so an Int, Float or Char argument or result always has its own
 primitive MLIR type.
@@ -149,13 +141,11 @@ deriveKernelInstanceAbi key =
     }
 
 
-{-| Returns the C symbol for a kernel instance:
-`<prefix>_Kernel_<home>_<name>`, followed by `_Int`, `_Float` or `_Char` when
-`home`, `name` and the argument types match one of the cases below, and for
-the `JsArray` kernels that build an array from a function or a list, by the
-element suffix `resultElementSuffix` reads from the result type, and for
-`List.map2` to `map5` by the element suffix of the list they return. Any other
-instance, such as `Utils.compare` on two Strings, gets the unsuffixed symbol.
+{-| Returns the symbol for a kernel instance: the root symbol, followed by the
+suffix or suffixes of the variant where `home`, `name` and the argument types
+match one of the cases below. An instance that matches none, such as
+`Utils.compare` on two Strings, gets the root symbol, and so does one whose
+suffix comes out empty, such as `Crash.crash` with a String result.
 -}
 kernelInstanceSymbol : KernelInstanceKey -> String
 kernelInstanceSymbol key =
@@ -280,7 +270,7 @@ kernelInstanceSymbol key =
         ( "Json", "wrap", [ Mono.MChar ] ) ->
             suffixed "_Char"
 
-        -- A decoder holds an Int, Float or Char value raw (plans/eco-span-02, G3).
+        -- The suffix names the value the decoder succeeds with.
         ( "Json", "succeed", [ Mono.MInt ] ) ->
             suffixed "_Int"
 
@@ -299,7 +289,7 @@ kernelInstanceSymbol key =
         ( "Json", "decodeNull", [ Mono.MChar ] ) ->
             suffixed "_Char"
 
-        -- A Task holds an Int, Float or Char payload raw (plans/eco-span-02, G3).
+        -- The suffix names the payload.
         ( "Scheduler", "succeed", [ Mono.MInt ] ) ->
             suffixed "_Int"
 
@@ -356,7 +346,7 @@ kernelInstanceSymbol key =
         ( "JsArray", "appendN", [ Mono.MInt, _, _ ] ) ->
             suffixed "_Int"
 
-        -- These also take the element suffix of the array they build.
+        -- These take the element suffix of the array they build, after any `_Int`.
         ( "JsArray", "initialize", [ Mono.MInt, Mono.MInt, _ ] ) ->
             suffixed ("_Int" ++ resultElementSuffix key.resultType)
 
@@ -392,7 +382,7 @@ kernelInstanceSymbol key =
         ( "MVar", "put", [ Mono.MInt, Mono.MChar ] ) ->
             suffixed "_Char"
 
-        -- The type variable is the result only: the suffix names the call's result type.
+        -- The type variable is the result only: the suffix names the result type.
         ( "Crash", "crash", [ Mono.MString ] ) ->
             suffixed (primitiveSuffix key.resultType)
 
@@ -402,11 +392,11 @@ kernelInstanceSymbol key =
         ( "Dynamic", "unsafeValue", [ _ ] ) ->
             suffixed (primitiveSuffix key.resultType)
 
-        -- The suffix names the payload (an outgoing port's value), the leaf holding it raw.
+        -- The suffix names the payload.
         ( "Platform", "leaf", [ Mono.MString, v ] ) ->
             suffixed (primitiveSuffix v)
 
-        -- The suffix names the value the Hashed wrapper holds raw.
+        -- The suffix names the value to be hashed.
         ( "FNV", "hashed", [ v ] ) ->
             suffixed (primitiveSuffix v)
 
@@ -492,24 +482,24 @@ listElementSuffix resultType =
             ""
 
 
-{-| Returns the result type under which a saturated call of the kernel
-`home.name` is keyed, given the result type `abiResultType` of the kernel's
-ABI and the call's own result type `callResultType`.
+{-| Returns the result type to put in the key of a saturated call of the kernel
+`home.name`, given the result type `abiResultType` in the kernel's own type and
+the call's result type `callResultType`.
 
-For `JsArray.map`, `initialize`, `indexedMap` and `initializeFromList`, and
-for `List.map2` to `map5`, whose variant is chosen by the element type of the
-array or list they build (see the module docstring), it is `callResultType`:
-the kernel's ABI keeps that element a boxed type variable, while the call's
-own type has it concrete. The two have the same
-ABI type, `!eco.value`, so the declaration does not change.
+It is `callResultType` in two cases:
 
-For the kernels whose type variable occurs only in the result
-(`selectsByResult`: `Crash.crash`), it is `callResultType` when the ABI result
-is a boxed type variable and the call's result is an Int, Float or Char: the
-call is then keyed, declared and called as the variant that returns that
-primitive raw (`Eco_Kernel_Crash_crash_Int` returns an `i64`), so no box is
-made to carry the result. For every other kernel, and every other type, it is
-`abiResultType`.
+  - The variant is chosen by the element type of the array or list the kernel
+    returns, as for `JsArray.map`, `initialize`, `indexedMap` and
+    `initializeFromList` and for `List.map2` to `map5`, and the two types have
+    the same ABI type. The call's type can name an element type that is a type
+    variable in the kernel's.
+  - The kernel is one of `selectsByResult`, `abiResultType` is a boxed type
+    variable, and `callResultType` is an Int, a Float, a Char or a `number`
+    variable. The key is then that of the variant which returns the value raw,
+    such as `Eco_Kernel_Crash_crash_Int` with the result `i64`.
+
+Otherwise it is `abiResultType`.
+
 -}
 callInstanceResultType : String -> String -> Mono.MonoType -> Mono.MonoType -> Mono.MonoType
 callInstanceResultType home name abiResultType callResultType =
@@ -532,19 +522,14 @@ callInstanceResultType home name abiResultType callResultType =
         abiResultType
 
 
-{-| Returns the argument types under which a call of the kernel instance `key`
-is keyed, given the argument types `callArgTypes` the call actually passes.
+{-| Returns the argument types to put in the key of a call of the kernel instance
+`key`, given the types `callArgTypes` of the arguments the call passes.
 
-For the kernels whose variant is chosen by an argument (`selectsByArgument`),
-each parameter the kernel's ABI keeps a boxed type variable is replaced by the
-call's argument type when that is an Int, Float or Char, provided the result
-names a variant (`kernelInstanceSymbol` gives a symbol other than the root's):
-the call then passes that argument raw. A refinement never changes the
-variant's result ABI. Otherwise the result is `key.argTypes`, unchanged.
-
-This catches what monomorphization cannot see: after `EraseWrappers` an
-argument whose Mono type was an erased wrapper over an Int is an Int, while the
-kernel's ABI parameter stayed a boxed type variable.
+Where the kernel's variant can be chosen by an argument, a parameter that is a
+boxed type variable in `key` gets the type of the call's argument if that is an
+Int, a Float, a Char or a `number` variable, so that the call can pass it raw.
+This is done only if the call has as many arguments as `key` has and the new types
+select a variant. Otherwise the result is `key.argTypes`, unchanged.
 
 -}
 callInstanceArgTypes : KernelInstanceKey -> List Mono.MonoType -> List Mono.MonoType
@@ -613,19 +598,17 @@ isBoxedVar t =
             False
 
 
-{-| Returns whether the kernel `home.name`'s variant is chosen by the call's
-result type: its type variable occurs only in the result.
+{-| Returns whether the variant of the kernel `home.name` is chosen by the type of
+its whole result, and not by the type of the elements in it.
 -}
 selectsByResult : String -> String -> Bool
 selectsByResult home name =
     List.member ( home, name ) [ ( "Crash", "crash" ), ( "Debug", "todo" ), ( "Dynamic", "unsafeValue" ) ]
 
 
-{-| Returns whether the kernel `home.name`'s variant may be chosen by an
-argument's type at the call: the suffix-selecting kernels whose variants take a
-primitive argument, and `Platform.leaf`, `FNV.hashed`, `Json.addEntry` and
-Stream's `write`, `enqueue` and `custom`, which are not suffix-selecting in the
-monomorphizers (their variant is chosen only here).
+{-| Returns whether `callInstanceArgTypes` may replace argument types for the kernel
+`home.name`. It may for the kernels in `Abi.suffixSelectingKernels` that are not in
+`Abi.boxedAbiKernels`, and for a few more, listed here, that are in neither.
 -}
 selectsByArgument : String -> String -> Bool
 selectsByArgument home name =

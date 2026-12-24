@@ -1,36 +1,24 @@
 module LssGapLambdaStages exposing (main)
 
-{-| Functions whose results are themselves functions can be partially applied,
-passed on, and called with their remaining arguments.
+{-| Functions whose results are themselves functions can be partially applied, passed on, and
+called with their remaining arguments.
 
-  - `stageFragment`: `mkAdd3v` is a two-parameter lambda returning a
-    one-parameter lambda. `mkAdd3v 1` is passed to `useStage`, which applies
-    it to 2 and then 10, printing 1 + 2 + 10 = 13.
-  - `blockedCell`: `pick` returns `double` for a positive argument and
-    `\y -> y - x` otherwise. `pickyWrap` receives `\x -> pick x` and applies
-    it to a seed and then 7: seed 3 gives 7 * 2 = 14 and seed -4 gives
-    7 + 4 = 11, printing 25.
+  - `stageFragment`: `mkAdd3v` is a two-parameter lambda returning a one-parameter lambda.
+    `mkAdd3v 1` is passed to `useStage`, which applies it to 2 and then 10, printing
+    1 + 2 + 10 = 13.
+  - `blockedCell`: `pick` returns `double` for a positive argument and `\y -> y - x` otherwise.
+    `pickyWrap` receives `\x -> pick x` and applies it to a seed and then 7: seed 3 gives
+    `7 * 2`, which is 14, and seed -4 gives `7 + 4`, which is 11, printing 25.
 
 ## eco
 
-A lambda-set specialization (LSS) probe isolating three lambda-stage shapes
-from the var-chain roots work (plans/lss-var-chain-roots.md). Read with
-`ECO_REPORT_LSS=1 ECO_REPORT_LSS_ARROW=1`, grep `^pos|`.
+The program is a small case for lambda-set specialization, which tracks the functions that can
+reach each call. The type of `mkAdd3v` does not show that its third argument goes to a different
+lambda from its first two, and the function `pick` returns is one of two.
 
-`mkAdd3v` is an arity-2 lambda whose result is itself a closure. Spine injection
-(LSS_013 in design_docs/invariants.csv) writes the lambda's own member on arrows
-1 and 2 and must stop there: arrow 3 belongs to the returned inner closure. The
-type alone cannot tell this from an arity-3 lambda; only the parameter count
-anchors the boundary. `useStage` receives the stage-1 value `mkAdd3v 1` across
-a definition boundary: `/a0` should name the stage of `mkAdd3v`, and `/a0/r`
-must be the inner lambda, not `mkAdd3v`. `pickyWrap` receives an arity-1 lambda
-whose result comes from `pick`, which branches between a global and a local
-closure, so the honest result set has two members.
-
-At probe scale all three shapes come back fully and soundly covered, and the
-emitted MLIR lowers every site to direct `eco.call` and `eco.papCreate` with no
-generic apply; the corpus residue appears only when these shapes are split
-across item boundaries.
+Building with `ECO_REPORT_LSS=1 ECO_REPORT_LSS_ARROW=1` prints, in the lines that start with
+`pos|`, what the compiler knows about the function types in the types of compiled definitions. The
+test does not check them.
 
 -}
 
@@ -59,6 +47,8 @@ double n =
     n * 2
 
 
+{-| Returns `double` for a positive `x`, and otherwise a function that subtracts `x`.
+-}
 pick : Int -> (Int -> Int)
 pick x =
     if x > 0 then

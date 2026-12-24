@@ -8,20 +8,18 @@ module Compiler.IR.Kernel.Facts exposing
     , droppableFor, hoistableFor
     )
 
-{-| A kernel is a function implemented in C++ in the runtime rather than in Elm,
-and the compiler cannot see its body. Several optimisations want to delete,
-merge, price or call a kernel directly, and each needs to know something about
-what that body does. This module is the one table of those facts, each read by
-hand from the C++ source, so that every optimisation gets the same answer.
+{-| A kernel is a function implemented outside Elm, and the compiler cannot see
+its body. Several optimisations want to delete, merge, price or call a kernel
+directly, and each needs to know something about what that body does. This
+module is the one table of those facts, each read by hand from the kernel's C++
+source, so that every optimisation gets the same answer.
 
 **The key.** A row is keyed by a _Mono key_: the `( prefix, home, name )` of a
 kernel reference after monomorphization, such as `( "Elm", "Utils", "equal" )`.
-The prefix, `Elm` or `Eco`, is part of the key, because the two kernels share
-some homes (`File`, `Http`, `Process`) and a row records one kernel's C++. The
-key does not carry the `_Int`, `_Float` or `_Char` suffix that names a typed
-variant of the emitted C symbol. `lookup` takes a Mono key.
-`splitSymbol` turns an emitted symbol into one, and `lookupSymbol` looks a
-symbol's row up through it.
+The prefix, `Elm` or `Eco`, says which of the two kernels has the function. The
+key does not carry the suffix, such as `_Int`, that names a variant of the
+emitted C symbol. `lookup` takes a Mono key, and `lookupSymbol` takes an emitted
+symbol.
 
 **Whitelist discipline.** A kernel with no row licenses nothing: whoever asks
 must behave as it would if this table did not exist. `lookup` answers `Nothing`
@@ -41,11 +39,11 @@ from every axis at "do not know"; no such row in the table changes `cseSafe` or
 there to carry what is known, such as the borrow axis, a higher-order flag, an
 effect, a divergence note or a devirtualization registration.
 
-**Derived facts.** What the consumers ask is computed from the stored fields,
-never stored: `canTriggerGC`, `gcLeafEligible`, `droppable`, `hoistable`,
-`mayCallBackIntoElm` and `costClass`. Two of them, `droppable` and
-`hoistable`, also come in a form that takes a key instead of a row (the name
-ending in `For`), which folds in the whitelist default.
+**Derived facts.** Some facts are not stored but computed from the stored
+fields: whether a call is a gc-leaf (`gcLeafEligible`), whether an unused
+call may be deleted (`droppable`), whether equal calls may be merged
+(`hoistableFor`) and a rough price (`costClass`). `droppableFor` and
+`hoistableFor` take a key instead of a row and fold in the whitelist default.
 
 **Checking.** The rules a row must obey, such as "`cseSafe` needs no effect,
 no call-back and a totality other than `MayDiverge`", are checked by the
@@ -54,9 +52,8 @@ _table check_, `validationErrors` of the test module
 passes and no key is repeated. The compiler never evaluates it, so the table
 is only as consistent as the test that asserts that list is empty.
 
-Some kernels are deliberately not listed. `File.fileExists`, `File.dirExists`,
-`Env.lookup` and `Scheduler.spawn` each return a task that holds on to its
-argument. They have no row, rather than a row that marks the argument owned.
+`Scheduler.spawn` is deliberately not listed. It returns a task that holds on to
+its argument, and it has no row, rather than a row that marks the argument owned.
 
 @docs KernelFacts, CallTimeEffect, GcAlloc, Totality, ParamMode
 @docs DevirtPolicy, ShapeGuard, devirtOf
@@ -82,10 +79,8 @@ runs it, not when the kernel returns it.
 `EffObservableIO` covers input and output of any kind. It is also the "do not
 know" value, so the unaudited base has it.
 
-`EffRuntimeState` is a change to state held inside the runtime itself.
-
 `EffNoreturn` means the call ends the process instead of returning.
-the table check rejects it on a row whose totality is `Total`.
+The table check rejects it on a row whose totality is `Total`.
 
 -}
 type CallTimeEffect
@@ -101,7 +96,7 @@ manages. Memory the C++ code takes for itself is recorded separately, by the
 `GcNone` means no allocation on any path through the call.
 
 `GcFixed n` means at most `n` objects per call, each of a size known in
-advance. the table check requires `n` to be positive; zero is written
+advance. The table check requires `n` to be positive; zero is written
 `GcNone`.
 
 `GcUnbounded` means the number or size of the objects depends on the
@@ -136,13 +131,12 @@ does, is `HofNo`.
 
 `HofNo` and `HofYes` are audited answers. `HofUnknown` means nobody has looked.
 
-The two kinds of question read `HofUnknown` differently. A question about
-safety reads it as "may call back", through `mayCallBackIntoElm`: it makes
-`canTriggerGC` true, and the table check rejects a row that has it and is
-`cseSafe`. A question about cost reads it as not knowing: `costClass` answers
-`CUnknown`, not `CHof`, so a row that has not been audited on this axis asserts
-no price. Only `HofYes` gives `CHof`, which is why every higher-order row states
-it.
+The two kinds of question read `HofUnknown` differently. A question about safety
+reads it as "may call back": `gcLeafEligible` is false for such a row, and the
+table check rejects one that is `cseSafe`. A question about cost reads it as not
+knowing: `costClass` answers `CUnknown`, not `CHof`, so a row that has not been
+audited on this axis asserts no price. Only `HofYes` gives `CHof`, which is why
+every higher-order row states it.
 
 -}
 type HofAxis
@@ -186,7 +180,7 @@ a call in Elm passes, which a site's argument count is compared against. It is
 not the number of parameters of the C++ export, which can differ: an export may
 take an operand the compiler adds, as `Debug.toString` takes a type id, or a
 kernel with no parameters may be applied to `()`. `guard` restricts the types a
-site may have, as `ShapeGuard` describes. the table check requires `arity` to
+site may have, as `ShapeGuard` describes. The table check requires `arity` to
 be non-negative and equal to the length of `params` when `params` is not
 empty, the row to carry evidence, and every guard position to be `-1` or an
 argument index from 0 to `arity - 1`.
@@ -273,10 +267,10 @@ unaudited =
     }
 
 
-{-| The base of every audited row, for a kernel whose C++ body was read and found
-to have no call-time effect, no call back into Elm, and no path that fails to
-return. It is `cseSafe`. It has `cppAlloc = False` and still `GcUnbounded`; a
-row sets either allocation field as its kernel's body requires.
+{-| The base of every audited row. It states that a call has no call-time
+effect, does not call back into Elm, and always returns. It is `cseSafe`. It has
+`cppAlloc = False` and still `GcUnbounded`; a row sets either allocation field
+as its kernel's body requires.
 -}
 auditedPure : KernelFacts
 auditedPure =
@@ -411,11 +405,12 @@ lookup key =
 
 
 {-| Looks up the row for an emitted C symbol, such as
-`Elm_Kernel_Utils_compare_Float`, by turning it into a Mono key with
-`splitSymbol`. Anything that is not a kernel symbol, or names an unlisted
-kernel, gives `Nothing`.
+`Elm_Kernel_Utils_compare_Float`. Anything that is not a kernel symbol, or names
+an unlisted kernel, gives `Nothing`.
 
-A typed variant shares its base kernel's row.
+A variant shares its base kernel's row: an `_Int`, `_Float` or `_Char` ending is
+dropped, and then a `_typed` ending, which names the variant that also takes a
+type id.
 
 -}
 lookupSymbol : String -> Maybe KernelFacts
@@ -427,9 +422,9 @@ lookupSymbol sym =
 `Elm_Kernel_Utils_compare_Float` gives `Just ( "Elm", "Utils", "compare" )`.
 
 It takes the prefix from the leading `Elm_Kernel_` or `Eco_Kernel_`, the text
-up to the next `_` as the home and the rest as the name, and removes any `_Int`,
-`_Float`, `_Char` or `_typed` ending from the name (`_typed` is the type-id variant
-of a Dynamic kernel, plans/dynamic.md). A symbol without either prefix
+up to the next `_` as the home and the rest as the name. From the name it drops
+an `_Int`, `_Float` or `_Char` ending and then a `_typed` ending, which names the
+variant that also takes a type id. A symbol without either prefix
 (`eco_gc_alloc_region_fast`, `Eco_Runtime_getOrderLT`), or with no `_` after
 it, gives `Nothing`. A home containing `_` would be split in the wrong place.
 
@@ -495,16 +490,14 @@ devirtOf key =
 
 {-| Every row of the table, in the order written, unaudited rows included.
 
-The rows fall into groups. The audited rows come first, ending with the
-kernels that build tasks. The unaudited rows follow: most of the higher-order
-kernels, which state `HofYes`; rows that carry the borrow axis, some with a
-devirtualization registration or an effect as well; and rows that exist to
-record a divergence note.
+The rows fall into groups, each opened by a comment. Audited and unaudited rows
+are not kept apart: which base a row is built from says which it is.
 
 -}
 rows : List ( ( Name, Name, Name ), KernelFacts )
 rows =
-    -- Audited pure rows that allocate nothing on the Eco heap.
+    -- Audited pure rows: equality, comparison, hashing, bitmaps, `Dynamic`,
+    -- `Json.Auto` and the reading of Strings and Bytes.
     [ ( ( "Elm", "Utils", "equal" )
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
@@ -535,11 +528,8 @@ rows =
         }
       )
     , ( ( "Eco", "FNV", "hash" )
-        -- The value hash (design_docs/theory/runtime/value-hash.md, definition
-        -- v5): a bounded read-only walk (depth 16, 256 items, every String unit
-        -- and Bytes byte once) that allocates nothing and never runs Elm code.
-        -- Only the ECO_HASH_CENSUS=1 diagnostic path uses a std::vector;
-        -- cppAlloc describes normal runs.
+        -- A walk of the value, bounded in depth and in number of items, that
+        -- allocates nothing on the Eco heap and never runs Elm code.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcNone
@@ -549,7 +539,7 @@ rows =
     , ( ( "Eco", "Hash", "stringWithSeed" )
         -- A raw Int seed and a borrowed String in, a raw Int out: the String is
         -- read in place (its UTF-8 bytes, or one code unit at a time through
-        -- StringOps::charAt, which does not allocate), plans/native-perf-gaps-from-jvm-study.md P2.2.
+        -- StringOps::charAt, which does not allocate).
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
@@ -565,8 +555,8 @@ rows =
         }
       )
     , ( ( "Eco", "FNV", "hashed" )
-        -- Hash.hashed (HEAP_089): hashes the argument (as FNV.hash) and stores
-        -- it in one new Tag_Hashed object, so it is owned.
+        -- The argument is owned because the result holds it: the result is one
+        -- new object, or the argument's own word marked as a view of it.
       , { auditedPure
             | params = [ POwned ]
             , gcAlloc = GcFixed 1
@@ -575,9 +565,7 @@ rows =
         }
       )
     , ( ( "Eco", "FNV", "value" )
-        -- Hash.value: the Hashed's value field. Called at a known type it is the
-        -- eco.hashed.value op instead (GenerateMlir.Expr, F4); this row covers
-        -- the kernel as a function value.
+        -- The value inside the Hashed.
       , { auditedPure
             | params = [ PBorrowed ]
             , resultAliases = [ 0 ]
@@ -586,7 +574,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "isSupported" )
-        -- Dynamic.isSupported: the True constant (plans/dynamic.md).
+        -- Returns the embedded True constant.
       , { auditedPure
             | params = []
             , gcAlloc = GcNone
@@ -594,8 +582,8 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "from" )
-        -- Dynamic.from: one new Dynamic holding the argument, so it is owned. Called as
-        -- Eco_Kernel_Dynamic_from_typed with the type id (Facts.splitSymbol strips _typed).
+        -- One new Dynamic holding the argument, so it is owned. The symbol called
+        -- is a `_typed` variant, which also takes the type id.
       , { auditedPure
             | params = [ POwned ]
             , gcAlloc = GcFixed 1
@@ -603,8 +591,8 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "witnessFor" )
-        -- Dynamic.witness: one new Witness. Called as Eco_Kernel_Dynamic_witnessFor_typed; two
-        -- calls merge only with equal CallInfo.printType, so only at the same type.
+        -- One new Witness. The symbol called is the `_typed` variant, which also
+        -- takes the type id, so only calls at the same type may be merged.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcFixed 1
@@ -620,7 +608,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "unsafeValue" )
-        -- The Dynamic's payload, which the result is.
+        -- The Dynamic's payload.
       , { auditedPure
             | params = [ PBorrowed ]
             , resultAliases = [ 0 ]
@@ -675,9 +663,8 @@ rows =
         }
       )
     , ( ( "Eco", "JsonAuto", "fromDynamic" )
-        -- Json.Auto.encode: the Value of the Dynamic's value at its type, which
-        -- may be the payload itself (a Json.Value) or a view holding it, so the
-        -- result aliases the argument (plans/json-value-native-representation.md).
+        -- The JSON Value of the Dynamic's payload at its type. It may be the
+        -- payload itself or a view holding it, so the result aliases the argument.
       , { auditedPure
             | params = [ PBorrowed ]
             , resultAliases = [ 0 ]
@@ -687,8 +674,8 @@ rows =
         }
       )
     , ( ( "Eco", "JsonAuto", "decoder" )
-        -- Json.Auto.decoder: one decoder node holding the type id, which elm/json's
-        -- interpreter runs.
+        -- One decoder node holding the type id, which the JSON decoder interpreter
+        -- runs.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcFixed 1
@@ -704,7 +691,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "typeName" )
-        -- Dynamic type reader: a new String.
+        -- Reads a type: a new String.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
@@ -713,7 +700,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "typeArgs" )
-        -- Dynamic type reader: a new List.
+        -- Reads a type: a new List.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
@@ -722,7 +709,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "fieldNames" )
-        -- Dynamic type reader: a new List.
+        -- Reads a type: a new List.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
@@ -731,7 +718,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "fieldTypes" )
-        -- Dynamic type reader: a new List.
+        -- Reads a type: a new List.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
@@ -740,7 +727,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "ctorNames" )
-        -- Dynamic type reader: a new List.
+        -- Reads a type: a new List.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
@@ -749,7 +736,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "ctorArgs" )
-        -- Dynamic type reader: a new List.
+        -- Reads a type: a new List.
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcUnbounded
@@ -758,7 +745,7 @@ rows =
         }
       )
     , ( ( "Eco", "Dynamic", "functionArgs" )
-        -- Dynamic type reader: a new List.
+        -- Reads a type: a new List.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
@@ -834,14 +821,14 @@ rows =
     , ( ( "Elm", "String", "startsWith" )
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
-            , gcAlloc = GcUnbounded -- a rope tested again is copied flat (searchHaystack, P8.1 C2)
+            , gcAlloc = GcUnbounded -- a rope tested again is copied flat
             , evidence = "elm-kernel/src/core/StringExports.cpp:109-111; runtime/src/allocator/StringOps.cpp startsWith (searchHaystack: eco_string_flat)"
         }
       )
     , ( ( "Elm", "String", "endsWith" )
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
-            , gcAlloc = GcUnbounded -- as startsWith (P8.1 C2)
+            , gcAlloc = GcUnbounded -- as startsWith
             , evidence = "elm-kernel/src/core/StringExports.cpp:113-115; runtime/src/allocator/StringOps.cpp endsWith (searchHaystack: eco_string_flat)"
         }
       )
@@ -875,7 +862,7 @@ rows =
       )
 
     -- Char: a scalar in, a scalar out, a static-table lookup at most; total,
-    -- no heap value read or built, no callback (plans/native-perf-gaps-from-jvm-study.md P2.1).
+    -- no heap value read or built, no callback.
     , ( ( "Elm", "Char", "fromCode" )
       , { auditedPure
             | params = [ PBorrowed ]
@@ -962,9 +949,8 @@ rows =
         }
       )
     , ( ( "Elm", "String", "fromList" )
-        -- Counts the list, allocates one string of that length and fills it,
-        -- hence GcUnbounded. cppAlloc is set True because only the all-ASCII
-        -- path was read in full.
+        -- Counts the code units, allocates one string of that length and fills it,
+        -- hence GcUnbounded. cppAlloc = True is the cautious answer.
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
@@ -1065,8 +1051,9 @@ rows =
             | gcAlloc = GcFixed 1
 
             -- Only allocates the task: it touches no scheduler state and
-            -- registers nothing. The only export is boxed at both ends, with no
-            -- typed variants, so both are guarded.
+            -- registers nothing. The guard declines an unboxed argument, although
+            -- `_Int`, `_Float` and `_Char` variants take one; the result is always
+            -- boxed.
             , devirt = DevirtAt 1 (ShapeNoUnboxedScalarAt [ 0, -1 ])
             , evidence = "elm-kernel/src/core/SchedulerExports.cpp:16-21; runtime/src/platform/Scheduler.cpp:123-126"
         }
@@ -1186,15 +1173,14 @@ rows =
       , { unaudited
             | params = [ PBorrowed, PBorrowed ]
 
-            -- Applies the predicate to each character.
+            -- Applies the predicate to characters, up to the first that fails it.
             , callsBack = HofYes
             , evidence = "elm-kernel/src/core/StringExports.cpp:305 (snapshotChars copies; fn args are unboxed Chars)"
         }
       )
 
-    -- Unaudited rows that carry the borrow axis. Their C++ bodies have not been
-    -- read for effects, so none of them licenses deleting, merging or gc-leaf
-    -- marking a call.
+    -- Unaudited rows that carry the borrow axis. None is audited as pure, so
+    -- none of them licenses deleting, merging or gc-leaf marking a call.
     , ( ( "Elm", "JsArray", "length" )
       , { unaudited
             | params = [ PBorrowed ]
@@ -1282,9 +1268,8 @@ rows =
         }
       )
     , ( ( "Eco", "Crash", "crash" )
-        -- gcAlloc stays GcUnbounded: the body converts the message to a
-        -- string, and that code has not been read. A call that never returns
-        -- gains nothing from being a gc-leaf.
+        -- gcAlloc stays GcUnbounded, the cautious answer: a call that never
+        -- returns gains nothing from being a gc-leaf.
       , { unaudited
             | params = [ PBorrowed ]
             , callTimeEffect = EffNoreturn
@@ -1294,12 +1279,11 @@ rows =
         }
       )
 
-    -- Unaudited rows that exist to record a divergence note: how the C++
-    -- kernel differs from the compiler's inline version of the same
-    -- operation. They leave params empty, so they carry no borrow modes.
+    -- Audited pure rows for Int division. A kernel gives the same result as the
+    -- compiler's inline version of the operation.
     , ( ( "Elm", "Basics", "modBy" )
         -- Two raw Ints in, a raw Int out; a modulus of 0 (or -1) gives 0, as the
-        -- inline lowering does (plans/native-perf-gaps-from-jvm-study.md P2.2).
+        -- inline lowering does.
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
@@ -1324,6 +1308,10 @@ rows =
             , evidence = "elm-kernel/src/core/BasicsExports.cpp:179-181 (the only export, int64_t in and out); elm-kernel/src/core/Basics.cpp:104-106; the intrinsic: runtime/src/codegen/Passes/EcoToLLVMArith.cpp:174-201 (IntRemainderByOpLowering)"
         }
       )
+
+    -- An unaudited row that exists to record a divergence note: how the C++ kernel
+    -- differs from the compiler's inline version of the same operation. It leaves
+    -- params empty, so it carries no borrow modes.
     , ( ( "Elm", "Basics", "tan" )
       , { unaudited
             | divergence = Just "C++ is std::tan (elm-kernel/src/core/Basics.cpp:40-42); the intrinsic composes sin(x)/cos(x) (runtime/src/codegen/Passes/EcoToLLVMArith.cpp:324-337) - differs in the last ulp and at poles."
@@ -1331,10 +1319,9 @@ rows =
         }
       )
 
-    -- elm/virtual-dom constructors and XSS filters (plans/elm-html-native-kernel.md P8).
-    -- Audited pure: no call-time effect, no call back into Elm, total. `params` stays
-    -- empty, so the borrow analysis treats every argument as before (no borrow claim).
-    -- `lazy*` have no row: they apply their closure (D5).
+    -- Audited pure rows for elm/virtual-dom's constructors and its filters against
+    -- cross-site scripting. `params` is empty, so the borrow analysis treats every
+    -- argument as owned. `lazyThunk` has no row: it applies its closure.
     , ( ( "Elm", "VirtualDom", "text" )
       , { auditedPure
             | gcAlloc = GcFixed 1
@@ -1410,42 +1397,42 @@ rows =
     , ( ( "Elm", "VirtualDom", "noScript" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , cppAlloc = True -- copies the string into a std::u16string first (R3)
+            , cppAlloc = True -- copies the string into a std::u16string first
             , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noScript (returns the argument, or one allocStringFromUTF8(\"p\") when Xss::isScriptTag holds)"
         }
       )
     , ( ( "Elm", "VirtualDom", "noOnOrFormAction" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , cppAlloc = True -- copies the string into a std::u16string first (R3)
+            , cppAlloc = True -- copies the string into a std::u16string first
             , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noOnOrFormAction (returns the argument, or one allocString(\"data-\" ++ key) when Xss::isOnOrFormAction holds)"
         }
       )
     , ( ( "Elm", "VirtualDom", "noInnerHtmlOrFormAction" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , cppAlloc = True -- copies the string into a std::u16string first (R3)
+            , cppAlloc = True -- copies the string into a std::u16string first
             , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noInnerHtmlOrFormAction (returns the argument, or one allocString(\"data-\" ++ key) when Xss::isInnerHtmlOrFormAction holds)"
         }
       )
     , ( ( "Elm", "VirtualDom", "noJavaScriptUri" )
       , { auditedPure
             | gcAlloc = GcNone
-            , cppAlloc = True -- copies the string into a std::u16string first (R3)
+            , cppAlloc = True -- copies the string into a std::u16string first
             , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noJavaScriptUri (returns the argument or the embedded empty-string constant; XssFilters.cpp is pure)"
         }
       )
     , ( ( "Elm", "VirtualDom", "noJavaScriptOrHtmlUri" )
       , { auditedPure
             | gcAlloc = GcNone
-            , cppAlloc = True -- copies the string into a std::u16string first (R3)
+            , cppAlloc = True -- copies the string into a std::u16string first
             , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noJavaScriptOrHtmlUri (returns the argument or the embedded empty-string constant; XssFilters.cpp is pure)"
         }
       )
     , ( ( "Elm", "VirtualDom", "noJavaScriptOrHtmlJson" )
       , { auditedPure
             | gcAlloc = GcNone
-            , cppAlloc = True -- copies the string into a std::u16string first (R3)
+            , cppAlloc = True -- a String or an array is first turned into a std::u16string
             , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noJavaScriptOrHtmlJson (JsonRead::jsToString (no Eco allocation, recursion capped at 256) then the argument, or Elm_Kernel_Json_wrap of the empty-string constant, which returns that constant: a String is its own Value, HEAP_093)"
         }
       )

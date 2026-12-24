@@ -1,41 +1,21 @@
 module Compiler.LocalOpt.Typed.NormalizeLambdaBoundariesTest exposing (suite)
 
-{-| Regression test for a variable-capture bug in
-`Compiler.LocalOpt.Typed.NormalizeLambdaBoundaries` (recomment-bugs.txt,
-NormalizeLambdaBoundaries.elm line 885).
+{-| `Compiler.LocalOpt.Typed.NormalizeLambdaBoundaries` merges a lambda with one that lies behind a
+`case` or a `let` in its body. These tests guard two ways in which that could go wrong with no
+error from the compiler: the renaming that a `case` needs could capture a variable, and a merge
+across a `let` could repeat costly work.
 
-Fixed 2026-10-28 (plans/review-bug-triage-fixes.md, item 3.4); the text
-below describes the old behaviour.
+What the tests establish:
 
-The case-boundary rewrite names its fresh parameters after the first branch's
-parameters with `_hl_` and a counter appended, and the counter restarts at 0
-for every case boundary. `renameExpr` substitutes through the whole branch body
-without stopping at binders. In
-
-    f s t =
-        case s of
-            True ->
-                \a -> a
-
-            False ->
-                \b ->
-                    apply
-                        (\y ->
-                            case t of
-                                True ->
-                                    \a -> a + b
-
-                                False ->
-                                    \a -> a
-                        )
-                        1
-
-the inner boundary is normalized first, giving `\y a_hl_0 -> ... a_hl_0 + b`.
-The outer boundary then renames `b` to its own fresh `a_hl_0`, which the inner
-lambda's parameter captures: `a + b` becomes `a_hl_0 + a_hl_0`.
-
-The check: no call in the typed-optimized `f` has two arguments that are the
-same local variable (the source has no such call).
+  - In `source`, a `case` whose branches are lambdas sits inside a branch of another such `case`,
+    and its lambda uses the outer branch's parameter: `\a -> a + b`. The parameters of both merges
+    are named after an `a`. If the two fresh names were the same, `a + b` would become the sum of
+    one variable with itself. The test checks that `sameVarCalls` finds no call whose two arguments
+    are the same local.
+  - In `costSource`, a `let` whose definition calls a function keeps the lambdas apart, so that a
+    partial application computes it once: `makeLookup` still has one parameter.
+  - A `let` whose definition is a variable, or a tuple of variables, is merged: `cheapVar` and
+    `cheapTuple` have two parameters.
 
 -}
 
@@ -51,6 +31,8 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The capture test, then the three tests of merging across a `let`.
+-}
 suite : Test
 suite =
     Test.describe "NormalizeLambdaBoundaries"
@@ -70,7 +52,8 @@ suite =
         ]
 
 
-{-| The parameter count of the outermost lambda of top-level `name` after typed optimization.
+{-| Builds a test that the outermost lambda of `name` in `costSource` has `expected` parameters
+after typed optimization.
 -}
 arityTest : String -> Name -> Int -> Test
 arityTest label name expected =
@@ -84,6 +67,8 @@ arityTest label name expected =
                     Expect.equal (Just expected) (outerArity name result.localGraph)
 
 
+{-| A module with one function for each kind of `let` definition the arity tests use.
+-}
 costSource : String
 costSource =
     """module Test exposing (..)
@@ -130,6 +115,9 @@ testValue =
 """
 
 
+{-| Returns the parameter count of the outermost lambda of the top-level definition `name`, or
+`Nothing` when there is no such definition or it is not a lambda.
+-}
 outerArity : Name -> TOpt.LocalGraph Name -> Maybe Int
 outerArity name (TOpt.LocalGraph data) =
     Data.Map.foldl
@@ -152,6 +140,8 @@ outerArity name (TOpt.LocalGraph data) =
         data.nodes
 
 
+{-| Returns the parameter count of a lambda, and `Nothing` for any other expression.
+-}
 lambdaArity : TOpt.Expr Name -> Maybe Int
 lambdaArity expr =
     case expr of
@@ -165,6 +155,8 @@ lambdaArity expr =
             Nothing
 
 
+{-| A module whose `f` has one `case` of lambdas inside a branch of another.
+-}
 source : String
 source =
     """module Test exposing (..)
@@ -201,6 +193,9 @@ testValue =
 """
 
 
+{-| Parses a module, giving it the imports of a `Compiler.AST.SourceBuilder` module in place of its
+own.
+-}
 parse : String -> Result String Src.Module
 parse src =
     case M.fromByteString M.Application src of
@@ -215,7 +210,8 @@ parse src =
             Err "fixture failed to parse"
 
 
-{-| The names of the locals passed twice to one call, anywhere in the graph.
+{-| Returns the locals that are passed twice to one call, from the calls that `walk` reaches in the
+graph's definitions. Only calls with exactly two local variables among their arguments count.
 -}
 sameVarCalls : TOpt.LocalGraph Name -> List Name
 sameVarCalls (TOpt.LocalGraph data) =
@@ -235,6 +231,8 @@ sameVarCalls (TOpt.LocalGraph data) =
         data.nodes
 
 
+{-| Returns the name of a local variable reference, and `Nothing` for any other expression.
+-}
 localName : TOpt.Expr Name -> Maybe Name
 localName e =
     case e of
@@ -248,6 +246,9 @@ localName e =
             Nothing
 
 
+{-| Returns the names `sameVarCalls` reports for one expression. It does not look inside records,
+tuples or lists, among others.
+-}
 walk : TOpt.Expr Name -> List Name
 walk expr =
     case expr of
@@ -299,6 +300,8 @@ walk expr =
             []
 
 
+{-| Returns the names `sameVarCalls` reports for a decision tree's inline leaves.
+-}
 walkDecider : TOpt.Decider (TOpt.Choice Name) -> List Name
 walkDecider d =
     case d of

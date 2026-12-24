@@ -1,7 +1,11 @@
 module SystemEnvironmentTaskTest exposing (main)
 
-{-| `System.environment` gives the same environment as the flags, except `startTime`, which
-is the time the task ran (plans/compiler-io-on-eco-system.md P1.1).
+{-| `System.environment` must give the same environment as the flags, except for `startTime`, which
+is the time the task ran.
+
+The platform, architecture, application path and arguments are compared for equality, and
+`startTime` must not be earlier than the one in the flags. The standard streams are not compared.
+
 -}
 
 -- CHECK: platform same: True
@@ -17,6 +21,8 @@ import Task
 import Time
 
 
+{-| Returns "True" or "False".
+-}
 boolString : Bool -> String
 boolString b =
     if b then

@@ -14,8 +14,8 @@ plaintext. The encryption happens underneath, and the program uses the connectio
 A TLS connection starts with a _handshake_, in which the two ends agree on a TLS version and a
 cipher, and the client, unless told not to, verifies the server's certificate. _Verification_
 checks that the certificate was signed by an authority the client trusts and that it names the
-server the client meant. [`Verification`](#Verification) says which authorities are trusted, and the
-`serverName` of [`ClientOptions`](#ClientOptions) says which name the certificate must hold.
+server the client meant. [`Verification`](#Verification) says which authorities are trusted, and
+the `serverName` of [`ClientOptions`](#ClientOptions) says which name the certificate must hold.
 
 Two further things travel in the handshake. _SNI_ (Server Name Indication) is the client telling
 the server the host name it wants, so that a server with several certificates can choose one.
@@ -27,6 +27,7 @@ job, for example with [`Socket.lookup`](Socket#lookup). The server name is used 
 never to find the server. For example:
 
     Socket.lookup "example.com"
+        |> Task.mapError Socket.Tls.SocketError
         |> Task.andThen
             (\addresses ->
                 case addresses of
@@ -95,12 +96,12 @@ import Task exposing (Task)
 {-| How a client secures a connection: the name the server's certificate must hold, the
 authorities it trusts, and the application protocols it offers.
 
-`serverName` is used only for TLS, never to find the server. A DNS name is sent as SNI and must
-match the certificate. An IP address literal, such as `"192.0.2.1"`, is not sent and must match
-one of the certificate's IP addresses. On the native backend an IPv6 literal with a zone, such as
-`"fe80::1%eth0"`, counts as a DNS name. The empty string sends no name, and the certificate is
-then checked against the trusted authorities but not against any name. With `NoVerification`
-nothing is checked, though a DNS name is still sent.
+`serverName` is used only for TLS, never to find the server. A DNS name must match the
+certificate, and is sent as SNI if the backend's TLS library allows it there. An IP address
+literal, such as `"192.0.2.1"`, is not sent and must match one of the certificate's IP addresses.
+On the native and JVM backends an IPv6 literal with a zone, such as `"fe80::1%eth0"`, counts as a
+DNS name. The empty string sends no name, and the certificate is then checked against the trusted
+authorities but not against any name. `NoVerification` turns the checks off, but not the sending.
 
 `alpn` is the list of protocols to offer, such as `[ "h2", "http/1.1" ]`, and `[]` offers none.
 The server chooses which one is used, and [`info`](#info) reports it. Each name must be 1 to 255
@@ -117,20 +118,20 @@ type alias ClientOptions =
 
 {-| Which authorities a client trusts to vouch for a server's certificate.
 
-`SystemCertificates` trusts the operating system's certificate authorities. On the native
-backend a non-empty `SSL_CERT_FILE` environment variable replaces them with the certificates in
-the file it names, and a non-empty `SSL_CERT_DIR` replaces them with a directory of certificates
-under OpenSSL's hashed file names (as `openssl rehash` makes them), together with the file when
-both are set. On the JavaScript backend a non-empty `SSL_CERT_FILE` likewise replaces them with
-the certificates in the file it names, and a non-empty `SSL_CERT_DIR` set as well adds back the
-authorities Node reports as the system's. The variables and the system's authorities are read
-when a connection first needs them, not for every connection.
+`SystemCertificates` trusts the operating system's certificate authorities, as the backend finds
+them. Two environment variables change where they are looked for when they are not empty:
+`SSL_CERT_FILE` names a file of certificates, and `SSL_CERT_DIR` a directory of certificates under
+OpenSSL's hashed file names (as `openssl rehash` makes them). On the native and JVM backends each
+variable replaces only its own default location, so with one of them set the default of the other
+is still read. On the JavaScript backend `SSL_CERT_FILE` alone replaces the authorities with the
+certificates in that file; when both are set, the authorities Node reports as the system's are
+trusted as well. The variables are read when a connection first needs them, and a later change to
+them has no effect.
 
 `TrustedCertificates pem` trusts only the PEM-encoded certificates in `pem`, which may hold one
 or more; the system's authorities are not consulted. Text outside the certificate blocks is
 skipped. Reading stops at the first certificate block that cannot be read, and the certificates
-after it are not trusted, as with Node's `ca` option and OpenSSL's PEM reader. When no
-certificate can be read from `pem`, `connect` fails with
+after it are not trusted. When no certificate can be read from `pem`, `connect` fails with
 `TlsError (CertificateUnusable reason)` before it contacts the server.
 
 `NoVerification` accepts any certificate and checks no name. The connection is encrypted, but
@@ -166,7 +167,7 @@ are checked before anything connects, so a problem with them fails the task with
 the server.
 
 A failure of TLS itself is a `TlsError`: `CertificateRejected` when the server's certificate is
-rejected, and `HandshakeFailed` when the handshake fails for another reason, for example when the
+rejected, and `HandshakeFailed` for most other failures of the handshake, for example when the
 two ends share no TLS version or cipher. A server that closes the connection during the handshake
 is a `SocketError` with the kind [`Socket.ConnectionReset`](Socket#ErrorKind).
 
@@ -227,9 +228,10 @@ listens. When they cannot be used, the task fails with `TlsError (CertificateUnu
 An `alpn` name that is empty or longer than 255 bytes fails it with a `SocketError` whose kind
 is [`Socket.InvalidInput`](Socket#ErrorKind).
 
-A client whose handshake fails, or has not finished after 120 seconds, is closed without being
-handed to the program. On the native backend at most 64 handshakes are under way at once on one
-listener; further clients wait in the operating system's listen queue.
+A client whose handshake fails is closed without being handed to the program. On the native and
+JVM backends, so is one whose handshake has not finished after 120 seconds, and at most 64
+handshakes are under way at once on one listener; further clients wait in the operating system's
+listen queue.
 
 -}
 listen : ServerOptions -> Socket.Tcp.ListenOptions -> Task Error Socket.Listener
@@ -250,8 +252,9 @@ listen server tcp =
 {-| What a connection's TLS handshake agreed on.
 
 `version` is the TLS version, a [`TlsVersion`](#TlsVersion). `alpn` is the application
-protocol agreed, such as `Just "h2"`, and `Nothing` when none was agreed. `cipher` is the cipher
-suite, in OpenSSL's name, such as `"TLS_AES_256_GCM_SHA384"`.
+protocol agreed, such as `Just "h2"`, and `Nothing` when none was agreed. `cipher` is OpenSSL's name
+for the cipher suite, such as `"TLS_AES_256_GCM_SHA384"`; the JVM backend translates Java's names
+to OpenSSL's, but leaves parts of some older TLS 1.2 names as Java writes them.
 
 -}
 type alias Info =
@@ -280,7 +283,7 @@ type TlsVersion
     | UnknownTlsVersion String
 
 
-{-| The `TlsVersion` for OpenSSL's name of a protocol version.
+{-| Returns the `TlsVersion` for OpenSSL's name of a protocol version.
 -}
 toTlsVersion : String -> TlsVersion
 toTlsVersion name =
@@ -303,15 +306,12 @@ toTlsVersion name =
 
 {-| A failed TLS operation, by the layer it failed in.
 
-  - `SocketError error`: the TCP connection under TLS failed, or an argument of the TCP side
-    could not be used; `error` is a [`Socket.Error`](Socket#Error), whose
+  - `SocketError error`: the TCP connection under TLS failed, or an argument, such as an
+    application protocol name, could not be used; `error` is a [`Socket.Error`](Socket#Error), whose
     [`Socket.errorKind`](Socket#errorKind) says what went wrong, as for `Socket.Tcp`. A peer
     that drops the connection during the handshake is a `SocketError` with the kind
     [`Socket.ConnectionReset`](Socket#ErrorKind).
   - `TlsError problem`: TLS itself failed; the [`Problem`](#Problem) says how.
-
-Only failures produced by TLS itself, such as a certificate check or an error that the TLS
-library reports, are a `TlsError`.
 
 -}
 type Error
@@ -322,17 +322,19 @@ type Error
 {-| How TLS itself failed.
 
   - `CertificateRejected problem`: `connect` rejected the server's certificate; the
-    [`CertificateProblem`](#CertificateProblem) says why.
+    [`CertificateProblem`](#CertificateProblem) says why. Some failures that are not about that
+    certificate come as this too, with the problem `VerificationFailed`.
   - `CertificateUnusable reason`: certificates or a key given to this module cannot be used: the
     `certificateChain` or `privateKey` of [`listen`](#listen), the two not belonging together, or
-    the certificates of `TrustedCertificates` for `connect`. `reason` is the TLS library's reason
-    in upper case with underscores, such as `"NO_CERTIFICATES"`; the backend reports it as the
-    code `ERR_SSL_<reason>`.
+    the certificates of `TrustedCertificates` for `connect`. `reason` is a short reason in upper
+    case with underscores, such as `"NO_CERTIFICATES"`; the backend reports it as the code
+    `ERR_SSL_<reason>`.
   - `HandshakeFailed reason`: the handshake, or the TLS layer of an open connection, failed for
-    another reason, such as the two ends sharing no TLS version or cipher. `reason` is the TLS
-    library's reason as for `CertificateUnusable`, or `"UNKNOWN"` when the library gave none.
+    another reason, such as the two ends sharing no TLS version or cipher. `reason` has the same
+    form as for `CertificateUnusable`.
 
-The reasons stay text because the TLS library has hundreds of them.
+The reasons are in OpenSSL's words. The JVM backend does not use OpenSSL and translates what Java
+reports, so the same failure can have another reason there.
 
 -}
 type Problem
@@ -341,24 +343,28 @@ type Problem
     | HandshakeFailed String
 
 
-{-| Why a client rejected a server's certificate. The code each case stands for, as the backends
-report it, is in parentheses.
+{-| Why a client rejected a server's certificate. The code each case stands for is in
+parentheses. When the server's chain does not lead to a trusted authority, the backend decides
+which case is given: with an intermediate certificate missing it is `LeafNotVerifiable` on the
+JavaScript backend and `IssuerNotTrusted` on the native and JVM backends.
 
   - `Expired`: the certificate has expired (CERT_HAS_EXPIRED).
   - `NotYetValid`: the certificate is not valid yet (CERT_NOT_YET_VALID).
-  - `Revoked`: the certificate was revoked (CERT_REVOKED).
+  - `Revoked`: the certificate was revoked (`CERT_REVOKED`). The backends load no revocation lists,
+    so a revoked certificate is not noticed as such.
   - `SelfSigned`: the certificate is self-signed and not trusted
     (DEPTH_ZERO_SELF_SIGNED_CERT).
   - `SelfSignedInChain`: the chain ends in a self-signed certificate that is not trusted
     (SELF_SIGNED_CERT_IN_CHAIN).
   - `IssuerNotTrusted`: the certificate of the authority that signed it is not available or not
     trusted (UNABLE_TO_GET_ISSUER_CERT_LOCALLY).
-  - `LeafNotVerifiable`: the server's own certificate cannot be verified, usually because the
+  - `LeafNotVerifiable`: the server's own certificate cannot be verified, for example because the
     server did not send the intermediate certificates (UNABLE_TO_VERIFY_LEAF_SIGNATURE).
   - `NameMismatch`: the certificate does not name the `serverName` connected to, as a DNS name
     or an IP address (ERR_TLS_CERT_ALTNAME_INVALID).
-  - `VerificationFailed`: verification failed for another reason (CERT_VERIFY_FAILED on the
-    native backend; on the JavaScript backend, any other verification code Node reports).
+  - `VerificationFailed`: verification failed for another reason (`CERT_VERIFY_FAILED`). It is
+    also given for some failures that are not about the server's certificate but whose code mentions
+    one, such as a server that demands a certificate from the client.
 
 -}
 type CertificateProblem
@@ -374,8 +380,8 @@ type CertificateProblem
 
 
 {-| Returns a description of the error for people to read. For a `SocketError` it is that of
-[`Socket.errorToString`](Socket#errorToString). For a `TlsError` it is the code the backend
-reports for the problem, `": "`, and a description of it, as in
+[`Socket.errorToString`](Socket#errorToString). For a `TlsError` it is the code that stands for
+the problem, `": "`, and a description of it, as in
 `"CERT_HAS_EXPIRED: the certificate has expired"` or
 `"ERR_SSL_NO_CERTIFICATES: the certificates cannot be used"`.
 -}
@@ -394,7 +400,7 @@ errorToString error =
 
 
 {-| Reads the failure of a TLS connection's stream back as an [`Error`](#Error), or returns
-`Nothing` for a failure that some other kind of stream made.
+`Nothing` for a failure that is neither one of TLS nor one of a socket connection.
 
 A read or write on the streams of a TLS connection that fails because of the connection fails
 with `Stream.Failed`. This gives a `TlsError` when TLS itself failed, for example with
@@ -420,8 +426,9 @@ fromStreamFailure (Stream.Internal.Failure f) =
 the connection's. `listening` tells `listen` apart: there every `ERR_SSL_` code means its
 certificate chain or key cannot be used. On `connect`, the kernels report trusted certificates
 that cannot be read with a message starting `"trusted certificates"`, before contacting the
-server; any other `ERR_SSL_` code is a failed handshake. These are decided before the
-verification codes, since a library reason such as `NO_CERTIFICATES` contains `_CERT` too.
+server. These are decided before the verification codes, since a library reason such as
+`NO_CERTIFICATES` contains `_CERT` too. An `ERR_SSL_` code that is left is a failed handshake,
+unless `certificateProblem` takes it for a verification code.
 -}
 classify : Bool -> Socket.Error -> Error
 classify listening ((Internal.Error e) as socketError) =
@@ -448,9 +455,12 @@ classify listening ((Internal.Error e) as socketError) =
                     SocketError socketError
 
 
-{-| The `CertificateProblem` a verification code names. Node reports more verification codes than
-the native backend, which reports any other as `CERT_VERIFY_FAILED`; they become
-`VerificationFailed` too.
+{-| Returns the `CertificateProblem` a verification code names, or `Nothing` for any other code.
+
+A code without a case of its own becomes `VerificationFailed` when it starts with `CERT_`,
+contains `_CERT` or is one of the four listed. The test also takes a TLS alert whose name holds
+`_CERT`, such as `ERR_SSL_TLSV13_ALERT_CERTIFICATE_REQUIRED`.
+
 -}
 certificateProblem : String -> Maybe CertificateProblem
 certificateProblem code =
@@ -494,7 +504,7 @@ certificateProblem code =
                 Nothing
 
 
-{-| The code a backend reports for a problem, and a description of it, for `errorToString`.
+{-| Returns the code that stands for a problem, and a description of it, for `errorToString`.
 -}
 describeProblem : Problem -> ( String, String )
 describeProblem problem =
@@ -509,7 +519,8 @@ describeProblem problem =
             ( "ERR_SSL_" ++ reason, "the TLS handshake failed" )
 
 
-{-| The verification code and a description of a certificate problem, for `errorToString`.
+{-| Returns the verification code and a description of a certificate problem, for
+`errorToString`.
 -}
 describeCertificateProblem : CertificateProblem -> ( String, String )
 describeCertificateProblem certificate =
@@ -562,7 +573,8 @@ info (Internal.Connection c) =
 -- shapes.
 
 
-{-| The kernel's TLS connect. It takes `( address text, port, timeout in milliseconds )` and
+{-| Asks the kernel to open a TLS connection. It takes
+`( address text, port, timeout in milliseconds )` and
 `( noDelay, keep-alive idle time in whole seconds )`, as for a TCP connect, and
 `( serverName, ( verification, pem ), alpn )`, where verification 0 trusts the system's
 authorities, 1 the certificates in `pem`, and 2 turns verification off. It succeeds with
@@ -578,9 +590,10 @@ kConnect =
     Eco.Kernel.Tls.connect
 
 
-{-| The kernel's TLS listen. It takes `( address text, port )` and `( backlog, ipv6Only )`, as for
-a TCP listen, and `( certificateChain, privateKey, alpn )`, and succeeds with `( id, endpoint )`,
-the endpoint being `( kind, text, port )`. A failure is `( code, message )`.
+{-| Asks the kernel to listen for TLS connections. It takes `( address text, port )` and
+`( backlog, ipv6Only )`, as for a TCP listen, and `( certificateChain, privateKey, alpn )`, and
+succeeds with `( id, endpoint )`, the endpoint being `( kind, text, port )`. A failure is
+`( code, message )`.
 -}
 kListen :
     ( String, Int )
@@ -591,8 +604,8 @@ kListen =
     Eco.Kernel.Tls.listen
 
 
-{-| The kernel's report on a connection's handshake, taking a connection id and succeeding with
-`( protocol, alpn, cipher )`. A failure is `( code, message )`.
+{-| Asks the kernel what the handshake of the connection with the given id agreed on, succeeding
+with `( protocol, alpn, cipher )`. A failure is `( code, message )`.
 -}
 kInfo : Int -> Task ( String, String ) ( String, Maybe String, String )
 kInfo =

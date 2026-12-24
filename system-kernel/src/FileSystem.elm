@@ -11,15 +11,14 @@ effect module FileSystem where { subscription = MySub } exposing
 
 {-| A program needs to read, write and manage the files, directories and links it names, and this
 module does that by [Path](Path#Path). Apart from the file streams, each task here opens and
-closes whatever it needs. To keep a file open, read and write it at offsets, or act on the file
-that was opened even after its path has been renamed or replaced, use
+closes whatever it needs. To keep a file open, or to read and write it at offsets, use
 [FileSystem.Handle](FileSystem-Handle).
 
 An _entity_ is anything a path can name: a file, a directory, a symbolic link, a socket, a device
 or a pipe (see [EntityType](#EntityType)).
 
-A path reaches the operating system as the text [Path.toPosixString](Path#toPosixString) prints,
-and every path that comes back, from [realPath](#realPath), [readLink](#readLink),
+A path given to this module is passed on as the text [Path.toPosixString](Path#toPosixString)
+prints, and every path that comes back, from [realPath](#realPath), [readLink](#readLink),
 [listDirectory](#listDirectory), [makeTempDirectory](#makeTempDirectory), the special paths and
 watch events, is parsed with [Path.fromPosixString](Path#fromPosixString). Both are lexical and
 lossy, as the [Path](Path) module describes.
@@ -130,8 +129,7 @@ type alias Error =
 {-| What kind of failure an [Error](#Error) is.
 
 Each kind names what went wrong rather than how the operating system spelled it. The codes in
-parentheses are the ones each kind stands for, errno names except where noted; they are what
-`errorToString` mentions and what a search of the operating system's documentation finds.
+parentheses are the ones each kind stands for, errno names except where noted.
 
   - `NoSuchFileOrDirectory` (`ENOENT`): the entity, or a directory on its path, does not exist.
   - `FileExists` (`EEXIST`): something already exists at a path that had to be new, as for an
@@ -148,8 +146,8 @@ parentheses are the ones each kind stands for, errno names except where noted; t
   - `DirectoryNotEmpty` (`ENOTEMPTY`): a directory that had to be empty is not.
   - `PermissionDenied` (`EACCES`): access permissions, of the entity or of a directory on its
     path, refused the operation.
-  - `NotPermitted` (`EPERM`): the operation needs a privilege the program does not have, such as
-    changing the owner of a file it does not own.
+  - `NotPermitted` (`EPERM`): the operating system does not permit the operation, as when a
+    program without the privilege changes the owner of a file.
   - `TooManyOpenFiles` (`EMFILE`, `ENFILE`): the program, or the whole system, has as many files
     open as it is allowed.
   - `LinkLoop` (`ELOOP`): resolving the path followed too many symbolic links, as happens when
@@ -159,7 +157,7 @@ parentheses are the ones each kind stands for, errno names except where noted; t
     [readLink](#readLink) is given a path that is not a symbolic link.
   - `IOError` (`EIO`): a low-level input or output error, such as a failing storage device.
   - `NotSupported` (`ENOTSUP`, `EOPNOTSUPP`): the operation is not supported here, as for the
-    tasks not yet implemented on the native backend under Windows: [checkAccess](#checkAccess),
+    tasks not implemented on the native backend under Windows: [checkAccess](#checkAccess),
     [changeAccess](#changeAccess), [changeOwner](#changeOwner), [copyFile](#copyFile),
     [truncateFile](#truncateFile), [makeTempDirectory](#makeTempDirectory), the links
     ([hardLink](#hardLink), [softLink](#softLink), [readLink](#readLink), [unlink](#unlink)),
@@ -172,9 +170,9 @@ parentheses are the ones each kind stands for, errno names except where noted; t
   - `NoSpace` (`ENOSPC`, `EDQUOT`): the storage device is full, or the user's quota is used up.
   - `ReadOnlyFileSystem` (`EROFS`): the operation would change a file system that is mounted
     read-only.
-  - `OtherFileSystemError code` is any other failure, with the code as the backend reported it,
-    such as `"EBUSY"`. The two backends do not always report the same code for the same
-    failure, so a program should not depend on the text.
+  - `OtherFileSystemError code` is any other failure, with the code as the kernel reported it,
+    such as `"EBUSY"`. The native, JVM and JavaScript kernels do not always report the same code
+    for the same failure, so a program should not depend on the text.
 
 -}
 type ErrorKind
@@ -319,11 +317,11 @@ errorToString error =
 
 
 {-| Reads back the failure of a file stream as an `Error`, or returns `Nothing` for a failure that
-a stream of this module did not report.
+did not come from a file stream.
 
 A stream from [readFileStream](#readFileStream), [writeFileStream](#writeFileStream) or
 [writeFileStreamWith](#writeFileStreamWith) that fails because of its file, for example a read
-error from a failing device or a write to a full one, fails a read or write with
+error from a failing device or a write to a full one, fails the stream operation with
 `Stream.Failed failure`:
 
     case streamError of
@@ -362,16 +360,16 @@ fromStreamFailure (Stream.Internal.Failure f) =
 {-| What the operating system reports about one entity, as [metadata](#metadata) returns it.
 
 `deviceID` identifies the device that holds the entity; for a `Device` entity it is not the
-number of the device the entity stands for. `userID` and `groupID` are the owner's numeric ids.
-`blockSize` is the size in bytes the operating system prefers for IO, and `blocks` is the number
-of blocks allocated to the entity, which Linux and macOS count in 512-byte units, not in units of
-`blockSize`.
+number of the device the entity stands for. `userID` and `groupID` are the numeric ids of the
+entity's owner and group. `blockSize` is the size in bytes the operating system prefers for IO, and
+`blocks` is the number of blocks allocated to the entity, which Linux and macOS count in 512-byte
+units, not in units of `blockSize`. The JVM can read neither: there `blockSize` is 4096, and `blocks`
+is worked out from `byteSize`.
 
 The four times are whole milliseconds. `lastChanged` is the status change time, when the entity's
 metadata or contents last changed, not a creation time. `created` is the time the entity was
-created when that can be read (natively, on macOS, and on Linux when `statx` reports one; on the
-JS backend, when Node.js reports one); otherwise it is the status change time, equal to
-`lastChanged`.
+created when that can be read, and otherwise, natively and on JavaScript, equal to `lastChanged`. On
+the JVM it is the creation time the JDK reports.
 
 -}
 type alias Metadata =
@@ -495,9 +493,8 @@ changeOwner options path =
 {-| Sets the last access and last modification times of the entity at the path.
 
 The times are set in whole seconds: each is sent as its milliseconds divided by 1000 with `//`,
-which rounds down for times after 1970 and toward zero for times before. On the JS backend `//`
-gives a 32-bit result, so a time from 2038-01-19T03:14:08Z on, or at or before
-1901-12-13T20:45:51Z, is not set as given.
+which rounds down for times after 1970 and toward zero for times before. On JavaScript, a time a
+second or more before 1970, or from 2038-01-19T03:14:08Z on, is not set as given.
 
 With `resolveLink = False` the times of a symbolic link itself are changed, not those of the
 entity it points to.
@@ -548,9 +545,12 @@ realPath path =
     copyFile destinationPath sourcePath
 
 An existing file at the destination is overwritten, and the copy gets the source's mode. A
-directory as the source fails with [DirectoryFound](#ErrorKind) before the destination is touched. The task
-succeeds with the destination path, and if it fails, [errorPath](#errorPath) is the destination
-path.
+directory as the source fails with [DirectoryFound](#ErrorKind) before the destination is touched.
+The task succeeds with the destination path, and if it fails, [errorPath](#errorPath) is the
+destination path.
+
+The two paths must not name the same file. Natively and on the JVM, copying a file onto itself
+empties it.
 
 -}
 copyFile : Path -> Path -> Task Error Path
@@ -572,7 +572,8 @@ appendToFile bytes path =
 {-| Reads the whole of the file at the path.
 
 The contents are read into memory at once. For a very large file,
-[readFileStream](#readFileStream) reads it in pieces instead.
+[readFileStream](#readFileStream) reads it in pieces instead. On the JVM and on JavaScript, reading a
+file of 2 GiB or more can fail.
 
 -}
 readFile : Path -> Task Error Bytes
@@ -607,6 +608,9 @@ The file is opened before the task succeeds, so a file that cannot be opened, su
 file ([NoSuchFileOrDirectory](#ErrorKind)) or a directory ([DirectoryFound](#ErrorKind)), fails
 this task with an [Error](#Error). A failure of the file while reading arrives on the stream as
 `Stream.Failed`, which [fromStreamFailure](#fromStreamFailure) reads back as an `Error`.
+
+On JavaScript, reading from the stream of a named pipe fails, because the kernel there reads at a
+position in the file, and a pipe has none.
 
 -}
 readFileStream : ReadFileStreamMode -> Path -> Task Error (Stream.Readable Bytes)
@@ -646,11 +650,11 @@ writeFile bytes path =
 `Replace` empties the file, or creates it, and writes from the beginning.
 
 `ReplaceFrom n` keeps the first `n` bytes and writes from there. A file shorter than `n` is
-extended with zero bytes up to `n` once anything is written or the stream is closed. When the stream is closed, the file is cut off
-where the writing ended, so whatever followed is gone; a cancelled stream is not cut off. For
-`n > 0` the file must already exist, unless `createNew` (see [WriteOptions](#WriteOptions)) is set, which
-requires that it does not and creates it.
-`ReplaceFrom n` with `n <= 0` is `Replace`, and creates the file.
+extended with zero bytes up to `n` once anything is written, or, natively and on JavaScript, when the
+stream is closed. When the stream is closed, the file is cut off where the writing ended, so whatever
+followed is gone; the file of a cancelled stream is not cut off. For `n > 0` the file must already
+exist, unless `createNew` (see [WriteOptions](#WriteOptions)) is set, which requires that it does not
+and creates it. `ReplaceFrom n` with `n <= 0` is `Replace`, and creates the file.
 
 `Append` writes at the end of the file, creating it if it does not exist.
 
@@ -661,8 +665,8 @@ type WriteFileStreamMode
     | Append
 
 
-{-| Opens the file at the path and returns a stream whose bytes are written into it, where `mode`
-says. Close the stream when you are done writing to it.
+{-| Opens the file at the path and returns a stream whose bytes are written into it, where the
+[WriteFileStreamMode](#WriteFileStreamMode) says. Close the stream when you are done writing to it.
 
 The file is opened before the task succeeds, so a file that cannot be opened fails this task with
 an [Error](#Error). A failure of the file while writing arrives on the stream as `Stream.Failed`,
@@ -681,16 +685,15 @@ writeFileStream =
 write beyond what [writeFile](#writeFile) does.
 
 `createNew` makes the write exclusive. The file is created, and the task fails with
-[FileExists](#ErrorKind) if anything already exists at the path. The operating
-system checks and creates in one step (`O_EXCL`), so of two programs creating the same file at
-most one succeeds.
+[FileExists](#ErrorKind) if anything already exists at the path. The operating system checks and
+creates in one step (`O_EXCL`), so of two programs creating the same file at most one succeeds.
 
 `sync` makes the write durable. The file's data is flushed to the storage device (`fsync`) before
 the write succeeds; for [writeFileStreamWith](#writeFileStreamWith), before closing the stream
 succeeds.
 
 Neither replaces a file in one step. Without `createNew`, [writeFileWith](#writeFileWith) empties
-an existing file before writing, so a failure part way leaves it empty or partly written. To
+an existing file before writing, so a failure part way can leave it empty or partly written. To
 replace a file in one step, write a new file with `sync` and [move](#move) it over the old one.
 
 -}
@@ -716,8 +719,9 @@ defaultWriteOptions =
     FileSystem.writeFileWith { defaultWriteOptions | createNew = True, sync = True } bytes path
 
 With either option on, the file is opened (emptying an existing one, or failing with
-[FileExists](#ErrorKind) for `createNew`), written from the beginning, flushed for `sync`, and closed. If a step after the
-open fails, closing the file is still attempted, and the first failure is the one reported.
+[FileExists](#ErrorKind) for `createNew`), written from the beginning, flushed for `sync`, and
+closed. If a step after the open fails, closing the file is still attempted, and the first failure is
+the one reported.
 
 -}
 writeFileWith : WriteOptions -> Bytes -> Path -> Task Error Path
@@ -799,6 +803,10 @@ writeFileStreamWith options mode path =
 
 {-| Sets the length of the file at the path, in bytes: a longer file loses the bytes past
 `length`, and a shorter one is extended with zero bytes. The file must already exist.
+
+A negative length fails with [InvalidInput](#ErrorKind) natively and on the JVM, and empties the file
+on JavaScript.
+
 -}
 truncateFile : Int -> Path -> Task Error Path
 truncateFile length path =
@@ -851,9 +859,9 @@ listDirectory path =
 
 {-| Creates a directory at the path.
 
-With `recursive = False` the parent directory must exist, and the task fails with [FileExists](#ErrorKind)
-if something is already at the path. With `recursive = True` every missing directory on the path is
-created too, and a directory already at the path is not an error.
+With `recursive = False` the parent directory must exist, and the task fails with
+[FileExists](#ErrorKind) if something is already at the path. With `recursive = True` every missing
+directory on the path is created too, and a directory already at the path is not an error.
 
 -}
 makeDirectory : { recursive : Bool } -> Path -> Task Error Path
@@ -950,12 +958,12 @@ unlink path =
 of its permissions.
 
 `Moved` means an entity was created, deleted or renamed. A rename is usually two `Moved` events,
-one for the old name and one for the new. On the JS backend under Linux, a change to a
-directory's attributes is also reported as `Moved`.
+one for the old name and one for the new. On JavaScript under Linux, [watch](#watch) also reports a
+change to a directory's attributes as `Moved`.
 
-An event about another entity carries that entity's path, relative to the watched path (on the JS
-backend, when Node.js reports one). An event about the watched path itself carries `Nothing` on
-the native backend; on the JS backend it can carry the watched entry's own name instead, so a
+An event about another entity carries that entity's path, relative to the watched path (on
+JavaScript, when Node.js reports one). An event about the watched path itself carries `Nothing`
+natively and on the JVM; on JavaScript it can carry the watched entry's own name instead, so a
 change to a watched file `f.txt` carries the path `f.txt`.
 
 -}
@@ -967,14 +975,19 @@ type WatchEvent
 {-| Creates a subscription to the changes at the path: to the entity itself and, for a
 directory, to its entries, but not to anything inside its subdirectories.
 
-A path that cannot be watched, such as one that does not exist, gives no events and no error.
+A path that cannot be watched, such as one that does not exist, gives no events and no error. On
+native Windows, where watching is not supported, the subscription stops the program instead.
 Subscriptions to the same path with the same recursiveness share one watcher, and each event
 goes to all of them. A watched path that is a soft link is followed.
 
-On the native backend, when the watched path itself disappears, the watch reports one
-`Moved Nothing` and then nothing more, even if the path is created again. A `Moved Nothing` can
-also mean that changes were lost, because the operating system's queue of changes overflowed:
-every watch then gets one. Either way, take it as a cue to look at the watched path again.
+Natively and on the JVM, a `Moved Nothing` usually says that the watched path itself was deleted,
+renamed or replaced. The watch may report nothing after it, even if something new is created at the
+path. Under Linux, natively, it can also mean that changes were lost, because the operating system's
+queue of changes overflowed. Either way, take it as a cue to look at the watched path again.
+
+On the JVM, and natively on macOS, changes are found by looking at the path once a second. Several
+changes to one entity within a second can be reported as one, or not at all if they cancel out, and a
+change to a directory's own attributes is not reported.
 
 -}
 watch : (WatchEvent -> msg) -> Path -> Sub msg
@@ -985,10 +998,10 @@ watch toMsg path =
 {-| Creates a subscription like [watch](#watch), which also reports changes anywhere inside the
 directory's subdirectories.
 
-On the native backend, a directory that appears inside the tree, created or moved in, is reported
-together with every entry already in it, so a tree created all at once is not missed; an entry
-may then be reported twice. A directory that is renamed or moved out is no longer reported under
-its old path.
+Natively and on the JVM, a directory that appears inside the tree, created or moved in, is reported
+together with the entries already in it, so a tree created all at once is not missed; an entry may
+then be reported twice. After a directory is renamed or moved out, later changes in it are not
+reported under its old path.
 
 -}
 watchRecursive : (WatchEvent -> msg) -> Path -> Sub msg
@@ -1003,8 +1016,8 @@ watchRecursive toMsg path =
 {-| The home directory of the current user.
 
 It is `$HOME` when that is set and not empty, otherwise the home directory recorded for the user
-in the system's user database (natively on Windows, `%USERPROFILE%`), and
-[Path.empty](Path#empty) when there is none.
+in the system's user database (natively on Windows, `%USERPROFILE%`; on the JVM, the `user.home`
+property), and [Path.empty](Path#empty) when there is none.
 
 -}
 homeDirectory : Task x Path
@@ -1120,17 +1133,18 @@ watchTagger toMsg ( kind, relativePath ) =
 -- EFFECT MANAGER
 --
 -- The native backend runs the C++ manager registered as "FileSystem"
--- (src/eco-system/FileSystem/FileSystemManager.{hpp,cpp}) and ignores the manager functions
--- below; the JS backend runs them. One watcher exists per (path, recursive) key: a
+-- (src/eco-system/FileSystem/FileSystemManager.{hpp,cpp}), and the JVM the Java one
+-- (jvm/src/eco/kernel/system/io/fs/FileSystemManager.java). Both ignore the manager functions
+-- below, which only the JS backend runs. There, one watcher exists per (path, recursive) key: a
 -- never-completing kernel listener spawned when the key first appears and killed when its
 -- last subscription goes away. It notifies the manager through `Platform.sendToSelf`, which
--- hands the event to every tagger of that key. The constructor layout of MySub is mirrored
--- by FileSystemManager.hpp: keep them in sync.
+-- hands the event to every tagger of that key. The C++ and Java managers read MySub by its
+-- constructor layout: keep them in sync.
 
 
 {-| The manager's one subscription: `Watch` carries the watched path as POSIX text, whether the
-watch is recursive, and the tagger for the kernel's `( kind, relativePath )` events. The native
-manager reads these three fields by position.
+watch is recursive, and the tagger for the kernel's `( kind, relativePath )` events. The native and
+JVM managers read these three fields by position.
 -}
 type MySub msg
     = Watch String Bool (( Int, Maybe String ) -> msg)
@@ -1264,8 +1278,8 @@ onSelfMsg router (Notify key event) state =
 
 
 -- KERNELS
--- The annotations fix the kernel ABI: the C++ and JS kernels take and return exactly these
--- shapes. Paths sent to a kernel are POSIX text, and a failure is a ( code, message ) pair.
+-- The annotations fix the kernel ABI: the C++, Java and JS kernels take and return these shapes.
+-- Paths sent to a kernel are POSIX text, and a failure is a ( code, message ) pair.
 
 
 {-| Asks for the 11-integer status list of the entity at the POSIX path, following a symbolic link
@@ -1491,8 +1505,8 @@ kDevNull =
 
 
 {-| Watches the path, recursively when the `Bool` is `True`, and runs the callback's task for
-every event; the task never completes, and killing its process ends the watch. Only the JS manager
-above uses it; the native backend has no such kernel.
+every event; the task never completes, and killing its process ends the watch. Only the manager
+functions above use it, and only the JS kernel has it.
 -}
 kAttachWatchListener : String -> Bool -> (( Int, Maybe String ) -> Task Never ()) -> Task Never ()
 kAttachWatchListener =

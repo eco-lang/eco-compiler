@@ -16,15 +16,17 @@ escapes. The full rule, with its exceptions, belongs to
 `Compiler.GenerateMlir.Expr.promotableCtorCall`, which these tests call.
 
 The fixture is one source module, `fixtureModule`, with one function per
-scenario. Every test runs it, with the representation passes off (a `case` on a
-constructor built in the same function would be folded away by
-`KnownCtorCase`), through `TestLogic.TestPipeline.runToGlobalOpt`
-(the production pipeline up to and including global optimization) and asks for a verdict on the optimized graph. A function is
-found as the first specialization, in SpecId order, whose comparable global
-name contains the function's name and which yields a verdict, so no scenario
-name may occur inside another; matching is case-sensitive, so `good` does not
-match `caseGood`. Each test expects `Just True` (promotable) or `Just False`
-(escapes); `Nothing`, meaning the function or its `let` was not found, fails.
+scenario. Every test runs it through
+`TestLogic.TestPipeline.runToGlobalOptWith`, the production pipeline up to and
+including global optimization, and asks for a verdict on the optimized graph.
+The representation passes are off, because one of them,
+`Compiler.MonoOpt.KnownCtorCase`, would fold away a `case` on a constructor
+built in the same function. A function is found as the first specialization,
+in SpecId order, whose comparable global name contains the function's name and
+which yields a verdict, so no scenario name may occur inside another; matching
+is case-sensitive, so `good` does not match `caseGood`. Each test expects
+`Just True` (promotable) or `Just False` (escapes); `Nothing`, meaning the
+function or its `let` was not found, fails.
 
 The tuple tests take the function's first `let` whose value is a tuple and ask
 `tupleBinderPromotable`. Every such tuple is `(a * 2, b * 3)`, bound to `t`.
@@ -63,7 +65,7 @@ parameter has been split into its fields, and of forward-referenced names, so
 the allowances and the guard that depend on them are not exercised; the
 configuration flag of `promotableCtorCall` is never off, and every constructor
 call is saturated; no fixture has a 3-tuple or
-a tail-recursive function; the solver engine is not used; and no MLIR is
+a tail-recursive function; the substitution engine is not used; and no MLIR is
 generated.
 
 -}
@@ -127,7 +129,7 @@ whose value is a call to a constructor.
 
 The function is the first specialization, in SpecId order, whose comparable
 global name contains `defName` and for which `nodeCtorVerdict` gives a
-verdict. If `Pipeline.runToGlobalOpt` returns an error, the test fails with
+verdict. If `Pipeline.runToGlobalOptWith` returns an error, the test fails with
 its message.
 
 -}
@@ -241,7 +243,7 @@ tuple, as `findTupleLet` finds it.
 
 The function is the first specialization, in SpecId order, whose comparable
 global name contains `defName` and for which `nodeVerdict` gives a verdict.
-If `Pipeline.runToGlobalOpt` returns an error, the test fails with its message.
+If `Pipeline.runToGlobalOptWith` returns an error, the test fails with its message.
 
 -}
 expectVerdict : String -> Maybe Bool -> Expect.Expectation

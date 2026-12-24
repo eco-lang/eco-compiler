@@ -1,12 +1,20 @@
 module DebugRawPrimitiveTest exposing (main)
 
-{-| `Debug.log`, `Debug.toString` and `Debug.todo` at Int, Float, Char and an
-erased wrapper over Int (plans/primitive-boxing-elimination.md step 7b): `eco.dbg`
-takes the primitive raw (its kind passed with the type id), `Debug.toString`
-calls `Elm_Kernel_Debug_toString_typed_Int` and its kin with the value raw, and
-`Debug.todo` at a primitive result calls its own `_Int`/`_Float`/`_Char`
-symbol, so a program using it at two result types compiles (F4). The todos are
-in branches never taken. Nothing is boxed.
+{-| `Debug.log` and `Debug.toString` print an Int, a Float, a Char and a constructor around an Int
+as Elm writes them, and `Debug.todo` can stand in branches of type Int, Float and String.
+
+The branches with a `Debug.todo` are not taken: `picks` adds the results of the other branches,
+1, 1 and 1.
+
+
+## eco
+
+Int, Float and Char values are passed to `Debug.log` and `Debug.toString` as raw numbers, and so is
+`Wrapped 7`, which is represented as its Int. The CHECK-MLIR lines assert that a variant of
+`Debug.toString` taking a raw Int is used, and variants of `Debug.todo` returning a raw Float and a
+raw Int. `Debug.todo` needs a symbol for each of these result types, because one symbol cannot be
+declared with two, and a program that uses it at both must compile. The BOXES line allows no boxed
+Int, Float or Char at all.
 
 -}
 
@@ -24,15 +32,21 @@ in branches never taken. Nothing is boxed.
 import Html
 
 
+{-| A single constructor around an Int, which must still be printed with its name.
+-}
 type Wrapped
     = Wrapped Int
 
 
+{-| Calls `Debug.todo` at a result type that each caller chooses.
+-}
 myTodo : String -> a
 myTodo msg =
     Debug.todo msg
 
 
+{-| Returns `n`, with a `Debug.todo` of type Int in the branch not taken.
+-}
 pickI : Int -> Int
 pickI n =
     if n > 100 then
@@ -42,6 +56,8 @@ pickI n =
         n
 
 
+{-| Returns `x`, with a `Debug.todo` of type Float in the branch not taken.
+-}
 pickF : Float -> Float
 pickF x =
     if x > 100 then
@@ -51,6 +67,8 @@ pickF x =
         x
 
 
+{-| Returns `s`, with `myTodo` at type String in the branch not taken.
+-}
 pickS : String -> String
 pickS s =
     if String.length s > 100 then

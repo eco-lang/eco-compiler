@@ -1,9 +1,12 @@
 module HashedHttpMetadataTest exposing (main)
 
-{-| `Hash.hashed` follows `==` for a record built by kernel code. elm/http's JavaScript kernel builds
-`Http.Metadata` as an object literal with its fields in another order than the compiler gives a
-record literal (`_Http_toMetadata`: url, statusCode, statusText, headers); `==` ignores the order, so
-the hash must too (src/Eco/Kernel/FNV.js).
+{-| Checks that `Hash.hashed` follows `==` for a record that kernel code built. elm/http's
+JavaScript kernel makes `Http.Metadata` an object whose fields are in another order than the
+compiler gives a record literal. `==` ignores the order, so a hash that depended on it would make
+two equal records differ once they are `Hashed`.
+
+The program makes one request to the test server and compares the metadata of the response with a
+copy written as a record literal, first plain and then `Hashed`.
 
 -}
 
@@ -16,6 +19,9 @@ import Task
 import TestServerConfig
 
 
+{-| The address of the test server, or the result of the request to it. `Got` carries the two
+comparisons that `toResult` makes.
+-}
 type Msg
     = Got (Result String (List Bool))
     | GotServer TestServerConfig.Server
@@ -30,6 +36,8 @@ main =
         }
 
 
+{-| Sends a GET request for `/echo-headers` to the test server.
+-}
 get : TestServerConfig.Server -> Cmd Msg
 get server =
     Http.request
@@ -43,7 +51,8 @@ get server =
         }
 
 
-{-| `==` on the response's metadata and a copy written as a record literal, and `==` on their `Hashed`.
+{-| Compares the metadata of a good response with a copy written as a record literal, by `==` on
+the records and by `==` on their `Hashed`.
 -}
 toResult : Http.Response String -> Result String (List Bool)
 toResult response =
@@ -63,6 +72,8 @@ toResult response =
             Err "bad"
 
 
+{-| Sends the request once the server is known, then logs the comparisons.
+-}
 update : Msg -> () -> ( (), Cmd Msg )
 update msg model =
     case msg of

@@ -1,8 +1,16 @@
 module SeqDictRandomizedTest exposing (main)
 
-{-| A SeqDict and a SeqSet built by 3000 pseudo-random inserts, updates and removes, with keys of many
-kinds (Ints, Strings, tuples, records, lists, Dicts, Chars, constructors), agree with a plain list of
-pairs at every step: lookups, size, insertion order, folds, and `==` (SeqDictModel.elm).
+{-| Faults in a hash trie can depend on a particular sequence of operations that nobody thinks to
+write down. `SeqDictModel` applies 3,000 pseudo-random inserts and removes, with keys of several
+kinds, to a SeqDict and to a plain list of pairs, and compares the two: the lookup of the key in
+hand and the size after each step, and the order and every lookup at the end. It also makes some
+fixed checks of SeqDict and SeqSet, `==` among them. The program logs `PASS`, or the names of the
+checks that failed.
+
+The pseudo-random SeqDict is compared through `toList` and never by `==`, so
+`ECO_SEQDICT_VALIDATE=1`, which makes the native `==` check the structure of its operands, does not
+cover it.
+
 
 ## eco
 
@@ -26,6 +34,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Runs the model, with the checks of `==`, and logs the outcome.
+-}
 report : () -> ()
 report () =
     let

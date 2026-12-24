@@ -10,27 +10,31 @@ module Compiler.Pipeline.Steps exposing
 {-| The compiler's middle end as plain functions, so that anything that
 compiles a program can run the same steps under the same configuration.
 
-The middle end is every step between the typed global graph that local
-optimization produces and the monomorphized graph that MLIR is generated from.
-Each step here is a pure function of an `EcoConfig` and a graph. Nothing in
-this module reads the environment or writes output: configuration arrives as
-an `EcoConfig`, and the metrics, statistics and census text each step returns
-are left for the caller to report.
+The middle end takes the typed global graph that local optimization produces to the
+monomorphized graph that MLIR is generated from. Most steps take the `EcoConfig`,
+which says whether an optional pass runs and with what limits. Nothing in this
+module reads the environment or writes output: the metrics, statistics and report
+texts are returned.
 
 The steps, in order:
 
 1.  `prepareRoot` gives the typed graph its ids and classifies the entry's flags.
-2.  `preMono` runs the pre-monomorphization passes, each behind its flag:
-    alias forwarding, η-expansion to declared arity, and the pre-mono inliner.
+2.  `preMono` runs the passes that come before monomorphization, among them alias
+    forwarding, η-expansion and the pre-mono inliner.
 3.  `monomorphize` runs the configured engine.
-4.  `inline` runs the post-monomorphization inliner, then `prune` removes the
-    specializations it left unreferenced.
-5.  `globalOptCore` runs global optimization, then `cse`, `dedupe` and
-    `hoist` run CSE, CAF dedupe and CAF hoisting, each behind its flag.
+4.  `representation` chooses cheaper forms for some custom types.
+5.  `inline` runs the post-monomorphization inliner, `knownCtorCase` folds `case`
+    expressions on constructors built nearby, and `prune` removes the
+    specializations left unreferenced.
+6.  `globalOptCore` runs global optimization, then `cse`, `dedupe` and `hoist` run
+    common subexpression elimination, the merging of equal definitions, and the
+    hoisting of constants.
 
-The `check*` functions are validators to run between steps. Each returns `Err`
-with a message to report when it finds a violation; most of them check only
-under `mono.validate`.
+The `check*` functions return `Err` with a message when they
+find a violation. `checkStageArity`, `checkDynamic` and `checkPortTypes` check
+whatever the configuration, and `checkDynamic` also records types in the graph that
+code generation needs. The others look for mistakes of the compiler's own, and check
+only under `mono.validate`.
 
 
 # Preparation
@@ -138,9 +142,9 @@ assignFlagsFor ecoConfig =
             ( False, False )
 
 
-{-| Returns the typed graph with its ids assigned and, when the `main` of
-module `rootHome` is a `Program`, its flags classified (and, for an eco/system
-`Environment` program, its flags init added), as
+{-| Returns the typed graph with its ids assigned. When the `main` of module
+`rootHome` is a `Program`, its flags are classified too, and an eco/system
+`Environment` program gets its flags init, as
 `Compiler.PreMono.EntryPrep.assignIn` describes.
 
 Ids exist from here on, so a pre-mono pass that creates or copies a node must
@@ -181,15 +185,15 @@ The passes run in this order, each on the output of the one before:
     It runs first because η-expansion reads a callee's declared arity, and
     after forwarding that is the target's arity.
   - η-expansion to declared arity (`Compiler.PreMono.EtaExpand`).
-    It runs before the inliner, so that the inliner sees saturated calls.
-  - Typed `Debug` values (`Compiler.PreMono.TypedDebugValues`), always run: a
-    correctness rewrite that makes `Debug.toString`/`Debug.log` used as function
-    values print through the type table
-    (plans/constructor-representation-followups.md F3).
-  - Typed kernel values (`Compiler.PreMono.TypedKernelValues`), always run: a
-    representation rewrite that makes a polymorphic kernel used as a function
-    value a lambda around a saturated call, so its closure has the kinds of its
-    Elm type (plans/eco-span-02-canonical-kinds.md, REP_CLOSURE_003).
+    It runs before the inliner, so that the inliner sees more saturated calls.
+  - Typed `Debug` values (`Compiler.PreMono.TypedDebugValues`), always run. It is
+    for `Debug.toString` and `Debug.log` used as function values: a lambda around a
+    full call is compiled with the type of the value to print.
+  - Typed kernel values (`Compiler.PreMono.TypedKernelValues`), always run. It
+    does the same, by rules of its own, for a polymorphic kernel used as a function
+    value, so that the closure takes and returns values in the representation of
+    its Elm type.
+    `inline.etaKernels` extends it to some other kernels.
   - The pre-mono inliner (`Compiler.PreMono.InlineSimplify`), run only when
     `inline.preMono` is on.
 
@@ -258,13 +262,13 @@ preMono ecoConfig assignedRaw =
     }
 
 
-{-| Under `mono.validate`, checks the bodies of the `Define`, `TrackedDefine`
-and port nodes for missing or repeated lambda and arrow ids, with
+{-| Under `mono.validate`, checks the bodies of the `Define` and `TrackedDefine`
+nodes for missing or repeated lambda and arrow ids, with
 `Compiler.PreMono.Fresh.assertMinted`. Returns `Ok ()` when
 `mono.validate` is off.
 
 A repeated id is the failure this exists for: a copy that kept its ids leaves
-two bodies under one id. `Cycle` nodes are not checked, and arrows that share
+two bodies under one id. Nodes of other kinds are not checked. Arrows that share
 a solver root, and so one arrow id, also fail.
 
 -}
@@ -287,10 +291,14 @@ checkMinted ecoConfig assigned =
 {-| Returns the monomorphized graph for the program whose entry is `main`,
 using the engine `mono.engine` selects, together with the LSS census text.
 
-`EngineSubst` and `EngineSolver` each run one engine. `EngineDiff` runs both
-and fails if their outputs differ; it does not use `mono.limits` or
-`mono.lss` (see `Compiler.Monomorphize.Diff`). The census is present only when
-the solver engine ran and produced one, which `mono.lss.report` controls.
+`EngineSubst` and `EngineSolver` each run one engine. `EngineDiff` runs both and
+compares their graphs as `Compiler.Monomorphize.Diff` describes, without using
+`mono.limits` or `mono.lss`. It returns the subst engine's graph, or `Err` on a
+difference. The census is present only when `EngineSolver` ran and produced one,
+which `mono.lss.report` controls.
+
+A `test.shuffle` other than 0 renumbers the graph (`Compiler.Monomorphize.Shuffle`).
+The result is `Err` when `names.monoKeys` is on and `names.stable` off.
 
 -}
 monomorphize : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String )
@@ -307,30 +315,29 @@ monomorphizeEntry ecoConfig entry globalTypeEnv assigned =
         |> Result.map (\( g, report, _ ) -> ( g, report ))
 
 
-{-| `monomorphize`, also returning the dump of the monomorphization keys
-(`names.monoKeys` with a `names.monoKeysDump` file, NAME\_002), which only the
-solver engine computes. `names.monoKeys` requires `names.stable`: with it on
-and `names.stable` off this is an `Err`.
+{-| Returns what `monomorphize` does, with the engine's other output
+(`MonoSolver.Dumps`), such as the dump of the monomorphization keys. Only the
+solver engine gives any.
 -}
 monomorphizeWithDump : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, MonoSolver.Dumps )
 monomorphizeWithDump ecoConfig globalTypeEnv assigned =
     monomorphizeEntryWithKeys ecoConfig "main" globalTypeEnv assigned
 
 
-{-| `monomorphizeWithDump` cut into the stages of the solver engine
-(`MonoSolver.Staged`), so that the caller can time them. Another engine is one
-stage. `state` is the state file of the last build (`names.specState`), which
-only the solver engine reads.
+{-| Returns the work of `monomorphizeWithDump` cut into the stages of the solver
+engine (`MonoSolver.Staged`), so that they can be run and timed one by one. The run
+of another engine is not divided. `state` is the state file of the last build
+(`names.specState`), which only the solver engine reads.
 -}
 monomorphizeStaged : SpecState.Input -> Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> MonoSolver.Staged
 monomorphizeStaged state ecoConfig globalTypeEnv assigned =
     monomorphizeEntryStaged state ecoConfig "main" globalTypeEnv assigned
-        -- test.shuffle (plans/incremental-front-end-03-order-free-output.md B1): renumber SpecIds and closures.
+        -- With `test.shuffle` set, renumber the SpecIds and closures.
         |> MonoSolver.mapStaged (Result.map (\( g, report, dumps ) -> ( Shuffle.shuffleGraph ecoConfig.test.shuffle g, report, dumps )))
 
 
-{-| `monomorphizeStaged` run to its end: the graph, and what the run gives back
-about the state file.
+{-| Runs `monomorphizeStaged` to its end, and returns the graph with what the run
+gives back about the state file.
 -}
 monomorphizeWithState : SpecState.Input -> Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, SpecState.Output )
 monomorphizeWithState state ecoConfig globalTypeEnv assigned =
@@ -338,12 +345,18 @@ monomorphizeWithState state ecoConfig globalTypeEnv assigned =
         |> Result.map (\( g, _, dumps ) -> ( g, dumps.state ))
 
 
+{-| Returns what `monomorphizeWithDump` does, with the entry point `entry` in place
+of `main`. No state file is read.
+-}
 monomorphizeEntryWithKeys : Config.EcoConfig -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, MonoSolver.Dumps )
 monomorphizeEntryWithKeys ecoConfig entry globalTypeEnv assigned =
     MonoSolver.runStaged (monomorphizeEntryStaged SpecState.noInput ecoConfig entry globalTypeEnv assigned)
         |> Result.map (\( g, report, dumps ) -> ( Shuffle.shuffleGraph ecoConfig.test.shuffle g, report, dumps ))
 
 
+{-| Returns the stages of the configured engine's run on the entry point `entry`.
+The renumbering of `test.shuffle` is left to the callers.
+-}
 monomorphizeEntryStaged : SpecState.Input -> Config.EcoConfig -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> MonoSolver.Staged
 monomorphizeEntryStaged state ecoConfig entry globalTypeEnv assigned =
     if ecoConfig.names.monoKeys && not ecoConfig.names.stable then
@@ -362,11 +375,15 @@ monomorphizeEntryStaged state ecoConfig entry globalTypeEnv assigned =
                 singleStage (\() -> MonoDiff.runAssigned ecoConfig.names.stable ecoConfig.mono.diffDump entry globalTypeEnv assigned)
 
 
+{-| Returns `run` as the one stage of an engine that gives no census and no dumps.
+-}
 singleStage : (() -> Result String Mono.MonoGraph) -> MonoSolver.Staged
 singleStage run =
     MonoSolver.Stage "monomorphization" (\() -> MonoSolver.Finished (Result.map (\g -> ( g, Nothing, noDumps )) (run ())))
 
 
+{-| The dumps of an engine that gives none.
+-}
 noDumps : MonoSolver.Dumps
 noDumps =
     { keys = Nothing, names = [], loop = Nothing, state = SpecState.noOutput }
@@ -376,7 +393,7 @@ noDumps =
 listing every closure whose parameters plus captured variables are more than a
 closure stage can hold (`Compiler.Monomorphize.ValidateLimits.check`).
 
-Unlike the other validators, this check is not behind `mono.validate`.
+The check does not depend on `mono.validate`.
 
 -}
 checkStageArity : Mono.MonoGraph -> Result String Mono.MonoGraph
@@ -389,22 +406,27 @@ checkStageArity g =
             Err ("STAGE ARITY LIMIT\n" ++ String.join "\n" violations)
 
 
-{-| Returns the graph with the use type of every call of eco/system's Dynamic
-kernels `from` and `witnessFor` in its `CallInfo.printType`, or `Err` with a
-`DYNAMIC TYPE` message listing every witness of a type with a function in it or
-an unresolved type variable (`Compiler.Monomorphize.DynamicTypes`,
-plans/dynamic.md). Must run right after monomorphization, before the
-representation passes. Not behind `mono.validate`.
+{-| Returns the graph with the type at each call of the kernels `from` and
+`witnessFor` of eco/experimental's `Dynamic` recorded in the call's
+`CallInfo.printType` (`Compiler.Monomorphize.DynamicTypes`).
+
+Returns `Err` with a `DYNAMIC TYPE` message when a witness is asked for a type that
+cannot have one, such as a type with a function in it or with a type variable that
+nothing fixed. The check does not depend on `mono.validate`.
+
+It must run before `representation`, so that the types it records are those of the
+program.
+
 -}
 checkDynamic : Mono.MonoGraph -> Result String Mono.MonoGraph
 checkDynamic =
     DynamicTypes.run
 
 
-{-| Returns the graph unchanged, or `Err` with a `PORT TYPE` message listing
-every port payload type and host flags type that native code cannot carry
-(`Compiler.Monomorphize.PortTypes`). Must run after monomorphization, before
-the representation passes, as `checkDynamic` does. Not behind `mono.validate`.
+{-| Returns the graph unchanged, or `Err` with a `PORT TYPE` message listing the port
+payload types and the host flags type that cannot cross a port, as
+`Compiler.Monomorphize.PortTypes` describes. It must run after monomorphization and
+before `representation`. The check does not depend on `mono.validate`.
 -}
 checkPortTypes : Mono.MonoGraph -> Result String Mono.MonoGraph
 checkPortTypes =
@@ -440,16 +462,32 @@ checkLayout ecoConfig g =
 -- ============================================================================
 
 
-{-| Runs the representation passes of plans/constructor-representation-levels.md
-that `repr` switches on, between `checkLayout` and `inline`: `EraseWrappers`
-under `repr.eraseWrappers`. Returns the graph with one report line per pass
-that ran.
+{-| Chooses cheaper forms for some custom types and rewrites the graph to them, and
+returns it with report lines. Each choice has its switch:
 
-Under `mono.validate` or `repr.validate` it then checks the result, with or
-without the passes: MONO_031 (`EraseWrappers.check`) and the representation
-meets (`RepresentationMeets.validate`, MONO_029 interior slot kinds and
-MONO_033), and returns `Err` with every violation. With every switch off the
-graph is returned unchanged and nothing is computed.
+  - `repr.eraseWrappers` replaces wrapper types by the type of their one field
+    (`Compiler.MonoOpt.EraseWrappers`).
+  - `repr.nullableMaybe` represents a nullable type, `Maybe` or with
+    `repr.nullableUser` a type of the same shape, without a constructor object
+    (`Compiler.MonoOpt.NullableMaybe`).
+  - `repr.taggedUnions` records the types whose values are to be tagged words
+    (`Compiler.MonoOpt.TaggedUnions`).
+
+The first two are applied in one rewrite of the graph, and the third is chosen on
+the result. With `repr.census` set, the data of the constructor census is recorded
+too.
+
+A value can reach a place that knows it by another type than the one it was built
+with. Such a pair of types is a _meet_
+(`Compiler.Monomorphize.RepresentationMeets`), and is a fault when the two are
+represented differently in a way the module rules out. Under `mono.validate` or
+`repr.validate` the meets are checked. When erasure or the nullable choice is on,
+the result is `Err` for a fault that is reported after the passes and not before them.
+It is also `Err` when `EraseWrappers.check` finds a fault, or when the meets of the erased
+graph, or a choice made from them, are not what the passes worked with. When both are
+off, the faults found are a report line.
+
+With all these settings off, the graph is returned unchanged.
 
 -}
 representation : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> Result String ( Mono.MonoGraph, List String )
@@ -464,13 +502,11 @@ representation ecoConfig typeEnv graph =
         tagNeeded =
             ecoConfig.repr.taggedUnions || ecoConfig.repr.census /= Nothing
 
-        -- The tagged unions (F1, `TaggedUnions.choose`) are chosen last, on the graph after erasure and the
-        -- nullable choice, with the kernel-visibility set of that graph and its meets: with a pass on, the
-        -- meets carried over the erasure (the nullable rewrite changes no type). The set is computed
-        -- again: the carried one can miss an instance the erasure exposes (a wrapper of a type variable,
-        -- whose field the closure does not follow, erased to a type whose fields it does). The
-        -- constructor census marks the kernel-visible classes (KV0) and the tagged forms, with or without
-        -- the passes.
+        -- The tagged unions are chosen last, on the graph after erasure and the nullable choice. The
+        -- meets may be those carried over the erasure, since the nullable rewrite changes no type. The
+        -- kernel-visibility set must be that of the graph itself: a carried one can miss an instance
+        -- the erasure exposes (a wrapper of a type variable, whose field the closure does not follow,
+        -- erased to a type whose fields it does).
         withCensusKv kvFinal meetsFinal g =
             let
                 (Mono.MonoGraph r) =
@@ -524,11 +560,9 @@ representation ecoConfig typeEnv graph =
 
     else
         let
-            -- Kernel visibility and the meets are taken once, on the graph before the passes; the
-            -- nullable pass gets them carried over the erasure (`eraseType`), and the tagged-union choice
-            -- the meets, which is what a second collection on the erased graph would find, up to the meets
-            -- of removed constructor calls. Under `checks` both decisions are compared with ones taken
-            -- from a second collection.
+            -- Kernel visibility and the meets are taken on the graph before the passes. The nullable
+            -- choice gets both carried over the erasure, and the tagged-union choice the meets. Under
+            -- `checks` those choices are compared with ones made from the meets of the erased graph.
             kv =
                 if anyPass || tagNeeded then
                     KernelVisible.compute typeEnv graph
@@ -590,7 +624,7 @@ representation ecoConfig typeEnv graph =
             ( nulled, eraseStats, nullStats ) =
                 Representation.run plan choice graph
 
-            -- Report lines are built only to be printed (`inline.report`); the census walks every meet.
+            -- Built only under `inline.report`, since the census walks every meet.
             -- The passes never see a move-only meet (`RepresentationMeets.collect`); the report counts
             -- them from a collection that keeps them.
             eraseReport =
@@ -623,9 +657,9 @@ representation ecoConfig typeEnv graph =
             -- The carried-over meets against a second collection on the erased graph: the two meet lists
             -- must hold the same meets (by layout keys and `root`), and the nullable and tagged-union
             -- decisions taken from them must be the same. The kernel-visibility set is not compared: a
-            -- second collection over-approximates it (it descends into the field of an erased wrapper
+            -- second collection can hold more (it descends into the field of an erased wrapper
             -- standing for a kernel's type variable, e.g. `Maybe String` in `Bytes.decode`'s `Maybe W`,
-            -- `type W = W (Maybe String)`), so the carried set is used on both sides.
+            -- `type W = W (Maybe String)`), so each comparison uses one set on both sides.
             carryViolations =
                 case ( checks, erasing ) of
                     ( True, True ) ->
@@ -718,8 +752,8 @@ representation ecoConfig typeEnv graph =
                         []
 
             -- RepresentationMeets reports the meets of the graph as it is. Some exist before any pass
-            -- (MONO_021: a spec that keeps a type variable nothing fixed, reached by a concrete view
-            -- whose values it never reads), so with a pass on only the violations it introduced count.
+            -- (a spec that keeps a type variable nothing fixed, reached by a concrete view whose values
+            -- it never reads), so with a pass on only the violations it introduced count.
             ( violations, baselineReport ) =
                 if checks then
                     let
@@ -771,15 +805,17 @@ representation ecoConfig typeEnv graph =
 
 
 {-| Returns the graph after the post-monomorphization inliner
-(`Compiler.MonoOpt.InlineSimplify`), with its metrics, or the graph
-unchanged and empty metrics when `inline.postMono` is off.
+(`Compiler.MonoOpt.InlineSimplify`), with its metrics.
 
-Two list options add names to the inliner's blacklist, because generation
-later replaces those functions' specialization definitions, and a copy of a
-body already pasted into a caller would escape the replacement. With
-`list.chunks` on, the twelve `List` functions `Compiler.MonoOpt.ListTemplate`
-compiles to template ops are not inlined. The blacklist is by name and covers every specialization of each
-function.
+First, `Compiler.MonoOpt.FloatMinMax` gives the `Float` specializations of `max`,
+`min` and `clamp` their own bodies, so that inlined copies have them. With
+`inline.postMono` off, that is the only change and the metrics are empty.
+
+With `list.chunks` on, the `List` functions that `Compiler.MonoOpt.ListTemplate`
+compiles to template ops are added to the inliner's blacklist. Code generation
+replaces the bodies of their specializations, and a copy already inlined into a
+caller would escape that. The blacklist goes by name, so it covers every
+specialization of a function on it.
 
 -}
 inline : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoInlineSimplify.Metrics )
@@ -797,12 +833,11 @@ inline ecoConfig monoGraph0 =
                     in
                     { cfg | blacklist = cfg.blacklist ++ extra }
 
-        -- The report counts also list the bodies copied (`Metrics.copies`), which step M0's
-        -- measurement of dirty units reads.
+        -- The report counts also list the bodies copied (`Metrics.copies`), which the check of value 8
+        -- in `test.loopCheck` needs.
         reportedConfig =
             { effectiveInlineConfig | report = effectiveInlineConfig.report || modBy 2 (ecoConfig.test.loopCheck // 8) == 1 }
     in
-    -- Float max / min / clamp get IEEE 754-2019 bodies first (CGEN_086), so inlined copies carry them.
     let
         monoGraph1 =
             FloatMinMax.rewrite monoGraph0
@@ -814,11 +849,14 @@ inline ecoConfig monoGraph0 =
         ( monoGraph1, MonoInlineSimplify.emptyMetrics )
 
 
-{-| Folds each `case` on a value built by a known constructor in the same
-function (`Compiler.MonoOpt.KnownCtorCase`, plans/constructor-representation-levels.md
-K1) under `repr.knownCtorCase`, and returns the graph with the census line of
-such sites (K0), which is counted whether or not the fold is on. Run after
-`inline`, whose inlining creates most of the sites.
+{-| Returns the graph with some of the `case` expressions folded that match on a value
+built by a known constructor in the same function
+(`Compiler.MonoOpt.KnownCtorCase`), when `repr.knownCtorCase` is on. With only
+`inline.report` on, the graph is unchanged.
+
+The text returned is the census line of such sites, or empty when both settings are
+off. This step comes after `inline`, whose inlining creates such sites.
+
 -}
 knownCtorCase : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, String )
 knownCtorCase ecoConfig graph =
@@ -834,8 +872,8 @@ knownCtorCase ecoConfig graph =
 references removed (`Compiler.Monomorphize.Prune.pruneAfterInline`), when
 `inline.pruneDead` is on; otherwise the graph unchanged.
 
-Inlining leaves a specialization unreferenced when it inlines the only call to
-it. Reachability is computed from the references in the current bodies.
+Inlining can leave a specialization unreferenced.
+Reachability is computed from the references in the current bodies.
 
 -}
 prune : Config.EcoConfig -> Mono.MonoGraph -> Mono.MonoGraph
@@ -855,7 +893,7 @@ The references are collected by `Compiler.IR.Mono.Traverse.collectSpecEdges`,
 the same collector the prune walks, so it catches a prune that removed a
 specialization still referenced through a shape the collector sees; a
 reference shape the collector misses goes undetected here too. The `Err`
-message names the first dangling reference found and the total count.
+message names one dangling reference and gives the total count.
 
 -}
 checkPruned : Config.EcoConfig -> Mono.MonoGraph -> Result String ()
@@ -949,7 +987,9 @@ type alias GlobalOptResult =
 {-| Returns the graph after `Compiler.MonoOpt.GlobalOptimize` global
 optimization, with its statistics, under the configuration's
 `mono.lss.stamp.census`, `mono.lss.report`, `mono.stagingReport` and `borrow`
-settings.
+settings. The value 4 in `test.permutePicks` makes one of its passes,
+`Compiler.MonoOpt.AbiCloning`, walk the nodes in reverse, as a probe for dependence
+on their order.
 -}
 globalOptCore : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoGlobalOptimize.GlobalOptStats )
 globalOptCore ecoConfig simplifiedGraph =
@@ -1011,12 +1051,11 @@ cse ecoConfig ( goGraph, goStats ) =
     )
 
 
-{-| Returns the graph with structurally identical nullary specializations
-merged (`Compiler.MonoOpt.CafDedupe`) when `cafMemo.dedupe` is on, recording
-the statistics in the result.
+{-| Returns the graph with equal definitions merged (`Compiler.MonoOpt.CafDedupe`)
+when `cafMemo.dedupe` is on, recording the statistics in the result.
 
 Under `cafMemo.census`, the CAF census is then taken of the deduplicated
-graph, so before `hoist` runs.
+graph, so before `hoist` runs. A _CAF_ is a top-level value without parameters.
 
 -}
 dedupe : Config.EcoConfig -> ( Mono.MonoGraph, GlobalOptResult ) -> ( Mono.MonoGraph, GlobalOptResult )
@@ -1045,6 +1084,9 @@ dedupe ecoConfig ( cseGraph, carry ) =
 {-| Returns the graph after CAF hoisting (`Compiler.MonoOpt.CafHoist`) when
 `cafMemo.hoist.enabled` is on, or after its data-only mode when only
 `cafMemo.hoist.constData` is, recording the statistics in the result.
+
+Crashes when the limit `cafMemo.hoist.maxHoists` made the pass leave a candidate in place.
+
 -}
 hoist : Config.EcoConfig -> ( Mono.MonoGraph, GlobalOptResult ) -> ( Mono.MonoGraph, GlobalOptResult )
 hoist ecoConfig ( optimizedGraph, carry ) =
@@ -1065,8 +1107,7 @@ hoist ecoConfig ( optimizedGraph, carry ) =
                 ( optimizedGraph, CafHoist.emptyStats )
     in
     if hoistStats.skippedBudget > 0 then
-        -- Which candidates miss a full budget depends on SpecId order
-        -- (plans/incremental-front-end-03-order-free-output.md B5).
+        -- Which candidates a full budget leaves out depends on SpecId order, and the output must not.
         crash
             ("CAF hoisting: "
                 ++ String.fromInt hoistStats.skippedBudget
@@ -1080,10 +1121,9 @@ hoist ecoConfig ( optimizedGraph, carry ) =
 
 
 {-| Under `mono.validate`, returns the graph unchanged or `Err` with every
-violation that
-`Compiler.MonoOpt.Staging.checkClosureStaging` finds: a closure or tail
-function whose parameter count differs from its type's first stage. Returns
-the graph unchanged when `mono.validate` is off.
+violation that `Compiler.MonoOpt.Staging.checkClosureStaging` finds: a closure
+or tail function whose parameter count differs from its type's first stage.
+Returns the graph unchanged when `mono.validate` is off.
 -}
 checkClosureStaging : Config.EcoConfig -> Mono.MonoGraph -> Result String Mono.MonoGraph
 checkClosureStaging ecoConfig g =
@@ -1099,12 +1139,15 @@ checkClosureStaging ecoConfig g =
         Ok g
 
 
-{-| The census of the meets with a type variable on either side, by what their
-second view is: `Home.name` for a kernel alias (`RepresentationMeets.ViaKernelAlias`),
-else the meet's site with any spec id dropped. Each entry gives the count and,
-after a `/`, how many of those `RepresentationMeets.movesOnly` skips. The 20
-largest entries, so that what still blocks a representation choice is visible
-(plans/constructor-representation-followups.md F4).
+{-| Renders a census of the meets with a type variable on either side, which can stop
+a representation choice, as one line that starts with `repr-meets-var:`.
+
+The meets are counted by where their second type comes from: `Home.name` for a
+kernel alias (`RepresentationMeets.ViaKernelAlias`), otherwise `other:` and the
+meet's site up to any `->`. An entry is `<label>=<count>/<skipped>`, where `skipped`
+counts the meets that the passes leave out (`RepresentationMeets.movesOnly`). The 20
+largest entries are shown.
+
 -}
 meetsVarCensus : List RepresentationMeets.Meet -> String
 meetsVarCensus meets =

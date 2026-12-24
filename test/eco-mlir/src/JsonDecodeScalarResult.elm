@@ -1,6 +1,7 @@
 module JsonDecodeScalarResult exposing (main)
 
-{-| Checks that `Json.Decode` decoders producing an Int or Float give back the decoded number in an `Ok`.
+{-| Checks that `Json.Decode` decoders producing an Int or Float give back the decoded number in an
+`Ok`.
 
 Each line decodes a value and prints the number inside the result, or -1 for
 an `Err`:
@@ -18,19 +19,13 @@ an `Err`:
 
 ## eco
 
-Regression test for HEAP_046 in design_docs/invariants.csv. The Json kernel
-builds its internal `Ok` with a boxed payload, but heap slot layout is fixed
-by the monomorphized type, so compiled code reads slot 0 of a
-`Result Error Int` as a raw i64. The kernel now rewraps the escaping result at
-`Json_run` and `Json_runOnString` (`rewrapEscapingResult` in
-elm-kernel/src/json/JsonExports.cpp); before that every decode here
-returned heap-pointer bits.
+Compiled code decides from the type alone how a field is held, and reads the payload of a
+`Result Error Int` as a raw Int. The Json kernel builds that `Ok` itself, so it must store the
+number raw too: with a boxed payload, compiled code would print the bits of a heap pointer. The
+lines take the payload from different places in the kernel (`makeOkKinded` in
+`elm-kernel/src/json/JsonExports.cpp` builds such an `Ok`).
 
-Each line covers a different producer of the escaping payload: the int, float
-and succeed decoders, `index` (which returns the inner decoder's result
-directly), the `decodeValue` entry point, and a partial constructor
-application completed in Elm and destructured to unboxed fields. The
-TEXT-MLIR directive also routes the program through the MLIR text printer
+The TEXT-MLIR directive also routes the program through the MLIR text printer
 (`Mlir.Pretty` in the-sett/elm-mlir).
 
 -}
@@ -48,15 +43,21 @@ import Json.Decode as D
 import Json.Encode as E
 
 
+{-| Two Ints. `jdPap` applies the constructor to one at a time.
+-}
 type Pair
     = Pair Int Int
 
 
+{-| Adds the two fields of a `Pair`.
+-}
 pairValue : Pair -> Int
 pairValue (Pair a b) =
     a + b
 
 
+{-| Returns the decoded Int, or -1 for an `Err`.
+-}
 unwrap : Result e Int -> Int
 unwrap r =
     case r of

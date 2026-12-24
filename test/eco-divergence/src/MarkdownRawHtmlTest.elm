@@ -1,8 +1,15 @@
 module MarkdownRawHtmlTest exposing (main)
 
-{-| Raw HTML with `sanitize = False` (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, step 11): marked passes raw HTML through as markup, and renders markdown inside an HTML block. A tree node cannot hold raw markup and Html.Dom never writes unescaped text (VDOM_005), so eco keeps the HTML as text, which the writer escapes, block and inline alike (M4); md4c and commonmark-java also end the HTML block at the blank line without parsing markdown in it.
-The DIVERGENCE line is the text `marked` gives inside the package's widget (test/scripts/marked-reference.js),
-in the same form as the CHECK line.
+{-| Raw HTML with `sanitize = False`, as a block and inline. Eco renders Markdown to virtual-dom
+nodes, which cannot hold raw markup, so it must keep the HTML as text, and `Dom.htmlToString`
+escapes it. The `*block*` inside the HTML block must stay as written,
+since md4c and commonmark-java, the parsers eco uses, do not parse Markdown there.
+
+`marked` passes the HTML through as markup and renders the Markdown inside the block.
+
+The DIVERGENCE line records what `marked`, the parser inside the package's JavaScript kernel,
+gives for the same text, as test/scripts/marked-reference.js prints it. It is not an assertion.
+
 -}
 
 -- DIVERGENCE: marked gives <div><div class="x">\nraw <em>block</em>\n</div>\n\n<p>inline <b>bold</b></p>\n</div>
@@ -16,6 +23,8 @@ import Stream
 import System
 
 
+{-| Options with GitHub-flavoured Markdown on, and tables and `sanitize` off.
+-}
 options : Markdown.Options
 options =
     { githubFlavored = Just { tables = False, breaks = False }

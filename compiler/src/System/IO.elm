@@ -12,11 +12,11 @@ module System.IO exposing
     , Stream, ChItem(..)
     )
 
-{-| The compiler is a headless Elm program whose every effect is a `Task`, and
-this module turns such a task into a program that can be run. It also gives the
-rest of the compiler a few console and file operations, built on eco/system's
-`System`, `Stream`, `Terminal` and `FileSystem` modules, and defines some types
-that other modules share.
+{-| The compiler does its work in a `Task`, and Elm runs programs, not tasks.
+This module turns a task into a headless program that can be run. It also has a
+few console and file operations, built on eco/system's `System`, `Stream`,
+`Terminal` and `FileSystem` modules, and defines some types for MVars, channels
+and file locks.
 
 `run` builds the program. Its model holds nothing that matters and each of its
 messages is a task to perform. Once the task it was given completes, the
@@ -26,29 +26,27 @@ completing the task does not end the program.
 `runOrHandOver` builds a program that may instead hand the whole run over to
 another executable: it first performs a _dispatch_ task, and when that names a
 program, it starts it with eco/system's `ChildProcess.spawn`, sharing this
-program's standard streams, and ends with the child's exit code. This is how
-`eco test` runs `eco-test` (`Terminal.Test`). A task cannot start a process,
-since `ChildProcess.spawn` is a command, which is why the choice is made here
-and not by a task of the compiler.
+program's standard streams, and ends with the exit code `spawn` reports.
+`ChildProcess.run`, which is a task, would not do: it gives the child no input
+and collects its output.
 
 The program reaches its standard streams through `environment`, eco/system's
-`System.environment`: the program is a `Platform.worker` whose flags are `()`
-(stock Elm, which builds the first stage of the compiler, accepts no other), so
-it is not handed the `System.Environment` as flags. A _handle_ names standard
-output or standard error, and `stdout` and `stderr` are the two there are.
+`System.environment`, since its flags are `()` and not a `System.Environment`. A
+_handle_ names standard output or standard error, and `stdout` and `stderr` are
+the two there are.
 
 Console output is best-effort. `write`, `writeLn`, `print` and `printLn` cannot
-fail: an error from the write is discarded and the task succeeds. Each write
-has reached the stream when its task completes, so output written before the
-program exits is not lost. `readLine` and `writeString` fail with an `IOError`,
-as `System.IOError` describes, and `crashOnError` turns such a failure into a
-crash. `flush` does nothing, since nothing here holds output back. `isTerminal`
-asks `Terminal.isTerminal` whether a handle is a terminal; it cannot fail.
+fail: an error from the write is discarded and the task succeeds. The task
+completes once the write has succeeded or failed. `readLine`, `writeString` and
+`writeBytes` can fail with an `IOError`, as `System.IOError` describes, and
+`crashOnError` turns such a failure into a crash. `flush` does nothing, since
+nothing here holds output back. `isTerminal` asks `Terminal.isTerminal` whether a
+handle is a terminal; it cannot fail.
 
 `LockSharedExclusive`, `MVar`, `ChItem` and `Stream` are defined here, but this
-module has no operations on them. The operations on MVars, channels
-and file locks are in `Utils.Main`. A _channel_ is a queue of values passed
-between concurrent tasks, built from MVars by `Utils.Main`.
+module has no operations on them. Those are in `Utils.Main`. An _MVar_ is a cell
+through which concurrent tasks hand values to one another, and a _channel_ is a
+queue of values passed between them, built from MVars.
 
 
 # Running a program
@@ -128,13 +126,15 @@ When `dispatch` gives `Nothing`, the program performs `app` exactly as `run`
 does. When it gives `Just ( program, arguments )`, `app` is never performed:
 the program starts `program` with `arguments`, passed unchanged (no shell), in
 the same working directory and environment and with the same standard input,
-output and error, waits for it to end, and exits with its exit code (`128 + n`
-for a child killed by signal `n`, as `ChildProcess` reports it).
+output and error, waits for it to end, and exits with the code
+`ChildProcess.spawn` reports. `ChildProcess.spawn` also says how it reports a
+child that could not be started, and where it cannot be used.
 
-While the child runs, the program ignores the interrupt and terminate signals:
-Ctrl-C reaches both processes, and this one must outlive the child to hand its
-exit code on. A child that cannot be started is reported by `ChildProcess` as
-an exit, with the code it gives.
+While it waits for the child, the program subscribes to the interrupt and
+terminate signals and does nothing when one arrives. Ctrl-C can reach both
+processes, and this one must outlive the child to hand its exit code on.
+`System.onSignalInterrupt` and `System.onSignalTerminate` say where such a
+subscription has no effect.
 
 -}
 runOrHandOver : Task Never (Maybe ( String, List String )) -> Task Never () -> Program
@@ -163,10 +163,19 @@ type Model
 
 {-| A message of a program built by `run` or `runOrHandOver`.
 
-`Perform` is a task for the program to perform. `HandOver` is the result of the
-dispatch task of `runOrHandOver`. `ChildStarted` and `ChildExited` report the
-child process of a hand-over, the second with its exit code. `Ignored` is a
-signal received while the child runs.
+`Perform` is a task for the program to perform.
+
+`HandOver` is the result of the dispatch task of `runOrHandOver`: the program to
+start and its arguments, or `Nothing` to perform the program's own task.
+
+`ChildStarted` reports the start of the child process of a hand-over. It also
+arrives for a child that could not be started, and nothing is done about it.
+
+`ChildExited` reports the child's end, with the exit code `ChildProcess.spawn`
+gives.
+
+`Ignored` is a message that nothing is done about, such as a signal received
+while waiting for the child.
 
 -}
 type Msg
@@ -181,8 +190,8 @@ type Msg
 
 `Perform` performs its task and answers its completion with the message
 `Perform (Task.succeed ())`, which is performed in turn. `HandOver Nothing`
-performs the program's own task in the same way; `HandOver (Just …)` spawns the
-child. `ChildExited` ends the process with the child's exit code.
+performs the task a `Dispatching` program holds in the same way; `HandOver (Just …)`
+spawns the child. `ChildExited` ends the process with the code it carries.
 
 -}
 update : Msg -> Model -> ( Model, Cmd Msg )
@@ -229,8 +238,9 @@ update msg model =
             ( model, Cmd.none )
 
 
-{-| While a child process runs, the interrupt and terminate signals, so that
-they do not end this program before the child; otherwise none.
+{-| Subscribes to the interrupt and terminate signals while the program waits for
+a child process, so that they do not end it before the child, and to nothing
+otherwise.
 -}
 subscriptions : Model -> Sub Msg
 subscriptions model =
@@ -245,8 +255,8 @@ subscriptions model =
             Sub.none
 
 
-{-| A task that gives the program's environment: its platform, arguments,
-application path and standard streams, as `System.environment` gives them.
+{-| A task that gives the program's environment, which holds its arguments and
+standard streams among other things. It is `System.environment`.
 -}
 environment : Task x System.Environment
 environment =
@@ -267,7 +277,10 @@ type alias FilePath =
     String
 
 
-{-| One of the program's two standard output streams.
+{-| One of the two standard streams a program writes to.
+
+`Stdout` is standard output, and `Stderr` is standard error.
+
 -}
 type Handle
     = Stdout
@@ -288,7 +301,7 @@ stderr =
     Stderr
 
 
-{-| The eco/system stream a handle names, in the program's environment.
+{-| Returns the stream of `env` that the handle names.
 -}
 streamOf : Handle -> System.Environment -> Stream.Writable Bytes
 streamOf handle env =
@@ -339,7 +352,7 @@ writeBytes path bytes =
 {-| The kind of lock to take on a file.
 
 `LockExclusive` is the only constructor, so there is no way to ask for a shared
-lock.
+lock. `Utils.Main.lockWithFileLock`, which is given this type, takes no lock.
 
 -}
 type LockSharedExclusive
@@ -351,7 +364,7 @@ type LockSharedExclusive
 
 
 {-| Writes `content` to the stream the handle names, with no newline added, and
-completes once the stream has taken it.
+completes once the write has succeeded or failed.
 
 The write cannot fail. Any error from the stream, a broken pipe included, is
 discarded and the task succeeds, so a caller cannot learn that the output was
@@ -388,8 +401,9 @@ printLn s =
     print (s ++ "\n")
 
 
-{-| Reads the next line of standard input, without its line ending, or `Nothing`
-at the end of input, so an empty line and the end of input differ.
+{-| A task that reads the next line of standard input, without its line ending.
+It gives `Nothing` at the end of input, so an empty line and the end of input
+differ.
 -}
 readLine : Task IOError (Maybe String)
 readLine =
@@ -407,16 +421,16 @@ readLine =
             )
 
 
-{-| Does nothing and succeeds, whatever the handle. Nothing in this module
-holds output back, so it has nothing of its own to flush.
+{-| A task that does nothing and succeeds. Nothing in this module holds output
+back, so there is nothing to flush.
 -}
 flush : Task Never ()
 flush =
     Task.succeed ()
 
 
-{-| Asks whether the stream `handle` names is a terminal. Answers `False` when
-that cannot be told.
+{-| Asks whether the stream `handle` names is a terminal, as
+`Terminal.isTerminal` tells it.
 -}
 isTerminal : Handle -> Task Never Bool
 isTerminal handle =
@@ -468,8 +482,8 @@ type ChItem a
 
 
 {-| A channel's chain of items from some point on: an MVar that, once filled,
-holds the next `ChItem`. While it is empty it is the hole that the next value
-written to the channel fills.
+holds the next `ChItem`. Until then it is the hole at the end of the channel,
+which the next value written to the channel fills.
 
 This is a name for `MVar (ChItem a)`, not a new type.
 

@@ -7,12 +7,12 @@ The object is built with `Json.Encode.object`, mapping the zero-padded keys "000
 
 ## eco
 
-A GC shadow-root-stack pin for the bounded-rooting work (plans/kernel-root-stack-bounded-rooting.md). The key-value decoder in
-elm-kernel/src/json/JsonExports.cpp roots its pairs in 64-element chunks, and the list was
-once built with `listFromPointers` (runtime/src/allocator/ListOps.hpp), which pushed one root
-record per element. 70,000 elements is more than the 65,536 records the shadow stack holds.
-test/eco-elm-json/src/RootStackJsonLargeKeyValueTest.elm covers a size where per-64 rooting
-overflows too.
+Guards the use of the GC's shadow root stack by the key-value decoder in
+elm-kernel/src/json/JsonExports.cpp. That stack holds 65,536 records, so neither a decoder nor the
+function that builds the list from the decoded values may push a number of records that grows with
+the number of pairs. 70,000 pairs overflow it at one record each.
+test/eco-elm-json/src/RootStackJsonLargeKeyValueTest.elm covers a size at which one record per 64
+pairs overflows too.
 
 -}
 
@@ -24,6 +24,8 @@ import Json.Decode as D
 import Json.Encode as E
 
 
+{-| Returns `n` in decimal, padded with zeros on the left to five digits.
+-}
 pad : Int -> String
 pad n =
     String.padLeft 5 '0' (String.fromInt n)
@@ -36,6 +38,8 @@ strs =
     List.map pad (List.range 0 69999)
 
 
+{-| The JSON text of an object that maps each key in `strs` to its index.
+-}
 json : String
 json =
     E.encode 0 (E.object (List.indexedMap (\i s -> ( s, E.int i )) strs))

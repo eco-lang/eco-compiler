@@ -1,11 +1,21 @@
 module FixtureTests exposing (suite)
 
-{-| eco-test's report fixture: one test of each kind of result (pass; failures by equality, by message, after a
-Debug.log, by comparison, by list diff, by fuzz; a todo; nested describes; labels with XML-special characters and
-with non-ASCII text). eco-test-unit's fake worker (tests/unit/FakeWorker.cpp, `--fixture`) plays the same results
-without Elm, and tests/supervisor/run-supervisor-tests.py (case `reports`) runs this project with real workers;
-both check every report for facts, not bytes. No fuzz test whose input a native or JVM worker would draw
-differently (ruling M2): the fuzz tests pass, or fail on every input.
+{-| The report fixture: a small suite with the kinds of result and label that a report could get
+wrong.
+
+It has passes, a todo, nested groups, and failures by equality, by message, by comparison, by list
+difference, by fuzzing and after a `Debug.log`. One label has characters that are special in XML,
+and one has non-ASCII text.
+
+`eco-test/tests/supervisor/run-supervisor-tests.py` (its case `reports`) runs this project with real
+workers. The unit tests of eco-test play the same results without Elm, through the `--fixture`
+option of `eco-test/tests/unit/FakeWorker.cpp`, from the copy of them in `FixtureResults.hpp`. Both
+check facts in the reports, not their bytes. The script has a list of the tests too, so a change to
+a test here must also be made in the script and in `FixtureResults.hpp`.
+
+A native or JVM worker draws other fuzz inputs than a JavaScript one for the same seed. A fuzz test
+here must therefore pass on every input or fail on every input.
+
 -}
 
 import Expect
@@ -14,6 +24,8 @@ import Fuzz
 import Test exposing (Test, describe, fuzz, test, todo)
 
 
+{-| Thirteen tests, which give six passes, six failures and a todo.
+-}
 suite : Test
 suite =
     describe "Fixture"

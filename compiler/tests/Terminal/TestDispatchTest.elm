@@ -13,10 +13,13 @@ What the tests establish:
   - `test` followed by arguments, `--help` among them, hands over every
     argument after `test`, unchanged and in order.
   - `test` alone hands over no arguments.
-  - Any other first argument, `make` with a later `test` included, and no
-    argument at all, are not the test command.
+  - `make` with a later `test`, a first argument of `--test`, and no argument at
+    all are not the test command.
   - When `eco-test` was not found, `test` reports the places looked in.
-  - `binaryName` adds `.exe` on Windows only.
+  - `binaryName` adds `.exe` on Windows, and not on Linux or macOS.
+
+Among what is not tested: `Terminal.Test.forward`, which looks for `eco-test`
+and acts on the decision.
 
 -}
 
@@ -26,6 +29,8 @@ import Terminal.Test as Test
 import Test exposing (Test, describe, test)
 
 
+{-| The tests of `decide` and `binaryName`.
+-}
 suite : Test
 suite =
     describe "eco test dispatch"

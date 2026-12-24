@@ -1,10 +1,16 @@
 module SeqDictOrderTest exposing (main)
 
-{-| The SeqDict API keeps insertion order as documented (eco/system's `SeqDict`, from
-lamdera/containers): inserting an existing key replaces its value in place, a removed and re-inserted
-key goes to the end, `union` keeps the second dictionary's order and the first one's values,
-`intersect` and `diff` keep the first one's order, and `merge` visits the left keys in order and then
-the right-only keys.
+{-| The order of a SeqDict's entries is part of what its functions promise, and a wrong order is
+easy to miss, since each lookup still works. The test calls the functions on small dictionaries and
+logs the entries they give. The rules of order it checks:
+
+  - inserting a present key replaces its value in place, in `fromList` too;
+  - a key that was removed and is inserted again goes to the end;
+  - `union` gives the second dictionary's entries first, in their order, then the rest of the
+    first's; for a key in both the value is the first's;
+  - `intersect` and `diff` keep the first dictionary's order;
+  - `merge` visits the left keys in order and then the keys that only the right has;
+  - `==` compares the order, and `unorderedEquals` does not.
 
 -}
 
@@ -39,6 +45,8 @@ import System
 import Task
 
 
+{-| The keys "a", "b" and "c", in that order, mapped to 1, 2 and 3.
+-}
 base : SeqDict String Int
 base =
     SeqDict.fromList [ ( "a", 1 ), ( "b", 2 ), ( "c", 3 ) ]
@@ -49,6 +57,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Logs one line for each group of checks.
+-}
 report : () -> ()
 report () =
     let

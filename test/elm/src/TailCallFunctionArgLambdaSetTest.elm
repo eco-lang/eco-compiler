@@ -1,19 +1,23 @@
 module TailCallFunctionArgLambdaSetTest exposing (main)
 
-{-| A self tail call passes each argument into its parameter: a function passed there joins the
-parameter's lambda set, whatever form the argument takes.
+{-| A self tail call passes each argument into its parameter, so a function passed there belongs to
+the parameter's lambda set (the functions the parameter can be), whatever form the argument takes.
 
-The loops below start with `identity` in a function parameter and tail-call themselves with another
-function in it: an annotated `let`-bound composition, an annotated `let`-bound lambda, an annotated
-`let`-bound `if` that picks one of two functions, an annotated `let`-bound call that returns a
-function, the loop's other function parameter (the two are swapped), a state-monad continuation, a
-loop that is itself `let`-bound, and a loop that returns the function it builds. Under lambda-set
-specialization the solver engine read the parameters' types once, from the loop's demand, before
-translating the body, so a function that only a tail call brings was missing from them: the
-parameter kept the set `{ identity }`, every call through it was devirtualized to `identity`, and
-the functions passed by the tail calls never ran. The compiler's own `Compiler.Type.Solve.solveGo`
-is such a loop (its continuation `cont`), so the native compiler skipped its occurs checks
-(plans/eco-0.3.0-elm-exp-issue-fixes.md F1).
+If the set held only what the loop is entered with, here `identity`, each call through the parameter
+would be turned into a direct call of `identity`, and the functions that the tail calls pass would
+never run. The program would print wrong results without any error. The solver engine of the
+monomorphizer is open to this because it reads the parameter types once, before it translates the
+body where the tail calls are.
+
+Each loop starts with `identity` in a function parameter and tail-calls itself with another function
+there: an annotated `let`-bound composition, lambda, `if` that picks one of two functions, or call
+that returns a function; the loop's other function parameter (the two are swapped); or a state-monad
+continuation. Two more pass a `let`-bound lambda, one in a loop that is itself `let`-bound and one
+in a loop that returns the function it builds. The logged results differ from those `identity` would
+give.
+
+The compiler has such a loop itself: `Compiler.Type.Solve.solveGo` carries its checks for infinite
+types in its continuation `cont`, so a native compiler with this fault would skip them.
 
 -}
 
@@ -30,6 +34,9 @@ import Html exposing (text)
 -- CHECK: returned: 6
 
 
+{-| Passes a composition, annotated and `let`-bound. The result is `acc` plus the sum of `xs` when
+`cont` is `identity`.
+-}
 goCompose : List Int -> (Int -> Int) -> Int -> Int
 goCompose xs cont acc =
     case xs of
@@ -45,6 +52,8 @@ goCompose xs cont acc =
             goCompose rest newCont acc
 
 
+{-| Does what `goCompose` does with a lambda instead of a composition.
+-}
 goLambda : List Int -> (Int -> Int) -> Int -> Int
 goLambda xs cont acc =
     case xs of
@@ -60,6 +69,9 @@ goLambda xs cont acc =
             goLambda rest newCont acc
 
 
+{-| Passes an `if` that picks a new lambda for an element above 1 and `cont` itself otherwise, so
+that only the elements above 1 are added.
+-}
 goIf : List Int -> (Int -> Int) -> Int -> Int
 goIf xs cont acc =
     case xs of
@@ -79,6 +91,8 @@ goIf xs cont acc =
             goIf rest newCont acc
 
 
+{-| Returns `f` when `b` holds, and otherwise a function that multiplies by 10.
+-}
 pick : Bool -> (Int -> Int) -> (Int -> Int)
 pick b f =
     if b then
@@ -88,6 +102,9 @@ pick b f =
         \n -> n * 10
 
 
+{-| Passes the result of a call of `pick`. An element of 5 or less replaces `cont` by the
+multiplication by 10.
+-}
 goCall : List Int -> (Int -> Int) -> Int -> Int
 goCall xs cont acc =
     case xs of
@@ -103,6 +120,9 @@ goCall xs cont acc =
             goCall rest newCont acc
 
 
+{-| Exchanges its two function parameters `n` times, adding 1 to `acc` each time, then applies the
+one that is first.
+-}
 swap : Int -> (Int -> Int) -> (Int -> Int) -> Int -> Int
 swap n f g acc =
     if n <= 0 then
@@ -116,15 +136,22 @@ swap n f g acc =
 -- A state monad continuation, as in Compiler.Type.Solve.solveGo.
 
 
+{-| A state monad over an `Int` state. It is a function type, so a continuation over it is a
+function that takes a function.
+-}
 type alias IO a =
     Int -> ( Int, a )
 
 
+{-| Returns an action that gives `x` and leaves the state alone.
+-}
 pure : a -> IO a
 pure x =
     \s -> ( s, x )
 
 
+{-| Runs `ma`, then the action `f` makes from its result, passing the state on.
+-}
 andThen : (a -> IO b) -> IO a -> IO b
 andThen f ma s0 =
     let
@@ -134,11 +161,16 @@ andThen f ma s0 =
     f a s1
 
 
+{-| Adds 1 to the state and puts a 1 in front of `st`.
+-}
 bump : List Int -> IO (List Int)
 bump st s =
     ( s + 1, 1 :: st )
 
 
+{-| Passes `cont` with one more `bump` before it, `n` times, then runs the continuation on `state`.
+With `cont` as `identity`, both the state and the list grow by `n`.
+-}
 solveGo : List Int -> Int -> (IO (List Int) -> IO (List Int)) -> Int -> ( Int, List Int )
 solveGo state n cont s0 =
     if n <= 0 then
@@ -153,6 +185,8 @@ solveGo state n cont s0 =
         solveGo state (n - 1) newCont s0
 
 
+{-| Runs the loop of `goLambda` as a `let`-bound function, on fixed elements that sum to 6.
+-}
 localLoop : Int -> Int
 localLoop start =
     let
@@ -173,6 +207,8 @@ localLoop start =
     loop [ 1, 2, 3 ] identity start
 
 
+{-| Returns the function built up over `xs`, which adds their sum before it calls the first `f`.
+-}
 build : List Int -> (Int -> Int) -> (Int -> Int)
 build xs f =
     case xs of

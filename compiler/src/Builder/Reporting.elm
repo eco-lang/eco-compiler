@@ -11,27 +11,31 @@ module Builder.Reporting exposing
 {-| What the build tool prints while it works, and how a command that failed
 ends.
 
-Every command runs in one of four output styles, a `Style`. Only the terminal
-style shows progress; the silent and JSON styles discard it and differ only in
-how a failure is reported. The quiet style, `eco run`'s, discards progress too,
-reports a failure as the terminal style does, and writes one line to standard
+There are four output styles, the values of `Style`. Only the terminal style
+shows progress; the silent and JSON styles discard it and differ only in how a
+failure is reported. The quiet style, `eco run`'s, discards progress too, lays
+out a failure report as the terminal style does, and writes one line to standard
 error when packages are downloaded.
 
 Progress is reported through a _key_, a send-only handle that a long-running
 task is given and calls once per event. In the terminal style the key writes
 each event to a channel, and a separate worker reads the channel and redraws a
-progress line on standard output. The task doing the work never prints
+progress line on standard output, so the task doing the work does not print
 progress itself.
 
 The terminal style carries a lock, an `MVar ()`, so that progress and final
 output do not interleave. A progress worker holds the lock while it runs and
-gives it back after printing its final line. Printing a failure report or the
-generated-files diagram first waits until the lock is free.
+gives it back after printing its final line. In the terminal style,
+`attemptWithStyle` and `reportGenerate` wait until the lock is free before they
+print. `attempt` takes no style and does not wait.
 
 Most of the file is that machinery, twice over: once for verifying
 dependencies (`trackDetails`) and once for compiling modules (`trackBuild`).
-The rest is `attempt`, which turns a failed result into a report and a failing
-exit, and `ask`, a yes/no prompt.
+The rest is `attempt` and `attemptWithStyle`, which turn a failed result into a
+report and a failing exit, `ask`, a yes/no prompt, and `reportGenerate` and
+`reportGenerateJar`, which show the module names they are given and the output
+file. The encoders and decoders at the end are arguments that the channel
+functions of `Utils.Main` ask for and do not use.
 
 
 # Output Styles
@@ -122,16 +126,17 @@ json =
     Json
 
 
-{-| Creates the terminal style, with its output lock initially free.
+{-| A task that creates the terminal style, with its output lock initially free.
 -}
 terminal : Task Never Style
 terminal =
     Task.map Terminal (Utils.newMVar (\_ -> BE.bool True) ())
 
 
-{-| The style of `eco run`: no progress and no generated-files diagram, so
-that stdout is the program's; failures are reported on stderr in the terminal
-layout; the first package download writes one line to stderr.
+{-| A task that creates the style of `eco run`: no progress and no
+generated-files diagram, so that standard output is the program's. Failures are
+reported on standard error in the terminal layout, and the first package
+download writes one line there.
 -}
 quiet : Task Never Style
 quiet =
@@ -268,12 +273,10 @@ badMark =
 
 
 {-| Whether to draw marks and the generated-files diagram with plain ASCII
-characters. It is always `False`: nothing detects the operating system, so the
-Unicode characters are always used.
+characters. It is `False` on every system, so the Unicode characters are used.
 -}
 isWindows : Bool
 isWindows =
-    -- TODO Info.os == "mingw32"
     False
 
 
@@ -315,7 +318,7 @@ from standard input.
 
 An empty line, `y` or `Y` answers yes and `n` answers no. Anything else,
 including `N`, prints a reminder and asks again. The end of input answers no,
-so a run with nothing to read from changes nothing.
+and a line saying so is printed.
 
 -}
 ask : D.Doc -> Task Never Bool
@@ -324,7 +327,7 @@ ask doc =
         |> Task.andThen (\_ -> askHelp)
 
 
-{-| Reads one line of input and returns the yes/no answer it gives, asking
+{-| A task that reads one line of input and gives the yes/no answer in it, asking
 again until the line is a valid answer. The end of input answers no.
 -}
 askHelp : Task Never Bool
@@ -365,7 +368,7 @@ parseYesNoResponse input =
             promptAndRetry
 
 
-{-| Prints a reminder of the valid answers and asks again.
+{-| A task that prints a reminder of the valid answers and asks again.
 -}
 promptAndRetry : Task Never Bool
 promptAndRetry =
@@ -385,15 +388,14 @@ type alias DKey =
 
 {-| Runs `callback` with a key for dependency progress, and returns its result.
 
-In the terminal style a worker prints each download as it is reported and a
+In the terminal style a worker prints each download as it finishes and a
 "Verifying dependencies (done/total)" line, which counts a package as done
 once it is built, broken or failed to download. When `callback` finishes, the
-worker prints "Dependencies ready!" if every package was built, and
-"Dependency problem!" otherwise. A `DStart` message sets the total and resets
-every count. In the quiet style the key discards every message but the first
-`DRequested`, the first package download, on which it writes
-`eco: downloading packages...` to standard error, once per style value. In the
-other styles the key discards every message.
+worker prints "Dependencies ready!" if every package was reported built, and
+"Dependency problem!" otherwise. In the quiet style the key discards every
+message but the first `DRequested`, the first package download, on which it
+writes `eco: downloading packages...` to standard error, once per style value.
+In the other styles the key discards every message.
 
 -}
 trackDetails : Style -> (DKey -> Task Never a) -> Task Never a
@@ -549,7 +551,9 @@ download started. The first `DRequested` prints "Starting downloads...".
 `DReceived` and `DFailed` report a download that succeeded or failed, and name
 the package and version, which are printed with a mark.
 
-`DBuilt` and `DBroken` report a package that was built or failed to build.
+`DBuilt` reports a package that is ready, whether it was built now or its
+artifacts from an earlier build were reused. `DBroken` reports one that could
+not be built, for a problem of its own or because a dependency of it failed.
 
 -}
 type DMsg
@@ -701,11 +705,11 @@ type alias BResult a =
 In the terminal style a worker prints "Compiling ..." and then a count of the
 `BDone` messages received. When `callback` finishes, the worker replaces it
 with a final line: "Success!", with the number of modules compiled when any
-were, or how many modules have problems, or "Detected a problem." for a problem with the project
-as a whole. In the other styles the key discards every message.
+were, or how many modules have problems, or "Detected a problem." for a problem
+with the project as a whole or a corrupt cache. In the other styles the key
+discards every message.
 
-The worker is sent only whether the build succeeded and the problem if it did
-not, never the successful value itself.
+The outcome sent to the worker leaves out the successful value.
 
 -}
 trackBuild : Style -> (BKey -> Task Never (BResult a)) -> Task Never (BResult a)
@@ -735,7 +739,7 @@ trackBuildWithChan mvar callback chan =
         |> Task.andThen (signalBuildComplete chan)
 
 
-{-| Encodes a message on the compile progress channel: `Err` carries a
+{-| Encodes a message of the compile progress channel: `Err` carries a
 progress message and `Ok` the outcome that ends the progress.
 -}
 buildChanEncoder : Result BMsg (BResult ()) -> Bytes.Encode.Encoder
@@ -881,8 +885,8 @@ reportGenerate style names output =
 
 
 {-| As `reportGenerate`, for a runnable jar at `output`: in the terminal style
-the diagram is followed by the command that runs the jar. The silent and JSON
-styles print nothing.
+the diagram is followed by the command that runs the jar. The other styles print
+nothing.
 -}
 reportGenerateJar : Style -> NE.Nonempty ModuleName.Raw -> String -> Task Never ()
 reportGenerateJar style names output =
@@ -1000,7 +1004,8 @@ putStrFlush str =
 -- ====== ENCODERS and DECODERS ======
 
 
-{-| Encodes a dependency progress message for the channel.
+{-| Encodes a dependency progress message as a tag byte and its fields, as
+`dMsgDecoder` reads it.
 -}
 dMsgEncoder : DMsg -> Bytes.Encode.Encoder
 dMsgEncoder dMsg =
@@ -1076,7 +1081,7 @@ dMsgDecoder =
             )
 
 
-{-| Encodes a compile progress message for the channel.
+{-| Encodes a compile progress message as one byte, as `bMsgDecoder` reads it.
 -}
 bMsgEncoder : BMsg -> Bytes.Encode.Encoder
 bMsgEncoder _ =

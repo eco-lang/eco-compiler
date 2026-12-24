@@ -1,20 +1,29 @@
 module Compiler.Monomorphize.Solver.SpecStateTest exposing (suite)
 
 {-| Tests of the solver's state file (`names.specState`,
-`Compiler.Monomorphize.Solver.SpecState`) on small programs. The whole pipeline
-with the file on disk is tested by `test/scripts/check-state-file.py`.
+`Compiler.Monomorphize.Solver.SpecState`), which lets a build take over the
+specializations of an earlier one, on small programs. Without them, a run that
+took a stale record, or one that took none and translated everything, could go
+unnoticed. The whole pipeline with the file on disk is tested by
+`test/scripts/check-state-file.py`.
 
 What the tests establish:
 
-  - "second run": a run given the file of a run of the same program takes every
-    record, translates nothing and has nothing to write.
-  - "after an edit": given the file of another program, a run takes the records
-    that hold and writes the bytes that a run from nothing writes.
-  - "verify": translating everything finds no record that holds and differs, and
-    every stored node decodes to itself, but for source positions.
+  - "second run": a run given the file of a run of the same program takes a record
+    for every live specialization and has nothing to write.
+  - "after an edit": given the file of the program before an edit, a run takes
+    some records but not one for every live specialization, and writes the bytes
+    that a run from nothing writes.
+  - "verify": with the same edit, translating everything finds no record that
+    holds and differs, and every stored node can be read back and does not differ
+    from the one translated, source positions aside.
   - "file: round trip": the file parses and is written again as the same bytes.
-  - "file: cut short": no prefix of the file parses.
-  - "unreadable file": bytes that are no file give a run from nothing.
+  - "file: cut short": no proper prefix of the file parses.
+  - "unreadable file": given bytes that are no state file, a run takes no record
+    and writes what a run from nothing writes.
+
+Among what is not tested: the configurations in which a build leaves the file off
+(`SpecState.modeFor`), since the tests give the mode directly.
 
 -}
 
@@ -31,6 +40,8 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The tests listed in the module docstring.
+-}
 suite : Test
 suite =
     describe "Compiler.Monomorphize.Solver.SpecState"
@@ -90,13 +101,16 @@ suite =
         ]
 
 
+{-| Monomorphizes `program` with the state file in the given mode and the bytes of
+an earlier file, if any, and returns what the run gives back about the file.
+-}
 run : Config.UnitCache -> Maybe Bytes -> Src.Module -> Result String SpecState.Output
 run mode bytes program =
     Pipeline.runSolverWithState { mode = mode, bytes = bytes } program
         |> Result.map Tuple.second
 
 
-{-| The file a run from nothing writes.
+{-| Returns the file that a run from nothing writes for `program`.
 -}
 fileOf : Src.Module -> Result String Bytes
 fileOf program =
@@ -104,6 +118,9 @@ fileOf program =
         |> Result.andThen (\out -> Result.fromMaybe "no file" out.bytes)
 
 
+{-| Returns the count called `name` in a run's output, or -1 when the run did not
+report it, so that a missing count is not read as 0.
+-}
 count : String -> SpecState.Output -> Int
 count name out =
     let
@@ -114,6 +131,9 @@ count name out =
     Maybe.withDefault -1 (Dict.get name counts)
 
 
+{-| Returns the bytes as a list, for comparing two files. The list is in reverse
+order.
+-}
 ints : Bytes -> List Int
 ints bytes =
     let
@@ -132,12 +152,14 @@ ints bytes =
 -- ====== PROGRAMS ======
 
 
+{-| The source type `Int`.
+-}
 int : Src.Type
 int =
     tType "Int" []
 
 
-{-| `fs k = [ \\x -> x + k, \\x -> x * k ]`.
+{-| `fs k = [ \x -> x + k, \x -> x * k ]`.
 -}
 fs : TypedDef
 fs =
@@ -152,7 +174,7 @@ fs =
     }
 
 
-{-| `hs m = [ \\z -> z - m ]`.
+{-| `hs m = [ \z -> z - m ]`.
 -}
 hs : TypedDef
 hs =
@@ -163,7 +185,7 @@ hs =
     }
 
 
-{-| `List.map (\\h -> h 1) (name y)`, and its length.
+{-| Builds `List.length (List.map (\h -> h 1) (name y))`.
 -}
 applied : String -> Src.Expr
 applied name =
@@ -171,6 +193,8 @@ applied name =
         [ callExpr (qualVarExpr "List" "map") [ lambdaExpr [ pVar "h" ] (callExpr (varExpr "h") [ intExpr 1 ]), callExpr (varExpr name) [ varExpr "y" ] ] ]
 
 
+{-| The program before the edit: `fs`, and a `testValue` that uses it.
+-}
 before : Src.Module
 before =
     makeModuleWithTypedDefs "TestMod"

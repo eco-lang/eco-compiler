@@ -1,18 +1,16 @@
 module ProcessKillExitedRunTest exposing (main)
 
-{-| PROC-05 (plans/kernel-lib-bug-fixes.md, group 07): `Process.kill` on a `ChildProcess.run`
-whose child has already exited while a process it started still holds the output pipes. The
-killed task is no longer waited for (LIVE_001), so the run's hold must go at once. Natively
-`cancelRunByToken` (system-kernel/src/eco-system/ChildProcess/ChildProcess.cpp) calls
-`killJob`, which did nothing once the exit had been seen, so the job kept collecting until the
-backgrounded `sleep 6` closed the pipes, and the program's event loop was first empty about 6 s
-after the kill. Fixed on both backends: a kill after the exit stops the collector, as an expired
-runDuration does.
+{-| Checks `Process.kill` on a `ChildProcess.run` whose child has already exited while a process
+that child started still holds the output pipes open. Nothing waits for the killed task, so the run
+must stop keeping the program alive at once. A kill that did nothing once the child's exit had been
+seen would leave the run collecting output until the pipes closed, here about 6 seconds later.
+Instead the kill stops the collecting, as an expired `runDuration` does.
 
-The run is `sh -c "sleep 6 & exit 0"`; 300 ms in, `sh` has exited, and the run is killed.
-`onEmptyEventLoop` then measures how long the program stays alive after the kill. POSIX only.
+The run is `sh -c "sleep 6 & exit 0"`. It is killed after 300 ms, by when `sh` is meant to have
+exited and only the background `sleep` holds the pipes. `onEmptyEventLoop` then tells how long the
+program stayed alive after the kill: `prompt` is True for less than 3 seconds. The run's own result
+must not be logged.
 
-The JS backend had the same bug (`prompt: False` after about 6 s) and is fixed with it (D5).
 -}
 
 -- LINUX-ONLY: uses sh and a background job holding the run's pipes
@@ -28,6 +26,9 @@ import Task
 import Time
 
 
+{-| The steps of the measurement. `Killed` carries the time just after the kill, `Empty` says that
+the event loop is empty, and `Ended` carries the time just after that.
+-}
 type Msg
     = Killed Time.Posix
     | Empty

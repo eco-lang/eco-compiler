@@ -1,10 +1,10 @@
 port module PortProblemCharPayloadTest exposing (..)
 
-{-| A port whose payload type is `Char` is rejected with a PORT ERROR naming the port and the `Char` type.
+{-| A port whose payload type is `Char` must be rejected on the JavaScript target, with a PORT ERROR
+naming the port and the `Char` type.
 
-Ports can carry `Int`, `Float`, `Bool`, `String`, `Json.Encode.Value`, `()`, and
-`List`, `Maybe`, `Array`, tuples and records built from those, but not `Char`. Here the
-outgoing port `charOut : Char -> Cmd msg` is declared.
+There, ports can carry `Int`, `Float`, `Bool`, `String`, `Json.Encode.Value`, `Bytes`, `()`, and
+`List`, `Maybe`, `Array`, tuples and records built from those, but not `Char`.
 
 -}
 
@@ -16,4 +16,6 @@ outgoing port `charOut : Char -> Cmd msg` is declared.
 import Platform
 
 
+{-| The outgoing port with the payload that is rejected.
+-}
 port charOut : Char -> Cmd msg

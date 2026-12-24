@@ -1,25 +1,23 @@
 module Builder.Reporting.ExitTest exposing (suite)
 
-{-| Regression tests for `Exit.toGenerateReport` on monomorphization errors that
-are conditions of the program, not faults of the compiler: none of their
-reports may tell the user "This is likely a compiler bug".
+{-| Monomorphization can fail because of the program and not through a fault of the
+compiler, and `Exit.toGenerateReport` tells the two apart by the start of the
+message. Without these tests such a program could get a report that says "This is
+likely a compiler bug" and asks the user to report it.
 
-  - "STAGE ARITY LIMIT": a program whose closure exceeds the stage arity limit
-    is thrown by `Builder.Generate.validateStageArityLimit` as
-    `GenerateMonomorphizationError` with a message starting "STAGE ARITY
-    LIMIT", built exactly as `Compiler.Pipeline.Steps.checkStageArity` builds
-    it. `toGenerateReport` once spared only messages starting
-    "specialization ", so this report called it a likely compiler bug; it now
-    gets a STAGE ARITY LIMIT report.
-  - Polymorphic recursion: the solver engine rejects a recursion whose types
-    grow without bound with a message starting "polymorphic recursion cannot
-    be monomorphized: " (`Compiler.Monomorphize.Solver.Engine.polymorphicRecursionMessage`).
-    It was found by the negative catalogue's rejection check
-    (`SourceIR.MonoFailsCases`, plans/sourceir-catalogue-test-logic.md).
+Each test makes the report for a `GenerateMonomorphizationError` and checks that
+its text does not contain "compiler bug". The messages are written here, with the
+prefixes the compiler gives them:
 
-A GLSL shader, once rejected as an unsupported construct, is now a call of the
-kernel `Elm.Kernel.WebGL.shader` (plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md),
-so no monomorphization error is about it any more.
+  - "STAGE ARITY LIMIT", for a closure with more parameters and captured
+    variables than a closure can hold, as
+    `Compiler.Pipeline.Steps.checkStageArity` starts it.
+  - "polymorphic recursion cannot be monomorphized: ", for a recursion whose
+    types grow without bound, as `Compiler.Monomorphize.Solver.Engine` starts
+    it.
+
+Among what is not tested: the rest of either report, the other messages about
+the program, and that any other message does mention a compiler bug.
 
 -}
 
@@ -30,6 +28,8 @@ import Expect
 import Test exposing (Test, describe, test)
 
 
+{-| The tests of the two messages.
+-}
 suite : Test
 suite =
     describe "monomorphization errors of the program are not reported as compiler bugs"
@@ -42,7 +42,7 @@ suite =
         ]
 
 
-{-| A test that the report for a `GenerateMonomorphizationError` carrying
+{-| Makes a test, named `label`, that the report for a `GenerateMonomorphizationError` carrying
 `message` does not mention a compiler bug.
 -}
 notACompilerBug : String -> String -> Test

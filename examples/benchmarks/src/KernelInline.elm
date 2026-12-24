@@ -1,35 +1,43 @@
 module KernelInline exposing (benchCharCase, benchCompareList, benchStartsWith, benchStringCase, benchStringCons, benchStringToInt)
 
-{-| Workloads for the extension of plans/eco-span-06-eta-expand.md: kernels whose work eco moves from a C++
-call into MLIR, one workload per kernel, each calling it directly (not as a callback).
+{-| Times small elm/core functions whose work is done by a _kernel_, a function implemented outside
+Elm. Each does so little that the cost of the call itself can matter, which is what a compiler saves
+by putting the work in line. They are called directly here, not passed to another function as a
+callback.
 
-  - `benchCompareList` (ki-compare-list): a `Dict (List Int) Int`, every comparison `compare` on two lists.
-  - `benchStartsWith` (ki-starts-with): `String.startsWith` and `String.endsWith` on ASCII and UTF-16 Strings.
-  - `benchCharCase` (ki-char-case): `Char.toUpper` and `Char.toLower` on ASCII letters.
-  - `benchStringCase` (ki-string-case): `String.toLower` on short ASCII words.
-  - `benchStringToInt` (ki-string-to-int): `String.toInt` on decimal Strings and words.
-  - `benchStringCons` (ki-string-cons): `String.cons` and `String.fromChar` on short ASCII Strings.
+  - `benchCompareList` (ki-compare-list): `compare` on lists of three Ints, as the keys of a `Dict`.
+  - `benchStartsWith` (ki-starts-with): `String.startsWith` and `String.endsWith`.
+  - `benchCharCase` (ki-char-case): `Char.toUpper` and `Char.toLower`.
+  - `benchStringCase` (ki-string-case): `String.toLower` on short words.
+  - `benchStringToInt` (ki-string-to-int): `String.toInt` on Strings that are Ints and some that are
+    not.
+  - `benchStringCons` (ki-string-cons): `String.cons` and `String.fromChar`.
 
-Each runs `size` rounds or items and checks its result against a closed form or against values computed
-once without the kernel under test.
+`benchCompareList` makes `size` updates. The others make `size` rounds over a fixed list of inputs,
+and check the total against one computed without the functions being timed.
 
 -}
 
 import Dict
 
 
+{-| The number of inputs in a round. `benchStringCase` rounds it down to a multiple of 6.
+-}
 m : Int
 m =
     20000
 
 
+{-| Returns the sum of `f` applied to each round number from 1 to `size`.
+-}
 rounds : Int -> (Int -> Int) -> Int
 rounds size f =
     List.foldl (\r acc -> acc + f r) 0 (List.range 1 size)
 
 
-{-| `size` updates of a Dict keyed by `[ i mod 7, i mod 11, i mod 13 ]`: the keys of `1 .. 1001` are
-distinct (7, 11 and 13 are coprime), so the Dict holds `min size 1001` keys whose counts add to `size`.
+{-| Makes `size` updates of a `Dict` keyed by `[ i mod 7, i mod 11, i mod 13 ]`, each counting one
+use of its key. Because 7, 11 and 13 are coprime the keys repeat only after 1,001 updates. Checks
+the number of keys and the sum of the counts.
 -}
 benchCompareList : Int -> Bool
 benchCompareList size =
@@ -46,8 +54,9 @@ benchCompareList size =
     Dict.size counts == min size 1001 && List.sum (Dict.values counts) == size
 
 
-{-| `m` names, every third ending in a non-ASCII letter (so a UTF-16 String): per round, the names that start
-with the round's prefix count 1 and the others that end with "-é" count 2.
+{-| Scores `m` names in each round: 1 for a name that starts with the round's prefix, 2 for any
+other that ends in `-é`, and 0 for the rest. Every third name ends in `-é`, and the others are
+ASCII. Checks the total against scores computed with `String.left` and `String.right`.
 -}
 benchStartsWith : Int -> Bool
 benchStartsWith size =
@@ -103,9 +112,9 @@ benchStartsWith size =
         == rounds size (\r -> List.foldl (+) 0 (List.take 1 (List.drop (modBy 9 r) expectedByDigit)))
 
 
-{-| `m` ASCII letters, both cases, per round: the code points of each letter's upper and lower case added up.
-Every letter's two cases add to `2 * code - 32` for a lower-case letter and `2 * code + 32` for an upper-case
-one.
+{-| Adds up the code points of the upper and the lower case of `m` ASCII letters in each round.
+Checks the total against one computed from the letters' codes, in which the two cases of a letter
+differ by 32.
 -}
 benchCharCase : Int -> Bool
 benchCharCase size =
@@ -124,8 +133,9 @@ benchCharCase size =
         == size * perRound
 
 
-{-| `m` short ASCII words in mixed case, per round: the number of words whose lower case is the expected one,
-which is all of them.
+{-| Lowers ASCII words that have capitals with `String.toLower` in each round, and counts those that
+come out as expected. The expected words are made one character at a time with `Char.toLower`. Checks
+that every word was counted.
 -}
 benchStringCase : Int -> Bool
 benchStringCase size =
@@ -158,7 +168,9 @@ benchStringCase size =
         == size * List.length pairs
 
 
-{-| `m` Strings, decimal numbers (some signed) and some words, per round: the sum of those that are Ints.
+{-| Reads `m` Strings with `String.toInt` in each round and adds up the Ints. One String in five is
+not an Int, and one in five is negative. Checks the total against the numbers the Strings were made
+from.
 -}
 benchStringToInt : Int -> Bool
 benchStringToInt size =
@@ -196,8 +208,8 @@ benchStringToInt size =
         == size * perRound
 
 
-{-| `m` short ASCII Strings, per round: `String.cons` of a letter onto each and `String.fromChar` of it, the
-lengths added up.
+{-| Puts a letter in front of each of `m` short Strings with `String.cons`, and makes a String of
+the letter alone with `String.fromChar`, in each round. Checks the sum of the results' lengths.
 -}
 benchStringCons : Int -> Bool
 benchStringCons size =

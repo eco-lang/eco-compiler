@@ -4,46 +4,47 @@ module Compiler.PreMono.Fresh exposing
     , assertMinted
     )
 
-{-| Identity for typed-optimized code that a pre-monomorphization pass copies
-or creates.
+{-| Typed-optimized code that a pre-monomorphization pass copies or creates needs
+identities of its own. This module gives it them.
 
 By the time the pre-monomorphization passes run, `AssignMVarIds` has already
 given the graph its identities: an `MVarId` for every type variable, a
-`SrcLambdaId` for every function value and an `ArrowId` in the slot of every
+`SrcLambdaId` for every lambda and an `ArrowId` in the slot of every
 `TLambda`. A pass that rewrites the graph must keep those identities sound, and
-there are two ways to break them.
+copying and creating each have a way to break them.
 
-A pass that copies a subtree and keeps its ids, as an inliner does, leaves two
-bodies under one lambda id. Lambda-set specialization (LSS) tracks which
-function values can reach a call, one member per lambda id, and then treats the
-two as one member, so two different instantiations can stand in for each other.
-This is a wrong program, not a crash.
+If a subtree is copied with its ids, two bodies are left under one lambda id.
+Lambda-set specialization, the part of monomorphization that tracks which
+functions can reach a call, knows a lambda by that id, so it can take one body
+for the other. The result can be a wrong program rather than an error.
 
-A pass that creates a node, such as a wrapper lambda, and leaves its lambda id
-`Nothing` or its arrow slot `NoArrow`, produces a closure with no member, which
-lambda-set specialization cannot resolve.
+If a node is created, such as a wrapper lambda, and its lambda id is left
+`Nothing`, the lambda adds nothing to the sets of functions that can reach a
+call. An arrow whose slot is left `NoArrow` gets a new set each time lambda-set
+specialization loads its type, since it has no id to find an earlier one by.
 
-The module therefore has two entry points, one per kind of change, and a
-validator.
+The module therefore has functions for each of the two changes, and a validator.
 
-`freshenCopy` has copy semantics. Every `SrcLambdaId` and every `ArrowId` in the
-copy is re-minted, and every type variable is either replaced by the type the
-caller supplies for it in a `Subst` or re-minted, except a record extension
-variable whose substitution is not a variable, which keeps its original id.
-`freshenType` does the same for a single type, and `freshenArrows` copies a
-type with new arrow slots but its own type variables.
+`freshenCopy` is for a copy. It gives the functions and arrows of the copy new
+ids, and replaces each type variable by the type a `Subst` holds for it or by a
+new variable; its docstring gives the exceptions. `freshenType` does the same
+for a single type, and `freshenArrows` gives a type new arrow ids but keeps its
+type variables, apart from the parameter ids of its aliases.
 
-`mintNewNode` has new-node semantics. A pass builds its nodes with
-`Function Nothing` and `Can.tLambda` (which leaves the slot `NoArrow`), then
-calls it once on the built subtree. It assigns ids only where they are missing.
+`mintNewNode` is for created nodes. They can be built with `Function Nothing`
+and `Can.tLambda`, which leaves the slot `NoArrow`; `mintNewNode` then assigns
+ids where they are missing and keeps those that are there.
 
-`assertMinted` checks a whole graph: it fails on a lambda or arrow without an
-id, and on any lambda id or arrow id that occurs twice. Only the second check
-can see a copy that kept its ids.
+`assertMinted` checks the `Define` and `TrackedDefine` bodies of a graph for
+lambdas and arrows without an id, and for lambda and arrow ids that occur
+twice. The second check is the one for a copy that kept its ids.
 
-Every id comes from `AssignMVarIds`'s own supplies (`freshMVarId`, `mintLamId`,
-`mintArrowId`), so a new id never collides with one assigned earlier. Term-level
-names are not renamed here; a caller that copies binders renames them itself.
+New ids are drawn from the supplies in `AssignMVarIds.GlobalMVarState`, so the
+state a function returns must be the one used from then on. Term-level names are
+not renamed, so a copy binds the same names as the original.
+
+Most of the file is three walks over expressions and types: one that copies, one
+that mints and one that checks.
 
 @docs Subst
 @docs freshenCopy, freshenType, freshenArrows, mintNewNode
@@ -68,8 +69,8 @@ import Maybe.Extra as Maybe
 gives them, keyed by `Id.toComparable` of the variable's `MVarId`.
 
 A substituted type is inserted as it is, without being walked, so its own ids
-and arrow slots are kept. This is a name for a `Dict`; nothing checks that the
-keys are type-variable ids.
+and arrow slots are kept, and are repeated if it is inserted more than once.
+This is a name for a `Dict`; nothing checks that the keys are type-variable ids.
 
 -}
 type alias Subst =
@@ -78,9 +79,9 @@ type alias Subst =
 
 {-| The state threaded through one copy.
 
-`renamed` maps each original type variable or alias parameter that was not
-substituted to its fresh `MVarId`, so that every occurrence of one original
-variable within the copy becomes the same fresh one.
+`renamed` maps each type variable met so far that `subst` does not hold, and each
+alias parameter met, to its fresh `MVarId`. `copyType` looks a type variable up in
+`subst` first.
 
 -}
 type alias Env =
@@ -97,14 +98,16 @@ type alias Env =
 
 
 {-| Returns a copy of `expr` with a new `SrcLambdaId` on every function and a
-new `ArrowId` in every arrow slot, together with the advanced id state.
+new `ArrowId` in every arrow slot of its own types, together with the advanced
+id state. Two arrows of `expr` that share an `ArrowId` get different ones.
 
-Each type variable found in `subst` is replaced by its entry. Each other type
-variable is replaced by a fresh one carrying the original's super constraint
-from the state's `superVars`, the same fresh one at every occurrence within the
-copy. Alias parameters are always re-minted, never substituted. A record
-extension variable whose substitution is not itself a variable keeps its
-original id. Term-level names, including binders, are left unchanged.
+Each type variable found in `subst` is replaced by its entry, whose arrow slots
+are kept. Each other type variable is replaced by a fresh one carrying the
+original's super-type from the state's `superVars`, the same fresh one at every
+occurrence within the copy. The parameter ids an alias pairs with its arguments
+are re-minted, even one that `subst` holds. A record extension variable whose
+substitution is not itself a variable keeps its original id. Term-level names,
+including binders, and the solver variables (`tvar`) are left unchanged.
 
 -}
 freshenCopy :
@@ -121,18 +124,23 @@ freshenCopy subst state expr =
 
 
 {-| Returns a copy of `tipe` with a new `ArrowId` in every arrow slot and the
-same type variables, together with the advanced id state: `freshenType` with
-every variable of `tipe` substituted by itself. A pass that places a type it
-read at a new position uses this when the variables must stay those of their
-scope, as the typed Debug and kernel value lambdas do
-(plans/eco-span-02-canonical-kinds.md P7).
+same type variables, together with the advanced id state. It is for a type that
+is placed at a second position where its variables must stay those of their
+scope.
+
+The parameter ids an alias pairs with its arguments are re-minted all the same,
+while the alias's body keeps its variables.
+
 -}
 freshenArrows : AssignMVarIds.GlobalMVarState -> Can.Type TypeIds.MVarId -> ( Can.Type TypeIds.MVarId, AssignMVarIds.GlobalMVarState )
 freshenArrows state tipe =
     freshenType (identitySubst tipe Dict.empty) state tipe
 
 
-{-| Adds to `acc` an entry mapping each type variable of `tipe` to itself.
+{-| Returns `acc` with entries added that map each type variable of `tipe` to
+itself. The variables of an alias's body are included. The parameter ids paired
+with its arguments are not looked at, so one of them is added only if it also
+occurs as a type variable.
 -}
 identitySubst : Can.Type TypeIds.MVarId -> Subst -> Subst
 identitySubst tipe acc =
@@ -180,9 +188,9 @@ identitySubst tipe acc =
 {-| Returns a copy of one type, freshened as `freshenCopy` freshens the types
 inside an expression, together with the advanced id state.
 
-Each call starts a new variable mapping and returns only the state. A variable
-that `subst` does not cover therefore gets a different fresh id here than it
-gets in a separate `freshenCopy` or `freshenType` call on the same state.
+Each call starts a new variable mapping. When the state one call returns is
+given to the next, a variable that `subst` does not hold gets a different fresh
+id in each.
 
 -}
 freshenType :
@@ -883,8 +891,8 @@ A `Function` or `TrackedFunction` with no lambda id gets a fresh `SrcLambdaId`,
 and every arrow slot that is not `Arrow`, whether `NoArrow` or `SolverRoot`,
 gets a fresh `ArrowId`. Ids already present are kept, so the function is
 idempotent and can be run over a subtree that mixes new nodes with existing
-ones. Type variables are never minted; a pass that needs a fresh one calls
-`AssignMVarIds.freshMVarId` itself.
+ones. Type variables are never minted; `AssignMVarIds.freshMVarId` gives a fresh
+one.
 
 -}
 mintNewNode :
@@ -1477,19 +1485,18 @@ mintDecider state decider =
 -- ============================================================================
 
 
-{-| Checks the bodies of a graph's `Define`, `TrackedDefine`, `PortIncoming` and
-`PortOutgoing` nodes, returning `Err` with a message naming the global at the
-first failure.
+{-| Checks the bodies of a graph's `Define` and `TrackedDefine` nodes, returning
+`Err` with a message naming the global at the first failure.
 
 It fails on a `Function` or `TrackedFunction` with no lambda id, on an arrow
 slot that is `NoArrow` or `SolverRoot`, and on any lambda id or arrow id met a
 second time anywhere in the walked bodies. The repeat check is the one that
-catches a copy that kept its ids. The types checked are each node's `Meta`
+catches a copy that kept its ids. The types checked are each expression's own
 type, function parameter types, `let` definition types and destructor types.
 
-Other node kinds, including `Cycle`, are not walked. Every repeated `ArrowId`
-fails, including arrows that `AssignMVarIds` deliberately gave one id because
-they share a solver root.
+A `Cycle` node is not checked, although it holds expressions. A repeated
+`ArrowId` fails even where the repeat is intended, as for arrows that
+`AssignMVarIds` gave one id because they share a solver root.
 
 -}
 assertMinted : TOpt.GlobalGraph TypeIds.MVarId -> Result String ()
@@ -1532,8 +1539,8 @@ emptySeen =
     { lams = Dict.empty, arrows = Dict.empty }
 
 
-{-| Returns the body of a node that `assertMinted` walks, or `Nothing` for every
-other kind of node.
+{-| Returns the body of a `Define` or `TrackedDefine` node, and `Nothing` for any
+other node, a `Cycle` included.
 -}
 nodeExpr : TOpt.Node TypeIds.MVarId -> Maybe (TOpt.Expr TypeIds.MVarId)
 nodeExpr node =
@@ -1686,9 +1693,8 @@ checkExpr who expr seen =
         |> Result.andThen checkChildren
 
 
-{-| Returns the immediate sub-expressions of an expression, including the
-expressions inlined at a decision tree's leaves, where a `case` branch used by
-only one path is stored.
+{-| Returns the immediate sub-expressions of an expression, including the branch
+bodies that a `case` holds at the leaves of its decision tree.
 -}
 exprChildren : TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId)
 exprChildren expr =

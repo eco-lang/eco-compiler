@@ -1,18 +1,19 @@
 module Compiler.GenerateMlir.UnitRecord exposing (UnitRecord, encode, decode)
 
-{-| The key record of an output unit
-(plans/incremental-front-end-04-mlir-fragment-cache.md, steps C4 and C5): what
-the MLIR fragment cache (`Compiler.GenerateMlir.Store`) keeps under a unit's
-key. It names the unit's fragment by hash, and holds everything else that
-generating the unit leaves behind for the rest of the build, so that a build
-that takes the fragment from the cache goes on as if it had generated the unit.
+{-| A build that takes a unit's code from the cache does not generate it, but the
+rest of the build still needs what generating it would have reported. This module
+is that report, the `UnitRecord`, and its form as bytes. A _unit_ is a part of the
+output that is generated as a whole (`Compiler.GenerateMlir.Units`).
+`Compiler.GenerateMlir.Store` keeps the record under the unit's key and the
+generated code, the _fragment_, under the hash of its bytes, which the record
+holds.
 
-A record is a function of the unit's own specs: two builds that generate one
-unit under one key write the same bytes. So a type is written by its layout,
-without the parts that differ between builds and that no reader of the type
-registry looks at (`Compiler.GenerateMlir.Context.typeInfosResolved`): the
-lambda set of a function type is read back as top (`Mono.topLegacy`), and a
-type variable's id as the first one (`TypeIds.firstMVarId`).
+The bytes must not depend on which build wrote them, so that the record found
+under a key can be compared with one just made. So a type is written without two
+parts that can differ between builds. The lambda set of a function type is read
+back as `Mono.topLegacy`, and the id of a type variable as
+`TypeIds.firstMVarId`. `Compiler.GenerateMlir.Context.typeInfosResolved` says why
+the readers of a registered type do not need them.
 
 @docs UnitRecord, encode, decode
 
@@ -31,18 +32,17 @@ import Hash
 
 {-| What is kept of one unit.
 
-  - `unit` is its label (`Units.unitLabel`), `fragment` the hash of its
+  - `unit` is its label (`Units.unitLabel`), and `fragment` the hash of its
     fragment's bytes.
-  - `specs` and `ops` are its part of the unit census (`Units.addUnitCensus`).
-  - `symbols` are the symbols of its ops other than kernel declarations,
-    `lambdas` the names of the lambdas generated in it, and `decls` its kernel
-    declarations, each with the hash of the op (`Slices.opHash`): the front
-    end's duplicate check compares them with other units'.
-  - `managers` are the eco/system effect managers it reaches
-    (`Context.ecoSystemManagers`).
-  - `types` are the types its code names, in the order of their descriptor
-    keys: their descriptors, and those of the types in them, go to the
-    descriptor pool, which every build generates.
+  - `specs` and `ops` are the numbers of specs and of top-level ops in it.
+  - `symbols` are the symbols of its top-level ops other than kernel
+    declarations, `lambdas` the names of the lambdas generated in it, and `decls`
+    the symbols of its kernel declarations, each with the hash of the op
+    (`Slices.opHash`).
+  - `managers` are the module names of the eco/system effect managers it reaches.
+  - `types` are the types whose TypeIds were asked for while it was generated
+    (`Context.usedTypes`), in the order of their descriptor keys. Their
+    descriptors are not in the fragment.
 
 -}
 type alias UnitRecord =
@@ -62,9 +62,13 @@ type alias UnitRecord =
 -- ====== ENCODE ======
 
 
-{-| The tables of the types being written: every string and every distinct type
-is written once, before what refers to it, and referred to by its position.
-The lists are newest first.
+{-| The tables of the types being written. A string or type that occurs again is
+not written again but referred to by its position in its table, and a type comes
+after the types in it. Two types are one entry when their layout keys are equal
+(`Mono.LayoutMap`).
+
+`revStrings` and `revTypes` are newest first.
+
 -}
 type alias Tables =
     { strings : Dict String Int
@@ -75,7 +79,7 @@ type alias Tables =
     }
 
 
-{-| The record's bytes.
+{-| Returns the record as bytes, which `decode` reads back.
 -}
 encode : UnitRecord -> Bytes
 encode r =
@@ -111,8 +115,8 @@ encode r =
         )
 
 
-{-| The position of `t` in the type table, adding it and the types in it when
-it is new.
+{-| Returns the position of `t` in the type table, and the tables with `t` and the
+types in it added where they are new.
 -}
 typeRef : Mono.MonoType -> Tables -> ( Int, Tables )
 typeRef t tables0 =
@@ -225,6 +229,9 @@ typeRef t tables0 =
             )
 
 
+{-| Returns the position of `s` in the string table, and the tables with `s` added
+if it is new.
+-}
 stringRef : String -> Tables -> ( Int, Tables )
 stringRef s tables =
     case Dict.get s tables.strings of
@@ -240,21 +247,29 @@ stringRef s tables =
             ( i, { tables | strings = Dict.insert s i tables.strings, revStrings = s :: tables.revStrings } )
 
 
+{-| Writes the byte that says which form of type follows. `typeD` reads it.
+-}
 tag : Int -> BE.Encoder
 tag =
     BE.unsignedInt8
 
 
+{-| Writes a number as 32 bits, little-endian.
+-}
 u32 : Int -> BE.Encoder
 u32 =
     BE.unsignedInt32 Bytes.LE
 
 
+{-| Writes a string as its length in UTF-8 bytes and then those bytes.
+-}
 str : String -> BE.Encoder
 str s =
     BE.sequence [ u32 (BE.getStringWidth s), BE.string s ]
 
 
+{-| Writes a list as its length and then its elements, each with `enc`.
+-}
 list : (a -> BE.Encoder) -> List a -> BE.Encoder
 list enc xs =
     BE.sequence (u32 (List.length xs) :: List.map enc xs)
@@ -264,13 +279,17 @@ list enc xs =
 -- ====== DECODE ======
 
 
-{-| Reads back what `encode` wrote, or gives `Nothing` for anything else.
+{-| Reads back what `encode` wrote, except for the parts of a type that the module
+docstring says are not kept. Gives `Nothing` for bytes that cannot be read as a
+record. Bytes left over after the record are ignored.
 -}
 decode : Bytes -> Maybe UnitRecord
 decode bytes =
     BD.decode recordD bytes
 
 
+{-| A decoder for a record as `encode` writes it.
+-}
 recordD : BD.Decoder UnitRecord
 recordD =
     let
@@ -290,6 +309,9 @@ recordD =
         |> BD.andThen (\f -> BD.map f typesD)
 
 
+{-| A decoder for the end of a record: the string table, the type table, and the
+positions in it of the record's `types`, which it gives.
+-}
 typesD : BD.Decoder (List Mono.MonoType)
 typesD =
     listD strD
@@ -301,7 +323,8 @@ typesD =
         |> BD.andThen (\table -> listD (at table))
 
 
-{-| The type table: `n` types, each referring only to earlier ones.
+{-| Produces a decoder for a type table of `n` types. It fails if a type refers to
+one that does not come before it.
 -}
 tableD : Array String -> Int -> BD.Decoder (Array Mono.MonoType)
 tableD strings n =
@@ -315,6 +338,9 @@ tableD strings n =
         )
 
 
+{-| Produces a decoder for one type, whose strings are positions in `strings` and
+whose parts are positions in `table`, the types read so far.
+-}
 typeD : Array String -> Array Mono.MonoType -> BD.Decoder Mono.MonoType
 typeD strings table =
     let
@@ -400,7 +426,8 @@ typeD strings table =
             )
 
 
-{-| The element of `table` whose position comes next; fails past its end.
+{-| Produces a decoder that reads a position and gives the element of `table`
+there. It fails for a position past the end.
 -}
 at : Array a -> BD.Decoder a
 at table =
@@ -416,21 +443,30 @@ at table =
             )
 
 
+{-| A decoder for a number as `u32` writes it.
+-}
 u32D : BD.Decoder Int
 u32D =
     BD.unsignedInt32 Bytes.LE
 
 
+{-| A decoder for a string as `str` writes it.
+-}
 strD : BD.Decoder String
 strD =
     u32D |> BD.andThen BD.string
 
 
+{-| Produces a decoder for a list as `list` writes it, its elements read by `d`.
+-}
 listD : BD.Decoder a -> BD.Decoder (List a)
 listD d =
     u32D |> BD.andThen (\n -> timesD n d)
 
 
+{-| Produces a decoder for `count` elements in a row, each read by `d`, with no
+length before them.
+-}
 timesD : Int -> BD.Decoder a -> BD.Decoder (List a)
 timesD count d =
     BD.loop ( count, [] )

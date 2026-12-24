@@ -3,46 +3,47 @@ module Compiler.PreMono.AliasForward exposing
     , Target(..), aliasMap
     )
 
-{-| Calls through one-line wrapper definitions hide the function that is really
-called, so this pass, which runs before monomorphization, points each
-reference at the real target instead.
+{-| A call through a definition that only names another function hides the
+function that is really called. This pass, which runs before monomorphization,
+points such references at the real target where it can.
 
 An _alias definition_ is a top-level value with no parameters whose whole body
-is a bare reference to another global or to a kernel, such as
-`add = Elm.Kernel.Basics.add` or `fromChars = P.text`. Without this pass a call
-`add x y` stays a call to the wrapper, and later analysis sees the wrapper
-rather than the kernel or function behind it.
+is a bare reference to another global (`VarGlobal`) or to a kernel
+(`VarKernel`), such as `add = Elm.Kernel.Basics.add` or `fromChars = P.text`.
+A definition in a recursive group is not taken as one, nor is the flags init
+that `Compiler.PreMono.EntryPrep` adds.
+Without this pass a call `add x y` stays a call to the alias, and a later pass
+has to look through it to see the kernel or function behind it.
 
 _Forwarding_ is reference substitution, not inlining. A reference to an alias
 `f` is replaced by a reference to `f`'s target, carrying the caller's own
-reference metadata (its type) unchanged. No node, type variable, lambda id or
-arrow id is created, so the `GlobalMVarState` passes through `run` untouched.
+reference metadata (its type) unchanged. No type variable, lambda id or arrow id
+is created, so the `GlobalMVarState` passes through `run` untouched.
 
 `aliasMap` finds the alias definitions and follows chains (`f = g`, `g = h`)
 to their final target. A target is either another global (`ToGlobal`) or a
-kernel (`ToKernel`).
+kernel (`ToKernel`). An alias whose chain comes back on itself has no target and
+is left out.
 
-`run` then rewrites every expression in the graph, by position:
+`run` then walks the expressions of the graph and treats a reference by its
+position:
 
   - A call or value reference to a `ToGlobal` alias is forwarded.
   - A call of a `ToKernel` alias is forwarded, as a direct kernel call, only
     when three things hold. The target's `abiFixed` flag must be true (see
-    `Target`). The caller's reference type must have the same outer arrow spine as
-    the kernel's own type, because synthesized references can carry
-    placeholder types that are not function types at all. And the call must
-    supply exactly as many arguments as that spine has; an under-applied call
-    keeps the alias. (No call supplies more: the reference's type has that
-    spine, and an `abiFixed` kernel does not return a function.) Each kept call
-    is counted by reason.
+    `Target`). The caller's reference type must have as many arrows along its
+    outer spine, counted as `Target` says, as the kernel's type in the alias
+    definition. And the call must supply exactly that many arguments, so a partial
+    application keeps the alias. Each kept call is counted by the first condition
+    that fails.
   - A value reference to a `ToKernel` alias, one not in call position, is
     always kept, and counted.
   - The alias definitions themselves are not rewritten.
 
-The walk covers every node kind that holds an expression, `Cycle` bodies
-included, so a reference is treated the same way wherever it occurs. A node
-whose body gained a reference to a target gets that target added to its
-`deps` (`TOpt.toKernelGlobal home` for a kernel target); the alias it no
-longer references is left in `deps`.
+The walk covers each node kind that holds an expression: `Define`,
+`TrackedDefine` and `Cycle`. A node whose body gained a reference to a target
+gets that target added to its `deps` (`TOpt.toKernelGlobal home` for a kernel
+target); the alias is left in `deps` even if nothing refers to it any more.
 
 Most of the file is the expression walk and the `Metrics` counters it keeps.
 
@@ -76,12 +77,15 @@ import Kv exposing (Kv)
 {-| The counts one run of the pass reports: what `aliasMap` found, and what the
 walk forwarded and kept.
 
+`aliases` leaves out the aliases counted in `cycles`, whose chain revisits an
+alias; `cycles` is the number of such aliases, not of distinct cycles.
 `chainsMax` is the longest chain followed, in hops from an alias to its final
-target (`f = g` is 1). `cycles` counts aliases whose chain revisits an alias,
-not distinct cycles. `bodiesSeen` counts the node bodies walked, so a zero
+target (`f = g` is 1). `bodiesSeen` counts the node bodies walked, so a zero
 rewrite count can be told apart from a walk that saw nothing. `depsExtended`
 counts walked nodes in which at least one reference was forwarded, not the
-entries added; those targets may already have been in `deps`.
+entries added; those targets may already have been in `deps`. The counts do not
+depend on `aliasForward`: with it off, `run` returns the graph unchanged and the
+counts it would have with it on.
 
 -}
 type alias Metrics =
@@ -92,7 +96,7 @@ type alias Metrics =
     , cycles : Int
     , callsRewritten : Int
     , callsRewrittenKernel : Int -- the subset of `callsRewritten` whose target is a kernel
-    , callsKeptKernelPartial : Int -- under-applied kernel-alias calls, kept
+    , callsKeptKernelPartial : Int -- kernel-alias calls kept for their number of arguments
     , callsKeptKernelPoly : Int -- kernel-alias calls kept because `abiFixed` is false
     , callsKeptKernelMeta : Int -- kernel-alias calls kept because the reference's spine differs from the kernel's
     , argRefsRewritten : Int -- value references (not in call position) forwarded
@@ -135,20 +139,24 @@ emptyMetrics =
 -- ============================================================================
 
 
-{-| The final target of an alias definition, once chains are followed.
+{-| What an alias definition refers to.
 
-`ToGlobal` names another global, one that is not itself an alias definition.
+`ToGlobal` names another global. In the result of `aliasMap`, which follows
+chains, that global is not itself an alias definition.
 
 `ToKernel` carries the kernel's prefix, home and name, then its spine and
 `abiFixed`. The spine is the number of arguments along the outer arrow spine
-of the kernel's type as the alias body records it, aliases followed; a call is
-forwarded only when it supplies exactly that many. `abiFixed` is the condition
-under which such a call may be forwarded at all: the kernel's home is not
-`Debug` (a module in `KernelAbi.alwaysPolymorphicModules`), and either its type
-has no free type variable or it is in `KernelAbi.suffixSelectingKernels`, whose
-call sites select a type-specific variant by name. Otherwise the kernel's
-signature is derived from each use's type, as `KernelAbi` describes, and
-forwarding the caller's concrete type to it would be unsafe.
+of the kernel's type as the alias body records it, with a type alias read as its
+body and a `Holey` one's arguments not put in; a call is forwarded only when it
+supplies exactly that many. `abiFixed` is the condition under which such a call
+may be forwarded at all: the kernel's home is not `Debug`
+(`Compiler.IR.Kernel.Abi.alwaysPolymorphicModules`), and either
+`Compiler.IR.Kernel.Abi.hasAnyFreeVar` finds no type variable in its type or it
+is in `Compiler.IR.Kernel.Abi.suffixSelectingKernels`, whose references may keep
+the concrete types of a use. For any other kernel, monomorphization makes the
+type variables it finds in the type of the kernel reference boxed ones
+(`Compiler.Monomorphize.KernelAbi.deriveKernelAbiMode`), and a forwarded
+reference would carry the caller's type, which may not show them.
 
 -}
 type Target
@@ -156,9 +164,9 @@ type Target
     | ToKernel Name Name Name Int Bool
 
 
-{-| Returns the alias definitions of a graph, keyed by global and each resolved
-to its final target, together with the longest chain followed
-and the number of aliases dropped because their chain revisits an alias.
+{-| Returns the alias definitions of a graph, each resolved to its final target,
+together with the length of the longest chain that reaches a target and the
+number of aliases dropped because their chain revisits an alias.
 
 An alias definition is a `Define` or `TrackedDefine` whose body is exactly a
 bare `VarGlobal` or `VarKernel`, other than the synthesized flags init
@@ -236,10 +244,11 @@ bareReference body =
             Nothing
 
 
-{-| Returns whether a saturated call of kernel `home.name`, whose reference in
-the alias body has type `tipe`, may be forwarded: false for a module in
-`KernelAbi.alwaysPolymorphicModules`, and otherwise true when `tipe` has no
-free type variable or the kernel is in `KernelAbi.suffixSelectingKernels`.
+{-| Returns the `abiFixed` flag of `Target` for kernel `home.name`, whose
+reference in the alias body has type `tipe`: false for a module in
+`KernelAbi.alwaysPolymorphicModules`, and otherwise true when
+`KernelAbi.hasAnyFreeVar` finds no type variable in `tipe` or the kernel is in
+`KernelAbi.suffixSelectingKernels`.
 -}
 abiFixedBy : Name -> Name -> Can.Type TypeIds.MVarId -> Bool
 abiFixedBy home name tipe =
@@ -277,9 +286,9 @@ chase raw visited depth t =
                         Just ( t, depth )
 
 
-{-| Returns the number of arrows along a type's outer spine, following type
-aliases; arrows inside an argument type are not counted, so
-`(a -> b) -> List a -> List b` gives 2.
+{-| Returns the number of arrows along a type's outer spine, reading an alias as
+its body, in which a `Holey` alias's arguments are not put in. Arrows inside an
+argument type are not counted, so `(a -> b) -> List a -> List b` gives 2.
 -}
 arrowSpine : Can.Type TypeIds.MVarId -> Int
 arrowSpine t =
@@ -319,8 +328,9 @@ type alias Ctx =
     }
 
 
-{-| Returns the graph with references to alias definitions forwarded to their
-targets, the id state unchanged, and the metrics of the run.
+{-| Returns the graph with references to alias definitions forwarded where the
+module docstring says they are, the id state unchanged, and the metrics of the
+run.
 
 When `aliasForward` is off in the config, the walk still runs and its metrics
 are returned, but the graph comes back unchanged.
@@ -455,8 +465,8 @@ rewriteNode ctx g node =
 
 
 {-| Returns `deps` with every target in the context's `depsAdd` inserted, and
-the context with `depsAdd` emptied and, if `depsAdd` was
-non-empty, `depsExtended` raised by one.
+the context with `depsAdd` emptied and, if it was not empty, `depsExtended`
+raised by one.
 -}
 extendDeps : Ctx -> EverySet String TOpt.Global -> ( EverySet String TOpt.Global, Ctx )
 extendDeps ctx deps =
@@ -525,8 +535,6 @@ rewriteExpr ctx expr =
                                 )
 
                             else
-                                -- Under-applied: the reference's type has `spine` arrows, so a call cannot
-                                -- pass more arguments, and an `abiFixed` kernel returns no function.
                                 ( TOpt.Call region func args1 meta
                                 , bump (\m -> { m | callsKeptKernelPartial = m.callsKeptKernelPartial + 1 }) c1
                                 )

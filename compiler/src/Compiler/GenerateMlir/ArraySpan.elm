@@ -1,21 +1,22 @@
 module Compiler.GenerateMlir.ArraySpan exposing (get, length, singleton, set, push, slice, appendN)
 
-{-| The JsArray element intrinsics as sequences of `eco.span` ops over the
-array family (design_docs/span-fusion.md §3.3a; plans/eco-span-03-jsarray.md,
-follow-up 2, Step C). Each function emits the ops for one intrinsic, binding
-its result to the given variable, and returns them in order with the context
-after them.
+{-| Reading or copying a `JsArray` through its kernel costs a call, although compiled
+code that knows the element type can do much of the work itself. This module emits seven
+of the `JsArray` kernel functions with ops of the `eco.span` family instead.
 
-An array that a function reads is published, so its `eco.span.cursor`,
-`eco.span.length` and `eco.span.load` carry `published` and have no memory
-effect, as `eco.array.get` and `eco.array.length` were `Pure`. An array that a
-function builds comes from `eco.span.alloc`, which makes it a builder of the
-cursor's element kind, and is published by `eco.span.finish`, which sets its
-length to the cursor's end. No op between the two runs a GC.
+Each exposed function emits the ops for one kernel function, binds the result to
+`resultVar`, and returns the ops in order with the context after them.
 
-The element type decides the cursor, `!eco.span.cursor<array, int>` for an
-Int, and so the new array's kind (HEAP_046): the callers emit these only for
-a known element type (`Compiler.IR.Kernel.Intrinsics.knownElementAbi`).
+A _cursor_ is a position in an array with the end it may go up to, and its type
+names how the elements are held: `int`, `float`, `char` or `boxed`. So these
+functions, `length` apart, need the ABI type of the element, `elementType`.
+`Compiler.IR.Kernel.Intrinsics` decides when it is known.
+
+An array that is only read is _published_: it is finished and does not change, so
+ops marked `published` have no memory effect. A new array starts as a _builder_,
+made by `eco.span.alloc`, and is published by `eco.span.finish`, which sets its
+length to the cursor's end, the size it was allocated with. `slice` makes its array
+with one `eco.span.extract` instead.
 
 @docs get, length, singleton, set, push, slice, appendN
 
@@ -31,7 +32,8 @@ import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirType(..))
 -- ====== THE INTRINSICS ======
 
 
-{-| `unsafeGet`: element `index` (i64) of `array`, of type `elementType`.
+{-| Emits `unsafeGet`: the element of `array` at `index`, an `i64`. Nothing checks
+that the index is inside the array.
 -}
 get : Ctx.Context -> String -> String -> String -> MlirType -> ( Ctx.Context, List MlirOp )
 get ctx resultVar array index elementType =
@@ -50,7 +52,7 @@ get ctx resultVar array index elementType =
         |> done
 
 
-{-| `length`: the length of `array` as an i64.
+{-| Emits `length`: the length of `array`, as an `i64`.
 -}
 length : Ctx.Context -> String -> String -> ( Ctx.Context, List MlirOp )
 length ctx resultVar array =
@@ -62,7 +64,7 @@ length ctx resultVar array =
         |> done
 
 
-{-| `singleton`: a new array holding `value`, of type `elementType`.
+{-| Emits `singleton`: a new array that holds only `value`.
 -}
 singleton : Ctx.Context -> String -> String -> MlirType -> ( Ctx.Context, List MlirOp )
 singleton ctx resultVar value elementType =
@@ -84,11 +86,13 @@ singleton ctx resultVar value elementType =
         |> done
 
 
-{-| `unsafeSet`: a copy of `array` with element `index` (i64) replaced by
-`value`. The copy is one `eco.span.copy` of every element, then an
-`eco.span.store` at the index. For a boxed array the store sets the builder's
-length to `index + 1` (SPAN_005); `eco.span.finish` sets it back to the whole
-length, and nothing between them can collect.
+{-| Emits `unsafeSet`: a copy of `array` with `value` at `index`, an `i64`. Nothing
+checks that the index is inside the array.
+
+The elements are all copied, and then the one at `index` is overwritten. In a
+boxed array that store also sets the builder's length to `index + 1`, and
+`eco.span.finish` sets it back to the whole length.
+
 -}
 set : Ctx.Context -> String -> String -> String -> String -> MlirType -> ( Ctx.Context, List MlirOp )
 set ctx resultVar array index value elementType =
@@ -120,7 +124,7 @@ set ctx resultVar array index value elementType =
         |> done
 
 
-{-| `push`: a copy of `array` with `value` added at the end.
+{-| Emits `push`: a copy of `array` with `value` added at the end.
 -}
 push : Ctx.Context -> String -> String -> String -> MlirType -> ( Ctx.Context, List MlirOp )
 push ctx resultVar value array elementType =
@@ -157,12 +161,9 @@ push ctx resultVar value array elementType =
         |> done
 
 
-{-| `slice`: the elements of `array` from `start` up to `end` (i64), each
-normalised as the kernel does (`elm_array_slice`, JavaScript's semantics): a
-negative one counts from the end, `end` is at most the length, and an empty
-range gives an empty array. With `s = max(start', 0)` and `e = min(end',
-length)`, the slice is the `max(e - s, 0)` elements at `min(s, length)`, one
-`eco.span.extract` after an `eco.span.advance`.
+{-| Emits `slice`: the elements of `array` from `start` up to, and not including,
+`end`, both `i64`. A negative index counts from the end of the array. Both are
+kept within the array, and a range that ends before it starts is empty.
 -}
 slice : Ctx.Context -> String -> String -> String -> String -> MlirType -> ( Ctx.Context, List MlirOp )
 slice ctx resultVar start end array elementType =
@@ -214,10 +215,9 @@ slice ctx resultVar start end array elementType =
         |> done
 
 
-{-| `appendN`: `dest` followed by as many of the first elements of `source` as
-bring the length up to `n`, and none when `dest` is already that long. As the
-kernel (`elm_array_append_n`) does, `n` is taken as an unsigned 32-bit count.
-One `eco.span.copy` of `dest` and one of the elements of `source`.
+{-| Emits `appendN`: the elements of `dest` followed by the first elements of
+`source`, as many as fit in a total length of `n`. None are added when `dest` is
+already that long. Only the low 32 bits of `n` count, as an unsigned number.
 -}
 appendN : Ctx.Context -> String -> String -> String -> String -> MlirType -> ( Ctx.Context, List MlirOp )
 appendN ctx resultVar n dest source elementType =
@@ -279,7 +279,8 @@ appendN ctx resultVar n dest source elementType =
 -- ====== SPAN OPS ======
 
 
-{-| The type of a cursor over an array of elements of ABI type `elementType`.
+{-| Returns the type of a cursor over an array whose elements have the ABI type
+`elementType`.
 -}
 cursorType : MlirType -> MlirType
 cursorType elementType =
@@ -300,25 +301,29 @@ cursorType elementType =
     NamedStruct ("eco.span.cursor<array, " ++ elem ++ ">")
 
 
-{-| The `family` attribute of `eco.span.length`: the `i32` 2, `array`.
+{-| The `family` attribute that tells `eco.span.length` it is given an array.
 -}
 arrayFamily : MlirAttr
 arrayFamily =
     IntAttr (Just I32) 2
 
 
+{-| Emits a cursor at the start of `array`, which must be published.
+-}
 cursorOver : String -> MlirType -> Emit -> ( String, Emit )
 cursorOver array cursorTy =
     op1 "eco.span.cursor" [ ( array, Types.ecoValue ) ] cursorTy [ ( "published", UnitAttr ) ]
 
 
+{-| Emits the length of `array`, which must be published, as an `i64`.
+-}
 lengthOf : String -> Emit -> ( String, Emit )
 lengthOf array =
     op1 "eco.span.length" [ ( array, Types.ecoValue ) ] I64 [ ( "family", arrayFamily ), ( "published", UnitAttr ) ]
 
 
-{-| An `eco.span.alloc` of `size` (i32) elements binding the new array to
-`buffer`; returns its cursor.
+{-| Emits the allocation of a builder with room for `size` elements, an `i32`. The
+array is bound to `buffer`, and the result is a cursor at its start.
 -}
 alloc : String -> String -> MlirType -> Emit -> ( String, Emit )
 alloc buffer size cursorTy e0 =
@@ -329,18 +334,23 @@ alloc buffer size cursorTy e0 =
     ( c, op "eco.span.alloc" [ ( size, I32 ) ] [ ( buffer, Types.ecoValue ), ( c, cursorTy ) ] [] e1 )
 
 
+{-| Emits the write of `value` at `cursor` in the builder `buffer`, and returns the
+cursor after it.
+-}
 write : String -> String -> String -> MlirType -> MlirType -> Emit -> ( String, Emit )
 write buffer cursor value elementType cursorTy =
     op1 "eco.span.write" [ ( buffer, Types.ecoValue ), ( cursor, cursorTy ), ( value, elementType ) ] cursorTy []
 
 
+{-| Emits the cursor `count` elements, an `i64`, after `cursor`.
+-}
 advance : String -> String -> MlirType -> Emit -> ( String, Emit )
 advance cursor count cursorTy =
     op1 "eco.span.advance" [ ( cursor, cursorTy ), ( count, I64 ) ] cursorTy []
 
 
-{-| An `eco.span.copy` of `count` (i64) elements from `src` at `srcCursor` to
-`dst` at `dstCursor`; returns the destination cursor after them.
+{-| Emits the copy of `count` elements, an `i64`, from `src` at `srcCursor` to the
+builder `dst` at `dstCursor`, and returns the cursor in `dst` after them.
 -}
 copy : String -> String -> String -> String -> String -> MlirType -> Emit -> ( String, Emit )
 copy dst dstCursor src srcCursor count cursorTy e0 =
@@ -360,6 +370,9 @@ copy dst dstCursor src srcCursor count cursorTy e0 =
     )
 
 
+{-| Emits the end of building `buffer`, which publishes it with its length set to the
+end of `cursor`, the size it was allocated with.
+-}
 spanFinish : String -> String -> MlirType -> Emit -> Emit
 spanFinish buffer cursor cursorTy =
     op "eco.span.finish" [ ( buffer, Types.ecoValue ), ( cursor, cursorTy ) ] [] []

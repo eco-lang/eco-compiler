@@ -4,9 +4,11 @@ module Compiler.GenerateMlir.BackendModule exposing (generateMlirModule, generat
 the printed text of a module rather than a file.
 
 The compiler only streams its module (`Compiler.GenerateMlir.Backend`); these
-helpers assemble the same ops from the same pieces (`Backend.buildContext`,
-`Backend.generateNodeOps` and `Backend.generateTrailer`), except that the
-lifted lambdas come first, before the nodes.
+helpers build a module from `Backend.buildContext`, `Backend.generateNodeOps` and
+`Backend.generateTrailer` instead. The order of the ops differs from the streamed
+one: the compiler writes a program in output units
+(`Compiler.GenerateMlir.Units`), and here all the lifted lambdas come first and
+then the nodes.
 
 -}
 
@@ -21,7 +23,7 @@ import Mlir.Pretty as Pretty
 
 {-| Generates the whole program as one `MlirModule`: the lambdas, then every
 node in SpecId order, then the main entry, the kernel declarations and the
-type table (or, with `names.typeDescs` on, the type descriptors).
+type table, or the type descriptors when `Config.typeDescsOn` holds.
 -}
 generateMlirModule : Config.EcoConfig -> Mono.MonoGraph -> MlirModule
 generateMlirModule ecoConfig monoGraph =

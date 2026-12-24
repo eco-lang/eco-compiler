@@ -1,10 +1,20 @@
 module StringScratchInlineTest exposing (main)
 
-{-| `String.map` and `String.filter` build their result on the String unit scratch, pushed to inline
-(plans/native-perf-gaps-from-jvm-study.md P4.2): one unit per push on the fast path, a surrogate pair or a full
-buffer through the call. Covered: ASCII, non-ASCII and astral input; a callback that widens an ASCII String
-mid-way (to a non-ASCII code point and to an astral one); a callback that runs a nested `String.map`, which pushes
-to the same scratch; and a result longer than the first buffer.
+{-| `String.map` and `String.filter` build the right String from ASCII Chars, from other Chars of
+one unit, and from Chars of two.
+
+
+## eco
+
+Native code collects the units of the result in a per-thread buffer, the String unit scratch, and
+makes the String from it at the end. A push is inline when the Char is one unit and the buffer has
+room. A surrogate pair or a full buffer goes through a call. The buffer's address is read again at
+each push, since a callback may push to the same buffer and make it grow.
+
+The lines cover ASCII, other one-unit Chars and Chars that need a surrogate pair; a callback that
+turns one Char of an ASCII String into a non-ASCII one, of one unit and of two; a callback that runs
+a `String.map` of its own; and a result of 12,000 units, longer than the 4,096 the buffer starts
+with.
 
 -}
 
@@ -17,6 +27,8 @@ to the same scratch; and a result longer than the first buffer.
 -- CHECK: long: (12000,"ZZZ","ZZZ")
 
 
+{-| Returns `c`, but a non-ASCII Char of one unit for `'d'`.
+-}
 widenAt : Char -> Char
 widenAt c =
     if c == 'd' then
@@ -26,6 +38,8 @@ widenAt c =
         c
 
 
+{-| Returns `c`, but a Char of two units for `'c'`.
+-}
 astralAt : Char -> Char
 astralAt c =
     if c == 'c' then
@@ -35,6 +49,8 @@ astralAt c =
         c
 
 
+{-| Returns `c` in upper case if it is an `x`, which it finds out with a nested `String.map`.
+-}
 nestedMap : Char -> Char
 nestedMap c =
     if String.map Char.toUpper (String.fromChar c) == "X" then

@@ -1,14 +1,15 @@
 module SubstInnerLetUnboxedTest exposing (main)
 
-{-| An inner `let` of an unannotated local function that is used at a type with
-an unboxed field.
+{-| An inner `let` of a local function without a type annotation, where the function is used at a
+type with an unboxed field, compiled with the `subst` monomorphization engine.
 
-`swap`'s element type is one variable in its own type and, because every local
-definition is given ids of its own, another in the type of `keyed`. The `subst`
-monomorphization engine bound only the first, so `keyed` read the unboxed `Int`
-of each pair as a pointer, and comparing two of them aborted.
+The element type of `order` is one type variable in the type of `order` itself and another in the
+type of the inner `keyed`. An engine that binds only the first reads the raw Int in each pair of
+`keyed` as a pointer, and the program aborts when `List.sortBy` compares two of them.
 
-The JIT harness compiles it with that engine; the other runners use the solver engine, which was right.
+The CHECK lines give the sorted list and the sum of its Ints. The JIT harness compiles the program
+with the `subst` engine, as the CONFIG line asks; the other runners ignore that line and use the
+default engine.
 
 -}
 
@@ -19,11 +20,15 @@ The JIT harness compiles it with that engine; the other runners use the solver e
 import Html exposing (text)
 
 
+{-| Three pairs whose Ints are out of order: `(3,"a")`, `(1,"c")` and `(2,"b")`.
+-}
 rows : List ( Int, String )
 rows =
     List.map (\i -> ( i, String.fromChar (Char.fromCode (100 - i)) )) [ 3, 1, 2 ]
 
 
+{-| `rows` in order of their Ints, sorted by the unannotated local function under test.
+-}
 sorted : List ( Int, String )
 sorted =
     let

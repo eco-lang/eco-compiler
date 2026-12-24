@@ -21,8 +21,8 @@ Under the _root-member fold_ the lambda at the root of a top-level definition
 takes the global's standalone id instead of one of its own, so both ways give
 the same id. `Compiler.Monomorphize.Solver.Engine` (`lambdaInstanceMemberId`) owns the
 fold. Two of its limits matter here. A definition that is an alias of a kernel
-is not folded (`Compiler.Monomorphize.Solver.Translate`), because references to such an
-alias carry the kernel's own member id (`Compiler.Monomorphize.Solver.LssInfer`). And
+has no root lambda, so it is not folded (`Compiler.Monomorphize.Solver.Translate`), and
+references to it carry the kernel's own member id (`Compiler.Monomorphize.Solver.LssInfer`). And
 the folded id is written on the definition's head only, with
 partial-application members at the deeper arrows (`Compiler.Monomorphize.Solver.LssInfer`),
 because the folded id names the whole function, not what is left of it after
@@ -324,9 +324,9 @@ runWith srcModule =
         defaults =
             Config.defaultLss
     in
-    -- NoPreMono (plans/staging-honesty-and-production-test-pipeline.md P1.4): this pins an LSS
-    -- analysis rule on a hand-written shape that pre-mono alias forwarding / eta-expansion
-    -- rewrite before the solver sees it.
+    -- The pre-monomorphization passes are skipped, because alias forwarding and
+    -- eta-expansion can rewrite the hand-written shape that the rule under test
+    -- is checked on before the solver sees it.
     Pipeline.runSolverMonoWithLimitsNoPreMono Config.defaultLimits
         { defaults | enabled = True }
         srcModule

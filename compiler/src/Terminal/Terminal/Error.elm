@@ -6,12 +6,11 @@ or reports a bad command line, and the exit that follows each.
 A run of the framework ends in one of four ways that this module handles: the
 user asked for help with one command, asked for the overview of all commands,
 named a command that does not exist, or gave a command arguments or flags that
-do not fit it. Each `exitWith...` function builds the message for one of these
-from the descriptions in `Terminal.Terminal.Internal`, writes it, and exits the
-process, so none of them returns. The last case has two functions:
-`exitWithError`, and `exitWithErrorNote`, which adds a command's own notes
-after the message (`eco run` points at `--` with it). Help and the overview exit with code 0; the
-two errors exit with code 1.
+do not fit it. Each `exitWith...` function builds the message for one of these,
+writes it, and exits the process, so none of them returns. The last case has two functions:
+`exitWithError`, and `exitWithErrorNote`, which adds a command's own notes after
+the message. Help and the overview exit with code 0; the two errors exit with
+code 1.
 
 Every message goes to stderr, the successful help and overview included. A
 message is a list of documents, printed one after another with a blank line
@@ -83,8 +82,7 @@ exitFailure =
 
 The documents are printed one after another, each followed by a blank line, at
 a width of 80 columns, and with their colour stripped when
-`System.IO.isTerminal` reports that stderr is not a terminal. One more newline
-ends the output.
+`System.IO.isTerminal` reports that stderr is not a terminal.
 
 -}
 exitWith : Exit.ExitCode -> List P.Doc -> Task Never a
@@ -410,8 +408,9 @@ is shown: a bad argument in preference to a missing one, and a missing one in
 preference to extra ones. An empty `BadArgs` is reported as arguments given to
 a command that takes none.
 
-A flag that is not recognised is shown with the flags whose edit distance from
-its name is under 3, or every flag when none is that close, nearest first.
+A flag that is not recognised is shown with the command's flags whose distance
+from its name, as `Levenshtein.distance` measures it, is under 3, or with all of
+them when none is that close, nearest first.
 
 -}
 exitWithError : Error -> Task Never a
@@ -419,8 +418,8 @@ exitWithError err =
     exitWithErrorNote err []
 
 
-{-| Reports `err` as `exitWithError` does, then each of `notes` as a reflowed
-paragraph, and exits with code 1. `eco run` uses it to point at `--`.
+{-| Prints the message for `err` as `exitWithError` does, then each of `notes` as
+a reflowed paragraph, and exits with code 1.
 -}
 exitWithErrorNote : Error -> List String -> Task Never a
 exitWithErrorNote err notes =
@@ -450,7 +449,7 @@ bad argument, then a missing one, then extra ones.
 -}
 toArgErrorRank :
     ArgError
-    -> Int -- lower is better
+    -> Int
 toArgErrorRank err =
     case err of
         ArgBad _ _ ->
@@ -709,9 +708,9 @@ flagErrorToDocs flagError =
 {-| Returns the flags of `flags` to suggest for the flag name `unknown`, as text,
 nearest first.
 
-`unsortedFlags` gathers each flag's edit distance from `unknown` and its usage.
-The suggestions are those at a distance under 3, or all of them when none is
-that close. The distance is case-sensitive.
+`unsortedFlags` gathers each flag's distance from `unknown`, as
+`getNearbyFlagsHelp` gives it, and its usage. The suggestions are those at a
+distance under 3, or all of them when none is that close.
 
 -}
 getNearbyFlags : String -> Flags -> List ( Int, String ) -> List P.Doc
@@ -733,7 +732,9 @@ getNearbyFlags unknown flags unsortedFlags =
             getNearbyFlags unknown more (getNearbyFlagsHelp unknown flag :: unsortedFlags)
 
 
-{-| Returns the edit distance from `unknown` to the flag's name, paired with the flag's usage.
+{-| Returns the distance from `unknown` to the flag's name, as
+`Levenshtein.distance` measures it with case taken into account, paired with the
+flag's usage.
 -}
 getNearbyFlagsHelp : String -> Flag -> ( Int, String )
 getNearbyFlagsHelp unknown flag =

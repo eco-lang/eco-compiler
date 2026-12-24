@@ -1,9 +1,12 @@
 module EcoExplorationsSmokeTest exposing (main)
 
-{-| The eco-elm-explorations project is wired: eco/system and eco/experimental
-are local packages beside the five elm-explorations packages, a
-`System.simpleProgram` writes to stdout, and `Html.Dom.htmlToString` serialises
-an Html node.
+{-| A small program that tells a broken set-up of this project from a fault in what its other
+programs test.
+
+It is a `System.simpleProgram` that writes to standard output and serialises one element with
+`Html.Dom.htmlToString`, so it needs the local package eco/system. The project also depends on
+eco/experimental and on five elm-explorations packages, which this program does not import.
+
 -}
 
 -- CHECK: eco-elm-explorations: ok

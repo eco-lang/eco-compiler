@@ -9,23 +9,22 @@ module Builder.Deps.Registry exposing
 {-| Choosing package versions needs to know which versions of every package
 exist, and this module keeps that list, the _registry_, on disk and up to date.
 
-The registry is a map from each package name to its known versions, newest
-first, together with a count of the (package, version) entries it holds. It is
-cached as `registry.dat` in the package cache (`Builder.Stuff.registry`), and
-refreshed from the package server that `Builder.Deps.Website` names.
+The registry is a map from each package name to its known versions, together
+with a count of the (package, version) entries it holds. It is cached as
+`registry.dat` in the package cache (`Builder.Stuff.registry`), and refreshed
+from the package server that `Builder.Deps.Website` names.
 
 The count is what makes refreshing cheap. The server's `/all-packages/since/<n>`
-endpoint lists the entries published after the first `n`, so a cached registry
-asks only for what it lacks and adds it. With no cache, `/all-packages` gives
-the whole list instead.
+endpoint is taken to list the entries published after the first `n`, so a cached
+registry asks only for what it lacks and adds it. With no usable cache,
+`/all-packages` gives the whole list instead.
 
-A refresh is lazy. Under the `Normal` policy, a `registry.dat` modified less than
-thirty minutes ago is used without asking the server, and a refresh that finds
-nothing new touches the file, so the thirty minutes start again. `ForceRefresh`
-always asks. `NormalQuiet` is `Normal` for `eco run`, whose standard output
-belongs to the program it runs.
+A refresh is lazy. Unless the policy is `ForceRefresh`, a `registry.dat`
+modified less than thirty minutes ago is used without asking the server. A
+refresh that finds nothing new touches the file, so the thirty minutes start
+again.
 
-Every request prints a line saying how long it took to stdout, except under
+A request prints a line to stdout saying how long it took, except under
 `NormalQuiet`.
 
 
@@ -92,8 +91,8 @@ type Registry
     = Registry Int (Dict Pkg.Name KnownVersions)
 
 
-{-| The versions of one package that the registry knows: the newest, then the
-older ones.
+{-| The versions of one package that the registry knows, never none: the first,
+which is meant to be the newest, then the rest.
 
 `fetch` sorts each package's versions newest first. `update` puts each new
 version in front of those already known, so the order holds only if the server
@@ -113,8 +112,9 @@ minutes before now is used as it is, without asking the server.
 
 Under `ForceRefresh`, the server is always asked.
 
-`NormalQuiet` is `Normal` without the timing line `post` prints: `eco run`
-uses it, so that standard output stays the program's.
+`NormalQuiet` is `Normal` without the line that a request otherwise prints to
+stdout to say how long it took. It is for commands whose standard output belongs
+to something else, such as the program that `eco run` starts.
 
 -}
 type RegistryPolicy
@@ -124,7 +124,7 @@ type RegistryPolicy
 
 
 {-| How long, in milliseconds, a cached registry is used without asking the
-server under the `Normal` policy: thirty minutes.
+server, unless the policy is `ForceRefresh`.
 -}
 registryTtlMs : Int
 registryTtlMs =
@@ -152,8 +152,8 @@ read cache =
 
 A failed request gives `RP_Http`, and a response that does not decode gives
 `RP_Data`; neither writes the file. A response listing a package with no
-versions does not decode. `policy` decides only whether `post` prints its
-timing line.
+versions does not decode. `policy` decides only whether the line saying how long
+the request took is printed: under `NormalQuiet` it is not.
 
 -}
 fetch : Http.Manager -> Stuff.PackageCache -> RegistryPolicy -> Task Never (Result Exit.RegistryProblem Registry)
@@ -219,14 +219,14 @@ allPkgsDecoder =
 {-| Brings a cached registry up to date by asking the server for the entries
 after the registry's count, and returns the result.
 
-Under `Normal` and `NormalQuiet`, a `registry.dat` modified less than thirty minutes ago returns
-the registry unchanged without asking. Otherwise the new entries are added and
-the file rewritten; when there are none, the file is only touched, which resets
-the thirty minutes.
+Under `Normal` and `NormalQuiet`, when `registry.dat` was modified less than
+thirty minutes ago, the registry is returned unchanged without asking. Otherwise
+the new entries are added and the file rewritten; when there are none, the file
+is only touched, which starts the thirty minutes again.
 
 A failed request or a response that does not decode gives a `RegistryProblem`
-and leaves the file alone. A failure to read the file's modification time or to
-touch it crashes the program instead.
+and leaves the file alone. A failure to read the file's modification time, to
+touch it or to rewrite it crashes the program instead.
 
 -}
 update : Http.Manager -> Stuff.PackageCache -> RegistryPolicy -> Registry -> Task Never (Result Exit.RegistryProblem Registry)
@@ -390,9 +390,9 @@ getVersions_ name (Registry _ versions) =
 response with `decoder`, and runs `callback` on the result.
 
 A failed request gives `RP_Http`, and a response `decoder` rejects gives
-`RP_Data` with the URL and the body. Whatever the outcome, a line with the URL
-and the time taken, which includes `callback`, is then printed to stdout,
-unless `policy` is `NormalQuiet`.
+`RP_Data` with the URL and the body. After a success or either failure, a line
+with the URL and the time taken, which includes `callback`, is printed to
+stdout, unless `policy` is `NormalQuiet`.
 
 -}
 post : RegistryPolicy -> Http.Manager -> String -> D.Decoder x a -> (a -> Task Never b) -> Task Never (Result Exit.RegistryProblem b)
@@ -472,8 +472,8 @@ knownVersionsDecoder =
         (BD.list V.versionDecoder)
 
 
-{-| Produces the binary encoding of one package's known versions: the newest,
-then the list of older ones.
+{-| Produces the binary encoding of one package's known versions: the first,
+then the list of the rest.
 -}
 knownVersionsEncoder : KnownVersions -> Bytes.Encode.Encoder
 knownVersionsEncoder (KnownVersions version versions) =

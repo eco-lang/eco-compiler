@@ -1,11 +1,11 @@
 module Terminal.SplitAtSeparatorTest exposing (suite)
 
-{-| Checks how a command line is split at its first `--`
-(plans/eco-run-jit-09-cli.md): `Terminal.Terminal.splitAtSeparator`, which
-`eco run` uses to keep the program's arguments apart from its own, and
-`Terminal.Terminal.wantsHelp`, which decides whether a command's help is shown.
-Without these tests a program argument such as `--optimize` or `--help` after
-`--` could again be taken for eco's own, with nothing else failing.
+{-| Checks how a command line is split at its first `--`:
+`Terminal.Terminal.splitAtSeparator`, which `eco run` uses to keep the program's
+arguments apart from its own, and `Terminal.Terminal.wantsHelp`, which decides
+whether a command's help is shown. Without these tests a `--help` or another flag
+meant for the program, after `--`, could be taken for eco's own, or an argument
+of the program could be lost or changed in the split.
 
 There is no fixture: each test splits a literal list of arguments.
 
@@ -13,7 +13,7 @@ What the tests establish:
 
   - Without a `--` everything is before it and nothing after.
   - The first `--` splits, and is in neither part.
-  - A later `--`, flags and empty strings after the first `--` are kept as
+  - A later `--`, a flag and an empty string after the first `--` are kept as
     they are.
   - A bare `--` gives two empty parts.
   - `--help` asks for help only before the first `--`.

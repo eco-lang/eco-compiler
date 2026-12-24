@@ -1,33 +1,41 @@
 module Compiler.IR.MonoJoinNumbersTest exposing (suite)
 
-{-| Pins `Mono.joinNumbersChanged` and the two ways the registry files a demand
-(LSS\_010, MONO\_040; plans/incremental-front-end-05-skip-global-phase.md, "Order
-dependence of the global phase").
+{-| Tests `Mono.joinNumbersChanged` and the two functions that file a demand for
+a specialization in `Compiler.IR.Mono.Registry`. If the type stored for a
+specialization showed which of its demands came first, the compiler's output
+could depend on the order in which it happened to meet them.
 
-The spec key treats an open number (`MVar _ CNumber`) as `Int`, so demands
-with an open number and with `Int` at one position share one spec. The join
-keeps `Int`, whichever arrives first, and reports a change only when an open
-number became `Int`.
-
-The solver joins demands only past a spec budget (`lss.maxSpecsPerGlobal`,
-`Registry.getOrCreateSpecIdKeyed`), and it closes a demand's open numbers before
-it files it, so there the number join has work only where completing a spec
-reopened a number. Without a budget, the default, it files a demand with
-`Registry.getOrCreateSpecIdExact`, which never touches the stored type.
+A specialization's key treats an open number (`MVar _ CNumber`) as `Int`, so a
+demand with an open number and a demand with `Int` at the same position share
+one specialization. `joinNumbersChanged` combines their types: it keeps `Int`,
+whichever of the two has it, and reports a change only when an open number
+became `Int`. `getOrCreateSpecIdKeyed` joins each later demand into the stored
+type. `getOrCreateSpecIdExact` stores the key's canonical type when it creates a
+specialization, and leaves the stored type alone after that. The solver engine
+uses `getOrCreateSpecIdKeyed` only past the budget `lss.maxSpecsPerGlobal`, which
+is off by default. The engine closes a demand's open numbers to `Int` before it
+files the demand, so in the engine the number join is meant for a stored type in
+which completing the specialization reopened a number.
 
 What the tests establish:
 
   - An open number joined with `Int` is `Int`, changed; `Int` joined with an
-    open number is `Int`, unchanged. So the join of the two, in either order,
-    is `Int`.
-  - Inside a function type, a list and a custom type the same holds position by
-    position, and the annotations of the first argument are kept.
-  - Two open numbers, or an open number and `Float`, are left as they are.
-  - `getOrCreateSpecIdKeyed` stores the same type for the two demands in either
-    order, and `getOrCreateSpecIdExact` leaves the stored type of a hit as it is,
-    even after it was rewritten.
-  - `getOrCreateSpecIdExact` records the same type for two demands that have one
-    key and differ in a boxed variable's id, a ⊤'s code, or a set's kind.
+    open number is `Int`, unchanged.
+  - The same holds for a number inside a list and a custom type in a function
+    type, and the annotation of the first argument is kept.
+  - Two open numbers give no change, and an open number joined with `Float`
+    stays as it is.
+  - `getOrCreateSpecIdKeyed` stores `Int` for a demand with an open number and
+    one with `Int`, in either order.
+  - A second demand through `getOrCreateSpecIdExact` gets the same `SpecId` and
+    `HitIdentical`, and leaves the stored type as it is after
+    `updateRegistryType` has replaced that type.
+  - `getOrCreateSpecIdExact` stores the same type for two demands that differ in
+    a boxed variable's id and the provenance code of an `LTop`, and for two that
+    differ in `Int` against an open number and `LSet` against `LPartial`.
+
+Among what is not tested: tuples and records, two function types of different
+shapes, and joining lambda sets in `getOrCreateSpecIdKeyed`.
 
 -}
 
@@ -40,26 +48,36 @@ import Expect
 import Test exposing (Test)
 
 
+{-| An open number: a type variable with the `CNumber` constraint.
+-}
 n : Mono.MonoType
 n =
     Mono.MVar TypeIds.firstMVarId Mono.CNumber
 
 
+{-| Returns the type `Task String a`.
+-}
 task : Mono.MonoType -> Mono.MonoType
 task a =
     Mono.mCustom (ModuleName.Canonical ( "elm", "core" ) "Platform") "Task" [ Mono.MString, a ]
 
 
+{-| Returns the function type `List a -> Task String a`, with `anno` on its arrow.
+-}
 fn : Mono.LambdaSetAnno -> Mono.MonoType -> Mono.MonoType
 fn anno a =
     Mono.mFunction anno [ Mono.mList a ] (task a)
 
 
+{-| The definition the registry tests file their demands under.
+-}
 global : Mono.Global
 global =
     Mono.Global (ModuleName.Canonical ( "author", "project" ) "Main") "f"
 
 
+{-| The join tests, then the registry tests.
+-}
 suite : Test
 suite =
     Test.describe "joinNumbersChanged — open number meets Int"

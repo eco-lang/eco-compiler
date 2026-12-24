@@ -1,15 +1,15 @@
 module TestLogic.GlobalOpt.LambdaIdUniquenessCheckerTest exposing (suite)
 
-{-| Pins the `MONO_019` checker,
-`TestLogic.GlobalOpt.LambdaIdUniqueness.lambdaIdIssues`, on two hand-built
-graphs, so that `TestLogic.GlobalOpt.LambdaIdUniquenessTest`, which runs it
-over the catalogue, is known to report a repeated `lambdaId` when one appears.
+{-| `TestLogic.GlobalOpt.LambdaIdUniquenessTest` passes when
+`TestLogic.GlobalOpt.LambdaIdUniqueness.lambdaIdIssues` reports nothing on the
+catalogue, so a checker that never reported anything would go unnoticed there.
+These tests run it on two hand-built graphs, one of which repeats a `lambdaId`.
 
 Each graph has two specs, each defining the identity function on `String` as a
 closure. The tests establish that the checker accepts the graph whose closures
 are numbered 0 and 1, and that for the graph whose closures are both numbered
-7 it reports exactly one issue, naming `MONO_019`, the id `#7` and the two
-SpecIds `0, 1`.
+7 it reports exactly one issue, which holds the name of the invariant, the id
+`#7` and the two SpecIds `0, 1`.
 
 Among what is not tested: closures nested inside other expressions, and more
 than two closures sharing an id.
@@ -27,7 +27,7 @@ import Test exposing (Test)
 import TestLogic.GlobalOpt.LambdaIdUniqueness exposing (lambdaIdIssues)
 
 
-{-| The two checks of the checker.
+{-| The two tests the module docstring describes.
 -}
 suite : Test
 suite =
@@ -65,7 +65,7 @@ fnTy =
     Mono.mFunction Mono.topLegacy [ Mono.MString ] Mono.MString
 
 
-{-| A spec defining the identity function on `String` as a closure numbered
+{-| Returns a spec defining the identity function on `String` as a closure numbered
 `uid`.
 -}
 closureNode : Int -> Mono.MonoNode
@@ -86,7 +86,7 @@ closureNode uid =
         fnTy
 
 
-{-| A two-spec graph whose closures are numbered `a` and `b`.
+{-| Returns a two-spec graph whose closures are numbered `a` and `b`.
 -}
 graphWithIds : Int -> Int -> Mono.MonoGraph
 graphWithIds a b =

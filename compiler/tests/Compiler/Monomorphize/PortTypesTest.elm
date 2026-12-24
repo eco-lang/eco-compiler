@@ -1,29 +1,32 @@
 module Compiler.Monomorphize.PortTypesTest exposing (suite)
 
-{-| Tests for `Compiler.Monomorphize.PortTypes.check`, which rejects the port and
-flags types a native program cannot carry, after monomorphization, when every
-type is concrete and its constructors are known.
+{-| Tests of `Compiler.Monomorphize.PortTypes.check`, which rejects a port or flags
+type whose values cannot be read and built outside Elm code from the type alone. A
+type it let through by mistake could fail only when the program runs.
 
-The fixtures are `MonoGraph`s built by `graphWith`, holding no nodes: only the
-ports, the host flags' type and the constructor shapes the check reads.
+The fixtures are `MonoGraph`s without nodes, built by `graphWith`. What the check
+reads of them is the ports, the host flags' type, the constructor shapes, and the
+registry, where it finds the module of a port.
 
-  - Accepted: a record of a `List Int` and a `Maybe String`; an `Array Int`
-    (whose `Elm.JsArray` inside is the runtime's); a custom type whose
-    constructors hold only data; and a phantom argument (`Id Regex` for
-    `type Id a = Id Int`), which no value holds.
-  - Rejected, with a `PORT TYPE` message naming the port as `Module.port`:
-    a `Task`, which holds functions; a `Regex`, which only its kernel knows;
-    a `Kv`, whose constructor holds eco/system's `JsArray`; a custom type with
-    a function in the constructor of a type it holds only as a field
-    (`Shape = Circle Point`, `Point = Point (Int -> Int)`); and a custom type
-    with no constructors in the table.
-  - Host flags are checked too, and named `the flags`; a graph with no
-    `flagsType`, as an eco/system `Environment` program has, is accepted
-    whatever its flags init is.
+  - Accepted as an outgoing port's payload: a record of a `List Int` and a
+    `Maybe String`; an `Array Int`, though the table has no constructors for it, since
+    the elm/core `JsArray` inside an `Array` is the runtime's own; a custom type
+    whose constructor holds an `Int`; and a phantom argument, the `Regex` of `Id Regex`
+    for `type Id a = Id Int`, which no value holds.
+  - Rejected as an incoming port's payload, with a `PORT TYPE` message that
+    mentions the part at fault: a `Task`, which holds functions; a `Regex`, whose
+    values only a kernel makes; a `Kv`, whose constructor holds eco/system's
+    `JsArray`; a custom type with a function in the constructor of a type it holds
+    only as a field (`Shape = Circle Point`, `Point = Point (Int -> Int)`); and a
+    custom type with no constructors in the table.
+  - The message for a rejected port names it as `Module.port`.
+  - A `Task` as the host flags' type is rejected, and the message names
+    `the flags`. A graph with a flags init but no `flagsType`, as a program that takes
+    eco/system's `Environment` has, is accepted.
 
-Among what is not tested: a type variable left in a payload (monomorphization
-gives none), the report `Builder.Reporting.Exit` builds from the message, and
-the wiring of the check into the pipelines.
+Among what is not tested: a type variable left in a payload, a graph with several
+rejected types, the report `Builder.Reporting.Exit` builds from the message, and
+whether the pipelines run the check.
 
 -}
 
@@ -39,6 +42,8 @@ import Expect
 import Test exposing (Test)
 
 
+{-| The tests that the module docstring lists.
+-}
 suite : Test
 suite =
     Test.describe "PortTypes.check"
@@ -89,7 +94,7 @@ suite =
         ]
 
 
-{-| A test that an outgoing port of `payload`, described by `label`, passes.
+{-| Builds a test, named `label`, that an outgoing port of `payload` passes the check.
 -}
 accepts : String -> Mono.MonoType -> Test
 accepts label payload =
@@ -103,8 +108,8 @@ accepts label payload =
                     Expect.fail message
 
 
-{-| A test that an incoming port of `payload`, described by `label`, is
-rejected with a `PORT TYPE` message that mentions `part`.
+{-| Builds a test, named `label`, that an incoming port of `payload` is rejected with
+a `PORT TYPE` message that mentions `part`.
 -}
 rejects : String -> Mono.MonoType -> String -> Test
 rejects label payload part =
@@ -131,36 +136,50 @@ rejects label payload part =
 -- ====== TYPES ======
 
 
+{-| The module `Main` of an application, home of the ports and of the fixtures' own types.
+-}
 mainHome : ModuleName.Canonical
 mainHome =
     ModuleName.Canonical ( "author", "project" ) "Main"
 
 
+{-| `Maybe String`.
+-}
 maybeString : Mono.MonoType
 maybeString =
     Mono.mCustom ModuleName.maybe "Maybe" [ Mono.MString ]
 
 
+{-| `Array Int`. `shapes` has no entry for it.
+-}
 arrayInt : Mono.MonoType
 arrayInt =
     Mono.mCustom ModuleName.array "Array" [ Mono.MInt ]
 
 
+{-| The `Regex` of elm/regex, whose values only a kernel makes.
+-}
 regex : Mono.MonoType
 regex =
     Mono.mCustom (ModuleName.Canonical ( "elm", "regex" ) "Regex") "Regex" []
 
 
+{-| `Task String Int`.
+-}
 task : Mono.MonoType
 task =
     Mono.mCustom ModuleName.platform "Task" [ Mono.MString, Mono.MInt ]
 
 
+{-| The `Kv String Int` of eco/system.
+-}
 kv : Mono.MonoType
 kv =
     Mono.mCustom (ModuleName.Canonical Pkg.ecoSystem "Kv") "Kv" [ Mono.MString, Mono.MInt ]
 
 
+{-| The `JsArray Int` of eco/system, which `shapes` puts in a field of `kv`.
+-}
 ecoJsArray : Mono.MonoType
 ecoJsArray =
     Mono.mCustom (ModuleName.Canonical Pkg.ecoSystem "JsArray") "JsArray" [ Mono.MInt ]
@@ -187,7 +206,7 @@ point =
     Mono.mCustom mainHome "Point" []
 
 
-{-| `type Id a = Id Int` at `a`.
+{-| Returns the type `Id a` for `type Id a = Id Int`. `shapes` has only `Id Regex`.
 -}
 idOf : Mono.MonoType -> Mono.MonoType
 idOf a =
@@ -223,22 +242,31 @@ shapes =
 -- ====== GRAPHS ======
 
 
+{-| Returns the registration of an outgoing port `name` of `Main` with the given payload
+type.
+-}
 outgoing : String -> Mono.MonoType -> Mono.PortRegistration
 outgoing name payload =
     { name = name, key = portKey name, incoming = False, payloadType = payload }
 
 
+{-| Returns the registration of an incoming port `name` of `Main` with the given payload
+type.
+-}
 incoming : String -> Mono.MonoType -> Mono.PortRegistration
 incoming name payload =
     { name = name, key = portKey name, incoming = True, payloadType = payload }
 
 
+{-| Returns the key of the global `name` of `Main`, by which the check finds a port's
+module.
+-}
 portKey : String -> String
 portKey name =
     Mono.toComparableGlobal (Mono.Global mainHome name)
 
 
-{-| A graph with no nodes, the given ports and host flags' type, and the
+{-| Builds a graph with no nodes, the given ports and host flags' type, and the
 fixtures' constructor shapes. Each port's global has a registry entry, as a
 port specialization would, so that the message can name its module.
 -}
@@ -279,7 +307,7 @@ graphWith ports flagsType =
         }
 
 
-{-| The graph with a flags init, as an eco/system `Environment` program has
+{-| Returns the graph with a flags init, as an eco/system `Environment` program has
 in place of host flags.
 -}
 withFlagsInit : Mono.MonoGraph -> Mono.MonoGraph

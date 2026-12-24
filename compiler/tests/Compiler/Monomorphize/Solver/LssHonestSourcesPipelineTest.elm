@@ -10,10 +10,10 @@ at such a caller's result.
 
 With lambda-set specialization (LSS) on, every arrow in a `MonoType` carries a
 lambda-set annotation naming the function values, its _members_, that can flow
-through it. `LSet` claims exactly the listed members, `LPartial` at least those,
-and `LVar` and `LTop` (⊤) name none. A one-member `LSet` whose member is a
-global can be _devirtualized_: a call through it becomes a direct call to that
-global.
+through it. `LSet` claims that no function outside its list can, `LPartial` is
+a list that may be incomplete, and `LVar` and `LTop` (⊤) name none. A
+one-member `LSet` whose member is a global can be _devirtualized_: a call
+through it becomes a direct call to that global.
 
 The rule these tests concern is the honest-sources rule of
 `Compiler.Monomorphize.Solver.Store`. A lambda-set slot may draw on other slots, its
@@ -45,11 +45,12 @@ The fixtures are three modules, each run with `Config.defaultLimits` and
     whose result can be either of two lambdas and which takes no function
     argument for a source to come from.
 
-Test 3 expects one signature fact widened in each mixed fixture and no mixed
-crossing on the demand side: since LSS\_045 (2026-12-23) a value of unknown
-origin flows into a signature through a deferred edge, and a fact that has a
-member beside such an edge is ⊤. Tests 1 and 2 check the property the rule
-protects, whichever way the solver reaches it. The rule is tested directly, on a
+In each mixed fixture the widening happens on the signature side: one
+signature fact crosses an unwritten source and is made ⊤, and the demand side
+meets no mixed crossing. The unwritten source stands for a value of unknown
+origin, which flows into the signature through a deferred edge (a link to
+another slot, followed when the slot is read). Tests 1 and 2 check the property the rule protects,
+whichever way the solver reaches it. The rule is tested directly, on a
 hand-built store, in `Compiler.Monomorphize.Solver.LssHonestSourcesTest`.
 
 What the tests establish:
@@ -63,7 +64,7 @@ What the tests establish:
     `honestSources:` ends with the word `topMixedFlex=1/0`.
   - 4: some annotation in some stored demand type of `mk2` is an `LSet` of
     exactly two members, so a rule that widened every set to ⊤ would fail here.
-  - 5: `TestLogic.Monomorphize.LambdaSetWellFormed.lambdaSetIssues` (LSS\_001)
+  - 5: `TestLogic.Monomorphize.LambdaSetWellFormed.lambdaSetIssues`
     finds nothing in the graph of any of the three fixtures: no annotation in a
     stored demand type, a node type or an expression type is `LSet []`, and
     every member list is strictly ascending. A fixture whose pipeline fails
@@ -207,9 +208,8 @@ spec limits, returning the monomorphized graph or the pipeline's error message.
 -}
 run : Src.Module -> Result String Mono.MonoGraph
 run srcModule =
-    -- NoPreMono (plans/staging-honesty-and-production-test-pipeline.md P1.4): this pins an LSS
-    -- analysis rule on a hand-written shape that pre-mono alias forwarding / eta-expansion
-    -- rewrite before the solver sees it.
+    -- Without the pre-monomorphization passes, so that alias forwarding and eta expansion cannot
+    -- rewrite the hand-written shape before the solver sees it.
     Pipeline.runSolverMonoWithLimitsNoPreMono Config.defaultLimits lssConfig srcModule
 
 
@@ -219,9 +219,8 @@ report is rendered.
 -}
 runReport : Src.Module -> Result String ( Mono.MonoGraph, String )
 runReport srcModule =
-    -- NoPreMono (plans/staging-honesty-and-production-test-pipeline.md P1.4): this pins an LSS
-    -- analysis rule on a hand-written shape that pre-mono alias forwarding / eta-expansion
-    -- rewrite before the solver sees it.
+    -- Without the pre-monomorphization passes, so that alias forwarding and eta expansion cannot
+    -- rewrite the hand-written shape before the solver sees it.
     Pipeline.runSolverMonoWithReportNoPreMono Config.defaultLimits lssConfig srcModule
         |> Result.andThen
             (\( graph, maybeReport ) ->

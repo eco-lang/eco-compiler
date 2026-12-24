@@ -1,17 +1,19 @@
 module HashedSpineTest exposing (main)
 
-{-| `Hash.hashed` of an `if`, `case` or `let` (plans/hashed-result-workers.md, step 2): natively the
-`Hash.hashed` is pushed onto each branch, so a branch that builds a constructor with fields gets a hash
-slot and a view (HEAP_090, HEAP_091), and any other branch is hashed by the kernel as before. Checks,
-for an `if`, a `case` with branches its decision tree shares, a `let`, a branch that is a variable or a
-nullary constructor, a `let` whose bound value is itself an `if` of the same type (it must not be
-pushed into), and an `Int` `if` (no spine: it keeps the kernel call):
+{-| Checks `Hash.hashed` of an `if`, `case` or `let`. Natively the compiler moves the `Hash.hashed`
+onto each result of such an expression, so that a result which builds a constructor with fields can
+keep the hash in its own object. The kernel hashes any other result. A mistake there would give a
+wrong value or a hash that differs from the plain value's.
 
-  - the value is the plain value, and the stored hash is the walker's
-    (`TestHash.hash h == TestHash.hash (value h)`);
-  - `==` with the same value hashed by the kernel (`wrapped`), and `/=` with a different value.
+Ten results of the functions below are compared with the value expected:
 
-The Bools are the same on both backends.
+  - `spineValues`: the value read back is the expected one;
+  - `spineHashes`: the stored hash is the hash of the plain value;
+  - `spineEquality`: the result equals the `Hashed` that `wrapped` makes, and differs from another.
+
+`intSpine` checks the value, and one equality, for an `if` of type Int, where the `Hash.hashed`
+stays outside. The `CHECK-MLIR` lines look for an object with room for its hash and for a `Hashed`
+that refers to one.
 
 -}
 
@@ -29,6 +31,8 @@ import Task
 import TestHash
 
 
+{-| A custom type with a raw field, a nested `Hashed` and a constant.
+-}
 type T
     = A Int
     | B String (Hashed T)
@@ -40,13 +44,16 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report (List.range -2 2)))
 
 
-{-| Built where the call cannot see the constructor: the kernel wraps it.
+{-| Makes a `Hashed` where the constructor call is out of sight, so that the kernel is meant to
+make it and the results can be compared with the kernel's.
 -}
 wrapped : T -> Hashed T
 wrapped t =
     hashed t
 
 
+{-| Hashes an `if` whose branches build different constructors.
+-}
 viaIf : Int -> Hashed T
 viaIf n =
     hashed
@@ -58,6 +65,9 @@ viaIf n =
         )
 
 
+{-| Hashes a `case` on a pair, with two branches that build a constructor and one that is a
+constant.
+-}
 viaCase : Maybe Int -> Maybe Int -> Hashed T
 viaCase ma mb =
     hashed
@@ -73,6 +83,8 @@ viaCase ma mb =
         )
 
 
+{-| Hashes a `let` whose body builds a constructor from the bound value.
+-}
 viaLet : Int -> Hashed T
 viaLet n =
     hashed
@@ -84,6 +96,8 @@ viaLet n =
         )
 
 
+{-| Hashes an `if` with a branch that is a variable.
+-}
 viaVariable : T -> Int -> Hashed T
 viaVariable t n =
     hashed
@@ -95,6 +109,9 @@ viaVariable t n =
         )
 
 
+{-| Hashes a `let` whose bound value is an `if` of the same type as the body. The bound value is
+not a result of the `let`, so the `Hash.hashed` must not be moved into it.
+-}
 letOfIf : Int -> Hashed T
 letOfIf n =
     hashed
@@ -110,6 +127,8 @@ letOfIf n =
         )
 
 
+{-| Hashes an `if` of type Int, which is not a custom type.
+-}
 intIf : Int -> Hashed Int
 intIf n =
     hashed
@@ -121,6 +140,9 @@ intIf n =
         )
 
 
+{-| Logs what the `CHECK` lines compare. The numbers come from the sum of `ns`, which is 0, so that
+they are not constants in the source.
+-}
 report : List Int -> ()
 report ns =
     let
