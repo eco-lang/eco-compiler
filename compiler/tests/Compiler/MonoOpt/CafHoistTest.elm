@@ -36,6 +36,9 @@ The tests establish:
     minted and nothing is replaced.
   - With room for no hoists, nothing is minted and `skippedBudget` is at
     least 1.
+  - With room for one hoist, in a graph whose spec 1 holds another closed call
+    than specs 0 and 2, that spec's node is left exactly as it was
+    (`skippedBudget` 1), and spec 2 still shares the spec minted for spec 0.
   - Calls that log are left where they are, since moving one could change when
     and how often it logs. On a second fixture, `debugGraph`, with a minimum
     size of 3 and room for 100 hoists, a closed call of a global function that
@@ -142,6 +145,31 @@ suite =
                     , \_ -> Expect.atLeast 1 stats.skippedBudget
                     ]
                     ()
+        , Test.test "a body over the budget is put back, and a later equal of a minted one is still shared" <|
+            \_ ->
+                let
+                    (Mono.MonoGraph g) =
+                        testGraph
+
+                    over =
+                        Just (funcNode 1 "y" (repeated "cd"))
+
+                    ( Mono.MonoGraph g1, stats ) =
+                        CafHoist.run { minNodes = 3, maxHoists = 1, dataOnly = False }
+                            (Mono.MonoGraph
+                                { g
+                                    | nodes =
+                                        Array.fromList
+                                            [ Just (funcNode 0 "x" closedCall), over, Just (funcNode 2 "z" closedCall) ]
+                                }
+                            )
+                in
+                Expect.all
+                    [ \_ -> Expect.equal { hoisted = 1, sites = 2, deduped = 1, skippedBudget = 1 } { hoisted = stats.hoisted, sites = stats.sites, deduped = stats.deduped, skippedBudget = stats.skippedBudget }
+                    , \_ -> Expect.equal (Just over) (Array.get 1 g1.nodes)
+                    , \_ -> Expect.equal (Just (Just (funcNode 2 "z" (Mono.MonoVarGlobal A.zero 3 strTy)))) (Array.get 2 g1.nodes)
+                    ]
+                    ()
         , Test.test "OPT_DEBUG_ORDER_001: closed call reaching Debug.log through a global is not hoisted" <|
             \_ ->
                 let
@@ -212,10 +240,17 @@ literals. That reaches a minimum size of 3 but not one of 10.
 -}
 closedCall : Mono.MonoExpr
 closedCall =
+    repeated "ab"
+
+
+{-| Builds the closed call `String.repeat 3 text`.
+-}
+repeated : String -> Mono.MonoExpr
+repeated text =
     Mono.MonoCall A.zero
         (Mono.MonoVarKernel A.zero "Elm" "String" "repeat" fnTy)
         [ Mono.MonoLiteral (Mono.LInt 3) Mono.MInt
-        , Mono.MonoLiteral (Mono.LStr "ab") strTy
+        , Mono.MonoLiteral (Mono.LStr text) strTy
         ]
         strTy
         Mono.defaultCallInfo

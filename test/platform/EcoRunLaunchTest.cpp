@@ -480,8 +480,9 @@ void reservedSignalHandler(int, siginfo_t *, void *) { g_reservedHits.fetch_add(
 void *execChildThread(void *arg) {
     auto *job = static_cast<ExecChildJob *>(arg);
     std::string err;
+    // `exec`, because a shell blocks signals for a moment while it starts a child, and the child could read that mask.
     if (job->mode == "reserved") {
-        replaceProcess({"/bin/sh", "-c", "grep -E '^(Sig(Blk|Ign|Pnd)|ShdPnd):' /proc/$$/status"}, err);
+        replaceProcess({"/bin/sh", "-c", "exec grep -E '^(Sig(Blk|Ign|Pnd)|ShdPnd):' /proc/$$/status"}, err);
         std::cout << "exec failed: " << err << std::endl;
         job->status = 3;
         return nullptr;
@@ -502,7 +503,7 @@ void *execChildThread(void *arg) {
         return nullptr;
     }
     if (job->mode == "ok") {
-        replaceProcess({"/bin/sh", "-c", "grep -E '^Sig(Blk|Ign):' /proc/$$/status"}, err);
+        replaceProcess({"/bin/sh", "-c", "exec grep -E '^Sig(Blk|Ign):' /proc/$$/status"}, err);
         std::cout << "exec failed: " << err << std::endl;
         job->status = 3;
         return nullptr;

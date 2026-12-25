@@ -1,0 +1,18 @@
+{
+  "comment": {"why": "a comment alone", "edit": [["Base.elm", "Int\ninc n =\n", "Int\ninc n =\n    -- adds one\n"]], "computed": ["Base"], "misses": 0},
+  "position": {"why": "every definition of the module moves down", "edit": [["Base.elm", "\n\ntype Color", "\n\n\n\n\n\n\ntype Color"]], "computed": ["Base"], "misses": 0},
+  "body": {"why": "a body; nothing that other modules read of it", "edit": [["Base.elm", "n - 1", "n - 2"]], "computed": ["Base"], "misses": 1},
+  "local-name": {"why": "a definition added to an imported module", "edit": [["Base.elm", "exposing (", "exposing (added, "], ["Base.elm", "{-| Its cost", "added : Int -> Int\nadded n =\n    n * n\n\n\n{-| Its cost"]], "computed": ["Base"], "misses": 0},
+  "far": {"why": "a module that one other imports", "edit": [["Far.elm", "\"!\"", "\"?\""]], "computed": ["Far"], "misses": 1},
+  "annotation": {"why": "an annotation alone, of a definition another module names", "edit": [["Base.elm", "poly : Int -> Int", "poly : a -> a"]], "computed": ["Base", "Mid"], "misses": 2},
+  "annotation-only-class": {"why": "the class of a variable of an annotation", "edit": [["Base.elm", "poly : Int -> Int", "poly : number -> number"]], "computed": ["Base", "Mid"], "misses": 2},
+  "signature": {"why": "the lambda-set signature of a definition another module names", "edit": [["Base.elm", "        inc\n\n    else\n        dec", "        f\n\n    else\n        dec"]], "computed": ["Base", "Mid"], "dev": ["Base"]},
+  "arity": {"why": "the number of parameters of a definition another module names", "edit": [["Base.elm", "later a b =\n    a * b", "later a =\n    if a == 1 then\n        \\b -> a * b\n\n    else\n        \\b -> b"]], "computed": ["Base", "Mid"]},
+  "cost": {"why": "the size of a body, which decides whether a definition that calls it is expanded, and so the parameters of that one", "edit": [["Base.elm", "    \\m -> m + n\n", "    if n * 3 + n * 5 + n * 7 + n * 9 + n * 11 == 4 then\n        \\m -> m + n * n * n\n\n    else\n        \\m -> m - n * n * n\n"]], "computed": ["Base", "Mid", "Top"], "dev": ["Base"]},
+  "alias": {"why": "the target of an alias, which no body names after the pre-mono passes", "edit": [["Alias.elm", "    Base.inc", "    Base.dec"]], "computed": ["Alias", "Mid"]},
+  "alias-gone": {"why": "an alias becomes a definition of its own", "edit": [["Alias.elm", "renamed =\n    Base.inc", "renamed n =\n    Base.inc n"]], "computed": ["Alias", "Mid"]},
+  "alias-new": {"why": "a definition becomes an alias", "edit": [["Alias.elm", "plain n =\n    n * 7", "plain =\n    Base.dec"]], "computed": ["Alias", "Main"]},
+  "kernel-alias": {"why": "a new alias of a kernel, whose arity any module can read", "edit": [["Far.elm", "module Far exposing (alone)\n", "module Far exposing (alone, same)\n\nimport Elm.Kernel.String\n"], ["Far.elm", "\n\nalone :", "\n\nsame : String -> String\nsame =\n    Elm.Kernel.String.toLower\n\n\nalone :"]], "computed": "all", "misses": 0},
+  "union": {"why": "the declaration of a custom type", "edit": [["Base.elm", "    | Green Int", "    | Blue\n    | Green Int"], ["Base.elm", "        Green n ->", "        Blue ->\n            2\n\n        Green n ->"]], "computed": ["Base", "Mid"]},
+  "importer": {"why": "a module that no other module of the program but the entry names", "edit": [["Top.elm", "Mid.cost n 2", "Mid.cost n 3"]], "computed": ["Top"], "misses": 1}
+}

@@ -3,7 +3,7 @@ module Compiler.GenerateMlir.Context exposing
     , initContext, withInlineBodies, withLambdaSymbols, withEcoConfig, withCtorBySpec, withListTemplates, withEntryMain
     , freshVar, freshOpId, lookupVar, addVarMapping, addDecoderExpr, ctxForSiblingRegion, ctxAfterBranchOp
     , getOrCreateTypeIdForMonoType, collectUsedTypes, usedTypes, typeInfosResolved, typeDescsOn, typeDescSymbolOf, typeIdAttr, registerKernelCall
-    , buildSignatures, signatureOf, kernelFuncSignatureFromType
+    , extractNodeSignature, signatureOf, kernelFuncSignatureFromType
     , KernelDeclInfo
     , registerKernelInstance
     , PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec(..), SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref(..), withArity0BySpec, withCtorCensus, withReprInfo, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted, withHashedPromoted
@@ -33,7 +33,7 @@ Most of the state is of four kinds.
     shapes; `with*` functions install the others.
 
 A _signature table_ is an `Array` indexed by SpecId, holding the parameter and
-result types of each specialization's node; `buildSignatures` makes it.
+result types of each specialization's node (`extractNodeSignature`).
 
 A _worker_ is a second function made for a specialization, with another calling
 convention. A `$sret` worker returns the fields of its result as separate
@@ -74,7 +74,7 @@ descriptions. How the output refers to a type depends on the configuration;
 
 # Signatures
 
-@docs buildSignatures, signatureOf, kernelFuncSignatureFromType
+@docs extractNodeSignature, signatureOf, kernelFuncSignatureFromType
 
 
 # Kernel declarations
@@ -1384,14 +1384,6 @@ extractNodeSignature node =
 
         Mono.MonoPortOutgoing expr monoType ->
             closureOr expr monoType
-
-
-{-| Returns the signature table for `nodes`, indexed like it: `Nothing` for
-an absent node.
--}
-buildSignatures : Array (Maybe Mono.MonoNode) -> Array (Maybe FuncSignature)
-buildSignatures nodes =
-    Array.map (Maybe.map extractNodeSignature) nodes
 
 
 {-| Returns the signature of the node of `specId`. A SpecId without a node crashes

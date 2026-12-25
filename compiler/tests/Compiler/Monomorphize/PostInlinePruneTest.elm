@@ -46,7 +46,7 @@ What the tests establish:
     vertices have an edge entry, and that it keeps exactly the edges whose
     two ends reach each other, in their order, dropping every edge between
     components. The cyclic sets are the use the edges are kept for:
-    `MonoInlineSimplify.buildBodyLookup` decides from them whether a spec is
+    `MonoInlineSimplify.copyableBodies` decides from them whether a spec is
     recursive, over the nodes the graph holds when it runs.
   - T1, on `inlineAwayModule`: the prune does not increase the number of live
     specs, it does reduce it, and it leaves no dangling reference.

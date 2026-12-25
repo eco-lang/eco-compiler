@@ -2,7 +2,7 @@ module Compiler.MonoOpt.NullableMaybe exposing
     ( admissiblePayload, censusClass
     , isMaybeType
     , NullStats, run, renderStats
-    , Info, Choice, choose, rewriteStep, touchesNode, recordNullable
+    , Info, Choice, choose, rewriteStep, touchesNode, recordNullable, chosenInfos
     )
 
 {-| `Just x` needs no heap object of its own where `x` can never be mistaken for
@@ -26,7 +26,7 @@ separate functions let another pass do the rewriting in its own traversal.
 @docs admissiblePayload, censusClass
 @docs isMaybeType
 @docs NullStats, run, renderStats
-@docs Info, Choice, choose, rewriteStep, touchesNode, recordNullable
+@docs Info, Choice, choose, rewriteStep, touchesNode, recordNullable, chosenInfos
 
 -}
 
@@ -435,7 +435,14 @@ recordNullable choice (Mono.MonoGraph g) =
         repr =
             g.repr
     in
-    Mono.MonoGraph { g | repr = { repr | nullable = Mono.layoutMapMap (\_ i -> i.info) choice.nullable } }
+    Mono.MonoGraph { g | repr = { repr | nullable = chosenInfos choice } }
+
+
+{-| Returns the chosen nullable types, as `repr.nullable` holds them.
+-}
+chosenInfos : Choice -> Mono.LayoutMap Mono.NullableInfo
+chosenInfos choice =
+    Mono.layoutMapMap (\_ i -> i.info) choice.nullable
 
 
 {-| Chooses the nullable types among the types of `ctorShapes`.

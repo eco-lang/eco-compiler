@@ -77,12 +77,12 @@ suite =
                     |> Expect.equal [ True, False, False ]
         , Test.test "promote: a builder gets a worker, a pass-through is demanded but not kept" <|
             \_ ->
-                HashedSpine.promote Config.default nodes ctorBySpec (\_ -> False)
+                HashedSpine.promote Config.default (facts Config.default) ctorBySpec (\_ -> False)
                     |> (\p -> ( keys p.promoted, p.demanded ))
                     |> Expect.equal ( [ builderSpec ], 2 )
         , Test.test "promote: an excluded spec gets no worker" <|
             \_ ->
-                HashedSpine.promote Config.default nodes ctorBySpec (\specId -> specId == builderSpec)
+                HashedSpine.promote Config.default (facts Config.default) ctorBySpec (\specId -> specId == builderSpec)
                     |> (\p -> keys p.promoted)
                     |> Expect.equal []
         , Test.test "promote: nothing while hashedSpine is off" <|
@@ -91,7 +91,7 @@ suite =
                     default =
                         Config.default
                 in
-                HashedSpine.promote { default | hashedSpine = False } nodes ctorBySpec (\_ -> False)
+                HashedSpine.promote { default | hashedSpine = False } (facts default) ctorBySpec (\_ -> False)
                     |> (\p -> ( keys p.promoted, p.demanded ))
                     |> Expect.equal ( [], 0 )
         ]
@@ -264,6 +264,13 @@ closureOf uid body =
             (Mono.mFunction Mono.topPoison [ Mono.MInt ] tT)
         )
         (Mono.mFunction Mono.topPoison [ Mono.MInt ] tT)
+
+
+{-| Returns the facts of `nodes` under the settings `config`.
+-}
+facts : Config.EcoConfig -> Array.Array (Maybe HashedSpine.Facts)
+facts config =
+    Array.map (Maybe.map (HashedSpine.factsOf config)) nodes
 
 
 {-| The nodes of the program that `promote` is tested on, by SpecId. Node 0 is a pair of

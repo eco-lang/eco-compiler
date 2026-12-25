@@ -3,6 +3,7 @@ module Compiler.GenerateMlir.Slices exposing
     , Memo, emptyMemo
     , UnitSlices, unitSlices, contentUnitKey
     , opHash, hashBytes
+    , nodeDigest, typeDigest, entryRow
     )
 
 {-| The MLIR generated for a part of the program can be taken from an earlier build
@@ -58,6 +59,7 @@ not help with a large Int: it is written as a 64-bit float, so two different Int
 @docs Memo, emptyMemo
 @docs UnitSlices, unitSlices, contentUnitKey
 @docs opHash, hashBytes
+@docs nodeDigest, typeDigest, entryRow
 
 -}
 
@@ -474,6 +476,54 @@ inlineOf ctx ref memo =
                             accShallow ref acc
                     in
                     ( Just sh, { memo | inline = Dict.insert ref sh acc.st.memo.inline, types = acc.st.memo.types, shapes = acc.st.memo.shapes } )
+
+
+{-| Returns a hash of a node, as `c1` is, and the memo extended. The symbols of the closures
+the node names are hashed with it.
+-}
+nodeDigest : Ctx.Context -> Mono.MonoNode -> Memo -> ( String, Memo )
+nodeDigest ctx node memo =
+    let
+        acc : Acc
+        acc =
+            nodeE ctx node (emptyAcc memo)
+    in
+    ( hashEncoders (List.reverse acc.enc), acc.st.memo )
+
+
+{-| Returns a row `entry <spec> <symbol> <shallow> <specs> <inline> <specs> <specs>`: the hashes of
+the shallow and the inline entry of a spec, each with the specs it leads to, and then the specs
+that its node refers to. The inline hash is `-` when the spec has no such entry.
+-}
+entryRow : Ctx.Context -> Int -> Mono.MonoNode -> Memo -> ( String, Memo )
+entryRow ctx specId node memo =
+    let
+        ( shallow, memo1 ) =
+            shallowOf ctx specId memo
+
+        ( inline, memo2 ) =
+            inlineOf ctx specId memo1
+
+        nodeAcc : Acc
+        nodeAcc =
+            nodeE ctx node (emptyAcc memo2)
+
+        specsOf : List Int -> String
+        specsOf ids =
+            String.join "," (List.map String.fromInt ids)
+    in
+    ( String.join "\t"
+        [ "entry"
+        , String.fromInt specId
+        , StableNames.symbolOf ctx.registry specId
+        , shallow.hash
+        , specsOf shallow.refs
+        , Maybe.withDefault "-" (Maybe.map .hash inline)
+        , specsOf (Maybe.withDefault [] (Maybe.map .refs inline))
+        , specsOf (Set.toList nodeAcc.st.specs)
+        ]
+    , nodeAcc.st.memo
+    )
 
 
 {-| Returns the entry for `ref` made from what a walk collected. Its `refs` do not hold

@@ -1,7 +1,8 @@
 module Compiler.MonoOpt.InlineSimplify exposing
-    ( Metrics, emptyMetrics, optimize, buildBodyLookup, countClosures, unmatchedBareNames
+    ( Metrics, emptyMetrics, optimize, aloneCounts, isCopyable, copyableBodies, countClosures, unmatchedBareNames
     , InlineNameSet, resolveInlineNames, isWhitelisted
     , functionResultCensus, reshapeCensus, reshapeReturnedUids, residualTaxonomy
+    , View, viewsOf
     )
 
 {-| Removes higher-order plumbing from a monomorphized program, so that less of
@@ -70,12 +71,13 @@ fields of `Compiler.Config.InlineConfig`.
 
 The module also exposes censuses, which count or list things in a graph and
 leave it unchanged: `countClosures`, `residualTaxonomy`, `functionResultCensus`,
-`reshapeCensus` and `reshapeReturnedUids`. `buildBodyLookup` gives a table of
+`reshapeCensus` and `reshapeReturnedUids`. `copyableBodies` gives a table of
 inlinable bodies.
 
-@docs Metrics, emptyMetrics, optimize, buildBodyLookup, countClosures, unmatchedBareNames
+@docs Metrics, emptyMetrics, optimize, aloneCounts, isCopyable, copyableBodies, countClosures, unmatchedBareNames
 @docs InlineNameSet, resolveInlineNames, isWhitelisted
 @docs functionResultCensus, reshapeCensus, reshapeReturnedUids, residualTaxonomy
+@docs View, viewsOf
 
 -}
 
@@ -115,7 +117,8 @@ import Set
 `<callee>|<row:col-row:col>`, so that the specializations of one source call
 share a key. The key does not name the module of the call. Partial inlines are
 not counted there. `copies` holds each pair of a specialization and one whose
-body was copied into it, loopified copies included. The three maps are filled
+body was copied into it, loopified copies included, or was read and then not
+copied because of `declinedArityCap`. The three maps are filled
 only with `report` on; `inlineCount` is counted either way.
 
 `betaReductions` counts closure literals beta-reduced, those reduced by
@@ -170,52 +173,62 @@ type alias Metrics =
     }
 
 
-{-| Returns the parameters and body of each specialization of the graph that can
-be inlined, as they are in the graph, keyed by `SpecId`.
+{-| Returns whether the body of a node may be copied into another specialization, as far
+as the node alone tells: it is a `MonoDefine`, and its body, or the body of its closure,
+is not a `MonoCase`. No cost limit, whitelist or blacklist applies.
+-}
+isCopyable : MonoNode -> Bool
+isCopyable node =
+    case getInlinableBody node of
+        Just ( _, body, _ ) ->
+            -- The inliner accepts case bodies; `copyableBodies` does not.
+            not (isCase body)
 
-A specialization is included when its node is a `MonoDefine`, it is not
-recursive, and its body, or the body of its closure, is not a `MonoCase`. A
-`MonoDefine` that is not a closure is included with no parameters. No cost
-limit, whitelist or blacklist applies.
+        Nothing ->
+            False
 
-A specialization is recursive when it lies on a cycle of the graph's
-`callEdges`, a self-edge included. A graph whose `callEdges` is empty, as
-`optimize` returns it, has no recursive specialization, so every `MonoDefine`
-that is not a case is included.
+
+{-| Returns the parameters and body, as they are in the graph, of each specialization that
+is copyable and not recursive, by `SpecId`. `copyable` says for each node whether it is
+copyable (`isCopyable`), and decides with the graph's `callEdges` alone which
+specializations these are.
+
+A specialization is recursive when it lies on a cycle of `callEdges`, a self-edge
+included. When `callEdges` is empty, as `optimize` leaves it, none is.
 
 -}
-buildBodyLookup : MonoGraph -> Dict SpecId ( List ( Name, Mono.MonoType ), MonoExpr )
-buildBodyLookup (MonoGraph { nodes, callEdges }) =
+copyableBodies : Array (Maybe Bool) -> MonoGraph -> Dict SpecId ( List ( Name, Mono.MonoType ), MonoExpr )
+copyableBodies copyable (MonoGraph { nodes, callEdges }) =
     let
-        callGraph =
-            buildCallGraph nodes callEdges
-    in
-    Array.foldl
-        (\maybeNode ( accDict, specId ) ->
-            case maybeNode of
-                Nothing ->
-                    ( accDict, specId + 1 )
+        isRecursive : BitSet
+        isRecursive =
+            (buildCallGraph copyable callEdges).isRecursive
 
-                Just node ->
-                    if BitSet.member specId callGraph.isRecursive then
-                        ( accDict, specId + 1 )
+        chosen : List SpecId
+        chosen =
+            Array.foldl
+                (\maybeCopyable ( specId, acc ) ->
+                    if maybeCopyable == Just True && not (BitSet.member specId isRecursive) then
+                        ( specId + 1, specId :: acc )
 
                     else
-                        case getInlinableBody node of
-                            Nothing ->
-                                ( accDict, specId + 1 )
+                        ( specId + 1, acc )
+                )
+                ( 0, [] )
+                copyable
+                |> Tuple.second
+    in
+    List.foldl
+        (\specId acc ->
+            case Array.get specId nodes |> Maybe.andThen identity |> Maybe.andThen getInlinableBody of
+                Just ( params, body, _ ) ->
+                    Dict.insert specId ( params, body ) acc
 
-                            Just ( params, body, _ ) ->
-                                -- The inliner accepts case bodies; this table does not.
-                                if isCase body then
-                                    ( accDict, specId + 1 )
-
-                                else
-                                    ( Dict.insert specId ( params, body ) accDict, specId + 1 )
+                Nothing ->
+                    acc
         )
-        ( Dict.empty, 0 )
-        nodes
-        |> Tuple.first
+        Dict.empty
+        chosen
 
 
 {-| Returns the number of closure expressions in the bodies of the graph's
@@ -305,14 +318,15 @@ record access is not walked.
 residualTaxonomy : Config.InlineConfig -> MonoGraph -> List ( String, Int )
 residualTaxonomy inlineConfig (MonoGraph { nodes }) =
     let
-        loopifiables =
-            buildLoopifiables inlineConfig nodes
+        loopifiable : Array Bool
+        loopifiable =
+            Array.indexedMap (\specId node -> Maybe.andThen (loopifyInfoOf inlineConfig specId) node |> Maybe.map (\_ -> True) |> Maybe.withDefault False) nodes
 
         specKind : Int -> String
         specKind specId =
             case Array.get specId nodes of
                 Just (Just (MonoTailFunc _ _ _)) ->
-                    if Kv.member specId loopifiables then
+                    if Array.get specId loopifiable == Just True then
                         "arg-to-loopifiable"
 
                     else
@@ -697,45 +711,64 @@ raiseAllowedBySites minPercent census specId =
             applied > 0 && applied * 100 >= total * minPercent
 
 
-{-| Returns the arity of specialization `specId`, following a chain of at most
-`fuel - 1` aliases of other globals.
+{-| Returns how many arguments a node takes in one call.
 
-A closure `MonoDefine` or a `MonoTailFunc` gives its parameter count. A
-`MonoDefine` whose body is a kernel reference gives the flat arity of the
-kernel's type (`flatArrowArity`), when that is above zero. A `MonoDefine` whose
-body is a global reference gives the arity of that global. Anything else, or
-running out of fuel, gives `Nothing`.
+A closure `MonoDefine` or a `MonoTailFunc` takes its parameter count. A
+`MonoDefine` whose body is a kernel reference takes the flat arity of the
+kernel's type (`flatArrowArity`), when that is above zero. One whose body is a
+global reference is an alias of that global.
 
 -}
-aliasArity : Array (Maybe MonoNode) -> Int -> Int -> Maybe Int
-aliasArity nodes fuel specId =
-    if fuel <= 0 then
-        Nothing
+arityOf : MonoNode -> Arity
+arityOf node =
+    case node of
+        MonoDefine (MonoClosure info _ _) _ ->
+            Takes (List.length info.params)
 
-    else
-        case Array.get specId nodes of
-            Just (Just (MonoDefine (MonoClosure info _ _) _)) ->
-                Just (List.length info.params)
+        MonoTailFunc params _ _ ->
+            Takes (List.length params)
 
-            Just (Just (MonoTailFunc params _ _)) ->
-                Just (List.length params)
+        MonoDefine (MonoVarKernel _ _ _ _ kernelType) _ ->
+            let
+                n =
+                    flatArrowArity kernelType
+            in
+            if n > 0 then
+                Takes n
 
-            Just (Just (MonoDefine (MonoVarKernel _ _ _ _ kernelType) _)) ->
-                let
-                    n =
-                        flatArrowArity kernelType
-                in
-                if n > 0 then
-                    Just n
+            else
+                UnknownArity
 
-                else
-                    Nothing
+        MonoDefine (MonoVarGlobal _ target _) _ ->
+            AliasOf target
 
-            Just (Just (MonoDefine (MonoVarGlobal _ target _) _)) ->
-                aliasArity nodes (fuel - 1) target
+        _ ->
+            UnknownArity
 
-            _ ->
+
+{-| Returns the number of arguments that `arity` stands for, following a chain of at
+most `fuel` aliases. Running out of fuel gives `Nothing`.
+-}
+arityFrom : Array (Maybe Summary) -> Int -> Arity -> Maybe Int
+arityFrom summaries fuel arity =
+    case arity of
+        Takes n ->
+            Just n
+
+        AliasOf target ->
+            if fuel <= 0 then
                 Nothing
+
+            else
+                case Array.get target summaries of
+                    Just (Just summary) ->
+                        arityFrom summaries (fuel - 1) summary.arity
+
+                    _ ->
+                        Nothing
+
+        UnknownArity ->
+            Nothing
 
 
 {-| Returns `nodes` with the specializations that are raised replaced by their
@@ -971,7 +1004,7 @@ optimize inlineConfig graph =
             buildCallGraph rNodes callEdges
 
         ctx =
-            initRewriteCtx inlineConfig (rootPackageOf registry main) rNodes registry callGraph nextLambdaIndex
+            initRewriteCtx inlineConfig (rootPackageOf registry main) (Array.indexedMap (\specId -> Maybe.map (summaryOf inlineConfig specId)) rNodes) registry callGraph nextLambdaIndex
 
         -- A list, so that the part of the input already folded over can be
         -- freed while the output is built.
@@ -988,6 +1021,250 @@ optimize inlineConfig graph =
                     , arityRaiseSkipped = Tuple.second raiseCounters
                 }
             )
+
+
+{-| What the rewrite of another specialization can read of one: its body if it is `copied`,
+and what `rest` writes, which holds all else.
+-}
+type alias View =
+    { copied : Bool
+    , rest : String
+    }
+
+
+{-| Returns the views of the specializations of a graph, by `SpecId`, as `optimize` with
+`inlineConfig` and `arityRaise` off would see them.
+-}
+viewsOf : Config.InlineConfig -> MonoGraph -> Array (Maybe View)
+viewsOf inlineConfig (MonoGraph g) =
+    let
+        ctx : RewriteCtx
+        ctx =
+            initRewriteCtx inlineConfig
+                (rootPackageOf g.registry g.main)
+                (Array.indexedMap (\specId -> Maybe.map (summaryOf inlineConfig specId)) g.nodes)
+                g.registry
+                (buildCallGraph g.nodes g.callEdges)
+                g.nextLambdaIndex
+
+        viewOf : SpecId -> MonoNode -> View
+        viewOf specId node =
+            let
+                candidate : Maybe ( List ( Name, Mono.MonoType ), MonoExpr, ( Bool, Maybe Int ) )
+                candidate =
+                    Array.get specId ctx.inlineCandidates |> Maybe.andThen identity
+
+                loopifiable : Bool
+                loopifiable =
+                    Kv.get specId ctx.loopifiables /= Nothing
+            in
+            { copied = candidate /= Nothing || loopifiable
+            , rest =
+                String.join " "
+                    [ case candidate of
+                        Just ( _, _, ( True, _ ) ) ->
+                            "exact"
+
+                        Just _ ->
+                            "any"
+
+                        Nothing ->
+                            "none"
+                    , if loopifiable then
+                        "loop"
+
+                      else
+                        "-"
+                    , Array.get specId ctx.specArities |> Maybe.andThen identity |> Maybe.map String.fromInt |> Maybe.withDefault "-"
+                    , case node of
+                        MonoCtor _ shape _ ->
+                            shape.name ++ " " ++ String.fromInt (List.length shape.fieldTypes)
+
+                        MonoEnum _ name _ _ ->
+                            name
+
+                        _ ->
+                            "-"
+                    ]
+            }
+    in
+    Array.indexedMap (\specId -> Maybe.map (viewOf specId)) g.nodes
+
+
+{-| Checks what the rewrite of a specialization depends on. `before` is a graph,
+`after` what `optimize` made of it, and `metrics` its metrics, made with `report` on.
+
+Besides the specialization's own node it should be the bodies copied into it
+(`Metrics.copies`), and the summaries, without their bodies unless those are bare
+kernel references, of the specializations that it or a copied body references, or that those are aliases of. So each
+specialization is rewritten again in a context that has no more than that for a
+sixty-fourth of the program, itself included, and with its fresh lambda ids
+numbered anew. The result must be the node in `after`, but for the lambda ids.
+
+`lcTableInlined` counts the specializations compared, and `lcTableInlinedBad` those
+that differ. With `arityRaise` on nothing is checked, since that changes the
+nodes first.
+
+-}
+aloneCounts : Config.InlineConfig -> MonoGraph -> MonoGraph -> Metrics -> List ( String, Int )
+aloneCounts inlineConfig (MonoGraph before) (MonoGraph after) metrics =
+    if inlineConfig.arityRaise then
+        []
+
+    else
+        let
+            groups : Int
+            groups =
+                64
+
+            summaries : Array (Maybe Summary)
+            summaries =
+                Array.indexedMap (\specId -> Maybe.map (summaryOf inlineConfig specId)) before.nodes
+
+            callGraph : CallGraph
+            callGraph =
+                buildCallGraph before.nodes before.callEdges
+
+            copied : Dict SpecId (List SpecId)
+            copied =
+                Dict.foldl (\( into, from ) () acc -> Dict.insert into (from :: Maybe.withDefault [] (Dict.get into acc)) acc) Dict.empty metrics.copies
+
+            referencesOf : SpecId -> List SpecId
+            referencesOf specId =
+                Array.get specId before.nodes |> Maybe.andThen identity |> Maybe.map Traverse.specEdgesOfNode |> Maybe.withDefault []
+
+            withAliased : Int -> SpecId -> BitSet -> BitSet
+            withAliased fuel specId acc =
+                case ( fuel > 0, Array.get specId summaries |> Maybe.andThen identity |> Maybe.map .arity ) of
+                    ( True, Just (AliasOf target) ) ->
+                        withAliased (fuel - 1) target (BitSet.insertGrowing specId acc)
+
+                    _ ->
+                        BitSet.insertGrowing specId acc
+
+            members : Int -> List ( SpecId, MonoNode )
+            members group =
+                Array.foldl
+                    (\maybeNode ( acc, specId ) ->
+                        case ( modBy groups specId == group, maybeNode ) of
+                            ( True, Just node ) ->
+                                ( ( specId, node ) :: acc, specId + 1 )
+
+                            _ ->
+                                ( acc, specId + 1 )
+                    )
+                    ( [], 0 )
+                    before.nodes
+                    |> Tuple.first
+
+            -- A body that is a bare kernel reference decides whether a call is inlined.
+            kernelOnly : MonoExpr -> MonoExpr
+            kernelOnly body =
+                case body of
+                    MonoVarKernel _ _ _ _ _ ->
+                        body
+
+                    _ ->
+                        MonoUnit
+
+            withoutBody : Summary -> Summary
+            withoutBody summary =
+                { summary
+                    | inline = Maybe.map (\found -> { found | body = kernelOnly found.body }) summary.inline
+                    , loopify = Maybe.map (\info -> { info | body = MonoUnit }) summary.loopify
+                }
+
+            differing : Int -> ( Int, Int ) -> ( Int, Int )
+            differing group counts =
+                let
+                    here : List ( SpecId, MonoNode )
+                    here =
+                        members group
+
+                    copies : List SpecId
+                    copies =
+                        List.concatMap (\( specId, _ ) -> Dict.get specId copied |> Maybe.withDefault []) here
+
+                    withBody : BitSet
+                    withBody =
+                        List.foldl BitSet.insertGrowing BitSet.empty copies
+
+                    named : BitSet
+                    named =
+                        List.foldl (\specId acc -> List.foldl (withAliased 5) acc (referencesOf specId))
+                            BitSet.empty
+                            (copies ++ List.map Tuple.first here)
+
+                    shown : SpecId -> Maybe Summary -> Maybe Summary
+                    shown specId summary =
+                        if BitSet.member specId withBody then
+                            summary
+
+                        else if BitSet.member specId named then
+                            Maybe.map withoutBody summary
+
+                        else
+                            Nothing
+
+                    ctx : RewriteCtx
+                    ctx =
+                        initRewriteCtx inlineConfig (rootPackageOf before.registry before.main) (Array.indexedMap shown summaries) before.registry callGraph before.nextLambdaIndex
+
+                    compareOne : ( SpecId, MonoNode ) -> ( Int, Int ) -> ( Int, Int )
+                    compareOne ( specId, node ) ( total, bad ) =
+                        let
+                            again : MonoNode
+                            again =
+                                Tuple.first (optimizeNode { ctx | currentSpec = specId } node)
+                        in
+                        if Just (withoutLambdaIds again) == (Array.get specId after.nodes |> Maybe.andThen identity |> Maybe.map withoutLambdaIds) then
+                            ( total + 1, bad )
+
+                        else
+                            ( total + 1, bad + 1 )
+                in
+                List.foldl compareOne counts here
+
+            ( checked, different ) =
+                List.foldl differing ( 0, 0 ) (List.range 0 (groups - 1))
+        in
+        [ ( "lcTableInlined", checked ), ( "lcTableInlinedBad", different ) ]
+
+
+{-| Returns `node` with every closure in it given the lambda id 0 of its module.
+-}
+withoutLambdaIds : MonoNode -> MonoNode
+withoutLambdaIds node =
+    let
+        clear : MonoExpr -> MonoExpr
+        clear =
+            Traverse.mapExpr
+                (\expr ->
+                    case expr of
+                        MonoClosure info body tipe ->
+                            case info.lambdaId of
+                                Mono.AnonymousLambda home _ ->
+                                    Just (MonoClosure { info | lambdaId = Mono.AnonymousLambda home 0 } body tipe)
+
+                        _ ->
+                            Nothing
+                )
+    in
+    case node of
+        MonoDefine expr tipe ->
+            MonoDefine (clear expr) tipe
+
+        MonoTailFunc params expr tipe ->
+            MonoTailFunc params (clear expr) tipe
+
+        MonoPortIncoming expr tipe ->
+            MonoPortIncoming (clear expr) tipe
+
+        MonoPortOutgoing expr tipe ->
+            MonoPortOutgoing (clear expr) tipe
+
+        _ ->
+            node
 
 
 {-| Returns the graph built from `nodesList`, each node rewritten under `ctx`,
@@ -1326,7 +1603,7 @@ type alias CallGraph =
 decided on the edges between live specializations, those whose node is not
 `Nothing`; an edge to any other is ignored.
 -}
-buildCallGraph : Array (Maybe MonoNode) -> Array (Maybe (List SpecId)) -> CallGraph
+buildCallGraph : Array (Maybe a) -> Array (Maybe (List SpecId)) -> CallGraph
 buildCallGraph nodes edges =
     let
         specIds : List SpecId
@@ -1659,7 +1936,7 @@ call passing fewer arguments than it has parameters; such a call keeps the
 callee's own partial application. `specArities` holds, at a specialization's
 `SpecId`, the number of arguments it takes in one call, where that is known;
 application merging and forwarding read it. `loopifiables` holds what
-`buildLoopifiables` accepted.
+`loopifyInfoOf` accepted.
 
 `varCounter` numbers the fresh `mono_inline_<n>` names. It is per node:
 `optimizeNode` starts it past every such name already in the node and keeps it
@@ -2096,8 +2373,8 @@ type alias LoopifyInfo =
     }
 
 
-{-| Returns the specializations of `nodes` that loopification can copy, keyed
-by `SpecId`, or none when `loopify` is off.
+{-| Returns what loopification needs to copy the specialization `specId` with node
+`node`, or `Nothing` when it cannot or `loopify` is off.
 
 A `MonoTailFunc` qualifies when its body costs at most twice the larger of
 `postMonoThreshold` and `hofThreshold`, does not name its own specialization
@@ -2105,61 +2382,46 @@ A `MonoTailFunc` qualifies when its body costs at most twice the larger of
 blacklist is not consulted.
 
 -}
-buildLoopifiables : Config.InlineConfig -> Array (Maybe MonoNode) -> Kv Int LoopifyInfo
-buildLoopifiables inlineConfig nodes =
-    if not inlineConfig.loopify then
-        Kv.empty
+loopifyInfoOf : Config.InlineConfig -> SpecId -> MonoNode -> Maybe LoopifyInfo
+loopifyInfoOf inlineConfig specId node =
+    case ( inlineConfig.loopify, node ) of
+        ( True, MonoTailFunc params body _ ) ->
+            let
+                -- Loopification copies the body into each call site, as inlining
+                -- does, with twice the larger inline budget.
+                budget =
+                    2 * max inlineConfig.postMonoThreshold inlineConfig.hofThreshold
 
-    else
-        let
-            -- Loopification copies the body into each call site, as inlining
-            -- does, with twice the larger inline budget.
-            budget =
-                2 * max inlineConfig.postMonoThreshold inlineConfig.hofThreshold
-        in
-        Array.foldl
-            (\maybeNode ( acc, specId ) ->
-                case maybeNode of
-                    Just (MonoTailFunc params body _) ->
-                        if computeCost inlineConfig body > budget || referencesSpec specId body then
-                            ( acc, specId + 1 )
-
-                        else
+                eliminable : ( Int, ( Name, Mono.MonoType ) ) -> Maybe ( Int, Int )
+                eliminable ( i, ( pName, pType ) ) =
+                    case pType of
+                        Mono.MFunction _ _ _ ->
                             let
-                                flatParams =
-                                    params
-                                        |> List.indexedMap Tuple.pair
-                                        |> List.filterMap
-                                            (\( i, ( pName, pType ) ) ->
-                                                case pType of
-                                                    Mono.MFunction _ _ _ ->
-                                                        let
-                                                            arity =
-                                                                flatArrowArity pType
-                                                        in
-                                                        if paramLoopifiable pName arity body then
-                                                            Just ( i, arity )
-
-                                                        else
-                                                            Nothing
-
-                                                    _ ->
-                                                        Nothing
-                                            )
-                                        |> Dict.fromList
+                                arity =
+                                    flatArrowArity pType
                             in
-                            if Dict.isEmpty flatParams then
-                                ( acc, specId + 1 )
+                            if paramLoopifiable pName arity body then
+                                Just ( i, arity )
 
                             else
-                                ( Kv.insert specId (LoopifyInfo params body flatParams) acc, specId + 1 )
+                                Nothing
 
-                    _ ->
-                        ( acc, specId + 1 )
-            )
-            ( Kv.empty, 0 )
-            nodes
-            |> Tuple.first
+                        _ ->
+                            Nothing
+            in
+            if computeCost inlineConfig body > budget || referencesSpec specId body then
+                Nothing
+
+            else
+                case List.filterMap eliminable (List.indexedMap Tuple.pair params) of
+                    [] ->
+                        Nothing
+
+                    flatParams ->
+                        Just (LoopifyInfo params body (Dict.fromList flatParams))
+
+        _ ->
+            Nothing
 
 
 {-| Returns how many arguments a function type takes over all its stages: 2
@@ -2748,6 +3010,78 @@ loopifyDecider sF renames flatOldNames lambdas innerNames decider =
                 (loopifyDecider sF renames flatOldNames lambdas innerNames fallback)
 
 
+{-| What rewriting the callers of a specialization reads of it, besides whether it is
+recursive and its name. It is a function of the specialization's node (and
+`SpecId`) alone.
+
+`inline` is there when the node has a body that can be inlined, `arity` tells
+how many arguments it takes in one call, and `loopify` is there when loopification
+can copy it.
+
+-}
+type alias Summary =
+    { inline : Maybe InlineBody
+    , arity : Arity
+    , loopify : Maybe LoopifyInfo
+    }
+
+
+{-| A body that can be inlined (`getInlinableBody`), with its cost.
+
+`hofAdmitted` is whether only the budget for functions that call a function
+parameter admits it: it costs more than `postMonoThreshold`, no more than the larger
+of that and `hofThreshold`, and calls such a parameter.
+
+-}
+type alias InlineBody =
+    { params : List ( Name, Mono.MonoType )
+    , body : MonoExpr
+    , member : Maybe Int
+    , cost : Int
+    , hofAdmitted : Bool
+    }
+
+
+{-| How many arguments a specialization takes in one call: a number, as many as the
+global it is an alias of, or not known.
+-}
+type Arity
+    = Takes Int
+    | AliasOf SpecId
+    | UnknownArity
+
+
+{-| Returns the summary of the specialization `specId`, whose node is `node`.
+-}
+summaryOf : Config.InlineConfig -> SpecId -> MonoNode -> Summary
+summaryOf inlineConfig specId node =
+    { inline =
+        case getInlinableBody node of
+            Just ( params, body, member ) ->
+                let
+                    cost =
+                        computeCost inlineConfig body
+                in
+                Just
+                    { params = params
+                    , body = body
+                    , member = member
+                    , cost = cost
+
+                    -- Ordered so that the body is scanned only when it is over the general budget.
+                    , hofAdmitted =
+                        (cost > inlineConfig.postMonoThreshold)
+                            && (cost <= inlineConfig.hofThreshold)
+                            && hasCalledFunctionParam params body
+                    }
+
+            Nothing ->
+                Nothing
+    , arity = arityOf node
+    , loopify = loopifyInfoOf inlineConfig specId node
+    }
+
+
 {-| Returns the context to start rewriting `nodes` with: the inline
 candidates, spec arities and loopifiable specializations computed once from
 `nodes`, the settings of `inlineConfig`, metrics in which only `loopifiable` is
@@ -2764,8 +3098,8 @@ the configured names, less the blacklisted ones, resolved against
 `rootPackage`, the package a bare name means.
 
 -}
-initRewriteCtx : Config.InlineConfig -> String -> Array (Maybe MonoNode) -> Mono.SpecializationRegistry -> CallGraph -> Int -> RewriteCtx
-initRewriteCtx inlineConfig rootPackage nodes registry callGraph nextLambdaIndex =
+initRewriteCtx : Config.InlineConfig -> String -> Array (Maybe Summary) -> Mono.SpecializationRegistry -> CallGraph -> Int -> RewriteCtx
+initRewriteCtx inlineConfig rootPackage summaries registry callGraph nextLambdaIndex =
     let
         -- Effective whitelist: built-in defaults plus config additions, minus
         -- the config blacklist (see Compiler.Config.InlineConfig), resolved
@@ -2779,114 +3113,55 @@ initRewriteCtx inlineConfig rootPackage nodes registry callGraph nextLambdaIndex
         blacklistNames =
             resolveInlineNames rootPackage inlineConfig.blacklist
 
-        -- The budget of a candidate that calls a function parameter. `max`,
-        -- so that it is never below the general budget.
-        hofBudget =
-            max inlineConfig.postMonoThreshold inlineConfig.hofThreshold
+        nameOf : SpecId -> Maybe Mono.Global
+        nameOf specId =
+            Array.get specId registry.reverseMapping
+                |> Maybe.andThen identity
+                |> Maybe.map Tuple.first
+
+        -- A blacklisted global is no candidate at all, not merely off the whitelist.
+        candidateOf : SpecId -> InlineBody -> Maybe ( List ( Name, Mono.MonoType ), MonoExpr, ( Bool, Maybe Int ) )
+        candidateOf specId found =
+            let
+                named : InlineNameSet -> Bool
+                named names =
+                    nameOf specId |> Maybe.map (isWhitelisted names) |> Maybe.withDefault False
+
+                small =
+                    found.cost <= inlineConfig.postMonoThreshold
+
+                whitelisted =
+                    named effectiveWhitelist
+            in
+            if BitSet.member specId callGraph.isRecursive || not (small || found.hofAdmitted || whitelisted) || named blacklistNames then
+                Nothing
+
+            else
+                Just
+                    ( found.params
+                    , found.body
+                    , ( not small && not whitelisted && not (inlineConfig.partialHof && found.hofAdmitted), found.member )
+                    )
 
         candidates =
-            Array.indexedMap
-                (\specId maybeNode ->
-                    case maybeNode of
-                        Nothing ->
-                            Nothing
-
-                        Just node ->
-                            if BitSet.member specId callGraph.isRecursive then
-                                Nothing
-
-                            else
-                                case getInlinableBody node of
-                                    Nothing ->
-                                        Nothing
-
-                                    Just ( params, body, calleeMember ) ->
-                                        let
-                                            cost =
-                                                computeCost inlineConfig body
-
-                                            maybeGlobal =
-                                                Array.get specId registry.reverseMapping
-                                                    |> Maybe.andThen identity
-                                                    |> Maybe.map (\( g, _ ) -> g)
-
-                                            whitelisted =
-                                                maybeGlobal
-                                                    |> Maybe.map (isWhitelisted effectiveWhitelist)
-                                                    |> Maybe.withDefault False
-
-                                            -- A blacklisted global is no
-                                            -- candidate at all, not merely
-                                            -- off the whitelist.
-                                            blacklisted =
-                                                maybeGlobal
-                                                    |> Maybe.map (isWhitelisted blacklistNames)
-                                                    |> Maybe.withDefault False
-
-                                            -- Admitted only by the hof
-                                            -- budget. Ordered so that the
-                                            -- body scan runs only for a
-                                            -- candidate over the general
-                                            -- budget.
-                                            hofAdmitted =
-                                                cost
-                                                    > inlineConfig.postMonoThreshold
-                                                    && cost
-                                                    <= hofBudget
-                                                    && hasCalledFunctionParam params body
-
-                                            withinBudget =
-                                                cost <= inlineConfig.postMonoThreshold || hofAdmitted
-
-                                            exactOnly =
-                                                cost
-                                                    > inlineConfig.postMonoThreshold
-                                                    && not whitelisted
-                                                    && not (inlineConfig.partialHof && hofAdmitted)
-                                        in
-                                        if blacklisted || (not withinBudget && not whitelisted) then
-                                            Nothing
-
-                                        else
-                                            Just ( params, body, ( exactOnly, calleeMember ) )
-                )
-                nodes
+            Array.indexedMap (\specId summary -> summary |> Maybe.andThen .inline |> Maybe.andThen (candidateOf specId)) summaries
 
         specArities =
-            Array.map
-                (\maybeNode ->
-                    case maybeNode of
-                        Just (MonoDefine (MonoClosure info _ _) _) ->
-                            Just (List.length info.params)
-
-                        Just (MonoTailFunc params _ _) ->
-                            Just (List.length params)
-
-                        -- A kernel alias (`and = Elm.Kernel.Bitwise.and`) or a
-                        -- global alias (`userAnd = Bitwise.and`) has no closure
-                        -- literal. Its arity is the kernel's flat arity, or the
-                        -- arity of the global it names, followed at most 4 links.
-                        Just (MonoDefine (MonoVarKernel _ _ _ _ kernelType) _) ->
-                            let
-                                n =
-                                    flatArrowArity kernelType
-                            in
-                            if n > 0 then
-                                Just n
-
-                            else
-                                Nothing
-
-                        Just (MonoDefine (MonoVarGlobal _ target _) _) ->
-                            aliasArity nodes 4 target
-
-                        _ ->
-                            Nothing
-                )
-                nodes
+            Array.map (Maybe.andThen (\summary -> arityFrom summaries 4 summary.arity)) summaries
 
         loopifiables =
-            buildLoopifiables inlineConfig nodes
+            Array.foldl
+                (\summary ( acc, specId ) ->
+                    case summary |> Maybe.andThen .loopify of
+                        Just info ->
+                            ( Kv.insert specId info acc, specId + 1 )
+
+                        Nothing ->
+                            ( acc, specId + 1 )
+                )
+                ( Kv.empty, 0 )
+                summaries
+                |> Tuple.first
     in
     { inlineCandidates = candidates
     , specArities = specArities
@@ -5414,7 +5689,8 @@ tryInlineCall callRegion ctx specId args resultType =
                             wrapInLetsForInline bindings newClosure newClosureType
                     in
                     if exceedsStageArity remainingParams newCaptures then
-                        ( Nothing, bumpDeclinedArityCap ctx )
+                        -- Declined for what its body captures, so the body counts as read.
+                        ( Nothing, recordCopy specId (bumpDeclinedArityCap ctx) )
 
                     else
                         ( Just inlined

@@ -92,6 +92,7 @@ import Compiler.MonoOpt.KnownCtorCase as KnownCtorCase
 import Compiler.MonoOpt.NullableMaybe as NullableMaybe
 import Compiler.MonoOpt.TaggedUnions as TaggedUnions
 import Compiler.MonoOpt.Representation as Representation
+import Compiler.MonoOpt.RepresentationChoice as RepresentationChoice
 import Compiler.MonoOpt.Staging as Staging
 import Compiler.Monomorphize.Diff as MonoDiff
 import Compiler.Monomorphize.Prune as Prune
@@ -164,6 +165,11 @@ prepareRoot ecoConfig rootHome typedGraph =
 
 {-| What `preMono` returns: the rewritten graph with its id state, and each
 pass's metrics. A pass that was not run reports its `emptyMetrics`.
+
+`etaFacts` is what the η-expansion read of a global that a body names
+(`EtaExpand.runWithFacts`). It is `Nothing` when a pass ran whose reads of other
+definitions are not known: the pre-mono inliner, which copies their bodies.
+
 -}
 type alias PreMono =
     { assigned : EntryPrep.Assigned
@@ -172,6 +178,7 @@ type alias PreMono =
     , debugValues : TypedDebugValues.Metrics
     , kernelValues : TypedKernelValues.Metrics
     , inline : InlineSimplify.Metrics
+    , etaFacts : Maybe (TOpt.Global -> List Int)
     }
 
 
@@ -217,16 +224,16 @@ preMono ecoConfig assignedRaw =
             else
                 ( assignedRaw, AliasForward.emptyMetrics )
 
-        ( assignedEta, etaMetrics ) =
+        ( assignedEta, etaMetrics, etaFacts ) =
             if ecoConfig.inline.etaExpand || ecoConfig.inline.report then
                 let
-                    ( gEta, stateEta, metrics ) =
-                        EtaExpand.runWith ecoConfig.names.stable ecoConfig.inline assigned0.mvarState assigned0.graph
+                    done =
+                        EtaExpand.runWithFacts ecoConfig.names.stable ecoConfig.inline assigned0.mvarState assigned0.graph
                 in
-                ( { assigned0 | graph = gEta, mvarState = stateEta }, metrics )
+                ( { assigned0 | graph = done.graph, mvarState = done.state }, done.metrics, done.facts )
 
             else
-                ( assigned0, EtaExpand.emptyMetrics )
+                ( assigned0, EtaExpand.emptyMetrics, \_ -> [] )
 
         ( assignedDebug, debugMetrics ) =
             let
@@ -259,6 +266,12 @@ preMono ecoConfig assignedRaw =
     , debugValues = debugMetrics
     , kernelValues = kernelMetrics
     , inline = preInlineMetrics
+    , etaFacts =
+        if ecoConfig.inline.preMono then
+            Nothing
+
+        else
+            Just etaFacts
     }
 
 
@@ -501,143 +514,63 @@ representation ecoConfig typeEnv graph =
 
         tagNeeded =
             ecoConfig.repr.taggedUnions || ecoConfig.repr.census /= Nothing
-
-        -- The tagged unions are chosen last, on the graph after erasure and the nullable choice. The
-        -- meets may be those carried over the erasure, since the nullable rewrite changes no type. The
-        -- kernel-visibility set must be that of the graph itself: a carried one can miss an instance
-        -- the erasure exposes (a wrapper of a type variable, whose field the closure does not follow,
-        -- erased to a type whose fields it does).
-        withCensusKv kvFinal meetsFinal g =
-            let
-                (Mono.MonoGraph r) =
-                    g
-
-                repr =
-                    r.repr
-            in
-            if not tagNeeded then
-                ( g, [] )
-
-            else
-                let
-                    tagChoice =
-                        TaggedUnions.choose kvFinal meetsFinal repr.nullable r.ctorShapes
-
-                    withTagged =
-                        if ecoConfig.repr.taggedUnions then
-                            { repr | tagged = TaggedUnions.taggedForms tagChoice }
-
-                        else
-                            repr
-
-                    withCensus =
-                        case ecoConfig.repr.census of
-                            Just _ ->
-                                { withTagged
-                                    | kernelVisible = KernelVisible.ctorList kvFinal
-                                    , tagCensus = TaggedUnions.censusLabels r.ctorShapes tagChoice
-                                }
-
-                            Nothing ->
-                                withTagged
-                in
-                ( Mono.MonoGraph { r | repr = withCensus }
-                , if ecoConfig.repr.taggedUnions && ecoConfig.inline.report then
-                    [ TaggedUnions.renderStats tagChoice ]
-
-                  else
-                    []
-                )
     in
-    if not anyPass && not checks then
-        Ok
-            (if tagNeeded then
-                withCensusKv (KernelVisible.compute typeEnv graph) (RepresentationMeets.collect graph) graph
-
-             else
-                ( graph, [] )
-            )
+    if not anyPass && not checks && not tagNeeded then
+        Ok ( graph, [] )
 
     else
         let
-            -- Kernel visibility and the meets are taken on the graph before the passes. The nullable
-            -- choice gets both carried over the erasure, and the tagged-union choice the meets. Under
-            -- `checks` those choices are compared with ones made from the meets of the erased graph.
-            kv =
-                if anyPass || tagNeeded then
-                    KernelVisible.compute typeEnv graph
+            (Mono.MonoGraph given) =
+                graph
 
-                else
-                    KernelVisible.empty
+            program : RepresentationChoice.Program
+            program =
+                { ctorShapes = given.ctorShapes, flagsType = given.flagsType, flagsDecoder = given.flagsDecoder }
 
-            meets =
-                if anyPass || tagNeeded then
-                    RepresentationMeets.collect graph
+            facts : Array.Array (Maybe RepresentationChoice.Facts)
+            facts =
+                Array.map (Maybe.map RepresentationChoice.factsOfNode) given.nodes
 
-                else
-                    []
+            -- The decisions first, from the facts alone, then one rewrite of the nodes for the erasure and
+            -- the nullable types (`Representation.run`).
+            inputs : RepresentationChoice.Inputs
+            inputs =
+                RepresentationChoice.inputsOf program facts
 
-            -- The decisions first (`EraseWrappers.plan`, `NullableMaybe.choose`), then one rewrite of the
-            -- nodes for both (`Representation.run`).
+            decide : RepresentationChoice.Inputs -> RepresentationChoice.Choices
+            decide given1 =
+                RepresentationChoice.choose ecoConfig typeEnv program given1 (Array.map (Maybe.andThen .ctor) facts)
+
+            choices : RepresentationChoice.Choices
+            choices =
+                decide inputs
+
             plan =
-                if ecoConfig.repr.eraseWrappers then
-                    EraseWrappers.plan
-                        (if ecoConfig.repr.eraseUnboxed then
-                            { allowUnboxed = True
-                            , meetsOk = EraseWrappers.consistentWith meets
-                            , meets = meets
-                            }
-
-                         else
-                            { allowUnboxed = False, meetsOk = identity, meets = meets }
-                        )
-                        kv
-                        graph
-
-                else
-                    EraseWrappers.noPlan graph
+                choices.plan
 
             erasing =
                 not (EraseWrappers.erasableIsEmpty plan.erasable)
 
-            -- Erasure changes the instantiations the set and the meets hold (`Maybe (W Rec)` becomes
-            -- `Maybe Rec`), so both are carried over it.
-            ( kvErased, meetsErased ) =
-                if erasing then
-                    ( EraseWrappers.translateKv plan.erasable kv
-                    , RepresentationMeets.translate (EraseWrappers.eraseType plan.erasable) meets
-                    )
-
-                else
-                    ( kv, meets )
-
             nullOpts =
                 { userTypes = ecoConfig.repr.nullableUser }
 
-            choice =
-                if ecoConfig.repr.nullableMaybe then
-                    Just (NullableMaybe.choose nullOpts kvErased meetsErased plan.ctorShapes)
-
-                else
-                    Nothing
-
             ( nulled, eraseStats, nullStats ) =
-                Representation.run plan choice graph
+                Representation.run plan choices.nullable graph
 
             -- Built only under `inline.report`, since the census walks every meet.
-            -- The passes never see a move-only meet (`RepresentationMeets.collect`); the report counts
+            -- The passes never see a move-only meet (`RepresentationMeets.ofFacts`); the report counts
             -- them from a collection that keeps them.
             eraseReport =
                 if ecoConfig.repr.eraseWrappers && ecoConfig.inline.report then
                     let
                         allMeets =
-                            RepresentationMeets.collectWithMoveOnly graph
+                            RepresentationMeets.ofFacts True (Array.map (Maybe.map .meets) facts)
                     in
                     [ EraseWrappers.renderStats { eraseStats | skippedMoveOnly = List.length (List.filter RepresentationMeets.movesOnly allMeets) }
                         ++ "; kernel-visible type constructors "
-                        ++ String.fromInt (KernelVisible.size kv)
+                        ++ String.fromInt (KernelVisible.size choices.kernelVisible)
                         ++ " (from "
-                        ++ String.fromInt (KernelVisible.rootCount kv)
+                        ++ String.fromInt (KernelVisible.rootCount choices.kernelVisible)
                         ++ " root types); meets "
                         ++ String.fromInt (List.length allMeets)
                     , meetsVarCensus allMeets
@@ -654,9 +587,10 @@ representation ecoConfig typeEnv graph =
                     Nothing ->
                         []
 
-            -- The carried-over meets against a second collection on the erased graph: the two meet lists
-            -- must hold the same meets (by layout keys and `root`), and the nullable and tagged-union
-            -- decisions taken from them must be the same. The kernel-visibility set is not compared: a
+            -- The carried-over meets against a second collection on the erased graph: every meet of the
+            -- second must be among the carried ones (by layout keys and `root`), and the nullable and
+            -- tagged-union decisions taken from the two must be the same. The carried list may hold more,
+            -- those of an expression that the erasure removed (`RepresentationMeets.translate`). The kernel-visibility set is not compared: a
             -- second collection can hold more (it descends into the field of an erased wrapper
             -- standing for a kernel's type variable, e.g. `Maybe String` in `Bytes.decode`'s `Maybe W`,
             -- `type W = W (Maybe String)`), so each comparison uses one set on both sides.
@@ -690,10 +624,10 @@ representation ecoConfig typeEnv graph =
                                     |> Set.fromList
 
                             carriedKeys =
-                                meetKeys meetsErased
+                                meetKeys choices.meetsErased
 
-                            recollectedKeys =
-                                meetKeys meetsRecollected
+                            missing =
+                                Set.diff (meetKeys meetsRecollected) carriedKeys
 
                             nullableKeys (Mono.MonoGraph r) =
                                 Mono.layoutMapFoldl (\t _ acc -> Mono.toComparableLayoutType t :: acc) [] r.repr.nullable
@@ -701,7 +635,7 @@ representation ecoConfig typeEnv graph =
 
                             decisionDiffers =
                                 ecoConfig.repr.nullableMaybe
-                                    && (nullableKeys (Tuple.first (NullableMaybe.run nullOpts kvErased meetsRecollected erased))
+                                    && (nullableKeys (Tuple.first (NullableMaybe.run nullOpts choices.kernelVisibleErased meetsRecollected erased))
                                             /= nullableKeys nulled
                                        )
 
@@ -720,27 +654,27 @@ representation ecoConfig typeEnv graph =
                                     |> Set.fromList
 
                             tagDiffers =
-                                tagNeeded && tagKeys kvRecollected meetsErased /= tagKeys kvRecollected meetsRecollected
+                                tagNeeded && tagKeys kvRecollected choices.meetsErased /= tagKeys kvRecollected meetsRecollected
 
                             sample keys =
                                 Set.toList keys |> List.take 5 |> String.join "; "
                         in
                         List.filterMap identity
-                            [ if carriedKeys == recollectedKeys then
+                            [ if Set.isEmpty missing then
                                 Nothing
 
                               else
-                                Just
-                                    ("representation: the meets carried over the erasure differ from a second collection; only carried: "
-                                        ++ sample (Set.diff carriedKeys recollectedKeys)
-                                        ++ "; only recollected: "
-                                        ++ sample (Set.diff recollectedKeys carriedKeys)
-                                    )
+                                Just ("representation: the meets carried over the erasure lack some of a second collection: " ++ sample missing)
                             , if decisionDiffers then
                                 Just "representation: the nullable types chosen from the kernel-visibility set and meets carried over the erasure differ from those chosen from a second collection"
 
                               else
                                 Nothing
+                            , if KernelVisible.sameAs kvRecollected (RepresentationChoice.kernelVisibleAfter typeEnv inputs plan) then
+                                Nothing
+
+                              else
+                                Just "representation: the kernel-visible types closed from the erased roots differ from those of the erased graph"
                             , if tagDiffers then
                                 Just "representation: the tagged unions chosen with the meets carried over the erasure differ from those chosen with a second collection"
 
@@ -750,6 +684,17 @@ representation ecoConfig typeEnv graph =
 
                     _ ->
                         []
+
+            -- The decisions may not depend on the order of the inputs or on how often each is given: a build that
+            -- keeps the inputs of the last one has neither.
+            orderViolations : List String
+            orderViolations =
+                if checks then
+                    List.map ((++) "representation: decided otherwise from the same inputs, each once and in reverse: ")
+                        (RepresentationChoice.differences choices (decide (RepresentationChoice.distinct inputs)))
+
+                else
+                    []
 
             -- RepresentationMeets reports the meets of the graph as it is. Some exist before any pass
             -- (a spec that keeps a type variable nothing fixed, reached by a concrete view whose values
@@ -765,7 +710,7 @@ representation ecoConfig typeEnv graph =
                             before =
                                 Set.fromList (RepresentationMeets.validate graph)
                         in
-                        ( carryViolations ++ EraseWrappers.check nulled ++ List.filter (\v -> not (Set.member v before)) after, [] )
+                        ( orderViolations ++ carryViolations ++ EraseWrappers.check nulled ++ List.filter (\v -> not (Set.member v before)) after, [] )
 
                     else
                         ( [], [ "repr-validate: " ++ String.fromInt (List.length after) ++ " pre-existing interior meets of differing slot kinds" ++ String.concat (List.map (\v -> "\n  " ++ v) after) ] )
@@ -777,15 +722,12 @@ representation ecoConfig typeEnv graph =
             [] ->
                 let
                     ( final, tagReport ) =
-                        withCensusKv
-                            (if erasing then
-                                KernelVisible.compute typeEnv nulled
+                        case choices.tagged of
+                            Just tagged ->
+                                recordTagged ecoConfig choices.kernelVisibleFinal tagged nulled
 
-                             else
-                                kv
-                            )
-                            meetsErased
-                            nulled
+                            Nothing ->
+                                ( nulled, [] )
                 in
                 Ok ( final, eraseReport ++ nullReport ++ tagReport ++ baselineReport )
 
@@ -797,6 +739,42 @@ representation ecoConfig typeEnv graph =
                         ++ String.join "\n" violations
                     )
 
+
+
+{-| Records the tagged unions in the graph, if they are used, and what the census of the
+constructors needs, if there is one. The strings are report lines.
+-}
+recordTagged : Config.EcoConfig -> KernelVisible.KvSet -> TaggedUnions.TagChoice -> Mono.MonoGraph -> ( Mono.MonoGraph, List String )
+recordTagged ecoConfig kernelVisible tagged (Mono.MonoGraph r) =
+    let
+        repr =
+            r.repr
+
+        withTagged =
+            if ecoConfig.repr.taggedUnions then
+                { repr | tagged = TaggedUnions.taggedForms tagged }
+
+            else
+                repr
+
+        withCensus =
+            case ecoConfig.repr.census of
+                Just _ ->
+                    { withTagged
+                        | kernelVisible = KernelVisible.ctorList kernelVisible
+                        , tagCensus = TaggedUnions.censusLabels r.ctorShapes tagged
+                    }
+
+                Nothing ->
+                    withTagged
+    in
+    ( Mono.MonoGraph { r | repr = withCensus }
+    , if ecoConfig.repr.taggedUnions && ecoConfig.inline.report then
+        [ TaggedUnions.renderStats tagged ]
+
+      else
+        []
+    )
 
 
 -- ============================================================================
@@ -834,16 +812,32 @@ inline ecoConfig monoGraph0 =
                     { cfg | blacklist = cfg.blacklist ++ extra }
 
         -- The report counts also list the bodies copied (`Metrics.copies`), which the check of value 8
-        -- in `test.loopCheck` needs.
+        -- in `test.loopCheck` needs, and that of value 64.
+        checked =
+            modBy 2 (ecoConfig.test.loopCheck // 64) == 1
+
         reportedConfig =
-            { effectiveInlineConfig | report = effectiveInlineConfig.report || modBy 2 (ecoConfig.test.loopCheck // 8) == 1 }
+            { effectiveInlineConfig | report = effectiveInlineConfig.report || modBy 2 (ecoConfig.test.loopCheck // 8) == 1 || checked }
     in
     let
         monoGraph1 =
             FloatMinMax.rewrite monoGraph0
     in
     if ecoConfig.inline.postMono then
-        MonoInlineSimplify.optimize reportedConfig monoGraph1
+        let
+            ( Mono.MonoGraph optimized, metrics ) =
+                MonoInlineSimplify.optimize reportedConfig monoGraph1
+        in
+        if checked then
+            ( Mono.MonoGraph
+                { optimized
+                    | nameCensus = Dict.union (Dict.fromList (MonoInlineSimplify.aloneCounts reportedConfig monoGraph1 (Mono.MonoGraph optimized) metrics)) optimized.nameCensus
+                }
+            , metrics
+            )
+
+        else
+            ( Mono.MonoGraph optimized, metrics )
 
     else
         ( monoGraph1, MonoInlineSimplify.emptyMetrics )

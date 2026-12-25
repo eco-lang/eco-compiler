@@ -18,7 +18,7 @@ appearance. The types of the expressions in the body are kept, annotations
 included. A stamp across two different bodies would show only when the wrong
 code ran.
 
-Each of the first four tests runs `AbiCloning.abiCloningPass`, with its census
+Each of the first five tests runs `AbiCloning.abiCloningPass`, with its census
 and report switches on, over a graph of one `MonoDefine` node whose body is a
 list of three expressions: two closures carrying member 99991 with distinct
 lambda ids, each taking one `Int` parameter `x`, and one call that applies a
@@ -48,6 +48,11 @@ The tests establish:
     a call whose argument's wrapper it erased) and one not: nothing is
     stamped, and there is one body decline. Such closures print differently
     though their code is otherwise equal.
+  - Two closures with no captures whose bodies are references to the specs 7
+    and 8, of one type: nothing is stamped, and there is one body decline. The
+    registry has no symbol for either, so bodies that refer to different specs
+    count as different even when those have no name. With both bodies a
+    reference to spec 7 the call is stamped.
   - The second test's expressions, followed by calls through a two-member set,
     an `LTop` and an `LVar` callee, run once with the report switch on and
     once with it off: with it on, the six report tallies (`declineByMember`,
@@ -75,8 +80,8 @@ import Kv
 import Test exposing (Test)
 
 
-{-| The five tests described in the module docstring: one for each of four pairs
-of closures, and one for the report switch.
+{-| The six tests described in the module docstring: one for each of five kinds of
+pair of closures, and one for the report switch.
 -}
 suite : Test
 suite =
@@ -147,6 +152,21 @@ suite =
                     , \s -> Expect.equal 1 s.multiInstanceGroups
                     ]
                     stats
+        , Test.test "bodies that refer to different specs without symbols: bodyMismatch decline" <|
+            \() ->
+                let
+                    referring first second =
+                        statsOf
+                            [ mkClosure 1 member [] (Mono.MonoVarGlobal A.zero first Mono.MInt) Mono.MInt
+                            , mkClosure 2 member [] (Mono.MonoVarGlobal A.zero second Mono.MInt) Mono.MInt
+                            , callSite Mono.MInt
+                            ]
+                in
+                Expect.all
+                    [ \_ -> Expect.equal ( 0, 1 ) (outcome (referring 7 8))
+                    , \_ -> Expect.equal ( 1, 0 ) (outcome (referring 7 7))
+                    ]
+                    ()
         , Test.test "the report tallies are filled only with the report switch on" <|
             \() ->
                 let
@@ -316,6 +336,14 @@ callThrough anno =
         [ Mono.MonoLiteral (Mono.LInt 1) Mono.MInt ]
         Mono.MInt
         Mono.defaultCallInfo
+
+
+{-| Returns how many calls were stamped, and how many were declined because the
+bodies differ.
+-}
+outcome : AbiCloning.AbiCloningStats -> ( Int, Int )
+outcome stats =
+    ( stats.dispatchUpgraded, stats.declinedBodyMismatch )
 
 
 {-| Returns the pass's counters for a graph holding the given expressions. It

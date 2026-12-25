@@ -220,7 +220,8 @@ Parent: [compiler.md](compiler.md). Related: [bytes-fusion.md](bytes-fusion.md),
 
 Code:
 
-- `compiler/src/Compiler/GenerateMlir/Backend.elm`: entry points (`streamMlirBytecode`, `streamMlirToWriter`, the test-side `generateMlirModule`), `buildContext`, the batched streaming loop, and worker selection (`buildSretPromoted`, `buildPsplitPromoted`).
+- `compiler/src/Compiler/GenerateMlir/Backend.elm`: entry points (`streamMlirBytecode`, `streamMlirToWriter`, the test-side `generateMlirModule`), `buildContext`, and the batched streaming loop.
+- `compiler/src/Compiler/GenerateMlir/SpecFacts.elm`: what the whole-program choices need of each spec. Worker selection is in `StructReturn.elm`, `ParamSplit.elm` and `HashedSpine.elm`.
 - `compiler/src/Compiler/GenerateMlir/Context.elm`: generation state, scope fields and accumulators, kernel registration (`registerKernelInstance`, `insertKernelDecl`).
 - `compiler/src/Compiler/GenerateMlir/Types.elm`, `compiler/src/Compiler/IR/Mono/Abi.elm`: the ABI, SSA and heap rules (`monoTypeToAbi`, `canUnbox`, `computeCtorLayout`).
 - `compiler/src/Compiler/GenerateMlir/Expr.elm`: calls (`generateCall`), closures (`generateClosure`), case (`generateCase`), the boxing helpers (`coerceResultToType`, `boxArgsToEvaluatorParams`, `boxArgsForClosureBoundary`) and constant folding at a reference (`generateVarGlobal`, `generateConstThunkRef`).

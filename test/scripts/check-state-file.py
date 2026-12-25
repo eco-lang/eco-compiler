@@ -122,7 +122,8 @@ class Gate:
         return sorted(os.path.join(d, n) for d, _, names in os.walk(self.cache_dir(cwd)) for n in names if n.endswith(".ecuk"))
 
     def state_file(self, name, cwd):
-        found = self.files(cwd)
+        # The definitions file, which lies beside it, starts with its name after the entry's header; check-definitions.py tests it.
+        found = [p for p in self.files(cwd) if b"definitions 1" not in read(p)[112:128]]
         if len(found) != 1:
             self.fail(f"{name}: expected one state file, found {found}")
         return found[0]

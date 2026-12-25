@@ -3,6 +3,7 @@ module Compiler.Monomorphize.RepresentationMeets exposing
     , SlotKind(..), slotKindOf
     , movesOnly
     , validate
+    , NodeFacts, factsOfNode, ofFacts
     )
 
 {-| A pass that changes how the values of a type are represented has to know under
@@ -36,6 +37,7 @@ body, and the arguments and result of a direct kernel call.
 @docs SlotKind, slotKindOf
 @docs movesOnly
 @docs validate
+@docs NodeFacts, factsOfNode, ofFacts
 
 -}
 
@@ -160,78 +162,156 @@ collectWithMoveOnly graph =
 -}
 collectWith : Bool -> Mono.MonoGraph -> List Meet
 collectWith keepMoveOnly (Mono.MonoGraph g) =
+    ofFacts keepMoveOnly (Array.map (Maybe.map factsOfNode) g.nodes)
+
+
+{-| What the meets of a program take from one node.
+
+  - `nodeType` is the node's type as a use of it sees it, and the origin of a meet
+    with it.
+  - `uses` are the uses of globals in its body, each with the type it has there.
+  - `meets` are its meets, those between a use of a global and the global's node
+    left out: they need the other node's `nodeType` too. Their `spec` is not set.
+
+-}
+type alias NodeFacts =
+    { nodeType : ( Mono.MonoType, Via )
+    , uses : List ( Mono.SpecId, Mono.MonoType )
+    , meets : List Meet
+    }
+
+
+{-| Returns the facts of a node, which are a function of the node alone.
+-}
+factsOfNode : Mono.MonoNode -> NodeFacts
+factsOfNode node =
+    { nodeType = nodeTypeOf node
+    , uses = usesOf node
+    , meets = nodeMeets node []
+    }
+
+
+{-| Returns the meets of the program whose nodes have the facts `facts`, by
+`SpecId`, with those that `movesOnly` holds for when `keepMoveOnly` is `True`.
+-}
+ofFacts : Bool -> Array.Array (Maybe NodeFacts) -> List Meet
+ofFacts keepMoveOnly facts =
     let
-        -- Each node's type once, not at every reference to it (a constructor's is built).
-        nodeTypes : Array.Array (Maybe ( Mono.MonoType, Via ))
-        nodeTypes =
-            Array.map (Maybe.andThen nodeTypeOfNode) g.nodes
+        keep : Int -> Meet -> List Meet -> List Meet
+        keep i m acc =
+            if keepMoveOnly || not (movesOnly m) then
+                { m | spec = i } :: acc
 
-        nodeTypeOf : Int -> Maybe ( Mono.MonoType, Via )
-        nodeTypeOf specId =
-            Array.get specId nodeTypes |> Maybe.andThen identity
+            else
+                acc
 
-        nodeTypeOfNode : Mono.MonoNode -> Maybe ( Mono.MonoType, Via )
-        nodeTypeOfNode node =
-            case node of
-                Mono.MonoCtor _ shape t ->
-                    if List.isEmpty shape.fieldTypes then
-                        Just ( t, ViaOther )
+        useMeets : Int -> ( Mono.SpecId, Mono.MonoType ) -> List Meet -> List Meet
+        useMeets i ( specId, t ) acc =
+            case Array.get specId facts |> Maybe.andThen identity of
+                Just callee ->
+                    let
+                        ( nt, via ) =
+                            callee.nodeType
+                    in
+                    if Mono.eqKeyLayout t nt then
+                        acc
 
                     else
-                        Just ( Mono.mFunction Mono.topSynth shape.fieldTypes t, ViaOther )
+                        List.foldl (\m -> keep i { m | via = via }) acc (splitAt ("global->" ++ String.fromInt specId) t nt True [])
 
-                Mono.MonoEnum _ _ _ t ->
-                    Just ( t, ViaOther )
-
-                Mono.MonoDefine (Mono.MonoVarKernel _ _ home name _) _ ->
-                    Just ( Mono.nodeType node, ViaKernelAlias home name )
-
-                _ ->
-                    Just ( Mono.nodeType node, ViaOther )
+                Nothing ->
+                    acc
     in
     Array.foldl
-        (\maybeNode ( acc, i ) ->
-            case maybeNode of
-                Just node ->
-                    ( nodeMeets nodeTypeOf node []
-                        |> List.filterMap
-                            (\m ->
-                                if keepMoveOnly || not (movesOnly m) then
-                                    Just { m | spec = i }
-
-                                else
-                                    Nothing
-                            )
-                        |> (\ms -> ms ++ acc)
-                    , i + 1
-                    )
+        (\maybeFacts ( acc, i ) ->
+            case maybeFacts of
+                Just f ->
+                    ( List.foldl (useMeets i) (List.foldl (keep i) acc f.meets) f.uses, i + 1 )
 
                 Nothing ->
                     ( acc, i + 1 )
         )
         ( [], 0 )
-        g.nodes
+        facts
         |> Tuple.first
 
 
-{-| Adds to `acc` the meets of one node. `nodeTypeOf` gives the type of the node of
-a SpecId and the origin of a meet with it. A `MonoDefine`'s expression is also
-compared with the node's type; the other nodes' expressions are not.
+{-| Returns the type that a use of a node is compared with, and the origin of a
+meet with it.
 -}
-nodeMeets : (Int -> Maybe ( Mono.MonoType, Via )) -> Mono.MonoNode -> List Meet -> List Meet
-nodeMeets nodeTypeOf node acc =
+nodeTypeOf : Mono.MonoNode -> ( Mono.MonoType, Via )
+nodeTypeOf node =
     case node of
-        Mono.MonoDefine expr t ->
-            splitAt "define" (Mono.typeOf expr) t True (exprMeets nodeTypeOf Dict.empty expr acc)
+        Mono.MonoCtor _ shape t ->
+            if List.isEmpty shape.fieldTypes then
+                ( t, ViaOther )
 
-        Mono.MonoTailFunc params expr _ ->
-            exprMeets nodeTypeOf (Dict.fromList params) expr acc
+            else
+                ( Mono.mFunction Mono.topSynth shape.fieldTypes t, ViaOther )
+
+        Mono.MonoEnum _ _ _ t ->
+            ( t, ViaOther )
+
+        Mono.MonoDefine (Mono.MonoVarKernel _ _ home name _) _ ->
+            ( Mono.nodeType node, ViaKernelAlias home name )
+
+        _ ->
+            ( Mono.nodeType node, ViaOther )
+
+
+{-| Returns the uses of globals in a node's body, each with its type there.
+-}
+usesOf : Mono.MonoNode -> List ( Mono.SpecId, Mono.MonoType )
+usesOf node =
+    let
+        uses : Mono.MonoExpr -> List ( Mono.SpecId, Mono.MonoType )
+        uses =
+            Traverse.foldExpr
+                (\expr acc ->
+                    case expr of
+                        Mono.MonoVarGlobal _ specId t ->
+                            ( specId, t ) :: acc
+
+                        _ ->
+                            acc
+                )
+                []
+    in
+    case node of
+        Mono.MonoDefine expr _ ->
+            uses expr
+
+        Mono.MonoTailFunc _ expr _ ->
+            uses expr
 
         Mono.MonoPortIncoming expr _ ->
-            exprMeets nodeTypeOf Dict.empty expr acc
+            uses expr
 
         Mono.MonoPortOutgoing expr _ ->
-            exprMeets nodeTypeOf Dict.empty expr acc
+            uses expr
+
+        _ ->
+            []
+
+
+{-| Adds to `acc` the meets of one node, without those of its uses of globals. A
+`MonoDefine`'s expression is also compared with the node's type; the other nodes'
+expressions are not.
+-}
+nodeMeets : Mono.MonoNode -> List Meet -> List Meet
+nodeMeets node acc =
+    case node of
+        Mono.MonoDefine expr t ->
+            splitAt "define" (Mono.typeOf expr) t True (exprMeets Dict.empty expr acc)
+
+        Mono.MonoTailFunc params expr _ ->
+            exprMeets (Dict.fromList params) expr acc
+
+        Mono.MonoPortIncoming expr _ ->
+            exprMeets Dict.empty expr acc
+
+        Mono.MonoPortOutgoing expr _ ->
+            exprMeets Dict.empty expr acc
 
         _ ->
             acc
@@ -368,13 +448,14 @@ applied n t =
 
 {-| Adds to `acc` the meets in `expr` and the expressions inside it. `env` holds the
 types of the local variables in scope; a use of a variable that is not in it adds
-no meet. The definition of a local tail-recursive function does not add its name.
+no meet, and neither does a use of a global (`ofFacts` adds those). The definition of
+a local tail-recursive function does not add its name.
 -}
-exprMeets : (Int -> Maybe ( Mono.MonoType, Via )) -> Env -> Mono.MonoExpr -> List Meet -> List Meet
-exprMeets nodeTypeOf env expr acc =
+exprMeets : Env -> Mono.MonoExpr -> List Meet -> List Meet
+exprMeets env expr acc =
     let
         recur e a =
-            exprMeets nodeTypeOf env e a
+            exprMeets env e a
 
         children a =
             List.foldl recur a (Traverse.childrenOf expr)
@@ -384,19 +465,6 @@ exprMeets nodeTypeOf env expr acc =
             case Dict.get name env of
                 Just bound ->
                     splitAt "local" bound t True acc
-
-                Nothing ->
-                    acc
-
-        Mono.MonoVarGlobal _ specId t ->
-            case nodeTypeOf specId of
-                Just ( nt, via ) ->
-                    if Mono.eqKeyLayout t nt then
-                        acc
-
-                    else
-                        List.map (\m -> { m | via = via }) (splitAt ("global->" ++ String.fromInt specId) t nt True [])
-                            ++ acc
 
                 Nothing ->
                     acc
@@ -438,19 +506,19 @@ exprMeets nodeTypeOf env expr acc =
                 acc1 =
                     List.foldl (\( _, e, _ ) ac -> recur e ac) acc info.captures
             in
-            exprMeets nodeTypeOf env1 body acc1
+            exprMeets env1 body acc1
 
         Mono.MonoLet def body t ->
             let
                 ( env1, acc1 ) =
                     case def of
                         Mono.MonoDef name e ->
-                            ( Dict.insert name (Mono.typeOf e) env, exprMeets nodeTypeOf (Dict.insert name (Mono.typeOf e) env) e acc )
+                            ( Dict.insert name (Mono.typeOf e) env, exprMeets (Dict.insert name (Mono.typeOf e) env) e acc )
 
                         Mono.MonoTailDef _ params e ->
-                            ( env, exprMeets nodeTypeOf (List.foldl (\( n, pt ) d -> Dict.insert n pt d) env params) e acc )
+                            ( env, exprMeets (List.foldl (\( n, pt ) d -> Dict.insert n pt d) env params) e acc )
             in
-            splitAt "letBody" (Mono.typeOf body) t True (exprMeets nodeTypeOf env1 body acc1)
+            splitAt "letBody" (Mono.typeOf body) t True (exprMeets env1 body acc1)
 
         Mono.MonoDestruct (Mono.MonoDestructor name path ty) inner t ->
             let
@@ -460,7 +528,7 @@ exprMeets nodeTypeOf env expr acc =
                 acc1 =
                     pathRootMeet env path (splitAt "destructPath" (Mono.getMonoPathType path) ty True acc)
             in
-            splitAt "destructBody" (Mono.typeOf inner) t True (exprMeets nodeTypeOf env1 inner acc1)
+            splitAt "destructBody" (Mono.typeOf inner) t True (exprMeets env1 inner acc1)
 
         Mono.MonoCase _ _ decider jumps t ->
             let

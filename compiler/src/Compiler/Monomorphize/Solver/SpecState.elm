@@ -1,5 +1,5 @@
 module Compiler.Monomorphize.Solver.SpecState exposing
-    ( Input, noInput, Output, noOutput, outputLine, modeFor
+    ( Input, noInput, Output, noOutput, outputLine, computedLine, modeFor
     , File, parse, encode
     , Warm, load, install, isTaken
     , Written, write, unchanged
@@ -43,7 +43,7 @@ So a build that installed records can write the bytes that a build from nothing
 would. To do that, `write` copies the node of an installed record without
 decoding it, and renumbers only the lists that lead from it to the tables.
 
-@docs Input, noInput, Output, noOutput, outputLine, modeFor
+@docs Input, noInput, Output, noOutput, outputLine, computedLine, modeFor
 @docs keepFacts
 
 
@@ -79,6 +79,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Typed.TypeVars as Vars
+import Compiler.Monomorphize.Solver.DefFacts as DefFacts
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (S)
 import Compiler.Monomorphize.Solver.MonoKeys as MonoKeys
 import Compiler.Monomorphize.Solver.ReadSet as ReadSet
@@ -94,12 +95,14 @@ import Utils.Bytes.Encode as UE
 
 
 {-| What a build gives the monomorphizer: what to do with the state file
-(`Config.NamesConfig.specState`), and the file of the last build, if there is
-one.
+(`Config.NamesConfig.specState`), the file of the last build, if there is one,
+and what the definitions file needs (`DefFacts`); without it every signature is
+inferred and every definition hashed.
 -}
 type alias Input =
     { mode : Config.UnitCache
     , bytes : Maybe Bytes
+    , definitions : Maybe DefFacts.Source
     }
 
 
@@ -107,14 +110,16 @@ type alias Input =
 -}
 noInput : Input
 noInput =
-    { mode = Config.CacheOff, bytes = Nothing }
+    { mode = Config.CacheOff, bytes = Nothing, definitions = Nothing }
 
 
-{-| What the monomorphizer gives back: the state file to write, if there is one
-to write, and counts for the `STATE` line of `--stats`.
+{-| What the monomorphizer gives back: the state file and the
+definitions file to write, each if it changed, and counts for the `STATE` line of `--stats`.
 -}
 type alias Output =
     { bytes : Maybe Bytes
+    , definitions : Maybe Bytes
+    , computed : List String -- the modules whose definitions were computed anew
     , counts : List ( String, Int )
     }
 
@@ -123,7 +128,7 @@ type alias Output =
 -}
 noOutput : Output
 noOutput =
-    { bytes = Nothing, counts = [] }
+    { bytes = Nothing, definitions = Nothing, computed = [], counts = [] }
 
 
 {-| Returns the counts as one line, each as `name=count`.
@@ -131,6 +136,18 @@ noOutput =
 outputLine : Output -> String
 outputLine o =
     String.join " " (List.map (\( k, n ) -> k ++ "=" ++ String.fromInt n) o.counts)
+
+
+{-| The names of the modules whose definitions were computed anew, when they are
+some and few.
+-}
+computedLine : Output -> Maybe String
+computedLine o =
+    if List.isEmpty o.computed || List.length o.computed > 40 then
+        Nothing
+
+    else
+        Just ("DEFINITIONS computed " ++ String.join " " o.computed)
 
 
 {-| Returns what the state file does in a build. That is `names.specState`, or
@@ -529,9 +546,11 @@ Each spec of the file whose type and global can be read is filed in the
 registry, so that a demand for it finds it under its number. Filing schedules
 nothing.
 
+`facts` are facts of this program known before (`ReadSet.reader`).
+
 -}
-load : File -> S -> Maybe ( Warm, S )
-load file s0 =
+load : Maybe ReadSet.Table -> File -> S -> Maybe ( Warm, S )
+load facts file s0 =
     if file.entry /= entryOf s0 then
         Nothing
 
@@ -560,7 +579,7 @@ load file s0 =
                 MonoKeys.drainLogs s2
 
             ( reader, table0 ) =
-                ReadSet.reader s3
+                ReadSet.reader facts s3
 
             check : Stored -> Checked -> Checked
             check spec acc =
@@ -868,10 +887,10 @@ writesOf s specId =
 
 {-| Makes the file of a drained run `s`, whose signatures are all inferred and
 whose reachable specs are `live`. The records of specs that were installed from
-the old file are copied from it.
+the old file are copied from it. `facts` are as in `load`.
 -}
-write : Maybe Warm -> List Mono.SpecId -> S -> Written
-write maybeWarm live s =
+write : Maybe ReadSet.Table -> Maybe Warm -> List Mono.SpecId -> S -> Written
+write facts maybeWarm live s =
     let
         ( reader, table0 ) =
             case maybeWarm of
@@ -879,7 +898,7 @@ write maybeWarm live s =
                     ( warm.reader, warm.table )
 
                 Nothing ->
-                    ReadSet.reader s
+                    ReadSet.reader facts s
 
         takenBody : Int -> Maybe ( Warm, Body )
         takenBody specId =
@@ -1021,7 +1040,8 @@ headOf ctx s ( _, key, sid ) ( acc, t ) =
                             Mono.specKeyType filing
 
                          else
-                            filing
+                            -- As `Engine.enqueueSpec` files a demand; a root was filed under its own type.
+                            Mono.widenSets filing
                         )
                         t1
             in

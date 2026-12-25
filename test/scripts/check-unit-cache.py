@@ -113,7 +113,7 @@ class Gate:
                     entries.append(p)
                 elif n.endswith(".mlirbc"):
                     frags.append(p)
-                elif n != "FORMAT":
+                elif n != "FORMAT" and not n.endswith(".ecum"):  # the manifests: check-store-sweep.py
                     self.fail(f"a stray file in the cache: {p}")
         return sorted(entries), sorted(frags)
 

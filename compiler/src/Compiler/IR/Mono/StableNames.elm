@@ -2,7 +2,7 @@ module Compiler.IR.Mono.StableNames exposing
     ( specSymbol, legacySpecSymbol, symbolOf, insertCafTag
     , assignSpecSymbols, SpecNaming, TypeHasher, typeToken, childToken, walkType, walkGlobal, hashSpecKey, renderSpecKey
     , setSymbol, derivedSymbol, cafSymbols, checkUnique, legacySymbolCount
-    , lambdaSymbol, legacyLambdaSymbol, LambdaNaming, lambdaSymbols, lambdaCensus
+    , lambdaSymbol, legacyLambdaSymbol, LambdaNaming, closureUids, lambdaSymbols, lambdaSymbolsOf, lambdaCensus
     , tailSymbol, lazySymbol, legacyTailSymbol, legacyLazySymbol
     , typeKey, typeKeyPair, typeDescSymbol
     , displayName, canonicalToMLIRName, sanitizeName
@@ -52,7 +52,7 @@ to the back end.
 @docs specSymbol, legacySpecSymbol, symbolOf, insertCafTag
 @docs assignSpecSymbols, SpecNaming, TypeHasher, typeToken, childToken, walkType, walkGlobal, hashSpecKey, renderSpecKey
 @docs setSymbol, derivedSymbol, cafSymbols, checkUnique, legacySymbolCount
-@docs lambdaSymbol, legacyLambdaSymbol, LambdaNaming, lambdaSymbols, lambdaCensus
+@docs lambdaSymbol, legacyLambdaSymbol, LambdaNaming, closureUids, lambdaSymbols, lambdaSymbolsOf, lambdaCensus
 @docs tailSymbol, lazySymbol, legacyTailSymbol, legacyLazySymbol
 @docs typeKey, typeKeyPair, typeDescSymbol
 @docs displayName, canonicalToMLIRName, sanitizeName
@@ -725,12 +725,48 @@ type alias LambdaNaming =
     }
 
 
-{-| Names the closures of the graph `nodes`. The owner of a closure is the
+{-| Returns the LambdaId uids of the closures of a node, in
+`Traverse.foldExprAccFirst` order: children before the node, so a node's own
+top-level closure comes last.
+-}
+closureUids : Mono.MonoNode -> List Int
+closureUids node =
+    case nodeExpr node of
+        Just expr ->
+            Traverse.foldExprAccFirst
+                (\acc e ->
+                    case e of
+                        Mono.MonoClosure info _ _ ->
+                            let
+                                (Mono.AnonymousLambda _ uid) =
+                                    info.lambdaId
+                            in
+                            uid :: acc
+
+                        _ ->
+                            acc
+                )
+                []
+                expr
+                |> List.reverse
+
+        Nothing ->
+            []
+
+
+{-| Names the closures of the graph `nodes` (`lambdaSymbolsOf`).
+-}
+lambdaSymbols : SpecializationRegistry -> Array (Maybe Mono.MonoNode) -> LambdaNaming
+lambdaSymbols registry nodes =
+    lambdaSymbolsOf registry (Array.map (Maybe.map closureUids) nodes)
+
+
+{-| Names the closures of a program, given those of each specialization
+(`closureUids`) by SpecId. The owner of a closure is the
 specialization whose node holds it: a CAF that global optimization split off a
 define, or a hoisted CAF, owns the closures moved into it, and an inlined copy of
 a closure is owned by the specialization it was copied into. The `k`-th closure
-of an owner, counted from 0 in `Traverse.foldExprAccFirst` order (children before
-the node, so a node's own top-level closure comes last), is
+of an owner, counted from 0, is
 `lambdaSymbol ownerSym k`, where `ownerSym` is the owner's `registry.symbols`
 entry.
 
@@ -744,85 +780,72 @@ The top-level closure of a define is named too, although it is emitted under
 the specialization's own symbol; counting it keeps the ordinals simple.
 
 -}
-lambdaSymbols : SpecializationRegistry -> Array (Maybe Mono.MonoNode) -> LambdaNaming
-lambdaSymbols registry nodes =
+lambdaSymbolsOf : SpecializationRegistry -> Array (Maybe (List Int)) -> LambdaNaming
+lambdaSymbolsOf registry closures =
     let
-        nameIn : String -> ( Int, LambdaNaming ) -> Mono.MonoExpr -> ( Int, LambdaNaming )
-        nameIn owner (( k, naming ) as acc) expr =
-            case expr of
-                Mono.MonoClosure info _ _ ->
+        name : String -> Int -> ( Int, LambdaNaming ) -> ( Int, LambdaNaming )
+        name owner uid ( k, naming ) =
+            let
+                sym =
+                    lambdaSymbol owner k
+            in
+            case Dict.get uid naming.symbols of
+                Nothing ->
+                    ( k + 1
+                    , { naming
+                        | symbols = Dict.insert uid sym naming.symbols
+                        , owners = Dict.insert sym owner naming.owners
+                      }
+                    )
+
+                Just other ->
                     let
-                        (Mono.AnonymousLambda _ uid) =
-                            info.lambdaId
+                        kept =
+                            min sym other
 
-                        sym =
-                            lambdaSymbol owner k
+                        otherOwner =
+                            Dict.get other naming.owners
                     in
-                    case Dict.get uid naming.symbols of
-                        Nothing ->
-                            ( k + 1
-                            , { naming
-                                | symbols = Dict.insert uid sym naming.symbols
-                                , owners = Dict.insert sym owner naming.owners
-                              }
-                            )
+                    ( k + 1
+                    , { symbols = Dict.insert uid kept naming.symbols
+                      , dupOwners = naming.dupOwners + 1
+                      , crossOwners =
+                            if otherOwner == Just owner then
+                                naming.crossOwners
 
-                        Just other ->
-                            let
-                                kept =
-                                    min sym other
+                            else
+                                naming.crossOwners + 1
+                      , owners =
+                            Dict.insert kept
+                                (if kept == sym then
+                                    owner
 
-                                otherOwner =
-                                    Dict.get other naming.owners
-                            in
-                            ( k + 1
-                            , { symbols = Dict.insert uid kept naming.symbols
-                              , dupOwners = naming.dupOwners + 1
-                              , crossOwners =
-                                    if otherOwner == Just owner then
-                                        naming.crossOwners
+                                 else
+                                    Maybe.withDefault owner otherOwner
+                                )
+                                naming.owners
+                      }
+                    )
 
-                                    else
-                                        naming.crossOwners + 1
-                              , owners =
-                                    Dict.insert kept
-                                        (if kept == sym then
-                                            owner
-
-                                         else
-                                            Maybe.withDefault owner otherOwner
-                                        )
-                                        naming.owners
-                              }
-                            )
-
-                _ ->
-                    acc
-
-        nameNode : Int -> Mono.MonoNode -> LambdaNaming -> LambdaNaming
-        nameNode specId node naming =
-            case ( Array.get specId registry.symbols, nodeExpr node ) of
-                ( Just owner, Just expr ) ->
+        nameAll : Int -> List Int -> LambdaNaming -> LambdaNaming
+        nameAll specId uids naming =
+            case Array.get specId registry.symbols of
+                Just owner ->
                     if String.isEmpty owner then
                         naming
 
                     else
-                        Tuple.second (Traverse.foldExprAccFirst (nameIn owner) ( 0, naming ) expr)
+                        Tuple.second (List.foldl (name owner) ( 0, naming ) uids)
 
-                _ ->
+                Nothing ->
                     naming
     in
     Array.foldl
-        (\maybeNode ( i, naming ) ->
-            case maybeNode of
-                Just node ->
-                    ( i + 1, nameNode i node naming )
-
-                Nothing ->
-                    ( i + 1, naming )
+        (\maybeUids ( i, naming ) ->
+            ( i + 1, nameAll i (Maybe.withDefault [] maybeUids) naming )
         )
         ( 0, { symbols = Dict.empty, dupOwners = 0, crossOwners = 0, owners = Dict.empty } )
-        nodes
+        closures
         |> Tuple.second
 
 

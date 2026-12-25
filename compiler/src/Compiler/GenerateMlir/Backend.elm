@@ -72,30 +72,28 @@ generated. The second can also take units from the fragment cache
 import Array exposing (Array)
 import Compiler.Config as Config
 import Compiler.Core.Name as Name
-import Compiler.Elm.ModuleName as ModuleName
 import Bytes
 import Compiler.GenerateMlir.Bundle as Bundle
 import Compiler.GenerateMlir.ConstThunks as ConstThunks
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.CtorCensus as CtorCensus
-import Compiler.GenerateMlir.Expr as Expr
 import Compiler.GenerateMlir.Functions as Functions
 import Compiler.GenerateMlir.HashedSpine as HashedSpine
 import Compiler.GenerateMlir.Lambdas as Lambdas
 import Compiler.GenerateMlir.NamesDump as NamesDump
+import Compiler.GenerateMlir.ParamSplit as ParamSplit
 import Compiler.GenerateMlir.Slices as Slices
+import Compiler.GenerateMlir.SpecFacts as SpecFacts
 import Compiler.GenerateMlir.Store as Store
+import Compiler.GenerateMlir.StoreSweep as StoreSweep
+import Compiler.GenerateMlir.StructReturn as StructReturn
 import Compiler.GenerateMlir.TypeTable as TypeTable
-import Compiler.GenerateMlir.Types as Types
 import Compiler.GenerateMlir.UnitRecord as UnitRecord exposing (UnitRecord)
 import Compiler.GenerateMlir.Units as Units
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.StableNames as StableNames
-import Compiler.IR.Mono.Traverse as MonoTraverse
-import Compiler.IR.Runtime.CtorTag as CtorTag
 import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
 import Compiler.MonoOpt.ListTemplate as ListTemplate
-import Data.NonEmptyList as NE
 import Dict
 import Eco.Hash
 import Hash
@@ -122,20 +120,23 @@ functions' signatures, and the whole-program tables.
 buildContext : Config.EcoConfig -> Mono.MonoGraph -> Ctx.Context
 buildContext ecoConfig monoGraph0 =
     let
-        (Mono.MonoGraph { nodes, main, registry, ctorShapes }) =
+        (Mono.MonoGraph { main, registry, listCallbacks }) =
             monoGraph0
 
+        facts =
+            SpecFacts.collect ecoConfig monoGraph0
+
         signatures =
-            Ctx.buildSignatures nodes
+            signaturesOf facts
 
         ctors =
-            buildCtorTables monoGraph0
+            ctorTablesOf monoGraph0 facts
 
         sretPromoted =
-            buildSretPromoted ecoConfig ctorShapes ctors.ctorBySpec nodes
+            sretPromotedOf ecoConfig ctors facts
 
         psplitPromoted =
-            buildPsplitPromoted ecoConfig ctorShapes ctors.ctorBySpec sretPromoted nodes
+            psplitPromotedOf ctors sretPromoted facts
     in
     assembleContext ecoConfig
         monoGraph0
@@ -144,13 +145,49 @@ buildContext ecoConfig monoGraph0 =
         , ctors = ctors
         , sretPromoted = sretPromoted
         , psplitPromoted = psplitPromoted
-        , thunks = ConstThunks.build ecoConfig.constThunks registry signatures nodes main ctors.nullConsBySpec ctors.constCtorBySpec
-        , hashedPromoted = (hashedPromotion ecoConfig nodes ctors.ctorBySpec sretPromoted psplitPromoted).promoted
-        , inlineBodies = MonoInlineSimplify.buildBodyLookup monoGraph0
-        , lambdaNaming = lambdaNamingOf ecoConfig monoGraph0
-        , listTemplates = ListTemplate.derive ecoConfig monoGraph0
+        , thunks = thunksOf ecoConfig registry main signatures ctors facts
+        , hashedPromoted = (hashedPromotion ecoConfig ctors.ctorBySpec sretPromoted psplitPromoted (Array.map (Maybe.map .hashed) facts)).promoted
+        , inlineBodies = MonoInlineSimplify.copyableBodies (Array.map (Maybe.map .copyable) facts) monoGraph0
+        , lambdaNaming = lambdaNamingOf ecoConfig registry facts
+        , listTemplates = ListTemplate.deriveFrom ecoConfig registry listCallbacks (Array.map (Maybe.andThen .listTemplate) facts)
         , ctorCensus = ctorCensusTable ecoConfig monoGraph0
         }
+
+
+{-| Returns the signature table: the signatures in the facts, `Nothing` for an absent
+node.
+-}
+signaturesOf : Array (Maybe SpecFacts.Facts) -> Array (Maybe Ctx.FuncSignature)
+signaturesOf =
+    Array.map (Maybe.map .signature)
+
+
+{-| Returns the constructor tables of the graph.
+-}
+ctorTablesOf : Mono.MonoGraph -> Array (Maybe SpecFacts.Facts) -> SpecFacts.CtorTables
+ctorTablesOf (Mono.MonoGraph { repr }) facts =
+    SpecFacts.ctorTables repr.nullable facts
+
+
+{-| Returns the specs with a `$sret` worker.
+-}
+sretPromotedOf : Config.EcoConfig -> SpecFacts.CtorTables -> Array (Maybe SpecFacts.Facts) -> Kv Int Ctx.SretInfo
+sretPromotedOf ecoConfig ctors facts =
+    StructReturn.promoted ecoConfig ctors.ctorBySpec (Array.map (Maybe.map .structReturn) facts)
+
+
+{-| Returns the specs with a `$psplit` worker.
+-}
+psplitPromotedOf : SpecFacts.CtorTables -> Kv Int Ctx.SretInfo -> Array (Maybe SpecFacts.Facts) -> Dict.Dict Int Ctx.PsplitInfo
+psplitPromotedOf ctors sretPromoted facts =
+    ParamSplit.promoted ctors.ctorBySpec sretPromoted (Array.map (Maybe.map .paramSplit) facts)
+
+
+{-| Returns the constant thunks.
+-}
+thunksOf : Config.EcoConfig -> Mono.SpecializationRegistry -> Mono.MainInfo -> Array (Maybe Ctx.FuncSignature) -> SpecFacts.CtorTables -> Array (Maybe SpecFacts.Facts) -> Kv Int Mono.MonoExpr
+thunksOf ecoConfig registry main signatures ctors facts =
+    ConstThunks.build ecoConfig.constThunks registry signatures (Array.map (Maybe.andThen .thunk) facts) main ctors.nullConsBySpec ctors.constCtorBySpec
 
 
 {-| The whole-program tables that `assembleContext` puts into the context.
@@ -158,7 +195,7 @@ buildContext ecoConfig monoGraph0 =
 type alias Tables =
     { registry : Mono.SpecializationRegistry
     , signatures : Array (Maybe Ctx.FuncSignature)
-    , ctors : CtorTables
+    , ctors : SpecFacts.CtorTables
     , sretPromoted : Kv Int Ctx.SretInfo
     , psplitPromoted : Dict.Dict Int Ctx.PsplitInfo
     , thunks : Kv Int Mono.MonoExpr
@@ -167,29 +204,6 @@ type alias Tables =
     , lambdaNaming : StableNames.LambdaNaming
     , listTemplates : ListTemplate.Templates
     , ctorCensus : CtorCensus.Table
-    }
-
-
-{-| Four tables of constructor specs, by SpecId: the constructor's shape, the tag of a
-null-cons constant, the constant constructors, and the null word of a nullable
-type's nullary constructor.
--}
-type alias CtorTables =
-    { ctorBySpec : Kv Int Mono.CtorShape
-    , nullConsBySpec : Kv Int Int
-    , constCtorBySpec : Kv Int String
-    , nullWordBySpec : Kv Int Mono.NullWord
-    }
-
-
-{-| Builds the constructor tables of the graph.
--}
-buildCtorTables : Mono.MonoGraph -> CtorTables
-buildCtorTables (Mono.MonoGraph { nodes, repr }) =
-    { ctorBySpec = buildCtorBySpec nodes
-    , nullConsBySpec = buildNullConsBySpec nodes
-    , constCtorBySpec = buildConstCtorBySpec nodes
-    , nullWordBySpec = buildNullWordBySpec repr.nullable nodes
     }
 
 
@@ -216,12 +230,12 @@ with it off. Crashes when a closure is found under two different owners, because
 name would then come from the body of another spec, which the key of its unit does not
 cover.
 -}
-lambdaNamingOf : Config.EcoConfig -> Mono.MonoGraph -> StableNames.LambdaNaming
-lambdaNamingOf ecoConfig (Mono.MonoGraph { nodes, registry }) =
+lambdaNamingOf : Config.EcoConfig -> Mono.SpecializationRegistry -> Array (Maybe SpecFacts.Facts) -> StableNames.LambdaNaming
+lambdaNamingOf ecoConfig registry facts =
     if ecoConfig.names.stable then
         let
             naming =
-                StableNames.lambdaSymbols registry nodes
+                StableNames.lambdaSymbolsOf registry (Array.map (Maybe.map .closures) facts)
         in
         if naming.crossOwners > 0 then
             crash ("stable names: " ++ String.fromInt naming.crossOwners ++ " closures are found under two different owners (lambdaCrossOwners, NAME_001; plans/incremental-front-end-04-mlir-fragment-cache.md C1)")
@@ -271,13 +285,14 @@ assembleContext ecoConfig (Mono.MonoGraph { main, ctorShapes, repr }) t =
         |> Ctx.withReprInfo repr
 
 
-{-| What `buildContextTimed` gives the unit loop: the context, the unit plan,
-each closure's owner (`StableNames.LambdaNaming.owners`), and the times of the
+{-| What `buildContextTimed` gives the unit loop: the context, the unit plan, the units
+of the plan with the nodes of their specs, each closure's owner (`StableNames.LambdaNaming.owners`), and the times of the
 steps, newest first.
 -}
 type alias Prepared =
     { ctx : Ctx.Context
     , plan : Units.Plan
+    , units : List ( Units.UnitId, List ( Int, Mono.MonoNode ) )
     , owners : Dict.Dict String String
     , timings : List ( String, Int )
     }
@@ -289,25 +304,37 @@ steps, timing each for `--stats`.
 buildContextTimed : Config.EcoConfig -> Mono.MonoGraph -> Task Never Prepared
 buildContextTimed ecoConfig monoGraph0 =
     let
-        (Mono.MonoGraph { nodes, main, registry, ctorShapes }) =
+        (Mono.MonoGraph { registry, main }) =
             monoGraph0
     in
     timeStep [] "tables: symbol checks" (\() -> checkedRegistry ecoConfig monoGraph0)
         |> Task.andThen
             (\( checked, t1 ) ->
-                timeStep t1 "tables: signatures" (\() -> Ctx.buildSignatures nodes)
+                timeStep t1 "tables: facts" (\() -> SpecFacts.collect ecoConfig monoGraph0)
                     |> Task.andThen
-                        (\( signatures, t2 ) ->
-                            timeStep t2 "tables: constructors" (\() -> buildCtorTables monoGraph0)
+                        (\( facts, t2 ) ->
+                            timeStep t2 "tables: constructors" (\() -> ctorTablesOf monoGraph0 facts)
                                 |> Task.andThen
                                     (\( ctors, t3 ) ->
-                                        timeStep t3 "tables: struct-return" (\() -> buildSretPromoted ecoConfig ctorShapes ctors.ctorBySpec nodes)
+                                        timeStep t3 "tables: struct-return" (\() -> sretPromotedOf ecoConfig ctors facts)
                                             |> Task.andThen
                                                 (\( sret, t4 ) ->
-                                                    timeStep t4 "tables: parameter-split" (\() -> buildPsplitPromoted ecoConfig ctorShapes ctors.ctorBySpec sret nodes)
+                                                    timeStep t4 "tables: parameter-split" (\() -> psplitPromotedOf ctors sret facts)
                                                         |> Task.andThen
                                                             (\( psplit, t5 ) ->
-                                                                buildContextTimedRest ecoConfig monoGraph0 checked signatures ctors sret psplit t5
+                                                                let
+                                                                    signatures =
+                                                                        signaturesOf facts
+                                                                in
+                                                                timeStep t5 "tables: constant thunks" (\() -> thunksOf ecoConfig registry main signatures ctors facts)
+                                                                    |> Task.andThen
+                                                                        (\( thunks, t6 ) ->
+                                                                            buildContextTimedRest ecoConfig
+                                                                                monoGraph0
+                                                                                facts
+                                                                                { registry = checked, signatures = signatures, ctors = ctors, sret = sret, psplit = psplit, thunks = thunks }
+                                                                                t6
+                                                                        )
                                                             )
                                                 )
                                     )
@@ -315,68 +342,80 @@ buildContextTimed ecoConfig monoGraph0 =
             )
 
 
-{-| Does the second half of `buildContextTimed`, from the tables made so far and their
-times `t5`.
+{-| Does the second half of `buildContextTimed`, from the facts, the tables made so far and
+their times `t6`.
 -}
 buildContextTimedRest :
     Config.EcoConfig
     -> Mono.MonoGraph
-    -> Mono.SpecializationRegistry
-    -> Array (Maybe Ctx.FuncSignature)
-    -> CtorTables
-    -> Kv Int Ctx.SretInfo
-    -> Dict.Dict Int Ctx.PsplitInfo
+    -> Array (Maybe SpecFacts.Facts)
+    ->
+        { registry : Mono.SpecializationRegistry
+        , signatures : Array (Maybe Ctx.FuncSignature)
+        , ctors : SpecFacts.CtorTables
+        , sret : Kv Int Ctx.SretInfo
+        , psplit : Dict.Dict Int Ctx.PsplitInfo
+        , thunks : Kv Int Mono.MonoExpr
+        }
     -> List ( String, Int )
     -> Task Never Prepared
-buildContextTimedRest ecoConfig monoGraph0 checked signatures ctors sret psplit t5 =
+buildContextTimedRest ecoConfig monoGraph0 facts made t6 =
     let
-        (Mono.MonoGraph { nodes, main, registry }) =
+        (Mono.MonoGraph { nodes, registry, listCallbacks }) =
             monoGraph0
     in
-    timeStep t5 "tables: constant thunks" (\() -> ConstThunks.build ecoConfig.constThunks registry signatures nodes main ctors.nullConsBySpec ctors.constCtorBySpec)
+    timeStep t6 "tables: hashed workers" (\() -> (hashedPromotion ecoConfig made.ctors.ctorBySpec made.sret made.psplit (Array.map (Maybe.map .hashed) facts)).promoted)
         |> Task.andThen
-            (\( thunks, t6 ) ->
-                timeStep t6 "tables: hashed workers" (\() -> (hashedPromotion ecoConfig nodes ctors.ctorBySpec sret psplit).promoted)
+            (\( hashed, t7 ) ->
+                timeStep t7 "tables: inline bodies" (\() -> MonoInlineSimplify.copyableBodies (Array.map (Maybe.map .copyable) facts) monoGraph0)
                     |> Task.andThen
-                        (\( hashed, t7 ) ->
-                            timeStep t7 "tables: inline bodies" (\() -> MonoInlineSimplify.buildBodyLookup monoGraph0)
+                        (\( bodies, t8 ) ->
+                            timeStep t8 "tables: lambda naming" (\() -> lambdaNamingOf ecoConfig registry facts)
                                 |> Task.andThen
-                                    (\( bodies, t8 ) ->
-                                        timeStep t8 "tables: lambda naming" (\() -> lambdaNamingOf ecoConfig monoGraph0)
+                                    (\( naming, t9 ) ->
+                                        timeStep t9 "tables: list templates, census" (\() -> ( ListTemplate.deriveFrom ecoConfig registry listCallbacks (Array.map (Maybe.andThen .listTemplate) facts), ctorCensusTable ecoConfig monoGraph0 ))
                                             |> Task.andThen
-                                                (\( naming, t9 ) ->
-                                                    timeStep t9 "tables: list templates, census" (\() -> ( ListTemplate.derive ecoConfig monoGraph0, ctorCensusTable ecoConfig monoGraph0 ))
-                                                        |> Task.andThen
-                                                            (\( ( templates, census ), t10 ) ->
-                                                                timeStep t10
-                                                                    "unit plan, context"
-                                                                    (\() ->
-                                                                        ( assembleContext ecoConfig
-                                                                            monoGraph0
-                                                                            { registry = checked
-                                                                            , signatures = signatures
-                                                                            , ctors = ctors
-                                                                            , sretPromoted = sret
-                                                                            , psplitPromoted = psplit
-                                                                            , thunks = thunks
-                                                                            , hashedPromoted = hashed
-                                                                            , inlineBodies = bodies
-                                                                            , lambdaNaming = naming
-                                                                            , listTemplates = templates
-                                                                            , ctorCensus = census
-                                                                            }
-                                                                        , Units.plan checked nodes
-                                                                        )
-                                                                    )
-                                                                    |> Task.map
-                                                                        (\( ( ctx, unitPlan ), t11 ) ->
-                                                                            { ctx = ctx, plan = unitPlan, owners = naming.owners, timings = t11 }
-                                                                        )
+                                                (\( ( templates, census ), t10 ) ->
+                                                    timeStep t10
+                                                        "unit plan, context"
+                                                        (\() ->
+                                                            ( assembleContext ecoConfig
+                                                                monoGraph0
+                                                                { registry = made.registry
+                                                                , signatures = made.signatures
+                                                                , ctors = made.ctors
+                                                                , sretPromoted = made.sret
+                                                                , psplitPromoted = made.psplit
+                                                                , thunks = made.thunks
+                                                                , hashedPromoted = hashed
+                                                                , inlineBodies = bodies
+                                                                , lambdaNaming = naming
+                                                                , listTemplates = templates
+                                                                , ctorCensus = census
+                                                                }
+                                                            , Units.plan made.registry nodes
+                                                            )
+                                                        )
+                                                        |> Task.map
+                                                            (\( ( ctx, unitPlan ), t11 ) ->
+                                                                { ctx = ctx
+                                                                , plan = unitPlan
+                                                                , units = List.map (Tuple.mapSecond (List.filterMap (withNode nodes))) unitPlan.units
+                                                                , owners = naming.owners
+                                                                , timings = t11
+                                                                }
                                                             )
                                                 )
                                     )
                         )
             )
+
+
+{-| Returns a SpecId with its node, if it has one.
+-}
+withNode : Array (Maybe Mono.MonoNode) -> Int -> Maybe ( Int, Mono.MonoNode )
+withNode nodes specId =
+    Array.get specId nodes |> Maybe.andThen identity |> Maybe.map (Tuple.pair specId)
 
 
 {-| Runs `f ()` in a Task step of its own and returns its result with
@@ -482,6 +521,7 @@ The other fields are filled in by the streaming writers only.
     `Slices.unitSlices` for the unit's specs, `frag <unit> <hash>` with the hash of the
     fragment's bytes, and with the fragment cache on `cache <unit> <what was found>`.
   - `cacheLine` holds the counts of the fragment cache, and is empty when it is off.
+  - `cacheUse` is what the build used of the fragment cache (`StoreSweep.sweep`).
 
 -}
 type alias TypeCensus =
@@ -494,6 +534,7 @@ type alias TypeCensus =
     , unitsDump : List String
     , slicesDump : List String
     , cacheLine : String
+    , cacheUse : Maybe StoreSweep.Use
     }
 
 
@@ -567,6 +608,7 @@ generateTail main ports flagsDecoder flagsType lambdaSymbols finalCtx =
         , unitsDump = []
         , slicesDump = []
         , cacheLine = ""
+        , cacheUse = Nothing
         }
     }
 
@@ -835,7 +877,8 @@ slicesOn ecoConfig =
 A unit is a `hit` when its record and fragment were both read, `noFragment` when its
 record was and the fragment is missing, `damaged` when either failed its check, and a
 miss when it has no record. `unwritten` counts the units that could not be written, and
-`unread` those that did not read back as they were written. `replayMs` is the time spent
+`unread` those that did not read back as they were written. `used` holds the unit keys and
+fragment hashes that the build found or wrote. `replayMs` is the time spent
 on what follows a unit that is taken from the cache (`reuseUnit`).
 
 -}
@@ -849,6 +892,7 @@ type alias CacheState =
     , written : Int
     , unwritten : Int
     , unread : Int
+    , used : List ( String, String )
     , lookupMs : Int
     , replayMs : Int
     , writeMs : Int
@@ -918,6 +962,7 @@ openCache ecoConfig root =
                             , written = 0
                             , unwritten = 0
                             , unread = 0
+                            , used = []
                             , lookupMs = 0
                             , replayMs = 0
                             , writeMs = 0
@@ -926,8 +971,19 @@ openCache ecoConfig root =
                     )
 
 
+{-| What a build used of the fragment cache, for the sweep. -}
+cacheUseOf : CacheState -> StoreSweep.Use
+cacheUseOf cache =
+    { store = cache.store
+    , entries = List.map Tuple.first cache.used
+    , fragments = List.map Tuple.second cache.used
+    , wrote = cache.written > 0
+    }
+
+
 {-| Reads the record and the fragment stored under the unit key `key`. A record of
-another unit than `unit` counts as damaged.
+another unit than `unit` counts as damaged. When both are there their times are
+set to now, so that no other build's sweep removes them.
 -}
 lookupUnit : Store.Store -> Units.UnitId -> String -> Task Never Lookup
 lookupUnit store unit key =
@@ -956,17 +1012,19 @@ lookupUnit store unit key =
 
                     Store.Found ( record, recordHash ) ->
                         Store.readFragment store record.fragment
-                            |> Task.map
+                            |> Task.andThen
                                 (\foundFragment ->
                                     case foundFragment of
                                         Store.Found bytes ->
-                                            { record = Just ( record, recordHash ), fragment = Just bytes, state = "hit" }
+                                            Store.touchEntry store Store.UnitEntry key
+                                                |> Task.andThen (\_ -> Store.touchFragment store record.fragment)
+                                                |> Task.map (\_ -> { record = Just ( record, recordHash ), fragment = Just bytes, state = "hit" })
 
                                         Store.Missing ->
-                                            { record = Just ( record, recordHash ), fragment = Nothing, state = "no-fragment" }
+                                            Task.succeed { record = Just ( record, recordHash ), fragment = Nothing, state = "no-fragment" }
 
                                         Store.Damaged ->
-                                            { record = Just ( record, recordHash ), fragment = Nothing, state = "damaged" }
+                                            Task.succeed { record = Just ( record, recordHash ), fragment = Nothing, state = "damaged" }
                                 )
             )
 
@@ -994,6 +1052,13 @@ cacheLookupStep maybeCache unit maybeKey =
                                 , misses = cache.misses + count "miss"
                                 , damaged = cache.damaged + count "damaged"
                                 , noFragment = cache.noFragment + count "no-fragment"
+                                , used =
+                                    case ( found.record, found.fragment ) of
+                                        ( Just ( record, _ ), Just _ ) ->
+                                            ( key, record.fragment ) :: cache.used
+
+                                        _ ->
+                                            cache.used
                                 , lookupMs = cache.lookupMs + ms
                             }
                         , Just found
@@ -1036,6 +1101,9 @@ cacheStoreStep maybeCache unit maybeKey maybeLookup made =
                                             Task.succeed False
                                     )
 
+                        used =
+                            ( key, fragment.hash ) :: cache.used
+
                         readBack ok =
                             if ok && cache.mode == Config.CacheVerify then
                                 lookupUnit cache.store unit key
@@ -1043,6 +1111,7 @@ cacheStoreStep maybeCache unit maybeKey maybeLookup made =
                                         (\again ->
                                             { cache
                                                 | written = cache.written + 1
+                                                , used = used
                                                 , unread =
                                                     if again.state == "hit" && Maybe.map Tuple.second again.record == Just (Slices.hashBytes payload) then
                                                         cache.unread
@@ -1053,7 +1122,7 @@ cacheStoreStep maybeCache unit maybeKey maybeLookup made =
                                         )
 
                             else if ok then
-                                Task.succeed { cache | written = cache.written + 1 }
+                                Task.succeed { cache | written = cache.written + 1, used = used }
 
                             else
                                 Task.succeed { cache | unwritten = cache.unwritten + 1 }
@@ -1176,7 +1245,7 @@ streamUnits ecoConfig monoGraph0 cache writer s0 =
         |> Task.andThen
             (\prepared ->
                 let
-                    -- Bound here so that the loop does not keep `prepared`, whose plan holds every node.
+                    -- Bound here so that the loop does not keep `prepared`, whose units hold every node.
                     tableTimes =
                         List.reverse prepared.timings
                 in
@@ -1188,7 +1257,7 @@ streamUnits ecoConfig monoGraph0 cache writer s0 =
 
                         else
                             Ctx.collectUsedTypes prepared.ctx
-                    , remaining = prepared.plan.units
+                    , remaining = prepared.units
                     , plan = { units = [], unitOf = prepared.plan.unitOf, buckets = prepared.plan.buckets }
                     , owners = prepared.owners
                     , generated = Dict.empty
@@ -1397,7 +1466,9 @@ unitRecordOf unit chunks lam uo fragment =
 
 
 {-| Computes the slices of the unit's specs when there is slice state, timing it, and
-returns the unit's key. With `names.slicesDump` set it adds their dump rows.
+returns the unit's key. With `names.slicesDump` set it adds their dump rows, and under the
+value 128 of `test.loopCheck` a row for the entry of each (`Slices.entryRow`) and one for
+its facts (`SpecFacts.countsRow`).
 -}
 unitSliceStep : Config.EcoConfig -> Maybe SliceState -> Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> Task Never ( Maybe SliceState, Maybe String )
 unitSliceStep ecoConfig maybeState ctx unit specs =
@@ -1408,11 +1479,22 @@ unitSliceStep ecoConfig maybeState ctx unit specs =
         Just ss ->
             timeTask (\() -> Task.succeed (Slices.unitSlices (slicesOn ecoConfig) ss.stamp ctx unit specs ss.memo))
                 |> Task.map
-                    (\( ( us, memo ), slicesMs ) ->
+                    (\( ( us, memo0 ), slicesMs ) ->
+                        let
+                            ( rows, memo ) =
+                                if slicesOn ecoConfig && modBy 2 (ecoConfig.test.loopCheck // 128) == 1 then
+                                    List.foldl
+                                        (\( specId, node ) ( acc, m ) -> Tuple.mapFirst (\entry -> SpecFacts.countsRow ecoConfig ctx.typeRegistry.ctorShapes specId node :: entry :: acc) (Slices.entryRow ctx specId node m))
+                                        ( List.reverse us.rows ++ ss.rows, memo0 )
+                                        specs
+
+                                else
+                                    ( List.reverse us.rows ++ ss.rows, memo0 )
+                        in
                         ( Just
                             { ss
                                 | memo = memo
-                                , rows = List.reverse us.rows ++ ss.rows
+                                , rows = rows
                                 , slicesMs = ss.slicesMs + slicesMs
                             }
                         , Just us.key
@@ -1912,6 +1994,7 @@ finishUnits ecoConfig main ports flagsDecoder flagsType emit ( st, tableTimes ) 
                                 , unitsLine = Units.renderSizes st.census ++ fragmentsInfo
                                 , unitsDump = unitsDump
                                 , cacheLine = Maybe.withDefault "" (Maybe.map renderCache st.cache)
+                                , cacheUse = Maybe.map cacheUseOf st.cache
                               }
                             )
                         )
@@ -1965,1169 +2048,25 @@ percentile p xs =
         List.drop (min (n - 1) ((p * n) // 100)) sorted |> List.head |> Maybe.withDefault 0
 
 
-{-| What the result-promotion rules need to know about constructors: the
-program's constructor shapes, the constructor of each constructor spec, and
-whether a single-constructor custom result with two or three fields may be
-promoted too (`repr.sretCtors`).
--}
-type alias SretEnv =
-    { ctorShapes : Mono.LayoutMap (List Mono.CtorShape)
-    , ctorBySpec : Kv Int Mono.CtorShape
-    , ctors : Bool
-    }
-
-
-{-| Returns the result promotion of a function whose result type is `resultType`: its
-layout and slot types when `resultType` is a tuple or, under `env.ctors`, a custom type
-with one constructor of two or three fields, whose fields are then laid out as a
-tuple's. Returns `Nothing` for any other type.
--}
-sretInfoOf : SretEnv -> Mono.MonoType -> Maybe Ctx.SretInfo
-sretInfoOf env resultType =
-    case resultType of
-        Mono.MTuple ts ->
-            let
-                layout =
-                    Types.computeTupleLayout (Mono.tupleMap Hash.value ts)
-            in
-            Just { layout = layout, slotTypes = Types.tupleSlotTypes layout, ctor = Nothing }
-
-        Mono.MCustom _ _ _ ->
-            if env.ctors then
-                case Mono.layoutMapGet resultType env.ctorShapes of
-                    Just [ shape ] ->
-                        case shape.fieldTypes of
-                            [ a, b ] ->
-                                let
-                                    layout =
-                                        Types.computeTupleLayout (Mono.T2 a b)
-                                in
-                                Just { layout = layout, slotTypes = Types.tupleSlotTypes layout, ctor = Just shape }
-
-                            [ a, b, c ] ->
-                                let
-                                    layout =
-                                        Types.computeTupleLayout (Mono.T3 a b c)
-                                in
-                                Just { layout = layout, slotTypes = Types.tupleSlotTypes layout, ctor = Just shape }
-
-                            _ ->
-                                Nothing
-
-                    _ ->
-                        Nothing
-
-            else
-                Nothing
-
-        _ ->
-            Nothing
-
-
-{-| What a leaf of a result spine must be for a promotion: its slot types, the
-constructor it must call when the result is a custom type, and the program's
-constructor specs to recognise the call.
--}
-type alias SretKey =
-    { slotTys : List MlirType
-    , ctor : Maybe Name.Name
-    , ctorBySpec : Kv Int Mono.CtorShape
-    }
-
-
-{-| Returns what a leaf must be for the promotion `info`.
--}
-keyOf : SretEnv -> Ctx.SretInfo -> SretKey
-keyOf env info =
-    { slotTys = Mono.tupleToList info.slotTypes
-    , ctor = Maybe.map .name info.ctor
-    , ctorBySpec = env.ctorBySpec
-    }
-
-
-{-| Tells whether `e` is a saturated call of the constructor `key.ctor` whose
-fields have the slot types `key.slotTys`.
--}
-sretCtorLeafOk : SretKey -> Mono.MonoExpr -> Bool
-sretCtorLeafOk key e =
-    case ( key.ctor, e ) of
-        ( Just ctorName, Mono.MonoCall _ (Mono.MonoVarGlobal _ sid _) args _ _ ) ->
-            case Kv.get sid key.ctorBySpec of
-                Just shape ->
-                    shape.name
-                        == ctorName
-                        && List.length args
-                        == List.length shape.fieldTypes
-                        && (case shape.fieldTypes of
-                                [ a, b ] ->
-                                    Mono.tupleToList (Types.tupleSlotTypes (Types.computeTupleLayout (Mono.T2 a b))) == key.slotTys
-
-                                [ a, b, c ] ->
-                                    Mono.tupleToList (Types.tupleSlotTypes (Types.computeTupleLayout (Mono.T3 a b c))) == key.slotTys
-
-                                _ ->
-                                    False
-                           )
-
-                Nothing ->
-                    False
-
-        _ ->
-            False
-
-
-{-| Returns the result-promotion table: the specs that get a `$sret` worker,
-by SpecId, each with the layout and slot types of its result. It is empty when
-`sretResults` is off.
-
-A spec is a base member when all of these hold:
-
-  - it is a function with at least one parameter, whose result `sretInfoOf` accepts: a
-    2- or 3-tuple or, with `repr.sretCtors` on, a type with one constructor of two or
-    three fields;
-  - every leaf of its _result spine_ is a tuple literal, or for a custom type a call of
-    the constructor, with the same slot types as the result. The result spine is the
-    body, followed through the bodies of `let` and destructuring and into every branch
-    of an `if` or `case`;
-  - in some define or tail-recursive function, a `let` binds the result of a direct
-    call to it. Without such a call the worker would only add a hop.
-
-When `sretTailFuncs` is on, a tail-recursive function qualifies on the same terms,
-with a tail call counting as a leaf.
-
-When `sretFresh` is on, a leaf of a define may also be a direct call to a member (itself
-included) with the same result. That table is the greatest fixpoint, computed by
-`sretFreshGreatest` from the base members and every define of the right shape
-that has a let-bound call site.
-
--}
-buildSretPromoted : Config.EcoConfig -> Mono.LayoutMap (List Mono.CtorShape) -> Kv Int Mono.CtorShape -> Array (Maybe Mono.MonoNode) -> Kv Int Ctx.SretInfo
-buildSretPromoted config ctorShapes ctorBySpec nodes =
-    if not config.sretResults then
-        Kv.empty
-
-    else
-        let
-            env =
-                { ctorShapes = ctorShapes, ctorBySpec = ctorBySpec, ctors = config.repr.sretCtors }
-
-            candidates =
-                Tuple.second
-                    (Array.foldl
-                        (\maybeNode ( specId, acc ) ->
-                            case maybeNode of
-                                Just (Mono.MonoDefine (Mono.MonoClosure cinfo cbody _) monoType) ->
-                                    if not (List.isEmpty cinfo.params) then
-                                        case sretInfoOf env (Ctx.closureResultType monoType) of
-                                            Just info ->
-                                                if sretTailOk (keyOf env info) cbody then
-                                                    ( specId + 1, Kv.insert specId info acc )
-
-                                                else
-                                                    ( specId + 1, acc )
-
-                                            Nothing ->
-                                                ( specId + 1, acc )
-
-                                    else
-                                        ( specId + 1, acc )
-
-                                Just (Mono.MonoTailFunc tparams tbody monoType) ->
-                                    case sretInfoOf env (Ctx.residualResultType (List.length tparams) monoType) of
-                                        Just info ->
-                                            if config.sretTailFuncs && sretTailFuncOk (keyOf env info) tbody then
-                                                ( specId + 1, Kv.insert specId info acc )
-
-                                            else
-                                                ( specId + 1, acc )
-
-                                        Nothing ->
-                                            ( specId + 1, acc )
-
-                                _ ->
-                                    ( specId + 1, acc )
-                        )
-                        ( 0, Kv.empty )
-                        nodes
-                    )
-
-            calledInLetPosition =
-                Array.foldl
-                    (\maybeNode acc ->
-                        case maybeNode of
-                            Just node ->
-                                nodeExprs node
-                                    |> List.foldl
-                                        (\e acc2 ->
-                                            MonoTraverse.foldExpr collectSretSites acc2 e
-                                        )
-                                        acc
-
-                            Nothing ->
-                                acc
-                    )
-                    Set.empty
-                    nodes
-
-            base =
-                Kv.foldUnordered
-                    (\specId _ acc ->
-                        if Set.member specId calledInLetPosition then
-                            acc
-
-                        else
-                            Kv.remove specId acc
-                    )
-                    candidates
-                    candidates
-
-            -- The base members plus every define of the right shape with a
-            -- let-bound call site, admitted without looking at its body.
-            optimistic =
-                Tuple.second
-                    (Array.foldl
-                        (\maybeNode ( specId, acc ) ->
-                            case maybeNode of
-                                Just (Mono.MonoDefine (Mono.MonoClosure cinfo _ _) monoType) ->
-                                    if not (List.isEmpty cinfo.params) && Set.member specId calledInLetPosition && not (Kv.member specId acc) then
-                                        case sretInfoOf env (Ctx.closureResultType monoType) of
-                                            Just info ->
-                                                ( specId + 1, Kv.insert specId info acc )
-
-                                            Nothing ->
-                                                ( specId + 1, acc )
-
-                                    else
-                                        ( specId + 1, acc )
-
-                                _ ->
-                                    ( specId + 1, acc )
-                        )
-                        ( 0, base )
-                        nodes
-                    )
-        in
-        if config.sretFresh then
-            sretFreshGreatest env nodes optimistic
-
-        else
-            base
-
-
-{-| Returns the greatest fixpoint of the `sretFresh` admission rule, starting
-from `table`, by a worklist with no pass limit.
-
-Every define in `table` is checked once; a define whose result spine fails
-`sretFreshTailOk` against the current table is dropped, and the members whose
-result spine calls it at a leaf (`sretLeafCallees`) are checked again. Whether a
-member passes is monotone in the table (a smaller table admits no more), so the
-greatest fixpoint is unique, the order of the checks does not matter, and each
-drop removes a member, so it ends. At the fixpoint a surviving define's leaves are
-literals, constructor calls or calls to surviving members, which is the consistency
-code generation needs. Tail-recursive functions in `table` are not checked again,
-because their leaves do not depend on it.
-
-A least fixpoint cannot admit a group of functions whose result leaves are
-calls to each other, as in a recursive descent where each case calls the next:
-each waits for another to be admitted first. Starting from every candidate and
-removing failures admits them. It also admits a cycle that has no literal
-anywhere in it, but such functions agree with each other, so the table
-is still consistent.
-
--}
-sretFreshGreatest : SretEnv -> Array (Maybe Mono.MonoNode) -> Kv Int Ctx.SretInfo -> Kv Int Ctx.SretInfo
-sretFreshGreatest env nodes table =
-    let
-        bodyOf sid =
-            case Array.get sid nodes of
-                Just (Just (Mono.MonoDefine (Mono.MonoClosure _ cbody _) _)) ->
-                    Just cbody
-
-                _ ->
-                    Nothing
-
-        checked : List Int
-        checked =
-            Kv.foldUnordered
-                (\sid _ acc ->
-                    case bodyOf sid of
-                        Just _ ->
-                            sid :: acc
-
-                        Nothing ->
-                            acc
-                )
-                []
-                table
-
-        -- For each member, the checked members whose result spine calls it at a leaf.
-        callersOf : Dict.Dict Int (List Int)
-        callersOf =
-            List.foldl
-                (\sid acc ->
-                    case bodyOf sid of
-                        Just body ->
-                            List.foldl (\callee a -> Dict.update callee (\v -> Just (sid :: Maybe.withDefault [] v)) a) acc (sretLeafCallees body [])
-
-                        Nothing ->
-                            acc
-                )
-                Dict.empty
-                checked
-
-        go work tbl =
-            case work of
-                [] ->
-                    tbl
-
-                sid :: rest ->
-                    case ( Kv.get sid tbl, bodyOf sid ) of
-                        ( Just info, Just body ) ->
-                            if sretFreshTailOk tbl (keyOf env info) body then
-                                go rest tbl
-
-                            else
-                                go (Maybe.withDefault [] (Dict.get sid callersOf) ++ rest) (Kv.remove sid tbl)
-
-                        _ ->
-                            go rest tbl
-    in
-    go checked table
-
-
-{-| Returns the SpecIds that the result spine of `e` calls directly at a leaf, as
-`sretFreshTailOk` walks it, put in front of `acc`.
--}
-sretLeafCallees : Mono.MonoExpr -> List Int -> List Int
-sretLeafCallees e acc =
-    case e of
-        Mono.MonoCall _ (Mono.MonoVarGlobal _ sid _) _ _ _ ->
-            sid :: acc
-
-        Mono.MonoLet _ b _ ->
-            sretLeafCallees b acc
-
-        Mono.MonoDestruct _ b _ ->
-            sretLeafCallees b acc
-
-        Mono.MonoIf brs fin _ ->
-            List.foldl sretLeafCallees acc (fin :: List.map Tuple.second brs)
-
-        Mono.MonoCase _ _ decider jumps _ ->
-            List.foldl (\( _, je ) a -> sretLeafCallees je a) (sretDeciderCallees decider acc) jumps
-
-        _ ->
-            acc
-
-
-{-| Applies `sretLeafCallees` to the inline leaves of a `case` decision tree.
--}
-sretDeciderCallees : Mono.Decider Mono.MonoChoice -> List Int -> List Int
-sretDeciderCallees d acc =
-    case d of
-        Mono.Leaf (Mono.Inline e) ->
-            sretLeafCallees e acc
-
-        Mono.Leaf (Mono.Jump _) ->
-            acc
-
-        Mono.Chain _ ok fail ->
-            sretDeciderCallees fail (sretDeciderCallees ok acc)
-
-        Mono.FanOut _ edges fb ->
-            List.foldl (\( _, sub ) a -> sretDeciderCallees sub a) (sretDeciderCallees fb acc) (NE.toList edges)
-
-
-{-| Tells whether every leaf of the result spine of `e` fits `key` as a tuple literal
-or constructor call, or is a direct call to a member of `table` with the same slot types
-and constructor. Any other leaf fails.
--}
-sretFreshTailOk : Kv Int Ctx.SretInfo -> SretKey -> Mono.MonoExpr -> Bool
-sretFreshTailOk table key e =
-    case e of
-        Mono.MonoTupleCreate _ _ leafTy ->
-            key.ctor == Nothing && sretLeafMatches key.slotTys leafTy
-
-        Mono.MonoCall _ (Mono.MonoVarGlobal _ sid _) _ _ _ ->
-            sretCtorLeafOk key e
-                || (Kv.get sid table |> Maybe.map (\i -> ( Mono.tupleToList i.slotTypes, Maybe.map .name i.ctor ))) == Just ( key.slotTys, key.ctor )
-
-        Mono.MonoLet _ b _ ->
-            sretFreshTailOk table key b
-
-        Mono.MonoDestruct _ b _ ->
-            sretFreshTailOk table key b
-
-        Mono.MonoIf brs fin _ ->
-            List.all (sretFreshTailOk table key) (fin :: List.map Tuple.second brs)
-
-        Mono.MonoCase _ _ decider jumps _ ->
-            sretFreshDeciderOk table key decider
-                && List.all (\( _, je ) -> sretFreshTailOk table key je) jumps
-
-        _ ->
-            False
-
-
-{-| Applies `sretFreshTailOk` to every inline leaf of a `case` decision tree. A
-jump leaf passes here; its target is checked with the `case`'s jumps.
--}
-sretFreshDeciderOk : Kv Int Ctx.SretInfo -> SretKey -> Mono.Decider Mono.MonoChoice -> Bool
-sretFreshDeciderOk table key d =
-    case d of
-        Mono.Leaf (Mono.Inline e) ->
-            sretFreshTailOk table key e
-
-        Mono.Leaf (Mono.Jump _) ->
-            True
-
-        Mono.Chain _ s f ->
-            sretFreshDeciderOk table key s && sretFreshDeciderOk table key f
-
-        Mono.FanOut _ edges fb ->
-            List.all (\( _, sub ) -> sretFreshDeciderOk table key sub) (NE.toList edges)
-                && sretFreshDeciderOk table key fb
-
-
-{-| Returns the body of a define or a tail-recursive function, and nothing for
-any other kind of node.
--}
-nodeExprs : Mono.MonoNode -> List Mono.MonoExpr
-nodeExprs node =
-    case node of
-        Mono.MonoDefine e _ ->
-            [ e ]
-
-        Mono.MonoTailFunc _ e _ ->
-            [ e ]
-
-        _ ->
-            []
-
-
-{-| Adds to `acc` the SpecId of the callee when `e` is a `let` whose value is a
-direct call to a global, and returns `acc` unchanged otherwise.
--}
-collectSretSites : Mono.MonoExpr -> Set.Set Int -> Set.Set Int
-collectSretSites e acc =
-    case e of
-        Mono.MonoLet (Mono.MonoDef _ (Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) _ _ _)) _ _ ->
-            Set.insert specId acc
-
-        _ ->
-            acc
-
-
-{-| Tells whether every leaf of the result spine of a tail-recursive function's
-body `e` is a tail call, or fits `key` as a tuple literal or constructor call. A tail
-call goes round the loop again rather than returning, so it passes.
--}
-sretTailFuncOk : SretKey -> Mono.MonoExpr -> Bool
-sretTailFuncOk key e =
-    case e of
-        Mono.MonoTailCall _ _ _ ->
-            True
-
-        Mono.MonoTupleCreate _ _ leafTy ->
-            key.ctor == Nothing && sretLeafMatches key.slotTys leafTy
-
-        Mono.MonoLet _ b _ ->
-            sretTailFuncOk key b
-
-        Mono.MonoDestruct _ b _ ->
-            sretTailFuncOk key b
-
-        Mono.MonoIf brs fin _ ->
-            List.all (sretTailFuncOk key) (fin :: List.map Tuple.second brs)
-
-        Mono.MonoCase _ _ decider jumps _ ->
-            sretTailFuncDeciderOk key decider
-                && List.all (\( _, je ) -> sretTailFuncOk key je) jumps
-
-        Mono.MonoCall _ _ _ _ _ ->
-            sretCtorLeafOk key e
-
-        _ ->
-            False
-
-
-{-| Applies `sretTailFuncOk` to every inline leaf of a `case` decision tree. A
-jump leaf passes here; its target is checked with the `case`'s jumps.
--}
-sretTailFuncDeciderOk : SretKey -> Mono.Decider Mono.MonoChoice -> Bool
-sretTailFuncDeciderOk key d =
-    case d of
-        Mono.Leaf (Mono.Inline e) ->
-            sretTailFuncOk key e
-
-        Mono.Leaf (Mono.Jump _) ->
-            True
-
-        Mono.Chain _ s f ->
-            sretTailFuncDeciderOk key s && sretTailFuncDeciderOk key f
-
-        Mono.FanOut _ edges fb ->
-            List.all (\( _, sub ) -> sretTailFuncDeciderOk key sub) (NE.toList edges)
-                && sretTailFuncDeciderOk key fb
-
-
-{-| Tells whether a tuple literal of type `leafMonoType` has exactly the slot
-types `slotTys`.
-
-Comparing arity is not enough: a tuple in the body may be specialized
-differently from the function's declared result type, and a tuple whose slot is
-boxed where the result's is unboxed cannot be returned through the worker.
-
--}
-sretLeafMatches : List MlirType -> Mono.MonoType -> Bool
-sretLeafMatches slotTys leafMonoType =
-    case leafMonoType of
-        Mono.MTuple ts ->
-            Mono.tupleToList (Types.tupleSlotTypes (Types.computeTupleLayout (Mono.tupleMap Hash.value ts))) == slotTys
-
-        _ ->
-            False
-
-
-{-| Tells whether every leaf of the result spine of `e` fits `key`: a tuple literal
-with its slot types when the result is a tuple, or a call that `sretCtorLeafOk` accepts
-when it is a custom type.
--}
-sretTailOk : SretKey -> Mono.MonoExpr -> Bool
-sretTailOk key e =
-    case e of
-        Mono.MonoTupleCreate _ _ leafTy ->
-            key.ctor == Nothing && sretLeafMatches key.slotTys leafTy
-
-        Mono.MonoLet _ b _ ->
-            sretTailOk key b
-
-        Mono.MonoDestruct _ b _ ->
-            sretTailOk key b
-
-        Mono.MonoIf brs fin _ ->
-            List.all (sretTailOk key) (fin :: List.map Tuple.second brs)
-
-        Mono.MonoCase _ _ decider jumps _ ->
-            sretDeciderTailOk key decider
-                && List.all (\( _, je ) -> sretTailOk key je) jumps
-
-        Mono.MonoCall _ _ _ _ _ ->
-            sretCtorLeafOk key e
-
-        _ ->
-            False
-
-
-{-| Applies `sretTailOk` to every inline leaf of a `case` decision tree. A jump
-leaf passes here; its target is checked with the `case`'s jumps.
--}
-sretDeciderTailOk : SretKey -> Mono.Decider Mono.MonoChoice -> Bool
-sretDeciderTailOk key d =
-    case d of
-        Mono.Leaf (Mono.Inline e) ->
-            sretTailOk key e
-
-        Mono.Leaf (Mono.Jump _) ->
-            True
-
-        Mono.Chain _ s f ->
-            sretDeciderTailOk key s && sretDeciderTailOk key f
-
-        Mono.FanOut _ edges fb ->
-            List.all (\( _, sub ) -> sretDeciderTailOk key sub) (NE.toList edges)
-                && sretDeciderTailOk key fb
-
-
-{-| Returns the parameter-promotion table: the specs that get a `$psplit` worker,
-by SpecId, each with the plans of the parameters it splits. It is empty when
-`psplitParams` is off.
-
-A spec is a member when all of these hold:
-
-  - it is a define (not a tail-recursive function) with at least one
-    parameter, and is not in `sretPromoted`;
-  - at least one parameter is a 2- or 3-tuple, or a custom type with one
-    constructor of 2 to 6 fields, and `Expr.paramSplitAdmissible` accepts every
-    use of it in the body;
-  - in some define or tail-recursive function, a direct call to it passes, at such a
-    position, an argument already in pieces: a matching tuple literal or constructor
-    call, a variable `let`-bound to one, one of the caller's own split parameters, or,
-    at a tuple position, a call to a result-promoted function of the same
-    arity or a variable `let`-bound to such a call.
-    Without such a call the worker would only add a hop.
-
-The table is computed by `psplitFixpoint`.
-
--}
-buildPsplitPromoted : Config.EcoConfig -> Mono.LayoutMap (List Mono.CtorShape) -> Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Array (Maybe Mono.MonoNode) -> Dict.Dict Int Ctx.PsplitInfo
-buildPsplitPromoted config ctorShapes ctorBySpec sretPromoted nodes =
-    if not config.psplitParams then
-        Dict.empty
-
-    else
-        let
-            -- Every pass that changes the table adds a split parameter, so no
-            -- more passes than parameters can change it.
-            maxPasses =
-                Array.foldl
-                    (\maybeNode n ->
-                        case maybeNode of
-                            Just (Mono.MonoDefine (Mono.MonoClosure cinfo _ _) _) ->
-                                n + List.length cinfo.params
-
-                            _ ->
-                                n
-                    )
-                    1
-                    nodes
-        in
-        psplitFixpoint ctorShapes ctorBySpec sretPromoted nodes maxPasses 0 Dict.empty
-
-
-{-| Returns the parameter-promotion table, by repeating `psplitOnePass` from
-`prev` until a pass returns its input unchanged. Each pass judges the whole program
-against the table of the pass before it, so the result does not depend on the order
-specs are visited in.
-
-Judging against a table lets a parameter be passed whole to a member's split position
-without disqualifying it, and lets a call made inside a member's body, with one of the
-member's own split parameters, justify its callee. A larger previous table only admits
-more, so the table grows from pass to pass: every pass that changes it adds a member or
-a split parameter, so it ends. Code generation consults the same table, so it needs
-every member to qualify against the final one.
-
-`maxPasses` is one more than the number of parameters of the program's defines, and
-`iter` counts the passes so far. Going past `maxPasses` could only come from a table that
-does not grow monotonically, a compiler bug, and is a crash.
-
--}
-psplitFixpoint : Mono.LayoutMap (List Mono.CtorShape) -> Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Array (Maybe Mono.MonoNode) -> Int -> Int -> Dict.Dict Int Ctx.PsplitInfo -> Dict.Dict Int Ctx.PsplitInfo
-psplitFixpoint ctorShapes ctorBySpec sretPromoted nodes maxPasses iter prev =
-    let
-        next =
-            psplitOnePass ctorShapes ctorBySpec sretPromoted nodes prev
-    in
-    if next == prev then
-        next
-
-    else if iter > maxPasses then
-        crash "psplit: the parameter-promotion table did not settle (non-monotone pass; plans/incremental-front-end-03-order-free-output.md B5)"
-
-    else
-        psplitFixpoint ctorShapes ctorBySpec sretPromoted nodes maxPasses (iter + 1) next
-
-
-{-| Returns the members chosen by one pass of the parameter-promotion rule, judged
-against `prev`, the table from the pass before.
--}
-psplitOnePass : Mono.LayoutMap (List Mono.CtorShape) -> Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Array (Maybe Mono.MonoNode) -> Dict.Dict Int Ctx.PsplitInfo -> Dict.Dict Int Ctx.PsplitInfo
-psplitOnePass ctorShapes ctorBySpec sretPromoted nodes prev =
-    let
-        planForParam ( name, monoTy ) body =
-            case monoTy of
-                Mono.MTuple ts ->
-                    let
-                        layout =
-                            Types.computeTupleLayout (Mono.tupleMap Hash.value ts)
-                    in
-                    if Expr.paramSplitAdmissible prev (Mono.tupleContainerKind ts) name body then
-                        Just { spec = Ctx.SplitTuple layout, slotTypes = Mono.tupleToList (Types.tupleSlotTypes layout) }
-
-                    else
-                        Nothing
-
-                Mono.MCustom _ _ _ ->
-                    case Mono.layoutMapGet monoTy ctorShapes of
-                        Just [ shape ] ->
-                            if List.length shape.fieldTypes >= 2 && List.length shape.fieldTypes <= 6 then
-                                let
-                                    clayout =
-                                        Types.computeCtorLayout shape
-                                in
-                                if Expr.paramSplitAdmissible prev (Mono.CustomContainer shape.name) name body then
-                                    Just { spec = Ctx.SplitCtor clayout, slotTypes = Types.ctorSlotTypes clayout }
-
-                                else
-                                    Nothing
-
-                            else
-                                Nothing
-
-                        _ ->
-                            Nothing
-
-                _ ->
-                    Nothing
-
-        candidates =
-            Tuple.second
-                (Array.foldl
-                    (\maybeNode ( specId, acc ) ->
-                        case maybeNode of
-                            Just (Mono.MonoDefine (Mono.MonoClosure cinfo cbody _) _) ->
-                                if
-                                    not (List.isEmpty cinfo.params)
-                                        && not (Kv.member specId sretPromoted)
-                                then
-                                    let
-                                        plans =
-                                            List.map (\p -> planForParam p cbody) cinfo.params
-                                    in
-                                    if List.any ((/=) Nothing) plans then
-                                        ( specId + 1, Dict.insert specId { paramPlans = plans } acc )
-
-                                    else
-                                        ( specId + 1, acc )
-
-                                else
-                                    ( specId + 1, acc )
-
-                            _ ->
-                                ( specId + 1, acc )
-                    )
-                    ( 0, Dict.empty )
-                    nodes
-                )
-
-        -- The node's own parameters that `prev` splits are already in pieces
-        -- inside its worker, so passing one on counts like a literal.
-        seedShapes specId node =
-            case ( Dict.get specId prev, node ) of
-                ( Just info, Mono.MonoDefine (Mono.MonoClosure cinfo _ _) _ ) ->
-                    List.map2 Tuple.pair cinfo.params info.paramPlans
-                        |> List.foldl
-                            (\( ( pname, _ ), mPlan ) sh ->
-                                case mPlan of
-                                    Just plan ->
-                                        Dict.insert pname (psplitPlanShape plan) sh
-
-                                    Nothing ->
-                                        sh
-                            )
-                            Dict.empty
-
-                _ ->
-                    Dict.empty
-
-        justified =
-            Tuple.second
-                (Array.foldl
-                    (\maybeNode ( specId, acc ) ->
-                        case maybeNode of
-                            Just node ->
-                                ( specId + 1
-                                , nodeExprs node
-                                    |> List.foldl
-                                        (\e acc2 ->
-                                            Tuple.second
-                                                (psplitScanExpr ctorBySpec sretPromoted candidates e ( seedShapes specId node, acc2 ))
-                                        )
-                                        acc
-                                )
-
-                            Nothing ->
-                                ( specId + 1, acc )
-                    )
-                    ( 0, Set.empty )
-                    nodes
-                )
-    in
-    Dict.filter (\specId _ -> Set.member specId justified) candidates
-
-
-{-| Returns the shape key of the value a parameter plan splits: `"t"` for a tuple,
-or `"c:"` followed by the constructor name, paired with the number of fields.
--}
-psplitPlanShape : Ctx.SlotPlan -> ( String, Int )
-psplitPlanShape plan =
-    case plan.spec of
-        Ctx.SplitTuple layout ->
-            ( "t", Mono.tupleArity layout.elements )
-
-        Ctx.SplitCtor clayout ->
-            ( "c:" ++ clayout.name, List.length clayout.fields )
-
-
-{-| Walks `e` and adds to the justified set every candidate called with an
-argument already in pieces at a split position (`psplitSiteHit`), returning the
-updated shapes and justified set.
-
-`shapes` maps a variable name to the shape key of the value it is bound to.
-The walk is pre-order: a `let`'s value is scanned first, then its name is
-recorded, then its body is scanned, so the calls in the body see the binding.
-Scope is not followed exactly: a binding recorded in one branch stays visible after
-it. A wrong count is safe, because the scan only decides whether a worker is worth
-having; each call is checked exactly when it is generated.
-
--}
-psplitScanExpr :
-    Kv Int Mono.CtorShape
-    -> Kv Int Ctx.SretInfo
-    -> Dict.Dict Int Ctx.PsplitInfo
-    -> Mono.MonoExpr
-    -> ( Dict.Dict String ( String, Int ), Set.Set Int )
-    -> ( Dict.Dict String ( String, Int ), Set.Set Int )
-psplitScanExpr ctorBySpec sretPromoted candidates e (( shapes, justified ) as acc) =
-    let
-        go e2 a =
-            psplitScanExpr ctorBySpec sretPromoted candidates e2 a
-
-        goList es a =
-            List.foldl go a es
-    in
-    case e of
-        Mono.MonoLet (Mono.MonoDef x rhs) body _ ->
-            let
-                ( _, j1 ) =
-                    go rhs acc
-
-                binderShape =
-                    case psplitConstructShape ctorBySpec rhs of
-                        Just sh ->
-                            Just sh
-
-                        Nothing ->
-                            -- The result of a call to a result-promoted function
-                            -- is bound as separate slots, so it counts too.
-                            case rhs of
-                                Mono.MonoCall _ (Mono.MonoVarGlobal _ sid _) _ _ _ ->
-                                    Kv.get sid sretPromoted
-                                        |> Maybe.map (\sinfo -> ( "t", Mono.tupleArity sinfo.layout.elements ))
-
-                                _ ->
-                                    Nothing
-
-                shapes1 =
-                    case binderShape of
-                        Just sh ->
-                            Dict.insert x sh shapes
-
-                        Nothing ->
-                            shapes
-            in
-            go body ( shapes1, j1 )
-
-        Mono.MonoLet (Mono.MonoTailDef _ _ rhs) body _ ->
-            go body (go rhs acc)
-
-        Mono.MonoCall _ f args _ _ ->
-            let
-                accJ =
-                    case f of
-                        Mono.MonoVarGlobal _ fsid _ ->
-                            case Dict.get fsid candidates of
-                                Just info ->
-                                    if psplitSiteHit ctorBySpec sretPromoted shapes info args then
-                                        ( shapes, Set.insert fsid justified )
-
-                                    else
-                                        acc
-
-                                Nothing ->
-                                    acc
-
-                        _ ->
-                            acc
-            in
-            goList args (go f accJ)
-
-        Mono.MonoClosure info body _ ->
-            go body (goList (List.map (\( _, ce, _ ) -> ce) info.captures) acc)
-
-        Mono.MonoTailCall _ args _ ->
-            goList (List.map Tuple.second args) acc
-
-        Mono.MonoIf branches final _ ->
-            go final (List.foldl (\( c, b ) a -> go b (go c a)) acc branches)
-
-        Mono.MonoDestruct _ inner _ ->
-            go inner acc
-
-        Mono.MonoCase _ _ decider jumps _ ->
-            goList (List.map Tuple.second jumps) (psplitScanDecider ctorBySpec sretPromoted candidates decider acc)
-
-        Mono.MonoList _ items _ ->
-            goList items acc
-
-        Mono.MonoRecordCreate fields _ ->
-            goList (List.map Tuple.second fields) acc
-
-        Mono.MonoRecordAccess inner _ _ ->
-            go inner acc
-
-        Mono.MonoRecordUpdate base updates _ ->
-            goList (List.map Tuple.second updates) (go base acc)
-
-        Mono.MonoTupleCreate _ elements _ ->
-            goList (Mono.tupleToList elements) acc
-
-        Mono.MonoLiteral _ _ ->
-            acc
-
-        Mono.MonoVarLocal _ _ ->
-            acc
-
-        Mono.MonoVarGlobal _ _ _ ->
-            acc
-
-        Mono.MonoVarKernel _ _ _ _ _ ->
-            acc
-
-        Mono.MonoUnit ->
-            acc
-
-        Mono.MonoAccessorValue _ _ _ ->
-            acc
-
-
-{-| Applies `psplitScanExpr` to every inline leaf of a `case` decision tree.
--}
-psplitScanDecider :
-    Kv Int Mono.CtorShape
-    -> Kv Int Ctx.SretInfo
-    -> Dict.Dict Int Ctx.PsplitInfo
-    -> Mono.Decider Mono.MonoChoice
-    -> ( Dict.Dict String ( String, Int ), Set.Set Int )
-    -> ( Dict.Dict String ( String, Int ), Set.Set Int )
-psplitScanDecider ctorBySpec sretPromoted candidates decider acc =
-    case decider of
-        Mono.Leaf (Mono.Inline e) ->
-            psplitScanExpr ctorBySpec sretPromoted candidates e acc
-
-        Mono.Leaf (Mono.Jump _) ->
-            acc
-
-        Mono.Chain _ success failure ->
-            psplitScanDecider ctorBySpec
-                sretPromoted
-                candidates
-                failure
-                (psplitScanDecider ctorBySpec sretPromoted candidates success acc)
-
-        Mono.FanOut _ edges fallback ->
-            psplitScanDecider ctorBySpec
-                sretPromoted
-                candidates
-                fallback
-                (List.foldl (\( _, d ) a -> psplitScanDecider ctorBySpec sretPromoted candidates d a) acc (NE.toList edges))
-
-
-{-| Tells whether a call passing `args` to a candidate with plans `info` justifies
-it: at least one split position receives a matching tuple literal or
-constructor call, a variable whose entry in `shapes` matches, or, for a tuple
-position, a direct call to a result-promoted function of the same arity. The
-last compares arity only.
--}
-psplitSiteHit : Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Dict.Dict String ( String, Int ) -> Ctx.PsplitInfo -> List Mono.MonoExpr -> Bool
-psplitSiteHit ctorBySpec sretPromoted shapes info args =
-    List.map2 Tuple.pair info.paramPlans args
-        |> List.any
-            (\( mPlan, arg ) ->
-                case mPlan of
-                    Just plan ->
-                        case psplitConstructShape ctorBySpec arg of
-                            Just sh ->
-                                psplitShapeMatches plan sh
-
-                            Nothing ->
-                                case arg of
-                                    Mono.MonoVarLocal v _ ->
-                                        Dict.get v shapes
-                                            |> Maybe.map (psplitShapeMatches plan)
-                                            |> Maybe.withDefault False
-
-                                    Mono.MonoCall _ (Mono.MonoVarGlobal _ sid2 _) _ _ _ ->
-                                        case ( plan.spec, Kv.get sid2 sretPromoted ) of
-                                            ( Ctx.SplitTuple layout, Just sinfo ) ->
-                                                Mono.tupleArity sinfo.layout.elements == Mono.tupleArity layout.elements
-
-                                            _ ->
-                                                False
-
-                                    _ ->
-                                        False
-
-                    Nothing ->
-                        False
-            )
-
-
-{-| Returns the shape key of `e` when it is a tuple literal, or a call to a
-constructor in `ctorBySpec` passing all its fields; otherwise `Nothing`.
--}
-psplitConstructShape : Kv Int Mono.CtorShape -> Mono.MonoExpr -> Maybe ( String, Int )
-psplitConstructShape ctorBySpec e =
-    case e of
-        Mono.MonoTupleCreate _ es _ ->
-            Just ( "t", Mono.tupleArity es )
-
-        Mono.MonoCall _ (Mono.MonoVarGlobal _ sid _) cargs _ _ ->
-            case Kv.get sid ctorBySpec of
-                Just shape ->
-                    if List.length cargs == List.length shape.fieldTypes then
-                        Just ( "c:" ++ shape.name, List.length cargs )
-
-                    else
-                        Nothing
-
-                Nothing ->
-                    Nothing
-
-        _ ->
-            Nothing
-
-
-{-| Tells whether a shape key is the shape `plan` splits: the same kind, the same
-constructor name for a constructor, and the same number of fields.
--}
-psplitShapeMatches : Ctx.SlotPlan -> ( String, Int ) -> Bool
-psplitShapeMatches plan ( tag, n ) =
-    case plan.spec of
-        Ctx.SplitTuple layout ->
-            tag == "t" && n == Mono.tupleArity layout.elements
-
-        Ctx.SplitCtor clayout ->
-            tag == ("c:" ++ clayout.name) && n == List.length clayout.fields
-
-
-{-| Returns the shape of every `MonoCtor` node (enum nodes are not included), by
-SpecId.
--}
-buildCtorBySpec : Array (Maybe Mono.MonoNode) -> Kv Int Mono.CtorShape
-buildCtorBySpec nodes =
-    Tuple.second
-        (Array.foldl
-            (\maybeNode ( specId, acc ) ->
-                case maybeNode of
-                    Just (Mono.MonoCtor _ shape _) ->
-                        ( specId + 1, Kv.insert specId shape acc )
-
-                    _ ->
-                        ( specId + 1, acc )
-            )
-            ( 0, Kv.empty )
-            nodes
-        )
-
-
 {-| Returns `ConstThunks.report` for this graph, computed from the same inputs
 code generation gives `ConstThunks.build`.
 -}
 constThunkReport : Config.EcoConfig -> Mono.MonoGraph -> String
-constThunkReport ecoConfig (Mono.MonoGraph { nodes, main, registry }) =
+constThunkReport ecoConfig ((Mono.MonoGraph { nodes, main, registry }) as monoGraph) =
+    let
+        facts =
+            SpecFacts.collect ecoConfig monoGraph
+
+        ctors =
+            ctorTablesOf monoGraph facts
+    in
     ConstThunks.report ecoConfig.constThunks
         registry
-        (Ctx.buildSignatures nodes)
+        (signaturesOf facts)
         nodes
         main
-        (buildNullConsBySpec nodes)
-        (buildConstCtorBySpec nodes)
-
-
-{-| Returns the specs of `Maybe`'s `Nothing`, by SpecId, each mapped to the name
-`"Nothing"`, so that a reference to one can be emitted as the constant instead
-of a call.
-
-`Nothing` is not a null-cons constructor (see `Compiler.IR.Runtime.CtorTag`), so
-`buildNullConsBySpec` leaves it out, but its spec's whole body is a constant
-all the same. `Nothing` is never an enum (`Maybe` has `Just a`), so only
-constructor nodes are looked at.
-
--}
-buildConstCtorBySpec : Array (Maybe Mono.MonoNode) -> Kv Int String
-buildConstCtorBySpec nodes =
-    Tuple.second
-        (Array.foldl
-            (\maybeNode ( specId, acc ) ->
-                ( specId + 1
-                , case maybeNode of
-                    Just (Mono.MonoCtor home shape _) ->
-                        if List.isEmpty shape.fieldTypes && isMaybeNothing home shape.name then
-                            Kv.insert specId "Nothing" acc
-
-                        else
-                            acc
-
-                    _ ->
-                        acc
-                )
-            )
-            ( 0, Kv.empty )
-            nodes
-        )
-
-
-{-| Returns the null word of each nullary constructor spec whose type is in `nullable`,
-by SpecId.
--}
-buildNullWordBySpec : Mono.LayoutMap Mono.NullableInfo -> Array (Maybe Mono.MonoNode) -> Kv Int Mono.NullWord
-buildNullWordBySpec nullable nodes =
-    Tuple.second
-        (Array.foldl
-            (\maybeNode ( specId, acc ) ->
-                ( specId + 1
-                , case maybeNode of
-                    Just (Mono.MonoCtor _ shape t) ->
-                        case ( shape.fieldTypes, Mono.layoutMapGet t nullable ) of
-                            ( [], Just info ) ->
-                                Kv.insert specId info.nullWord acc
-
-                            _ ->
-                                acc
-
-                    _ ->
-                        acc
-                )
-            )
-            ( 0, Kv.empty )
-            nodes
-        )
-
-
-{-| Tells whether the constructor `ctorName` of module `home` is `Maybe`'s
-`Nothing`, judged by the module as well as the name, so that a program's own
-constructor named `Nothing` does not count.
--}
-isMaybeNothing : ModuleName.Canonical -> Name.Name -> Bool
-isMaybeNothing home ctorName =
-    ctorName == "Nothing" && CtorTag.isEmbeddedConstantCtor home ctorName
-
-
-{-| Returns the tags for the null-cons constants, by SpecId: each
-nullary constructor node that `CtorTag.embedsAsNullCons` accepts, judged by
-the node's home module and the constructor's name, and each enum node
-(no enum is one of the embedded constants, see `Functions.generateEnum`). A
-reference to one can then be emitted as the constant instead of a call.
-
-The tag is taken from the node as it is. Whether it fits in a null-cons
-constant is not checked here.
-
--}
-buildNullConsBySpec : Array (Maybe Mono.MonoNode) -> Kv Int Int
-buildNullConsBySpec nodes =
-    Tuple.second
-        (Array.foldl
-            (\maybeNode ( specId, acc ) ->
-                ( specId + 1
-                , case maybeNode of
-                    Just (Mono.MonoCtor home shape _) ->
-                        if List.isEmpty shape.fieldTypes && CtorTag.embedsAsNullCons home shape.name then
-                            Kv.insert specId shape.tag acc
-
-                        else
-                            acc
-
-                    Just (Mono.MonoEnum _ _ tag _) ->
-                        Kv.insert specId tag acc
-
-                    _ ->
-                        acc
-                )
-            )
-            ( 0, Kv.empty )
-            nodes
-        )
+        ctors.nullConsBySpec
+        ctors.constCtorBySpec
 
 
 {-| Returns the constructor census table of the program as `CtorCensus.render`
@@ -3139,13 +2078,13 @@ ctorCensusText ecoConfig monoGraph =
 
 
 {-| Returns the `$hashed` worker promotion of the program
-(`Compiler.GenerateMlir.HashedSpine.promote`), leaving out the specs that have a
-`$sret` or `$psplit` worker.
+(`Compiler.GenerateMlir.HashedSpine.promote`) from the facts of its nodes, leaving out the
+specs that have a `$sret` or `$psplit` worker.
 -}
-hashedPromotion : Config.EcoConfig -> Array (Maybe Mono.MonoNode) -> Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Dict.Dict Int Ctx.PsplitInfo -> HashedSpine.Promotion
-hashedPromotion ecoConfig nodes ctorBySpec sretPromoted psplitPromoted =
+hashedPromotion : Config.EcoConfig -> Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Dict.Dict Int Ctx.PsplitInfo -> Array (Maybe HashedSpine.Facts) -> HashedSpine.Promotion
+hashedPromotion ecoConfig ctorBySpec sretPromoted psplitPromoted facts =
     HashedSpine.promote ecoConfig
-        nodes
+        facts
         ctorBySpec
         (\specId -> Kv.member specId sretPromoted || Dict.member specId psplitPromoted)
 
@@ -3154,15 +2093,20 @@ hashedPromotion ecoConfig nodes ctorBySpec sretPromoted psplitPromoted =
 (`Compiler.GenerateMlir.HashedSpine.census`), for the `hashedCensus` report.
 -}
 hashedCensusReport : Config.EcoConfig -> Mono.MonoGraph -> String
-hashedCensusReport ecoConfig (Mono.MonoGraph { nodes, ctorShapes }) =
+hashedCensusReport ecoConfig ((Mono.MonoGraph { nodes }) as monoGraph) =
     let
-        ctorBySpec =
-            buildCtorBySpec nodes
+        facts =
+            SpecFacts.collect ecoConfig monoGraph
+
+        ctors =
+            ctorTablesOf monoGraph facts
 
         sretPromoted =
-            buildSretPromoted ecoConfig ctorShapes ctorBySpec nodes
+            sretPromotedOf ecoConfig ctors facts
 
         psplitPromoted =
-            buildPsplitPromoted ecoConfig ctorShapes ctorBySpec sretPromoted nodes
+            psplitPromotedOf ctors sretPromoted facts
     in
-    HashedSpine.census nodes ctorBySpec (hashedPromotion ecoConfig nodes ctorBySpec sretPromoted psplitPromoted)
+    HashedSpine.census nodes
+        ctors.ctorBySpec
+        (hashedPromotion ecoConfig ctors.ctorBySpec sretPromoted psplitPromoted (Array.map (Maybe.map .hashed) facts))

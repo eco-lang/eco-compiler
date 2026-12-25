@@ -3,13 +3,13 @@ module Utils.Main exposing
     , fpSplitFileName, fpSplitDirectories, fpJoinPath, fpMakeRelative, fpAddTrailingPathSeparator
     , fpPathSeparator, fpIsRelative, fpTakeFileName, fpTakeExtension, fpTakeDirectory
     , dirDoesFileExist, dirDoesDirectoryExist, dirCreateDirectoryIfMissing
-    , dirGetCurrentDirectory, dirGetAppUserDataDirectory, dirGetModificationTime, dirModifiedBefore, dirListDirectory
-    , dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirPublishDirectory, dirCreateIfPossible, dirRemoveFileIfPossible, dirGetFileSize, dirCanonicalizePath, dirTouch
+    , dirGetCurrentDirectory, dirGetAppUserDataDirectory, dirGetModificationTime, dirModifiedBefore, dirListDirectory, dirEntriesIfPossible, FileInfo, dirFileInfo
+    , dirRemoveEmptyDirectory, dirTouchIfPossible, dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirPublishDirectory, dirCreateIfPossible, dirRemoveFileIfPossible, dirGetFileSize, dirCanonicalizePath, dirTouch
     , appDataDirFor
     , envLookupEnv, envGetProgName, envGetArgs
     , lockWithFileLock
     , readBytesIfPossible, writeBytesAtomicUnsynced
-    , binaryDecodeFileOrFail, binaryEncodeFile, builderHPutBuilder
+    , binaryDecodeFileOrFail, binaryReadFileOrFail, binaryEncodeFile, builderHPutBuilder
     , ThreadId, forkIO
     , newMVar, newEmptyMVar, readMVar, takeMVar, putMVar, dropMVar
     , mVarEncoder, mVarDecoder
@@ -83,6 +83,7 @@ here are defined in `System.IO`.
 
 @docs dirDoesFileExist, dirDoesDirectoryExist, dirCreateDirectoryIfMissing
 @docs dirGetCurrentDirectory, dirGetAppUserDataDirectory, dirGetModificationTime, dirModifiedBefore, dirListDirectory
+@docs dirEntriesIfPossible, FileInfo, dirFileInfo, dirRemoveEmptyDirectory, dirTouchIfPossible
 @docs dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirPublishDirectory, dirCreateIfPossible, dirRemoveFileIfPossible, dirGetFileSize, dirCanonicalizePath, dirTouch
 @docs appDataDirFor
 
@@ -100,7 +101,7 @@ here are defined in `System.IO`.
 # Binary Serialization
 
 @docs readBytesIfPossible, writeBytesAtomicUnsynced
-@docs binaryDecodeFileOrFail, binaryEncodeFile, builderHPutBuilder
+@docs binaryDecodeFileOrFail, binaryReadFileOrFail, binaryEncodeFile, builderHPutBuilder
 
 
 # Concurrency Primitives
@@ -1451,6 +1452,75 @@ dirListDirectory path =
         |> IO.crashOnError
 
 
+{-| Returns the names of the entries of the directory at `path`, each with whether
+it is a directory itself (a symbolic link is not), sorted by name. It is empty
+when the directory cannot be listed.
+-}
+dirEntriesIfPossible : FilePath -> Task Never (List ( String, Bool ))
+dirEntriesIfPossible path =
+    onPath path FileSystem.listDirectory
+        |> Task.map (List.map (\entry -> ( Path.toPosixString entry.path, entry.entityType == FileSystem.Directory )))
+        |> Task.onError (\_ -> Task.succeed [])
+
+
+{-| A file's size in bytes, and when it was last modified, in milliseconds since
+the epoch.
+-}
+type alias FileInfo =
+    { bytes : Int
+    , modified : Int
+    }
+
+
+{-| Returns the size and time of the file at `path`, or `Nothing` if they cannot be
+read. A symbolic link is not followed.
+-}
+dirFileInfo : FilePath -> Task Never (Maybe FileInfo)
+dirFileInfo path =
+    onPath path (FileSystem.metadata { resolveLink = False })
+        |> Task.map (\meta -> Just { bytes = meta.byteSize, modified = Time.posixToMillis meta.lastModified })
+        |> Task.onError (\_ -> Task.succeed Nothing)
+
+
+{-| Removes the directory at `path` if it can be listed and is empty, and returns
+whether it did. It never crashes the program.
+
+eco/system removes a directory only together with what is in it, so a file that
+another process adds between the listing and the removal is lost: use it only
+where that does no harm, as in a cache.
+
+-}
+dirRemoveEmptyDirectory : FilePath -> Task Never Bool
+dirRemoveEmptyDirectory path =
+    onPath path FileSystem.listDirectory
+        |> Task.andThen
+            (\entries ->
+                if List.isEmpty entries then
+                    onPath path (FileSystem.remove { recursive = True })
+                        |> Task.map (\_ -> True)
+
+                else
+                    Task.succeed False
+            )
+        |> Task.onError (\_ -> Task.succeed False)
+
+
+{-| Sets the access and modification times of the file at `path` to `millis`, in
+milliseconds since the epoch, if that can be done. It never creates a file and
+never crashes the program.
+-}
+dirTouchIfPossible : Int -> FilePath -> Task Never ()
+dirTouchIfPossible millis path =
+    let
+        time : Time.Posix
+        time =
+            Time.millisToPosix millis
+    in
+    onPath path (FileSystem.changeTimes { lastAccessed = time, lastModified = time, resolveLink = True })
+        |> Task.map (\_ -> ())
+        |> Task.onError (\_ -> Task.succeed ())
+
+
 
 -- System.Environment
 
@@ -1684,11 +1754,19 @@ over after the value are ignored.
 
 -}
 binaryDecodeFileOrFail : Bytes.Decode.Decoder a -> FilePath -> Task Never (Result ( Int, String ) a)
-binaryDecodeFileOrFail decoder filename =
+binaryDecodeFileOrFail decoder =
+    binaryReadFileOrFail (Bytes.Decode.decode decoder)
+
+
+{-| `binaryDecodeFileOrFail` with a function of the file's bytes in place of a
+decoder.
+-}
+binaryReadFileOrFail : (Bytes -> Maybe a) -> FilePath -> Task Never (Result ( Int, String ) a)
+binaryReadFileOrFail read filename =
     onPath filename FileSystem.readFile
         |> Task.map
             (\bytes ->
-                case Bytes.Decode.decode decoder bytes of
+                case read bytes of
                     Just value ->
                         Ok value
 

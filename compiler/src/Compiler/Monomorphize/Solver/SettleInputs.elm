@@ -1,5 +1,5 @@
 module Compiler.Monomorphize.Solver.SettleInputs exposing
-    ( Homes, Home, VarCell, ofNodes, mergeCells
+    ( Homes, Home, VarCell, ofParts, mergeCells
     , CtorCell, emptyCtorCell, ctorRowGlobal, ctorRows, ctorCells, ctorCellsOf
     )
 
@@ -22,7 +22,7 @@ constructor that `ctorRowGlobal` accepts.
 
 # Closures
 
-@docs Homes, Home, VarCell, ofNodes, mergeCells
+@docs Homes, Home, VarCell, ofParts, mergeCells
 
 
 # Constructor rows
@@ -37,8 +37,8 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.Monomorphize.Contribution as Contribution
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (S)
-import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Hash
 
@@ -58,8 +58,7 @@ type alias Home =
     { arity : Maybe Int, cells : Dict String VarCell }
 
 
-{-| Returns, by member id, every closure with a lambda-set member in the translated
-nodes, except closures inside a closure's captures: its parameter count and
+{-| Returns, by member id, every closure of the parts: its parameter count and
 the cells of its body's type, keyed by position path relative to the closure's
 own arrow, so that `/r` is the body's type.
 
@@ -68,147 +67,49 @@ the parameter count the count is `Nothing`, since a path would then name
 different parts of their types.
 
 -}
-ofNodes : Array (Maybe Mono.MonoNode) -> Homes
-ofNodes nodes =
+ofParts : Array (Maybe Contribution.Part) -> Homes
+ofParts parts =
     Array.foldl
         (\entry acc ->
             case entry of
-                Just (Mono.MonoDefine expr _) ->
-                    lambdaHomesExpr expr acc
+                Just part ->
+                    List.foldl addClosure acc part.closures
 
-                Just (Mono.MonoTailFunc _ expr _) ->
-                    lambdaHomesExpr expr acc
-
-                Just (Mono.MonoPortIncoming expr _) ->
-                    lambdaHomesExpr expr acc
-
-                Just (Mono.MonoPortOutgoing expr _) ->
-                    lambdaHomesExpr expr acc
-
-                _ ->
+                Nothing ->
                     acc
         )
         Dict.empty
-        nodes
+        parts
 
 
-{-| Returns `acc` with every closure in `e` recorded by `recordLambdaHome`,
-closures nested in other closures included, though not closures in a closure's
-captures.
+{-| Returns `acc` with one closure recorded, as `ofParts` describes.
 -}
-lambdaHomesExpr : Mono.MonoExpr -> Homes -> Homes
-lambdaHomesExpr e acc =
-    case e of
-        Mono.MonoClosure info body _ ->
-            lambdaHomesExpr body (recordLambdaHome info body acc)
+addClosure : Contribution.Closure -> Homes -> Homes
+addClosure closure acc =
+    let
+        cells : Dict String VarCell
+        cells =
+            walkCells "/r" closure.result Dict.empty
+    in
+    Dict.update closure.member
+        (\v ->
+            Just
+                (case v of
+                    Just cur ->
+                        { arity =
+                            if cur.arity == Just closure.params then
+                                cur.arity
 
-        Mono.MonoList _ items _ ->
-            List.foldl lambdaHomesExpr acc items
+                            else
+                                Nothing
+                        , cells = mergeCells cur.cells cells
+                        }
 
-        Mono.MonoCall _ f args _ _ ->
-            List.foldl lambdaHomesExpr (lambdaHomesExpr f acc) args
-
-        Mono.MonoTailCall _ entries _ ->
-            List.foldl (\( _, x ) aa -> lambdaHomesExpr x aa) acc entries
-
-        Mono.MonoIf branches final _ ->
-            lambdaHomesExpr final
-                (List.foldl (\( c, th ) aa -> lambdaHomesExpr th (lambdaHomesExpr c aa)) acc branches)
-
-        Mono.MonoLet def body _ ->
-            lambdaHomesExpr body
-                (case def of
-                    Mono.MonoDef _ bound ->
-                        lambdaHomesExpr bound acc
-
-                    Mono.MonoTailDef _ _ bound ->
-                        lambdaHomesExpr bound acc
+                    Nothing ->
+                        { arity = Just closure.params, cells = cells }
                 )
-
-        Mono.MonoDestruct _ inner _ ->
-            lambdaHomesExpr inner acc
-
-        Mono.MonoCase _ _ decider branches _ ->
-            List.foldl (\( _, x ) aa -> lambdaHomesExpr x aa)
-                (List.foldl lambdaHomesExpr acc (lambdaHomeDeciderExprs decider []))
-                branches
-
-        Mono.MonoRecordCreate fields _ ->
-            List.foldl (\( _, x ) aa -> lambdaHomesExpr x aa) acc fields
-
-        Mono.MonoRecordAccess inner _ _ ->
-            lambdaHomesExpr inner acc
-
-        Mono.MonoRecordUpdate inner updates _ ->
-            List.foldl (\( _, x ) aa -> lambdaHomesExpr x aa) (lambdaHomesExpr inner acc) updates
-
-        Mono.MonoTupleCreate _ items _ ->
-            List.foldl lambdaHomesExpr acc (Mono.tupleToList items)
-
-        _ ->
-            acc
-
-
-{-| Returns the expressions at the `Inline` leaves of a decision tree, consed
-onto `acc`.
--}
-lambdaHomeDeciderExprs : Mono.Decider Mono.MonoChoice -> List Mono.MonoExpr -> List Mono.MonoExpr
-lambdaHomeDeciderExprs d acc =
-    case d of
-        Mono.Leaf (Mono.Inline e) ->
-            e :: acc
-
-        Mono.Leaf (Mono.Jump _) ->
-            acc
-
-        Mono.Chain _ success failure ->
-            lambdaHomeDeciderExprs failure (lambdaHomeDeciderExprs success acc)
-
-        Mono.FanOut _ tests fallback ->
-            lambdaHomeDeciderExprs fallback
-                (List.foldl (\( _, dd ) aa -> lambdaHomeDeciderExprs dd aa) acc (NE.toList tests))
-
-
-{-| Returns `acc` with the closure described by `info` and `body` recorded under
-its lambda-set member, as `ofNodes` describes. A closure without a member leaves
-`acc` unchanged.
--}
-recordLambdaHome : Mono.ClosureInfo -> Mono.MonoExpr -> Homes -> Homes
-recordLambdaHome info body acc =
-    case info.lssMember of
-        Just mid ->
-            let
-                bodyType =
-                    Mono.typeOf body
-
-                thisArity =
-                    List.length info.params
-
-                cells =
-                    walkCells "/r" bodyType Dict.empty
-            in
-            Dict.update mid
-                (\v ->
-                    Just
-                        (case v of
-                            Just cur ->
-                                { arity =
-                                    if cur.arity == Just thisArity then
-                                        cur.arity
-
-                                    else
-                                        Nothing
-                                , cells = mergeCells cur.cells cells
-                                }
-
-                            Nothing ->
-                                { arity = Just thisArity, cells = cells }
-                        )
-                )
-                acc
-
-        Nothing ->
-            acc
+        )
+        acc
 
 
 {-| What the arrows at one position path hold, gathered over several types:

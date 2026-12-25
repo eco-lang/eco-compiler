@@ -137,6 +137,7 @@ import Builder.GraphAssembly as GA
 import Builder.Reporting.Exit as Exit
 import Builder.Reporting.Exit.Help as Help
 import Builder.Reporting.ModuleError as ModuleError
+import Bytes exposing (Bytes)
 import Compiler.Canonicalize.Effects as Effects
 import Compiler.Canonicalize.Module as Canonicalize
 import Compiler.Config as Config
@@ -963,21 +964,46 @@ runSolverMonoKeys names srcModule =
 
 
 {-| Runs the solver engine (after the pre-monomorphization passes) under
-`productionConfig` with `state`: what to do with the state file, and the file of
-an earlier run if there is one. Returns the graph as the engine gives it, before
-the representation passes, and what the run gives back about the file.
+`productionConfig` with `state`: what to do with the state file, and the state file
+and definitions file of an earlier run if there are any. `artefact` stands for the
+hash of what the program was read from: the definitions file is used for a program
+with the same one. Returns the graph as the engine gives it, before the
+representation passes, and what the run gives back about the files.
 -}
-runSolverWithState : SpecState.Input -> Src.Module -> Result String ( Mono.MonoGraph, SpecState.Output )
+runSolverWithState : { mode : Config.UnitCache, bytes : Maybe Bytes, artefact : String, definitions : Maybe Bytes } -> Src.Module -> Result String ( Mono.MonoGraph, SpecState.Output )
 runSolverWithState state srcModule =
     runToTypedOpt srcModule
         |> Result.andThen
             (\{ canonical, localGraph } ->
                 let
-                    assigned : EntryPrep.Assigned
-                    assigned =
-                        (Steps.preMono productionConfig (Steps.prepareRoot productionConfig (moduleHome canonical) (localGraphToGlobalGraph localGraph))).assigned
+                    prepared : EntryPrep.Assigned
+                    prepared =
+                        Steps.prepareRoot productionConfig (moduleHome canonical) (localGraphToGlobalGraph localGraph)
+
+                    pre : Steps.PreMono
+                    pre =
+                        Steps.preMono productionConfig prepared
+
+                    (TOpt.GlobalGraph nodes _ _ _) =
+                        prepared.graph
                 in
-                Steps.monomorphizeWithState state productionConfig (buildGlobalTypeEnv canonical) assigned
+                Steps.monomorphizeWithState
+                    { mode = state.mode
+                    , bytes = state.bytes
+                    , definitions =
+                        Maybe.map
+                            (\eta ->
+                                { artefact = \_ -> state.artefact
+                                , node = \g -> Data.Map.get TOpt.toComparableGlobal g nodes
+                                , eta = eta
+                                , bytes = state.definitions
+                                }
+                            )
+                            pre.etaFacts
+                    }
+                    productionConfig
+                    (buildGlobalTypeEnv canonical)
+                    pre.assigned
             )
 
 

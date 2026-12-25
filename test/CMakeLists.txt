@@ -774,11 +774,15 @@ endif()
 # be that of a build without the cache, and a program edited with a warm cache; in optimized and in development mode. Local only. Needs CACHE_ECO (a native eco).
 if(NOT WIN32)
     set(_unit_cache ${CMAKE_SOURCE_DIR}/test/scripts/check-unit-cache.py --eco $$CACHE_ECO)
+    # The sweep of the store both caches are kept in; part of state-file too.
+    set(_store_sweep ${CMAKE_SOURCE_DIR}/test/scripts/check-store-sweep.py)
     add_custom_target(unit-cache
         COMMAND ${_unit_cache} --mode verify --build optimized --out ${CMAKE_BINARY_DIR}/test/unit-cache/verify-optimized
         COMMAND ${_unit_cache} --mode verify --build dev --out ${CMAKE_BINARY_DIR}/test/unit-cache/verify-dev
         COMMAND ${_unit_cache} --mode on --edits --build optimized --out ${CMAKE_BINARY_DIR}/test/unit-cache/on-optimized
         COMMAND ${_unit_cache} --mode on --edits --build dev --out ${CMAKE_BINARY_DIR}/test/unit-cache/on-dev
+        COMMAND ${_store_sweep} --eco $$CACHE_ECO --build optimized --out ${CMAKE_BINARY_DIR}/test/unit-cache/sweep-optimized
+        COMMAND ${_store_sweep} --eco $$CACHE_ECO --build dev --out ${CMAKE_BINARY_DIR}/test/unit-cache/sweep-dev
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         USES_TERMINAL
         COMMENT "Running the MLIR fragment cache gate"
@@ -791,9 +795,15 @@ endif()
 # development mode. Local only. Needs STATE_ECO (a native eco).
 if(NOT WIN32)
     set(_state_file ${CMAKE_SOURCE_DIR}/test/scripts/check-state-file.py --eco $$STATE_ECO --edits)
+    # The definitions file, which is kept beside the state file.
+    set(_definitions ${CMAKE_SOURCE_DIR}/test/scripts/check-definitions.py --eco $$STATE_ECO)
     add_custom_target(state-file
         COMMAND ${_state_file} --build optimized --out ${CMAKE_BINARY_DIR}/test/state-file/optimized
         COMMAND ${_state_file} --build dev --out ${CMAKE_BINARY_DIR}/test/state-file/dev
+        COMMAND ${_store_sweep} --eco $$STATE_ECO --build optimized --out ${CMAKE_BINARY_DIR}/test/state-file/sweep-optimized
+        COMMAND ${_store_sweep} --eco $$STATE_ECO --build dev --out ${CMAKE_BINARY_DIR}/test/state-file/sweep-dev
+        COMMAND ${_definitions} --build optimized --out ${CMAKE_BINARY_DIR}/test/state-file/definitions-optimized
+        COMMAND ${_definitions} --build dev --out ${CMAKE_BINARY_DIR}/test/state-file/definitions-dev
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         USES_TERMINAL
         COMMENT "Running the solver state file gate"

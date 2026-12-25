@@ -49,6 +49,8 @@
 set -u
 
 ROOT=$(cd "${1:-$(dirname "$0")/../..}" && pwd)
+# In the name of every build folder, so that two runs at once do not take each other's.
+RUN=$$
 BUILD=$(cd "${2:-$ROOT/build}" && pwd)
 OUT=${SHUFFLE_OUT:-$BUILD/test/order-shuffle}
 SEEDS=${SHUFFLE_SEEDS:-"1 2 51 1001 1002 1003"}
@@ -95,7 +97,7 @@ one() {
         out=$OUT/e2e/$suite/${prog%.elm}.$v.mlir
         cfg=""; [ "$v" != base ] && cfg="--config $OUT/cfg/$v.json"
         if ! ( cd "$ROOT/test/$suite" && ulimit -c 0 && eval timeout 600 $COMPILER make "src/$prog" $FLAGS --text-mlir --stats \
-                 $cfg $PKGS --builddir=order-shuffle-$v "--output=$out" ) > "$out.log" 2>&1; then
+                 $cfg $PKGS --builddir=order-shuffle-$RUN-$v "--output=$out" ) > "$out.log" 2>&1; then
             rm -f "$out"
             if [ "$v" = base ]; then echo "SKIP $suite/$prog"; else echo "FAIL $suite/$prog $v"; fi
             return
@@ -106,7 +108,7 @@ one() {
     echo "OK $suite/$prog"
 }
 export -f one
-export OUT VARIANTS ROOT COMPILER PKGS FLAGS
+export OUT VARIANTS ROOT COMPILER PKGS FLAGS RUN
 
 status=0
 if [ "${SHUFFLE_E2E:-1}" != 0 ]; then
@@ -124,7 +126,7 @@ if [ "${SHUFFLE_E2E:-1}" != 0 ]; then
     # The per-suite build directories are scratch.
     for d in "$ROOT"/test/*/eco-stuff/*/; do
         for v in base $VARIANTS; do
-            [ -d "$d/order-shuffle-$v" ] && mv "$d/order-shuffle-$v" "$OUT/builddir.$(basename "$(dirname "$(dirname "$d")")").$v"
+            [ -d "$d/order-shuffle-$RUN-$v" ] && mv "$d/order-shuffle-$RUN-$v" "$OUT/builddir.$(basename "$(dirname "$(dirname "$d")")").$v"
         done
     done
     for base in "$OUT"/e2e/*/*.base.mlir; do
@@ -150,14 +152,14 @@ if [ "${SHUFFLE_SELF:-0}" = 1 ]; then
     BK=$BUILD/compiler/build-kernel
     for v in base $VARIANTS; do
         cfg=""; [ "$v" != base ] && cfg="--config $OUT/cfg/$v.json"
-        if ! ( cd "$BK" && ulimit -c 0 && "$SHUFFLE_ECO" make --optimize --text-mlir --stats $cfg --builddir=order-shuffle-$v \
+        if ! ( cd "$BK" && ulimit -c 0 && "$SHUFFLE_ECO" make --optimize --text-mlir --stats $cfg --builddir=order-shuffle-$RUN-$v \
                  --kernel-package eco/compiler --local-package eco/kernel="$ROOT/eco-kernel" --local-package eco/system="$ROOT/system-kernel" \
                  --output="$OUT/self/self.$v.mlir" "$ROOT/compiler/src/Terminal/Main.elm" ) > "$OUT/self/self.$v.log" 2>&1; then
             echo "self-compile failed: variant $v (see $OUT/self/self.$v.log)"
             exit 2
         fi
         grep -a -m1 '^NAMES ' "$OUT/self/self.$v.log" > "$OUT/self/self.$v.stats"
-        [ -d "$BK/eco-stuff" ] && for d in "$BK"/eco-stuff/*/order-shuffle-$v; do [ -d "$d" ] && mv "$d" "$OUT/self/builddir.$v"; done
+        [ -d "$BK/eco-stuff" ] && for d in "$BK"/eco-stuff/*/order-shuffle-$RUN-$v; do [ -d "$d" ] && mv "$d" "$OUT/self/builddir.$v"; done
     done
     others=""
     for v in $VARIANTS; do others="$others $OUT/self/self.$v.mlir"; done

@@ -1,6 +1,6 @@
 module Compiler.PreMono.EtaExpand exposing
     ( Metrics, emptyMetrics
-    , run, runWith
+    , run, runWith, runWithFacts
     )
 
 {-| A definition can be written with fewer parameters than its type has arrows,
@@ -72,7 +72,7 @@ With `etaExpand` off, `run` returns the graph it was given, but still does the
 rewrite for its metrics.
 
 @docs Metrics, emptyMetrics
-@docs run, runWith
+@docs run, runWith, runWithFacts
 
 -}
 
@@ -244,6 +244,27 @@ runWith :
     -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
 runWith perDefinition cfg state graph =
     let
+        done : { graph : TOpt.GlobalGraph TypeIds.MVarId, state : AssignMVarIds.GlobalMVarState, metrics : Metrics, facts : TOpt.Global -> List Int }
+        done =
+            runWithFacts perDefinition cfg state graph
+    in
+    ( done.graph, done.state, done.metrics )
+
+
+{-| `runWith`, and `facts`: everything the rewrite of a body reads of another
+global it names, as numbers. Two programs in which a definition and the facts of
+the globals it names are the same get the same rewrite of it. They are its
+parameter count before and after the pass, whether its body is within the cost
+threshold, the same for a kernel alias, and whether it is a constructor.
+-}
+runWithFacts :
+    Bool
+    -> Config.InlineConfig
+    -> AssignMVarIds.GlobalMVarState
+    -> TOpt.GlobalGraph TypeIds.MVarId
+    -> { graph : TOpt.GlobalGraph TypeIds.MVarId, state : AssignMVarIds.GlobalMVarState, metrics : Metrics, facts : TOpt.Global -> List Int }
+runWithFacts perDefinition cfg state graph =
+    let
         index : Kv TOpt.Global Callee
         index =
             buildIndex graph
@@ -277,12 +298,38 @@ runWith perDefinition cfg state graph =
 
         ( graph1, ctx1 ) =
             rewriteGraph ctx0 graph
+
+        within : Maybe Int -> Int
+        within found =
+            case found of
+                Nothing ->
+                    0
+
+                Just c ->
+                    if c <= cfg.etaThreshold then
+                        1
+
+                    else
+                        2
+
+        facts : TOpt.Global -> List Int
+        facts g =
+            [ Maybe.withDefault -1 (Kv.get g gate0.arity)
+            , Maybe.withDefault -1 (Kv.get g gate1.arity)
+            , within (Kv.get g gate0.cost)
+            , within (Kv.get g gate0.aliasCost)
+            , if Kv.member g gate0.ctors then
+                1
+
+              else
+                0
+            ]
     in
     if cfg.etaExpand then
-        ( graph1, ctx1.state, ctx1.metrics )
+        { graph = graph1, state = ctx1.state, metrics = ctx1.metrics, facts = facts }
 
     else
-        ( graph, state, ctx1.metrics )
+        { graph = graph, state = state, metrics = ctx1.metrics, facts = \_ -> [] }
 
 
 {-| Tells whether a global may be rewritten under the `etaOnly` allow-list

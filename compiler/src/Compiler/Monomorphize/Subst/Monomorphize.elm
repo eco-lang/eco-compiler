@@ -47,6 +47,7 @@ import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Typed.FreeLocals as FreeLocals
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
+import Compiler.Monomorphize.Contribution as Contribution
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.ResolveAccessorValues as ResolveAccessorValues
 import Compiler.Monomorphize.Solver.MemberNames as MemberNames
@@ -165,7 +166,9 @@ monomorphizeFromEntryWith stableNames limits flags mainGlobal mainType globalTyp
 
                 -- Prune also closes residual number variables, using the final MVarEnv.
                 prunedGraph =
-                    Prune.pruneUnreachableSpecs finalState.ctx.mvarEnv finalState.ctx.globalTypeEnv rawGraph
+                    case rawGraph of
+                        Mono.MonoGraph raw ->
+                            Prune.pruneUnreachableSpecs finalState.ctx.mvarEnv finalState.ctx.globalTypeEnv (Contribution.ofNodes raw.nodes) rawGraph
             in
             if stableNames then
                 Ok (MemberNames.nameSpecsWithoutMembers (FreeLocals.lambdaHolders nodes) rawGraph prunedGraph)

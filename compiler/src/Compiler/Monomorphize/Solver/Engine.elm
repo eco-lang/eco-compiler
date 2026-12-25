@@ -3048,6 +3048,18 @@ knownId guard id env =
             True
 
 
+{-| The name of the global with id `id` as a guard has it.
+-}
+globalText : Int -> Env -> String
+globalText id env =
+    case GlobalIds.globalAt id env.globalIds of
+        Just (Mono.Global home name) ->
+            BodyHash.globalName (TOpt.Global home name)
+
+        _ ->
+            ""
+
+
 {-| Renders the global with id `id` for a message, or the id itself when the
 program's numbering does not have it.
 -}
@@ -3070,8 +3082,7 @@ nodeOfMono global env =
 
 
 {-| Returns the node of the global with id `id`, if it has one, to be read
-whole. With a guard set it always stops the compiler, so it is for signature
-inference, which runs without one.
+whole: signature inference does, of the unit it infers.
 -}
 nodeOfId : Int -> Env -> Maybe (TOpt.Node TypeIds.MVarId)
 nodeOfId id env =
@@ -3080,7 +3091,7 @@ nodeOfId id env =
             Array.get id env.nodesById
 
         Just guard ->
-            allowed guard False ("the whole node of " ++ idText id env) (Array.get id env.nodesById)
+            allowed guard (CoreDict.member (globalText id env) guard.nodes) ("the whole node of " ++ idText id env) (Array.get id env.nodesById)
 
 
 {-| Returns the globals that have a node, in sorted order
@@ -3645,16 +3656,22 @@ enqueueSpec global demanded sIn =
                 Registry.getOrCreateSpecId global monoType s0.registry
 
             -- Without LSS a stored type never widens. Creation is detected by
-            -- the registry's next id advancing.
-            sw =
+            -- the registry's next id advancing. Every arrow of the type is ⊤,
+            -- and what is stored must not show the ⊤ code of the first demand.
+            ( reg2, sw ) =
                 if reg1.nextId > s0.registry.nextId then
-                    recordFilingType specId monoType s0
+                    let
+                        stored : Mono.MonoType
+                        stored =
+                            Mono.widenSets monoType
+                    in
+                    ( Registry.updateRegistryType specId stored reg1, recordFilingType specId stored s0 )
 
                 else
-                    s0
+                    ( reg1, s0 )
         in
         -- `recordDemand` does nothing unless a check of the loop is on.
-        enqueueSpecCommit specId reg1 False (recordDemand specId monoType sw)
+        enqueueSpecCommit specId reg2 False (recordDemand specId monoType sw)
 
 
 {-| Finishes an enqueue of spec `specId`, given the registry `reg1` the probe

@@ -1,6 +1,6 @@
 module Compiler.MonoOpt.ListTemplate exposing
     ( Op(..), Info, Templates
-    , derive, empty, lookup, report, blacklist
+    , Facts, factsOf, derive, deriveFrom, empty, lookup, report, blacklist
     )
 
 {-| For some of elm/core's `List` functions, code generation can replace the whole body by one
@@ -19,8 +19,11 @@ _stamps_. The stamp the graph's `listCallbacks` holds for the specialization is 
 is none, the specialization's body is searched for a stamp on a use of the callback. If neither
 gives one, the op applies the callback as a function value.
 
+The templates are decided from facts, not from the graph's nodes (`deriveFrom`). `factsOf` finds the
+facts of one node from that node alone, so that they can be kept from an earlier build.
+
 @docs Op, Info, Templates
-@docs derive, empty, lookup, report, blacklist
+@docs Facts, factsOf, derive, deriveFrom, empty, lookup, report, blacklist
 
 -}
 
@@ -127,24 +130,93 @@ report t =
             )
 
 
+{-| What the templates need of a function's node: the types of its parameters, the slot kind of the
+elements of its result, 0 when that is not a list, and for each parameter that is a function what
+the body says of the code it can be. A parameter of another type has no hints.
+-}
+type alias Facts =
+    { params : List Mono.MonoType
+    , resultElem : Int
+    , hints : List (List Hint)
+    }
+
+
+{-| What one use of a parameter says of the code the parameter can only be. `Applied` is a call of it
+with that many arguments. `Passed` is a call that passes it on and has a `callbackStamp`. `Into` is a
+call that passes it to a specialization, at those positions, so that the hints of the parameters
+there apply.
+-}
+type Hint
+    = Applied Int Mono.CallbackStamp
+    | Passed Mono.CallbackStamp
+    | Into Mono.SpecId (List Int)
+
+
+{-| Returns the facts of a node, or `Nothing` when it is not a function or `list.chunks` is off.
+-}
+factsOf : Config.EcoConfig -> Mono.MonoNode -> Maybe Facts
+factsOf cfg node =
+    let
+        function : Mono.MonoType -> List ( Name, Mono.MonoType ) -> MonoExpr -> Maybe Facts
+        function monoType params body =
+            Just
+                { params = List.map Tuple.second params
+                , resultElem = elemKindOf (finalResult monoType)
+                , hints =
+                    List.map
+                        (\( name, t ) ->
+                            case t of
+                                Mono.MFunction _ _ _ ->
+                                    hintsOf name body
+
+                                _ ->
+                                    []
+                        )
+                        params
+                }
+    in
+    if not cfg.list.chunks then
+        Nothing
+
+    else
+        case node of
+            Mono.MonoDefine (MonoClosure closureInfo body _) monoType ->
+                function monoType closureInfo.params body
+
+            Mono.MonoTailFunc params body monoType ->
+                function monoType params body
+
+            _ ->
+                Nothing
+
+
 {-| Finds the templates of `graph`. There are none when `list.chunks` is off in `cfg`.
 -}
 derive : Config.EcoConfig -> Mono.MonoGraph -> Templates
-derive cfg graph =
+derive cfg (Mono.MonoGraph g) =
+    deriveFrom cfg g.registry g.listCallbacks (Array.map (Maybe.andThen (factsOf cfg)) g.nodes)
+
+
+{-| Finds the templates of a graph from its registry, its `listCallbacks` and the facts of its
+nodes, by SpecId.
+-}
+deriveFrom :
+    Config.EcoConfig
+    -> Mono.SpecializationRegistry
+    -> Dict Int Mono.CallbackStamp
+    -> Array (Maybe Facts)
+    -> Templates
+deriveFrom cfg registry listCallbacks facts =
     if not cfg.list.chunks then
         empty
 
     else
-        let
-            (Mono.MonoGraph g) =
-                graph
-        in
-        ListCombinators.recognize graph
+        ListCombinators.recognize registry
             |> Dict.foldl
                 (\specId comb acc ->
-                    case ( opOf comb, Array.get specId g.nodes ) of
-                        ( Just op, Just (Just node) ) ->
-                            case infoOf g.nodes op (Dict.get specId g.listCallbacks) node of
+                    case ( opOf comb, factsAt specId facts ) of
+                        ( Just op, Just f ) ->
+                            case infoOf facts op (Dict.get specId listCallbacks) f of
                                 Just info ->
                                     { bySpec = Dict.insert specId info acc.bySpec
                                     , counts =
@@ -173,6 +245,13 @@ derive cfg graph =
                             acc
                 )
                 empty
+
+
+{-| Returns the facts of a specialization, if it has any.
+-}
+factsAt : Mono.SpecId -> Array (Maybe Facts) -> Maybe Facts
+factsAt specId facts =
+    Array.get specId facts |> Maybe.andThen identity
 
 
 {-| Returns the template op for a recognized `List` function, or `Nothing` when it has none.
@@ -277,120 +356,85 @@ opName op =
             "drop"
 
 
-{-| Returns the parameters and body of a `MonoDefine` that holds a function literal or of a
-`MonoTailFunc`, and `Nothing` for any other node.
--}
-paramsAndBody : Mono.MonoNode -> Maybe ( List ( Name, Mono.MonoType ), MonoExpr )
-paramsAndBody node =
-    case node of
-        Mono.MonoDefine (MonoClosure closureInfo body _) _ ->
-            Just ( closureInfo.params, body )
+{-| Returns the `Info` of a specialization of `op`, or `Nothing` when it does not have the parameters
+the op takes.
 
-        Mono.MonoTailFunc params body _ ->
-            Just ( params, body )
-
-        _ ->
-            Nothing
-
-
-{-| Returns the `Info` of a specialization of `op`, or `Nothing` when its node is not a function or
-does not have the parameters the op takes.
-
-For an op with a callback, the callee is `stamp`, or what `findStamp` finds in the body when `stamp`
-is `Nothing`.
+For an op with a callback, the callee is `stamp`, or what `stampOf` finds from the hints of the first
+parameter when `stamp` is `Nothing`.
 
 -}
-infoOf : Array (Maybe Mono.MonoNode) -> Op -> Maybe Mono.CallbackStamp -> Mono.MonoNode -> Maybe Info
-infoOf nodes op stamp node =
-    case paramsAndBody node of
-        Nothing ->
-            Nothing
+infoOf : Array (Maybe Facts) -> Op -> Maybe Mono.CallbackStamp -> Facts -> Maybe Info
+infoOf facts op stamp f =
+    let
+        callbackInfo : Int -> Mono.MonoType -> Int -> Maybe Info
+        callbackInfo arity listTy resultKind =
+            Just
+                { op = op
+                , callee =
+                    case stamp of
+                        Just _ ->
+                            stamp
 
-        Just ( params, body ) ->
-            let
-                callbackInfo arity listTy resultKind =
-                    case params of
-                        ( fName, _ ) :: _ ->
-                            Just
-                                { op = op
-                                , callee =
-                                    case stamp of
-                                        Just _ ->
-                                            stamp
+                        Nothing ->
+                            List.head f.hints |> Maybe.andThen (stampOf facts 2 arity)
+                , elemKind = elemKindOf listTy
+                , resultKind = resultKind
+                }
 
-                                        Nothing ->
-                                            findStamp nodes 2 fName arity body
-                                , elemKind = elemKindOf listTy
-                                , resultKind = resultKind
-                                }
+        copyInfo : Mono.MonoType -> Maybe Info
+        copyInfo listTy =
+            Just { op = op, callee = Nothing, elemKind = elemKindOf listTy, resultKind = 0 }
+    in
+    case ( op, f.params ) of
+        ( TMap, [ _, xs ] ) ->
+            callbackInfo 1 xs f.resultElem
 
-                        [] ->
-                            Nothing
+        ( TIndexedMap, [ _, xs ] ) ->
+            callbackInfo 2 xs f.resultElem
 
-                copyInfo listTy =
-                    Just { op = op, callee = Nothing, elemKind = elemKindOf listTy, resultKind = 0 }
+        ( TFilter, [ _, xs ] ) ->
+            callbackInfo 1 xs 0
 
-                resultElem =
-                    case node of
-                        Mono.MonoDefine _ t ->
-                            elemKindOf (finalResult t)
+        ( TFilterMap, [ _, xs ] ) ->
+            callbackInfo 1 xs f.resultElem
 
-                        Mono.MonoTailFunc _ _ t ->
-                            elemKindOf (finalResult t)
+        ( TFoldl, [ _, acc, xs ] ) ->
+            callbackInfo 2 xs (kindOf acc)
 
-                        _ ->
-                            0
-            in
-            case ( op, params ) of
-                ( TMap, [ _, ( _, xs ) ] ) ->
-                    callbackInfo 1 xs resultElem
+        ( TFoldr, [ _, acc, xs ] ) ->
+            callbackInfo 2 xs (kindOf acc)
 
-                ( TIndexedMap, [ _, ( _, xs ) ] ) ->
-                    callbackInfo 2 xs resultElem
+        ( TAny, [ _, xs ] ) ->
+            callbackInfo 1 xs 0
 
-                ( TFilter, [ _, ( _, xs ) ] ) ->
-                    callbackInfo 1 xs 0
+        ( TAll, [ _, xs ] ) ->
+            callbackInfo 1 xs 0
 
-                ( TFilterMap, [ _, ( _, xs ) ] ) ->
-                    callbackInfo 1 xs resultElem
+        ( TLength, [ xs ] ) ->
+            copyInfo xs
 
-                ( TFoldl, [ _, ( _, acc ), ( _, xs ) ] ) ->
-                    callbackInfo 2 xs (kindOf acc)
+        ( TReverse, [ xs ] ) ->
+            copyInfo xs
 
-                ( TFoldr, [ _, ( _, acc ), ( _, xs ) ] ) ->
-                    callbackInfo 2 xs (kindOf acc)
+        ( TAppend, [ xs, _ ] ) ->
+            copyInfo xs
 
-                ( TAny, [ _, ( _, xs ) ] ) ->
-                    callbackInfo 1 xs 0
-
-                ( TAll, [ _, ( _, xs ) ] ) ->
-                    callbackInfo 1 xs 0
-
-                ( TLength, [ ( _, xs ) ] ) ->
-                    copyInfo xs
-
-                ( TReverse, [ ( _, xs ) ] ) ->
-                    copyInfo xs
-
-                ( TAppend, [ ( _, xs ), _ ] ) ->
-                    copyInfo xs
-
-                ( TConcat, [ ( _, xss ) ] ) ->
-                    case xss of
-                        Mono.MList inner ->
-                            copyInfo (Hash.value inner)
-
-                        _ ->
-                            Nothing
-
-                ( TTake, [ _, ( _, xs ) ] ) ->
-                    copyInfo xs
-
-                ( TDrop, [ _, ( _, xs ) ] ) ->
-                    copyInfo xs
+        ( TConcat, [ xss ] ) ->
+            case xss of
+                Mono.MList inner ->
+                    copyInfo (Hash.value inner)
 
                 _ ->
                     Nothing
+
+        ( TTake, [ _, xs ] ) ->
+            copyInfo xs
+
+        ( TDrop, [ _, xs ] ) ->
+            copyInfo xs
+
+        _ ->
+            Nothing
 
 
 {-| Returns the result of a function type after all its stages, or the type itself when it is not a
@@ -425,19 +469,17 @@ elemKindOf t =
             0
 
 
-{-| Returns the code that the local function `fName` can only be, from the first usable stamp found
-in `root`, or `Nothing`.
+{-| Returns the hints about the local function `fName` in `root`, in the order of the calls, a call
+before the calls inside it.
 
-Three kinds of call give a stamp. The first applies `fName` itself to `arity` arguments, and is
-stamped with the one closure it can reach; a partial application is not accepted. The second passes
-`fName` to a function and has a `callbackStamp`. The third passes `fName` to a global: that global's
-body is searched in the same way for the parameter that receives it. The search goes through at most
-`depth` such calls, one inside the other.
+An application is a hint when it is stamped with the one closure it can reach and is not a partial
+application.
 
 -}
-findStamp : Array (Maybe Mono.MonoNode) -> Int -> Name -> Int -> MonoExpr -> Maybe Mono.CallbackStamp
-findStamp nodes depth fName arity root =
+hintsOf : Name -> MonoExpr -> List Hint
+hintsOf fName root =
     let
+        isF : MonoExpr -> Bool
         isF e =
             case e of
                 MonoVarLocal n _ ->
@@ -446,89 +488,107 @@ findStamp nodes depth fName arity root =
                 _ ->
                     False
 
-        direct func args ci =
-            case ( func, ci.fastEvaluator, ci.captureAbi ) of
-                ( MonoVarLocal n _, Just lambdaId, Just abi ) ->
-                    if n == fName && ci.fastPapPrefix == Nothing && List.length args == arity && List.length abi.paramTypes == arity then
-                        Just (Mono.CallbackLambda lambdaId ci.fastEvaluatorSpec abi.captureTypes)
+        applied : MonoExpr -> List MonoExpr -> Mono.CallInfo -> List Hint -> List Hint
+        applied func args ci acc =
+            case ( ci.fastEvaluator, ci.captureAbi ) of
+                ( Just lambdaId, Just abi ) ->
+                    if isF func && ci.fastPapPrefix == Nothing && List.length args == List.length abi.paramTypes then
+                        Applied (List.length args) (Mono.CallbackLambda lambdaId ci.fastEvaluatorSpec abi.captureTypes) :: acc
+
+                    else
+                        acc
+
+                _ ->
+                    acc
+
+        passed : MonoExpr -> List MonoExpr -> Mono.CallInfo -> List Hint -> List Hint
+        passed func args ci acc =
+            case List.filter (\( _, arg ) -> isF arg) (List.indexedMap Tuple.pair args) of
+                [] ->
+                    acc
+
+                positions ->
+                    let
+                        stamped : List Hint
+                        stamped =
+                            case ci.callbackStamp of
+                                Just stamp ->
+                                    Passed stamp :: acc
+
+                                Nothing ->
+                                    acc
+                    in
+                    case func of
+                        MonoVarGlobal _ specId _ ->
+                            Into specId (List.map Tuple.first positions) :: stamped
+
+                        _ ->
+                            stamped
+
+        -- The hints found so far, the last first.
+        go : List Hint -> MonoExpr -> List Hint
+        go acc expr =
+            List.foldl (\child a -> go a child)
+                (case expr of
+                    MonoCall _ func args _ ci ->
+                        passed func args ci (applied func args ci acc)
+
+                    _ ->
+                        acc
+                )
+                (Traverse.childrenOf expr)
+    in
+    List.reverse (go [] root)
+
+
+{-| Returns the code that a parameter with these hints can only be, when it is applied to `arity`
+arguments, from the first hint that says so, or `Nothing`. It follows at most `depth` `Into` hints,
+one after the other.
+-}
+stampOf : Array (Maybe Facts) -> Int -> Int -> List Hint -> Maybe Mono.CallbackStamp
+stampOf facts depth arity hints =
+    let
+        fromHint : Hint -> Maybe Mono.CallbackStamp
+        fromHint hint =
+            case hint of
+                Applied argCount stamp ->
+                    if argCount == arity then
+                        Just stamp
 
                     else
                         Nothing
 
-                _ ->
-                    Nothing
+                Passed stamp ->
+                    Just stamp
 
-        viaKernel args ci =
-            if List.any isF args then
-                ci.callbackStamp
-
-            else
-                Nothing
-
-        viaGlobal func args =
-            if depth <= 0 then
-                Nothing
-
-            else
-                case func of
-                    MonoVarGlobal _ specId _ ->
-                        case Array.get specId nodes of
-                            Just (Just node) ->
-                                case paramsAndBody node of
-                                    Just ( params, body ) ->
-                                        List.map2 Tuple.pair args params
-                                            |> List.filterMap
-                                                (\( a, ( pName, _ ) ) ->
-                                                    if isF a then
-                                                        findStamp nodes (depth - 1) pName arity body
-
-                                                    else
-                                                        Nothing
-                                                )
-                                            |> List.head
-
-                                    Nothing ->
-                                        Nothing
-
-                            _ ->
-                                Nothing
-
-                    _ ->
+                Into specId positions ->
+                    if depth <= 0 then
                         Nothing
 
-        go found expr =
-            case found of
-                Just _ ->
-                    found
-
-                Nothing ->
-                    case expr of
-                        MonoCall _ func args _ ci ->
-                            case firstJust [ \() -> direct func args ci, \() -> viaKernel args ci, \() -> viaGlobal func args ] of
-                                Just s ->
-                                    Just s
-
-                                Nothing ->
-                                    List.foldl (\c acc -> go acc c) Nothing (Traverse.childrenOf expr)
-
-                        _ ->
-                            List.foldl (\c acc -> go acc c) Nothing (Traverse.childrenOf expr)
+                    else
+                        factsAt specId facts
+                            |> Maybe.andThen
+                                (\f ->
+                                    firstJust
+                                        (\i -> List.head (List.drop i f.hints) |> Maybe.andThen (stampOf facts (depth - 1) arity))
+                                        positions
+                                )
     in
-    go Nothing root
+    firstJust fromHint hints
 
 
-{-| Returns the first `Just` the functions give, calling none after it.
+{-| Returns the first `Just` that `f` gives for one of the items, not calling it after that.
 -}
-firstJust : List (() -> Maybe a) -> Maybe a
-firstJust fs =
-    case fs of
+firstJust : (a -> Maybe b) -> List a -> Maybe b
+firstJust f items =
+    case items of
         [] ->
             Nothing
 
-        f :: rest ->
-            case f () of
+        item :: rest ->
+            case f item of
                 Just x ->
                     Just x
 
                 Nothing ->
-                    firstJust rest
+                    firstJust f rest

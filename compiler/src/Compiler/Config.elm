@@ -5,7 +5,7 @@ module Compiler.Config exposing
     , ProfileSetting, jvmProfile, forJvm
     , InlineName, parseInlineName
     , ReprConfig, defaultRepr
-    , BorrowConfig, BorrowReify(..), CafHoistConfig, NamesConfig, UnitCache(..), typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine(..), SpecLimits, defaultLimits, defaultLss, monoEngineFromString
+    , BorrowConfig, BorrowReify(..), CafHoistConfig, NamesConfig, UnitCache(..), CacheLimits, defaultCacheLimits, typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine(..), SpecLimits, defaultLimits, defaultLss, monoEngineFromString
     )
 
 {-| The compiler's tunable settings live here: their defaults, the decoder for
@@ -56,7 +56,7 @@ order swap their values and still compile.
 @docs ProfileSetting, jvmProfile, forJvm
 @docs InlineName, parseInlineName
 @docs ReprConfig, defaultRepr
-@docs BorrowConfig, BorrowReify, CafHoistConfig, NamesConfig, UnitCache, typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine, SpecLimits, defaultLimits, defaultLss, monoEngineFromString
+@docs BorrowConfig, BorrowReify, CafHoistConfig, NamesConfig, UnitCache, CacheLimits, defaultCacheLimits, typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine, SpecLimits, defaultLimits, defaultLss, monoEngineFromString
 
 -}
 
@@ -226,12 +226,15 @@ are therefore off while `inject` is set.
     the run-wide tables, 8 the read set of every spec, as rows, 16 every spec
     translated again as for 2, reading nothing of the program that its read set
     does not name, 32 the lambda sets of the specs against the flows between
-    them.
+    them, 64 what the steps after the loop decide with the nodes of some specs
+    taken away, 128 what each spec mentions and what was decided on it, as rows
+    (`Compiler.Pipeline.StageDump`), by which two builds can be compared.
   - `loopSample`, when above 0, is about how many specs the checks 2, 4 and 16
     take. At 0, checks 2 and 16 take all of them and check 4 about 200.
   - `loopDump`, when not empty, is the file the rows of those checks go to. With
     check 8, a second file of that name with `.copies` added gets the bodies the
-    inliner copied.
+    inliner copied. With check 128, those with `.items`, `.seen` and `.results`
+    added get its rows.
 
 -}
 type alias TestConfig =
@@ -347,6 +350,9 @@ unit. `slicesDump` gets, for each output unit and specialization, the hashes the
 fragment cache keys on (`Compiler.GenerateMlir.Slices`); it is written only when
 the output is a bundle.
 
+`cacheLimits` says what a build removes from the directory both are kept in
+(`CacheLimits`). It has no token in `hash`: what is gone is made again.
+
 -}
 type alias NamesConfig =
     { stable : Bool
@@ -360,7 +366,28 @@ type alias NamesConfig =
     , slicesDump : String
     , unitCache : UnitCache
     , specState : UnitCache
+    , cacheLimits : CacheLimits
     }
+
+
+{-| How much a build leaves in the directory of the MLIR fragment cache
+(`Compiler.GenerateMlir.StoreSweep`): `maxKB` is the most it may hold in
+kilobytes, and with 0 nothing is ever removed; a file that no manifest names is
+kept for `graceMinutes` after its last use. Set by the file,
+`{ "names": { "cacheMaxKB": 262144, "cacheGraceMinutes": 60 } }`.
+-}
+type alias CacheLimits =
+    { maxKB : Int
+    , graceMinutes : Int
+    }
+
+
+{-| Half a gigabyte, about ten times what one build of the compiler keeps, and a
+day.
+-}
+defaultCacheLimits : CacheLimits
+defaultCacheLimits =
+    { maxKB = 512 * 1024, graceMinutes = 24 * 60 }
 
 
 {-| What a build does with a cache of its own earlier work: the MLIR fragment
@@ -993,7 +1020,7 @@ default =
     , constThunksReport = False
     , repr = defaultRepr
     , native = defaultNative
-    , names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = CacheOff, specState = CacheOff }
+    , names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = CacheOff, specState = CacheOff, cacheLimits = defaultCacheLimits }
     , test = { shuffle = 0, shuffleSolver = False, staleCheck = False, pruneDead = False, inject = 0, freshVars = False, permutePicks = 0, itemTimes = False, loopCheck = 0, loopSample = 0, loopDump = "" }
     }
 
@@ -1275,6 +1302,11 @@ namesDecoder base =
         |> D.apply (D.optionalField "slicesDump" D.string base.slicesDump)
         |> D.apply (D.map (Maybe.withDefault base.unitCache) (D.optionalField "unitCache" (D.map unitCacheFromString D.string) Nothing))
         |> D.apply (D.map (Maybe.withDefault base.specState) (D.optionalField "specState" (D.map unitCacheFromString D.string) Nothing))
+        |> D.apply
+            (D.pure CacheLimits
+                |> D.apply (D.optionalField "cacheMaxKB" D.int base.cacheLimits.maxKB)
+                |> D.apply (D.optionalField "cacheGraceMinutes" D.int base.cacheLimits.graceMinutes)
+            )
 
 
 {-| Produces a decoder for the `native` object, each key falling back to

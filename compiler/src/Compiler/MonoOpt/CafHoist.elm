@@ -57,6 +57,11 @@ source positions too, but no choice may rest on them: a node read from the state
 file has none (`Compiler.Monomorphize.Solver.SpecState`), so two equal
 expressions there can differ in a build that translated it.
 
+Every node is hoisted alone, with hoists of its own (`hoistNode`), and `mergeNode`
+then gives equal ones one spec. So what is hoisted from a node depends on
+the node, and on which of the specs it refers to are constructors, functions of
+`elm/bytes` or free of `Debug`.
+
 Candidates that contain no closure are shared across the whole graph: one
 whose body, with every source region set to `A.zero`, equals that of a spec
 already minted at the same type reuses that spec instead of minting another.
@@ -223,23 +228,39 @@ type alias Candidate =
     }
 
 
-{-| The state carried through the whole graph by `run`.
+{-| A body hoisted into a spec of its own: its type, its size in nodes, and whether
+an equal body may share the spec, which one with a closure may not.
+-}
+type alias Minted =
+    { expr : Mono.MonoExpr
+    , tipe : Mono.MonoType
+    , size : Int
+    , shared : Bool
+    }
+
+
+{-| Finds the spec minted for a closure-free body: by `kindTagOf` and then by type,
+each region-zeroed body with its SpecId.
+-}
+type alias Dedupe =
+    Dict String (Mono.SpecMap (List ( Mono.MonoExpr, Int )))
+
+
+{-| The state carried through one node by `hoistNode`.
 
 `nextId` is the SpecId the next minted spec receives. `minted` holds the
-bodies and types of the specs minted so far, the most recent first. `dedupe`
-finds the spec already minted for a closure-free candidate: it is keyed by
-`kindTagOf` and then by type, and holds each region-zeroed body with its
-SpecId. `debugFree` is `CsePurity.analyze`'s `safeSpecs` for the input graph.
+specs minted so far, the most recent first. `dedupe`
+finds the spec already minted for a closure-free candidate. `debugFree` is
+`CsePurity.analyze`'s `safeSpecs` for the input graph.
 `ctorSpecs` holds the constructor specs and `bytesSpecs` the specs of `elm/bytes`
 globals; both are filled in data-only mode and empty otherwise.
 
 -}
 type alias Ctx =
     { nextId : Int
-    , minted : List ( Mono.MonoExpr, Mono.MonoType )
-    , dedupe : Dict String (Mono.SpecMap (List ( Mono.MonoExpr, Int )))
+    , minted : List Minted
+    , dedupe : Dedupe
     , stats : Stats
-    , maxHoists : Int
     , debugFree : BitSet
     , dataOnly : Bool
     , ctorSpecs : BitSet
@@ -289,7 +310,6 @@ runAligned cfg (Mono.MonoGraph g) =
             , minted = []
             , dedupe = Dict.empty
             , stats = emptyStats
-            , maxHoists = cfg.maxHoists
             , debugFree = (CsePurity.analyze (Mono.MonoGraph g)).safeSpecs
             , dataOnly = cfg.dataOnly
             , ctorSpecs =
@@ -306,25 +326,31 @@ runAligned cfg (Mono.MonoGraph g) =
                     BitSet.empty
             }
 
-        ( newNodes, ctxFinal ) =
+        -- Every node is hoisted alone, and numbers its own hoists from `nextId`.
+        merged : Merge
+        merged =
             Array.foldl
-                (\maybeNode ( accNodes, accCtx ) ->
+                (\maybeNode acc ->
                     case maybeNode of
                         Just node ->
-                            let
-                                ( node1, accCtx1 ) =
-                                    hoistNode cfg.minNodes accCtx node
-                            in
-                            ( Array.push (Just node1) accNodes, accCtx1 )
+                            mergeNode cfg.maxHoists g.registry.nextId (hoistNode cfg.minNodes ctx0 node) acc
 
                         Nothing ->
-                            ( Array.push Nothing accNodes, accCtx )
+                            { acc | nodes = Array.push Nothing acc.nodes }
                 )
-                ( Array.empty, ctx0 )
+                { nodes = Array.empty
+                , nextId = g.registry.nextId
+                , minted = []
+                , dedupe = Dict.empty
+                , stats = emptyStats
+                }
                 g.nodes
 
+        newNodes =
+            merged.nodes
+
         mintedInOrder =
-            List.reverse ctxFinal.minted
+            List.reverse merged.minted
 
         nodesWithHoists =
             List.foldl
@@ -355,14 +381,14 @@ runAligned cfg (Mono.MonoGraph g) =
 
         registry1 =
             { registry0
-                | nextId = ctxFinal.nextId
+                | nextId = merged.nextId
                 , reverseMapping = reverseMappingWithHoists
                 , symbols =
                     if List.isEmpty mintedInOrder || Array.isEmpty registry0.symbols then
                         registry0.symbols
 
                     else
-                        hoistSymbols g.registry.nextId ctxFinal.nextId newNodes mintedInOrder registry0
+                        hoistSymbols g.registry.nextId merged.nextId newNodes mintedInOrder registry0
             }
     in
     ( Mono.MonoGraph
@@ -370,8 +396,204 @@ runAligned cfg (Mono.MonoGraph g) =
             | nodes = nodesWithHoists
             , registry = registry1
         }
-    , ctxFinal.stats
+    , merged.stats
     )
+
+
+{-| The state of `runAligned`: the nodes so far, the specs minted for the whole graph,
+the most recent first, the SpecId of the next one, where to find one for an equal
+body, and the counts.
+-}
+type alias Merge =
+    { nodes : Array.Array (Maybe Mono.MonoNode)
+    , nextId : Int
+    , minted : List ( Mono.MonoExpr, Mono.MonoType )
+    , dedupe : Dedupe
+    , stats : Stats
+    }
+
+
+{-| Adds a node hoisted alone (`hoistNode`), whose own hoists are numbered from
+`firstHoist`. Each of them becomes the graph's spec for an equal body if there is
+one, and a new spec otherwise. Once `maxHoists` specs have been minted, a body
+that would need a new one is put back where it stood.
+-}
+mergeNode : Int -> Int -> ( Mono.MonoNode, Ctx ) -> Merge -> Merge
+mergeNode maxHoists firstHoist ( node, alone ) acc =
+    let
+        summed : Merge
+        summed =
+            { acc | stats = addStats alone.stats acc.stats }
+    in
+    if List.isEmpty alone.minted then
+        { summed | nodes = Array.push (Just node) acc.nodes }
+
+    else
+        let
+            -- What stands for each of the node's own hoists, at the type of the site.
+            place : Minted -> ( Int, Dict Int (Mono.MonoType -> Mono.MonoExpr), Merge ) -> ( Int, Dict Int (Mono.MonoType -> Mono.MonoExpr), Merge )
+            place hoist ( own, places, m ) =
+                let
+                    key : Maybe ( String, Mono.MonoExpr )
+                    key =
+                        if hoist.shared then
+                            Just ( kindTagOf hoist.expr, zeroRegions hoist.expr )
+
+                        else
+                            Nothing
+
+                    refTo : Int -> Mono.MonoType -> Mono.MonoExpr
+                    refTo =
+                        Mono.MonoVarGlobal A.zero
+                in
+                case Maybe.andThen (\k -> findMinted k hoist.tipe m.dedupe) key of
+                    Just sid ->
+                        ( own + 1, Dict.insert own (refTo sid) places, m )
+
+                    Nothing ->
+                        if m.nextId - firstHoist >= maxHoists then
+                            ( own + 1, Dict.insert own (\_ -> hoist.expr) places, { m | stats = skip (countRefs own node) hoist.size m.stats } )
+
+                        else
+                            ( own + 1
+                            , Dict.insert own (refTo m.nextId) places
+                            , { m
+                                | nextId = m.nextId + 1
+                                , minted = ( hoist.expr, hoist.tipe ) :: m.minted
+                                , dedupe = recordMinted key hoist.tipe m.nextId m.dedupe
+                              }
+                            )
+
+            ( _, placeOf, done ) =
+                List.foldr place ( firstHoist, Dict.empty, summed ) alone.minted
+
+            replace : Mono.MonoExpr -> Maybe Mono.MonoExpr
+            replace expr =
+                case expr of
+                    Mono.MonoVarGlobal _ specId ty ->
+                        Dict.get specId placeOf |> Maybe.map (\at -> at ty)
+
+                    _ ->
+                        Nothing
+
+            stats0 =
+                done.stats
+
+            hoisted =
+                done.nextId - firstHoist
+        in
+        { done
+            | nodes = Array.push (Just (mapNodeBody (MonoTraverse.mapExpr replace) node)) acc.nodes
+            , stats = { stats0 | hoisted = hoisted, deduped = stats0.sites - hoisted }
+        }
+
+
+{-| Returns how often the body of a node refers to a spec.
+-}
+countRefs : Mono.SpecId -> Mono.MonoNode -> Int
+countRefs wanted node =
+    let
+        count : Mono.MonoExpr -> Int -> Int
+        count expr n =
+            case expr of
+                Mono.MonoVarGlobal _ specId _ ->
+                    if specId == wanted then
+                        n + 1
+
+                    else
+                        n
+
+                _ ->
+                    n
+    in
+    case nodeBody node of
+        Just body ->
+            MonoTraverse.foldExpr count 0 body
+
+        Nothing ->
+            0
+
+
+{-| Returns the counts with `n` sites of a body of `size` nodes counted as left in
+place for want of budget.
+-}
+skip : Int -> Int -> Stats -> Stats
+skip n size stats =
+    { stats
+        | sites = stats.sites - n
+        , origNodes = stats.origNodes - n * size
+        , skippedBudget = stats.skippedBudget + n
+    }
+
+
+{-| Returns the sums of two nodes' counts.
+-}
+addStats : Stats -> Stats -> Stats
+addStats a b =
+    { hoisted = a.hoisted + b.hoisted
+    , sites = a.sites + b.sites
+    , deduped = a.deduped + b.deduped
+    , skippedBudget = a.skippedBudget + b.skippedBudget
+    , skippedBytes = a.skippedBytes + b.skippedBytes
+    , skippedDebug = a.skippedDebug + b.skippedDebug
+    , skippedScalar = a.skippedScalar + b.skippedScalar
+    , skippedFnType = a.skippedFnType + b.skippedFnType
+    , origNodes = a.origNodes + b.origNodes
+    }
+
+
+{-| Returns the node with `f` applied to its expression, if it has one.
+-}
+mapNodeBody : (Mono.MonoExpr -> Mono.MonoExpr) -> Mono.MonoNode -> Mono.MonoNode
+mapNodeBody f node =
+    case node of
+        Mono.MonoDefine expr ty ->
+            Mono.MonoDefine (f expr) ty
+
+        Mono.MonoTailFunc params body ty ->
+            Mono.MonoTailFunc params (f body) ty
+
+        Mono.MonoPortIncoming expr ty ->
+            Mono.MonoPortIncoming (f expr) ty
+
+        Mono.MonoPortOutgoing expr ty ->
+            Mono.MonoPortOutgoing (f expr) ty
+
+        _ ->
+            node
+
+
+{-| Returns the spec minted for a body, given its kind tag and region-zeroed form,
+at a type.
+-}
+findMinted : ( String, Mono.MonoExpr ) -> Mono.MonoType -> Dedupe -> Maybe Int
+findMinted ( tag, zeroed ) ty dedupe =
+    Dict.get tag dedupe
+        |> Maybe.andThen (Mono.specMapGet ty)
+        |> Maybe.withDefault []
+        |> List.filter (\( z, _ ) -> z == zeroed)
+        |> List.head
+        |> Maybe.map Tuple.second
+
+
+{-| Records the spec minted for a body that later ones may share, and nothing when
+there is no key.
+-}
+recordMinted : Maybe ( String, Mono.MonoExpr ) -> Mono.MonoType -> Int -> Dedupe -> Dedupe
+recordMinted key ty sid dedupe =
+    case key of
+        Just ( tag, zeroed ) ->
+            let
+                inner =
+                    Maybe.withDefault Mono.specMapEmpty (Dict.get tag dedupe)
+
+                prev =
+                    Maybe.withDefault [] (Mono.specMapGet ty inner)
+            in
+            Dict.insert tag (Mono.specMapInsert ty (( zeroed, sid ) :: prev) inner) dedupe
+
+        Nothing ->
+            dedupe
 
 
 {-| Returns the registry's symbols with those of the hoisted specs added. The
@@ -710,8 +932,7 @@ hoistNode minNodes ctx node =
 
 
 {-| Returns `body` with its eligible-maximal candidates replaced by references
-to specs, except where the hoist budget leaves a candidate in place, finding
-the candidates in one walk and replacing them in a second. A body with no
+to specs, finding the candidates in one walk and replacing them in a second. A body with no
 candidates is returned as it was.
 -}
 hoistBody : Int -> Ctx -> Mono.MonoExpr -> ( Mono.MonoExpr, Ctx )
@@ -1013,8 +1234,7 @@ collectDecider minNodes ctx decider =
 
 
 {-| Returns `expr` with the subtrees found equal to one of `cands` replaced by
-references to specs, unless the budget is spent and they are left as they are,
-and `ctx` updated with any new spec. A matching subtree is not looked inside,
+references to specs, and `ctx` updated with any new spec. A matching subtree is not looked inside,
 and neither are the arguments of a call for which `callsBytesPackage` holds.
 -}
 replaceExpr : List Candidate -> Ctx -> Mono.MonoExpr -> ( Mono.MonoExpr, Ctx )
@@ -1027,12 +1247,11 @@ replaceExpr cands ctx expr =
             replaceChildren cands ctx expr
 
 
-{-| Returns the expression to stand in place of `cand`.
+{-| Returns a reference to the spec that stands in place of `cand`.
 
-A candidate with no closure reuses a spec minted earlier for a body equal to it
+A candidate with no closure reuses the spec minted earlier for a body equal to it
 once regions are zeroed, at the same type and under the same `kindTagOf`;
-otherwise, or if it contains a closure, a new spec is minted for it, within the
-budget.
+otherwise, or if it contains a closure, a new spec is minted for it.
 
 -}
 mintOrDedupe : Ctx -> Candidate -> ( Mono.MonoExpr, Ctx )
@@ -1040,95 +1259,34 @@ mintOrDedupe ctx cand =
     let
         ty =
             Mono.typeOf cand.expr
+
+        key : Maybe ( String, Mono.MonoExpr )
+        key =
+            if cand.hasClosure then
+                Nothing
+
+            else
+                Just ( kindTagOf cand.expr, zeroRegions cand.expr )
+
+        stats0 =
+            ctx.stats
+
+        sited =
+            { stats0 | sites = stats0.sites + 1, origNodes = stats0.origNodes + cand.size }
     in
-    if cand.hasClosure then
-        mintOrBudget ctx cand ty Nothing
+    case Maybe.andThen (\k -> findMinted k ty ctx.dedupe) key of
+        Just sid ->
+            ( Mono.MonoVarGlobal A.zero sid ty, { ctx | stats = { sited | deduped = stats0.deduped + 1 } } )
 
-    else
-        let
-            zeroed =
-                zeroRegions cand.expr
-
-            tag =
-                kindTagOf cand.expr
-
-            bucket =
-                Dict.get tag ctx.dedupe
-                    |> Maybe.andThen (Mono.specMapGet ty)
-                    |> Maybe.withDefault []
-        in
-        case List.filter (\( z, _ ) -> z == zeroed) bucket of
-            ( _, sid ) :: _ ->
-                let
-                    stats0 =
-                        ctx.stats
-
-                    stats1 =
-                        { stats0
-                            | sites = stats0.sites + 1
-                            , deduped = stats0.deduped + 1
-                            , origNodes = stats0.origNodes + cand.size
-                        }
-                in
-                ( Mono.MonoVarGlobal A.zero sid ty, { ctx | stats = stats1 } )
-
-            [] ->
-                mintOrBudget ctx cand ty (Just ( tag, zeroed ))
-
-
-{-| Returns a reference to a newly minted spec whose body is `cand`, of type
-`ty`, or `cand` itself, unchanged, when `maxHoists` specs have already been
-minted. `maybeKey`, the kind tag and region-zeroed body of a closure-free
-candidate, records the new spec for later sites to reuse; `Nothing` records
-nothing.
--}
-mintOrBudget : Ctx -> Candidate -> Mono.MonoType -> Maybe ( String, Mono.MonoExpr ) -> ( Mono.MonoExpr, Ctx )
-mintOrBudget ctx cand ty maybeKey =
-    if ctx.stats.hoisted >= ctx.maxHoists then
-        ( cand.expr
-        , { ctx | stats = (\s -> { s | skippedBudget = s.skippedBudget + 1 }) ctx.stats }
-        )
-
-    else
-        let
-            sid =
-                ctx.nextId
-
-            stats0 =
-                ctx.stats
-
-            stats1 =
-                { stats0
-                    | hoisted = stats0.hoisted + 1
-                    , sites = stats0.sites + 1
-                    , origNodes = stats0.origNodes + cand.size
-                }
-
-            dedupe1 =
-                case maybeKey of
-                    Just ( tag, zeroed ) ->
-                        let
-                            inner =
-                                Maybe.withDefault Mono.specMapEmpty (Dict.get tag ctx.dedupe)
-
-                            prev =
-                                Maybe.withDefault [] (Mono.specMapGet ty inner)
-                        in
-                        Dict.insert tag
-                            (Mono.specMapInsert ty (( zeroed, sid ) :: prev) inner)
-                            ctx.dedupe
-
-                    Nothing ->
-                        ctx.dedupe
-        in
-        ( Mono.MonoVarGlobal A.zero sid ty
-        , { ctx
-            | nextId = sid + 1
-            , minted = ( cand.expr, ty ) :: ctx.minted
-            , dedupe = dedupe1
-            , stats = stats1
-          }
-        )
+        Nothing ->
+            ( Mono.MonoVarGlobal A.zero ctx.nextId ty
+            , { ctx
+                | nextId = ctx.nextId + 1
+                , minted = { expr = cand.expr, tipe = ty, size = cand.size, shared = not cand.hasClosure } :: ctx.minted
+                , dedupe = recordMinted key ty ctx.nextId ctx.dedupe
+                , stats = { sited | hoisted = stats0.hoisted + 1 }
+              }
+            )
 
 
 {-| Returns `expr` with `replaceExpr` applied to its children, threading `ctx`

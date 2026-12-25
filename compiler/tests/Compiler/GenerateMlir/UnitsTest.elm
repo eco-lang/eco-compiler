@@ -129,8 +129,8 @@ planOf es =
 
 {-| Returns the symbol of a planned spec, given the entries `es` that were planned.
 -}
-symbolOfSpec : List ( Mono.Global, String ) -> ( Int, Mono.MonoNode ) -> String
-symbolOfSpec es ( i, _ ) =
+symbolOfSpec : List ( Mono.Global, String ) -> Int -> String
+symbolOfSpec es i =
     Array.get i (Array.fromList (List.map Tuple.second es)) |> Maybe.withDefault "?"
 
 

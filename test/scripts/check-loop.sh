@@ -13,6 +13,9 @@
 #                     and stays so when specs are taken out and put back
 #  16  trace          check 2 with every read of the program checked: a read that the spec's record does not name
 #                     (Compiler.Monomorphize.Solver.ReadSet) stops the compiler, so the program fails here
+#  64  hidden nodes   the steps from the settle passes to the names give the same results when they may not read two
+#                     thirds of the nodes, and the inliner rewrites each spec to the same node when it may read no
+#                     more of the others than their summaries and the bodies it copied
 #
 # The compiler counts what differs on the NAMES line of `--stats` (`lc...`) and writes its rows to
 # `test.loopDump`; test/scripts/check-loop.py marks again from those rows and requires every count of a
@@ -23,7 +26,7 @@
 #   LOOP_ECO      a native `eco` to compile with (required: Stage 1 under node is too slow for the self-compile
 #                 and is not worth it for the rest)
 #   LOOP_SEEDS    the seeds (default "0 1 51 1001 1003"; 0 is the default order)
-#   LOOP_CHECKS   the mask (default 23)
+#   LOOP_CHECKS   the mask (default 87, the checks above)
 #   LOOP_MODE     optimized (default: `--optimize --debug`) or dev (neither: development mode, lambda sets off); the
 #                 self-compile is always optimized
 #   LOOP_FILTER   a grep -E pattern on "<suite> <Name>" to run a subset (default all)
@@ -41,7 +44,9 @@ ROOT=$(cd "${1:-$(dirname "$0")/../..}" && pwd)
 BUILD=$(cd "${2:-$ROOT/build}" && pwd)
 OUT=${LOOP_OUT:-$BUILD/test/loop-check}
 SEEDS=${LOOP_SEEDS:-"0 1 51 1001 1003"}
-MASK=${LOOP_CHECKS:-23}
+MASK=${LOOP_CHECKS:-87}
+# In the name of every build folder, so that two runs at once do not take each other's.
+RUN=$$
 MODE=${LOOP_MODE:-optimized}
 case $MODE in optimized) FLAGS="--optimize --debug" ;; dev) FLAGS="" ;; *) echo "LOOP_MODE must be optimized or dev"; exit 2 ;; esac
 JOBS=${JOBS:-6}
@@ -68,11 +73,11 @@ one() {
         base=$OUT/e2e/$suite/$prog.s$s
         config "$base.json" "$s" "$base.rows" 0
         if ! ( cd "$ROOT/test/$suite" && ulimit -c 0 && timeout 600 "$ECO" make "src/$prog.elm" $FLAGS --text-mlir --stats \
-                 --config "$base.json" $PKGS --local-package eco/experimental="$ROOT/experimental-kernel" --builddir=loop-check-$s \
+                 --config "$base.json" $PKGS --local-package eco/experimental="$ROOT/experimental-kernel" --builddir=loop-check-$RUN-$s \
                  "--output=$base.mlir" ) > "$base.log" 2>&1; then
             # A program that does not compile with the default configuration either is not a program for this gate.
             if ( cd "$ROOT/test/$suite" && ulimit -c 0 && timeout 600 "$ECO" make "src/$prog.elm" $FLAGS --text-mlir \
-                     $PKGS --local-package eco/experimental="$ROOT/experimental-kernel" --builddir=loop-check-$s \
+                     $PKGS --local-package eco/experimental="$ROOT/experimental-kernel" --builddir=loop-check-$RUN-$s \
                      "--output=$base.mlir" ) > "$base.default.log" 2>&1; then
                 echo "FAIL $suite/$prog $s $(grep -a -m1 -o 'read set: .*' "$base.log")"
             else
@@ -86,7 +91,7 @@ one() {
     echo "OK $suite/$prog"
 }
 export -f one config
-export OUT SEEDS ROOT ECO PKGS MASK FLAGS
+export OUT SEEDS ROOT ECO PKGS MASK FLAGS RUN
 
 status=0
 if [ "${LOOP_E2E:-1}" != 0 ]; then
@@ -103,7 +108,7 @@ if [ "${LOOP_E2E:-1}" != 0 ]; then
     grep '^FAIL' "$OUT/compile.txt" && status=1
     for d in "$ROOT"/test/*/eco-stuff/*/; do
         for s in $SEEDS; do
-            [ -d "$d/loop-check-$s" ] && mv "$d/loop-check-$s" "$OUT/builddir.$(basename "$(dirname "$(dirname "$d")")").$s"
+            [ -d "$d/loop-check-$RUN-$s" ] && mv "$d/loop-check-$RUN-$s" "$OUT/builddir.$(basename "$(dirname "$(dirname "$d")")").$s"
         done
     done
 fi
@@ -115,13 +120,13 @@ if [ "${LOOP_SELF:-0}" = 1 ]; then
     for s in $SEEDS; do
         base=$OUT/self/self.s$s
         config "$base.json" "$s" "$base.rows" "${LOOP_SAMPLE:-0}"
-        if ! ( cd "$BK" && ulimit -c 0 && "$ECO" make --optimize --text-mlir --stats --config "$base.json" --builddir=loop-check-$s \
+        if ! ( cd "$BK" && ulimit -c 0 && "$ECO" make --optimize --text-mlir --stats --config "$base.json" --builddir=loop-check-$RUN-$s \
                  --kernel-package eco/compiler $PKGS "--output=$base.mlir" "$MAIN" ) > "$base.log" 2>&1; then
             echo "self-compile failed: seed $s (see $base.log)"
             exit 2
         fi
         grep -a -m1 '^NAMES ' "$base.log" > "$base.stats"
-        for d in "$BK"/eco-stuff/*/loop-check-$s; do [ -d "$d" ] && mv "$d" "$OUT/self/builddir.$s"; done
+        for d in "$BK"/eco-stuff/*/loop-check-$RUN-$s; do [ -d "$d" ] && mv "$d" "$OUT/self/builddir.$s"; done
     done
 fi
 

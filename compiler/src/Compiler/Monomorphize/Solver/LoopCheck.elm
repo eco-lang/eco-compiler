@@ -2,7 +2,7 @@ module Compiler.Monomorphize.Solver.LoopCheck exposing
     ( Results, emptyResults, addCounts, addRows, bit
     , edges
     , Translator, alone
-    , contributions, mergeInputs
+    , contributions, mergeInputs, hidden, hiddenCounts
     )
 
 {-| Checks what reusing a specialization (_spec_) from an earlier build rests
@@ -20,6 +20,9 @@ checks:
     and compares the results.
   - `contributions` rebuilds tables of the run from what each spec contributes,
     and `mergeInputs` does the same for the merge of equal specs.
+  - `hidden` and `hiddenCounts` compare what the steps after the loop make, and what
+    the settle passes count, with and without the nodes of some specs, since they should decide everything from the specs' parts
+    (`Compiler.Monomorphize.Contribution`).
 
 Ids mean something only within one state. So where `alone` compares two states,
 it compares specs, types and members by their hashes in
@@ -48,7 +51,7 @@ not stop the compiler. A guard of `alone` can (`Translator`).
 
 # Contributions
 
-@docs contributions, mergeInputs
+@docs contributions, mergeInputs, hidden, hiddenCounts
 
 -}
 
@@ -57,6 +60,7 @@ import Bitwise
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.Traverse as Traverse
+import Compiler.Monomorphize.Contribution as Contribution
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (S)
 import Compiler.Monomorphize.Solver.MemberNames as MemberNames
 import Compiler.Monomorphize.Solver.MonoKeys as MonoKeys
@@ -1017,7 +1021,7 @@ the ids in it are those of the run. Its first part says what it is:
   - `f|<spec>`: a constructor spec it demanded with an unresolved arrow;
   - `p|<port>`: a port it registered, as `portText` writes it;
   - `ha|<member>|<count>`: the parameter count of the closures with that member
-    that `SettleInputs.ofNodes` finds in it, or `?` when they disagree;
+    that `SettleInputs.ofParts` finds in it, or `?` when they disagree;
   - `ht|<member>|<path>`, `hv|<member>|<path>`, `hs|<member>|<path>|<member>`:
     what an arrow of such a closure's body type holds, which is ⊤, an `LVar` or
     `LPartial`, or a set;
@@ -1069,7 +1073,7 @@ factsOf sDrained sLive sid node =
 
         homes : List String
         homes =
-            homeFacts (SettleInputs.ofNodes (Array.fromList [ Just node ]))
+            homeFacts (SettleInputs.ofParts (Contribution.ofNodes (Array.fromList [ Just node ])))
 
         rows : List String
         rows =
@@ -1201,7 +1205,7 @@ tableSummary live sDrained sLive =
         , ( "MuTied", set (List.map String.fromInt (List.filter (\m -> Dict.member m liveMembers) (Dict.keys sDrained.lssMemberTable.muTied))) )
         , ( "FlexCtors", set (List.map String.fromInt (List.filter (\c -> BitSet.member c live) (Dict.keys sDrained.lssStats.flexCtorSpecs))) )
         , ( "Ports", set (List.map (portText sDrained) sDrained.ports) )
-        , ( "Homes", set (homeFacts (SettleInputs.ofNodes sLive.nodes)) )
+        , ( "Homes", set (homeFacts (SettleInputs.ofParts (Contribution.ofNodes sLive.nodes))) )
         , ( "CtorRows", set (rowTexts (SettleInputs.ctorRows sLive)) )
         , ( "CtorCells", set (cellTexts (SettleInputs.ctorCells sLive)) )
         ]
@@ -1576,6 +1580,75 @@ mergeInputs holders remap s0 results =
             Dict.foldl (\sid kept acc -> Dict.insert (String.fromInt sid) kept acc) Dict.empty remap
     in
     addCounts [ ( "lcTableMerge", Dict.size remap ), ( "lcTableMergeBad", mismatches mine theirs ) ] results
+
+
+{-| Compares the graph that the steps after the loop make from all nodes, `whole`,
+with the one they make when only the nodes of the specs in `kept` are there.
+
+They must agree on everything but the nodes that are missing. The counts are
+`lcTableHidden`, the specs compared, and `lcTableHiddenBad`, the kept nodes that differ
+plus one for each table of the graph that does. They add to the counts of an earlier call.
+
+-}
+hidden : (Mono.SpecId -> Bool) -> Mono.MonoGraph -> Mono.MonoGraph -> Results -> Results
+hidden kept (Mono.MonoGraph whole) (Mono.MonoGraph some) results =
+    let
+        shapes : Mono.LayoutMap (List Mono.CtorShape) -> List ( Mono.MonoType, List Mono.CtorShape )
+        shapes table =
+            Mono.layoutMapFoldl (\t cs acc -> ( t, cs ) :: acc) [] table
+
+        tables : List Bool
+        tables =
+            [ whole.registry.reverseMapping == some.registry.reverseMapping
+            , whole.registry.symbols == some.registry.symbols
+            , whole.callEdges == some.callEdges
+            , whole.specHasEffects == some.specHasEffects
+            , whole.specValueUsed == some.specValueUsed
+            , whole.lssMemberHashes == some.lssMemberHashes
+            , whole.lssMemberOrigins == some.lssMemberOrigins
+            , whole.main == some.main
+            , whole.flagsDecoder == some.flagsDecoder
+            , shapes whole.ctorShapes == shapes some.ctorShapes
+            ]
+
+        nodesBad : Int
+        nodesBad =
+            Array.foldl
+                (\entry ( sid, n ) ->
+                    ( sid + 1
+                    , if not (kept sid) || Array.get sid some.nodes == Just entry then
+                        n
+
+                      else
+                        n + 1
+                    )
+                )
+                ( 0, 0 )
+                whole.nodes
+                |> Tuple.second
+
+        more : String -> Int -> ( String, Int )
+        more name n =
+            ( name, n + Maybe.withDefault 0 (Dict.get name results.counts) )
+    in
+    addCounts
+        [ more "lcTableHidden" (Array.length whole.nodes)
+        , more "lcTableHiddenBad" (nodesBad + List.length (List.filter not tables))
+        ]
+        results
+
+
+{-| Compares what the settle passes counted (`SigFlowStats.argFlowCensus`, kept with `lss.report` on) in a state
+with all nodes and in one without some of them. The counts are `lcTablePassCounts`, the
+different counts there are, and `lcTablePassCountsBad`, how the two differ (`mismatches`).
+-}
+hiddenCounts : S -> S -> Results -> Results
+hiddenCounts whole some results =
+    addCounts
+        [ ( "lcTablePassCounts", Dict.size whole.lssStats.sigStats.argFlowCensus )
+        , ( "lcTablePassCountsBad", mismatches whole.lssStats.sigStats.argFlowCensus some.lssStats.sigStats.argFlowCensus )
+        ]
+        results
 
 
 {-| How large a spec's contribution is: the expressions in its node, its facts

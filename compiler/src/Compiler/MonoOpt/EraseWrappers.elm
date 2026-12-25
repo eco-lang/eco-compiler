@@ -1,6 +1,6 @@
 module Compiler.MonoOpt.EraseWrappers exposing
     ( EraseStats, emptyStats, erase, eraseKeeping, check, renderStats
-    , Plan, plan, noPlan, Rewritten, rewriteNodes, finish
+    , Plan, CtorSpec, ctorSpecOf, plan, planFrom, planNothing, Rewritten, rewriteNodes, finish
     , Erasable, erasableFromList, erasableSize, erasableIsEmpty, isErasable, eraseType, translateKv, consistentWith
     )
 
@@ -44,7 +44,7 @@ one keeps the original type in its `printType`, and the graph's `repr` keeps the
 original constructor shapes.
 
 @docs EraseStats, emptyStats, erase, eraseKeeping, check, renderStats
-@docs Plan, plan, noPlan, Rewritten, rewriteNodes, finish
+@docs Plan, CtorSpec, ctorSpecOf, plan, planFrom, planNothing, Rewritten, rewriteNodes, finish
 @docs Erasable, erasableFromList, erasableSize, erasableIsEmpty, isErasable, eraseType, translateKv, consistentWith
 
 -}
@@ -949,7 +949,7 @@ graph's table of constructor shapes as it will be after the erasure.
 type alias Plan =
     { erasable : Erasable
     , choice : Choice
-    , ctorSpecs : Dict Int ( ModuleName.Canonical, Mono.CtorShape, Mono.MonoType )
+    , ctorSpecs : Dict Int CtorSpec
     , ctorShapes : Mono.LayoutMap (List Mono.CtorShape)
     }
 
@@ -963,35 +963,66 @@ plan :
     -> Mono.MonoGraph
     -> Plan
 plan opts kv (Mono.MonoGraph g) =
+    planFrom opts kv g.ctorShapes (Array.map (Maybe.andThen ctorSpecOf) g.nodes)
+
+
+{-| A node that is a constructor: its home module, its shape and the type it builds.
+-}
+type alias CtorSpec =
+    ( ModuleName.Canonical, Mono.CtorShape, Mono.MonoType )
+
+
+{-| Returns the constructor a node is, if it is a `MonoCtor`.
+-}
+ctorSpecOf : Mono.MonoNode -> Maybe CtorSpec
+ctorSpecOf node =
+    case node of
+        Mono.MonoCtor home shape t ->
+            Just ( home, shape, t )
+
+        _ ->
+            Nothing
+
+
+{-| Decides what `plan` does, from the constructor shapes of a graph and the
+constructors among its nodes, by SpecId.
+-}
+planFrom :
+    { allowUnboxed : Bool, meetsOk : Erasable -> Erasable, meets : List RepresentationMeets.Meet }
+    -> KernelVisible.KvSet
+    -> Mono.LayoutMap (List Mono.CtorShape)
+    -> Array (Maybe CtorSpec)
+    -> Plan
+planFrom opts kv ctorShapes ctors =
     let
         choice =
-            choose opts kv g.ctorShapes
+            choose opts kv ctorShapes
 
         e =
             choice.erasable
     in
     if erasableIsEmpty e then
-        { erasable = e, choice = choice, ctorSpecs = Dict.empty, ctorShapes = g.ctorShapes }
+        { erasable = e, choice = choice, ctorSpecs = Dict.empty, ctorShapes = ctorShapes }
 
     else
         { erasable = e
         , choice = choice
         , ctorSpecs =
             Array.foldl
-                (\maybeNode ( acc, i ) ->
-                    case maybeNode of
-                        Just (Mono.MonoCtor home shape t) ->
+                (\maybeCtor ( acc, i ) ->
+                    case maybeCtor of
+                        Just (( _, _, t ) as ctor) ->
                             if isErasable e t then
-                                ( Dict.insert i ( home, shape, t ) acc, i + 1 )
+                                ( Dict.insert i ctor acc, i + 1 )
 
                             else
                                 ( acc, i + 1 )
 
-                        _ ->
+                        Nothing ->
                             ( acc, i + 1 )
                 )
                 ( Dict.empty, 0 )
-                g.nodes
+                ctors
                 |> Tuple.first
         , ctorShapes =
             Mono.layoutMapFoldl
@@ -1013,18 +1044,19 @@ plan opts kv (Mono.MonoGraph g) =
                                 acc
                 )
                 Mono.layoutMapEmpty
-                g.ctorShapes
+                ctorShapes
         }
 
 
-{-| Returns the plan that erases nothing from the given graph.
+{-| Returns the plan that erases nothing from a graph with the constructor shapes
+`ctorShapes`.
 -}
-noPlan : Mono.MonoGraph -> Plan
-noPlan (Mono.MonoGraph g) =
+planNothing : Mono.LayoutMap (List Mono.CtorShape) -> Plan
+planNothing ctorShapes =
     { erasable = emptyErasable
     , choice = { erasable = emptyErasable, ctors = Set.empty, excludedKv = 0, excludedMeetsVar = 0, excludedCycle = 0, excludedUnboxed = 0 }
     , ctorSpecs = Dict.empty
-    , ctorShapes = g.ctorShapes
+    , ctorShapes = ctorShapes
     }
 
 

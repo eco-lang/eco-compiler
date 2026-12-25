@@ -182,7 +182,7 @@ tList t =
 
 {-| `myAny f l = case l of [] -> False; x :: rest -> if f x then True else myAny f rest`,
 a tail-recursive HOF whose `f` is called once and threaded verbatim, so it is
-loopifiable (`buildLoopifiables`).
+loopifiable (`loopifyInfoOf`).
 -}
 myAnyDef : TypedDef
 myAnyDef =

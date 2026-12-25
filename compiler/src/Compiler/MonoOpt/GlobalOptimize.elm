@@ -1,4 +1,4 @@
-module Compiler.MonoOpt.GlobalOptimize exposing (GlobalOptStats, globalOptimizeWithStats)
+module Compiler.MonoOpt.GlobalOptimize exposing (GlobalOptStats, globalOptimizeWithStats, Callee, calleeOf, calleeText)
 
 {-| Code generation needs to know, at a call, how the function being called takes
 its arguments. This module works out what the compiler can know of that for the
@@ -51,6 +51,7 @@ of `StageCurried` call are marked `CallSegmentationUnknown`, unless they are
 arguments than a known source arity while the later stages are unknown.
 
 @docs GlobalOptStats, globalOptimizeWithStats
+@docs Callee, calleeOf, calleeText
 
 -}
 
@@ -669,8 +670,12 @@ annotateCallStaging arities graph =
         env =
             { emptyCallEnv | memberArities = arities }
 
+        callees : Callees
+        callees =
+            Array.map (Maybe.map calleeOf) record.nodes
+
         newNodes =
-            Array.map (Maybe.map (annotateNodeCalls graph env)) record.nodes
+            Array.map (Maybe.map (annotateNodeCalls callees env)) record.nodes
     in
     Mono.MonoGraph { record | nodes = newNodes }
 
@@ -678,11 +683,11 @@ annotateCallStaging arities graph =
 {-| Returns a node with its calls annotated. A tail function's function-typed
 parameters are dynamic callees in its body.
 -}
-annotateNodeCalls : Mono.MonoGraph -> CallEnv -> Mono.MonoNode -> Mono.MonoNode
-annotateNodeCalls graph env node =
+annotateNodeCalls : Callees -> CallEnv -> Mono.MonoNode -> Mono.MonoNode
+annotateNodeCalls callees env node =
     case node of
         Mono.MonoDefine expr tipe ->
-            Mono.MonoDefine (annotateExprCalls graph env expr) tipe
+            Mono.MonoDefine (annotateExprCalls callees env expr) tipe
 
         Mono.MonoTailFunc params body tipe ->
             let
@@ -701,13 +706,13 @@ annotateNodeCalls graph env node =
                 envWithParams =
                     { env | dynamicParams = dynamicParams }
             in
-            Mono.MonoTailFunc params (annotateExprCalls graph envWithParams body) tipe
+            Mono.MonoTailFunc params (annotateExprCalls callees envWithParams body) tipe
 
         Mono.MonoPortIncoming expr tipe ->
-            Mono.MonoPortIncoming (annotateExprCalls graph env expr) tipe
+            Mono.MonoPortIncoming (annotateExprCalls callees env expr) tipe
 
         Mono.MonoPortOutgoing expr tipe ->
-            Mono.MonoPortOutgoing (annotateExprCalls graph env expr) tipe
+            Mono.MonoPortOutgoing (annotateExprCalls callees env expr) tipe
 
         _ ->
             node
@@ -718,20 +723,20 @@ describes, given what `env` knows of the names in scope. A `let` definition
 extends the environment for its body, and a closure's captures with a known
 source arity extend it for the closure body.
 -}
-annotateExprCalls : Mono.MonoGraph -> CallEnv -> Mono.MonoExpr -> Mono.MonoExpr
-annotateExprCalls graph env expr =
+annotateExprCalls : Callees -> CallEnv -> Mono.MonoExpr -> Mono.MonoExpr
+annotateExprCalls callees env expr =
     let
         recurse =
-            annotateExprCalls graph env
+            annotateExprCalls callees env
     in
     case expr of
         Mono.MonoLet def body tipe ->
             let
                 ( def1, env1 ) =
-                    annotateDefCalls graph env def
+                    annotateDefCalls callees env def
 
                 body1 =
-                    annotateExprCalls graph env1 body
+                    annotateExprCalls callees env1 body
             in
             Mono.MonoLet def1 body1 tipe
 
@@ -744,7 +749,7 @@ annotateExprCalls graph env expr =
                     List.map recurse args
 
                 derived =
-                    computeCallInfo graph env newFunc newArgs resultType
+                    computeCallInfo callees env newFunc newArgs resultType
 
                 callInfo =
                     { derived
@@ -762,7 +767,7 @@ annotateExprCalls graph env expr =
         Mono.MonoCase label scrutinee decider jumps resultType ->
             let
                 newDecider =
-                    annotateDeciderCalls graph env decider
+                    annotateDeciderCalls callees env decider
 
                 newJumps =
                     List.map (\( i, e ) -> ( i, recurse e )) jumps
@@ -782,12 +787,12 @@ annotateExprCalls graph env expr =
         Mono.MonoClosure info body closureType ->
             let
                 newCaptures =
-                    List.map (\( n, e, t ) -> ( n, annotateExprCalls graph env e, t )) info.captures
+                    List.map (\( n, e, t ) -> ( n, annotateExprCalls callees env e, t )) info.captures
 
                 envWithCaptures =
                     List.foldl
                         (\( name, captureExpr, _ ) envAcc ->
-                            case sourceArityForExpr graph envAcc captureExpr of
+                            case sourceArityForExpr callees envAcc captureExpr of
                                 Just arity ->
                                     { envAcc
                                         | varSourceArity =
@@ -801,7 +806,7 @@ annotateExprCalls graph env expr =
                         newCaptures
 
                 newBody =
-                    annotateExprCalls graph envWithCaptures body
+                    annotateExprCalls callees envWithCaptures body
             in
             Mono.MonoClosure { info | captures = newCaptures } newBody closureType
 
@@ -871,22 +876,22 @@ with that entry in scope.
 
 -}
 annotateDefCalls :
-    Mono.MonoGraph
+    Callees
     -> CallEnv
     -> Mono.MonoDef
     -> ( Mono.MonoDef, CallEnv )
-annotateDefCalls graph env def =
+annotateDefCalls callees env def =
     case def of
         Mono.MonoDef name bound ->
             let
                 bound1 =
-                    annotateExprCalls graph env bound
+                    annotateExprCalls callees env bound
 
                 maybeModel =
-                    callModelForExpr graph env bound1
+                    callModelForExpr callees env bound1
 
                 maybeSourceArity =
-                    sourceArityForExpr graph env bound1
+                    sourceArityForExpr callees env bound1
 
                 env1 =
                     case maybeModel of
@@ -911,7 +916,7 @@ annotateDefCalls graph env def =
                             env1
 
                 maybeBodyStageArities =
-                    closureBodyStageArities graph bound1
+                    closureBodyStageArities callees bound1
 
                 env3 =
                     case maybeBodyStageArities of
@@ -947,36 +952,36 @@ annotateDefCalls graph env def =
                             Dict.insert name tailArity env.varSourceArity
                     }
             in
-            ( Mono.MonoTailDef name params (annotateExprCalls graph env1 bound), env1 )
+            ( Mono.MonoTailDef name params (annotateExprCalls callees env1 bound), env1 )
 
 
 {-| Returns a decision tree with the calls in its inline leaves annotated.
 -}
-annotateDeciderCalls : Mono.MonoGraph -> CallEnv -> Mono.Decider Mono.MonoChoice -> Mono.Decider Mono.MonoChoice
-annotateDeciderCalls graph env decider =
+annotateDeciderCalls : Callees -> CallEnv -> Mono.Decider Mono.MonoChoice -> Mono.Decider Mono.MonoChoice
+annotateDeciderCalls callees env decider =
     case decider of
         Mono.Leaf choice ->
-            Mono.Leaf (annotateChoiceCalls graph env choice)
+            Mono.Leaf (annotateChoiceCalls callees env choice)
 
         Mono.Chain edges success failure ->
             Mono.Chain edges
-                (annotateDeciderCalls graph env success)
-                (annotateDeciderCalls graph env failure)
+                (annotateDeciderCalls callees env success)
+                (annotateDeciderCalls callees env failure)
 
         Mono.FanOut path edges fallback ->
             Mono.FanOut path
-                (NE.map (\( test, d ) -> ( test, annotateDeciderCalls graph env d )) edges)
-                (annotateDeciderCalls graph env fallback)
+                (NE.map (\( test, d ) -> ( test, annotateDeciderCalls callees env d )) edges)
+                (annotateDeciderCalls callees env fallback)
 
 
 {-| Returns a decision-tree leaf with its calls annotated, if it holds an
 expression rather than a jump.
 -}
-annotateChoiceCalls : Mono.MonoGraph -> CallEnv -> Mono.MonoChoice -> Mono.MonoChoice
-annotateChoiceCalls graph env choice =
+annotateChoiceCalls : Callees -> CallEnv -> Mono.MonoChoice -> Mono.MonoChoice
+annotateChoiceCalls callees env choice =
     case choice of
         Mono.Inline expr ->
-            Mono.Inline (annotateExprCalls graph env expr)
+            Mono.Inline (annotateExprCalls callees env expr)
 
         Mono.Jump i ->
             Mono.Jump i
@@ -987,22 +992,13 @@ expression: `FlattenedExternal` for a kernel, or for a global whose node is an
 extern, manager leaf, constructor or enum; `StageCurried` for a closure or any
 other global; the recorded model for a local; `Nothing` otherwise.
 -}
-callModelForExpr : Mono.MonoGraph -> CallEnv -> Mono.MonoExpr -> Maybe Mono.CallModel
-callModelForExpr (Mono.MonoGraph { nodes }) env expr =
+callModelForExpr : Callees -> CallEnv -> Mono.MonoExpr -> Maybe Mono.CallModel
+callModelForExpr callees env expr =
     case expr of
         Mono.MonoVarGlobal _ specId _ ->
-            case Array.get specId nodes |> Maybe.andThen identity of
-                Just (Mono.MonoExtern _) ->
-                    Just Mono.FlattenedExternal
-
-                Just (Mono.MonoManagerLeaf _ _) ->
-                    Just Mono.FlattenedExternal
-
-                Just (Mono.MonoCtor _ _ _) ->
-                    Just Mono.FlattenedExternal
-
-                Just (Mono.MonoEnum _ _ _ _) ->
-                    Just Mono.FlattenedExternal
+            case Array.get specId callees of
+                Just (Just callee) ->
+                    Just callee.model
 
                 _ ->
                     Just Mono.StageCurried
@@ -1023,9 +1019,9 @@ callModelForExpr (Mono.MonoGraph { nodes }) env expr =
 {-| Returns the call model of a callee, `StageCurried` when
 `callModelForExpr` cannot tell.
 -}
-callModelForCallee : Mono.MonoGraph -> CallEnv -> Mono.MonoExpr -> Mono.CallModel
-callModelForCallee graph env funcExpr =
-    case callModelForExpr graph env funcExpr of
+callModelForCallee : Callees -> CallEnv -> Mono.MonoExpr -> Mono.CallModel
+callModelForCallee callees env funcExpr =
+    case callModelForExpr callees env funcExpr of
         Just model ->
             model
 
@@ -1065,41 +1061,13 @@ when those stages are unknown, rather than a guess from the type. A `let`
 gives its body's source arity.
 
 -}
-sourceArityForExpr : Mono.MonoGraph -> CallEnv -> Mono.MonoExpr -> Maybe Int
-sourceArityForExpr graph env expr =
-    let
-        (Mono.MonoGraph { nodes }) =
-            graph
-    in
+sourceArityForExpr : Callees -> CallEnv -> Mono.MonoExpr -> Maybe Int
+sourceArityForExpr callees env expr =
     case expr of
         Mono.MonoVarGlobal _ specId _ ->
-            case Array.get specId nodes |> Maybe.andThen identity of
-                Just (Mono.MonoDefine innerExpr _) ->
-                    nodeRootArity innerExpr
-
-                Just (Mono.MonoTailFunc params _ _) ->
-                    Just (List.length params)
-
-                Just (Mono.MonoExtern monoType) ->
-                    Just (List.length (Tuple.first (Mono.decomposeFunctionType monoType)))
-
-                Just (Mono.MonoManagerLeaf _ monoType) ->
-                    Just (List.length (Tuple.first (Mono.decomposeFunctionType monoType)))
-
-                Just (Mono.MonoCtor _ shape _) ->
-                    Just (List.length shape.fieldTypes)
-
-                Just (Mono.MonoEnum _ _ _ _) ->
-                    Just 0
-
-                Just (Mono.MonoPortIncoming innerExpr _) ->
-                    nodeRootArity innerExpr
-
-                Just (Mono.MonoPortOutgoing innerExpr _) ->
-                    nodeRootArity innerExpr
-
-                Nothing ->
-                    Nothing
+            Array.get specId callees
+                |> Maybe.andThen identity
+                |> Maybe.andThen .rootArity
 
         Mono.MonoVarKernel _ _ _ _ kernelType ->
             Just (List.length (Tuple.first (Mono.decomposeFunctionType kernelType)))
@@ -1111,7 +1079,7 @@ sourceArityForExpr graph env expr =
             Just (List.length closureInfo.params)
 
         Mono.MonoCall _ func args _ _ ->
-            case sourceArityForExpr graph env func of
+            case sourceArityForExpr callees env func of
                 Just sourceArity ->
                     let
                         argCount =
@@ -1140,7 +1108,7 @@ sourceArityForExpr graph env expr =
                                         else
                                             Just (stage - excess)
                         in
-                        case closureBodyStageArities graph func of
+                        case closureBodyStageArities callees func of
                             Just stages ->
                                 consumeFromStages excessArgs stages
 
@@ -1151,7 +1119,7 @@ sourceArityForExpr graph env expr =
                     Nothing
 
         Mono.MonoLet def body _ ->
-            sourceArityForExpr graph (extendSourceArityEnv graph env def) body
+            sourceArityForExpr callees (extendSourceArityEnv callees env def) body
 
         _ ->
             Nothing
@@ -1166,11 +1134,11 @@ each time, which is exponential in the depth of `let`s nested in bound
 position.
 
 -}
-extendSourceArityEnv : Mono.MonoGraph -> CallEnv -> Mono.MonoDef -> CallEnv
-extendSourceArityEnv graph env def =
+extendSourceArityEnv : Callees -> CallEnv -> Mono.MonoDef -> CallEnv
+extendSourceArityEnv callees env def =
     case def of
         Mono.MonoDef name bound ->
-            case sourceArityForExpr graph env bound of
+            case sourceArityForExpr callees env bound of
                 Just arity ->
                     { env | varSourceArity = Dict.insert name arity env.varSourceArity }
 
@@ -1198,9 +1166,9 @@ type SourceArity
 {-| Returns the source arity of a callee, falling back to the first stage of
 its type when `sourceArityForExpr` cannot tell.
 -}
-sourceArityForCallee : Mono.MonoGraph -> CallEnv -> Mono.MonoExpr -> SourceArity
-sourceArityForCallee graph env funcExpr =
-    case sourceArityForExpr graph env funcExpr of
+sourceArityForCallee : Callees -> CallEnv -> Mono.MonoExpr -> SourceArity
+sourceArityForCallee callees env funcExpr =
+    case sourceArityForExpr callees env funcExpr of
         Just arity ->
             FromProducer arity
 
@@ -1245,12 +1213,110 @@ retypes each closure separately, so branches can disagree. For `expr` that is
 itself a closure, branches in its body are not compared.
 
 -}
-closureBodyStageArities : Mono.MonoGraph -> Mono.MonoExpr -> Maybe (List Int)
-closureBodyStageArities graph expr =
-    let
-        (Mono.MonoGraph { nodes }) =
-            graph
+closureBodyStageArities : Callees -> Mono.MonoExpr -> Maybe (List Int)
+closureBodyStageArities callees expr =
+    case expr of
+        Mono.MonoVarGlobal _ specId _ ->
+            Array.get specId callees
+                |> Maybe.andThen identity
+                |> Maybe.andThen .bodyArities
 
+        Mono.MonoClosure _ body _ ->
+            Just (MonoReturnArity.collectStageArities (Mono.typeOf body))
+
+        _ ->
+            Nothing
+
+
+{-| What the annotation of a call reads of the specialization it calls, by SpecId.
+-}
+type alias Callees =
+    Array.Array (Maybe Callee)
+
+
+{-| What a node shows its callers: its call model, its source arity, and the stages
+that follow the first in what it returns, as far as each is known. It is a
+function of the node alone.
+-}
+type alias Callee =
+    { model : Mono.CallModel
+    , rootArity : Maybe Int
+    , bodyArities : Maybe (List Int)
+    }
+
+
+{-| Writes what a node shows its callers, each value as another text.
+-}
+calleeText : Callee -> String
+calleeText callee =
+    String.join " "
+        [ case callee.model of
+            Mono.FlattenedExternal ->
+                "external"
+
+            Mono.StageCurried ->
+                "staged"
+        , Maybe.withDefault "-" (Maybe.map String.fromInt callee.rootArity)
+        , Maybe.withDefault "-" (Maybe.map (\ns -> "[" ++ String.join "," (List.map String.fromInt ns) ++ "]") callee.bodyArities)
+        ]
+
+
+{-| Returns what a node shows its callers.
+-}
+calleeOf : Mono.MonoNode -> Callee
+calleeOf node =
+    { model =
+        case node of
+            Mono.MonoExtern _ ->
+                Mono.FlattenedExternal
+
+            Mono.MonoManagerLeaf _ _ ->
+                Mono.FlattenedExternal
+
+            Mono.MonoCtor _ _ _ ->
+                Mono.FlattenedExternal
+
+            Mono.MonoEnum _ _ _ _ ->
+                Mono.FlattenedExternal
+
+            _ ->
+                Mono.StageCurried
+    , rootArity =
+        case node of
+            Mono.MonoDefine expr _ ->
+                nodeRootArity expr
+
+            Mono.MonoTailFunc params _ _ ->
+                Just (List.length params)
+
+            Mono.MonoExtern monoType ->
+                Just (List.length (Tuple.first (Mono.decomposeFunctionType monoType)))
+
+            Mono.MonoManagerLeaf _ monoType ->
+                Just (List.length (Tuple.first (Mono.decomposeFunctionType monoType)))
+
+            Mono.MonoCtor _ shape _ ->
+                Just (List.length shape.fieldTypes)
+
+            Mono.MonoEnum _ _ _ _ ->
+                Just 0
+
+            Mono.MonoPortIncoming expr _ ->
+                nodeRootArity expr
+
+            Mono.MonoPortOutgoing expr _ ->
+                nodeRootArity expr
+    , bodyArities = nodeBodyArities node
+    }
+
+
+{-| Returns the parameter counts of the stages that follow a node's first, read from
+the closures its branches return, or `Nothing` when its body is no such branch or
+the branches do not agree.
+-}
+nodeBodyArities : Mono.MonoNode -> Maybe (List Int)
+nodeBodyArities =
+    let
         getNodeBodyArities : Mono.MonoNode -> Maybe (List Int)
         getNodeBodyArities node =
             case node of
@@ -1355,17 +1421,7 @@ closureBodyStageArities graph expr =
                 _ ->
                     Nothing
     in
-    case expr of
-        Mono.MonoVarGlobal _ specId _ ->
-            Array.get specId nodes
-                |> Maybe.andThen identity
-                |> Maybe.andThen getNodeBodyArities
-
-        Mono.MonoClosure _ body _ ->
-            Just (MonoReturnArity.collectStageArities (Mono.typeOf body))
-
-        _ ->
-            Nothing
+    getNodeBodyArities
 
 
 {-| Returns whether a callee is a function-typed parameter of the enclosing
@@ -1508,16 +1564,16 @@ A call of either of the first two kinds gets the `setArity` that
 
 -}
 computeCallInfo :
-    Mono.MonoGraph
+    Callees
     -> CallEnv
     -> Mono.MonoExpr
     -> List Mono.MonoExpr
     -> Mono.MonoType
     -> Mono.CallInfo
-computeCallInfo graph env func args resultType =
+computeCallInfo callees env func args resultType =
     let
         callModel =
-            callModelForCallee graph env func
+            callModelForCallee callees env func
     in
     case callModel of
         Mono.FlattenedExternal ->
@@ -1550,7 +1606,7 @@ computeCallInfo graph env func args resultType =
 
                 sourceArityInfo : SourceArity
                 sourceArityInfo =
-                    sourceArityForCallee graph env func
+                    sourceArityForCallee callees env func
 
                 sourceArity : Int
                 sourceArity =
@@ -1576,7 +1632,7 @@ computeCallInfo graph env func args resultType =
 
                 remainingStageArities : List Int
                 remainingStageArities =
-                    case closureBodyStageArities graph func of
+                    case closureBodyStageArities callees func of
                         Just arities ->
                             arities
 

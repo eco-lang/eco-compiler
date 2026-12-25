@@ -21,6 +21,8 @@ What the tests establish:
   - With a type variable inside the expansion of an alias, hashing `g` again with
     the memo of the first run gives the same hash, and `vars` still holds the
     variable.
+  - With an alias whose expansion is written in another way than in a definition
+    hashed before, the memo of that definition does not change the hash.
 
 Among what is not tested: solver roots, source lambda ids, links, recursive
 groups, and the `extras`, `refs`, `nodes` and `kernels` of a `Definition`.
@@ -77,6 +79,18 @@ suite =
                 in
                 ( Dict.size second.vars, second.hash )
                     |> Expect.equal ( 1, first.hash )
+        , Test.test "how an alias was written in a definition hashed before does not show" <|
+            \_ ->
+                let
+                    ( _, memo ) =
+                        BodyHash.hashDefinition (program (closedAlias unit) unit noClass) [] g BodyHash.noAliases
+
+                    p : BodyHash.Program
+                    p =
+                        program (closedAlias (closedAlias unit)) unit noClass
+                in
+                (Tuple.first (BodyHash.hashDefinition p [] g memo)).hash
+                    |> Expect.equal (hashOf p)
         ]
 
 
@@ -170,3 +184,10 @@ left a variable open.
 openAlias : Int -> Can.Type TypeIds.MVarId
 openAlias n =
     Can.TAlias ModuleName.basics "Open" [] (Can.Filled (var n))
+
+
+{-| Returns an alias without arguments whose expansion is `inner`.
+-}
+closedAlias : Can.Type TypeIds.MVarId -> Can.Type TypeIds.MVarId
+closedAlias inner =
+    Can.TAlias ModuleName.basics "Closed" [] (Can.Filled inner)

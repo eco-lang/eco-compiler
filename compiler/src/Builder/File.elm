@@ -1,6 +1,6 @@
 module Builder.File exposing
     ( Time(..), getTime, zeroTime, timeEncoder, timeDecoder
-    , readBinary, writeBinary
+    , readBinary, readBinaryHashed, writeBinary
     , readUtf8, readUtf8OrError, writeUtf8
     , writePackage, copyPackageSource, fingerprintPackageSource
     , exists, remove
@@ -29,7 +29,7 @@ stored in cache files as a count of milliseconds since the epoch.
 
 # Binary File Operations
 
-@docs readBinary, writeBinary
+@docs readBinary, readBinaryHashed, writeBinary
 
 
 # UTF-8 File Operations
@@ -53,6 +53,7 @@ stored in cache files as a count of milliseconds since the epoch.
 
 -}
 
+import Bytes exposing (Bytes)
 import Bytes.Decode
 import Bytes.Encode
 import Codec.Archive.Zip as Zip
@@ -124,12 +125,25 @@ always 0, the only position `Utils.Main.binaryDecodeFileOrFail` gives.
 
 -}
 readBinary : Bytes.Decode.Decoder a -> FilePath -> Task Never (Maybe a)
-readBinary decoder path =
+readBinary decoder =
+    readBytesWith (Bytes.Decode.decode decoder)
+
+
+{-| `readBinary`, with the hash (`Eco.Hash.bytes128`) of the bytes that were
+decoded.
+-}
+readBinaryHashed : Bytes.Decode.Decoder a -> FilePath -> Task Never (Maybe ( String, a ))
+readBinaryHashed decoder =
+    readBytesWith (\bytes -> Maybe.map (Tuple.pair (Eco.Hash.bytes128 bytes)) (Bytes.Decode.decode decoder bytes))
+
+
+readBytesWith : (Bytes -> Maybe a) -> FilePath -> Task Never (Maybe a)
+readBytesWith read path =
     Utils.dirDoesFileExist path
         |> Task.andThen
             (\pathExists ->
                 if pathExists then
-                    Utils.binaryDecodeFileOrFail decoder path
+                    Utils.binaryReadFileOrFail read path
                         |> Task.andThen
                             (\result ->
                                 case result of

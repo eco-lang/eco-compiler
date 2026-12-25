@@ -1,6 +1,7 @@
 module Compiler.MonoOpt.MemberArity exposing
     ( MemberArity(..), memberArities
     , SetClass(..), classify, setArity
+    , Facts, factsOfNode
     )
 
 {-| A call that applies a function value to several arguments can be split in the
@@ -20,6 +21,7 @@ and `setArity` gives the number they agree on.
 
 @docs MemberArity, memberArities
 @docs SetClass, classify, setArity
+@docs Facts, factsOfNode
 
 -}
 
@@ -53,15 +55,121 @@ type MemberArity
     | Unknown String
 
 
-{-| Returns what is known of the arity of each member found in the graph, by
-member id.
+{-| What a node adds to the arities of members: the closures in it that carry a
+member, as the member and its number of parameters, and the node's own arity, or
+why it shows none. It is a function of the node alone.
+-}
+type alias Facts =
+    { closures : List ( Int, Int )
+    , own : Result String Int
+    }
+
+
+{-| Returns the facts of a node.
 
 A closure carries the member its `lssMember` names, else its `srcLambda`, else
-the single member of the lambda set on its type's outermost arrow. The arities
-of a member that closures carry are their parameter counts. A member that no
-closure carries, but `lssMemberOrigins` describes, gets the arity of what it
-stands for. For a global that is `Known` only if every specialization of it in
-the graph shows its arity.
+the single member of the lambda set on its type's outermost arrow.
+
+-}
+factsOfNode : Mono.MonoNode -> Facts
+factsOfNode node =
+    let
+        fromClosures : List ( Int, Int ) -> Mono.MonoExpr -> List ( Int, Int )
+        fromClosures acc e =
+            case e of
+                Mono.MonoClosure info _ tipe ->
+                    case closureMember info tipe of
+                        Just m ->
+                            ( m, List.length info.params ) :: acc
+
+                        Nothing ->
+                            acc
+
+                _ ->
+                    acc
+    in
+    { closures =
+        case node of
+            Mono.MonoDefine e _ ->
+                MonoTraverse.foldExprAccFirst fromClosures [] e
+
+            Mono.MonoTailFunc _ e _ ->
+                MonoTraverse.foldExprAccFirst fromClosures [] e
+
+            Mono.MonoPortIncoming e _ ->
+                MonoTraverse.foldExprAccFirst fromClosures [] e
+
+            Mono.MonoPortOutgoing e _ ->
+                MonoTraverse.foldExprAccFirst fromClosures [] e
+
+            _ ->
+                []
+    , own = nodeArity node
+    }
+
+
+{-| Returns the member a closure of type `tipe` carries, if any.
+-}
+closureMember : Mono.ClosureInfo -> Mono.MonoType -> Maybe Int
+closureMember info tipe =
+    case info.lssMember of
+        Just m ->
+            Just m
+
+        Nothing ->
+            case info.srcLambda of
+                Just m ->
+                    Just (Id.toComparable m)
+
+                Nothing ->
+                    Mono.singletonHeadMember tipe
+
+
+{-| Returns the number of parameters a node takes, or why it shows none.
+-}
+nodeArity : Mono.MonoNode -> Result String Int
+nodeArity node =
+    let
+        flatArity : Mono.MonoType -> Int
+        flatArity t =
+            case t of
+                Mono.MFunction _ argTypes result ->
+                    List.length argTypes + flatArity (Hash.value result)
+
+                _ ->
+                    0
+    in
+    case node of
+        Mono.MonoTailFunc ps _ _ ->
+            Ok (List.length ps)
+
+        Mono.MonoDefine (Mono.MonoClosure info _ _) _ ->
+            Ok (List.length info.params)
+
+        Mono.MonoPortIncoming (Mono.MonoClosure info _ _) _ ->
+            Ok (List.length info.params)
+
+        Mono.MonoPortOutgoing (Mono.MonoClosure info _ _) _ ->
+            Ok (List.length info.params)
+
+        Mono.MonoCtor _ shape _ ->
+            Ok (List.length shape.fieldTypes)
+
+        Mono.MonoExtern t ->
+            Ok (flatArity t)
+
+        Mono.MonoManagerLeaf _ t ->
+            Ok (flatArity t)
+
+        Mono.MonoDefine _ _ ->
+            Err "define"
+
+        _ ->
+            Err "node"
+
+
+{-| Returns what is known of the arity of each member found in the graph, by
+member id: `ofFacts` of the facts of its nodes.
 
 `Mono.clearLssTables` can empty `lssMemberOrigins`, so the graph must be read
 before that.
@@ -69,8 +177,22 @@ before that.
 -}
 memberArities : Mono.MonoGraph -> Dict Int MemberArity
 memberArities (Mono.MonoGraph mono) =
+    ofFacts mono.registry mono.lssMemberOrigins (Array.map (Maybe.map factsOfNode) mono.nodes)
+
+
+{-| Returns what is known of the arity of each member, by member id, from the facts
+of the nodes, by SpecId.
+
+The arities of a member that closures carry are their parameter counts. A member
+that no closure carries, but `origins` describes, gets the arity of what it
+stands for. For a global that is `Known` only if every specialization of it in
+the graph shows its arity.
+
+-}
+ofFacts : Mono.SpecializationRegistry -> Dict Int Mono.MemberOrigin -> Array.Array (Maybe Facts) -> Dict Int MemberArity
+ofFacts registry origins facts =
     let
-        addKnown m arity acc =
+        addKnown ( m, arity ) acc =
             Dict.update m
                 (\old ->
                     case old of
@@ -82,108 +204,28 @@ memberArities (Mono.MonoGraph mono) =
                 )
                 acc
 
-        closureMember info tipe =
-            case info.lssMember of
-                Just m ->
-                    Just m
-
-                Nothing ->
-                    case info.srcLambda of
-                        Just m ->
-                            Just (Id.toComparable m)
-
-                        Nothing ->
-                            Mono.singletonHeadMember tipe
-
-        fromClosures acc e =
-            case e of
-                Mono.MonoClosure info _ tipe ->
-                    case closureMember info tipe of
-                        Just m ->
-                            addKnown m (List.length info.params) acc
-
-                        Nothing ->
-                            acc
-
-                _ ->
-                    acc
-
-        nodeExpr node =
-            case node of
-                Mono.MonoDefine e _ ->
-                    Just e
-
-                Mono.MonoTailFunc _ e _ ->
-                    Just e
-
-                Mono.MonoPortIncoming e _ ->
-                    Just e
-
-                Mono.MonoPortOutgoing e _ ->
-                    Just e
-
-                _ ->
-                    Nothing
-
         closureArities =
             Array.foldl
-                (\maybeNode acc ->
-                    case Maybe.andThen nodeExpr maybeNode of
-                        Just e ->
-                            MonoTraverse.foldExprAccFirst fromClosures acc e
+                (\maybeFacts acc ->
+                    case maybeFacts of
+                        Just f ->
+                            List.foldl addKnown acc f.closures
 
                         Nothing ->
                             acc
                 )
                 Dict.empty
-                mono.nodes
-
-        flatArity t =
-            case t of
-                Mono.MFunction _ argTypes result ->
-                    List.length argTypes + flatArity (Hash.value result)
-
-                _ ->
-                    0
-
-        nodeArity node =
-            case node of
-                Mono.MonoTailFunc ps _ _ ->
-                    Ok (List.length ps)
-
-                Mono.MonoDefine (Mono.MonoClosure info _ _) _ ->
-                    Ok (List.length info.params)
-
-                Mono.MonoPortIncoming (Mono.MonoClosure info _ _) _ ->
-                    Ok (List.length info.params)
-
-                Mono.MonoPortOutgoing (Mono.MonoClosure info _ _) _ ->
-                    Ok (List.length info.params)
-
-                Mono.MonoCtor _ shape _ ->
-                    Ok (List.length shape.fieldTypes)
-
-                Mono.MonoExtern t ->
-                    Ok (flatArity t)
-
-                Mono.MonoManagerLeaf _ t ->
-                    Ok (flatArity t)
-
-                Mono.MonoDefine _ _ ->
-                    Err "define"
-
-                _ ->
-                    Err "node"
+                facts
 
         -- Each global's node arities, by (home, name).
         globals =
             Array.foldl
                 (\entry ( specId, acc ) ->
-                    case ( entry, Array.get specId mono.nodes |> Maybe.andThen identity ) of
-                        ( Just ( Mono.Global home name, _ ), Just node ) ->
+                    case ( entry, Array.get specId facts |> Maybe.andThen identity ) of
+                        ( Just ( Mono.Global home name, _ ), Just f ) ->
                             ( specId + 1
                             , Dict.update ( ModuleName.toComparableCanonical home, name )
-                                (\old -> Just (nodeArity node :: Maybe.withDefault [] old))
+                                (\old -> Just (f.own :: Maybe.withDefault [] old))
                                 acc
                             )
 
@@ -191,7 +233,7 @@ memberArities (Mono.MonoGraph mono) =
                             ( specId + 1, acc )
                 )
                 ( 0, Dict.empty )
-                mono.registry.reverseMapping
+                registry.reverseMapping
                 |> Tuple.second
 
         globalArity home name =
@@ -250,7 +292,7 @@ memberArities (Mono.MonoGraph mono) =
                     Dict.insert m (originArity origin) acc
         )
         closureArities
-        mono.lssMemberOrigins
+        origins
 
 
 {-| What the lambda set on the outermost arrow of a callee's type says about the

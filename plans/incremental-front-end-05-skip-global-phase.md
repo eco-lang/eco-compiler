@@ -1,7 +1,7 @@
 ---
 status: partial
-updated: 2026-12-24
-remaining: "steps M-1, M0, R1 to R3, the correctness fixes, the parameter-set fix (LSS_046) and S0 to S7 are done (S4, fragment reuse, and S5 to S7, the state file and the warm loop, are off by default); S8 to S16 are not started; older faults on record, with expected-failure tests: generic local functions given a boxed Int (two tests), a wrong lambda set and an unbound variable in mutually recursive local functions; the subst engine still skips a variable whose outer type is open"
+updated: 2026-12-25
+remaining: "steps M-1, M0, R1 to R3, the correctness fixes, the parameter-set fix (LSS_046) and S0 to S14 are done (S4, fragment reuse, and S5 to S9, the state file, the warm loop, the sweep and the definitions file, are off by default); S15a is done, S15b is under way and S16 is not started; after S16, the 11 s that S15 does not touch (section 'After S16: the 11 seconds outside S15') are still to be designed and done, so this plan is not done without them; older faults on record, with expected-failure tests: generic local functions given a boxed Int (two tests), a wrong lambda set and an unbound variable in mutually recursive local functions; the subst engine still skips a variable whose outer type is open"
 ---
 
 # Part 05: skipping the global phase for unchanged code
@@ -1140,9 +1140,9 @@ with the steps below; M1's replay prototype is replaced by R1 to R3.
 | S5 | **Done 2026-12-24, off by default** ("S5 to S7 as built"). The state file, written and compared, no reuse; counts the representation and cloning facts. The design set a threshold here (over 3 million facts or 25 MB: stop after S9); **the user ruled on 2026-12-23 that it is not a hard limit**: S10 to S16 go ahead whatever the count, which informs how they are built, not whether | — |
 | S6 | **Done 2026-12-24.** The node codec | — |
 | S7 | **Done 2026-12-24, off by default.** The warm loop. **First skip in the global phase** | about 24 s expected; measured 51.9 to 35.0 s after e1, 30.0 s with S4 too |
-| S8 | Part 04 C6: garbage collection | — |
-| S9 | The signature cache | about 22 s |
-| S10 to S14 | The passes split to run from contributions: settles, merge, names, constructor shapes; representation; inliner; global optimization; code-generation tables | — |
+| S8 | **Done 2026-12-24.** Part 04 C6: garbage collection | — |
+| S9 | **Done 2026-12-25, off by default** ("S8 and S9 as built"). The signature cache | about 22 s expected; measured 52.1 to 24.0 s after e1, with S4 |
+| S10 to S14 | **Done 2026-12-25** ("S10 to S12 as built", "S13 and S14 as built"). The passes split to run from contributions: settles, merge, names, constructor shapes; representation; inliner; global optimization; code-generation tables | — |
 | S15 | Build the needed nodes only | about 10 s |
 | S16 | Part 04 C7; on by default | — |
 
@@ -1384,6 +1384,64 @@ The design's 24 s is not reached: the load is dearer than it assumed.
   which records hold. S9 (the signature cache) reads the same definitions; keeping each module's
   definition hashes beside its signatures would remove both.
 
+### S8 and S9 as built (2026-12-24)
+
+**S8** is part 04's C6, garbage collection of the store both caches are kept in: see "C6 as built" there.
+
+**S9, the definitions file: a warm build infers signatures and hashes definitions only for the
+modules an edit reached.** It is kept beside the state file and has no setting of its own: it is on
+when `names.specState` is. Rule: **MONO_044**. Gate: `test/scripts/check-definitions.py`, part of the
+target `state-file`.
+
+- **What is kept** (`Compiler.Monomorphize.Solver.DefFacts`): for each module, each definition's
+  interface hash, lambda-set signature and static-facts hash. On the self-compile 1.4 MB for 467
+  modules.
+- **When an entry holds:** the hash of the module's `.ecot` file is the same, and so is the joint
+  hash of the interface and signature of every global of another module that its bodies name, before
+  or after the pre-mono passes. Modules are settled imports first, so what an entry is checked
+  against is already this build's. An edit that changes no interface stops at its own module.
+- **What an interface covers** is everything a pass before the loop reads of another definition: its
+  annotation and which ids that shares with the others of its module, what the η-expansion reads
+  (`EtaExpand.runWithFacts`), the chain of references from an alias to a global or kernel with the
+  same facts for each link, and `ReadSet.interfaceHash`. The one read of the whole program is the set of kernels that
+  have an alias; it is hashed into the file's header. The list was checked by reading the four
+  passes, and nothing in the compiler checks it for them; signature inference is checked
+  (`test.loopCheck` bit 16).
+- **Not used** with `inline.preMono`, which copies bodies from one module to another.
+- **`verify`** settles the program twice, with the file and without, and fails on a difference. It
+  also hashes for the state file without the definitions file, which is what found the second fault
+  below.
+
+**Faults found, both older than S9 and both fixed.** Neither could change the output; each broke
+"a clean and a warm build write the same bytes" (MONO_043).
+
+- In development mode a spec was filed with the ⊤ codes of whichever demand came first, so a warm
+  build could file another code than a clean one. It is now filed with every arrow at the plain ⊤.
+- A definition's hash depended on what was hashed before it: `BodyHash` kept hashes of alias
+  expansions from one definition to the next, by the alias and its arguments, but the same alias can hold its expansion
+  written in two ways. 120 of 46,881 records of a development-mode self-compile changed with the
+  order. The memo now serves one definition at a time (a test in `BodyHashTest`).
+
+**Measured** (2026-12-25; self-compile, optimized mode, idle machine, one build at a time, mean of two
+rounds that differ by at most 0.9 s; every bundle equal to the one built with both caches off):
+
+| Build | Both caches off | `specState` and `unitCache` on |
+|---|---|---|
+| Cold | 76.2 s | 91.1 s |
+| Warm, nothing edited | 51.0 s | 19.8 s |
+| Warm after e1 | 52.1 s | 24.0 s |
+| Warm after e3 | 52.1 s | 24.0 s |
+| Warm after e5 | 59.0 s | 33.1 s |
+
+- After e1 signature inference takes 0.12 s (2.3 s before S9) and the typed graph loads in 0.87 s
+  (5.4 to 5.6 s before, when loading hashed every definition).
+- **The first build costs 15 s more.** In round 1: signatures and definition hashes 7.5 s, writing the
+  state file 4.2 s, loading the graph 2.6 s, slices 1.9 s, writing fragments 1.0 s; the work loop's time is 2.6 s less, since inference moved out of it.
+- What is left after e1: identifiers 4.1 s; code generation 3.6 s, of it slices 1.7 s; the state file 3.8 s, read and
+  written; representation 2.0 s; parse, check and build 2.0 s; prune 1.4 s; global optimization 1.2 s;
+  settles 1.1 s; work loop 1.1 s; naming 0.7 s; inlining 0.7 s. S10 to S15 aim at the passes after the loop, and
+  neither identifiers nor the state file's own cost is in any step.
+
 ## Fallback route: store the nodes
 
 Taken if M3's route decision goes against the preferred route. It replaces M5 and M6:
@@ -1413,6 +1471,241 @@ All unmeasured unless marked.
 | After part 04 | about 33 to 35 s |
 | Fallback route | about 18 to 25 s: part 04's figure minus 10 to 15 s of the work loop, where the 10 to 15 s is meant net of replay. Add the keys' cost (+2.3 s measured, unoptimised) and node decoding, which M0 should estimate by timing the existing typed-IR decoder on data of similar size. |
 | Preferred route, after M6 | unknown. It drops node decoding and most per-node work after the loop, and adds the decisions on contributions, slice hashing and full rebuilding of dirty units (about 0.4 s of translation per 830 specs at the average cost). M3's cost model is the first real estimate. |
+
+### S10 to S12 as built (2026-12-25)
+
+Three passes now decide from facts that are functions of one node, and are checked to do so. Nothing is
+stored yet: S15 adds the facts to the state file, when the shapes of all of them are known. None has a
+setting, and none changes the output.
+
+**S10, the steps after the loop** (`Compiler.Monomorphize.Contribution`). The part of a spec is its
+references, whether it uses a `Debug` kernel, its closures with a member, its custom types, and the types its
+calls keep for printing. The last are apart from the custom types because pruning closes the leftover number
+variables of a node but not those. Rule: **MONO_045**. Check: `test.loopCheck` bit 64 runs the steps again
+with two thirds of the nodes hidden. The settle of closure results writes nothing on the self-compile or in
+70 test programs, so a mistake there shows only in what the pass counts; the check compares those counts too.
+
+**S11, representation** (`Compiler.MonoOpt.RepresentationChoice`). `choose` gets facts and no node, so the
+types rule out a read. The second kernel-visibility pass, over the rewritten graph, is gone: the roots are
+erased and closed again. Rule: **MONO_046**. Check: under `repr.validate` the choices are taken again from
+the erased nodes. All E2E programs were compiled with that on: 1,958 equal. Two fail the older comparison
+of the meets, and did with S9's compiler: `UnboxAndThenNothingTest` and `MVarSharedNewTaskTest`. A meet of an
+expression that the erasure removed stays in the carried list, which `RepresentationMeets.translate` allows
+and the comparison does not. It can only leave a type boxed. Open: relax the comparison to "carried includes
+recollected".
+
+**S12, the inliner.** Tables of candidates, arities and loopifiable specs are made from a summary of each
+spec. What a caller read needs no log: every name it meets is in its own node or in a body it copied, and
+the copies are recorded. Rule: **MONO_047**. Check: bit 64 again, with each spec rewritten while all else is
+hidden. It found two reads that the copies missed, on 59 of 55,128 specs: a value that is a bare kernel
+reference, and a body read and then declined by the stage-arity cap.
+
+Full build of the compiler, quiet machine, mean of two rounds, all bundles equal: S9 50.9 s, S10 50.8, S11
+51.2, S12 51.7. Collecting S10's parts costs 1.0 s and saves 0.8 s in the prune; S11's facts cost 0.6 s and
+170 MB.
+
+`check-loop.sh` and `check-order-shuffle.sh` now put the run in the name of their build folders. Two runs at
+once used to move each other's away.
+
+### S13 and S14 as built (2026-12-25)
+
+**S13, global optimization.** `AbiCloning` makes its index from rows, one for each closure with a member,
+that are facts of one node. The fingerprints in them name specs and members by their stable names, so that rows of two
+builds can be compared. Member arities, signatures, kernel forwarders and what a node shows its callers are facts
+too. `CafHoist` hoists each node alone and then gives equal bodies one spec. Rule: **MONO_048**.
+
+**S14, the tables of code generation** (`Compiler.GenerateMlir.SpecFacts`). Each table is made from the facts of the
+specs, and none of the deciding functions is given a node. What depends on another spec is left open in a fact and settled from
+all of them: a result that is another function's (`StructReturn`), a parameter passed on whole (`ParamSplit`), a callback
+passed on (`ListTemplate`). Rule: **CGEN_119**. `repr.validate` now lets the meets carried over the erasure be more
+than those collected again, which closes the open point of S11.
+
+Output against the step before, for each of the two: 1,958 programs and the self-compile equal.
+Full build of the compiler, caches off, idle machine, two rounds: S12 52.1 and 51.4 s, S13 52.5 and 52.4, S14 52.4 and
+52.5; peak memory 7.04, 7.22 and 7.24 GB. S13's fingerprints of all closures cost 1.0 s of global optimization. Open, for
+S15: compute them on need in a build that stores no facts.
+
+### After S16: the 11 seconds outside S15 (user ruling 2026-12-25: S15 first, then come back to these)
+
+A build after a one-function edit takes 24.0 s with S4 and S9 (e1). S15 does not touch 11.1 s of it, which every edit pays:
+
+| Part | Time |
+|---|---|
+| Id assignment | 4.0 s |
+| State file: load and write | 1.8 + 2.0 s |
+| Parse, check and build | 2.0 s |
+| Typed graph load | 0.9 s |
+| Pre-mono passes | 0.3 s |
+
+The digests of S15b, about 3 s after e1 as `StageDump` makes them, are to be made cheaper in the same pass (user ruling 2026-12-25).
+
+**Status: open, not designed.** This plan stays `partial` until they are done or the user drops them. Measure again first, since
+S15's second file changes the picture. The settle passes, the merge and the naming (2.0 s), which go over the registry, are not in the 11 s and
+are not saved by S15 either.
+
+### S15, how it will be built (2026-12-25)
+
+**What it can save.** After e1, with S4 and S9, a build takes 24.0 s: 7.3 s before monomorphization
+and 3.8 s to read and write the state file, neither of which S15 touches, and about 10.5 s in what
+S15 can skip (install 1.1, settles 1.0, merge 0.3, prune 1.4, naming 0.7, representation 2.0,
+inliner 0.7, global optimization 1.3, tables 0.5, slices 1.7). The decisions and the facts' own reading and
+writing take some of that back. Expected: 16 to 18 s, not the 10 s of the step table, which was
+estimated before the parts were measured.
+
+**A spec's result at each stage** is a function of its node at the stage before, and of what it consults: the
+decisions on the types, members and specs it mentions, and the bodies it copies. A spec can
+consult another one only by a reference in its own node or in a body it copied (MONO_047,
+CGEN_119). So no read log is needed beyond the copies, which is simpler than the design's "by log":
+
+- **Digests.** For each spec and stage, a hash of what others can see of it at that stage: its symbol;
+  its summary for the inliner; its facts for global optimization; its rows in the tables.
+  For each type and member, a hash of what was decided on it.
+- **Mentions.** For each spec, the specs, types and members in its item-end node, and the specs
+  whose bodies it copied, with those bodies' mentions. Types are taken before the erasure.
+- **A spec is dirty at a stage** if its record did not hold, it was dirty at the stage before, or a
+  digest of something it mentions is not the one stored. A spec that is dirty at no stage has the
+  final node it had.
+
+They are kept in a second file beside the state file and written after code generation, tied to the
+state file by its hash. The state file keeps its layout and MONO_043 its check.
+
+| Part | Builds | Check |
+|---|---|---|
+| S15a | Digests and mentions, written and read. **A dry run:** a warm build says which specs are clean, and builds everything all the same | Every spec called clean has the slice, the facts and the final node hash that the file has, for each edit of the corpora. Counts how many nodes each edit needs, and what the file costs |
+| S15b | The facts of S10 to S14 in the file. The decisions are made from the stored facts of clean specs | The decisions equal those made from the nodes |
+| S15c | Clean specs get no node | The bundle and both files equal a clean build's |
+
+The dry run comes first because its mistakes are visible: a digest or a mention that is missing shows as a
+clean spec whose result changed, while every node is still there to compare. If S15a shows that ordinary
+edits need most of the nodes, S15b and S15c are not worth building; that is then reported before going on.
+
+**What the dry run has found.** It is made with two clean builds, one of them edited, that dump their digests
+(`Compiler.Pipeline.StageDump`, bit 128 of `test.loopCheck`), and a script that applies the rule to them. So it
+needs neither the second file nor a warm build. Three digests were wrong at first:
+
+- A type a call is stamped with need not be mentioned by the caller: it is that of the target's captures. The digest of
+  a member must cover how the types in it are represented. Without that, e5 gave 56 specs wrongly called clean.
+- The specs that a member can stand for count only at the function type of the call. Taken all together, one new
+  instance of a `List` function made 5,030 specs dirty (e4); now 46.
+- A closure has no stable name before global optimization, and its number is of the run. In a digest it must be
+  written by its owner and its place in it.
+
+With these mended, the 26 edits of `test/incremental/edits` tried on the self-compile (all but nl-e2, which was tried before the last
+changes to the digests) give no spec wrongly called clean. Nodes needed, of about 45,000: none for 3 edits, 27 to 558 for 11, 872 to
+2,638 for 6, 3,395 to 11,844 for 4, and 20,306 and 25,213 for a new constructor and a new record field of a
+widely used type.
+
+**Which specs are kept** is not a fact of one spec: a clean spec is pruned when an edit removes the last reference to it.
+Development mode showed this (two small programs; the content was right, the spec was gone). It is decided by a
+walk from `main`, by the stored references of clean specs and the new ones of the others. These must be the references at the
+prune, not those of the final nodes: global optimization, which is next, removes some, and in the compiler 170 kept specs
+are named by no final node. The checker does this walk and compares it with the build's specs both ways. A clean spec that was not kept before and now is needs its node.
+
+19 edits that change how a type, a pair, a constant, an encoder or a closure is represented, on a small program, in both modes:
+none wrong. The edits of `test/read-set` in both modes: none wrong. The 27 edits of the self-compile in development mode: no
+clean spec has another result.
+
+**S15b, what has to be settled first.** The table above says that the facts of S10 to S14 go into the file. As types they are many
+(`InlineSimplify.View`, `AbiCloning.Row`, `MemberArity.Facts`, `GlobalOptimize.Callee`, `SpecFacts.Facts` with five kinds of its own, the
+entries of `Slices`), some hold expressions and types, and each would need a codec. Two ways:
+
+1. *A codec for each fact.* No clean node is ever built. The most code, and a new fact needs a new codec.
+2. *The digests, the mentions, the references at the prune and the decisions* are stored, and the facts are computed from the nodes
+   of the specs that the needed ones mention. Little to store, but each stage needs the ring of specs around the last one, so more nodes.
+
+**Way 2 is chosen (2026-12-25).** Nodes needed on the self-compile, of about 45,000, with one, two and three rings (a ring adds the specs
+that a node names, and those whose closures are in its lambda sets):
+
+| Edit | Needed | 1 ring | 2 rings | 3 rings |
+|---|---|---|---|---|
+| x13-e3, x12-e1 | 27, 38 | 93, 223 | 152, 520 | 206, 861 |
+| x12-e8 | 873 | 1,450 | 2,669 | 4,233 |
+| x12-e5, nl-e3, nl-e1, nl-e2 | 1,381 to 1,709 | 2,713 to 3,409 | 4,674 to 6,101 | 7,156 to 9,474 |
+| nl-e4 (a new instance of a generic function) | 5,899 | 11,553 | 17,377 | 22,206 |
+| nl-e5, x12-e4 (a widely used type) | 20,273, 25,844 | 26,731, 28,982 | 32,014, 32,943 | 35,568, 35,627 |
+
+**Correction, the same day: the rings are not enough.** They give what a needed spec consults, but some decisions are taken from the
+facts of all specs, however far away: the settle passes, the merge and the constructor shapes (`Contribution.Part`), the erased, nullable
+and tagged types (`RepresentationChoice.Facts`: every meet of two views of a type), and the workers and thunks (`SpecFacts.Facts`). Most
+are decided from a union over the specs. So either these facts are stored after all, for all specs, or a build takes the stored
+decisions as they are when the edit leaves the union as it was, and builds all nodes when it does not. To be measured before either is built: for
+each edit, whether the union of each kind changes. The table above holds for the consulted facts (S12, S13) only.
+
+**Measured (15 edits of the self-compile, optimized mode).** The unions are small: 44,734 closures (member, parameters, result), 6,765
+custom types, 1,512 types that a kernel sees, 12,031 meets of two different types.
+
+| What the edit does to the union | Edits |
+|---|---|
+| Nothing at all | 6: x12-e1, x12-e2, x12-e5, x12-e7, x12-e10, nl-e3 |
+| 1 to 5 new closures, nothing else | 7: nl-e1, nl-e2, nl-e4, x12-e8, x13-e3, x13-e5, x13-e10 |
+| 4 new closures, 1 gone, 4 new meets | 1: nl-e6 |
+| Nothing, but 187 decisions on types change, by the declaration alone | 1: nl-e5 |
+
+Custom types and kernel types changed in none, and the decisions on types only in nl-e5. So the declarations are an input beside the
+union. The constructors that are specs are part of it too; they were not in this count.
+
+**So the unions are stored, each entry with the number of specs that add it,** and not the facts of each spec. A build adds the entries
+of the specs it translated and takes away those of the records that it did not use; the facts of an old record are found from its node, which the
+state file still has. If no entry comes or goes, and no declaration differs, the stored decisions on types stand. If one does, the decisions are
+taken again from the union, which needs no node, and are compared by the digests as before. This rests on one property: a spec whose
+record holds adds what it added before. `StageDump` has a row for what each spec adds, and the checker compares them. The small programs
+hold in both modes (52 builds), and so do 7 edits of the self-compile in each mode, among them x12-e4, which
+adds and removes some 1,770 entries. The worker choices of S14
+(`SpecFacts`) follow chains of calls and are not a union; see below.
+
+**The facts for the workers** (self-compile, 45,504 specs with a node):
+
+| Fact | Specs that have it |
+|---|---|
+| Could return its result in pieces (`structReturn.candidate`) | 4,399 |
+| Calls made in a `let` (`letCalls`) | 5,972, with 11,877 calls |
+| Parameters that could be split | 3,502 |
+| Calls that could use a split parameter | 3,621, with 8,483 calls |
+| Constant bodies (`thunk`) | 467 |
+| Asks for a `$hashed` worker, could get one | 6, 11,384 |
+| Could be a list op (`listTemplate`) | 33,340 |
+
+So the first five can be stored for the specs that have them. The last two are had by many specs and asked of few: only of those that the 6 calls
+and the `List` functions lead to. Those facts are to be found from nodes, for the specs that are asked. The number asked is not measured yet.
+
+**The first piece: decisions from lists** (`RepresentationChoice.Inputs`). `choose` is given the types the kernels see and the meets, as two lists, and
+no facts by spec. A stored list has neither the order nor the repeats of the program's, so under `repr.validate` the decisions are taken again from
+the lists with one of each and in reverse, and must be the same. All programs of the test suites (1,960 that compile) and the self-compile were built with
+that on: equal to S15a's. A compiler made to drop three entries of each reduced list fails it on 3 of 40 programs.
+
+**Storage, simpler than counts.** The kernel types and the meets go into one table in the file, each once, and a spec has the list of its
+indexes in it. The lists of a build are then those of the specs whose records hold, and the facts of the specs it translated. Nothing is
+taken away, and no old node is decoded. This replaces "each entry with the number of specs that add it" above.
+
+**Size and cost (estimates from a dump of the self-compile).** Digests, mentions, references and copies are 2.3 million numbers, about 7.2 MB;
+the state file is 19.2 MB and takes 1.8 s to load. Making the digests as `StageDump` does adds some 15 s to a full build, with another
+build running. A warm build needs them for the specs in the rings too, a fifth of all after e1, so about 3 s. **User ruling
+(2026-12-25): that is fine for now;** no effort goes into making them cheaper in this part. It belongs to the later pass over the 11 seconds.
+
+**The second piece, the closures, needs no code.** `SettleInputs.ofParts` joins the closures of a member with a merge that is the same in any order
+and for repeated entries, and check 4 of `test.loopCheck` already takes specs out and puts them back.
+
+**What S15c can save, looked at again.** The settle passes (1.0 s), the merge (0.3) and the naming (0.7) go over the registry, not the nodes, and
+the registry has an entry for every spec whether it has a node or not. So a build without the clean nodes still does them. What goes with the
+nodes is install 1.1, prune 1.4, representation 2.0, inliner 0.7, global optimization 1.3, tables 0.5 and slices 1.7: 8.7 s of the 24.0.
+
+| Edit | Share of the nodes needed (3 rings) | Saved of the 8.7 s | Build, with 0.5 to 1 s for the second file |
+|---|---|---|---|
+| x12-e1, x13-e3 | under 2 % | 8.5 | about 16 to 16.5 s |
+| nl-e1, nl-e2, nl-e3 | 20 % | 7.0 | about 17.5 to 18 s |
+| nl-e4 | 49 % | 4.4 | about 20 to 20.5 s |
+
+These are estimates: they take the cost to follow the number of nodes, and leave out a stage that has to be repeated. The steps before
+monomorphization (7.3 s) and the state file (3.8 s) are larger than what is left, and are not part of S15.
+
+Way 1 stays open for a fact whose ring turns out to be the costly one. A build whose needed set passes half of
+the specs builds all nodes, as now.
+
+**Open, to be settled in S15b:** a digest of a changed spec is known only once the spec is built, and can make others dirty. So
+the needed set grows as stages are done, and the build must either repeat a stage for the specs added or start over with all nodes.
+
+**S15a is done.** The checker, with the walk for the kept specs: 9 edits of the self-compile in each mode, and the 26 small ones in both, none
+wrong. The other edits were checked for their results only, before the walk was mended.
 
 ## What changes on typical edits (expected after M6)
 

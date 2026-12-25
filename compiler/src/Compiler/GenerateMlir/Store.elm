@@ -3,6 +3,7 @@ module Compiler.GenerateMlir.Store exposing
     , Found(..), Kind(..)
     , readEntry, writeEntry
     , readFragment, writeFragment
+    , touchEntry, touchFragment
     , encodeEntry, decodeEntry, layoutVersion
     , encodePack, decodePack
     )
@@ -22,6 +23,7 @@ made from the compiler build and its settings
       <stamp>/                                 the store of one stamp
         key/<xx>/<key>.ecuk                    an entry, `<xx>` the first two digits of `<key>`
         frag/<xx>/<hash>.mlirbc                a fragment, its bytes and nothing else
+        man/<entry point>.ecum                 a manifest: what the last builds of an entry point used
 
 An entry is, all integers little-endian,
 
@@ -48,10 +50,15 @@ none. When two builds write one name, the file moved last stays. Files are not
 flushed to the disk, so a power failure can damage one; the check finds that when
 the file is read.
 
+**What no build needs any more is removed** by `Compiler.GenerateMlir.StoreSweep`,
+which goes by the time a file was last used. So a build that takes a file sets its
+time to now (`touchEntry`, `touchFragment`).
+
 @docs Store, open, pathOf
 @docs Found, Kind
 @docs readEntry, writeEntry
 @docs readFragment, writeFragment
+@docs touchEntry, touchFragment
 @docs encodeEntry, decodeEntry, layoutVersion
 
 
@@ -68,15 +75,18 @@ import Dict exposing (Dict)
 import Eco.Hash
 import System.IO exposing (FilePath)
 import Task exposing (Task)
+import Time
 import Utils.Main as Utils
 
 
 {-| A store opened for one stamp. `dir` is the stamp's own directory, not the
-root given to `open`.
+root given to `open`. `opened` is the time of opening, in milliseconds since
+the epoch.
 -}
 type alias Store =
     { dir : FilePath
     , stamp : String
+    , opened : Int
     }
 
 
@@ -107,10 +117,15 @@ generated from.
 point (`Compiler.Monomorphize.Solver.SpecState`), found by a hash of the name of
 the entry module. So a later build can write another state under the same key.
 
+`ManifestEntry` lists the files that the last builds of an entry point used
+(`Compiler.GenerateMlir.StoreSweep`). It has the same key as the state of that entry
+point, and a folder of its own.
+
 -}
 type Kind
     = UnitEntry
     | StateEntry
+    | ManifestEntry
 
 
 {-| Returns the number that stands for `kind` in an entry's header. Each kind
@@ -125,6 +140,9 @@ kindTag kind =
 
         StateEntry ->
             2
+
+        ManifestEntry ->
+            3
 
 
 {-| The version of the directory layout and of the entry header. An entry whose
@@ -160,7 +178,9 @@ open root stamp =
             |> Task.andThen
                 (\made ->
                     if made then
-                        writeFormat root |> Task.map (\_ -> Just { dir = dir, stamp = stamp })
+                        writeFormat root
+                            |> Task.andThen (\_ -> Time.now)
+                            |> Task.map (\now -> Just { dir = dir, stamp = stamp, opened = Time.posixToMillis now })
 
                     else
                         Task.succeed Nothing
@@ -197,11 +217,16 @@ pathOf store folder name extension =
     String.concat [ store.dir, "/", folder, "/", String.left 2 name, "/", name, extension ]
 
 
-{-| Returns the path of the entry `key`.
+{-| Returns the path of the entry `key`. Manifests have a folder of their own.
 -}
-entryPath : Store -> String -> FilePath
-entryPath store key =
-    pathOf store "key" key ".ecuk"
+entryPath : Store -> Kind -> String -> FilePath
+entryPath store kind key =
+    case kind of
+        ManifestEntry ->
+            String.concat [ store.dir, "/man/", key, ".ecum" ]
+
+        _ ->
+            pathOf store "key" key ".ecuk"
 
 
 {-| Returns the path of the fragment whose bytes hash to `hash`.
@@ -221,7 +246,7 @@ possible.
 -}
 readEntry : Store -> Kind -> String -> (Bytes -> Maybe a) -> Task Never (Found a)
 readEntry store kind key decode =
-    readChecked (entryPath store key)
+    readChecked (entryPath store kind key)
         (\bytes ->
             decodeEntry kind store.stamp key bytes
                 |> Maybe.andThen decode
@@ -233,7 +258,7 @@ succeeded.
 -}
 writeEntry : Store -> Kind -> String -> Bytes -> Task Never Bool
 writeEntry store kind key payload =
-    writeFile (entryPath store key) (encodeEntry kind store.stamp key payload)
+    writeFile (entryPath store kind key) (encodeEntry kind store.stamp key payload)
 
 
 {-| Builds the bytes of an entry's file.
@@ -383,6 +408,25 @@ must be the `Eco.Hash.bytes128` of `bytes`. That is not checked here, but
 writeFragment : Store -> String -> Bytes -> Task Never Bool
 writeFragment store hash bytes =
     writeFile (fragmentPath store hash) bytes
+
+
+
+-- ====== USE ======
+
+
+{-| Marks an entry as used now, so that no sweep takes it for an old one. Nothing
+happens if it is gone.
+-}
+touchEntry : Store -> Kind -> String -> Task Never ()
+touchEntry store kind key =
+    Utils.dirTouchIfPossible store.opened (entryPath store kind key)
+
+
+{-| Marks a fragment as used now, as `touchEntry` does an entry.
+-}
+touchFragment : Store -> String -> Task Never ()
+touchFragment store hash =
+    Utils.dirTouchIfPossible store.opened (fragmentPath store hash)
 
 
 

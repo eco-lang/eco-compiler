@@ -1,6 +1,6 @@
 module Compiler.IR.Typed.BodyHash exposing
     ( Result, hashNodes, hashNode, hashType, globalName
-    , Aliases, noAliases, Program, Definition, hashDefinition
+    , Aliases, noAliases, Program, Definition, hashDefinition, hashAnnotations
     )
 
 {-| To know whether a definition is the same as in an earlier build,
@@ -56,7 +56,7 @@ and with them which ids the body shares with those annotations. It also leaves
 out the super class of a type variable, such as `number`. `hashDefinition`
 covers them.
 
-@docs Aliases, noAliases, Program, Definition, hashDefinition
+@docs Aliases, noAliases, Program, Definition, hashDefinition, hashAnnotations
 
 -}
 
@@ -217,7 +217,7 @@ type alias Ids =
 
 {-| A memo that can be passed from one definition to the next within a run:
 hashes of alias expansions by the hash of the alias's head, and hashes of
-strings and of module names.
+strings and of module names. The expansions serve one walk only (`freshIds`).
 
 It must not outlive the run, because an alias's head says what the alias expands
 to only while the alias's declaration stays the same.
@@ -240,10 +240,16 @@ noAliases =
 {-| Returns the state for the start of a walk, with no id numbered and nothing
 noted. The arguments are whether to hash source positions, the lookup of super
 classes if they are to be written, and the memo to start from.
+
+The memo's alias expansions are dropped. The same alias with the same arguments
+can hold its expansion written in more than one way, and the memo keeps the one
+met first, so with the expansions of an earlier walk the hash would depend on
+what was hashed before.
+
 -}
 freshIds : Bool -> Maybe (TypeIds.MVarId -> Maybe Vars.SuperType) -> Aliases -> Ids
 freshIds withPositions classes aliases =
-    { positions = withPositions, pos = SH.initW, mvars = emptyNumbering, lambdas = emptyNumbering, arrows = emptyNumbering, roots = emptyNumbering, slots = 0, varsMet = 0, aliases = aliases, classes = classes, refs = Dict.empty, kernels = Dict.empty }
+    { positions = withPositions, pos = SH.initW, mvars = emptyNumbering, lambdas = emptyNumbering, arrows = emptyNumbering, roots = emptyNumbering, slots = 0, varsMet = 0, aliases = { aliases | expansions = Dict.empty }, classes = classes, refs = Dict.empty, kernels = Dict.empty }
 
 
 {-| The ordinals given to the ids of one kind. `next` is the ordinal of the next
@@ -596,10 +602,6 @@ if it has one, and the lack of a node.
 hashDefinition : Program -> List TOpt.Global -> TOpt.Global -> Aliases -> ( Definition, Aliases )
 hashDefinition program extras g aliases =
     let
-        annotationW : TOpt.Global -> Acc -> Acc
-        annotationW of_ acc =
-            maybe (\(Can.Forall vars t) a -> a |> list str (Dict.keys vars) |> tipe t) (program.annotation of_) (global of_ acc)
-
         nodeAt : Int -> TOpt.Global -> List String -> Acc -> ( List String, Acc )
         nodeAt fuel ((TOpt.Global home _) as at) names acc =
             let
@@ -623,26 +625,26 @@ hashDefinition program extras g aliases =
                     , (members ++ List.map Tuple.first values ++ List.map defName funcs)
                         |> List.foldl (\n -> Dict.insert n ()) Dict.empty
                         |> Dict.keys
-                        |> List.foldl (\n -> annotationW (TOpt.Global home n)) (nodeW node acc)
+                        |> List.foldl (\n -> annotationW program (TOpt.Global home n)) (nodeW node acc)
                     )
 
                 Just node ->
                     ( names1, nodeW node acc )
 
         ( nodes, bodyAcc ) =
-            nodeAt 8 g [] (annotationW g (Acc SH.initW (freshIds False (Just program.classOf) aliases)))
+            nodeAt 8 g [] (annotationW program g (Acc SH.initW (freshIds False (Just program.classOf) aliases)))
 
         refs : Dict String TOpt.Global
         refs =
             Dict.insert (globalName g) g (accIds bodyAcc).refs
 
         (Acc h ids) =
-            Dict.foldl (\_ r acc -> annotationW r acc) bodyAcc refs
+            Dict.foldl (\_ r acc -> annotationW program r acc) bodyAcc refs
 
         ( extraHashes, idsAll ) =
             List.foldl
                 (\x ( done, is ) ->
-                    case annotationW x (Acc SH.initW is) of
+                    case annotationW program x (Acc SH.initW is) of
                         Acc xh is1 ->
                             ( ( globalName x, SH.finishW xh ) :: done, is1 )
                 )
@@ -659,6 +661,86 @@ hashDefinition program extras g aliases =
       }
     , idsAll.aliases
     )
+
+
+{-| Writes a global's name and its annotation, or that it has none.
+-}
+annotationW : Program -> TOpt.Global -> Acc -> Acc
+annotationW program of_ acc =
+    maybe (\(Can.Forall vars t) a -> a |> list str (Dict.keys vars) |> tipe t) (program.annotation of_) (global of_ acc)
+
+
+{-| Returns the hash of the annotation of each of `globals`, which are those of one
+module in a fixed order, and the alias memo grown by them. A hash covers the
+class of every type variable and which ids the annotation shares with those
+before it in the list: such an id is also written as the first global whose
+annotation has it and its ordinal there. So the hashes of several annotations
+of a module determine what those annotations have in common. Annotations of
+different modules share no id (`Compiler.PreMono.AssignMVarIds`).
+-}
+hashAnnotations : Program -> List TOpt.Global -> Aliases -> ( List ( String, ( Int, Int ) ), Aliases )
+hashAnnotations program globals aliases0 =
+    let
+        noOwners : Owners
+        noOwners =
+            { mvars = Dict.empty, arrows = Dict.empty, roots = Dict.empty }
+
+        step : TOpt.Global -> ( List ( String, ( Int, Int ) ), Owners, Aliases ) -> ( List ( String, ( Int, Int ) ), Owners, Aliases )
+        step g ( done, owners, aliases ) =
+            case annotationW program g (Acc SH.initW (freshIds False (Just program.classOf) aliases)) of
+                (Acc _ ids) as acc ->
+                    let
+                        name : String
+                        name =
+                            globalName g
+
+                        ( acc1, mvars ) =
+                            sharedW name ids.mvars.map ( acc, owners.mvars )
+
+                        ( acc2, arrows ) =
+                            sharedW name ids.arrows.map ( word 911 acc1, owners.arrows )
+
+                        ( acc3, roots ) =
+                            sharedW name ids.roots.map ( word 912 acc2, owners.roots )
+                    in
+                    ( ( name, SH.finishW (accHash acc3) ) :: done
+                    , { mvars = mvars, arrows = arrows, roots = roots }
+                    , (accIds acc3).aliases
+                    )
+
+        ( hashes, _, aliases1 ) =
+            List.foldl step ( [], noOwners, aliases0 ) globals
+    in
+    ( List.reverse hashes, aliases1 )
+
+
+{-| The global whose annotation first had each id, and the id's ordinal in it.
+-}
+type alias Owners =
+    { mvars : Dict Int ( String, Int )
+    , arrows : Dict Int ( String, Int )
+    , roots : Dict Int ( String, Int )
+    }
+
+
+{-| Writes the owner of each id of `ordinals` that has one, in the order of the
+ordinals, and makes the global `name` the owner of the others.
+-}
+sharedW : String -> Dict Int Int -> ( Acc, Dict Int ( String, Int ) ) -> ( Acc, Dict Int ( String, Int ) )
+sharedW name ordinals start =
+    Dict.toList ordinals
+        |> List.map (\( id, k ) -> ( k, id ))
+        |> List.sort
+        |> List.foldl
+            (\( k, id ) ( acc, owners ) ->
+                case Dict.get id owners of
+                    Just ( owner, at ) ->
+                        ( acc |> word (k + 1) |> str owner |> word at, owners )
+
+                    Nothing ->
+                        ( acc, Dict.insert id ( name, k ) owners )
+            )
+            start
 
 
 {-| Returns the name a `Def` binds.
@@ -1005,6 +1087,13 @@ deciderW decider acc =
 and the hash of its expansion. The hash of the expansion comes from the memo if
 it is there, and is added to the memo if the expansion met no type variable and
 no arrow with an identity.
+
+One walk can meet an alias with the same head and its expansion written in two
+ways. They are the same type, so both have arrows or neither has. In a program
+to be specialized every arrow has an identity (`Compiler.PreMono.AssignMVarIds`,
+`Compiler.PreMono.Fresh`), so a memoized expansion never stands for one whose
+arrows the walk had to note.
+
 -}
 tipe : Can.Type TypeIds.MVarId -> Acc -> Acc
 tipe t acc =

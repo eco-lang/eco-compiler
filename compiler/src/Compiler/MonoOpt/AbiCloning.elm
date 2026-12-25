@@ -1,6 +1,7 @@
 module Compiler.MonoOpt.AbiCloning exposing
     ( AbiCloningStats, abiCloningPass, renderCallbackCensus
     , Fingerprint, instanceFingerprint, peelStages
+    , Row, rowsOfNode, PrintNames, stableNames, signatureOf, Forwarder, forwarderOf
     )
 
 {-| Lets a call through a function value jump straight to that function's code
@@ -83,6 +84,7 @@ The counts change no decision.
 
 @docs AbiCloningStats, abiCloningPass, renderCallbackCensus
 @docs Fingerprint, instanceFingerprint, peelStages
+@docs Row, rowsOfNode, PrintNames, stableNames, signatureOf, Forwarder, forwarderOf
 
 -}
 
@@ -283,13 +285,12 @@ type alias LayoutGroup =
     , charFree : Bool
     , multi : Bool -- statistics only
     , fpUnanimous : Bool
-    , repFp : Maybe Fingerprint -- computed on first need
     , count : Int -- statistics only
     }
 
 
 {-| One closure as the index records it: its lambda id, its capture, parameter and
-return types, its header and body for the fingerprint, and where it is.
+return types, the fingerprint of its code, and where it is.
 
 `topLevelSpec` is the SpecId whose function this closure is emitted as, set
 when the closure is the capture-free top-level expression of a definition or
@@ -306,10 +307,21 @@ type alias Instance =
     , captureTypes : List Mono.MonoType
     , paramTypes : List Mono.MonoType
     , returnType : Mono.MonoType
-    , info : Mono.ClosureInfo
-    , body : Mono.MonoExpr
+    , print : Fingerprint
     , topLevelSpec : Maybe Mono.SpecId
     , owner : ( String, Int )
+    }
+
+
+{-| A closure with a member, as a fact of the node that holds it: the member it
+counts against, whether that identity is adopted (`instanceMember`), and the
+instance. It is a function of the node and of the node's own SpecId and symbol
+alone.
+-}
+type alias Row =
+    { member : Int
+    , adopted : Bool
+    , instance : Instance
     }
 
 
@@ -340,28 +352,64 @@ representatives should come out the same either way.
 
 -}
 collectInstances : Bool -> Mono.MonoGraph -> Dict Int MemberInfo
-collectInstances reverseWalk (Mono.MonoGraph record) =
-    Tuple.second
-        ((if reverseWalk then
-            Array.foldr
+collectInstances reverseWalk ((Mono.MonoGraph record) as graph) =
+    let
+        names : PrintNames
+        names =
+            stableNames graph
 
-          else
-            Array.foldl
-         )
-            (\( specId, maybeNode ) ( _, acc ) ->
-                case maybeNode of
-                    Just node ->
-                        ( specId + 1
-                        , (collectNode specId node { members = acc, owner = ownerSymbol record.registry specId, ordinal = 0 }).members
-                        )
+        rows : List (List Row)
+        rows =
+            Array.toIndexedList record.nodes
+                |> List.filterMap
+                    (\( specId, maybeNode ) ->
+                        Maybe.map (rowsOfNode names (ownerSymbol record.registry specId) specId) maybeNode
+                    )
+    in
+    List.foldl (\ofNode acc -> List.foldl fileRow acc ofNode)
+        Dict.empty
+        (if reverseWalk then
+            List.reverse rows
 
-                    Nothing ->
-                        ( specId + 1, acc )
-            )
-            ( 0, Dict.empty )
-            (Array.indexedMap Tuple.pair record.nodes)
+         else
+            rows
         )
         |> Dict.map (\_ mi -> { mi | buckets = Dict.map (\_ gs -> sortGroups gs) mi.buckets })
+
+
+{-| Returns the rows of a node's closures, in the order `collectNode` walks them.
+`names` writes the specializations and members in the fingerprints, and `symbol` is
+the node's spec symbol.
+-}
+rowsOfNode : PrintNames -> String -> Mono.SpecId -> Mono.MonoNode -> List Row
+rowsOfNode names symbol specId node =
+    List.reverse (collectNode specId node { rows = [], names = names, owner = symbol, ordinal = 0 }).rows
+
+
+{-| Files a row in the index. An adopted identity replaces its member's entry with
+a blocked one and no groups. A copy of a member that is already blocked is not
+filed.
+-}
+fileRow : Row -> Dict Int MemberInfo -> Dict Int MemberInfo
+fileRow row index =
+    if row.adopted then
+        Dict.insert row.member { blocked = True, blockedBy = Just row.instance.lambdaId, buckets = Dict.empty } index
+
+    else
+        Dict.update row.member
+            (\present ->
+                case present of
+                    Just mi ->
+                        if mi.blocked then
+                            present
+
+                        else
+                            Just { mi | buckets = insertInstance row.instance mi.buckets }
+
+                    Nothing ->
+                        Just { blocked = False, blockedBy = Nothing, buckets = insertInstance row.instance Dict.empty }
+            )
+            index
 
 
 {-| Sorts the groups of a bucket by their representatives (`compareInstances`). The
@@ -439,11 +487,12 @@ ownerSymbol registry specId =
         ""
 
 
-{-| The state of `collectInstances` in one node: the index so far, the node's
-spec symbol, and the number of closures of the node already walked.
+{-| The state of `rowsOfNode`: the rows so far, last first, the node's spec
+symbol, and the number of closures of the node already walked.
 -}
 type alias Collect =
-    { members : Dict Int MemberInfo
+    { rows : List Row
+    , names : PrintNames
     , owner : String
     , ordinal : Int
     }
@@ -587,60 +636,44 @@ collectGo expr acc =
             acc
 
 
-{-| Adds one closure, of type `tipe`, to the index when it has a member
+{-| Adds the row of one closure, of type `tipe`, when it has a member
 (`instanceMember`), and does the same for the closures in its captures and body.
 
 `topLevelSpec` is recorded on the instance only when the closure has no
-captures. A closure with an adopted identity replaces its member's entry with a
-blocked one and no groups. A copy of a member that is already blocked is not
-filed.
+captures.
 
 -}
 collectClosure : Maybe Mono.SpecId -> Mono.ClosureInfo -> Mono.MonoExpr -> Mono.MonoType -> Collect -> Collect
-collectClosure topLevelSpec closureInfo body tipe acc0 =
+collectClosure topLevelSpec closureInfo body tipe acc =
     let
-        owner =
-            ( acc0.owner, acc0.ordinal )
-
-        acc =
-            acc0.members
-
-        emittedSpec =
-            if List.isEmpty closureInfo.captures then
-                topLevelSpec
-
-            else
-                Nothing
-
-        acc1 =
+        rows : List Row
+        rows =
             case instanceMember closureInfo tipe of
                 Just ( m, isAdopted ) ->
-                    if isAdopted then
-                        Dict.insert m { blocked = True, blockedBy = Just closureInfo.lambdaId, buckets = Dict.empty } acc
+                    { member = m
+                    , adopted = isAdopted
+                    , instance =
+                        { lambdaId = closureInfo.lambdaId
+                        , captureTypes = List.map (\( _, e, _ ) -> Mono.typeOf e) closureInfo.captures
+                        , paramTypes = List.map Tuple.second closureInfo.params
+                        , returnType = Mono.typeOf body
+                        , print = fingerprintWith acc.names closureInfo body
+                        , topLevelSpec =
+                            if List.isEmpty closureInfo.captures then
+                                topLevelSpec
 
-                    else
-                        Dict.update m
-                            (\present ->
-                                case present of
-                                    Just mi ->
-                                        if mi.blocked then
-                                            present
-
-                                        else
-                                            Just { mi | buckets = insertInstance owner emittedSpec closureInfo body mi.buckets }
-
-                                    Nothing ->
-                                        Just { blocked = False, blockedBy = Nothing, buckets = insertInstance owner emittedSpec closureInfo body Dict.empty }
-                            )
-                            acc
+                            else
+                                Nothing
+                        , owner = ( acc.owner, acc.ordinal )
+                        }
+                    }
+                        :: acc.rows
 
                 Nothing ->
-                    acc
-
-        acc2 =
-            List.foldl (\( _, e, _ ) a -> collectGo e a) { acc0 | members = acc1, ordinal = acc0.ordinal + 1 } closureInfo.captures
+                    acc.rows
     in
-    collectGo body acc2
+    List.foldl (\( _, e, _ ) a -> collectGo e a) { acc | rows = rows, ordinal = acc.ordinal + 1 } closureInfo.captures
+        |> collectGo body
 
 
 {-| Adds the closures inside a let definition's expression to the index.
@@ -674,30 +707,12 @@ collectGoDecider decider acc =
             collectGoDecider fallback (List.foldl (\( _, d ) a -> collectGoDecider d a) acc (NE.toList edges))
 
 
-{-| Files a closure as an instance in `buckets`, under the key of its parameter
-types and its body's type, joining or starting a layout group.
+{-| Files an instance in `buckets`, under the key of its parameter types and return
+type, joining or starting a layout group.
 -}
-insertInstance : ( String, Int ) -> Maybe Mono.SpecId -> Mono.ClosureInfo -> Mono.MonoExpr -> Dict String (List LayoutGroup) -> Dict String (List LayoutGroup)
-insertInstance owner emittedSpec closureInfo body buckets =
-    let
-        paramTypes =
-            List.map Tuple.second closureInfo.params
-
-        returnType =
-            Mono.typeOf body
-
-        inst =
-            { lambdaId = closureInfo.lambdaId
-            , captureTypes = List.map (\( _, e, _ ) -> Mono.typeOf e) closureInfo.captures
-            , paramTypes = paramTypes
-            , returnType = returnType
-            , info = closureInfo
-            , body = body
-            , topLevelSpec = emittedSpec
-            , owner = owner
-            }
-    in
-    Dict.update (siteFingerprint paramTypes returnType)
+insertInstance : Instance -> Dict String (List LayoutGroup) -> Dict String (List LayoutGroup)
+insertInstance inst buckets =
+    Dict.update (siteFingerprint inst.paramTypes inst.returnType)
         (\present -> Just (joinGroup inst (Maybe.withDefault [] present)))
         buckets
 
@@ -706,13 +721,12 @@ insertInstance owner emittedSpec closureInfo body buckets =
 layout, or puts it in a new group of its own, last, as representative.
 
 Joining a group marks it `multi` and, while `unanimous` and `fpUnanimous` both
-hold, compares the instance's fingerprint with the representative's, computing
-the representative's and keeping it in `repFp` the first time it is needed.
+hold, compares the instance's fingerprint with the representative's.
 
 A joining instance that is less than the representative (`compareInstances`)
 takes its place. The flags that say every instance agrees with the
 representative still hold then, because equal layouts and equal fingerprints
-are equivalences, and the new representative's fingerprint is `repFp`.
+are equivalences.
 
 -}
 joinGroup : Instance -> List LayoutGroup -> List LayoutGroup
@@ -725,7 +739,6 @@ joinGroup inst groups =
               , charFree = not (List.any ((==) Mono.MChar) inst.captureTypes)
               , multi = False
               , fpUnanimous = True
-              , repFp = Nothing
               , count = 1
               }
             ]
@@ -736,28 +749,11 @@ joinGroup inst groups =
                     uni1 =
                         g.unanimous && sameCaptureLayout g.rep inst
 
-                    ( fpU1, repFp1 ) =
-                        if not (uni1 && g.fpUnanimous) then
-                            ( g.fpUnanimous, g.repFp )
-
-                        else
-                            let
-                                rf =
-                                    case g.repFp of
-                                        Just f ->
-                                            f
-
-                                        Nothing ->
-                                            fpOf g.rep
-                            in
-                            ( fpOf inst == rf, Just rf )
-
                     joined =
                         { g
                             | unanimous = uni1
                             , multi = True
-                            , fpUnanimous = fpU1
-                            , repFp = repFp1
+                            , fpUnanimous = g.fpUnanimous && (not uni1 || inst.print == g.rep.print)
                             , count = g.count + 1
                         }
                 in
@@ -765,12 +761,6 @@ joinGroup inst groups =
                     { joined
                         | rep = inst
                         , charFree = not (List.any ((==) Mono.MChar) inst.captureTypes)
-                        , repFp =
-                            if uni1 && fpU1 then
-                                repFp1
-
-                            else
-                                Nothing
                     }
 
                  else
@@ -868,7 +858,7 @@ type alias StampCtx =
     , specsByGlobal : Dict String (List ( Int, Mono.MonoType )) -- each global's (SpecId, type) pairs
     , hostGlobal : String -- the global owning the node walked; "?" off census
     , hostSpecId : Int
-    , specNodes : Array.Array (Maybe Mono.MonoNode) -- the graph's nodes, by SpecId
+    , functions : Array.Array (Maybe Signature) -- the parameters and return of each callable node, by SpecId
     , specGlobals : Array.Array (Maybe ( Mono.Global, Mono.MonoType )) -- the registry's reverse mapping
     , memberKinds : Dict Int String -- the graph's lssMemberKinds
     , srcIndex : Dict Int (List (Maybe Int)) -- empty off census; see collectSrcIndex
@@ -997,7 +987,7 @@ abiCloningPass reverseWalk census report ((Mono.MonoGraph record) as graph) =
                       , report = report
                       , hostGlobal = "?"
                       , hostSpecId = -1
-                      , specNodes = record.nodes
+                      , functions = Array.map (Maybe.andThen signatureOf) record.nodes
                       , specGlobals = record.registry.reverseMapping
                       , memberKinds = record.lssMemberKinds
                       , forwarders = kernelForwarders reverseWalk record.registry record.nodes
@@ -1039,7 +1029,7 @@ Also returns a tally of those parameters by `List.<function>|<outcome>`
 
 -}
 listCallbackStamps : Dict Int MemberInfo -> StampCtx -> Mono.MonoGraph -> ( Dict Int Mono.CallbackStamp, Dict String Int )
-listCallbackStamps index ctx ((Mono.MonoGraph record) as graph) =
+listCallbackStamps index ctx (Mono.MonoGraph record) =
     let
         label comb =
             "List."
@@ -1103,28 +1093,16 @@ listCallbackStamps index ctx ((Mono.MonoGraph record) as graph) =
 
                 _ ->
                     Nothing
-
-        firstParam node =
-            case node of
-                Mono.MonoDefine (Mono.MonoClosure info _ _) _ ->
-                    List.head info.params
-
-                Mono.MonoTailFunc params _ _ ->
-                    List.head params
-
-                _ ->
-                    Nothing
-
     in
     Dict.foldl
         (\specId comb ( acc, counts ) ->
-            case ( appArity comb, Array.get specId record.nodes ) of
-                ( Just arity, Just (Just node) ) ->
-                    case firstParam node of
-                        Just ( fName, fType ) ->
+            case ( appArity comb, specFunctionRow specId ctx ) of
+                ( Just arity, Just ( params, _ ) ) ->
+                    case params of
+                        fType :: _ ->
                             let
                                 callback =
-                                    Mono.MonoVarLocal fName fType
+                                    Mono.MonoVarLocal "callback" fType
 
                                 outcome =
                                     callbackOutcome index ctx callback arity
@@ -1136,20 +1114,45 @@ listCallbackStamps index ctx ((Mono.MonoGraph record) as graph) =
                                 Nothing ->
                                     ( acc, tally (label comb ++ "|" ++ outcome) counts )
 
-                        Nothing ->
+                        [] ->
                             ( acc, counts )
 
                 _ ->
                     ( acc, counts )
         )
         ( Dict.empty, Dict.empty )
-        (ListCombinators.recognize graph)
+        (ListCombinators.recognize record.registry)
 
 
-{-| Returns the specializations whose node is a closure, without captures, that only
-calls a kernel function on its own parameters, in order. Each comes with its
-parameter and return types, and they are keyed by the kernel's prefix, home and
-name.
+{-| A node that only calls a kernel function on its own parameters, in order: the
+kernel's prefix, home and name, and the node's parameter and return types.
+-}
+type alias Forwarder =
+    { kernel : ( Name, Name, Name )
+    , params : List Mono.MonoType
+    , return : Mono.MonoType
+    }
+
+
+{-| Returns the forwarder a node is, if its expression is a closure without captures
+that only calls a kernel function on its own parameters, in order.
+-}
+forwarderOf : Mono.MonoNode -> Maybe Forwarder
+forwarderOf node =
+    case node of
+        Mono.MonoDefine (Mono.MonoClosure info (Mono.MonoCall _ (Mono.MonoVarKernel _ prefix home name _) args ret _) _) _ ->
+            if args == List.map (\( n, pt ) -> Mono.MonoVarLocal n pt) info.params && List.isEmpty info.captures then
+                Just { kernel = ( prefix, home, name ), params = List.map Tuple.second info.params, return = ret }
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
+
+
+{-| Returns the specializations whose node is a forwarder (`forwarderOf`), each with
+its parameter and return types, by the kernel they call.
 
 Each list is in ascending order of spec symbol (`ownerSymbol`), and then of
 layout. `reverseWalk` walks the nodes backwards, as in `collectInstances`.
@@ -1168,15 +1171,13 @@ kernelForwarders reverseWalk registry nodes =
                  )
                     (\( specId, maybeNode ) ( _, acc ) ->
                         ( specId + 1
-                        , case maybeNode of
-                            Just (Mono.MonoDefine (Mono.MonoClosure info (Mono.MonoCall _ (Mono.MonoVarKernel _ prefix home name _) args ret _) _) _) ->
-                                if args == List.map (\( n, pt ) -> Mono.MonoVarLocal n pt) info.params && List.isEmpty info.captures then
-                                    Dict.update ( prefix, home, name ) (\v -> Just (( specId, List.map Tuple.second info.params, ret ) :: Maybe.withDefault [] v)) acc
-        
-                                else
+                        , case Maybe.andThen forwarderOf maybeNode of
+                            Just forwarder ->
+                                Dict.update forwarder.kernel
+                                    (\v -> Just (( specId, forwarder.params, forwarder.return ) :: Maybe.withDefault [] v))
                                     acc
-        
-                            _ ->
+
+                            Nothing ->
                                 acc
                         )
                     )
@@ -3593,26 +3594,39 @@ papResolve home name k func firstStage argCount ctx =
             Err ("g1absentp|papCallee-" ++ calleeShape func)
 
 
-{-| Returns the parameter types and return type of a specialization whose node is
-callable: a definition whose expression is a closure, a tail function, or a
-constructor, whose parameters are its fields. Returns `Nothing` for any other
-node and for a SpecId with no node.
+{-| The parameter types and return type of a callable node.
 -}
-specFunctionRow : Mono.SpecId -> StampCtx -> Maybe ( List Mono.MonoType, Mono.MonoType )
-specFunctionRow specId ctx =
-    case Array.get specId ctx.specNodes of
-        Just (Just (Mono.MonoDefine (Mono.MonoClosure info body _) _)) ->
+type alias Signature =
+    ( List Mono.MonoType, Mono.MonoType )
+
+
+{-| Returns the signature of a node that is callable: a definition whose expression
+is a closure, a tail function, or a constructor, whose parameters are its fields.
+Returns `Nothing` for any other node.
+-}
+signatureOf : Mono.MonoNode -> Maybe Signature
+signatureOf node =
+    case node of
+        Mono.MonoDefine (Mono.MonoClosure info body _) _ ->
             Just ( List.map Tuple.second info.params, Mono.typeOf body )
 
-        Just (Just (Mono.MonoTailFunc params body _)) ->
+        Mono.MonoTailFunc params body _ ->
             Just ( List.map Tuple.second params, Mono.typeOf body )
 
-        Just (Just (Mono.MonoCtor _ shape ty)) ->
+        Mono.MonoCtor _ shape ty ->
             -- A constructor's parameters are its fields.
             Just ( shape.fieldTypes, Tuple.second (Mono.decomposeFunctionType ty) )
 
         _ ->
             Nothing
+
+
+{-| Returns the signature of a specialization (`signatureOf`), or `Nothing` when its
+node is not callable or it has none.
+-}
+specFunctionRow : Mono.SpecId -> StampCtx -> Maybe Signature
+specFunctionRow specId ctx =
+    Array.get specId ctx.functions |> Maybe.andThen identity
 
 
 {-| Checks the argument count, `argCount`, of a call through a local variable of
@@ -3800,13 +3814,6 @@ bumpBodyMismatch ctx =
 -- ============================================================================
 
 
-{-| Returns the fingerprint of an instance (`instanceFingerprint`).
--}
-fpOf : Instance -> Fingerprint
-fpOf inst =
-    instanceFingerprint inst.info inst.body
-
-
 {-| A rendering of a closure, from its header and body, for telling whether two
 closures are copies of the same code (`instanceFingerprint`). Two fingerprints are
 compared with `==`, and copies can have different ones.
@@ -3820,6 +3827,59 @@ type alias Fingerprint =
     { text : String
     , types : List (Hashed Mono.MonoType)
     }
+
+
+{-| How a fingerprint writes what a build numbers: a specialization, and a
+lambda-set member or source lambda.
+-}
+type alias PrintNames =
+    { spec : Mono.SpecId -> String
+    , member : Int -> String
+    }
+
+
+{-| Writes the numbers themselves. Two fingerprints made with these names can be
+compared only within one graph.
+-}
+numberNames : PrintNames
+numberNames =
+    { spec = String.fromInt
+    , member = String.fromInt
+    }
+
+
+{-| Writes a specialization as its symbol and a member as its stable hash, so that a
+fingerprint does not depend on how this build numbered them. A specialization
+with no symbol, or a member with no hash, as every member is with `names.stable`
+off, is written as `#` and its number, so that no two are written alike.
+-}
+stableNames : Mono.MonoGraph -> PrintNames
+stableNames (Mono.MonoGraph record) =
+    { spec =
+        \specId ->
+            case ownerSymbol record.registry specId of
+                "" ->
+                    "#" ++ String.fromInt specId
+
+                symbol ->
+                    symbol
+    , member =
+        \m ->
+            case Dict.get m record.lssMemberHashes of
+                Just hash ->
+                    String.fromInt hash
+
+                Nothing ->
+                    "#" ++ String.fromInt m
+    }
+
+
+{-| Returns the fingerprint of a closure, from its header and body, with
+specializations and members written as their numbers.
+-}
+instanceFingerprint : Mono.ClosureInfo -> Mono.MonoExpr -> Fingerprint
+instanceFingerprint =
+    fingerprintWith numberNames
 
 
 {-| Returns the fingerprint of a closure, from its header and body.
@@ -3837,11 +3897,11 @@ types of closures inside it are), the home module of lambda ids, and the
 followed by its uid. String and character literals are written without quotes.
 
 -}
-instanceFingerprint : Mono.ClosureInfo -> Mono.MonoExpr -> Fingerprint
-instanceFingerprint info body =
+fingerprintWith : PrintNames -> Mono.ClosureInfo -> Mono.MonoExpr -> Fingerprint
+fingerprintWith names info body =
     let
         ( frags, types, _ ) =
-            fpClosureParts info body ( [], [], { lamMap = Dict.empty, nextLam = 0, nameMap = Dict.empty, nextName = 0 } )
+            fpClosureParts info body ( [], [], { names = names, lamMap = Dict.empty, nextLam = 0, nameMap = Dict.empty, nextName = 0 } )
     in
     { text = String.concat (List.reverse frags), types = types }
 
@@ -3865,7 +3925,8 @@ fpName name ( acc, types, ctx ) =
 far to lambda ids and to local names, and the next of each to give.
 -}
 type alias FpCtx =
-    { lamMap : Dict Int Int -- lambda uid to its number
+    { names : PrintNames
+    , lamMap : Dict Int Int -- lambda uid to its number
     , nextLam : Int
     , nameMap : Dict String Int -- local name to its number
     , nextName : Int
@@ -3884,6 +3945,26 @@ type alias FpState =
 fpStr : String -> FpState -> FpState
 fpStr s ( acc, types, ctx ) =
     ( s :: acc, types, ctx )
+
+
+{-| Appends a specialization, as the names in use write it.
+-}
+fpSpec : Mono.SpecId -> FpState -> FpState
+fpSpec specId (( _, _, ctx ) as st) =
+    fpStr (ctx.names.spec specId) st
+
+
+{-| Appends a member or source lambda as the names in use write it, or `-` for
+`Nothing`.
+-}
+fpMember : Maybe Int -> FpState -> FpState
+fpMember member (( _, _, ctx ) as st) =
+    case member of
+        Just m ->
+            fpStr (ctx.names.member m) st
+
+        Nothing ->
+            fpStr "-" st
 
 
 {-| Appends a type: `fpTypeMark` to the text, and the type's `Mono.specKeyType`
@@ -3934,15 +4015,10 @@ fpClosureParts info body st =
         |> fpStr "Clo("
         |> fpLam info.lambdaId
         |> fpStr ";src="
-        |> fpStr
-            (case info.srcLambda of
-                Just sl ->
-                    String.fromInt (Id.toComparable sl)
-
-                Nothing ->
-                    "-"
-            )
-        |> fpStr (";mem=" ++ fpMaybeInt info.lssMember ++ ";caps=[")
+        |> fpMember (Maybe.map Id.toComparable info.srcLambda)
+        |> fpStr ";mem="
+        |> fpMember info.lssMember
+        |> fpStr ";caps=["
         |> fpCaps info.captures
         |> fpStr "];params=["
         |> fpParams info.params
@@ -4114,13 +4190,24 @@ fpCallInfo ci st =
         |> (\a ->
                 case ci.callbackStamp of
                     Just (Mono.CallbackLambda lid spec caps) ->
-                        List.foldl fpTy (a |> fpStr ("|cb" ++ fpMaybeInt spec ++ "=") |> fpLamRef lid) caps
+                        List.foldl fpTy
+                            ((case spec of
+                                Just specId ->
+                                    a |> fpStr "|cb" |> fpSpec specId
+
+                                Nothing ->
+                                    a |> fpStr "|cb-"
+                             )
+                                |> fpStr "="
+                                |> fpLamRef lid
+                            )
+                            caps
 
                     Just (Mono.CallbackSpec specId) ->
-                        a |> fpStr ("|cbs=" ++ String.fromInt specId)
+                        a |> fpStr "|cbs=" |> fpSpec specId
 
                     Just (Mono.CallbackPap specId bound) ->
-                        List.foldl fpTy (a |> fpStr ("|cbp=" ++ String.fromInt specId ++ ":")) bound
+                        List.foldl fpTy (a |> fpStr "|cbp=" |> fpSpec specId |> fpStr ":") bound
 
                     Nothing ->
                         a
@@ -4140,7 +4227,7 @@ fpExpr expr st =
             st |> fpStr "VL(" |> fpName name |> fpStr "):" |> fpTy t
 
         Mono.MonoVarGlobal _ specId t ->
-            st |> fpStr ("VG(" ++ String.fromInt specId ++ "):") |> fpTy t
+            st |> fpStr "VG(" |> fpSpec specId |> fpStr "):" |> fpTy t
 
         Mono.MonoVarKernel _ prefix home name t ->
             st |> fpStr ("VK(" ++ prefix ++ "." ++ home ++ "." ++ name ++ "):") |> fpTy t

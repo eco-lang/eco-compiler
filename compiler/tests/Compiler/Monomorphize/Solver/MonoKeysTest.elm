@@ -347,7 +347,7 @@ pipeline returns the text and writes no file.
 -}
 keysOn : Config.NamesConfig
 keysOn =
-    { stable = True, typeDescs = False, monoKeys = True, monoKeysDump = "dump", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = Config.CacheOff, specState = Config.CacheOff }
+    { stable = True, typeDescs = False, monoKeys = True, monoKeysDump = "dump", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = Config.CacheOff, specState = Config.CacheOff, cacheLimits = Config.defaultCacheLimits }
 
 
 {-| Monomorphizes a program under `keysOn` and returns its keys dump.

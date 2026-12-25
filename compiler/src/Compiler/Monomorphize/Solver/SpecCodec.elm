@@ -1,6 +1,6 @@
 module Compiler.Monomorphize.Solver.SpecCodec exposing
     ( Row(..), Ctx, Tables, emptyTables, badRow
-    , addRow, addString, filingRow
+    , addRow, addString, filingRow, memberRows
     , Item, encodeItem
     , Val(..), importRow, importRowsFor
     , Env, Decoded, decodeItem
@@ -47,7 +47,7 @@ layout needs a new `SpecState.formatVersion`.
 # Tables
 
 @docs Row, Ctx, Tables, emptyTables, badRow
-@docs addRow, addString, filingRow
+@docs addRow, addString, filingRow, memberRows
 
 
 # Writing an item

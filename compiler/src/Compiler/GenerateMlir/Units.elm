@@ -229,13 +229,13 @@ cafOwner sym =
 {-| The division of a program's specs into units.
 
 `units` holds the units that have specs, in emission order, each with the SpecIds
-and nodes of its specs in the order of their symbols. `unitOf` gives the unit of
+of its specs in the order of their symbols. `unitOf` gives the unit of
 a spec by its symbol. `buckets` gives the number of buckets of a module by its name
 in a `UnitId`.
 
 -}
 type alias Plan =
-    { units : List ( UnitId, List ( Int, Mono.MonoNode ) )
+    { units : List ( UnitId, List Int )
     , unitOf : Dict String UnitId
     , buckets : Dict String Int
     }
@@ -254,29 +254,29 @@ unitOfSymbol p sym =
             ( 1, "synthetic", modBy syntheticPoolUnits (symbolHash sym) )
 
 
-{-| Returns the plan that gives each spec with a node in `nodes` its unit, by the
-rules in the module docstring.
+{-| Returns the plan that gives each spec that has an entry in `present` its unit, by the
+rules in the module docstring. What the entry is does not matter.
 -}
-plan : Mono.SpecializationRegistry -> Array (Maybe Mono.MonoNode) -> Plan
-plan registry nodes =
+plan : Mono.SpecializationRegistry -> Array (Maybe a) -> Plan
+plan registry present =
     let
-        specs : List ( Int, String, Mono.MonoNode )
+        specs : List ( Int, String )
         specs =
             Array.foldr
-                (\maybeNode ( i, acc ) ->
-                    case maybeNode of
-                        Just node ->
-                            ( i - 1, ( i, StableNames.symbolOf registry i, node ) :: acc )
+                (\entry ( i, acc ) ->
+                    case entry of
+                        Just _ ->
+                            ( i - 1, ( i, StableNames.symbolOf registry i ) :: acc )
 
                         Nothing ->
                             ( i - 1, acc )
                 )
-                ( Array.length nodes - 1, [] )
-                nodes
+                ( Array.length present - 1, [] )
+                present
                 |> Tuple.second
 
         symbols =
-            List.foldl (\( _, sym, _ ) acc -> Set.insert sym acc) Set.empty specs
+            List.foldl (\( _, sym ) acc -> Set.insert sym acc) Set.empty specs
 
         attachedTo sym =
             case cafOwner sym of
@@ -293,7 +293,7 @@ plan registry nodes =
         counts : Dict String Int
         counts =
             List.foldl
-                (\( i, sym, _ ) acc ->
+                (\( i, sym ) acc ->
                     case ( attachedTo sym, homeOf registry i ) of
                         ( Nothing, ModuleHome m ) ->
                             Dict.update m (\c -> Just (1 + Maybe.withDefault 0 c)) acc
@@ -321,7 +321,7 @@ plan registry nodes =
         primary : Dict String UnitId
         primary =
             List.foldl
-                (\( i, sym, _ ) acc ->
+                (\( i, sym ) acc ->
                     case attachedTo sym of
                         Nothing ->
                             Dict.insert sym (ownUnit i sym) acc
@@ -334,7 +334,7 @@ plan registry nodes =
 
         unitOf =
             List.foldl
-                (\( i, sym, _ ) acc ->
+                (\( i, sym ) acc ->
                     case attachedTo sym |> Maybe.andThen (\o -> Dict.get o primary) of
                         Just u ->
                             Dict.insert sym u acc
@@ -349,15 +349,15 @@ plan registry nodes =
                 primary
                 specs
 
-        grouped : Dict UnitId (List ( String, Int, Mono.MonoNode ))
+        grouped : Dict UnitId (List ( String, Int ))
         grouped =
             List.foldl
-                (\( i, sym, node ) acc ->
+                (\( i, sym ) acc ->
                     let
                         u =
                             Maybe.withDefault (ownUnit i sym) (Dict.get sym unitOf)
                     in
-                    Dict.update u (\l -> Just (( sym, i, node ) :: Maybe.withDefault [] l)) acc
+                    Dict.update u (\l -> Just (( sym, i ) :: Maybe.withDefault [] l)) acc
                 )
                 Dict.empty
                 specs
@@ -368,8 +368,8 @@ plan registry nodes =
                 (\( u, members ) ->
                     ( u
                     , members
-                        |> List.sortBy (\( sym, i, _ ) -> ( sym, i ))
-                        |> List.map (\( _, i, node ) -> ( i, node ))
+                        |> List.sort
+                        |> List.map Tuple.second
                     )
                 )
     , unitOf = unitOf

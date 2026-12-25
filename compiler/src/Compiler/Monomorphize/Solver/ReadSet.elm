@@ -1,7 +1,8 @@
 module Compiler.Monomorphize.Solver.ReadSet exposing
     ( guardFor
     , interfaceHash, signatureHash
-    , Reader, Table, reader, staticHash, loggedHash
+    , Reader, Table, reader, readerAt, programOf, staticHash, loggedHash
+    , addHashed, known, signatureFact
     , rows
     )
 
@@ -56,7 +57,12 @@ the compiler when the read set does not cover it.
 # Facts
 
 @docs interfaceHash, signatureHash
-@docs Reader, Table, reader, staticHash, loggedHash
+@docs Reader, Table, reader, readerAt, programOf, staticHash, loggedHash
+
+
+# Facts computed before
+
+@docs addHashed, known, signatureFact
 
 
 # Dump
@@ -468,7 +474,8 @@ type alias Reader =
     }
 
 
-{-| Returns the reader of the run `s`, and a table to start with. The signatures
+{-| Returns the reader of the run `s`, and a table to start with, which
+holds what `before` does (a table of the same program) or nothing. The signatures
 of `s` should all have been inferred, since a `sig` fact does not infer one that
 is missing.
 
@@ -476,15 +483,28 @@ The table starts with one fact, `entry`, the name of the entry module. It
 belongs to the whole program: neither `staticHash` nor `loggedHash` covers it.
 
 -}
-reader : S -> ( Reader, Table )
-reader s =
+reader : Maybe Table -> S -> ( Reader, Table )
+reader before s =
     ( { s = s, byName = globalsByName s, unions = unionHashes s.env.globalTypeEnv, arities = kernelArities s }
-    , { facts = Dict.singleton "entry" (SH.finishW (SH.stringW (typeName s.env.currentModule "") SH.initW))
-      , defs = Dict.empty
-      , aliases = BodyHash.noAliases
-      , keys = s.monoKeys
-      }
+    , case before of
+        Just t ->
+            { t | keys = s.monoKeys }
+
+        Nothing ->
+            { facts = Dict.singleton "entry" (SH.finishW (SH.stringW (typeName s.env.currentModule "") SH.initW))
+            , defs = Dict.empty
+            , aliases = BodyHash.noAliases
+            , keys = s.monoKeys
+            }
     )
+
+
+{-| The reader of the same program at a later state of its run, which has more
+signatures. Its logged facts may be asked for only of members known before.
+-}
+readerAt : S -> Reader -> Reader
+readerAt s r =
+    { r | s = s }
 
 
 {-| What has been computed so far from one `Reader`, to be passed from each call
@@ -513,16 +533,40 @@ addGlobal r h t =
         name =
             BodyHash.globalName h
     in
-    if Dict.member ("sig " ++ name) t.facts then
+    if Dict.member ("iface " ++ name) t.facts then
         t
 
     else
-        case signatureHash r.s h t.keys of
-            ( sig, keys ) ->
-                { t
-                    | keys = keys
-                    , facts = t.facts |> Dict.insert ("sig " ++ name) sig |> Dict.insert ("iface " ++ name) (interfaceHash r.s h)
-                }
+        case signatureFact r h t of
+            ( _, t1 ) ->
+                { t1 | facts = Dict.insert ("iface " ++ name) (interfaceHash r.s h) t1.facts }
+
+
+{-| Returns the value of the fact `sig h` (`signatureHash`), computed once.
+-}
+signatureFact : Reader -> TOpt.Global -> Table -> ( ( Int, Int ), Table )
+signatureFact r h t =
+    let
+        fact : String
+        fact =
+            "sig " ++ BodyHash.globalName h
+    in
+    case Dict.get fact t.facts of
+        Just sig ->
+            ( sig, t )
+
+        Nothing ->
+            case signatureHash r.s h t.keys of
+                ( sig, keys ) ->
+                    ( sig, { t | keys = keys, facts = Dict.insert fact sig t.facts } )
+
+
+{-| Adds what an earlier build found of a definition, given by its name: the hash
+of its signature and that of its static facts.
+-}
+known : String -> ( Int, Int ) -> ( Int, Int ) -> Table -> Table
+known name signature static t =
+    { t | facts = Dict.insert ("sig " ++ name) signature t.facts, defs = Dict.insert name ( [], static ) t.defs }
 
 
 {-| Adds the fact `karity k` of the kernel named `k`.
@@ -554,13 +598,24 @@ addDefinition r g t0 =
         t0
 
     else
+        case BodyHash.hashDefinition (programOf r.s) [] g t0.aliases of
+            ( def, aliases ) ->
+                addHashed r g def { t0 | aliases = aliases }
+
+
+{-| `addDefinition` for a definition whose own hash is computed (`def`) and which
+the table does not have.
+-}
+addHashed : Reader -> TOpt.Global -> BodyHash.Definition -> Table -> Table
+addHashed r g def t0 =
         let
-            ( def, aliases ) =
-                BodyHash.hashDefinition (programOf r.s) [] g t0.aliases
+            name : String
+            name =
+                BodyHash.globalName g
 
             t1 : Table
             t1 =
-                Dict.foldl (\_ h t -> addGlobal r h t) { t0 | aliases = aliases, facts = Dict.insert ("body " ++ name) def.hash t0.facts } def.refs
+                Dict.foldl (\_ h t -> addGlobal r h t) { t0 | facts = Dict.insert ("body " ++ name) def.hash t0.facts } def.refs
 
             kernels : List String
             kernels =
@@ -702,7 +757,7 @@ rows : S -> List String
 rows s =
     let
         ( r, table0 ) =
-            reader s
+            reader Nothing s
 
         specRow : Int -> Engine.MonoKeysRecord -> ( List String, Table ) -> ( List String, Table )
         specRow specId record ( acc, t0 ) =

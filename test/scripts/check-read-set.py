@@ -64,9 +64,10 @@ def compile_program(eco, out, mode, home, entry, inject=0):
 # computed (ReadSet), at a read-back, whose variables were checked when their types were loaded (Store), and after
 # the work loop (Monomorphize.pruneGraph). The state file reads no fact for a translation: SpecState names the file by
 # the class of the first type variable and writes the classes of the variables of a finished node, and SpecCodec gives
-# the fresh variables of a stored item their classes.
+# the fresh variables of a stored item their classes. The definitions file (DefFacts) hashes the kernels' aliases whole
+# into its header, writes the classes of the variables of a signature, and lists the kernels for its own guard.
 TABLES = r'\benv\.(nodesById|annotationsById|superStatic|kernelAliasArities|lambdaFreeLocals|globalTypeEnv)\b'
-UNCHECKED = {'ReadSet.elm': 2, 'Store.elm': 2, 'Monomorphize.elm': 2, 'SpecState.elm': 2, 'SpecCodec.elm': 1}
+UNCHECKED = {'ReadSet.elm': 2, 'Store.elm': 2, 'Monomorphize.elm': 2, 'SpecState.elm': 2, 'SpecCodec.elm': 1, 'DefFacts.elm': 3}
 
 
 def raw_reads():

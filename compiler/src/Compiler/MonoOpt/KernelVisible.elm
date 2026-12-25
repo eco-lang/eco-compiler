@@ -2,7 +2,9 @@ module Compiler.MonoOpt.KernelVisible exposing
     ( KvSet, compute, empty
     , isVisible, isVisibleCtor, isVisibleInstance
     , size, ctorList, rootCount
-    , mapInstances
+    , mapInstances, sameAs
+    , NodeFacts, factsOfNode, withRoots
+    , Root, rootKey, rootsOf, ofRoots, ofFacts
     )
 
 {-| Some kernels build custom values, or read the ones they are given, and rely on
@@ -46,7 +48,9 @@ The roots are these.
 @docs KvSet, compute, empty
 @docs isVisible, isVisibleCtor, isVisibleInstance
 @docs size, ctorList, rootCount
-@docs mapInstances
+@docs mapInstances, sameAs
+@docs NodeFacts, factsOfNode, withRoots
+@docs Root, rootKey, rootsOf, ofRoots, ofFacts
 
 -}
 
@@ -58,6 +62,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.Monomorphize.Analysis as Analysis
+import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Dict
 import Hash
 import Set exposing (Set)
@@ -102,6 +107,19 @@ A set computed again on the rewritten program can be larger.
 mapInstances : (Mono.MonoType -> Mono.MonoType) -> KvSet -> KvSet
 mapInstances f (KvSet kv) =
     KvSet { kv | instances = Mono.layoutMapFoldl (\t () acc -> Mono.layoutSetInsert (f t) acc) Mono.layoutSetEmpty kv.instances }
+
+
+{-| Returns whether two sets hold the same type constructors and the same custom
+types.
+-}
+sameAs : KvSet -> KvSet -> Bool
+sameAs (KvSet a) (KvSet b) =
+    let
+        within : Mono.LayoutSet -> Mono.LayoutSet -> Bool
+        within big small =
+            Mono.layoutMapFoldl (\t () ok -> ok && Mono.layoutSetMember t big) True small
+    in
+    a.ctors == b.ctors && within a.instances b.instances && within b.instances a.instances
 
 
 {-| Returns the number of roots the set was computed from. A type that several
@@ -177,43 +195,119 @@ type alias Acc =
 of the custom types.
 -}
 compute : TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> KvSet
-compute typeEnv ((Mono.MonoGraph g) as graph) =
+compute typeEnv (Mono.MonoGraph g) =
+    ofFacts typeEnv
+        { ctorShapes = g.ctorShapes, flagsType = g.flagsType, flagsDecoder = g.flagsDecoder }
+        (Array.map (Maybe.map factsOfNode) g.nodes)
+
+
+{-| What the set takes from one node: the roots that its own body and type give
+(`roots`), the uses of globals in its body, each with its type there (`uses`), and the
+type of the node, with the kernel it is an alias of if it is one (`nodeType`).
+-}
+type alias NodeFacts =
+    { roots : List Root
+    , uses : List ( Mono.SpecId, Mono.MonoType )
+    , nodeType : ( Mono.MonoType, RepresentationMeets.Via )
+    }
+
+
+{-| A type a kernel can see, and how it is closed.
+-}
+type alias Root =
+    ( Mode, Mono.MonoType )
+
+
+{-| Returns the facts of a node, which are a function of the node alone.
+-}
+factsOfNode : Mono.MonoNode -> NodeFacts
+factsOfNode node =
+    withRoots node (RepresentationMeets.factsOfNode node)
+
+
+{-| Returns the facts of a node whose facts for the meets are at hand.
+-}
+withRoots : Mono.MonoNode -> RepresentationMeets.NodeFacts -> NodeFacts
+withRoots node facts =
+    { roots = nodeRoots node, uses = facts.uses, nodeType = facts.nodeType }
+
+
+{-| Returns a text that is the same for two roots that mark the same types.
+-}
+rootKey : Root -> String
+rootKey ( mode, t ) =
+    (case mode of
+        DenyAll ->
+            "all"
+
+        Declared refs ->
+            Set.toList refs |> List.map (\( home, name ) -> home ++ "." ++ name) |> String.join ","
+    )
+        ++ " "
+        ++ Mono.toComparableLayoutType t
+
+
+{-| Returns the kernel-visible types of the program whose nodes have the facts
+`facts`, by `SpecId`. `program` is the rest of its graph that they depend on.
+-}
+ofFacts :
+    TypeEnv.GlobalTypeEnv
+    -> { ctorShapes : Mono.LayoutMap (List Mono.CtorShape), flagsType : Maybe Mono.MonoType, flagsDecoder : Maybe Mono.SpecId }
+    -> Array.Array (Maybe NodeFacts)
+    -> KvSet
+ofFacts typeEnv program facts =
+    ofRoots typeEnv program.ctorShapes (rootsOf program facts)
+
+
+{-| Returns the types that kernels see in the program whose nodes have the facts `facts`, by
+`SpecId`: those of the nodes, and those of the flags the program gets.
+-}
+rootsOf : { a | flagsType : Maybe Mono.MonoType, flagsDecoder : Maybe Mono.SpecId } -> Array.Array (Maybe NodeFacts) -> List Root
+rootsOf program facts =
     let
-        -- The kernel each kernel-alias node forwards to, by SpecId.
-        aliases : Dict.Dict Int ( String, String )
-        aliases =
-            Tuple.second
-                (Array.foldl
-                    (\maybeNode ( i, acc ) ->
-                        ( i + 1
-                        , case maybeNode of
-                            Just (Mono.MonoDefine (Mono.MonoVarKernel _ _ home name _) _) ->
-                                Dict.insert i ( home, name ) acc
+        nodeTypeAt : Mono.SpecId -> Maybe ( Mono.MonoType, RepresentationMeets.Via )
+        nodeTypeAt specId =
+            Array.get specId facts |> Maybe.andThen identity |> Maybe.map .nodeType
 
-                            _ ->
-                                acc
-                        )
-                    )
-                    ( 0, Dict.empty )
-                    g.nodes
-                )
+        -- The alias's own node may have type variables where a use of it has types.
+        useRoots : ( Mono.SpecId, Mono.MonoType ) -> List Root -> List Root
+        useRoots ( specId, t ) acc =
+            case nodeTypeAt specId of
+                Just ( _, RepresentationMeets.ViaKernelAlias home name ) ->
+                    kernelValueRoots home name t acc
 
-        roots : List ( Mode, Mono.MonoType )
-        roots =
-            Array.foldl
-                (\maybeNode acc ->
-                    case maybeNode of
-                        Just node ->
-                            nodeRoots aliases node ++ acc
+                _ ->
+                    acc
 
-                        Nothing ->
-                            acc
-                )
-                []
-                g.nodes
-                ++ flagsRoots graph
+        -- The type of the flags a host gives the program and that of the flags init, closed deny-all.
+        flagsRoots : List Root
+        flagsRoots =
+            List.filterMap (Maybe.map (Tuple.pair DenyAll))
+                [ program.flagsType
+                , program.flagsDecoder |> Maybe.andThen nodeTypeAt |> Maybe.map Tuple.first
+                ]
 
-        ownedRoots : List ( Mode, Mono.MonoType )
+    in
+    Array.foldl
+        (\maybeFacts acc ->
+            case maybeFacts of
+                Just f ->
+                    List.foldl useRoots (f.roots ++ acc) f.uses
+
+                Nothing ->
+                    acc
+        )
+        flagsRoots
+        facts
+
+
+{-| Returns the kernel-visible types of a program from the types that its kernels see, in any
+order and however often each is given, and from the constructors of its types.
+-}
+ofRoots : TypeEnv.GlobalTypeEnv -> Mono.LayoutMap (List Mono.CtorShape) -> List Root -> KvSet
+ofRoots typeEnv ctorShapes roots =
+    let
+        ownedRoots : List Root
         ownedRoots =
             Mono.layoutMapFoldl
                 (\key _ acc ->
@@ -229,11 +323,13 @@ compute typeEnv ((Mono.MonoGraph g) as graph) =
                             acc
                 )
                 []
-                g.ctorShapes
+                ctorShapes
 
+        env : Env
         env =
-            { typeEnv = typeEnv, ctorShapes = g.ctorShapes }
+            { typeEnv = typeEnv, ctorShapes = ctorShapes }
 
+        final : Acc
         final =
             List.foldl
                 (\( mode, t ) acc ->
@@ -273,50 +369,24 @@ shapesOf env t =
             Analysis.ctorShapesOf env.typeEnv t
 
 
-{-| Returns the roots of a program's flags, closed deny-all: the type of the flags a
-host gives the program (`flagsType`) and the type of the flags init
-(`flagsDecoder`), each if the graph has one.
--}
-flagsRoots : Mono.MonoGraph -> List ( Mode, Mono.MonoType )
-flagsRoots (Mono.MonoGraph g) =
-    let
-        hostRoots =
-            case g.flagsType of
-                Just t ->
-                    [ ( DenyAll, t ) ]
-
-                Nothing ->
-                    []
-
-        initRoots =
-            case g.flagsDecoder |> Maybe.andThen (\specId -> Array.get specId g.nodes |> Maybe.andThen identity) of
-                Just node ->
-                    [ ( DenyAll, Mono.nodeType node ) ]
-
-                Nothing ->
-                    []
-    in
-    hostRoots ++ initRoots
-
-
 {-| Returns the roots of one node: those of its body, if it has one, the type of a
-port, and the type of an effect manager's leaf. `aliases` gives the kernel that each
-kernel alias stands for, by SpecId.
+port, and the type of an effect manager's leaf. Those of its uses of kernel aliases
+are left out, since they need the alias's node too (`ofFacts`).
 -}
-nodeRoots : Dict.Dict Int ( String, String ) -> Mono.MonoNode -> List ( Mode, Mono.MonoType )
-nodeRoots aliases node =
+nodeRoots : Mono.MonoNode -> List ( Mode, Mono.MonoType )
+nodeRoots node =
     case node of
         Mono.MonoDefine expr _ ->
-            exprRoots aliases expr []
+            exprRoots expr []
 
         Mono.MonoTailFunc _ expr _ ->
-            exprRoots aliases expr []
+            exprRoots expr []
 
         Mono.MonoPortIncoming expr t ->
-            ( DenyAll, t ) :: exprRoots aliases expr []
+            ( DenyAll, t ) :: exprRoots expr []
 
         Mono.MonoPortOutgoing expr t ->
-            ( DenyAll, t ) :: exprRoots aliases expr []
+            ( DenyAll, t ) :: exprRoots expr []
 
         Mono.MonoManagerLeaf home t ->
             case Dict.get (ModuleName.toComparableCanonical home) Visibility.managerUses of
@@ -337,10 +407,10 @@ nodeRoots aliases node =
 
 
 {-| Returns `acc` with the roots added that the kernel uses in `expr` give: calls of a
-kernel, kernels used as values, and uses of the kernel aliases in `aliases`.
+kernel, and kernels used as values.
 -}
-exprRoots : Dict.Dict Int ( String, String ) -> Mono.MonoExpr -> List ( Mode, Mono.MonoType ) -> List ( Mode, Mono.MonoType )
-exprRoots aliases expr acc =
+exprRoots : Mono.MonoExpr -> List ( Mode, Mono.MonoType ) -> List ( Mode, Mono.MonoType )
+exprRoots expr acc =
     case expr of
         Mono.MonoCall _ (Mono.MonoVarKernel _ _ home name _) args resultType _ ->
             let
@@ -358,22 +428,13 @@ exprRoots aliases expr acc =
                         Nothing ->
                             List.map (\t -> ( DenyAll, t )) types ++ acc
             in
-            List.foldl (exprRoots aliases) acc1 args
+            List.foldl exprRoots acc1 args
 
         Mono.MonoVarKernel _ _ home name t ->
             kernelValueRoots home name t acc
 
-        Mono.MonoVarGlobal _ specId t ->
-            -- The alias's own node may have type variables where this use has types.
-            case Dict.get specId aliases of
-                Just ( home, name ) ->
-                    kernelValueRoots home name t acc
-
-                Nothing ->
-                    acc
-
         _ ->
-            List.foldl (exprRoots aliases) acc (Traverse.childrenOf expr)
+            List.foldl exprRoots acc (Traverse.childrenOf expr)
 
 
 {-| Returns `acc` with the root added for the kernel `home.name` used as a value of

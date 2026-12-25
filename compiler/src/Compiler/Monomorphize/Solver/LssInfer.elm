@@ -1,5 +1,6 @@
 module Compiler.Monomorphize.Solver.LssInfer exposing
     ( signatureFor, signatureForRef, instantiateWithSignature
+    , signatureOf, globalsOfNode, unitOf, inferAgain
     , sealProduced, topProduced, publishValue, connectRefSignature, joinArrowSets
     , injectLambdaMemberQualified, injectLambdaMemberQualifiedId, injectSpineMemberId
     , injectPapSuccessors, injectPapSuccessorsFrom, papMemberKey
@@ -77,6 +78,7 @@ arrows and the arity queries.
 # Signatures
 
 @docs signatureFor, signatureForRef, instantiateWithSignature
+@docs signatureOf, globalsOfNode, unitOf, inferAgain
 
 
 # Member injection
@@ -979,6 +981,69 @@ preResolveCallees unitIds members s0 =
     preResolveGo unitIds (CoreDict.values referenced) s0
 
 
+{-| Every global that the bodies of a node name.
+-}
+globalsOfNode : TOpt.Node TypeIds.MVarId -> Dict String TOpt.Global
+globalsOfNode node =
+    case node of
+        TOpt.Define e _ _ ->
+            collectReferencedGlobals e CoreDict.empty
+
+        TOpt.TrackedDefine _ e _ _ ->
+            collectReferencedGlobals e CoreDict.empty
+
+        TOpt.Cycle _ values funcs _ ->
+            List.foldl
+                (\def acc ->
+                    case def of
+                        TOpt.Def _ _ e _ ->
+                            collectReferencedGlobals e acc
+
+                        TOpt.TailDef _ _ _ e _ _ ->
+                            collectReferencedGlobals e acc
+                )
+                (List.foldl (\( _, e ) acc -> collectReferencedGlobals e acc) CoreDict.empty values)
+                funcs
+
+        TOpt.Link target ->
+            CoreDict.singleton (TOpt.toComparableGlobal target) target
+
+        _ ->
+            CoreDict.empty
+
+
+{-| The globals whose signatures are inferred with that of `g`: the members of the
+unit whose node it has, and none for a link.
+-}
+unitOf : TOpt.Global -> Engine.S -> List TOpt.Global
+unitOf g s0 =
+    case Engine.nodeOf g s0.env of
+        Nothing ->
+            []
+
+        Just (TOpt.Link _) ->
+            []
+
+        Just _ ->
+            case Engine.globalRef g s0 of
+                ( ref, s1 ) ->
+                    List.map .g (Tuple.first (resolveUnit ref s1))
+
+
+{-| The state after inferring the unit of `g` once more, with its reads checked
+by `guard`, in a state that has the signatures it reads. A link has no unit.
+-}
+inferAgain : Engine.ReadGuard -> TOpt.Global -> Engine.S -> Engine.S
+inferAgain guard g s0 =
+    if List.isEmpty (unitOf g s0) then
+        s0
+
+    else
+        case Engine.globalRef g s0 of
+            ( ref, s1 ) ->
+                Engine.withGuard Nothing (Tuple.second (inferUnit ref (Engine.withGuard (Just guard) s1)))
+
+
 {-| Computes the signature of each of `globals` whose id is neither in `unitIds`
 nor already memoized.
 -}
@@ -1308,39 +1373,11 @@ zonkSigGo selfId slots n pending factsRev s0 =
                 facts =
                     List.reverse factsRev
 
-                trivial =
-                    List.all identity
-                        (List.indexedMap
-                            (\j f -> f.rep == j && not f.top && List.isEmpty f.members && List.isEmpty f.sources)
-                            facts
-                        )
+                signature : Engine.LssSignature
+                signature =
+                    signatureOf facts
             in
-            let
-                -- Keyed by `rep`: unified slots are one set, so their members
-                -- belong to one key.
-                residual =
-                    List.foldr
-                        (\( j, f ) acc ->
-                            if List.isEmpty f.members then
-                                acc
-
-                            else
-                                let
-                                    key =
-                                        if f.rep == j then
-                                            j
-
-                                        else
-                                            f.rep
-                                in
-                                ( key, f.members ) :: acc
-                        )
-                        []
-                        (List.indexedMap Tuple.pair facts)
-            in
-            ( { arrows = Array.fromList facts, trivial = trivial, residual = residual }
-            , censusSignature n facts trivial s0
-            )
+            ( signature, censusSignature n facts signature.trivial s0 )
 
         ( i, slot ) :: rest ->
             case repOrdinal slots slot i s0 of
@@ -1397,6 +1434,36 @@ zonkSigGo selfId slots n pending factsRev s0 =
                                             finishSigFact rep resolved s4
                                     in
                                     zonkSigGo selfId slots n rest (done :: factsRev) s5
+
+
+{-| The signature with the given facts, one per arrow in ordinal order.
+-}
+signatureOf : List Engine.ArrowFact -> Engine.LssSignature
+signatureOf facts =
+    let
+        indexed : List ( Int, Engine.ArrowFact )
+        indexed =
+            List.indexedMap Tuple.pair facts
+
+        trivial : Bool
+        trivial =
+            List.all (\( j, f ) -> f.rep == j && not f.top && List.isEmpty f.members && List.isEmpty f.sources) indexed
+
+        -- Keyed by `rep`: unified slots are one set, so their members
+        -- belong to one key.
+        residual : List ( Int, List Int )
+        residual =
+            List.filterMap
+                (\( _, f ) ->
+                    if List.isEmpty f.members then
+                        Nothing
+
+                    else
+                        Just ( f.rep, f.members )
+                )
+                indexed
+    in
+    { arrows = Array.fromList facts, trivial = trivial, residual = residual }
 
 
 {-| Counts, under `lss.report`, a signature of `n` arrows as it was read back,

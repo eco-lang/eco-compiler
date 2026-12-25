@@ -108,14 +108,11 @@ run opts (Mono.MonoGraph g) =
         ctors =
             Array.foldl
                 (\maybeNode ( acc, i ) ->
-                    case maybeNode of
-                        Just (Mono.MonoCtor _ shape _) ->
-                            ( Dict.insert i { name = shape.name, arity = List.length shape.fieldTypes } acc, i + 1 )
+                    case Maybe.andThen knownCtorOf maybeNode of
+                        Just ctor ->
+                            ( Dict.insert i ctor acc, i + 1 )
 
-                        Just (Mono.MonoEnum _ name _ _) ->
-                            ( Dict.insert i { name = name, arity = 0 } acc, i + 1 )
-
-                        _ ->
+                        Nothing ->
                             ( acc, i + 1 )
                 )
                 ( Dict.empty, 0 )
@@ -147,6 +144,22 @@ run opts (Mono.MonoGraph g) =
 
     else
         ( Mono.MonoGraph g, stats )
+
+
+{-| Returns the constructor a node is, if it is one. This is all that the folding in
+another node reads of it.
+-}
+knownCtorOf : Mono.MonoNode -> Maybe KnownCtor
+knownCtorOf node =
+    case node of
+        Mono.MonoCtor _ shape _ ->
+            Just { name = shape.name, arity = List.length shape.fieldTypes }
+
+        Mono.MonoEnum _ name _ _ ->
+            Just { name = name, arity = 0 }
+
+        _ ->
+            Nothing
 
 
 {-| What stays the same during the pass: the constructors by the SpecId of their node, and whether

@@ -437,12 +437,13 @@ loadPackageTypedArtifacts deps cache =
                                         Ok arts ->
                                             { typedGraph = GA.addTypedGlobalGraph arts.typedGraph acc.typedGraph
                                             , typeEnv = TypeEnv.mergeGlobalTypeEnv arts.typeEnv acc.typeEnv
+                                            , hash = acc.hash ++ arts.hash
                                             }
 
                                         Err _ ->
                                             acc
                                 )
-                                { typedGraph = TOpt.emptyGlobalGraph, typeEnv = TypeEnv.emptyGlobalTypeEnv }
+                                { typedGraph = TOpt.emptyGlobalGraph, typeEnv = TypeEnv.emptyGlobalTypeEnv, hash = "" }
                                 loadedArtifacts
                             )
 
@@ -464,31 +465,41 @@ loadSinglePackageTypedArtifacts cache pkg vsn =
 
         project : TypedArtifactCache -> PackageTypedArtifacts
         project (TypedArtifactCache _ _ typedGraph typeEnv) =
-            { typedGraph = typedGraph, typeEnv = typeEnv }
+            { typedGraph = typedGraph, typeEnv = typeEnv, hash = "" }
     in
-    File.readBinary typedArtifactCacheDecoder path
-        |> Task.map (Maybe.map project >> Result.fromMaybe path)
+    File.readBinaryHashed typedArtifactCacheDecoder path
+        |> Task.map (Maybe.map (\( hash, cached ) -> withHash hash (project cached)) >> Result.fromMaybe path)
 
 
 
 -- ====== PACKAGE TYPED ARTIFACTS ======
 
 
-{-| The typed object graph and global type environment of a set of packages.
+{-| The typed object graph and global type environment of a set of packages. `hash` is the
+hashes of the files they were read from, one after the other in the order of the
+packages' names.
 -}
 type alias PackageTypedArtifacts =
     { typedGraph : TOpt.GlobalGraph Name
     , typeEnv : TypeEnv.GlobalTypeEnv
+    , hash : String
     }
 
 
-{-| Encodes typed artifacts as their graph followed by their type environment.
+withHash : String -> PackageTypedArtifacts -> PackageTypedArtifacts
+withHash hash arts =
+    { arts | hash = hash }
+
+
+{-| Encodes typed artifacts as their graph followed by their type environment and
+their hash.
 -}
 packageTypedArtifactsEncoder : PackageTypedArtifacts -> Bytes.Encode.Encoder
 packageTypedArtifactsEncoder arts =
     Bytes.Encode.sequence
         [ TOpt.globalGraphEncoder arts.typedGraph
         , TypeEnv.globalTypeEnvEncoder arts.typeEnv
+        , BE.string arts.hash
         ]
 
 
@@ -497,9 +508,10 @@ environment.
 -}
 packageTypedArtifactsDecoder : Bytes.Decode.Decoder PackageTypedArtifacts
 packageTypedArtifactsDecoder =
-    Bytes.Decode.map2 PackageTypedArtifacts
+    Bytes.Decode.map3 PackageTypedArtifacts
         TOpt.globalGraphDecoder
         TypeEnv.globalTypeEnvDecoder
+        BD.string
 
 
 

@@ -4,7 +4,7 @@ module Compiler.GenerateMlir.Expr exposing
     , coerceResultToType
     , createDummyValue
     , collectLetBoundNames, addPlaceholderMappings
-    , lambdaSymbolOf, paramSplitAdmissible, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
+    , lambdaSymbolOf, SplitNeeds, paramSplitAdmissible, paramSplitNeeds, splitNeedsMet, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
     , fastRefBaseName
     )
 
@@ -93,7 +93,7 @@ after the case.
 # Let-binding Helpers
 
 @docs collectLetBoundNames, addPlaceholderMappings
-@docs lambdaSymbolOf, paramSplitAdmissible, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
+@docs lambdaSymbolOf, SplitNeeds, paramSplitAdmissible, paramSplitNeeds, splitNeedsMet, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
 @docs fastRefBaseName
 
 -}
@@ -7048,7 +7048,11 @@ closure expression, returning it or binding the name again, makes the answer `Fa
 -}
 tupleBinderPromotable : Dict.Dict Name.Name Ctx.SplitParamInfo -> Dict.Dict Int Ctx.PsplitInfo -> Set.Set Name.Name -> Name.Name -> Mono.ContainerKind -> Mono.MonoExpr -> Bool
 tupleBinderPromotable splitParams psplitTable fwdRefd name kind body =
-    walkPromo kind fwdRefd (tailSplitAllowSet kind splitParams) (psplitAllowPositions kind psplitTable) (Set.singleton name) body /= Nothing
+    walkPromo { kind = kind, fwdRefd = fwdRefd, tailSplitOk = tailSplitAllowSet kind splitParams, callSplits = True }
+        (Set.singleton name)
+        body
+        Set.empty
+        |> splitNeedsMet kind psplitTable
 
 
 {-| Returns the constructor's shape when the call bound to `name` is to be built
@@ -7098,7 +7102,7 @@ promotableCtorCall ctx name specId cargs resultType callInfo body =
                 if
                     (List.length cargs == List.length shape.fieldTypes)
                         && not (List.isEmpty cargs)
-                        && (walkPromo (Mono.CustomContainer shape.name) ctx.fwdRefdLetNames (tailSplitAllowSet (Mono.CustomContainer shape.name) ctx.splitAggParams) (psplitAllowPositions (Mono.CustomContainer shape.name) ctx.psplitPromoted) (Set.singleton name) body /= Nothing)
+                        && tupleBinderPromotable ctx.splitAggParams ctx.psplitPromoted ctx.fwdRefdLetNames name (Mono.CustomContainer shape.name) body
                 then
                     Just shape
 
@@ -7523,7 +7527,51 @@ loop.
 -}
 paramSplitAdmissible : Dict.Dict Int Ctx.PsplitInfo -> Mono.ContainerKind -> Name.Name -> Mono.MonoExpr -> Bool
 paramSplitAdmissible psplitTable kind name body =
-    walkPromo kind Set.empty (Set.singleton name) (psplitAllowPositions kind psplitTable) (Set.singleton name) body /= Nothing
+    splitNeedsMet kind psplitTable (paramSplitNeeds kind name body)
+
+
+{-| What the uses of a value ask of other functions if the value is to be held as
+slots: each callee it is passed to whole, with the position. The callee must have a
+`$psplit` worker that splits that position the same way.
+-}
+type alias SplitNeeds =
+    Set.Set ( Int, Int )
+
+
+{-| Returns what must hold of other functions for the parameter `name`, a container of
+`kind`, to be held as scalar slots in `body`, or `Nothing` when a use rules it out
+whatever they do. It is `paramSplitAdmissible` without the table, and depends on
+`body` alone.
+-}
+paramSplitNeeds : Mono.ContainerKind -> Name.Name -> Mono.MonoExpr -> Maybe SplitNeeds
+paramSplitNeeds kind name body =
+    walkPromo { kind = kind, fwdRefd = Set.empty, tailSplitOk = Set.singleton name, callSplits = True }
+        (Set.singleton name)
+        body
+        Set.empty
+
+
+{-| Tells whether there are needs, and `psplitTable` meets them all: every position is
+one that a worker splits as a container of `kind`.
+-}
+splitNeedsMet : Mono.ContainerKind -> Dict.Dict Int Ctx.PsplitInfo -> Maybe SplitNeeds -> Bool
+splitNeedsMet kind psplitTable maybeNeeds =
+    let
+        met : ( Int, Int ) -> Bool
+        met ( specId, position ) =
+            case Dict.get specId psplitTable |> Maybe.andThen (\info -> List.head (List.drop position info.paramPlans)) of
+                Just (Just plan) ->
+                    specMatchesKind kind plan.spec
+
+                _ ->
+                    False
+    in
+    case maybeNeeds of
+        Just needs ->
+            Set.foldl (\need ok -> ok && met need) True needs
+
+        Nothing ->
+            False
 
 
 {-| Returns the names, among the values held as scalar slots, whose split is of
@@ -7570,42 +7618,6 @@ specMatchesKind kind spec =
             False
 
 
-{-| Returns, for each global with a `$psplit` worker, the argument positions
-split as a container of `kind`: the positions a tracked value may be passed to
-whole without escaping. Globals with no such position are left out.
--}
-psplitAllowPositions : Mono.ContainerKind -> Dict.Dict Int Ctx.PsplitInfo -> Dict.Dict Int (Set.Set Int)
-psplitAllowPositions kind table =
-    Dict.foldl
-        (\sid info acc ->
-            let
-                positions =
-                    List.indexedMap Tuple.pair info.paramPlans
-                        |> List.filterMap
-                            (\( i, mPlan ) ->
-                                case mPlan of
-                                    Just plan ->
-                                        if specMatchesKind kind plan.spec then
-                                            Just i
-
-                                        else
-                                            Nothing
-
-                                    Nothing ->
-                                        Nothing
-                            )
-                        |> Set.fromList
-            in
-            if Set.isEmpty positions then
-                acc
-
-            else
-                Dict.insert sid positions acc
-        )
-        Dict.empty
-        table
-
-
 {-| Tells whether the type is a function type.
 -}
 isFunctionMonoType : Mono.MonoType -> Bool
@@ -7618,87 +7630,90 @@ isFunctionMonoType ty =
             False
 
 
-{-| Walks `expr` for the uses of the tracked names `s`, for the
-escape walk of `tupleBinderPromotable`: `Nothing` when it meets a use that is not
-admitted, and otherwise `Just` a set of names, which only shows that it met none.
+{-| Which whole uses of a value the escape walk (`walkPromo`) lets pass, besides an alias.
 
-The set grows only by an alias `let a = x` of a tracked `x`, and only the let's
-body sees the grown set. `tailSplitOk` and `callSplitOk` are the loop
-parameters and `$psplit` positions at which a tracked name may be passed
-whole. Inside a closure or a nested tail-recursive definition neither applies,
-because tail calls there belong to another loop; and a tracked name among a
-closure's parameters or capture names refuses the value.
+`kind` is the container the value is. An alias in `fwdRefd` is refused. `tailSplitOk`
+are the loop parameters, and with `callSplits` any argument position of a global may be,
+where the value is passed on whole. A position is not judged by the walk but returned,
+as one of the `SplitNeeds`.
 
 -}
-walkPromo : Mono.ContainerKind -> Set.Set Name.Name -> Set.Set Name.Name -> Dict.Dict Int (Set.Set Int) -> Set.Set Name.Name -> Mono.MonoExpr -> Maybe (Set.Set Name.Name)
-walkPromo kind fwdRefd tailSplitOk callSplitOk s expr =
+type alias EscapeRules =
+    { kind : Mono.ContainerKind
+    , fwdRefd : Set.Set Name.Name
+    , tailSplitOk : Set.Set Name.Name
+    , callSplits : Bool
+    }
+
+
+{-| Walks `expr` for the uses of the tracked names `s`, for the
+escape walk of `tupleBinderPromotable`: `Nothing` when it meets a use that is not
+admitted, and otherwise `needs` with what the uses ask of other functions added.
+
+An alias `let a = x` of a tracked `x` is tracked too, in the body of its let.
+Inside a closure or a nested tail-recursive definition a tracked name may not be
+passed whole at all, because tail calls there belong to another loop; and a tracked
+name among a closure's parameters or capture names refuses the value.
+
+-}
+walkPromo : EscapeRules -> Set.Set Name.Name -> Mono.MonoExpr -> SplitNeeds -> Maybe SplitNeeds
+walkPromo rules s expr needs =
     case expr of
         Mono.MonoLiteral _ _ ->
-            Just s
+            Just needs
 
         Mono.MonoUnit ->
-            Just s
+            Just needs
 
         Mono.MonoVarLocal x _ ->
             if Set.member x s then
                 Nothing
 
             else
-                Just s
+                Just needs
 
         Mono.MonoVarGlobal _ _ _ ->
-            Just s
+            Just needs
 
         Mono.MonoVarKernel _ _ _ _ _ ->
-            Just s
+            Just needs
 
         Mono.MonoAccessorValue _ _ _ ->
-            Just s
+            Just needs
 
         Mono.MonoList _ es _ ->
-            walkPromoAll kind fwdRefd tailSplitOk callSplitOk s es
+            walkPromoAll rules s es needs
 
         Mono.MonoTupleCreate _ es _ ->
-            walkPromoAll kind fwdRefd tailSplitOk callSplitOk s (Mono.tupleToList es)
+            walkPromoAll rules s (Mono.tupleToList es) needs
 
         Mono.MonoRecordCreate fes _ ->
-            walkPromoAll kind fwdRefd tailSplitOk callSplitOk s (List.map Tuple.second fes)
+            walkPromoAll rules s (List.map Tuple.second fes) needs
 
         Mono.MonoRecordAccess e _ _ ->
-            walkPromo kind fwdRefd tailSplitOk callSplitOk s e
+            walkPromo rules s e needs
 
         Mono.MonoRecordUpdate base fes _ ->
-            walkPromo kind fwdRefd tailSplitOk callSplitOk s base
-                |> Maybe.andThen (\_ -> walkPromoAll kind fwdRefd tailSplitOk callSplitOk s (List.map Tuple.second fes))
+            walkPromo rules s base needs
+                |> Maybe.andThen (walkPromoAll rules s (List.map Tuple.second fes))
 
         Mono.MonoDestruct (Mono.MonoDestructor bound path _) inner _ ->
-            if Set.member bound s then
-                Nothing
-
-            else if promoPathOk kind s path then
-                walkPromo kind fwdRefd tailSplitOk callSplitOk s inner
+            if not (Set.member bound s) && promoPathOk rules.kind s path then
+                walkPromo rules s inner needs
 
             else
                 Nothing
 
         Mono.MonoCase s1 s2 decider jumps _ ->
-            if Set.member s1 s then
+            if Set.member s1 s || (Set.member s2 s && not (deciderScrutineeOk rules.kind s decider)) then
                 Nothing
 
-            else if Set.member s2 s then
-                if deciderScrutineeOk kind s decider then
-                    walkPromoDecider kind fwdRefd tailSplitOk callSplitOk s decider
-                        |> Maybe.andThen (\_ -> walkPromoAll kind fwdRefd tailSplitOk callSplitOk s (List.map Tuple.second jumps))
-
-                else
-                    Nothing
-
             else
-                walkPromoDecider kind fwdRefd tailSplitOk callSplitOk s decider
-                    |> Maybe.andThen (\_ -> walkPromoAll kind fwdRefd tailSplitOk callSplitOk s (List.map Tuple.second jumps))
+                walkPromoDecider rules s decider needs
+                    |> Maybe.andThen (walkPromoAll rules s (List.map Tuple.second jumps))
 
         Mono.MonoIf branches final _ ->
-            walkPromoAll kind fwdRefd tailSplitOk callSplitOk s (final :: List.concatMap (\( c, b ) -> [ c, b ]) branches)
+            walkPromoAll rules s (final :: List.concatMap (\( c, b ) -> [ c, b ]) branches) needs
 
         Mono.MonoLet (Mono.MonoDef x rhs) inner _ ->
             if Set.member x s then
@@ -7708,71 +7723,49 @@ walkPromo kind fwdRefd tailSplitOk callSplitOk s expr =
                 case rhs of
                     Mono.MonoVarLocal y _ ->
                         if Set.member y s then
-                            if Set.member x fwdRefd then
+                            if Set.member x rules.fwdRefd then
                                 Nothing
 
                             else
-                                walkPromo kind fwdRefd tailSplitOk callSplitOk (Set.insert x s) inner
+                                walkPromo rules (Set.insert x s) inner needs
 
                         else
-                            walkPromo kind fwdRefd tailSplitOk callSplitOk s inner
+                            walkPromo rules s inner needs
 
                     _ ->
-                        walkPromo kind fwdRefd tailSplitOk callSplitOk s rhs
-                            |> Maybe.andThen (\_ -> walkPromo kind fwdRefd tailSplitOk callSplitOk s inner)
+                        walkPromo rules s rhs needs
+                            |> Maybe.andThen (walkPromo rules s inner)
 
         Mono.MonoLet (Mono.MonoTailDef x params rhs) inner _ ->
             if Set.member x s || List.any (\( p, _ ) -> Set.member p s) params then
                 Nothing
 
             else
-                walkPromo kind fwdRefd Set.empty Dict.empty s rhs
-                    |> Maybe.andThen (\_ -> walkPromo kind fwdRefd tailSplitOk callSplitOk s inner)
+                walkPromo { rules | tailSplitOk = Set.empty, callSplits = False } s rhs needs
+                    |> Maybe.andThen (walkPromo rules s inner)
 
         Mono.MonoCall _ f args _ _ ->
             -- If the call is not redirected to the worker after all, the
             -- aggregate is put on the heap at the call (eco.to_heap).
-            case f of
-                Mono.MonoVarGlobal _ calleeSid _ ->
-                    case Dict.get calleeSid callSplitOk of
-                        Just okPositions ->
-                            let
-                                argOk ( i, argE ) =
-                                    case argE of
-                                        Mono.MonoVarLocal v _ ->
-                                            not (Set.member v s) || Set.member i okPositions
-
-                                        _ ->
-                                            walkPromo kind fwdRefd tailSplitOk callSplitOk s argE /= Nothing
-                            in
-                            if List.all argOk (List.indexedMap Tuple.pair args) then
-                                Just s
-
-                            else
-                                Nothing
-
-                        Nothing ->
-                            walkPromoAll kind fwdRefd tailSplitOk callSplitOk s args
+            case ( f, rules.callSplits ) of
+                ( Mono.MonoVarGlobal _ calleeSid _, True ) ->
+                    walkPromoArgs rules s calleeSid 0 args needs
 
                 _ ->
-                    walkPromo kind fwdRefd tailSplitOk callSplitOk s f
-                        |> Maybe.andThen (\_ -> walkPromoAll kind fwdRefd tailSplitOk callSplitOk s args)
+                    walkPromo rules s f needs
+                        |> Maybe.andThen (walkPromoAll rules s args)
 
         Mono.MonoTailCall _ args _ ->
             let
-                argOk ( pName, argE ) =
-                    case argE of
-                        Mono.MonoVarLocal v _ ->
-                            not (Set.member v s) || Set.member pName tailSplitOk
+                step : ( Name.Name, Mono.MonoExpr ) -> Maybe SplitNeeds -> Maybe SplitNeeds
+                step ( pName, argE ) acc =
+                    if Set.member pName rules.tailSplitOk && isTracked s argE then
+                        acc
 
-                        _ ->
-                            walkPromo kind fwdRefd tailSplitOk callSplitOk s argE /= Nothing
+                    else
+                        Maybe.andThen (walkPromo rules s argE) acc
             in
-            if List.all argOk args then
-                Just s
-
-            else
-                Nothing
+            List.foldl step (Just needs) args
 
         Mono.MonoClosure info inner _ ->
             if
@@ -7782,19 +7775,60 @@ walkPromo kind fwdRefd tailSplitOk callSplitOk s expr =
                 Nothing
 
             else
-                walkPromoAll kind fwdRefd tailSplitOk callSplitOk s (List.map (\( _, e, _ ) -> e) info.captures)
-                    |> Maybe.andThen (\_ -> walkPromo kind fwdRefd Set.empty Dict.empty s inner)
+                walkPromoAll rules s (List.map (\( _, e, _ ) -> e) info.captures) needs
+                    |> Maybe.andThen (walkPromo { rules | tailSplitOk = Set.empty, callSplits = False } s inner)
+
+
+{-| Tells whether an expression is one of the tracked names `s`.
+-}
+isTracked : Set.Set Name.Name -> Mono.MonoExpr -> Bool
+isTracked s expr =
+    case expr of
+        Mono.MonoVarLocal v _ ->
+            Set.member v s
+
+        _ ->
+            False
 
 
 {-| Runs `walkPromo` on each of `es` with the same tracked set, stopping at the
 first that refuses.
 -}
-walkPromoAll : Mono.ContainerKind -> Set.Set Name.Name -> Set.Set Name.Name -> Dict.Dict Int (Set.Set Int) -> Set.Set Name.Name -> List Mono.MonoExpr -> Maybe (Set.Set Name.Name)
-walkPromoAll kind fwdRefd tailSplitOk callSplitOk s es =
-    List.foldl
-        (\e acc -> Maybe.andThen (\_ -> walkPromo kind fwdRefd tailSplitOk callSplitOk s e) acc)
-        (Just s)
-        es
+walkPromoAll : EscapeRules -> Set.Set Name.Name -> List Mono.MonoExpr -> SplitNeeds -> Maybe SplitNeeds
+walkPromoAll rules s es needs =
+    case es of
+        [] ->
+            Just needs
+
+        e :: rest ->
+            case walkPromo rules s e needs of
+                Just needs1 ->
+                    walkPromoAll rules s rest needs1
+
+                Nothing ->
+                    Nothing
+
+
+{-| Runs `walkPromo` on the arguments of a call of the global `callee`, `position` being
+that of the first of them. A tracked name passed whole is a need, not a refusal.
+-}
+walkPromoArgs : EscapeRules -> Set.Set Name.Name -> Int -> Int -> List Mono.MonoExpr -> SplitNeeds -> Maybe SplitNeeds
+walkPromoArgs rules s callee position args needs =
+    case args of
+        [] ->
+            Just needs
+
+        arg :: rest ->
+            if isTracked s arg then
+                walkPromoArgs rules s callee (position + 1) rest (Set.insert ( callee, position ) needs)
+
+            else
+                case walkPromo rules s arg needs of
+                    Just needs1 ->
+                        walkPromoArgs rules s callee (position + 1) rest needs1
+
+                    Nothing ->
+                        Nothing
 
 
 {-| Tells whether a decision tree reaches the tracked names `s` only through
@@ -7849,25 +7883,25 @@ dtProjectingPathOk kind s path =
 {-| Runs `walkPromo` on every inline leaf of a decision tree. A leaf that jumps
 to a shared branch is checked with the case's branches instead.
 -}
-walkPromoDecider : Mono.ContainerKind -> Set.Set Name.Name -> Set.Set Name.Name -> Dict.Dict Int (Set.Set Int) -> Set.Set Name.Name -> Mono.Decider Mono.MonoChoice -> Maybe (Set.Set Name.Name)
-walkPromoDecider kind fwdRefd tailSplitOk callSplitOk s decider =
+walkPromoDecider : EscapeRules -> Set.Set Name.Name -> Mono.Decider Mono.MonoChoice -> SplitNeeds -> Maybe SplitNeeds
+walkPromoDecider rules s decider needs =
     case decider of
         Mono.Leaf (Mono.Inline e) ->
-            walkPromo kind fwdRefd tailSplitOk callSplitOk s e
+            walkPromo rules s e needs
 
         Mono.Leaf (Mono.Jump _) ->
-            Just s
+            Just needs
 
         Mono.Chain _ success failure ->
-            walkPromoDecider kind fwdRefd tailSplitOk callSplitOk s success
-                |> Maybe.andThen (\_ -> walkPromoDecider kind fwdRefd tailSplitOk callSplitOk s failure)
+            walkPromoDecider rules s success needs
+                |> Maybe.andThen (walkPromoDecider rules s failure)
 
         Mono.FanOut _ edges fallback ->
             List.foldl
-                (\( _, d ) acc -> Maybe.andThen (\_ -> walkPromoDecider kind fwdRefd tailSplitOk callSplitOk s d) acc)
-                (Just s)
+                (\( _, d ) acc -> Maybe.andThen (walkPromoDecider rules s d) acc)
+                (Just needs)
                 (NE.toList edges)
-                |> Maybe.andThen (\_ -> walkPromoDecider kind fwdRefd tailSplitOk callSplitOk s fallback)
+                |> Maybe.andThen (walkPromoDecider rules s fallback)
 
 
 {-| Tells whether a destructuring path reaches a tracked root only through a

@@ -1,6 +1,7 @@
 module Compiler.GenerateMlir.HashedSpine exposing
     ( Template, hashedCallOf, hashable
     , push, worthPushing, promotedCallee
+    , Facts, noFacts, factsOf
     , Promotion, promote, census
     )
 
@@ -34,6 +35,7 @@ made several calls away from the `Hash.hashed` in the source.
 
 @docs Template, hashedCallOf, hashable
 @docs push, worthPushing, promotedCallee
+@docs Facts, noFacts, factsOf
 @docs Promotion, promote, census
 
 -}
@@ -305,14 +307,22 @@ isSlottableCtor : Kv Int Mono.CtorShape -> Mono.MonoExpr -> Bool
 isSlottableCtor ctorBySpec leaf =
     case leaf of
         Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) args _ _ ->
-            case Kv.get specId ctorBySpec of
-                Just shape ->
-                    not (List.isEmpty shape.fieldTypes) && List.length args == List.length shape.fieldTypes
-
-                Nothing ->
-                    False
+            isCtorCall ctorBySpec specId (List.length args)
 
         _ ->
+            False
+
+
+{-| Returns whether a call of `specId` with `argCount` arguments is that of a constructor
+that has fields, with all of them given.
+-}
+isCtorCall : Kv Int Mono.CtorShape -> Mono.SpecId -> Int -> Bool
+isCtorCall ctorBySpec specId argCount =
+    case Kv.get specId ctorBySpec of
+        Just shape ->
+            not (List.isEmpty shape.fieldTypes) && argCount == List.length shape.fieldTypes
+
+        Nothing ->
             False
 
 
@@ -366,38 +376,111 @@ type alias Promotion =
     }
 
 
-{-| Returns the body and the result type of a spec that may get a worker: a
-definition that is a closure, or a `MonoTailFunc`, whose result type is hashable.
-Gives `Nothing` for any other spec and for one that `excluded` holds for.
+{-| What a node adds to the decision which specs get a worker, from the node alone, so
+that it can be kept from an earlier build.
+
+`seeds` are the specs that a leaf of a hashable argument of a `Hash.hashed` call in the
+node calls directly, each with the template of that call. `eligible` is `Nothing` unless
+the node may get a worker itself.
+
 -}
-eligibleBody : Array (Maybe Mono.MonoNode) -> (Int -> Bool) -> Mono.SpecId -> Maybe ( Mono.MonoExpr, Mono.MonoType )
-eligibleBody nodes excluded specId =
-    if excluded specId then
-        Nothing
+type alias Facts =
+    { seeds : List ( Mono.SpecId, Template )
+    , eligible : Maybe Eligible
+    }
+
+
+{-| A spec that may get a worker: its result type, and the leaves of its body that are
+calls of a global.
+-}
+type alias Eligible =
+    { resultType : Mono.MonoType
+    , leaves : List LeafCall
+    }
+
+
+{-| A leaf that is a call of the global `callee` with `args` arguments. `direct` is
+whether it is a call that `directCallee` accepts.
+-}
+type alias LeafCall =
+    { callee : Mono.SpecId
+    , args : Int
+    , direct : Bool
+    }
+
+
+{-| The facts of a node that adds nothing.
+-}
+noFacts : Facts
+noFacts =
+    { seeds = [], eligible = Nothing }
+
+
+{-| Returns the facts of a node. There are none while `hashIntrinsic` or `hashedSpine` is
+off.
+-}
+factsOf : Config.EcoConfig -> Mono.MonoNode -> Facts
+factsOf config node =
+    if not (config.hashIntrinsic && config.hashedSpine) then
+        noFacts
 
     else
-        case Array.get specId nodes of
-            Just (Just (Mono.MonoDefine (Mono.MonoClosure _ body _) monoType)) ->
-                case monoType of
-                    Mono.MFunction _ _ ret ->
-                        resultIfHashable body (Hash.value ret)
+        { seeds =
+            List.concatMap
+                (\( template, arg ) ->
+                    if hashable (Mono.typeOf arg) then
+                        List.filterMap (\leaf -> Maybe.map (\sid -> ( sid, template )) (directCallee leaf)) (spineLeaves arg [])
 
-                    _ ->
-                        Nothing
+                    else
+                        []
+                )
+                (hashedCallsOf node [])
+        , eligible =
+            eligibleBody node
+                |> Maybe.map (\( body, resultType ) -> { resultType = resultType, leaves = List.filterMap leafCallOf (spineLeaves body []) })
+        }
 
-            Just (Just (Mono.MonoTailFunc params body monoType)) ->
-                let
-                    ( argTypes, final ) =
-                        Mono.decomposeFunctionType monoType
-                in
-                if List.length argTypes == List.length params then
-                    resultIfHashable body final
 
-                else
+{-| Returns the call of a global that a leaf is, if it is one.
+-}
+leafCallOf : Mono.MonoExpr -> Maybe LeafCall
+leafCallOf leaf =
+    case leaf of
+        Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) args _ _ ->
+            Just { callee = specId, args = List.length args, direct = directCallee leaf /= Nothing }
+
+        _ ->
+            Nothing
+
+
+{-| Returns the body and the result type of a node that may get a worker: a
+definition that is a closure, or a `MonoTailFunc`, whose result type is hashable.
+Gives `Nothing` for any other node.
+-}
+eligibleBody : Mono.MonoNode -> Maybe ( Mono.MonoExpr, Mono.MonoType )
+eligibleBody node =
+    case node of
+        Mono.MonoDefine (Mono.MonoClosure _ body _) monoType ->
+            case monoType of
+                Mono.MFunction _ _ ret ->
+                    resultIfHashable body (Hash.value ret)
+
+                _ ->
                     Nothing
 
-            _ ->
+        Mono.MonoTailFunc params body monoType ->
+            let
+                ( argTypes, final ) =
+                    Mono.decomposeFunctionType monoType
+            in
+            if List.length argTypes == List.length params then
+                resultIfHashable body final
+
+            else
                 Nothing
+
+        _ ->
+            Nothing
 
 
 {-| Returns `body` with its type `t` if that type is hashable.
@@ -411,37 +494,27 @@ resultIfHashable body t =
         Nothing
 
 
-{-| Returns the `Hash.hashed` calls in the code of the nodes, each with its
-argument.
+{-| Returns the `Hash.hashed` calls in the code of a node, each with its argument, the
+last one first, put in front of `acc`.
 -}
-hashedCalls : Array (Maybe Mono.MonoNode) -> List ( Template, Mono.MonoExpr )
-hashedCalls nodes =
-    Array.foldl
-        (\maybeNode acc ->
-            case maybeNode of
-                Just node ->
-                    List.foldl
-                        (\root a ->
-                            Traverse.foldExprAccFirst
-                                (\a2 e ->
-                                    case hashedCallOf e of
-                                        Just call ->
-                                            call :: a2
+hashedCallsOf : Mono.MonoNode -> List ( Template, Mono.MonoExpr ) -> List ( Template, Mono.MonoExpr )
+hashedCallsOf node acc =
+    List.foldl
+        (\root a ->
+            Traverse.foldExprAccFirst
+                (\a2 e ->
+                    case hashedCallOf e of
+                        Just call ->
+                            call :: a2
 
-                                        Nothing ->
-                                            a2
-                                )
-                                a
-                                root
-                        )
-                        acc
-                        (nodeExprs node)
-
-                Nothing ->
-                    acc
+                        Nothing ->
+                            a2
+                )
+                a
+                root
         )
-        []
-        nodes
+        acc
+        (nodeExprs node)
 
 
 {-| Returns the expression that holds a node's code, for a definition, a
@@ -466,7 +539,8 @@ nodeExprs node =
             []
 
 
-{-| Decides which specs get a `$hashed` worker, in two passes.
+{-| Decides which specs get a `$hashed` worker, from the facts of the nodes, by SpecId, in
+two passes.
 
 The first finds the candidates. A spec is one if it is called directly, with all
 the arguments, by a leaf of a hashable argument of `Hash.hashed` or by a leaf of
@@ -480,8 +554,8 @@ that only call each other are therefore not kept.
 Nothing is promoted while `hashIntrinsic` or `hashedSpine` is off.
 
 -}
-promote : Config.EcoConfig -> Array (Maybe Mono.MonoNode) -> Kv Int Mono.CtorShape -> (Int -> Bool) -> Promotion
-promote config nodes ctorBySpec excluded =
+promote : Config.EcoConfig -> Array (Maybe Facts) -> Kv Int Mono.CtorShape -> (Int -> Bool) -> Promotion
+promote config facts ctorBySpec excluded =
     if not (config.hashIntrinsic && config.hashedSpine) then
         { promoted = Kv.empty, demanded = 0, conflicts = ( 0, 0 ) }
 
@@ -489,15 +563,25 @@ promote config nodes ctorBySpec excluded =
         let
             seeds : List ( Mono.SpecId, Template )
             seeds =
-                List.concatMap
-                    (\( template, arg ) ->
-                        if hashable (Mono.typeOf arg) then
-                            List.filterMap (\leaf -> Maybe.map (\sid -> ( sid, template )) (directCallee leaf)) (spineLeaves arg [])
+                Array.foldl
+                    (\maybeFacts acc ->
+                        case maybeFacts of
+                            Just f ->
+                                f.seeds ++ acc
 
-                        else
-                            []
+                            Nothing ->
+                                acc
                     )
-                    (hashedCalls nodes)
+                    []
+                    facts
+
+            eligible : Mono.SpecId -> Maybe Eligible
+            eligible specId =
+                if excluded specId then
+                    Nothing
+
+                else
+                    Array.get specId facts |> Maybe.andThen identity |> Maybe.andThen .eligible
 
             -- A spec keeps the first template that reaches it. The choice should not show in
             -- the output, since `retarget` gives either template the spec's own result type.
@@ -505,7 +589,7 @@ promote config nodes ctorBySpec excluded =
             lastWins =
                 Bitwise.and config.test.permutePicks 1 /= 0
 
-            demand : List ( Mono.SpecId, Template ) -> ( Kv Int ( Template, List Mono.MonoExpr ), ( Int, Int ) ) -> ( Kv Int ( Template, List Mono.MonoExpr ), ( Int, Int ) )
+            demand : List ( Mono.SpecId, Template ) -> ( Kv Int ( Template, List LeafCall ), ( Int, Int ) ) -> ( Kv Int ( Template, List LeafCall ), ( Int, Int ) )
             demand work ( acc, ( nAny, nBeyond ) ) =
                 case work of
                     [] ->
@@ -518,8 +602,8 @@ promote config nodes ctorBySpec excluded =
                                     demand rest ( acc, ( nAny, nBeyond ) )
 
                                 else
-                                    case eligibleBody nodes excluded specId of
-                                        Just ( _, resultType ) ->
+                                    case eligible specId of
+                                        Just { resultType } ->
                                             let
                                                 other =
                                                     retarget resultType template
@@ -543,17 +627,22 @@ promote config nodes ctorBySpec excluded =
                                             demand rest ( acc, ( nAny, nBeyond ) )
 
                             Nothing ->
-                                case eligibleBody nodes excluded specId of
-                                    Just ( body, resultType ) ->
+                                case eligible specId of
+                                    Just { resultType, leaves } ->
                                         let
                                             own =
                                                 retarget resultType template
 
-                                            leaves =
-                                                spineLeaves body []
-
                                             next =
-                                                List.filterMap (\leaf -> Maybe.map (\sid -> ( sid, own )) (directCallee leaf)) leaves
+                                                List.filterMap
+                                                    (\leaf ->
+                                                        if leaf.direct then
+                                                            Just ( leaf.callee, own )
+
+                                                        else
+                                                            Nothing
+                                                    )
+                                                    leaves
                                         in
                                         demand (next ++ rest) ( Kv.insert specId ( own, leaves ) acc, ( nAny, nBeyond ) )
 
@@ -563,9 +652,9 @@ promote config nodes ctorBySpec excluded =
             ( demanded, conflicts ) =
                 demand seeds ( Kv.empty, ( 0, 0 ) )
 
-            useful : Kv Int () -> ( Template, List Mono.MonoExpr ) -> Bool
+            useful : Kv Int () -> ( Template, List LeafCall ) -> Bool
             useful soFar ( _, leaves ) =
-                List.any (\leaf -> isSlottableCtor ctorBySpec leaf || promotedCallee soFar leaf /= Nothing) leaves
+                List.any (\leaf -> isCtorCall ctorBySpec leaf.callee leaf.args || (leaf.direct && Kv.member leaf.callee soFar)) leaves
 
             keep : Kv Int () -> Kv Int ()
             keep soFar =
@@ -669,7 +758,15 @@ census nodes ctorBySpec promotion =
                 "other"
 
         counts =
-            List.foldl (\call acc -> Dict.update (classify call) (\n -> Just (Maybe.withDefault 0 n + 1)) acc) Dict.empty (hashedCalls nodes)
+            List.foldl (\call acc -> Dict.update (classify call) (\n -> Just (Maybe.withDefault 0 n + 1)) acc) Dict.empty (Array.foldl hashedCallsOfMaybe [] nodes)
+
+        hashedCallsOfMaybe maybeNode acc =
+            case maybeNode of
+                Just node ->
+                    hashedCallsOf node acc
+
+                Nothing ->
+                    acc
 
         line ( key, n ) =
             "hashed-census: sites " ++ key ++ " " ++ String.fromInt n

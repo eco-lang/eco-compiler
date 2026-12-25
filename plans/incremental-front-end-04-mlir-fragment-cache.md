@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-24
-remaining: "C6 and C7 (manifests and GC, bootstrap integration, and the decision to turn the cache on by default). C0 to C5 are done (2026-12-23, uncommitted, snapshots p04-c1 to p04-c5); the cache is off by default (names.unitCache); G8 slice perturbation is not run"
+remaining: "C7 (bootstrap integration, and the decision to turn the cache on by default). C0 to C6 are done (2026-12-24, uncommitted, snapshots p04-c1 to p04-c5 and p05-s8); the cache is off by default (names.unitCache); G8 slice perturbation is not run"
 ---
 
 # Part 04: the MLIR fragment cache
@@ -196,7 +196,7 @@ Each step builds and is testable on its own.
 | **C3** (**done 2026-12-22** except G8, see "C2 and C3 as built"; slice cost over the 15 % threshold) | Fingerprints and slices, **no reuse yet**: the stamp completion and build id, the hash kernel with its JS twin, the node encoder, the static slice, unit keys, a `slices.dump`. Copy the X1, X12 and X13 edits into `test/incremental/edits/` as patches against the current tree, refreshed when they stop applying: this is the **edit corpus** that G1, G2 and G4 use. | Cost against node generation (go/no-go: at most 15 %). Slice perturbation (G8). The dump over the edit corpus gives regenerated units per edit and the reason for each. |
 | **C4** (**done 2026-12-23**, see "C4 and C5 as built") | The store: one content store and one action cache under `mlir-cache/`, with a written format: an entry header with kind, key, sizes and checksums; self-identifying entries; one-file entries for fragments and packed entries for small records; its own atomic writer (write beside the target, then rename). Entry kinds are open-ended: unit key records and fragments now, spec records in part 05. No reuse yet: this step writes and reads back. | Round-trip tests; G5 poisoning on the store alone; cold-build write cost (the existing atomic writer syncs every file, and a cold build writes about 1,000: batch or skip the sync for cache files if it shows) |
 | **C5** (**done 2026-12-23**, off by default, see "C4 and C5 as built") | Reuse: lookup, skip generation on a hit, the verify mode, the cache setting (opt-in) | G1, G2, G5, G9. Warm one-edit MLIR-phase time against C0. |
-| **C6** | Manifests, garbage collection (mark and sweep from the last three manifests, with an age grace period), a size cap, stamp cleanup, cache counters in `--stats`. A hit refreshes its fragment's modification time, so the sweep cannot delete a fragment a build has just decided to use. Builds into one directory are already serialised by the build-directory lock. | A sweep test over several builds |
+| **C6** (**done 2026-12-24** as step S8 of part 05, see "C6 as built") | Manifests, garbage collection (mark and sweep from the last three manifests, with an age grace period), a size cap, stamp cleanup, cache counters in `--stats`. A hit refreshes its fragment's modification time, so the sweep cannot delete a fragment a build has just decided to use. Builds into one directory are already serialised by the build-directory lock. | A sweep test over several builds |
 | **C7** | The existing fixed-point stages run with the fragment cache off (with it on, a later stage could reuse an earlier stage's fragments and the fixed point would compare a bundle with itself). The bootstrap gains a separate incremental step: build, apply a fixed source edit, rebuild warm, and compare with a cold build of the edited tree. A fuzzed edit replay as a local gate. | G6 |
 | **C8** | Hand-off to the back end: moved to part 06. Keying JIT units from front-end hashes was planned here, but a review showed it cannot stand alone: unit modules are cut after the back end's whole lowering, which stamps facts and creates functions the front end has no hash for; the JIT cache's invariants define a unit's key as a digest of the module actually lowered; and the digest work it would save is small where it has been measured (0.19 s summed over threads of a 2.62 s warm run of the JIT plan's benchmark program). | — |
 
@@ -532,7 +532,7 @@ have no executable to hash; with the constructor census, `test.inject`, `names.d
 - G8 (slice perturbation) is still not run. **The slices are as complete as the edits tried show;
   they are not proven complete.** That is why the default is off.
 - Old stamps are never removed yet. Each new compiler build or configuration leaves about
-  32 MB behind for the compiler's own source. That is C6.
+  32 MB behind for the compiler's own source. (Done: "C6 as built".)
 
 **Gates.** Logs are `/tmp/stable-ids/logs/p04-c5-<name>.txt` and `p04-c4-<name>.txt`.
 
@@ -607,6 +607,36 @@ cold build it is 3.5 s in the phase, of which 2.4 s are slices and 0.9 s the wri
 those only (S10 on). An edit like e5, which regenerates 109 units, saves 2 s.
 
 All eight outputs, cache on, were byte-identical to those with it off.
+
+### C6 as built (2026-12-24)
+
+`Compiler.GenerateMlir.StoreSweep`, called by `Builder.Generate.sweepStore` once the output is
+written, whenever the fragment cache or the state file is on.
+
+- **Manifests.** One file per entry point, `man/<hash of the entry module's name>.ecum`, a third
+  kind of entry of the store. It names the entries and fragments of the last three *different*
+  builds of that entry point (a build that used what the one before it used is not a new one).
+- **Mark and sweep.** Within the stamp in use, a file no manifest names is removed once it is older
+  than the grace period (`names.cacheGraceMinutes`, a day). Of the other stamps, the last three used
+  stay for up to 30 days; the rest go after the grace period.
+- **Size cap.** `names.cacheMaxKB`, 512 MB; 0 means nothing is ever removed. Above it the oldest go
+  first: files no manifest names, then other stamps and earlier builds. What the build itself used is
+  never removed, even when that alone is over the cap.
+- **A hit sets the modification time** of the entry and the fragment, and reading the state file sets
+  its. So the grace period counts from the last use, also for a build that is still running. A build
+  that loses a file to another's sweep all the same finds a missing entry, which is a miss.
+- **The state file** is named by the manifest like any entry, so another entry point's build keeps it.
+- **When nothing was written** and the manifest would not change, there is no sweep.
+- **Only files the store named** are removed, each by its exact path, and a directory only when it
+  was just listed as empty (eco/system can only remove a directory recursively; the listing guards it).
+- **Neither limit is in `Config.hash`**: they change no output and must not make a new stamp.
+- **Counters:** the `SWEEP` line of `--stats` (files kept and removed, their bytes, stamps removed,
+  time). On the self-compile a sweep takes about 40 ms and a build that changes nothing 1 ms.
+
+The gate is `test/scripts/check-store-sweep.py`, in both modes, part of the targets `unit-cache` and
+`state-file`: nine cases (history, dead, grace, refresh, entries, stamps, limit, strangers, damage),
+each build compared with a build that has no cache, and the hits compared with those of a store that
+is never swept.
 
 ### After the rebase onto master (2026-12-22/23)
 
