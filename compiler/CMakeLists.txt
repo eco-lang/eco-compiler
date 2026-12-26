@@ -679,11 +679,17 @@ else()
     set(_stage7a_time_prefix "")
     set(_stage7a_byproducts "")
 endif()
+# The native stages compile without the front end's caches of an earlier build (the fragment cache and the state file, which
+# are on by default). With them, a stage run again would take what it wrote before, and the fixed point would compare a
+# bundle with itself. The compilers that run on Node have no such caches.
+set(ECO_CACHES_OFF_CONFIG "${COMPILER_DIR}/cmake/bootstrap/caches-off.json")
+
 add_custom_command(
     OUTPUT ${ECO_COMPILER_BOOT_MLIR}
     COMMAND ${_stage7a_time_prefix}
         ${ECO_COMPILER_ELF} make
         --optimize
+        --config ${ECO_CACHES_OFF_CONFIG}
         --kernel-package eco/compiler
         --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel
         --local-package eco/system=${ECO_SYSTEM_DIR}
@@ -728,6 +734,7 @@ add_custom_command(
     OUTPUT ${ECO_COMPILER_BOOT_2_MLIR}
     COMMAND ${ECO_COMPILER_BOOT_ELF} make
         --optimize
+        --config ${ECO_CACHES_OFF_CONFIG}
         --kernel-package eco/compiler
         --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel
         --local-package eco/system=${ECO_SYSTEM_DIR}
@@ -1296,6 +1303,7 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E env "NODE_OPTIONS=--max-old-space-size=16384"
         ${ECO_STAGE9_OUTPUT} make
         --optimize
+        --config ${ECO_CACHES_OFF_CONFIG}
         --kernel-package eco/compiler
         --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel
         --local-package eco/system=${ECO_SYSTEM_DIR}
@@ -1337,6 +1345,22 @@ add_custom_target(mlir-timing-report
     VERBATIM
 )
 
+# incremental-build: the compiler built by itself after an edit, with the front end's caches of the build before, must be the one
+# that a build without caches makes (test/scripts/check-incremental-build.py). The stages above build without them, so
+# `bootstrap` runs this with one edit. INCREMENTAL_ARGS passes options on, as in
+# `INCREMENTAL_ARGS="--edits all" cmake --build build --target incremental-build`.
+set(_bootstrap_incremental)
+if(NOT WIN32)
+    set(_incremental_build ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/scripts/check-incremental-build.py
+        --kernel-project ${BUILD_KERNEL_DIR})
+    add_custom_target(incremental-build
+        COMMAND ${_incremental_build} --eco $<TARGET_FILE:eco> --out ${CMAKE_BINARY_DIR}/test/incremental-build $$INCREMENTAL_ARGS
+        USES_TERMINAL
+        COMMENT "Running the incremental build gate (the compiler after an edit, with the caches)"
+    )
+    set(_bootstrap_incremental COMMAND ${_incremental_build} --eco $<TARGET_FILE:eco> --out ${CMAKE_BINARY_DIR}/test/incremental-build-bootstrap)
+endif()
+
 # run-eco-run-cli-tests: `eco run` through the bootstrapped native eco (Stage 9) and eco-run
 # (test/scripts/check-eco-run-cli.sh, plans/eco-run-jit-09-cli.md). Not in `full`: building eco
 # runs the bootstrap chain, so this target does not depend on eco; `bootstrap` runs it as its
@@ -1360,6 +1384,7 @@ endif()
 # plans/eco-run-jit-09-cli.md).
 add_custom_target(bootstrap
     COMMAND ${PYTHON3_EXECUTABLE} ${MLIR_TIMING_SCRIPT} ${MLIR_TIMING_ARGS}
+    ${_bootstrap_incremental}
     ${_bootstrap_eco_run_cli}
     DEPENDS ${ECO_BOOT_VERIFY_STAMP}
         ${BOOTSTRAP_STAMP}

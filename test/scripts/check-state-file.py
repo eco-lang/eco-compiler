@@ -43,8 +43,9 @@ PROGRAMS = [
     "elm/CombinatorIIdentityTest",
 ]
 
-ON = {"names": {"specState": "on"}}
-VERIFY = {"names": {"specState": "verify"}}
+OFF = {"names": {"specState": "off", "unitCache": "off"}}
+ON = {"names": {"specState": "on", "unitCache": "off"}}
+VERIFY = {"names": {"specState": "verify", "unitCache": "off"}}
 
 
 def shuffled(seed):
@@ -160,7 +161,7 @@ class Gate:
         workdir = os.path.join(self.args.out, f"{suite}.{prog}")
         os.makedirs(workdir)
         before = self.failures
-        ref, counts, _ = self.build(cwd, main, "off", {}, workdir)
+        ref, counts, _ = self.build(cwd, main, "off", OFF, workdir)
         if ref is None or counts is not None:
             self.fail(f"{name}: does not compile without a state file, or used one")
             return
@@ -232,7 +233,7 @@ class Gate:
             main = f"src/{edit.get('main', 'Main.elm')}"
             for p in self.files(cwd):
                 os.remove(p)
-            clean = run(f"{name}-off", main, {})
+            clean = run(f"{name}-off", main, OFF)
             cold = run(f"{name}-cold", main, ON)
             if clean[0] is None:
                 self.fail(f"edit {name}: does not compile")

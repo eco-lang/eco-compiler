@@ -70,14 +70,17 @@ if [ -d "$OUT" ]; then
 fi
 mkdir -p "$OUT/cfg"
 : > "$OUT/diffs.tsv"
+# A unit's cache key does not have the shuffle settings, so with the caches on a shuffled build would take what the one before it made.
+CACHES_OFF='"names": { "unitCache": "off", "specState": "off" }'
+echo "{ $CACHES_OFF }" > "$OUT/cfg/base.json"
 SOLVER=true; [ "${SHUFFLE_SOLVER:-1}" = 0 ] && SOLVER=false
 VARIANTS=""
 for s in $SEEDS; do
-    echo "{ \"test\": { \"shuffle\": $s, \"shuffleSolver\": $SOLVER, \"staleCheck\": true } }" > "$OUT/cfg/s$s.json"
+    echo "{ $CACHES_OFF, \"test\": { \"shuffle\": $s, \"shuffleSolver\": $SOLVER, \"staleCheck\": true } }" > "$OUT/cfg/s$s.json"
     VARIANTS="$VARIANTS s$s"
 done
 if [ "${SHUFFLE_PROBES:-1}" != 0 ]; then
-    echo '{ "test": { "staleCheck": true, "pruneDead": true, "freshVars": true, "permutePicks": 7 } }' > "$OUT/cfg/probes.json"
+    echo "{ $CACHES_OFF, "'"test": { "staleCheck": true, "pruneDead": true, "freshVars": true, "permutePicks": 7 } }' > "$OUT/cfg/probes.json"
     VARIANTS="$VARIANTS probes"
 fi
 
@@ -95,7 +98,7 @@ one() {
     local suite=$1 prog=$2 v out cfg
     for v in base $VARIANTS; do
         out=$OUT/e2e/$suite/${prog%.elm}.$v.mlir
-        cfg=""; [ "$v" != base ] && cfg="--config $OUT/cfg/$v.json"
+        cfg="--config $OUT/cfg/$v.json"
         if ! ( cd "$ROOT/test/$suite" && ulimit -c 0 && eval timeout 600 $COMPILER make "src/$prog" $FLAGS --text-mlir --stats \
                  $cfg $PKGS --builddir=order-shuffle-$RUN-$v "--output=$out" ) > "$out.log" 2>&1; then
             rm -f "$out"
@@ -151,7 +154,7 @@ if [ "${SHUFFLE_SELF:-0}" = 1 ]; then
     mkdir -p "$OUT/self"
     BK=$BUILD/compiler/build-kernel
     for v in base $VARIANTS; do
-        cfg=""; [ "$v" != base ] && cfg="--config $OUT/cfg/$v.json"
+        cfg="--config $OUT/cfg/$v.json"
         if ! ( cd "$BK" && ulimit -c 0 && "$SHUFFLE_ECO" make --optimize --text-mlir --stats $cfg --builddir=order-shuffle-$RUN-$v \
                  --kernel-package eco/compiler --local-package eco/kernel="$ROOT/eco-kernel" --local-package eco/system="$ROOT/system-kernel" \
                  --output="$OUT/self/self.$v.mlir" "$ROOT/compiler/src/Terminal/Main.elm" ) > "$OUT/self/self.$v.log" 2>&1; then

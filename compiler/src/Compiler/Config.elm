@@ -328,7 +328,7 @@ holds the specializations of the last build
 (`Compiler.Monomorphize.Solver.SpecState`). With `CacheOn` the loop takes from
 the file every specialization whose record still holds; with `CacheVerify` it
 translates everything and fails when a record that holds is not what it made.
-Both are `CacheOff` in `default`, and `--no-cache` turns both off. Each is also
+Both are `CacheOn` in `default`, and `--no-cache` turns both off. Each is also
 left off in a build where a stored entry could not be trusted or a report needs
 the work done, as `Compiler.GenerateMlir.Backend` and `SpecState` decide.
 Neither has a token.
@@ -1020,7 +1020,7 @@ default =
     , constThunksReport = False
     , repr = defaultRepr
     , native = defaultNative
-    , names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = CacheOff, specState = CacheOff, cacheLimits = defaultCacheLimits }
+    , names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = CacheOn, specState = CacheOn, cacheLimits = defaultCacheLimits }
     , test = { shuffle = 0, shuffleSolver = False, staleCheck = False, pruneDead = False, inject = 0, freshVars = False, permutePicks = 0, itemTimes = False, loopCheck = 0, loopSample = 0, loopDump = "" }
     }
 

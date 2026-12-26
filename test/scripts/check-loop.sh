@@ -64,7 +64,7 @@ PKGS="--local-package eco/kernel=$ROOT/eco-kernel --local-package eco/system=$RO
 # config <file> <seed> <dump> <sample>
 config() {
     local solver=true; [ "$2" = 0 ] && solver=false
-    echo "{ \"test\": { \"loopCheck\": $MASK, \"loopDump\": \"$3\", \"loopSample\": $4, \"shuffle\": $2, \"shuffleSolver\": $solver } }" > "$1"
+    echo "{ \"names\": { \"unitCache\": \"off\", \"specState\": \"off\" }, \"test\": { \"loopCheck\": $MASK, \"loopDump\": \"$3\", \"loopSample\": $4, \"shuffle\": $2, \"shuffleSolver\": $solver } }" > "$1"
 }
 
 one() {

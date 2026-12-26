@@ -1,7 +1,7 @@
 ---
 status: partial
-updated: 2026-12-22
-remaining: "Parts 01 and 02 are implemented in the working tree (snapshots sid-s4, sid-t3 and sid-m1, uncommitted); their follow-ups are listed in each part. Parts 03 to 06 are not started."
+updated: 2026-12-26
+remaining: "Parts 01 to 04 are built and in use, with the follow-ups each part lists. Part 05 is done but for the 11 s that every edit still pays. Part 06: stage A is under way."
 ---
 
 # Incremental front end: master plan
@@ -26,10 +26,10 @@ output that is byte-identical to a clean build.
 |---|---|---|---|
 | 01 | `incremental-front-end-01-stable-names.md` | Stable names for specs, lambdas, inlined-copy lambdas, tail functions and type keys; stable keys inside monomorphization (definitions, specs, lambdas, members) | implemented, uncommitted; the monomorphization keys are an experiment behind a flag |
 | 02 | `incremental-front-end-02-type-descriptors.md` | Runtime type info as per-type descriptors instead of one positional table | implemented behind a flag, uncommitted |
-| 03 | `incremental-front-end-03-order-free-output.md` | The remaining blockers: string-literal numbering, JIT unit and data-slice cutting, order-dependent elections, local-name counters | not started |
-| 04 | `incremental-front-end-04-mlir-fragment-cache.md` | The output becomes per-unit MLIR fragments in a cache, assembled into a bundle; unchanged units skip code generation | C0 to C3 done 2026-12-22, uncommitted (units and canonical order; the bundle is the default output; slices and the edit corpus, no reuse yet; slice cost over D5's threshold, to decide); C4 to C7 not started |
-| 05 | `incremental-front-end-05-skip-global-phase.md` | Unchanged units also skip monomorphization's per-spec work and the passes after it, using small per-spec records and summaries beside the fragments; no monomorphized code is stored | step M-1 (the monomorphization result no longer depends on work order; MONO_039, MONO_040) done 2026-12-22; measurement and a prototype are ready to build, the rest needs a design, with a buildable fallback |
-| 06 | `incremental-front-end-06-back-end-chain.md` | The back end runs its per-function lowering only for changed fragments, by splitting the lowering into a per-fragment stage and a whole-program stage on summaries | not started; a research stage |
+| 03 | `incremental-front-end-03-order-free-output.md` | The remaining blockers: string-literal numbering, JIT unit and data-slice cutting, order-dependent elections, local-name counters | done 2026-12 |
+| 04 | `incremental-front-end-04-mlir-fragment-cache.md` | The output becomes per-unit MLIR fragments in a cache, assembled into a bundle; unchanged units skip code generation | C0 to C7 done; the cache is on by default since 2026-12-26; G8 (slice perturbation) not run |
+| 05 | `incremental-front-end-05-skip-global-phase.md` | Unchanged units also skip monomorphization's per-spec work and the passes after it, using small per-spec records and summaries beside the fragments; no monomorphized code is stored | built, on by default since 2026-12-26 (`design_docs/incremental-builds/part-05-report.md`); building only the needed nodes (S15c) was slower and is not merged; 11 s that every edit pays are open |
+| 06 | `incremental-front-end-06-back-end-chain.md` | The back end runs its per-function lowering only for changed fragments, by splitting the lowering into a per-fragment stage and a whole-program stage on summaries | E1 measured, go; stages A and B approved; stage A under way |
 
 Each part lists its own steps, gates and open decisions. Later parts depend on earlier ones:
 - 04 needs 01 (including its names dump, step N8, for the locality gate; not N6 or N7), 02 up to and including

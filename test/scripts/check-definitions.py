@@ -30,8 +30,9 @@ import sys
 import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-ON = {"names": {"specState": "on"}}
-VERIFY = {"names": {"specState": "verify"}}
+OFF = {"names": {"specState": "off", "unitCache": "off"}}
+ON = {"names": {"specState": "on", "unitCache": "off"}}
+VERIFY = {"names": {"specState": "verify", "unitCache": "off"}}
 HEADER = 112  # the width of an entry's header (Compiler.GenerateMlir.Store)
 
 
@@ -138,7 +139,7 @@ class Gate:
             before = self.failures
             self.source(edit)
             self.forget()
-            ref, _ = self.build(f"{name}-off", {})
+            ref, _ = self.build(f"{name}-off", OFF)
             cold, _ = self.build(f"{name}-cold", ON)
             self.check(name, cold == ref, "the bundle of a first build with the files is not that of one without")
             want = self.contents()

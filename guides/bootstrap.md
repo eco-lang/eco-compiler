@@ -159,6 +159,8 @@ The `bootstrap` target is also the one-shot entry point for the entire chain: on
 
 Output: `build/compiler/build-kernel/bin/eco-compiler-boot-2` (identical to `eco-compiler-boot`)
 
+The native self-compiles (Stages 7a, 8a and 9b) run with `--config compiler/cmake/bootstrap/caches-off.json`, which turns off the front end's fragment cache and state file. Otherwise a stage run again would take what it wrote before, and the check would compare a bundle with itself. Those caches have a step of their own at the end of `bootstrap`, the `incremental-build` gate: the compiler is built, edited, and built again with the caches, and the result must be the one of a build without them.
+
 ### Stage 9: unified `eco` single-binary compiler
 
 The culmination of the bootstrap chain. Stage 9 fuses the front-end (Stage 6's `eco-compiler`) and the lowering back-end (`eco-boot-native`'s MLIR → ELF pipeline) into a single ELF binary called `eco` — the user-facing drop-in replacement for `elm make`. After Stage 9 there is one tool to install, not three.

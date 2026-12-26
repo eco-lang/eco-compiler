@@ -56,7 +56,7 @@ class Gate:
         """Compiles `main` in `cwd`; returns (bundle bytes or None, CACHE counts, log)."""
         cfg = os.path.join(workdir, f"{cache}.json")
         with open(cfg, "w", encoding="utf-8") as f:
-            json.dump({"names": {"unitCache": cache}}, f)
+            json.dump({"names": {"unitCache": cache, "specState": "off"}}, f)
         out = os.path.join(workdir, "out.mlir")
         if os.path.exists(out):
             os.remove(out)

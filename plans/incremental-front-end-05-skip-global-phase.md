@@ -1,7 +1,7 @@
 ---
 status: partial
-updated: 2026-12-25
-remaining: "steps M-1, M0, R1 to R3, the correctness fixes, the parameter-set fix (LSS_046) and S0 to S14 are done (S4, fragment reuse, and S5 to S9, the state file, the warm loop, the sweep and the definitions file, are off by default); S15a is done, S15b is under way and S16 is not started; after S16, the 11 s that S15 does not touch (section 'After S16: the 11 seconds outside S15') are still to be designed and done, so this plan is not done without them; older faults on record, with expected-failure tests: generic local functions given a boxed Int (two tests), a wrong lambda set and an unbound variable in mutually recursive local functions; the subst engine still skips a variable whose outer type is open"
+updated: 2026-12-26
+remaining: "Every step is done or stopped: M-1 to S14, S15a and S16 are done (the fragment cache, the state file and the definitions file are on by default); S15b and S15c were built and stopped, since a build was slower with them (26.6 to 42.5 s), and are not merged. Left: the 11 s that every edit pays (section 'After S16: the 11 seconds outside S15'), not designed; older faults on record, with expected-failure tests: generic local functions given a boxed Int (two tests), a wrong lambda set and an unbound variable in mutually recursive local functions; the subst engine still skips a variable whose outer type is open. Report: design_docs/incremental-builds/part-05-report.md"
 ---
 
 # Part 05: skipping the global phase for unchanged code
@@ -1143,8 +1143,8 @@ with the steps below; M1's replay prototype is replaced by R1 to R3.
 | S8 | **Done 2026-12-24.** Part 04 C6: garbage collection | — |
 | S9 | **Done 2026-12-25, off by default** ("S8 and S9 as built"). The signature cache | about 22 s expected; measured 52.1 to 24.0 s after e1, with S4 |
 | S10 to S14 | **Done 2026-12-25** ("S10 to S12 as built", "S13 and S14 as built"). The passes split to run from contributions: settles, merge, names, constructor shapes; representation; inliner; global optimization; code-generation tables | — |
-| S15 | Build the needed nodes only | about 10 s |
-| S16 | Part 04 C7; on by default | — |
+| S15 | S15a **done**. S15b and S15c (build the needed nodes only) **built, stopped 2026-12-25, not merged**: slower | about 10 s expected; measured 26.6 to 42.5 s after e1 |
+| S16 | **Done 2026-12-26** ("S16 as built"). Part 04 C7; on by default | 56.3 to 29.0 s, median of 27 edits |
 
 **Weakest points:** a fifth unrecorded read (the trace check cannot see id sharing; perturbation
 edits and verify mode can); decisions too costly from contributions (S5 counts; not a stopping rule, by the user's ruling); passes reading
@@ -1525,7 +1525,32 @@ Full build of the compiler, caches off, idle machine, two rounds: S12 52.1 and 5
 52.5; peak memory 7.04, 7.22 and 7.24 GB. S13's fingerprints of all closures cost 1.0 s of global optimization. Open, for
 S15: compute them on need in a build that stores no facts.
 
+### S16 as built (2026-12-26)
+
+**`names.unitCache` and `names.specState` are `"on"` by default, in both modes.** They stay off on Node, with `--no-cache`, and with
+the test settings that would make them wrong.
+
+Whatever compares two builds must turn them off, or it compares a build with itself. A unit's key leaves out `test.shuffle`, so the
+order-shuffle gate would have passed without testing anything. The native bootstrap stages (7a, 8a, 9b) use
+`compiler/cmake/bootstrap/caches-off.json`; the gate scripts set both settings themselves.
+
+**The `incremental-build` gate** (`test/scripts/check-incremental-build.py`) edits the compiler, builds it with the caches of the build
+before, and compares the bundle with that of a build with them off. `bootstrap` runs it with one edit; `--edits all` makes each of the
+27 alone, `--replay N` makes and takes back edits at random.
+
+Results: all 27 edits equal; median 29.0 s against 56.3 s, 25.2 to 51.9 s. A replay of random edits on top of each other, 12 steps
+optimized (up to 11 edits in place) and 6 in development mode, equal at every step. In development mode nl-e1 takes 21.2 s against
+31.1, but x12-e4 and x12-e6 are about 5 s slower than without the caches (35.9 against 31.4, and 38 against 33).
+
+**Open:** a build in development mode after such an edit should not lose. Not looked into.
+
+G8, the perturbation of each slice, was not run. The caches are on because of the edits that were tried, not because the keys are
+proven complete.
+
 ### After S16: the 11 seconds outside S15 (user ruling 2026-12-25: S15 first, then come back to these)
+
+**At the end of S16 (user request 2026-12-25):** write a report on what part 05 achieved, bring `commit.txt` up to date, and go on to part 06.
+The 11 seconds below stay open and this plan stays `partial`; they are taken up later.
 
 A build after a one-function edit takes 24.0 s with S4 and S9 (e1). S15 does not touch 11.1 s of it, which every edit pays:
 
@@ -1681,6 +1706,147 @@ taken away, and no old node is decoded. This replaces "each entry with the numbe
 the state file is 19.2 MB and takes 1.8 s to load. Making the digests as `StageDump` does adds some 15 s to a full build, with another
 build running. A warm build needs them for the specs in the rings too, a fifth of all after e1, so about 3 s. **User ruling
 (2026-12-25): that is fine for now;** no effort goes into making them cheaper in this part. It belongs to the later pass over the 11 seconds.
+
+**The second file, first part (2026-12-25; in the working copy, not merged).** `Compiler.Pipeline.StageFacts` has the digests, mentions, copies and
+references, tied to the state file by its hash, and says which specs an edit leaves as they were (`changed`, `kept`). Every node is still built, and each
+build that has the last one's file compares what the file says with what it made (`check`). Under `names.specState` `verify` a mistake fails the build.
+
+| Checked | Result |
+|---|---|
+| 26 edits of the small programs and 2 builds without an edit, both modes, `on` and `verify` | 112 checks, none wrong; warm and clean builds write the same bundle and the same file (compared by name) |
+| nl-e1, nl-e5, x12-e4 on the self-compile, both modes, `on` and `verify` | 12 checks, none wrong; each warm bundle equal to the one made anew |
+| A compiler that ignores changed types, 19 edits of representation | fails 4 builds in optimized and 5 in development mode |
+
+Specs of the self-compile that may come out otherwise, in optimized mode: 52 of 45,117 after nl-e1, 1,386 after nl-e5, 2,694 after x12-e4. These are fewer than the
+"needed" of the ring tables above, which also count what code generation needs of the units' other specs.
+
+Two faults found on the way. A clean build knew of more specs a member could stand for than a warm one; only the mentioned ones are kept now. And the
+state file has records of about 1,000 specs that the steps after the loop drop or merge; asking for their names crashed. No small program
+has such specs: one is to be added to the gate.
+
+**S15b is complete in the working copy (2026-12-25), and merged together with S15c:** alone it makes a warm build slower (nl-e1 43 s, not 24), since the
+facts are made and compared while every node is still built. `Compiler.Pipeline.StageInputs` keeps what each spec adds to the inputs of
+`RepresentationChoice` (kernel types, meets, constructors, custom types), in one table of types without lambda sets. The check has a third part: a
+spec whose record holds adds what it added.
+
+The short set found two more faults, both mended:
+
+- **The inliner's copies were missing.** `Metrics.copies` is filled only when a report or a check asks for it. The dry runs asked; an ordinary build did not, so the
+  file had none, and a spec with a changed body copied into it was called unchanged (`definitions` in development mode, edit `cost`). The
+  self-compile edits had passed without them. The inliner now lists them whenever the file is kept, and the gate wants some in the file.
+- **The file's order was that of the solver's work** (`shuffle-both`). Everything in it is now ordered by what names it in every build, so a clean, a warm and a
+  shuffled build write the same bytes, as MONO_043 has it for the state file.
+
+`check-state-file.py` and `check-definitions.py` know the third file, compare it byte for byte and damage it in six ways. Short set: 23,562 unit tests, 1,960
+programs and the self-compile equal, all gates passed; those that failed first were run again after the changes, and the others were not (R10).
+Not checked yet: that the decisions made from the stored inputs are those made from the nodes. That comes with S15c, which is the first to make them so.
+
+**S15c, first experiment (2026-12-25): does a partial program give the full build's results?** Self-compile, optimized; the 199 specs of three modules
+that reach code generation, with the nodes of 1, 2 and 3 rings of neighbours; the representation pass still saw every node. Compared by the entries'
+hashes (signature and rows, inline body, node) with a full build. Control with every node: 45,578 of 45,579 the same.
+
+| Rings | Nodes | Same of 199 | Inline and simplify | Global optimization | Code generation |
+|---|---|---|---|---|---|
+| all | 56,090 | - | 1.3 s | 6.5 s | 16.0 s |
+| 1 | 2,312 | crash: `signatureOf`, no node | - | - | - |
+| 2 | 15,530 | 167 | 0.3 s | 1.0 s | 0.2 s |
+| 3 | 25,400 | 170 | 0.4 s | 1.5 s | 0.3 s |
+
+(Times are of single runs, for scale only.) Of the 29 that differ with 3 rings:
+
+- 27 count as copyable only in the partial build. `copyableBodies` leaves out recursive specs by `callEdges`, which this experiment, with `inline.pruneDead` off, had
+  only when `KnownCtorCase` folded something. To do: make the cycles from the refs after inlining, which the stage file has for every spec.
+- 1 differs in its rows (`run`). Its struct return depends on its callers (`StructReturn.promoted`, `letCalls`), some outside the rings; not traced to the
+  caller. To do: store the `StructReturn` and `ParamSplit` facts of each spec that has any.
+- 1 differs in its node (`plainWords`). What it reads of its neighbours is the same; the decisions about the closures it mentions are not, as they join every spec a
+  closure flows through. The file has their digests only. To do: store the decisions.
+
+**S15c, the closures.** Both decisions about closures, which one a call reaches (`AbiCloning`) and how many arguments a member takes at once
+(`MemberArity`), are made from facts that belong to one spec. `AbiCloning.abiCloningPassWith` now takes these facts, and
+`Compiler.Pipeline.StageClosures` keeps them. Counted on the self-compile, before top-level functions are wrapped: 42,907 closures with a member, with 119,000
+types and the result types; no blocked member, no forwarder, and no print that names a closure outside it by its number.
+
+- A closure's print is kept as a digest (they are 47 MB). The types in a print are compared with their lambda sets, so the digest writes a set's members by
+  their stable hashes (`StableNames.typeToken`).
+- A closure is named by its symbol at the end of code generation, since later passes can move or drop it.
+- The first parameter of a function keeps its exact type, with its lambda sets. For a `List` function the pass reads there which closure it is given
+  (`listCallbackStamps`), and picks among several specs of one global by exact type (`matchSpec`). No other lambda set matters outside a print.
+
+**Proved on the self-compile (2026-12-25):** a scratch compiler wrote these facts of every spec to bytes, read them back, and made all decisions about closures
+from what it read. Its output is that of the normal compiler, byte for byte, in both modes. Development mode is weak evidence, as it has no lambda sets.
+Without the exact types, 19 `List` specs came out otherwise.
+
+**S15c, the choices of code generation.** `Compiler.Pipeline.StageWorkers` keeps `SpecFacts.Facts` of each spec: signature, constructor, what struct return,
+parameter split, `$hashed` workers and list templates read. Layouts are made again from types. Two facts hold an expression (a constant's body, a
+`$hashed` seed): 473 of 45,579 specs in optimized mode, 510 of 38,122 in development mode. Such a body is needed only where the spec is referred to, so there is a flag, and
+the spec is to be built then.
+
+**Proved in the same way (2026-12-25):** with these facts and those of the closures read back from bytes for every spec, the output of the self-compile is
+the same, byte for byte, in both modes. The expressions and the closures' numbers were put back from the build itself.
+
+**S15c, in the file (2026-12-25).** The stage file (`stages 2`) has both groups of facts, for each spec that gets code, and `StageFacts.check` compares them
+in the last build and this one: a spec called unchanged must contribute what it did. Two things came up:
+
+- *Hoisted constants with equal content* were numbered by their owners (`CafHoist_hoist_$_<H>_0`, `_1`), so an edit elsewhere could rename a constant in an
+  unchanged spec. `CafHoist` now makes one spec for each content. Self-compile, optimized: 291 constants become 288, every other symbol
+  is the same; development mode is the same byte for byte.
+- *A closure whose member no type mentions* has no name for its member. Development mode has many, as it has no lambda sets. No call finds
+  such a closure, so its facts are left out. `--stats` now says so when the file is not written.
+
+**What else reads the whole program**, looked up in the code: `CsePurity.analyze` matters only for general CSE and for hoisting of computations, both off; it now works
+from facts by spec (`ofFacts`). `EraseWrappers.planFrom`, `KnownCtorCase` and `CafHoist` ask which specs are constructors, which does not need a
+node. `cafMemo.dedupe` merges specs across the program and is off. A build with one of these on builds all nodes.
+
+**How a build will skip specs.** The needed specs are the changed ones and all in their output units. They and their neighbours keep their nodes;
+of the others the stored facts are used (`Compiler.Pipeline.StageReuse`), their closures under numbers of their own. A unit is reused by its stored key when none of its specs
+changed and nothing that they read of others did. If a unit turns out to need code though it was not expected to, its specs are added and the passes run again.
+
+**One ring of neighbours is enough (2026-12-25).** The first experiment again, now with the stored facts: 199 specs of three modules, self-compile, optimized,
+compared by their slices with a build that has all nodes.
+
+| Nodes kept | Nodes | Specs with the full build's result |
+|---|---|---|
+| all | 56,090 | 45,576 of 45,576 (control) |
+| 1 ring | 2,768 | 199 of 199 |
+
+A ring is what a spec refers to or copied, followed further where a spec only names another. Without stored facts, two rings gave 167 and three 170.
+Four things were needed:
+
+- The prune after the inliner uses the stored references of the specs without a node (`Prune.pruneAfterInlineWith`), and takes dead specs out of the registry
+  too, since `AbiCloning` looks there for a spec that matches.
+- Recursion is decided on the call edges of all specs, not only of those with a node (`InlineSimplify.buildCallGraph`).
+- What a spec shows its callers for the staging of calls (`GlobalOptimize.Callee`) is a third kind of stored fact, in `StageClosures`.
+- `StageReuse` numbers every closure of the file, whatever the registry has. It first numbered those of the specs present; hoisting adds specs between two uses,
+  the numbers moved, and one call named the wrong function. Nothing but the comparison showed it.
+
+**S15c works, and is slower than not skipping: stopped, not merged (2026-12-25).** A build after an edit made only the specs it had to, and wrote its own
+stage file. Checked with clean builds: 74 edit builds of three small programs in both modes had the same bundle and the same stage file as a clean
+build, and a self-compile after nl-e1 and after nl-e5 (optimized mode) the same bundle. Self-compile after nl-e1, optimized, idle machine, one build of each:
+
+| Phase | Caches on, before S15b (S14) | With S15c |
+|---|---|---|
+| Representation, with the digests of S15b | 2.8 s | 8.1 s |
+| Inline and simplify; with S15c the stage file is read here and all rounds run | 0.7 s | 14.0 s |
+| Global optimization | 2.3 s | not run |
+| MLIR codegen | 3.6 s | 1.1 s |
+| Not in a phase (the stage file is written) | 0.1 s | 2.2 s |
+| Whole build | 26.6 s | 42.5 s |
+
+The build took two rounds, 1,027 nodes of 56,094 and 4 units of 554. So the choice of what to make is good, and the bookkeeping is the cost: stack samples
+of these phases lie evenly over reading the file (42.7 MB), the digests, `StageReuse.of_`, `StageFacts.changed` and `assemble`, `StageDump.results` and the plan of the
+units. Each goes over the whole program, in every round. All that skipping can avoid is the 9.5 s of these phases, so the bookkeeping, about 25 s now,
+would have to fall well below that before anything is gained. After nl-e5, which changes 1,400 specs, more than half of the nodes were needed and the build fell back to a full one,
+79 s in all.
+
+To take it up again, make the facts and their digests per module, so that those of an unchanged module are neither read nor made. The code is on
+the shadow branch `s15b-wip`, with S15b, which nothing uses without it. Found on the way, and to keep in mind:
+
+- Global optimization splits constants off point-free definitions (`…_caf_$_…`) before it chooses closures. They are entries that monomorphization never saw.
+- The ids of type variables differ between builds, so no digest may have them.
+- The body of a spec matters to another only when that one calls `Bytes.encode`.
+
+**For the later pass:** the file is 32 MB, not 7.2, since a hash is written as 32 characters. As 16 bytes it would be about half. Making the digests costs 14.4 s of
+a full build (67.6 to 82.0 s, idle machine).
 
 **The second piece, the closures, needs no code.** `SettleInputs.ofParts` joins the closures of a member with a merge that is the same in any order
 and for repeated entries, and check 4 of `test.loopCheck` already takes specs out and puts them back.

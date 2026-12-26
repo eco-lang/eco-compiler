@@ -40,7 +40,7 @@ def compile_program(eco, out, mode, home, entry, inject=0):
     """Compiles <out>/src/<entry>, from the package cache `home`, and returns the rows of its dump."""
     rows = os.path.join(out, 'rows')
     cfg = os.path.join(out, 'cfg.json')
-    json.dump({'test': {'loopCheck': 24, 'inject': inject, 'loopDump': rows}}, open(cfg, 'w'))
+    json.dump({'names': {'unitCache': 'off', 'specState': 'off'}, 'test': {'loopCheck': 24, 'inject': inject, 'loopDump': rows}}, open(cfg, 'w'))
     cmd = [eco, 'make', f'src/{entry}', '--text-mlir', '--stats', '--config', cfg, '--kernel-package', 'eco/readset',
            '--local-package', f'eco/kernel={ROOT}/eco-kernel', '--local-package', f'eco/system={ROOT}/system-kernel',
            f'--output={out}/out.mlir']

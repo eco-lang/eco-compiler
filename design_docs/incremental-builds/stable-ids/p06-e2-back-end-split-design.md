@@ -11,6 +11,9 @@ Paths are relative to `/work/runtime/src/`; `Passes/` is `codegen/Passes/`.
 
 ## 0. Decisions needed from the user
 
+**D1 and D2 were answered yes by the user on 2026-12-25.** Stage A is still built and measured before stage B. D3 and D4 follow the
+recommendations below unless the user objects.
+
 **This draft cannot be accepted, and no part 06 code may be written, until D1 is answered.** No agent's
 message counts as the answer.
 
@@ -507,6 +510,56 @@ The B savings split the modelled 1.1 s; the split between steps is a guess.
 5. Doc 10 §5 and the plan treat reuse and summaries as one design; they separate (section 0).
 6. CGEN_074 calls EcoCapHoistPlan the last pass; it is not.
 7. JITC_004 is cited in plans but has no row.
+
+## 13a. A0 as measured, and what it corrects (2026-12-25): go
+
+A scratch tool lowered the compiler's bundle (577 fragments, 23 MB) with today's pipeline and wrote the result as one
+bytecode file per fragment: the fragment's own symbols, a full copy of each helper the back end made that it reaches, and
+declarations of the rest. 106 MB in all, against 102 MB as one module. Then a new process read, hashed and parsed the files
+into one context and spliced them into one module. The test gates were running on the machine, so these are upper bounds;
+they are to be repeated on an idle one. The files were in the page cache.
+
+| Threads | Parse | Splice | Total |
+|---|---|---|---|
+| 1 | 3.5 s | 0.07 s | 3.6 s |
+| 4 | 1.1 s | 0.07 s | 1.2 s |
+| 8 | 0.85 s | 0.07 s | 0.9 s |
+| 12 | 0.95 s | 0.07 s | 1.0 s |
+
+One module on one thread takes 3.8 s. The limit was 2.5 s and the central estimate 1.2 s. The shared attribute tables of
+the context do not spoil it; 8 threads are the best here.
+
+1. **P2 must cover the scopes too, not only their domain.** 150 of the 9,627 dropped copies were unequal, all of them
+   `__eco_list_append_k*`: `SpanToLLVM` makes each alias scope with a new distinct id, so two lowerings of one helper never
+   compare equal, and the link step would refuse them. In a helper that several fragments copy, a scope needs an id made
+   from the helper's name and its number in it. Section 2.4's "scopes stay distinct" holds for the program's own functions.
+2. **The link step has more to build than the table in 8.2 allows for.** 29,700 ops, 10 MB as bytecode, belong to no
+   fragment; I take most to be the saturated entries (not counted by kind). "Program-owned IR 50 ms (20 to 200)" is
+   probably too low, and A3 must measure it. Loading leaves about 0.3 s of the central estimate for it.
+
+**A1 is done in a copy of the sources (2026-12-26), not in the tree yet:** P1, P2 with point 1 above, P4 and P5. P3 is a check of
+the link step and comes with A3. `eco-boot-native` makes the same executables with and without them, byte for byte: of the
+compiler, and of 245 of the 1,960 test programs (every eighth). All 9,627 dropped copies are equal now.
+
+P4 analyses every candidate before it rewrites any; before, each was rewritten before the next was looked at. It also refuses a
+candidate whose element is defined by the very operation the push goes in front of, which used to give invalid IR.
+
+**A2, first half (2026-12-26, in the same copy): passes 1 to 9 are local.** Each of the compiler's 577 fragments was run alone
+through them and compared with the whole program, function by function in printed form: all 64,288 are equal, and so are the 722
+pure constants and the 30 functions chosen for the unwind rewrite (of 86 candidates). 89 small programs agree too (12,945
+functions, 15 unwinds). Two controls fail as they should: without the unwind decision 88 functions differ, and without the
+declarations 20,744. On 8 threads: parse 0.2 s, passes 0.4 s, exchange 0.01 s, passes again with the decision 0.4 s.
+
+This changes 2.3: **types come from the definitions, not from the uses.** Right after parsing, a fragment says what it defines
+(name, eco type, `eco.caf_memo`, whether `eco.list_chunks` occurs). The declarations of outside functions are made from that, so
+they are exact, and the passes see what they see today. It makes one more round, before the local facts: signatures (key: the
+fragment's bytes), then local facts (key: the bytes and the outside types), then the record. A changed type re-lowers the
+fragments that name the function in any case.
+
+In A1's P4 all bodies are now rewritten before any call is wrapped, so the result does not depend on the order of functions.
+
+Left of A2: the record's encoding and hash, the perturbation tests, and purity as passes 10 and 11 leave it (here it was taken
+after pass 9 on both sides).
 
 ## 14. Not verified
 

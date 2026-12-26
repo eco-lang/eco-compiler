@@ -148,8 +148,9 @@ one() {
     compile_arm "$suite" "$name" "$o" table "$OUT/cfg/table.json"; rt=$?
     compile_arm "$suite" "$name" "$o" descs "$OUT/cfg/descs.json"; rd=$?
     if [ $rt != 0 ] || [ $rd != 0 ]; then
-        # The progress counter is not compared: which counts are shown depends on how the package checks interleave.
-        local progress='s/\r*Verifying dependencies ([0-9]*\/[0-9]*)//g'
+        # The progress counter is not compared: which counts are shown depends on how the package checks interleave. Nor
+        # are the GC statistics, which an eco built with ECO_GC_STATS prints last: they differ from run to run.
+        local progress='s/\r*Verifying dependencies ([0-9]*\/[0-9]*)//g;/^\[gc-stats\]/,$d'
         sed -e "s|bd-$name-table|BD|g" -e "$progress" "$o/table.compile" > "$o/table.cerr"
         sed -e "s|bd-$name-descs|BD|g" -e "$progress" "$o/descs.compile" > "$o/descs.cerr"
         if [ $rt != 0 ] && [ $rt = $rd ] && cmp -s "$o/table.cerr" "$o/descs.cerr"; then

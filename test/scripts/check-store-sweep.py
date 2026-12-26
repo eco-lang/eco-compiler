@@ -34,6 +34,7 @@ import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 CACHES = {"unitCache": "on", "specState": "on"}
+NO_CACHES = {"unitCache": "off", "specState": "off"}
 HOUR = 3600
 # Settings with a token in Config.hash: each makes a stamp of its own.
 CONFIGS = [{}] + [{"inline": {"hofThreshold": n}} for n in (101, 102, 103, 104)]
@@ -79,7 +80,7 @@ class Project:
         self.n += 1
         tag = f"{self.name}-{self.n:02d}-{edit}-{config}"
         cfg = os.path.join(self.gate.out, tag + ".json")
-        names = {**CACHES, **(self.limits if limits is None else limits)} if caches else {}
+        names = {**CACHES, **(self.limits if limits is None else limits)} if caches else NO_CACHES
         write(cfg, json.dumps({**CONFIGS[config], "names": names}).encode())
         out = os.path.join(self.gate.out, tag + ".mlir")
         main = self.gate.edits.get(edit, {}).get("main", "Main.elm")

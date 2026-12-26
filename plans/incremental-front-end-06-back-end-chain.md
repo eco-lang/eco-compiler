@@ -1,7 +1,7 @@
 ---
 status: partial
-updated: 2026-12-24
-remaining: "E1 (audit, timings, go/no-go) is done: go. E2 (design) is next and needs the user's ruling reversing M32 (1); E3 and E4 follow E2."
+updated: 2026-12-26
+remaining: "E1 is done: go. The user approved stages A and B (D1, D2). Stage A: A0 is measured (go), A1 is done and A2 half done, both in a copy of the sources outside the tree; results in the E2 design, section 13a. Left: the rest of A2, A3 to A6, then stage B."
 ---
 
 # Part 06: the back end lowers only what changed
@@ -153,6 +153,18 @@ the back end's summaries and the unit-key memo, not the front end's keys.
 | **E4** | Reuse: cached lowered fragments and summaries; fragments parsed on demand; a verify mode that runs the whole-module lowering anyway and compares every summary-decided fact (GC leaf, capacity covered, reachability, split facts, unit plan, stub table, data unit) and every unit digest. | Output and behaviour identical; one warm run against E1; a perturbation test per pass (change something outside a fragment that the pass reads, and require a miss); the JIT cache's tamper tests extended to the new entry kinds; `jit-locality`; the tier legs; the no-edit warm run no slower than E1's figure. |
 
 Ahead-of-time builds (`eco make`) are not a step here: they have no object cache yet.
+
+**D1 is answered: yes (user ruling 2026-12-25).** `eco run` reuses the saved lowering of unchanged fragments and does not lower the whole
+program again before `main`. This is stage A of the E2 design: the whole lowered program is still in memory before `main`, and
+every whole-program decision is still made from its IR on every run.
+
+**D2 is answered: yes (user ruling 2026-12-25).** The whole-program decisions may come from cached summaries too (stage B), which lifts
+M32 (1) in full. Stage A is still built and measured first, since B stands on it. D3 (exit code 125) and D4 (512 MB for the fragments)
+were put to the user as what will be done unless they object; neither has been ruled on.
+
+**The verify mode is a switch (user ruling 2026-12-25).** It is on while the cached decisions are being proven, in the gates and in daily
+use. Once it has stayed silent long enough to be trusted, it goes off by default, so that an ordinary run does not pay for the
+whole-module lowering. It stays available for the gates and for looking into a fault. When it goes off is the user's decision.
 
 ## Risks
 

@@ -1,7 +1,7 @@
 ---
 status: partial
-updated: 2026-12-24
-remaining: "C7 (bootstrap integration, and the decision to turn the cache on by default). C0 to C6 are done (2026-12-24, uncommitted, snapshots p04-c1 to p04-c5 and p05-s8); the cache is off by default (names.unitCache); G8 slice perturbation is not run"
+updated: 2026-12-26
+remaining: "G8, the slice perturbation, is not run. C0 to C7 are done; the cache is on by default since 2026-12-26 (part 05, 'S16 as built')"
 ---
 
 # Part 04: the MLIR fragment cache
@@ -197,7 +197,7 @@ Each step builds and is testable on its own.
 | **C4** (**done 2026-12-23**, see "C4 and C5 as built") | The store: one content store and one action cache under `mlir-cache/`, with a written format: an entry header with kind, key, sizes and checksums; self-identifying entries; one-file entries for fragments and packed entries for small records; its own atomic writer (write beside the target, then rename). Entry kinds are open-ended: unit key records and fragments now, spec records in part 05. No reuse yet: this step writes and reads back. | Round-trip tests; G5 poisoning on the store alone; cold-build write cost (the existing atomic writer syncs every file, and a cold build writes about 1,000: batch or skip the sync for cache files if it shows) |
 | **C5** (**done 2026-12-23**, off by default, see "C4 and C5 as built") | Reuse: lookup, skip generation on a hit, the verify mode, the cache setting (opt-in) | G1, G2, G5, G9. Warm one-edit MLIR-phase time against C0. |
 | **C6** (**done 2026-12-24** as step S8 of part 05, see "C6 as built") | Manifests, garbage collection (mark and sweep from the last three manifests, with an age grace period), a size cap, stamp cleanup, cache counters in `--stats`. A hit refreshes its fragment's modification time, so the sweep cannot delete a fragment a build has just decided to use. Builds into one directory are already serialised by the build-directory lock. | A sweep test over several builds |
-| **C7** | The existing fixed-point stages run with the fragment cache off (with it on, a later stage could reuse an earlier stage's fragments and the fixed point would compare a bundle with itself). The bootstrap gains a separate incremental step: build, apply a fixed source edit, rebuild warm, and compare with a cold build of the edited tree. A fuzzed edit replay as a local gate. | G6 |
+| **C7** (done 2026-12-26; part 05, "S16 as built") | The existing fixed-point stages run with the fragment cache off (with it on, a later stage could reuse an earlier stage's fragments and the fixed point would compare a bundle with itself). The bootstrap gains a separate incremental step: build, apply a fixed source edit, rebuild warm, and compare with a cold build of the edited tree. A fuzzed edit replay as a local gate. | G6 |
 | **C8** | Hand-off to the back end: moved to part 06. Keying JIT units from front-end hashes was planned here, but a review showed it cannot stand alone: unit modules are cut after the back end's whole lowering, which stamps facts and creates functions the front end has no hash for; the JIT cache's invariants define a unit's key as a digest of the module actually lowered; and the digest work it would save is small where it has been measured (0.19 s summed over threads of a 2.62 s warm run of the JIT plan's benchmark program). | — |
 
 ### C0 and C1 as built (2026-12-22)
@@ -475,7 +475,7 @@ list, one at a time. It never deletes directories recursively.
 ### C4 and C5 as built (2026-12-23)
 
 **A warm build now takes unchanged units from disk and generates only the others, and its output is
-byte-identical to a build without the cache.** It is **off by default** until C7:
+byte-identical to a build without the cache.** It was **off by default** until C7 (2026-12-26):
 `{ "names": { "unitCache": "on" } }` turns it on, `"verify"` generates everything and compares it
 with the cache, `--no-cache` turns it off. The setting has no token in `Config.hash`, since it
 changes no output. Rule: **CGEN_118**. Snapshots: `p04-c4` (the store, `off` and `verify` only) and
