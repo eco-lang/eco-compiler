@@ -1,6 +1,7 @@
 //===- EcoPipeline.cpp - Shared Eco lowering pipeline ---------------------===//
 
 #include "EcoPipeline.h"
+#include "Passes/EcoSymbolScan.h"
 #include "Passes.h"
 
 #include <cstdlib>
@@ -152,7 +153,7 @@ static bool ecoMlirCseEnabled() { return envSwitch("ECO_MLIR_CSE", false); }
 /// Returns whether to run `EcoFoldProject`: yes, unless `ECO_MLIR_FOLD` is exactly `0`.
 static bool ecoFoldProjectEnabled() { return envSwitch("ECO_MLIR_FOLD", true); }
 
-void buildEcoToOptPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
+void buildPartEarlyPipeline(PassManager &pm, const EcoPipelineOptions &opts, UnwindExchange *unwind) {
     buildEcoToEcoPipeline(pm, opts);
 
     // Stage 2. The control flow it creates is scf. No pass creates cf ops before Stage 3.
@@ -160,12 +161,17 @@ void buildEcoToOptPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     pm.addPass(eco::createEcoControlFlowToSCFPass());
     // After the conversion to scf, because it matches scf.while loops, and before EcoMarkGCLeafCalls and EcoGCPrepare,
     // which must see the runtime calls it inserts.
-    pm.addPass(eco::createEcoListTemplatePass());
-    // Measures how well GC freedom could be decided before the span templates expand, so it runs just before them.
-    pm.addPass(eco::createEcoEarlyGcFreeCensusPass());
+    pm.addPass(eco::createEcoListTemplatePass(unwind));
+    // Measures how well GC freedom could be decided before the span templates expand, so it runs just before them. It
+    // looks at the calls of the whole program, so a part is not measured.
+    if (!unwind)
+        pm.addPass(eco::createEcoEarlyGcFreeCensusPass());
     // Before EcoMarkGCLeafCalls, EcoGCPrepare and SpanToLLVM, which process the calls and span ops it emits.
     pm.addPass(eco::createEcoSpanTemplatePass());
+}
 
+/// Adds to `pm` the folds of the M4 slot.
+static void addFoldPasses(PassManager &pm) {
     // The M4 slot. No canonicalizer pass is added before it or in it, so the folds of eco ops that are wanted here have
     // a pass of their own. EcoFoldProject is a module pass, not one nested on functions, because it processes functions
     // in parallel chunks itself.
@@ -175,8 +181,13 @@ void buildEcoToOptPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
         pm.addNestedPass<func::FuncOp>(createCSEPass());
 }
 
-void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
-    buildEcoToOptPipeline(pm, opts);
+void buildEcoToOptPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
+    buildPartEarlyPipeline(pm, opts, nullptr);
+    addFoldPasses(pm);
+}
+
+void buildPartLatePipeline(PassManager &pm, PartProducts *part) {
+    addFoldPasses(pm);
 
     // Stage 2.5. EcoMarkGCLeafCalls comes after every pass that adds an eco.call of a kernel function, so that it sees
     // those calls too. It marks the ones whose callee is declared eco.gc_leaf, such as the calls to
@@ -189,7 +200,7 @@ void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
 
     // Stage 3.
     pm.addPass(eco::createSpanToLLVMPass());
-    pm.addPass(eco::createEcoToLLVMPass());
+    pm.addPass(eco::createEcoToLLVMPass(part));
     // After EcoToLLVM, which has turned list projections into the marker and runtime calls it looks for,
     // and before EcoTailConversions, because it rewrites scf.while loops.
     pm.addPass(eco::createEcoListCursorPass());
@@ -201,21 +212,31 @@ void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     // One module pass does the work of MLIR's separate scf, arith, cf and cast-reconciliation passes, on functions in
     // parallel.
     pm.addPass(eco::createEcoTailConversionsPass());
+}
+
+void buildProgramPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
+    std::shared_ptr<symscan::ProgramScan> scan = opts.scan ? opts.scan : std::make_shared<symscan::ProgramScan>();
     // Before EcoCapHoistPlan and EcoGcFreePropagation, so that they see the module without the functions this pass
     // erases and with the linkage it sets.
     if (opts.reachability && !opts.capRoots.empty()) {
         const char *e = ::getenv("ECO_REACH_MLIR");
         if (!(e && e[0] == '0' && e[1] == '\0'))
-            pm.addPass(eco::createEcoReachabilityPass(opts.capRoots));
+            pm.addPass(eco::createEcoReachabilityPass(opts.capRoots, scan));
     }
     // After every pass that adds calls, so that the plan accounts for them all.
     pm.addPass(eco::createEcoCapHoistPlanPass(opts.capClosedWorld,
-                                              opts.capRoots));
+                                              opts.capRoots, scan));
     // Reads the eco-cap-covered attribute of the plan. No pass that changes function bodies may come after it: a
     // later rewrite could make a stamp false.
-    pm.addPass(eco::createEcoGcFreePropagationPass());
+    pm.addPass(eco::createEcoGcFreePropagationPass(scan));
     // Compares the early census with the stamps just made; changes no body.
     pm.addPass(eco::createEcoEarlyGcFreeCensusReportPass());
+}
+
+void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
+    buildPartEarlyPipeline(pm, opts, nullptr);
+    buildPartLatePipeline(pm, nullptr);
+    buildProgramPipeline(pm, opts);
 }
 
 EcoPipelineOptions closedWorldPipelineOptions() {

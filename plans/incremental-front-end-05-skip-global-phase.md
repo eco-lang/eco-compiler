@@ -1568,6 +1568,15 @@ The digests of S15b, about 3 s after e1 as `StageDump` makes them, are to be mad
 S15's second file changes the picture. The settle passes, the merge and the naming (2.0 s), which go over the registry, are not in the 11 s and
 are not saved by S15 either.
 
+**Measured again after S16 (2026-12-26, from the log of nl-e1, 27.5 s):** the parts above came to 12.4 s: id assignment 4.2, state
+file 2.0 + 2.3, parse, check and build 2.3, typed graph 1.2, pre-mono passes 0.4. Only 6 of 57,131 specs were translated and 2 of
+554 units generated.
+
+**Also fixed costs, for the same pass:** code generation takes 3.8 s, of which the two units are about 0.05 s. The unit keys (the
+slices of all 45,581 specs) take 1.9 s; the 33 fragments that belong to no unit about 0.7 s, generated and encoded anew in every
+build; cache lookup and replay 0.7 s; tables and the unit plan 0.4 s. Keeping the 33 fragments when their inputs are unchanged
+looks the easier of the two large ones (not tried). Skipping keys needs to know which specs are unchanged, as S15c did.
+
 ### S15, how it will be built (2026-12-25)
 
 **What it can save.** After e1, with S4 and S9, a build takes 24.0 s: 7.3 s before monomorphization

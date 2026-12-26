@@ -42,6 +42,8 @@
 
 #include "EcoToLLVMInternal.h"
 #include "EcoSymbolGraph.h"
+#include "EcoSymbolScan.h"
+#include "EcoDeferredBodies.h"
 #include "EcoParallel.h"
 #include "../dialect/EcoDialect.h"
 #include "../dialect/EcoOps.h"
@@ -239,9 +241,118 @@ LogicalResult checkAggregateBoundaries(ModuleOp module) {
     return failure(bad);
 }
 
+/// Runs the jobs of `bodies` and builds the ops of `topLog`, in parallel, and puts the ops at the start of the module in log
+/// order. `runtime` must not refer to either vector any more, and is not frozen afterwards.
+void buildLoggedArtifacts(EcoRuntime &runtime, std::vector<std::function<void()>> &bodies,
+                          std::vector<EcoRuntime::TopLevelEntry> &topLog) {
+    if (bodies.empty() && topLog.empty())
+        return;
+    MLIRContext *ctx = runtime.ctx;
+    ModuleOp module = runtime.module;
+    std::vector<Operation *> made(topLog.size());
+    runtime.freeze();
+    const size_t nb = bodies.size();
+    eco::forEachChunk(ctx, nb + topLog.size(),
+                      [&](size_t lo, size_t hi) {
+        for (size_t i = lo; i < hi; ++i) {
+            if (i < nb) {
+                bodies[i]();
+                continue;
+            }
+            auto &e = topLog[i - nb];
+            made[i - nb] = e.op ? e.op : e.make();
+        }
+    });
+    runtime.frozen = false;
+    Block *top = module.getBody();
+    for (size_t i = 0; i < topLog.size(); ++i) {
+        top->push_front(made[i]);
+        if (topLog[i].cache)
+            runtime.cacheSymbol(made[i]);
+    }
+    runtime.pendingSymbols.clear();
+}
+
+/// Moves the eval layouts of `module`, sorted by name, in front of the first other top-level op, so that the output does not
+/// depend on the order in which they were found to be needed. They are referred to only by name.
+void sortEvalLayoutsFirst(ModuleOp module) {
+    SmallVector<LLVM::GlobalOp> layouts;
+    Operation *anchor = nullptr;
+    for (Operation &op : *module.getBody()) {
+        auto g = dyn_cast<LLVM::GlobalOp>(&op);
+        if (g && g.getSymName().starts_with("__eco_eval_layout_"))
+            layouts.push_back(g);
+        else if (!anchor)
+            anchor = &op;
+    }
+    if (anchor && !layouts.empty()) {
+        llvm::sort(layouts, [](LLVM::GlobalOp a, LLVM::GlobalOp b) {
+            return a.getSymName() < b.getSymName();
+        });
+        for (LLVM::GlobalOp g : layouts)
+            g->moveBefore(anchor);
+    }
+}
+
+/// Erases the external functions of `module` that no op refers to. They include the runtime functions that
+/// pre-materialization declared and nothing uses.
+void eraseUnusedDeclarations(ModuleOp module) {
+    MLIRContext *ctx = module.getContext();
+    // Each chunk of top-level ops marks the candidates that its ops refer to in a bit vector of its own, so
+    // the chunks can be walked in parallel. The walk enters nested symbol tables, so uses there count too.
+    // `forEachSymbolRef` is used because it builds no attribute dictionary for each op.
+    llvm::DenseMap<StringAttr, unsigned> cand;
+    SmallVector<LLVM::LLVMFuncOp> candFns;
+    for (LLVM::LLVMFuncOp fn : module.getOps<LLVM::LLVMFuncOp>())
+        if (fn.isExternal()) {
+            cand.try_emplace(fn.getSymNameAttr(), candFns.size());
+            candFns.push_back(fn);
+        }
+    SmallVector<Operation *> tops;
+    for (Operation &op : *module.getBody())
+        tops.push_back(&op);
+    const size_t nChunks = std::max<size_t>(
+        1, std::min<size_t>(tops.size(), 8 * ctx->getNumThreads()));
+    SmallVector<llvm::BitVector> chunkUsed(
+        nChunks, llvm::BitVector(candFns.size()));
+    auto scan = [&](size_t c) {
+        size_t lo = tops.size() * c / nChunks;
+        size_t hi = tops.size() * (c + 1) / nChunks;
+        auto &used = chunkUsed[c];
+        for (size_t i = lo; i < hi; ++i)
+            tops[i]->walk([&](Operation *o) {
+                eco::symgraph::forEachSymbolRef(
+                    o, [&](SymbolRefAttr ref, bool) {
+                        auto it = cand.find(ref.getRootReference());
+                        if (it != cand.end())
+                            used.set(it->second);
+                    });
+            });
+    };
+    if (ctx->isMultithreadingEnabled())
+        mlir::parallelFor(ctx, 0, nChunks, scan);
+    else
+        for (size_t c = 0; c < nChunks; ++c)
+            scan(c);
+    llvm::BitVector used(candFns.size());
+    for (auto &cu : chunkUsed)
+        used |= cu;
+    SmallVector<LLVM::LLVMFuncOp> deadDecls;
+    for (size_t i = 0; i < candFns.size(); ++i)
+        if (!used.test(i))
+            deadDecls.push_back(candFns[i]);
+    for (LLVM::LLVMFuncOp fn : deadDecls)
+        fn.erase();
+}
+
 /// The `eco-to-llvm` module pass. The file comment describes its steps, and `eco::createEcoToLLVMPass` its contract.
 struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoToLLVMPass)
+
+    explicit EcoToLLVMPass(eco::PartProducts *part = nullptr) : part(part) {}
+
+    /// Where to describe what is left to `linkProgramParts`, or null when the module is a whole program. Not owned.
+    eco::PartProducts *part;
 
     StringRef getArgument() const override { return "eco-to-llvm"; }
 
@@ -286,6 +397,7 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
 
         // Nothing reads `cfCtx`; `convertChunk` makes the `EcoCFContext` that the patterns use.
         EcoRuntime runtime(module);
+        runtime.part = part;
         EcoCFContext cfCtx;
         cfCtx.clear();
 
@@ -354,7 +466,7 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
 
         // Descriptors are lowered here because that adds globals to the module, which must not happen while Stage 2
         // converts bodies in parallel. Ops in the bodies refer to those globals by name.
-        if (failed(lowerTypeDescs(module))) {
+        if (failed(lowerTypeDescs(module, part))) {
             signalPassFailure();
             return;
         }
@@ -522,30 +634,7 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
             ecoStageReport("2b.4 closure artifacts (plan)");
             runtime.deferredBodies = nullptr;
             runtime.topLog = nullptr;
-            if (!bodies.empty() || !topLog.empty()) {
-                std::vector<Operation *> made(topLog.size());
-                runtime.freeze();
-                const size_t nb = bodies.size();
-                eco::forEachChunk(ctx, nb + topLog.size(),
-                                  [&](size_t lo, size_t hi) {
-                    for (size_t i = lo; i < hi; ++i) {
-                        if (i < nb) {
-                            bodies[i]();
-                            continue;
-                        }
-                        auto &e = topLog[i - nb];
-                        made[i - nb] = e.op ? e.op : e.make();
-                    }
-                });
-                runtime.frozen = false;
-                Block *top = module.getBody();
-                for (size_t i = 0; i < topLog.size(); ++i) {
-                    top->push_front(made[i]);
-                    if (topLog[i].cache)
-                        runtime.cacheSymbol(made[i]);
-                }
-                runtime.pendingSymbols.clear();
-            }
+            buildLoggedArtifacts(runtime, bodies, topLog);
             ecoStageReport("2b.5 artifacts built (parallel) + inserted");
         }
         // From here until the epilogue, creating a symbol that pre-materialization missed fails an assertion. In a
@@ -696,26 +785,7 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
         // The epilogue creates symbols, on this thread.
         runtime.frozen = false;
 
-        // The eval layouts are moved, sorted by name, in front of the first other top-level op, so that the output
-        // does not depend on the order in which they were found to be needed. They are referred to only by name.
-        {
-            SmallVector<LLVM::GlobalOp> layouts;
-            Operation *anchor = nullptr;
-            for (Operation &op : *module.getBody()) {
-                auto g = dyn_cast<LLVM::GlobalOp>(&op);
-                if (g && g.getSymName().starts_with("__eco_eval_layout_"))
-                    layouts.push_back(g);
-                else if (!anchor)
-                    anchor = &op;
-            }
-            if (anchor && !layouts.empty()) {
-                llvm::sort(layouts, [](LLVM::GlobalOp a, LLVM::GlobalOp b) {
-                    return a.getSymName() < b.getSymName();
-                });
-                for (LLVM::GlobalOp g : layouts)
-                    g->moveBefore(anchor);
-            }
-        }
+        sortEvalLayoutsFirst(module);
 
         // The function definitions are processed in parallel below, and that work must not add to the module. So
         // the symbols it needs that do not exist yet are made first: the slots of string literals and the
@@ -786,58 +856,16 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
 
         ecoStageReport("4. GC-strategy + shadow-root walks");
 
-        createGlobalRootInitFunction(module, runtime);
-        if (hasMain) createProgramInfo(module, programFlagsType, programFlagsDesc);
-
-        // External functions that no op refers to are erased. They include the runtime functions that
-        // pre-materialization declared and nothing uses.
-        {
-            // Each chunk of top-level ops marks the candidates that its ops refer to in a bit vector of its own, so
-            // the chunks can be walked in parallel. The walk enters nested symbol tables, so uses there count too.
-            // `forEachSymbolRef` is used because it builds no attribute dictionary for each op.
-            llvm::DenseMap<StringAttr, unsigned> cand;
-            SmallVector<LLVM::LLVMFuncOp> candFns;
-            for (LLVM::LLVMFuncOp fn : module.getOps<LLVM::LLVMFuncOp>())
-                if (fn.isExternal()) {
-                    cand.try_emplace(fn.getSymNameAttr(), candFns.size());
-                    candFns.push_back(fn);
-                }
-            SmallVector<Operation *> tops;
-            for (Operation &op : *module.getBody())
-                tops.push_back(&op);
-            const size_t nChunks = std::max<size_t>(
-                1, std::min<size_t>(tops.size(), 8 * ctx->getNumThreads()));
-            SmallVector<llvm::BitVector> chunkUsed(
-                nChunks, llvm::BitVector(candFns.size()));
-            auto scan = [&](size_t c) {
-                size_t lo = tops.size() * c / nChunks;
-                size_t hi = tops.size() * (c + 1) / nChunks;
-                auto &used = chunkUsed[c];
-                for (size_t i = lo; i < hi; ++i)
-                    tops[i]->walk([&](Operation *o) {
-                        eco::symgraph::forEachSymbolRef(
-                            o, [&](SymbolRefAttr ref, bool) {
-                                auto it = cand.find(ref.getRootReference());
-                                if (it != cand.end())
-                                    used.set(it->second);
-                            });
-                    });
-            };
-            if (ctx->isMultithreadingEnabled())
-                mlir::parallelFor(ctx, 0, nChunks, scan);
-            else
-                for (size_t c = 0; c < nChunks; ++c)
-                    scan(c);
-            llvm::BitVector used(candFns.size());
-            for (auto &cu : chunkUsed)
-                used |= cu;
-            SmallVector<LLVM::LLVMFuncOp> deadDecls;
-            for (size_t i = 0; i < candFns.size(); ++i)
-                if (!used.test(i))
-                    deadDecls.push_back(candFns[i]);
-            for (LLVM::LLVMFuncOp fn : deadDecls)
-                fn.erase();
+        if (part) {
+            part->hasMain = hasMain;
+            part->flagsType = programFlagsType;
+            part->flagsDesc = programFlagsDesc;
+        } else {
+            createGlobalRootInitFunction(module, runtime);
+            if (hasMain) createProgramInfo(module, programFlagsType, programFlagsDesc);
         }
+
+        eraseUnusedDeclarations(module);
         // This also covers `createProgramInfo` and the erasure above.
         ecoStageReport("5. createGlobalRootInitFunction");
     }
@@ -849,8 +877,98 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
 // Pass Registration
 //===----------------------------------------------------------------------===//
 
-std::unique_ptr<Pass> eco::createEcoToLLVMPass() {
-    return std::make_unique<EcoToLLVMPass>();
+std::unique_ptr<Pass> eco::createEcoToLLVMPass(PartProducts *part) {
+    return std::make_unique<EcoToLLVMPass>(part);
+}
+
+LogicalResult eco::linkProgramParts(ModuleOp module, ArrayRef<PartProducts> parts, symscan::ProgramScan &scan) {
+    MLIRContext *ctx = module.getContext();
+    OpBuilder builder(ctx);
+
+    // The parts' tables are each in key order. Sorting them together, stably, gives the order of the whole program.
+    std::vector<const PartProducts::TypeDesc *> descs;
+    for (const PartProducts &p : parts)
+        for (const PartProducts::TypeDesc &d : p.typeDescs)
+            descs.push_back(&d);
+    if (!descs.empty()) {
+        llvm::stable_sort(descs, [](const auto *a, const auto *b) { return a->key < b->key; });
+        std::vector<std::string> names;
+        for (const PartProducts::TypeDesc *d : descs)
+            names.push_back(d->name);
+        Operation *last = module.lookupSymbol(names.back());
+        if (!last)
+            return module.emitError("no type descriptor ") << names.back();
+        builder.setInsertionPointAfter(last);
+        createTypeRoots(builder, module.lookupSymbol(names.front())->getLoc(), names);
+    }
+
+    EcoRuntime runtime(module);
+    runtime.scan = &scan;
+    for (const PartProducts &p : parts) {
+        for (const PartProducts::Signature &s : p.signatures) {
+            SatSiteSig sig{s.count, s.kinds, s.resultKind};
+            if (!llvm::is_contained(runtime.satSigs, sig))
+                runtime.satSigs.push_back(sig);
+        }
+        for (const auto &c : p.leastCaptured) {
+            auto [it, inserted] = runtime.minCaptured.try_emplace(c.getKey(), c.getValue());
+            if (!inserted)
+                it->second = std::min(it->second, c.getValue());
+        }
+    }
+    std::vector<const PartProducts::Descriptor *> evalDescs;
+    llvm::StringMap<const PartProducts::Descriptor *> byName;
+    for (const PartProducts &p : parts)
+        for (const PartProducts::Descriptor &d : p.descriptors) {
+            auto [it, inserted] = byName.try_emplace(d.name, &d);
+            if (inserted)
+                evalDescs.push_back(&d);
+            else if (!(*it->second == d))
+                return module.emitError("two parts of the program disagree about ") << d.name;
+        }
+    {
+        std::vector<std::function<void()>> bodies;
+        std::vector<EcoRuntime::TopLevelEntry> topLog;
+        runtime.ensureSymCache();
+        runtime.deferredBodies = &bodies;
+        runtime.topLog = &topLog;
+        remakeEvalDescs(builder, runtime, evalDescs);
+        runtime.deferredBodies = nullptr;
+        runtime.topLog = nullptr;
+        buildLoggedArtifacts(runtime, bodies, topLog);
+    }
+    for (LLVM::LLVMFuncOp f : module.getOps<LLVM::LLVMFuncOp>())
+        if (!f.isExternal() && !f.getGarbageCollector())
+            f.setGarbageCollector("eco-gc");
+    sortEvalLayoutsFirst(module);
+
+    createGlobalRootInitFunction(module, runtime);
+    for (const PartProducts &p : parts)
+        if (p.hasMain)
+            createProgramInfo(module, p.flagsType, p.flagsDesc);
+
+    // The descriptors were made again, so the scans from the parts are of others.
+    for (const PartProducts::Descriptor *d : evalDescs)
+        scan.symbols.erase(StringAttr::get(ctx, d->name));
+    symscan::completeScan(module, scan);
+
+    // As `eraseUnusedDeclarations` does, but from the scans.
+    llvm::DenseSet<StringAttr> used;
+    auto use = [&](const symscan::SymbolScan &s) {
+        for (const symscan::Ref &r : s.refs)
+            used.insert(s.names[r.name]);
+    };
+    for (auto &s : scan.symbols)
+        use(s.second);
+    for (const symscan::SymbolScan &s : scan.others)
+        use(s);
+    for (LLVM::LLVMFuncOp f : llvm::make_early_inc_range(module.getOps<LLVM::LLVMFuncOp>()))
+        if (!scan.defines(f.getSymNameAttr()) && !used.contains(f.getSymNameAttr())) {
+            if (scan.bodies)
+                scan.bodies->forget(f);
+            f.erase();
+        }
+    return success();
 }
 
 std::unique_ptr<TypeConverter> eco::createEcoToLLVMTypeConverter(MLIRContext *ctx) {

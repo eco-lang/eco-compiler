@@ -20,6 +20,8 @@
 //===----------------------------------------------------------------------===//
 #include "../Passes.h"
 #include "EcoSymbolGraph.h"
+#include "EcoSymbolScan.h"
+#include "EcoDeferredBodies.h"
 #include "EcoParallel.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -52,8 +54,9 @@ struct EcoReachabilityPass
     /// Creates a pass with no roots, which changes nothing.
     EcoReachabilityPass() = default;
     /// Creates a pass whose roots are the symbols named in `roots`.
-    explicit EcoReachabilityPass(std::vector<std::string> roots)
-        : roots(std::move(roots)) {}
+    EcoReachabilityPass(std::vector<std::string> roots,
+                        std::shared_ptr<eco::symscan::ProgramScan> scan)
+        : roots(std::move(roots)), scan(std::move(scan)) {}
     /// Creates a pass with the same roots as `o`. MLIR copies a pass to clone it.
     EcoReachabilityPass(const EcoReachabilityPass &o)
         : PassWrapper(o), roots(o.roots) {}
@@ -66,6 +69,8 @@ struct EcoReachabilityPass
     /// The roots' symbol names in the MLIR module, which can differ from their
     /// names in the output.
     std::vector<std::string> roots;
+    /// The scan shared with other passes, or null.
+    std::shared_ptr<eco::symscan::ProgramScan> scan;
 
     void runOnOperation() override;
 };
@@ -77,7 +82,10 @@ void EcoReachabilityPass::runOnOperation() {
     if (roots.empty())
         return;
 
-    eco::symgraph::Graph g = eco::symgraph::build(module);
+    eco::symscan::ProgramScan own;
+    const eco::symscan::ProgramScan &scans =
+        eco::symscan::scanOnce(module, scan.get(), own);
+    eco::symgraph::Graph g = eco::symgraph::build(module, scans);
 
     std::vector<char> isRoot(g.nodes.size(), 0), reached(g.nodes.size(), 0);
     std::vector<uint32_t> q;
@@ -156,8 +164,11 @@ void EcoReachabilityPass::runOnOperation() {
                 r.getBlocks().clear();
             }
     });
-    for (Operation *op : dead)
+    for (Operation *op : dead) {
+        if (scans.bodies)
+            scans.bodies->forget(op);
         op->erase();
+    }
 
     unsigned nInternalized = 0;
     for (size_t i = 0; i < g.nodes.size(); ++i) {
@@ -210,7 +221,9 @@ void EcoReachabilityPass::runOnOperation() {
 
 namespace eco {
 std::unique_ptr<mlir::Pass>
-createEcoReachabilityPass(std::vector<std::string> roots) {
-    return std::make_unique<EcoReachabilityPass>(std::move(roots));
+createEcoReachabilityPass(std::vector<std::string> roots,
+                          std::shared_ptr<symscan::ProgramScan> scan) {
+    return std::make_unique<EcoReachabilityPass>(std::move(roots),
+                                                 std::move(scan));
 }
 } // namespace eco

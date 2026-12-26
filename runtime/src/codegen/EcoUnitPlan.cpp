@@ -1,11 +1,6 @@
 //===- EcoUnitPlan.cpp - Cut a program into lazily lowered units ----------===//
 //
-// The blocks on every path from a function's entry to a return are the entry and its chain of immediate
-// post-dominators, in the control-flow graph limited to blocks that can be reached and can reach a return. The
-// post-dominators are found with the iterative algorithm of Cooper, Harvey and Kennedy, run on the reversed graph
-// from a virtual exit that joins all the returns. Loops are the strongly connected components found by Tarjan's
-// algorithm, where a single block counts only if it branches to itself. The depth-first walk that orders the reversed
-// graph and Tarjan's algorithm are both written without recursion, so their depth is not limited by the call stack.
+// What the plan needs to know of a function's body comes from its `symscan::SymbolScan`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -15,6 +10,7 @@
 #include "Passes.h"
 
 #include "Passes/EcoParallel.h"
+#include "Passes/EcoSymbolScan.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
@@ -35,301 +31,13 @@ using namespace mlir;
 
 namespace eco {
 
-namespace {
-
-/// The control-flow graph of one function body. A block is identified by its position in the region.
-///
-/// It does not own the blocks, and is valid until the function's blocks or their terminators change.
-struct Cfg {
-    std::vector<Block *> blocks;
-    std::vector<std::vector<uint32_t>> succ, pred; ///< Each neighbour once, however many edges lead to it.
-    std::vector<char> isReturn;   ///< Whether each block ends in `llvm.return`.
-};
-
-/// Builds the control-flow graph of `body`, which may be empty.
-Cfg buildCfg(Region &body) {
-    Cfg c;
-    llvm::DenseMap<Block *, uint32_t> num;
-    for (Block &b : body) {
-        num[&b] = (uint32_t)c.blocks.size();
-        c.blocks.push_back(&b);
-    }
-    const size_t n = c.blocks.size();
-    c.succ.resize(n);
-    c.pred.resize(n);
-    c.isReturn.assign(n, 0);
-    for (uint32_t i = 0; i < n; ++i) {
-        Block *b = c.blocks[i];
-        if (b->empty())
-            continue;
-        Operation *term = &b->back();
-        if (isa<LLVM::ReturnOp>(term))
-            c.isReturn[i] = 1;
-        for (Block *s : term->getSuccessors()) {
-            uint32_t j = num.lookup(s);
-            if (std::find(c.succ[i].begin(), c.succ[i].end(), j) == c.succ[i].end()) {
-                c.succ[i].push_back(j);
-                c.pred[j].push_back(i);
-            }
-        }
-    }
-    return c;
-}
-
-/// Returns a flag for each block of `c`, set when a call in the block is certain to run with the function, in the sense
-/// of the file comment of EcoUnitPlan.h.
-std::vector<char> certainBlocks(const Cfg &c) {
-    const uint32_t n = (uint32_t)c.blocks.size();
-    std::vector<char> certain(n, 0);
-    if (n == 0)
-        return certain;
-
-    std::vector<char> reach(n, 0);
-    {
-        std::vector<uint32_t> work{0};
-        reach[0] = 1;
-        while (!work.empty()) {
-            uint32_t b = work.back();
-            work.pop_back();
-            for (uint32_t s : c.succ[b])
-                if (!reach[s]) {
-                    reach[s] = 1;
-                    work.push_back(s);
-                }
-        }
-    }
-    // R is the set of reachable blocks that can reach a return.
-    std::vector<char> inR(n, 0);
-    {
-        std::vector<uint32_t> work;
-        for (uint32_t b = 0; b < n; ++b)
-            if (reach[b] && c.isReturn[b]) {
-                inR[b] = 1;
-                work.push_back(b);
-            }
-        while (!work.empty()) {
-            uint32_t b = work.back();
-            work.pop_back();
-            for (uint32_t p : c.pred[b])
-                if (reach[p] && !inR[p]) {
-                    inR[p] = 1;
-                    work.push_back(p);
-                }
-        }
-    }
-
-    if (!inR[0]) {
-        certain[0] = 1;   // The function never returns.
-    } else {
-        // The virtual exit is numbered after the last block.
-        const uint32_t exitNode = n;
-        auto rsucc = [&](uint32_t b, auto &&f) {   // Visits successors in the reversed graph.
-            if (b == exitNode) {
-                for (uint32_t r = 0; r < n; ++r)
-                    if (inR[r] && c.isReturn[r])
-                        f(r);
-            } else {
-                for (uint32_t p : c.pred[b])
-                    if (inR[p])
-                        f(p);
-            }
-        };
-        std::vector<uint32_t> order;   // Post-order of the reversed graph.
-        std::vector<int> po(n + 1, -1);
-        {
-            std::vector<std::pair<uint32_t, std::vector<uint32_t>>> stack;
-            std::vector<char> seen(n + 1, 0);
-            auto children = [&](uint32_t b) {
-                std::vector<uint32_t> ch;
-                rsucc(b, [&](uint32_t x) { ch.push_back(x); });
-                std::reverse(ch.begin(), ch.end());
-                return ch;
-            };
-            seen[exitNode] = 1;
-            stack.push_back({exitNode, children(exitNode)});
-            while (!stack.empty()) {
-                auto &top = stack.back();
-                if (top.second.empty()) {
-                    po[top.first] = (int)order.size();
-                    order.push_back(top.first);
-                    stack.pop_back();
-                    continue;
-                }
-                uint32_t x = top.second.back();
-                top.second.pop_back();
-                if (!seen[x]) {
-                    seen[x] = 1;
-                    stack.push_back({x, children(x)});
-                }
-            }
-        }
-        // An immediate dominator in the reversed graph is an immediate post-dominator in `c`.
-        std::vector<int> idom(n + 1, -1);
-        idom[exitNode] = (int)exitNode;
-        auto intersect = [&](int a, int b) {
-            while (a != b) {
-                while (po[a] < po[b])
-                    a = idom[a];
-                while (po[b] < po[a])
-                    b = idom[b];
-            }
-            return a;
-        };
-        // Predecessors in the reversed graph are successors in `c` that are in R, and the virtual exit for a return
-        // block.
-        bool changed = true;
-        while (changed) {
-            changed = false;
-            for (auto it = order.rbegin(); it != order.rend(); ++it) {
-                uint32_t b = *it;
-                if (b == exitNode)
-                    continue;
-                int newIdom = -1;
-                auto consider = [&](uint32_t p) {
-                    if (idom[p] < 0)
-                        return;
-                    newIdom = newIdom < 0 ? (int)p : intersect((int)p, newIdom);
-                };
-                if (c.isReturn[b])
-                    consider(exitNode);
-                for (uint32_t s : c.succ[b])
-                    if (inR[s])
-                        consider(s);
-                if (newIdom >= 0 && idom[b] != newIdom) {
-                    idom[b] = newIdom;
-                    changed = true;
-                }
-            }
-        }
-        for (int b = 0; b != (int)exitNode && b >= 0; b = idom[b])
-            certain[b] = 1;
-    }
-
-    // The loops are taken over every reachable block, not only R, so one that is never left can count too.
-    std::vector<int> index(n, -1), low(n, 0), comp(n, -1);
-    std::vector<char> onStack(n, 0);
-    std::vector<uint32_t> sstack;
-    std::vector<std::vector<uint32_t>> comps;
-    int counter = 0;
-    for (uint32_t root = 0; root < n; ++root) {
-        if (!reach[root] || index[root] >= 0)
-            continue;
-        std::vector<std::pair<uint32_t, size_t>> call{{root, 0}};
-        index[root] = low[root] = counter++;
-        sstack.push_back(root);
-        onStack[root] = 1;
-        while (!call.empty()) {
-            auto &[v, k] = call.back();
-            if (k < c.succ[v].size()) {
-                uint32_t w = c.succ[v][k++];
-                if (index[w] < 0) {
-                    index[w] = low[w] = counter++;
-                    sstack.push_back(w);
-                    onStack[w] = 1;
-                    call.push_back({w, 0});
-                } else if (onStack[w]) {
-                    low[v] = std::min(low[v], index[w]);
-                }
-                continue;
-            }
-            if (low[v] == index[v]) {
-                std::vector<uint32_t> cc;
-                uint32_t w;
-                do {
-                    w = sstack.back();
-                    sstack.pop_back();
-                    onStack[w] = 0;
-                    comp[w] = (int)comps.size();
-                    cc.push_back(w);
-                } while (w != v);
-                comps.push_back(std::move(cc));
-            }
-            uint32_t done = v;
-            call.pop_back();
-            if (!call.empty())
-                low[call.back().first] = std::min(low[call.back().first], low[done]);
-        }
-    }
-    // Chosen before any block is added, so a block that is added only as part of a loop does not cause another loop
-    // to be added.
-    std::vector<char> addComp(comps.size(), 0);
-    for (size_t k = 0; k < comps.size(); ++k) {
-        const auto &cc = comps[k];
-        bool nontrivial = cc.size() > 1;
-        if (!nontrivial)
-            for (uint32_t s : c.succ[cc[0]])
-                nontrivial |= s == cc[0];
-        if (!nontrivial)
-            continue;
-        for (uint32_t b : cc) {
-            if (certain[b])
-                addComp[k] = 1;
-            for (uint32_t p : c.pred[b])
-                if (certain[p] && comp[p] != (int)k)
-                    addComp[k] = 1;
-        }
-    }
-    for (uint32_t b = 0; b < n; ++b)
-        if (comp[b] >= 0 && addComp[comp[b]])
-            certain[b] = 1;
-    return certain;
-}
-
-/// Returns the callees of the direct `llvm.call`s in the blocks of `c` that are flagged in `blocks`, in block and
-/// operation order, each once. A null `blocks` means every block. `func` is not used.
-std::vector<StringAttr> directCallees(LLVM::LLVMFuncOp func, const Cfg &c,
-                                      const std::vector<char> *blocks) {
-    std::vector<StringAttr> out;
-    llvm::DenseSet<StringAttr> seen;
-    for (uint32_t b = 0; b < c.blocks.size(); ++b) {
-        if (blocks && !(*blocks)[b])
-            continue;
-        c.blocks[b]->walk([&](LLVM::CallOp call) {
-            if (auto callee = call.getCalleeAttr())
-                if (seen.insert(callee.getAttr()).second)
-                    out.push_back(callee.getAttr());
-        });
-    }
-    (void)func;
-    return out;
-}
-
-/// Returns the first reason found not to rely on the JIT's lazy resolver to preserve the arguments of a call to `f`,
-/// or an empty string if none is found. It does not look inside a struct or array parameter.
-///
-/// The resolver saves the registers in which the C calling convention passes integer, pointer, `float` and `double`
-/// arguments. What the function refuses is another calling convention, a vector or `x86_fp80` parameter, and a
-/// parameter with one of the `inalloca`, `preallocated` or Swift attributes.
-std::string abiReason(LLVM::LLVMFuncOp f) {
-    if (f.getCConv() != LLVM::cconv::CConv::C)
-        return "calling convention " +
-               LLVM::cconv::stringifyCConv(f.getCConv()).str();
-    LLVM::LLVMFunctionType type = f.getFunctionType();
-    for (unsigned i = 0; i < type.getNumParams(); ++i) {
-        Type t = type.getParams()[i];
-        if (isa<VectorType>(t) || LLVM::isCompatibleVectorType(t))
-            return "vector parameter " + std::to_string(i);
-        if (isa<Float80Type>(t))
-            return "x86_fp80 parameter " + std::to_string(i);
-        for (const char *attr : {"llvm.inalloca", "llvm.preallocated", "llvm.swiftself",
-                                 "llvm.swifterror", "llvm.swiftasync"})
-            if (f.getArgAttr(i, attr))
-                return std::string(attr + 5) + " parameter " + std::to_string(i);
-    }
-    return "";
-}
-
-} // namespace
-
 std::vector<std::string> certainCallees(Operation *op) {
-    auto func = cast<LLVM::LLVMFuncOp>(op);
+    const symscan::SymbolScan scan = symscan::scanSymbol(op, [](StringAttr) { return nullptr; });
     std::vector<std::string> out;
-    if (func.getBody().empty())
-        return out;
-    Cfg c = buildCfg(func.getBody());
-    std::vector<char> certain = certainBlocks(c);
-    for (StringAttr s : directCallees(func, c, &certain))
-        out.push_back(s.getValue().str());
+    std::vector<char> seen(scan.names.size(), 0);
+    for (const symscan::Call &c : scan.calls)
+        if ((c.bits & symscan::CallHasCallee) && (c.bits & symscan::CallCertain) && !seen[c.name]++)
+            out.push_back(scan.names[c.name].getValue().str());
     return out;
 }
 
@@ -346,13 +54,15 @@ llvm::Expected<unsigned> unitMaxOpsFromEnvironment() {
     return (unsigned)v;
 }
 
-llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps) {
+llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps, symscan::ProgramScan *scan) {
     UnitPlan plan;
     plan.maxOps = maxOps;
     ProgramIndex &index = plan.index;
+    symscan::ProgramScan own;
+    const symscan::ProgramScan &scans = symscan::scanOnce(module, scan, own);
     std::vector<LLVM::LLVMFuncOp> funcs;
     for (auto f : module.getOps<LLVM::LLVMFuncOp>())
-        if (!f.isExternal())
+        if (scans.defines(f.getSymNameAttr()))
             funcs.push_back(f);
     const size_t n = funcs.size();
     index.functions.resize(n);
@@ -370,41 +80,37 @@ llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps) {
     // `named` holds the functions that each function names other than as the callee of a direct call.
     std::vector<std::vector<uint32_t>> allCallees(n), certain(n), named(n);
     MLIRContext *ctx = module.getContext();
-    // Appends the defined functions that the attributes of `op` name, except a call's callee.
-    auto namedBy = [&](Operation *op, std::vector<uint32_t> &out) {
-        const bool isCall = isa<LLVM::CallOp>(op);
-        for (NamedAttribute na : op->getAttrs()) {
-            if (isCall && na.getName() == "callee")
-                continue;
-            na.getValue().walk([&](SymbolRefAttr s) {
-                auto it = byAttr.find(s.getRootReference());
-                if (it != byAttr.end())
+    // Appends the defined functions that `s` names, except as the callee of a direct call.
+    auto namedBy = [&](const symscan::SymbolScan &s, std::vector<uint32_t> &out) {
+        for (const symscan::Ref &r : s.refs)
+            if (r.bits & symscan::RefNamed)
+                if (auto it = byAttr.find(s.names[r.name]); it != byAttr.end())
                     out.push_back(it->second);
-            });
-        }
     };
     eco::forEachChunk(ctx, n, [&](size_t lo, size_t hi) {
         for (size_t i = lo; i < hi; ++i) {
-            LLVM::LLVMFuncOp f = funcs[i];
-            uint64_t ops = 1;
-            f->walk([&](Operation *op) {
-                ++ops;
-                namedBy(op, named[i]);
-            });
+            const symscan::SymbolScan &s = *scans.find(funcs[i].getSymNameAttr());
+            namedBy(s, named[i]);
             IndexedFunction &fn = index.functions[i];
-            fn.ops = (uint32_t)std::min<uint64_t>(ops, UINT32_MAX);
-            fn.abiReason = abiReason(f);
+            fn.ops = (uint32_t)std::min<uint64_t>(s.ops, UINT32_MAX);
+            fn.abiReason = s.abiReason;
             fn.lazyCallable = fn.abiReason.empty();
-            Cfg c = buildCfg(f.getBody());
-            std::vector<char> cb = certainBlocks(c);
-            for (StringAttr s : directCallees(f, c, nullptr)) {
-                auto it = byAttr.find(s);
-                if (it != byAttr.end())
+            // Each callee once, in the order of its first call, and of its first call that is certain to run.
+            std::vector<char> seen(s.names.size(), 0), seenCertain(s.names.size(), 0);
+            for (const symscan::Call &c : s.calls) {
+                if (!(c.bits & symscan::CallHasCallee))
+                    continue;
+                const bool first = !seen[c.name], firstCertain = (c.bits & symscan::CallCertain) && !seenCertain[c.name];
+                if (!first && !firstCertain)
+                    continue;
+                seen[c.name] = 1;
+                seenCertain[c.name] |= firstCertain;
+                auto it = byAttr.find(s.names[c.name]);
+                if (it == byAttr.end())
+                    continue;
+                if (first)
                     allCallees[i].push_back(it->second);
-            }
-            for (StringAttr s : directCallees(f, c, &cb)) {
-                auto it = byAttr.find(s);
-                if (it != byAttr.end())
+                if (firstCertain)
                     certain[i].push_back(it->second);
             }
         }
@@ -414,14 +120,12 @@ llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps) {
     for (uint32_t i = 0; i < n; ++i)
         for (uint32_t t : named[i])
             taken[t] = 1;
-    for (auto g : module.getOps<LLVM::GlobalOp>())
-        if (!g.getInitializerRegion().empty())
-            g.getInitializerRegion().walk([&](Operation *op) {
-                std::vector<uint32_t> refs;
-                namedBy(op, refs);
-                for (uint32_t t : refs)
-                    taken[t] = 1;
-            });
+    for (auto g : module.getOps<LLVM::GlobalOp>()) {
+        std::vector<uint32_t> refs;
+        namedBy(*scans.find(g.getSymNameAttr()), refs);
+        for (uint32_t t : refs)
+            taken[t] = 1;
+    }
     std::vector<int64_t> soleCaller(n, -1);   // -1 for none, -2 for two or more.
     for (uint32_t f = 0; f < n; ++f)
         for (uint32_t g : allCallees[f])

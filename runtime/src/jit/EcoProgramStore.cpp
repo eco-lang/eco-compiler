@@ -53,11 +53,11 @@ public:
     ~HoldStream() override { flush(); }
 
 private:
-    /// The hold comes once, in the call that brings the bytes written to 4096 or more.
+    /// The hold comes once, in the call that brings the bytes written to 4096 or more, or in the first for a recipe.
     void write_impl(const char *ptr, size_t size) override {
         sink_.write(ptr, size);
         pos_ += size;
-        if (held_ || pos_ < 4096)
+        if (held_ || (pos_ < 4096 && store_.job_.recipe.empty()))
             return;
         held_ = true;
         switch (store_.job_.hold) {
@@ -223,7 +223,12 @@ void ProgramStore::run() {
         bool written = false;
         if (sink) {
             HoldStream os(*sink, *this);
-            llvm::Error err = writeProgramModule(job_.module, os, ProgramModuleFormat::Bytecode);
+            llvm::Error err = llvm::Error::success();
+            if (job_.recipe.empty())
+                err = writeProgramModule(job_.module, os, ProgramModuleFormat::Bytecode);
+            else
+                os << job_.recipe;
+            os.flush();
             written = !err;
             llvm::consumeError(std::move(err));
         }

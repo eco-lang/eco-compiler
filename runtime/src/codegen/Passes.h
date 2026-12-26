@@ -23,17 +23,31 @@
 #ifndef ECO_PASSES_H
 #define ECO_PASSES_H
 
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSet.h"
+#include "llvm/Support/LogicalResult.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mlir {
+namespace func {
+class FuncOp;
+} // namespace func
+class ModuleOp;
 class Pass;
 class TypeConverter;
 class MLIRContext;
 } // namespace mlir
+
+namespace eco::symscan {
+struct ProgramScan;
+}
 
 namespace eco {
 
@@ -160,6 +174,9 @@ std::unique_ptr<mlir::Pass> createJoinpointNormalizationPass();
 /// verified module. Ops that are not eligible are left as they are.
 std::unique_ptr<mlir::Pass> createEcoControlFlowToSCFPass();
 
+struct UnwindExchange;
+struct PartProducts;
+
 /// Creates a pass that rewrites code that builds a list one cons at a time. The rewritten code pushes each element on
 /// the runtime's list scratch stack and builds the list with one call at the end, which can produce chunks (runs of
 /// elements in one object) instead of a cell for each element.
@@ -167,7 +184,36 @@ std::unique_ptr<mlir::Pass> createEcoControlFlowToSCFPass();
 /// It rewrites two forms: `scf.while` loops that accumulate a list, and functions that cons onto the result of a call
 /// to themselves. It finds the first only in scf form, so it must run after the pass from
 /// `createEcoControlFlowToSCFPass`. It does nothing unless a `func.func` of the module carries `eco.list_chunks`.
-std::unique_ptr<mlir::Pass> createEcoListTemplatePass();
+///
+/// The second form is decided from the uses of the function in the whole program. `unwind`, if it is not null, splits that
+/// for a program whose parts are lowered alone; it must outlive the pass.
+std::unique_ptr<mlir::Pass> createEcoListTemplatePass(UnwindExchange *unwind = nullptr);
+
+/// What the pass from `createEcoListTemplatePass` tells and is told about functions that cons onto a call to themselves,
+/// when its module is one part of a program. Names are symbols, and a kind is the element kind of `eco.list_chunks`.
+///
+/// Each part is first run with `apply` false, which rewrites the loops and fills the three fields named "out". A function
+/// may be rewritten when its own part has it in `candidates`, no part has it in `barred`, and a part has it in `called`.
+/// Each part is then run again from its original form with `apply` true and those functions in `chosen`.
+struct UnwindExchange {
+    /// In: whether a function of the program carries `eco.list_chunks`. Without it the pass does nothing.
+    bool listChunks = false;
+    /// In: whether to rewrite what `chosen` names instead of filling the fields below it.
+    bool apply = false;
+    /// In: the functions of the program to rewrite, with their kinds.
+    llvm::StringMap<int64_t> chosen;
+    /// Out: the functions defined here whose bodies allow the rewrite, with their kinds.
+    llvm::StringMap<int64_t> candidates;
+    /// Out: the symbols used here in a way that forbids the rewrite, such as by a closure.
+    llvm::StringSet<> barred;
+    /// Out: the symbols that a function here other than the one named calls in a way that allows it.
+    llvm::StringSet<> called;
+};
+
+/// Returns whether an unused call of the constant `f`, which must have a body, can be erased. The pass from
+/// `createEcoFoldProjectPass` asks this of functions marked `eco.caf_memo`; it takes the answer from `eco.caf_pure` for a
+/// function that is only declared.
+bool isPureCafBody(mlir::func::FuncOp f);
 
 /// Creates a pass that expands high-level ops on arrays, Strings and lists into inline code, usually loops. They are
 /// the `eco.array.*`, `eco.string.*` and `eco.list.*` ops that take a callback, such as `map` and `foldl`;
@@ -259,7 +305,59 @@ std::unique_ptr<mlir::Pass> createEcoGCLivenessAuditPass();
 /// or other aggregate held as an SSA value that contains an `!eco.value` and is a function argument or result, a block
 /// argument, or a result of an op with regions. That check comes before any change, but a later failure can leave the
 /// module partly converted.
-std::unique_ptr<mlir::Pass> createEcoToLLVMPass();
+///
+/// `part` is not null when the module is one part of a program and outlives the pass. What depends on the whole program is
+/// then left out and described in `*part`, for `linkProgramParts` to add: the saturated-call entries, the table of type
+/// descriptors, `__eco_init_globals` and `__eco_program_info`. A function of another part must be declared with its type,
+/// and with `eco.caf_memo` if it carries that. The attribute `eco.list_chunks` must be on the module if any function of the
+/// program carries it.
+std::unique_ptr<mlir::Pass> createEcoToLLVMPass(PartProducts *part = nullptr);
+
+/// What the pass from `createEcoToLLVMPass` leaves for `linkProgramParts` to make when it lowers one part of a program.
+struct PartProducts {
+    /// An evaluator descriptor of the part, whose saturated-call entries are all null.
+    struct Descriptor {
+        std::string name;       ///< The symbol of the descriptor.
+        std::string generic;    ///< The symbol of its generic entry.
+        std::string target;     ///< The function that a saturated call reaches.
+        int64_t arity = 0;      ///< The stage arity.
+        uint64_t kinds = 0;     ///< The kinds of the parameters, 2 bits each.
+        uint8_t resultKind = 0; ///< The kind of the result.
+        /// Returns whether all fields are equal.
+        bool operator==(const Descriptor &o) const {
+            return name == o.name && generic == o.generic && target == o.target && arity == o.arity && kinds == o.kinds &&
+                   resultKind == o.resultKind;
+        }
+    };
+    /// The signature of a call site of a closure: the number of new arguments, their kinds, 2 bits each, and the kind of
+    /// the result.
+    struct Signature {
+        unsigned count = 0;
+        uint64_t kinds = 0;
+        uint8_t resultKind = 0;
+    };
+    /// A type descriptor of the part, with the key that orders the program's table of them.
+    struct TypeDesc {
+        std::pair<uint64_t, uint64_t> key;
+        std::string name;
+    };
+    std::vector<Descriptor> descriptors;
+    std::vector<Signature> signatures;      ///< Those of the part's call sites, each once.
+    llvm::StringMap<unsigned> leastCaptured; ///< For each closure target, the fewest captures that the part gives it.
+    std::vector<TypeDesc> typeDescs;
+    bool hasMain = false;                   ///< Whether the part defines or declares `main`.
+    uint32_t flagsType = 0xFFFFFFFFu;       ///< The type id in `eco.flags_type` of `main`, or this value for none.
+    std::string flagsDesc;                  ///< The descriptor symbol in `eco.flags_type` of `main`, or empty.
+};
+
+/// Adds to `module`, which holds the lowered parts of a program spliced together, what their lowering left out. `parts` are
+/// their products, in the order of the parts. Afterwards the module has what the pass from `createEcoToLLVMPass` would have
+/// made of the whole program, although top-level ops may be in another order.
+///
+/// Returns failure, with a diagnostic, if two parts disagree about a descriptor. The module is then changed only in part.
+///
+/// `scan` must have the scans of the symbols of the parts. Those of what is added here are added to it.
+llvm::LogicalResult linkProgramParts(mlir::ModuleOp module, llvm::ArrayRef<PartProducts> parts, symscan::ProgramScan &scan);
 
 /// Creates a pass that inserts a call of `eco_validate_nursery_hptr_bits` in front of each LLVM store of an i64 that is
 /// tagged `eco.boxed_slot`. Some lowerings put that tag on their direct stores of a boxed value, such as those into an
@@ -303,8 +401,10 @@ std::unique_ptr<mlir::Pass> createEcoTailConversionsPass();
 /// It must run after every pass that adds calls. It changes nothing when the module already has a plan, or when
 /// `ECO_ALLOC_HOIST` or `ECO_GCFREE_LEAF` is `0` (off) or `c` (census only). It fails on `eco-cap-*` attributes in a
 /// module without a plan, and on a definition that is already marked gc-leaf unless its name is one trusted to be.
-std::unique_ptr<mlir::Pass>
-createEcoCapHoistPlanPass(bool closedWorld, std::vector<std::string> roots);
+///
+/// `scan` is where it finds, or else leaves, the scan of the module (`symscan::scanOnce`). If null, it makes its own.
+std::unique_ptr<mlir::Pass> createEcoCapHoistPlanPass(bool closedWorld, std::vector<std::string> roots,
+                                                     std::shared_ptr<symscan::ProgramScan> scan = nullptr);
 
 /// Creates a pass that puts the passthrough attribute `gc-leaf-function` on each LLVM-dialect definition that it finds
 /// unable to reach a collection, judged as the code will be once the backend has expanded the markers. It records the
@@ -315,7 +415,9 @@ createEcoCapHoistPlanPass(bool closedWorld, std::vector<std::string> roots);
 /// module already has the flag, when `ECO_GCFREE_LEAF` is `0` (off) or `c` (census only), or when `ECO_GCFREE_MLIR` is
 /// `0`. Among the things it fails on are a definition already marked gc-leaf whose name is not one trusted to be, and a
 /// capacity-hoisting plan that is malformed, or missing although a function has `eco-cap-covered`.
-std::unique_ptr<mlir::Pass> createEcoGcFreePropagationPass();
+///
+/// `scan` is where it finds, or else leaves, the scan of the module (`symscan::scanOnce`). If null, it makes its own.
+std::unique_ptr<mlir::Pass> createEcoGcFreePropagationPass(std::shared_ptr<symscan::ProgramScan> scan = nullptr);
 
 /// Creates a pass that erases unreachable symbols and gives Internal linkage to definitions that only the module itself
 /// uses. It is for closed-world output, where nothing outside the module refers to a symbol that is not in `roots`.
@@ -325,8 +427,10 @@ std::unique_ptr<mlir::Pass> createEcoGcFreePropagationPass();
 /// It records the module flag `eco-reach`. `roots` holds MLIR names, and a name that is not in the module is ignored.
 /// The pass changes nothing when none of the roots is in the module. It fails, before changing anything, on a reachable
 /// definition with a linkage other than External, Internal or Private, or with a visibility other than the default.
-std::unique_ptr<mlir::Pass>
-createEcoReachabilityPass(std::vector<std::string> roots);
+///
+/// `scan` is where it finds, or else leaves, the scan of the module (`symscan::scanOnce`). If null, it makes its own.
+std::unique_ptr<mlir::Pass> createEcoReachabilityPass(std::vector<std::string> roots,
+                                                     std::shared_ptr<symscan::ProgramScan> scan = nullptr);
 
 //===----------------------------------------------------------------------===//
 // Type Converter

@@ -1023,7 +1023,29 @@ LogicalResult lowerOneTypeDesc(TypeDescOp d, OpBuilder &builder) {
 
 } // namespace
 
-LogicalResult eco::detail::lowerTypeDescs(ModuleOp module) {
+void eco::detail::createTypeRoots(OpBuilder &builder, Location loc, ArrayRef<std::string> names) {
+    MLIRContext *ctx = builder.getContext();
+    auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+    auto i32Ty = IntegerType::get(ctx, 32);
+    auto rootsTy = LLVM::LLVMArrayType::get(ptrTy, names.size());
+    auto roots = LLVM::GlobalOp::create(builder, loc, rootsTy, /*isConstant=*/true, LLVM::Linkage::External,
+                                        kTypeRootsName, Attribute());
+    roots.setAlignment(8);
+    {
+        OpBuilder::InsertionGuard guard(builder);
+        builder.setInsertionPointToStart(builder.createBlock(&roots.getInitializerRegion()));
+        Value arr = LLVM::UndefOp::create(builder, loc, rootsTy);
+        for (size_t i = 0; i < names.size(); ++i) {
+            Value addr = LLVM::AddressOfOp::create(builder, loc, ptrTy, names[i]);
+            arr = LLVM::InsertValueOp::create(builder, loc, arr, addr, ArrayRef<int64_t>{static_cast<int64_t>(i)});
+        }
+        LLVM::ReturnOp::create(builder, loc, ValueRange{arr});
+    }
+    LLVM::GlobalOp::create(builder, loc, i32Ty, /*isConstant=*/true, LLVM::Linkage::External, kTypeRootCountName,
+                           builder.getI32IntegerAttr(static_cast<int32_t>(names.size())));
+}
+
+LogicalResult eco::detail::lowerTypeDescs(ModuleOp module, eco::PartProducts *part) {
     SmallVector<TypeDescOp> descs(module.getOps<TypeDescOp>());
     if (descs.empty())
         return success();
@@ -1045,29 +1067,13 @@ LogicalResult eco::detail::lowerTypeDescs(ModuleOp module) {
     SmallVector<std::string> names;
     for (TypeDescOp d : descs) {
         names.push_back(d.getSymName().str());
+        if (part)
+            part->typeDescs.push_back({keyOf(d), names.back()});
         if (failed(lowerOneTypeDesc(d, builder)))
             return failure();
     }
-    Location loc = descs.front().getLoc();
-
-    auto ptrTy = LLVM::LLVMPointerType::get(ctx);
-    auto i32Ty = IntegerType::get(ctx, 32);
-    auto rootsTy = LLVM::LLVMArrayType::get(ptrTy, names.size());
-    auto roots = LLVM::GlobalOp::create(builder, loc, rootsTy, /*isConstant=*/true, LLVM::Linkage::External,
-                                        kTypeRootsName, Attribute());
-    roots.setAlignment(8);
-    {
-        OpBuilder::InsertionGuard guard(builder);
-        builder.setInsertionPointToStart(builder.createBlock(&roots.getInitializerRegion()));
-        Value arr = LLVM::UndefOp::create(builder, loc, rootsTy);
-        for (size_t i = 0; i < names.size(); ++i) {
-            Value addr = LLVM::AddressOfOp::create(builder, loc, ptrTy, names[i]);
-            arr = LLVM::InsertValueOp::create(builder, loc, arr, addr, ArrayRef<int64_t>{static_cast<int64_t>(i)});
-        }
-        LLVM::ReturnOp::create(builder, loc, ValueRange{arr});
-    }
-    LLVM::GlobalOp::create(builder, loc, i32Ty, /*isConstant=*/true, LLVM::Linkage::External, kTypeRootCountName,
-                           builder.getI32IntegerAttr(static_cast<int32_t>(names.size())));
+    if (!part)
+        createTypeRoots(builder, descs.front().getLoc(), names);
     for (TypeDescOp d : descs)
         d.erase();
     return success();

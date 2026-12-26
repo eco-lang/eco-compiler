@@ -257,6 +257,8 @@ add_mlir_library(EcoPasses
     Passes/EcoGcFreePropagation.cpp
     Passes/EcoReachability.cpp
     Passes/EcoSymbolGraph.cpp
+    Passes/EcoSymbolScan.cpp
+    Passes/EcoDeferredBodies.cpp
     Passes/UndefinedFunction.cpp
     Passes/CheckEcoClosureCaptures.cpp
     # GC preparation pass (root sets, allocation grouping)
@@ -835,6 +837,7 @@ endif()
 
 add_library(EcoProgramLoader STATIC
     ../jit/EcoProgramLoader.cpp
+    EcoProgramParts.cpp  # Here and not in EcoNativeDriverStatic, because eco make never lowers in parts (CGEN_120).
     ../jit/CodeSlab.cpp
     ../jit/EcoUnitScheduler.cpp
     ../jit/EcoStubBlock.cpp
@@ -852,6 +855,7 @@ add_library(EcoProgramLoader STATIC
     ../jit/EcoJitTls.cpp
     ../jit/EcoUnitDigest.cpp
     ../jit/EcoUnitLoweringKey.cpp
+    ../jit/EcoProgramCompare.cpp
     ../jit/EcoProgramItems.cpp
     ../jit/EcoProgramStore.cpp
     ../jit/EcoProgramModuleLoad.cpp
@@ -1743,7 +1747,7 @@ target_include_directories(eco-native-lower-check PRIVATE
 target_include_directories(eco-native-lower-check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../jit)
 target_link_libraries(eco-native-lower-check PRIVATE EcoNativeDriverStatic)
 target_sources(eco-native-lower-check PRIVATE ../jit/EcoStubBlock.cpp ../jit/CodeSlab.cpp
-    ../jit/EcoProgramItems.cpp)
+    ../jit/EcoProgramItems.cpp ../jit/EcoProgramCompare.cpp EcoProgramParts.cpp)
 target_link_libraries(eco-native-lower-check PRIVATE MLIRBytecodeWriter MLIRBytecodeReader)
 target_compile_features(eco-native-lower-check PRIVATE cxx_std_20)
 

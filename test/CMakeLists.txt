@@ -171,6 +171,7 @@ add_executable(test
         codegen/StatepointFramePointerTest.cpp
         jit/EcoSplitUnitModuleTest.cpp
         jit/JitStartupTest.cpp
+        jit/JitPartsTest.cpp
         jit/JitObjectsTest.cpp
         jit/UnitSchedulerTest.cpp
         jit/JitStubTest.cpp
@@ -862,4 +863,14 @@ add_custom_target(jit-tier-tsan
             -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLLVM_DIR=${LLVM_DIR} -G ${CMAKE_GENERATOR}
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_CURRENT_BINARY_DIR}/jit-tier-tsan
     COMMENT "Building jit-tier-tsan with g++ and ThreadSanitizer"
+    VERBATIM)
+
+# Function bodies that several compile threads read when they need them, under ThreadSanitizer (CGEN_106). Standalone, as
+# jit-scheduler-tsan, with this build's MLIR; not in ALL.
+add_custom_target(jit-bodies-tsan
+    COMMAND ${CMAKE_COMMAND} -S ${CMAKE_CURRENT_SOURCE_DIR}/jit-bodies-tsan
+            -B ${CMAKE_CURRENT_BINARY_DIR}/jit-bodies-tsan -DCMAKE_CXX_COMPILER=g++
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DMLIR_DIR=${MLIR_DIR} -DLLVM_DIR=${LLVM_DIR} -G ${CMAKE_GENERATOR}
+    COMMAND ${CMAKE_COMMAND} --build ${CMAKE_CURRENT_BINARY_DIR}/jit-bodies-tsan
+    COMMENT "Building jit-bodies-tsan with g++ and ThreadSanitizer"
     VERBATIM)

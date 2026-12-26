@@ -55,7 +55,8 @@ using Digest = std::array<uint8_t, 32>;
 ///
 /// The numbers are written to disk, so they must not be changed or reused. The first three kinds are objects of units.
 /// The kinds from `ProgramModule` on are not objects. They are the items that `EcoProgramCache.h` keeps for a whole
-/// program, numbered in the order of `ProgramItem`, and the record of the last run never lists them.
+/// program, numbered in the order of `ProgramItem`, and those from `PartSymbols` on are results for a
+/// fragment of a program. The record of the last run lists neither.
 ///
 /// Not all of the engine's machine code has a kind: the stub block, which `EcoJITTypes.h` describes, and an object
 /// that holds only the tier-1 code for entering one running loop are not cached.
@@ -69,6 +70,9 @@ enum class CachedKind : uint32_t {
     ProgramTierFacts = 19,
     ProgramExterns = 20,
     ProgramManifest = 21,
+    PartSymbols = 32,   ///< What one fragment of a program defines and names. See `EcoPartCache.h` for this and the next two.
+    PartFacts = 33,     ///< What is decided about one fragment before it is lowered.
+    PartLowered = 34,   ///< One fragment, lowered.
 };
 
 /// The key of one entry, with a description of the request for the cache's reports and records.

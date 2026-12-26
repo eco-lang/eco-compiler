@@ -44,6 +44,10 @@ void registerUnitSchedulerTests(Testing::TestSuite& suite);
 /// looked up. Some of the cases are named `JitProgramItems`.
 void registerJitStartupTests(Testing::TestSuite& suite);
 
+/// Adds the tests of lowering a program fragment by fragment, with the results for unchanged fragments taken from a
+/// store.
+void registerJitPartsTests(Testing::TestSuite& suite);
+
 /// Adds the tests of the stub block and the resolver, the path that the first call of a function not yet compiled
 /// takes. Two cases are missing on Windows, and two others check nothing, but pass, unless the build is for x86-64, and
 /// for one of them also for ELF.

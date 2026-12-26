@@ -55,6 +55,7 @@
 #include "EcoCapHoistCore.h"
 #include "EcoMarkerFacts.h"
 #include "EcoSymbolGraph.h"
+#include "EcoSymbolScan.h"
 #include "EcoParallel.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -138,12 +139,15 @@ struct EcoCapHoistPlanPass
     EcoCapHoistPlanPass() = default;
     /// Creates a pass with the options that `eco::createEcoCapHoistPlanPass`
     /// describes.
-    EcoCapHoistPlanPass(bool closedWorld, std::vector<std::string> roots)
-        : closedWorld(closedWorld), roots(std::move(roots)) {}
+    EcoCapHoistPlanPass(bool closedWorld, std::vector<std::string> roots,
+                        std::shared_ptr<eco::symscan::ProgramScan> scan)
+        : closedWorld(closedWorld), roots(std::move(roots)),
+          scan(std::move(scan)) {}
     /// Creates a pass with the same options as `o`. MLIR uses it to clone a
     /// pass.
     EcoCapHoistPlanPass(const EcoCapHoistPlanPass &o)
-        : PassWrapper(o), closedWorld(o.closedWorld), roots(o.roots) {}
+        : PassWrapper(o), closedWorld(o.closedWorld), roots(o.roots),
+          scan(o.scan) {}
 
     StringRef getArgument() const final { return "eco-cap-hoist-plan"; }
     StringRef getDescription() const final {
@@ -152,6 +156,8 @@ struct EcoCapHoistPlanPass
 
     bool closedWorld = false;
     std::vector<std::string> roots; ///< Has no effect unless `closedWorld` is set.
+    /// The scan shared with other passes, or null.
+    std::shared_ptr<eco::symscan::ProgramScan> scan;
 
     /// Plans the module as `eco::createEcoCapHoistPlanPass` describes.
     ///
@@ -188,18 +194,22 @@ void EcoCapHoistPlanPass::runOnOperation() {
             return signalPassFailure();
         }
 
+    symscan::ProgramScan own;
+    const symscan::ProgramScan &scans =
+        symscan::scanOnce(module, scan.get(), own);
+
     // Phase A skips a direct call to a gc-leaf function without counting what the
     // callee allocates, so a definition may be gc-leaf here only under a trusted
     // name.
     for (auto f : module.getOps<LLVM::LLVMFuncOp>())
-        if (!f.isExternal() && isGcLeaf(f) &&
+        if (scans.defines(f.getSymNameAttr()) && isGcLeaf(f) &&
             !markers::isTrustedLeafDecl(f.getSymName())) {
             f.emitError("defined function already gc-leaf before capacity "
                         "hoisting planning (R2)");
             return signalPassFailure();
         }
 
-    symgraph::Graph sg = symgraph::build(module);
+    symgraph::Graph sg = symgraph::build(module, scans);
     std::vector<SymNode> nodes(sg.nodes.size());
     for (size_t i = 0; i < nodes.size(); ++i) {
         const symgraph::Node &gn = sg.nodes[i];
@@ -215,10 +225,6 @@ void EcoCapHoistPlanPass::runOnOperation() {
         }
     }
     auto lookup = [&](StringAttr s) { return sg.lookup(s); };
-    auto funcOf = [&](int i) -> LLVM::LLVMFuncOp {
-        return i >= 0 ? dyn_cast<LLVM::LLVMFuncOp>(nodes[i].op)
-                      : LLVM::LLVMFuncOp();
-    };
 
     // `__eco_value_eq` counts as leaf when the environment says so, or when
     // the module itself marks `Elm_Kernel_Utils_equal` gc-leaf.
@@ -296,144 +302,57 @@ void EcoCapHoistPlanPass::runOnOperation() {
         if (sn.interposable)
             setTop(caphoist::Reason::Other);
 
-        // Tarjan's algorithm for strongly connected components, with an explicit
-        // stack, finds the blocks that lie on a cycle. It starts at the entry, so
-        // a block that cannot be reached from there never counts as in a loop,
-        // although the calls in it are still scanned.
-        Region &body = fn.getBody();
-        llvm::DenseSet<Block *> inCycle;
-        {
-            llvm::DenseMap<Block *, unsigned> idx, low;
-            llvm::DenseSet<Block *> onStack;
-            std::vector<Block *> stk;
-            unsigned next = 0;
-            struct Fr {
-                Block *b;
-                unsigned i;
-            };
-            std::vector<Fr> work;
-            Block *entry = &body.front();
-            idx[entry] = low[entry] = next++;
-            onStack.insert(entry);
-            stk.push_back(entry);
-            work.push_back({entry, 0});
-            while (!work.empty()) {
-                Block *b = work.back().b;
-                unsigned i = work.back().i;
-                if (i < b->getNumSuccessors()) {
-                    work.back().i = i + 1;
-                    Block *s = b->getSuccessor(i);
-                    if (!idx.count(s)) {
-                        idx[s] = low[s] = next++;
-                        onStack.insert(s);
-                        stk.push_back(s);
-                        work.push_back({s, 0});
-                    } else if (onStack.count(s)) {
-                        low[b] = std::min(low[b], idx[s]);
-                    }
-                    continue;
-                }
-                work.pop_back();
-                if (!work.empty())
-                    low[work.back().b] = std::min(low[work.back().b], low[b]);
-                if (low[b] != idx[b])
-                    continue;
-                std::vector<Block *> scc;
-                for (;;) {
-                    Block *w = stk.back();
-                    stk.pop_back();
-                    onStack.erase(w);
-                    scc.push_back(w);
-                    if (w == b)
-                        break;
-                }
-                bool cyc = scc.size() > 1;
-                if (!cyc)
-                    for (Block *s : scc[0]->getSuccessors())
-                        if (s == scc[0])
-                            cyc = true;
-                if (cyc)
-                    for (Block *w : scc)
-                        inCycle.insert(w);
+        const symscan::SymbolScan &scan = *scans.find(sg.nodes[self].name);
+        nd.ownBytes = scan.ownBytes;
+        for (const symscan::Call &call : scan.calls) {
+            if (call.name == symscan::kNoName) {
+                setTop(caphoist::Reason::Other);
+                continue;
             }
-        }
-
-        fn.walk([&](LLVM::CallOp call) {
-            // A call in a nested region is placed at its ancestor in the body.
-            Block *blk = call->getBlock();
-            while (blk && blk->getParent() != &body)
-                blk = blk->getParentOp() ? blk->getParentOp()->getBlock()
-                                         : nullptr;
-            const bool inLoop = blk && inCycle.count(blk);
-
-            // An indirect call through an addressof of a function of the same type
-            // counts as direct, because in LLVM IR it is one.
-            StringRef cname;
-            int ci = -1;
-            bool direct = false, viaOperand = false;
-            if (auto c = call.getCallee()) {
-                cname = *c;
-                ci = lookup(StringAttr::get(ctx, cname));
-                direct = true;
-            } else if (auto ao = call->getOperand(0)
-                                     .getDefiningOp<LLVM::AddressOfOp>()) {
-                cname = ao.getGlobalName();
-                ci = lookup(ao.getGlobalNameAttr().getAttr());
-                LLVM::LLVMFuncOp gf = funcOf(ci);
-                if (gf && call.getCalleeFunctionType() == gf.getFunctionType())
-                    direct = true;
-                else
-                    viaOperand = true;
+            const StringAttr callee = scan.names[call.name];
+            const StringRef cname = callee.getValue();
+            const int ci = lookup(callee);
+            const bool inLoop = call.bits & symscan::CallInLoop;
+            // A call through the address of a function of another type is leaf
+            // if that function is gc-leaf.
+            if (!(call.bits & symscan::CallDirect)) {
+                if (ci < 0 || !isGcLeaf(nodes[ci].op))
+                    setTop(caphoist::Reason::Other);
+                continue;
             }
-
-            if (direct && cname == "__eco_alloc_inline") {
-                uint64_t sz = 0;
-                if (auto cst = call->getOperand(0)
-                                   .getDefiningOp<LLVM::ConstantOp>())
-                    if (auto ia = dyn_cast<IntegerAttr>(cst.getValue()))
-                        sz = ia.getValue().getZExtValue();
+            if (cname == "__eco_alloc_inline") {
                 if (inLoop)
                     setTop(caphoist::Reason::Loop);
-                else
-                    nd.ownBytes += sz;
-                return;
+                continue; // `ownBytes` has the others.
             }
-            if (direct && markers::isHeadroomBreaker(cname)) {
+            if (markers::isHeadroomBreaker(cname)) {
                 setTop(caphoist::Reason::Other);
-                return;
+                continue;
             }
-            if (direct) {
-                markers::Hoist h = markers::hoistView(cname, valueEqLeaf);
-                if (h == markers::Hoist::Leaf)
-                    return;
-                if (h == markers::Hoist::NotLeaf) {
-                    setTop(caphoist::Reason::Other);
-                    return;
-                }
-                if (ci >= 0 && isGcLeaf(nodes[ci].op))
-                    return; // the callee's own attribute decides
-                if (ci >= 0 && !nodes[ci].defined &&
-                    markers::isLibmLeaf(cname))
-                    return; // leaf whatever its declaration says
-                if (ci >= 0 && nodes[ci].isFunc && nodes[ci].defined &&
-                    !nodes[ci].interposable) {
-                    nd.callees.push_back({(uint32_t)nodes[ci].defIdx, inLoop});
-                    if (ci == self)
-                        nd.selfEdge = true;
-                    return;
-                }
+            markers::Hoist h = markers::hoistView(cname, valueEqLeaf);
+            if (h == markers::Hoist::Leaf)
+                continue;
+            if (h == markers::Hoist::NotLeaf) {
                 setTop(caphoist::Reason::Other);
-                return;
+                continue;
             }
-            // A call through the address of a gc-leaf function is leaf even when
-            // the function types differ.
-            if (viaOperand && ci >= 0 && isGcLeaf(nodes[ci].op))
-                return;
+            if (ci >= 0 && isGcLeaf(nodes[ci].op))
+                continue; // the callee's own attribute decides
+            if (ci >= 0 && !nodes[ci].defined && markers::isLibmLeaf(cname))
+                continue; // leaf whatever its declaration says
+            if (ci >= 0 && nodes[ci].isFunc && nodes[ci].defined &&
+                !nodes[ci].interposable) {
+                nd.callees.push_back({(uint32_t)nodes[ci].defIdx, inLoop});
+                if (ci == self)
+                    nd.selfEdge = true;
+                continue;
+            }
             setTop(caphoist::Reason::Other);
-        });
+        }
         // Inline assembly is a call in LLVM IR, and the backend's scan does not
         // count it as leaf, so the plan must not either.
-        fn.walk([&](LLVM::InlineAsmOp) { setTop(caphoist::Reason::Other); });
+        if (scan.inlineAsm)
+            setTop(caphoist::Reason::Other);
     };
     eco::forEachChunk(ctx, defs.size(), [&](size_t lo, size_t hi) {
         for (size_t k = lo; k < hi; ++k)
@@ -506,7 +425,9 @@ void EcoCapHoistPlanPass::runOnOperation() {
 
 namespace eco {
 std::unique_ptr<mlir::Pass>
-createEcoCapHoistPlanPass(bool closedWorld, std::vector<std::string> roots) {
-    return std::make_unique<EcoCapHoistPlanPass>(closedWorld, std::move(roots));
+createEcoCapHoistPlanPass(bool closedWorld, std::vector<std::string> roots,
+                          std::shared_ptr<symscan::ProgramScan> scan) {
+    return std::make_unique<EcoCapHoistPlanPass>(closedWorld, std::move(roots),
+                                                 std::move(scan));
 }
 } // namespace eco

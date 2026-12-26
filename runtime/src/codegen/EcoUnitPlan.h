@@ -57,6 +57,10 @@
 #include <string>
 #include <vector>
 
+namespace eco::symscan {
+struct ProgramScan;
+}
+
 namespace eco {
 
 /// One defined function of a program, with the facts about it that a unit plan records.
@@ -118,7 +122,9 @@ llvm::Expected<unsigned> unitMaxOpsFromEnvironment();
 /// `module` must be in the LLVM dialect. It is read and not modified, and must not change during the call, which may
 /// use the thread pool of its context. A function that the module itself names `eco_main` is treated as `main`.
 /// Returns an error if the module defines both `main` and `eco_main`.
-llvm::Expected<UnitPlan> buildUnitPlan(mlir::ModuleOp module, unsigned maxOps);
+///
+/// `scan` is where it finds, or else leaves, the scan of the module (`symscan::scanOnce`). If null, it makes its own.
+llvm::Expected<UnitPlan> buildUnitPlan(mlir::ModuleOp module, unsigned maxOps, symscan::ProgramScan *scan = nullptr);
 
 /// Returns `plan` as bytes for `decodeUnitPlan`, so that it can be stored. Equal plans give equal bytes.
 std::string encodeUnitPlan(const UnitPlan &plan);

@@ -130,9 +130,18 @@ const char *kindName(CachedKind k) {
     case CachedKind::ProgramTierFacts: return "program-tierfacts";
     case CachedKind::ProgramExterns: return "program-externs";
     case CachedKind::ProgramManifest: return "program-manifest";
+    case CachedKind::PartSymbols: return "part-symbols";
+    case CachedKind::PartFacts: return "part-facts";
+    case CachedKind::PartLowered: return "part-lowered";
     }
     return "code";
 }
+
+/// Returns whether `k` is a result for a fragment.
+bool isPartKind(CachedKind k) { return k >= CachedKind::PartSymbols && k <= CachedKind::PartLowered; }
+
+/// The text at the end of the file of a part. The file format wants one that is not empty.
+constexpr char kPartTrailer[] = "eco-run-part=1\n";
 
 /// Sets `out` to the kind of unit object that `kindName` calls `name`, and returns whether there is one. If not, `out`
 /// is unchanged. The names of program items are refused, since a last-run record never lists them that way.
@@ -470,7 +479,8 @@ llvm::Expected<HeaderFields> decodeHeader(llvm::ArrayRef<uint8_t> header, uint64
     const uint32_t kind = read32le(p + 12);
     if (kind != (uint32_t)CachedKind::CodeUnit && kind != (uint32_t)CachedKind::DataUnit &&
         kind != (uint32_t)CachedKind::HotUnit &&
-        (kind < (uint32_t)CachedKind::ProgramModule || kind > (uint32_t)CachedKind::ProgramManifest))
+        (kind < (uint32_t)CachedKind::ProgramModule || kind > (uint32_t)CachedKind::ProgramManifest) &&
+        !isPartKind((CachedKind)kind))
         return bad("kind");
     HeaderFields f;
     f.kind = (CachedKind)kind;
@@ -729,8 +739,8 @@ struct Job {
     /// The facts or, for a program item, its trailer.
     std::string facts;
     uint64_t bytes = 0;   ///< What this job adds to `queuedBytes`.
-    /// For program items only, and otherwise empty. `itemBytes` is the content to store, `rel` the path the item is
-    /// to have, `setDir` the directory of its set, and `tmp` the file that `Publish` renames. The paths are relative
+    /// For program items and parts only, and otherwise empty. `itemBytes` is the content to store, `rel` the path the
+    /// file is to have, `setDir` the directory it goes in, and `tmp` the file that `Publish` renames. The paths are relative
     /// to the cache's directory.
     std::string itemBytes, rel, setDir, tmp;
 };
@@ -746,7 +756,7 @@ struct WriterState {
     /// `dir` is the absolute path of the cache's directory, for messages and for callers. The other paths here are
     /// relative to that directory.
     std::string dir, v1, buildDir, tmpDir, lastDir, recordPath, buildId;
-    uint64_t maxBytes = kDefaultMaxBytes;
+    uint64_t maxBytes = kDefaultMaxBytes, partsMaxBytes = kPartsMaxBytes;
     bool verbose = false;
     /// The engine key: its digest in hex, its text, and the `env:` lines of the text.
     std::string engineHex, engineText, envLines;
@@ -787,6 +797,12 @@ struct WriterState {
     std::string progDir;   ///< The directory of this build's program sets.
     /// Counts, with the meaning of the members of `Counters` that have the same names.
     std::atomic<uint64_t> programHits{0}, programMisses{0}, programStored{0}, programEvicted{0};
+    // Parts
+    std::string partDir;   ///< The directory of this build's parts.
+    std::atomic<uint64_t> partHits{0}, partMisses{0}, partStored{0}, partEvicted{0};
+    std::atomic<uint64_t> partBytesQueued{0};   ///< The bytes of the parts that this run has accepted for storing.
+    std::atomic<bool> partStoredThisRun{false};   ///< Whether a part has been stored.
+    bool partsEvictedThisRun = false;   ///< Whether the parts have been trimmed. Used by the writer only.
     std::atomic<bool> programStoredThisRun{false};   ///< Whether a program item has been stored.
     bool programsEvictedThisRun = false;   ///< Whether `evictPrograms` has run. Used by the writer only.
     /// The program sets of which this run has read the module item or accepted an item for storing, as
@@ -875,6 +891,10 @@ struct WriterState {
         const std::string hex = toHex(key);
         return buildDir + "/" + hex.substr(0, 2) + "/" + hex + ".o";
     }
+    /// Returns the directory of the part with the key `key`, relative to the cache's directory.
+    std::string partShard(const Digest &key) const { return partDir + "/" + toHex(key).substr(0, 2); }
+    /// Returns the path of the part with the key `key`, relative to the cache's directory.
+    std::string partRel(const Digest &key) const { return partShard(key) + "/" + toHex(key) + ".l"; }
     /// Notes that this run uses the entry with the key `key`, replacing what was noted for it. `dev` and `ino` are
     /// the numbers of the file that was read, or zeros. Locks `usedMu`.
     void markUsed(const Digest &key, uint64_t dev, uint64_t ino) {
@@ -1104,7 +1124,7 @@ void touchStamp(WriterState &s) {
     ::utimensat(s.dirFd, stamp.c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
 }
 
-/// Writes the entry or program item of `job`, a `Store` job, and counts and reports it or the failure. The file is
+/// Writes the entry, program item or part of `job`, a `Store` job, and counts and reports it or the failure. The file is
 /// written under a temporary name and then renamed, replacing a file that has the name already.
 void storeEntry(WriterState &s, Job &job) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -1147,13 +1167,14 @@ void storeEntry(WriterState &s, Job &job) {
     if (::close(fd) != 0)
         return fail(tmp, "close", errno);
     if (item) {
-        for (const std::string *d : {&s.progDir, &job.setDir})
+        const bool part = isPartKind(job.ck);
+        for (const std::string *d : {part ? &s.partDir : &s.progDir, &job.setDir})
             if (::mkdirat(s.dirFd, d->c_str(), 0700) == 0)
                 ::fchmodat(s.dirFd, d->c_str(), 0700, 0);
         if (::renameat(s.dirFd, tmp.c_str(), s.dirFd, job.rel.c_str()) != 0)
             return fail(tmp, "rename", errno);
-        s.programStored.fetch_add(1);
-        s.programStoredThisRun.store(true);
+        (part ? s.partStored : s.programStored).fetch_add(1);
+        (part ? s.partStoredThisRun : s.programStoredThisRun).store(true);
     } else {
         const std::string shard = s.buildDir + "/" + hex.substr(0, 2);
         if (::mkdirat(s.dirFd, shard.c_str(), 0700) == 0)
@@ -1290,7 +1311,11 @@ void cleanup(WriterState &s);
 /// If the entries of all builds together take more space on disk than `maxBytes`, deletes the least recently used
 /// ones until they take at most nine tenths of it. Entries that this run has used are kept. Then removes the
 /// directories for entries that are empty. Returns early if the threads are to stop.
-void evictToCap(WriterState &s);
+///
+/// The files looked at have names that end in `ext` and are in the directories under `sub` of each build's directory.
+/// `maxBytes` is their limit, and `count` counts those deleted.
+void evictToCap(WriterState &s, const std::string &sub, const char *ext, uint64_t maxBytes,
+                std::atomic<uint64_t> &count);
 /// Deletes the least recently used program sets of all builds until at most `kProgramSetsMax` are left. Sets that
 /// this run has used are kept, even if they alone are more. Returns early if the threads are to stop.
 void evictPrograms(WriterState &s);
@@ -1306,7 +1331,7 @@ void runJob(WriterState &s, Job &job) {
         storeEntry(s, job);
         break;
     case Job::Touch:
-        ::utimensat(s.dirFd, s.entryRel(job.key).c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
+        ::utimensat(s.dirFd, (job.rel.empty() ? s.entryRel(job.key) : job.rel).c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
         break;
     case Job::Publish: {
         for (const std::string *d : {&s.progDir, &job.setDir})
@@ -1362,7 +1387,11 @@ void *writerMain(void *arg) {
             }
             if (!s.evictedThisRun && s.storedThisRun.load() && !s.stopping()) {
                 s.evictedThisRun = true;
-                evictToCap(s);
+                evictToCap(s, "", ".o", s.maxBytes, s.evicted);
+            }
+            if (!s.partsEvictedThisRun && s.partStoredThisRun.load() && !s.stopping()) {
+                s.partsEvictedThisRun = true;
+                evictToCap(s, "/parts", ".l", s.partsMaxBytes, s.partEvicted);
             }
             if (!s.programsEvictedThisRun && s.programStoredThisRun.load() && !s.stopping()) {
                 s.programsEvictedThisRun = true;
@@ -1555,31 +1584,41 @@ void cleanup(WriterState &s) {
         }
         if (complete)
             ::unlinkat(s.dirFd, (tree + "/prog").c_str(), AT_REMOVEDIR);   // fails if other files are there
-        // An empty name lists nothing.
-        for (const std::string &shard : listDir(s.dirFd, complete ? tree : std::string())) {
-            if (!isShardName(shard))
-                continue;
-            const std::string sp = tree + "/" + shard;
-            for (const std::string &e : listDir(s.dirFd, sp)) {
-                if (s.stopping())
-                    return;
-                if (!isKeyName(e, ".o"))
+        // Deletes the files whose names end in `ext` in the directories under `dir`. Returns false if the threads are to
+        // stop.
+        auto removeShards = [&](const std::string &dir, const char *ext) {
+            for (const std::string &shard : listDir(s.dirFd, dir)) {
+                if (!isShardName(shard))
                     continue;
-                if (unlinks >= kOtherBuildUnlinksPerRun) {
-                    complete = false;
+                const std::string sp = dir + "/" + shard;
+                for (const std::string &e : listDir(s.dirFd, sp)) {
+                    if (s.stopping())
+                        return false;
+                    if (!isKeyName(e, ext))
+                        continue;
+                    if (unlinks >= kOtherBuildUnlinksPerRun) {
+                        complete = false;
+                        break;
+                    }
+                    const std::string ep = sp + "/" + e;
+                    if (lstatAt(s.dirFd, ep, st) && !S_ISDIR(st.st_mode) &&
+                        ::unlinkat(s.dirFd, ep.c_str(), 0) == 0) {
+                        ++unlinks;
+                        ++removed;
+                    }
+                }
+                ::unlinkat(s.dirFd, sp.c_str(), AT_REMOVEDIR);   // fails if files are left
+                if (!complete)
                     break;
-                }
-                const std::string ep = sp + "/" + e;
-                if (lstatAt(s.dirFd, ep, st) && !S_ISDIR(st.st_mode) &&
-                    ::unlinkat(s.dirFd, ep.c_str(), 0) == 0) {
-                    ++unlinks;
-                    ++removed;
-                }
             }
-            ::unlinkat(s.dirFd, sp.c_str(), AT_REMOVEDIR);   // fails if files are left
-            if (!complete)
-                break;
-        }
+            return true;
+        };
+        if (complete && !removeShards(tree + "/parts", ".l"))
+            return;
+        if (complete)
+            ::unlinkat(s.dirFd, (tree + "/parts").c_str(), AT_REMOVEDIR);   // fails if other files are there
+        if (complete && !removeShards(tree, ".o"))
+            return;
         if (complete) {
             ::unlinkat(s.dirFd, (tree + "/stamp").c_str(), 0);
             ::unlinkat(s.dirFd, tree.c_str(), AT_REMOVEDIR);   // fails if other files are there
@@ -1599,7 +1638,8 @@ void cleanup(WriterState &s) {
 
 // Sizes are counted in disk blocks. If there are too many entries to look at, or it takes too long, only those found
 // so far count towards the total and can be deleted.
-void evictToCap(WriterState &s) {
+void evictToCap(WriterState &s, const std::string &sub, const char *ext, uint64_t maxBytes,
+                std::atomic<uint64_t> &count) {
     const auto t0 = std::chrono::steady_clock::now();
     struct stat st;
     struct Entry {
@@ -1617,7 +1657,7 @@ void evictToCap(WriterState &s) {
         if (isBuildIdName(id))
             trees.push_back(id);
     for (const std::string &id : trees) {
-        const std::string tree = s.v1 + "/" + id;
+        const std::string tree = s.v1 + "/" + id + sub;
         for (const std::string &shard : listDir(s.dirFd, tree)) {
             if (s.stopping())
                 return;
@@ -1625,7 +1665,7 @@ void evictToCap(WriterState &s) {
                 continue;
             const std::string sp = tree + "/" + shard;
             for (const std::string &e : listDir(s.dirFd, sp)) {
-                if (!isKeyName(e, ".o"))
+                if (!isKeyName(e, ext))
                     continue;
                 if (entries.size() >= kScanMaxEntries || steadyMillis() - scanStart > kScanMaxMillis) {
                     truncated = true;
@@ -1646,11 +1686,11 @@ void evictToCap(WriterState &s) {
     }
     if (truncated)
         s.report("evict", "-", nullptr, "", "-", "truncated", -1);
-    if (total > s.maxBytes) {
+    if (total > maxBytes) {
         std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
             return a.mtime != b.mtime ? a.mtime < b.mtime : a.path < b.path;
         });
-        const uint64_t target = s.maxBytes / 10 * 9;
+        const uint64_t target = maxBytes / 10 * 9;
         for (const Entry &e : entries) {
             if (total <= target || s.stopping())
                 break;
@@ -1659,13 +1699,13 @@ void evictToCap(WriterState &s) {
                 continue;
             if (::unlinkat(s.dirFd, e.path.c_str(), 0) == 0) {
                 total -= e.bytes;
-                s.evicted.fetch_add(1);
+                count.fetch_add(1);
                 s.report("evict", "-", &key, "", "-", "cap", -1);
             }
         }
     }
     for (const std::string &id : trees) {
-        const std::string tree = s.v1 + "/" + id;
+        const std::string tree = s.v1 + "/" + id + sub;
         for (const std::string &shard : listDir(s.dirFd, tree))
             if (isShardName(shard))
                 ::unlinkat(s.dirFd, (tree + "/" + shard).c_str(), AT_REMOVEDIR);   // fails unless empty
@@ -1987,7 +2027,9 @@ std::unique_ptr<Cache> Cache::open(const Config &cfg, const EngineKey &engine,
     s->tmpDir = s->v1 + "/tmp";
     s->lastDir = s->v1 + "/last";
     s->progDir = s->buildDir + "/prog";
+    s->partDir = s->buildDir + "/parts";
     s->maxBytes = cfg.maxBytes;
+    s->partsMaxBytes = cfg.partsMaxBytes;
     s->verbose = cfg.verbose;
     s->engineHex = engine.hex();
     s->engineText = engine.text;
@@ -2228,25 +2270,24 @@ bool environmentUnchanged(WriterState &s) {
     return !s.environmentChanged.load(std::memory_order_relaxed);
 }
 
-/// Returns the bytes of `item` of `program`, or null, which is counted and reported as a miss.
+/// What `readChecked` read from a file, or the reason why it did not.
+struct CheckedFile {
+    std::unique_ptr<llvm::MemoryBuffer> bytes;   ///< Null if the file is missing or was rejected.
+    std::string reason;                          ///< Why `bytes` is null, for the report.
+    uint64_t dev = 0, ino = 0;                   ///< The device and inode numbers of the file.
+    int64_t mtime = 0;                           ///< Its modification time in seconds.
+};
+
+/// Reads the content of the file `rel`, a program item or a part, into a buffer with the name `name`.
 ///
-/// `key` and `trailer` are the item key and the trailer that the file must have. The other checks are those of
-/// `Cache::lookup`, except that there is no limit on the size, and a file that fails them is deleted in the same way.
-std::unique_ptr<llvm::MemoryBuffer> readProgramItem(WriterState &s, const ProgramKey &program,
-                                                    ProgramItem item, const Digest &key,
-                                                    const std::string &trailer) {
-    const auto t0 = std::chrono::steady_clock::now();
-    auto ms = [&] {
-        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
-            .count();
-    };
-    const CachedKind kind = eco::jit::programItemKind(item);
-    const std::string rel = s.itemRel(program, item);
-    const std::string head = program.hex();
-    auto miss = [&](llvm::StringRef reason) -> std::unique_ptr<llvm::MemoryBuffer> {
-        s.programMisses.fetch_add(1);
-        s.report("miss", kindName(kind), &key, head, "start", reason, ms());
-        return nullptr;
+/// `kind`, `key` and `trailer` are what the file must have. The other checks are those of `Cache::lookup`, except that
+/// there is no limit on the size, and a file that fails them is deleted in the same way.
+CheckedFile readChecked(WriterState &s, const std::string &rel, CachedKind kind, const Digest &key,
+                        llvm::StringRef trailer, const std::string &name) {
+    CheckedFile out;
+    auto miss = [&](llvm::StringRef reason) {
+        out.reason = reason.str();
+        return std::move(out);
     };
     int fd = openReadAt(s.dirFd, rel);
     if (fd < 0) {
@@ -2265,7 +2306,7 @@ std::unique_ptr<llvm::MemoryBuffer> readProgramItem(WriterState &s, const Progra
         ::close(fd);
         return miss("io-error");
     }
-    auto reject = [&](const char *why) -> std::unique_ptr<llvm::MemoryBuffer> {
+    auto reject = [&](const char *why) {
 #ifdef ECO_RUN_CACHE_TESTING
         if (s.hookBeforeUnlink)
             s.hookBeforeUnlink();
@@ -2298,7 +2339,7 @@ std::unique_ptr<llvm::MemoryBuffer> readProgramItem(WriterState &s, const Progra
     if (h->factsSize != trailer.size())
         return reject("trailer");
     std::unique_ptr<llvm::WritableMemoryBuffer> bytes = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(
-        h->objectSize, std::string("eco-program-") + eco::jit::programItemName(item));
+        h->objectSize, name);
     if (!bytes) {
         ::close(fd);
         return miss("io-error");
@@ -2316,16 +2357,92 @@ std::unique_ptr<llvm::MemoryBuffer> readProgramItem(WriterState &s, const Progra
     if (tail != trailer)
         return reject("trailer");
     ::close(fd);
-    {
+    out.bytes = std::move(bytes);
+    out.dev = (uint64_t)st.st_dev;
+    out.ino = (uint64_t)st.st_ino;
+    out.mtime = mtimeSeconds(st);
+    return out;
+}
+
+/// Returns the bytes of `item` of `program`, or null, which is counted and reported as a miss. `key` and `trailer` are
+/// the item key and the trailer that the file must have.
+std::unique_ptr<llvm::MemoryBuffer> readProgramItem(WriterState &s, const ProgramKey &program,
+                                                    ProgramItem item, const Digest &key,
+                                                    const std::string &trailer) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const CachedKind kind = eco::jit::programItemKind(item);
+    const std::string rel = s.itemRel(program, item);
+    CheckedFile file =
+        readChecked(s, rel, kind, key, trailer, std::string("eco-program-") + eco::jit::programItemName(item));
+    const bool hit = file.bytes != nullptr;
+    if (hit) {
         std::lock_guard<std::mutex> lock(s.usedMu);
-        s.usedItems[rel] = {(uint64_t)st.st_dev, (uint64_t)st.st_ino};
+        s.usedItems[rel] = {file.dev, file.ino};
     }
-    s.programHits.fetch_add(1);
-    s.report("hit", kindName(kind), &key, head, "start", "", ms());
-    return bytes;
+    (hit ? s.programHits : s.programMisses).fetch_add(1);
+    s.report(hit ? "hit" : "miss", kindName(kind), &key, program.hex(), "start", file.reason,
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return std::move(file.bytes);
 }
 
 } // namespace
+
+// ========== Parts ==========
+
+std::string Cache::partPath(CachedKind kind, const Digest &content) const {
+    return state_->dir + "/" + state_->partRel(entryKey(engine_, kind, content, ""));
+}
+
+std::unique_ptr<llvm::MemoryBuffer> Cache::loadPart(CachedKind kind, const Digest &content) {
+    WriterState &s = *state_;
+    const auto t0 = std::chrono::steady_clock::now();
+    const Digest key = entryKey(engine_, kind, content, "");
+    const std::string rel = s.partRel(key);
+    CheckedFile file = readChecked(s, rel, kind, key, kPartTrailer, "eco-program-part");
+    const bool hit = file.bytes != nullptr;
+    if (hit) {
+        s.markUsed(key, file.dev, file.ino);
+        if (nowSeconds() - file.mtime > kTouchAfterSeconds) {
+            Job touch;
+            touch.kind = Job::Touch;
+            touch.key = key;
+            touch.rel = rel;
+            enqueue(s, std::move(touch));
+        }
+    }
+    (hit ? s.partHits : s.partMisses).fetch_add(1);
+    s.report(hit ? "hit" : "miss", kindName(kind), &key, "", "start", file.reason,
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return std::move(file.bytes);
+}
+
+void Cache::storePart(CachedKind kind, const Digest &content, std::string bytes) {
+    WriterState &s = *state_;
+    const Digest key = entryKey(engine_, kind, content, "");
+    auto skip = [&](const char *why) {
+        s.storeSkipped.fetch_add(1);
+        s.report("store-skipped", kindName(kind), &key, "", "-", why, -1);
+    };
+    if (bytes.empty())
+        return skip("empty");
+    if (!environmentUnchanged(s))
+        return skip("environment changed");
+    // The parts have this limit in place of the one on the queue, so that they do not crowd out the objects.
+    if (s.partBytesQueued.fetch_add(bytes.size()) + bytes.size() > s.partsMaxBytes)
+        return skip("larger than the limit");
+    s.markUsed(key, 0, 0);
+    Job job;
+    job.kind = Job::Store;
+    job.ck = kind;
+    job.key = key;
+    job.itemBytes = std::move(bytes);
+    job.facts = kPartTrailer;
+    job.setDir = s.partShard(key);
+    job.rel = s.partRel(key);
+    enqueue(s, std::move(job));
+}
+
+// ========== Program items, continued ==========
 
 std::string Cache::programItemPath(const ProgramKey &key, ProgramItem item) const {
     return state_->dir + "/" + state_->itemRel(key, item);
@@ -2639,6 +2756,10 @@ Counters Cache::counters() const {
     c.dropped = s.dropped.load();
     c.loadFailed = s.loadFailed.load();
     c.evicted = s.evicted.load();
+    c.partHits = s.partHits.load();
+    c.partMisses = s.partMisses.load();
+    c.partStored = s.partStored.load();
+    c.partEvicted = s.partEvicted.load();
     c.pending = s.queuedJobs.load();
     c.storeMicros = s.storeMicros.load();
     c.evictMicros = s.evictMicros.load();
@@ -2687,7 +2808,8 @@ void Cache::setTestHookBeforeWrite(std::function<void()> hook) {
 }
 void Cache::evictNowForTest() {
     cleanup(*state_);
-    evictToCap(*state_);
+    evictToCap(*state_, "", ".o", state_->maxBytes, state_->evicted);
+    evictToCap(*state_, "/parts", ".l", state_->partsMaxBytes, state_->partEvicted);
     evictPrograms(*state_);
 }
 void Cache::setTestReaderHold(std::function<void()> hold) {
@@ -2754,6 +2876,9 @@ void Cache::store(const ProgramKey &, ProgramItem, const Digest &, std::string) 
 std::unique_ptr<ProgramItemSink> Cache::streamModule(const ProgramKey &) { return nullptr; }
 void Cache::loadFailed(const ProgramKey &, ProgramItem, llvm::StringRef) {}
 std::string Cache::programItemPath(const ProgramKey &, ProgramItem) const { return ""; }
+std::unique_ptr<llvm::MemoryBuffer> Cache::loadPart(CachedKind, const Digest &) { return nullptr; }
+void Cache::storePart(CachedKind, const Digest &, std::string) {}
+std::string Cache::partPath(CachedKind, const Digest &) const { return ""; }
 Counters Cache::counters() const { return {}; }
 std::string Cache::changedSettings() const { return ""; }
 uint64_t Cache::processExiting() { return 0; }

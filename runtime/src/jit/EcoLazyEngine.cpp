@@ -1,6 +1,8 @@
 //===- EcoLazyEngine.cpp - The engine that lowers a program as it runs ----===//
 
 #include "EcoLazyEngine.h"
+
+#include "../codegen/Passes/EcoSymbolScan.h"
 #include "EcoLoopSwap.h"
 
 #include "EcoJitTls.h"
@@ -431,13 +433,17 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
     } else {
         auto factsScope = startScope(e->options_.stats, "  start: split facts (base)");
         SplitFactsParams fp = splitFactsParamsForLevel(lowering.optLevel);
-        auto facts = buildSplitFacts(*e->module_, fp.imports, fp.leafMaxOps, fp.soloThreshold);
+        auto facts = buildSplitFacts(*e->module_, fp.imports, fp.leafMaxOps, fp.soloThreshold, nullptr, false,
+                                     e->options_.scan.get());
         factsScope.reset();
         if (!facts)
             return llvm::make_error<LoweringError>(LoweringStage::Plan,
                                                    llvm::toString(facts.takeError()));
         e->facts_ = std::move(*facts);
     }
+    // With bodies still to be read, the facts for tier 1 can only be computed from the scan.
+    if (e->options_.scan && !e->options_.scan->bodies)
+        e->options_.scan.reset();
     auto tablesScope = startScope(e->options_.stats, "  start: engine tables");
     installUnitDiagnosticRouting(*e->context_);
 
@@ -1065,7 +1071,7 @@ bool LazyEngine::cacheLookup(uint32_t unit, CachedKind kind, mlir::ModuleOp modu
             options_.stats->record("JIT link + load", Clock::now() - t0);
         return false;
     }
-    const Digest content = unitContentDigest(module);
+    const Digest content = isData ? moduleStructureDigest(module) : unitContentDigest(module);
     std::string lines;
     appendUnitRequestKey(request, lines);
     entry.key = cache.key(kind,
@@ -3202,8 +3208,9 @@ bool LazyEngine::prepareTier(const std::atomic<bool> &cancel) {
         }
         // The facts that an earlier run stored. If they are bad, the cache is told, and they are computed.
         const uint64_t workStart = monotonicNs();
+        const symscan::ProgramScan *scan = options_.moduleLoad ? options_.moduleLoad->scan() : options_.scan.get();
         if (std::unique_ptr<llvm::MemoryBuffer> item = std::move(options_.cachedTierFacts)) {
-            auto loaded = decodeSplitFacts(*mod, item->getBuffer());
+            auto loaded = decodeSplitFacts(*mod, item->getBuffer(), scan);
             if (loaded) {
                 tierFactsWorkNs_.store(monotonicNs() - workStart, std::memory_order_relaxed);
                 tierFacts_ = std::move(*loaded);
@@ -3218,7 +3225,7 @@ bool LazyEngine::prepareTier(const std::atomic<bool> &cancel) {
                 return false;
         }
         auto facts = buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, tp.soloThreshold, &cancel,
-                                     /*serial=*/true);
+                                     /*serial=*/true, scan);
         if (facts) {
             tierFacts_ = std::move(*facts);
             tierFactsUsed_ = tierFacts_.get();

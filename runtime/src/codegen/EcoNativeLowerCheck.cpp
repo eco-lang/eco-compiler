@@ -15,11 +15,13 @@
 //
 // The tool first does what the JIT does before it lowers a unit. It loads the program, runs the closed-world MLIR
 // pipeline, replaces plain calls to declared functions with compact ones (`prepareSplitSource`), and computes the unit
-// plan and the split facts, which are the whole-program facts that extracting a unit needs. Then it does one of four
+// plan and the split facts, which are the whole-program facts that extracting a unit needs. Then it does one of five
 // things. If the options ask for more than one, the first in this list is done:
 //
 //   eco-native-lower-check <in.mlir> -O<l> --program-items-check [--twice]
 //                          [--module-format=bytecode|text|generic] [--items-dump=<dir>]
+//   eco-native-lower-check <in.mlir> -O<l> --split-check[=shatter] [--split-warm=<bundle>]...
+//                          [--split-drop=<n>] [--items-dump=<dir>]
 //   eco-native-lower-check <in.mlir> -O<l> --data-slices-check[=<n>]
 //   eco-native-lower-check <in.mlir> -O<l> --out=<dir> --swap-census [--units=<k,...>]
 //   eco-native-lower-check <in.mlir> -O<l> --out=<dir>
@@ -30,7 +32,7 @@
 //                          [--lazy-entries] [--profile[=lower]]
 //
 // `<in.mlir>` is a module or a bundle of fragments. `-O<l>`, with a level from 0 to 3, is required and is the level of
-// tier 0. `--unit-max-ops=<n>` is accepted in all four and sets the cap of the unit plan, which otherwise comes from
+// tier 0. `--unit-max-ops=<n>` is accepted in all five and sets the cap of the unit plan, which otherwise comes from
 // `unitMaxOpsFromEnvironment`. The exit status is 0 on success, 1 on a failure and 2 for a wrong command line.
 //
 // Writing objects
@@ -131,6 +133,23 @@
 // which there is no tier-0 digest is passed over, and the line `lazy entry digests: checked <n> differ <n>` says how
 // many were compared.
 //
+// Checking the lowering in parts
+// ------------------------------
+//
+// `--split-check` lowers the program a second time, fragment by fragment (`lowerProgramInParts`), and compares the result
+// with that of the whole-program pipeline: the unit plan, the external names, the module of every unit in both tiers and
+// of every data slice, as printed text with source locations. It prints the times of the steps, then a line for each of
+// the first differences, and then `split-check: identical (...)` or the number of differences, which is a failure. A
+// program that cannot be lowered in parts is a failure too. `--items-dump` works as it does for program items.
+//
+// `--split-check=shatter` first cuts the program into fragments of its own, one for each top-level op, whatever form the
+// input has. Every reference between functions then crosses fragments, which in a front end's bundle many do not.
+//
+// `--split-warm=<bundle>`, which can be repeated, first lowers that program in parts and keeps the results in memory, and the
+// program under test then takes what it can from there. Naming the input itself tests a run in which everything is found.
+// `--split-drop=<n>` throws away about one in `n` of what was kept, so that fragments are found only in part. How many were
+// found is printed.
+//
 // Checking data slices
 // --------------------
 //
@@ -161,7 +180,9 @@
 #include "EcoLoopSwap.h"
 #include "EcoObjectLowering.h"
 #include "EcoPipeline.h"
+#include "EcoProgramCompare.h"
 #include "EcoProgramModule.h"
+#include "EcoProgramParts.h"
 #include "EcoSplit.h"
 #include "EcoUnitLowering.h"
 #include "EcoUnitPlan.h"
@@ -170,6 +191,12 @@
 #include "EcoProgramItems.h"
 #include "EcoJITLink.h"
 
+#include "Passes/EcoSymbolGraph.h"
+#include "Passes/EcoSymbolScan.h"
+#include "Passes/EcoDeferredBodies.h"
+
+#include "mlir/Bytecode/BytecodeWriter.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include <algorithm>
 
@@ -274,22 +301,9 @@ bool writeFile(const std::string &path, llvm::StringRef bytes) {
     return true;
 }
 
-/// Returns `m` as MLIR text in the generic syntax, with source locations and with large constants in full. This is the
-/// form that `eco::jit::unitContentDigest` hashes for the JIT's object cache.
-std::string printGeneric(mlir::ModuleOp m) {
-    std::string text;
-    llvm::raw_string_ostream os(text);
-    mlir::OpPrintingFlags flags;
-    flags.printGenericOpForm(true).enableDebugInfo(true, false).assumeVerified(true)
-        .elideLargeElementsAttrs(std::numeric_limits<int64_t>::max())
-        .elideLargeResourceString(std::numeric_limits<int64_t>::max());
-    m->print(os, flags);
-    return text;
-}
-
-/// Returns the BLAKE3 hash of the text that `printGeneric` gives for `m`.
+/// Returns the BLAKE3 hash of the text that `printModuleInFull` gives for `m`.
 std::array<uint8_t, 32> printDigest(mlir::ModuleOp m) {
-    return llvm::BLAKE3::hash(llvm::arrayRefFromStringRef(printGeneric(m)));
+    return llvm::BLAKE3::hash(llvm::arrayRefFromStringRef(eco::printModuleInFull(m)));
 }
 
 /// The directory that `--items-dump` names, where `samePrint` writes two texts that differ. Empty for none. Set only
@@ -300,14 +314,14 @@ eco::jit::ProgramModuleFormat gModuleFormat = eco::jit::ProgramModuleFormat::Byt
 /// The flag that makes `samePrint` write to `gItemsDump` at most once, whichever thread is first to find a difference.
 std::once_flag gItemsDumped;
 
-/// Returns whether `printGeneric` gives the same text for `a`, the fresh module, and `b`, the loaded one.
+/// Returns whether `printModuleInFull` gives the same text for `a`, the fresh module, and `b`, the loaded one, which the message calls the first and the second.
 ///
 /// If not, sets `why` to a message with `what`, the number of the first line that differs and that line in both texts,
 /// each cut to 400 characters. The first call that finds a difference also writes both texts to `gItemsDump`, if that
 /// is set. If the texts are the same, `why` is left alone. Several threads may call this at once with different
 /// modules.
 bool samePrint(mlir::ModuleOp a, mlir::ModuleOp b, const std::string &what, std::string &why) {
-    const std::string x = printGeneric(a), y = printGeneric(b);
+    const std::string x = eco::printModuleInFull(a), y = eco::printModuleInFull(b);
     if (x == y)
         return true;
     if (!gItemsDump.empty())
@@ -315,17 +329,7 @@ bool samePrint(mlir::ModuleOp a, mlir::ModuleOp b, const std::string &what, std:
             writeFile(gItemsDump + "/fresh.mlir", x);
             writeFile(gItemsDump + "/loaded.mlir", y);
         });
-    size_t at = 0, line = 1;
-    while (at < x.size() && at < y.size() && x[at] == y[at])
-        line += x[at++] == '\n';
-    auto lineOf = [&](const std::string &t) {
-        size_t s0 = t.rfind('\n', at ? at - 1 : 0);
-        s0 = s0 == std::string::npos ? 0 : s0 + 1;
-        size_t e = t.find('\n', at);
-        return t.substr(s0, (e == std::string::npos ? t.size() : e) - s0).substr(0, 400);
-    };
-    why = what + " differs at line " + std::to_string(line) + "\n  fresh:  " + lineOf(x) +
-          "\n  loaded: " + lineOf(y);
+    why = eco::firstDifference(x, y, what);
     return false;
 }
 
@@ -392,7 +396,7 @@ int programItemsCheck(const std::string &input, mlir::ModuleOp module, const eco
         llvm::outs() << "program-items: " << why << "\n";
         return 1;
     };
-    const std::vector<std::string> externs = eco::externalDeclarationNames(module, /*parallel=*/false);
+    const std::vector<std::string> externs = eco::externalDeclarationNames(module, /*parallel=*/false, nullptr);
 
     std::string moduleBytes;
     auto t0 = Clock::now();
@@ -463,11 +467,11 @@ int programItemsCheck(const std::string &input, mlir::ModuleOp module, const eco
         return fail("the tier facts differ: " + why);
     if (*externs2 != externs)
         return fail("the external names differ");
-    if (eco::externalDeclarationNames(lm, /*parallel=*/false) != externs)
+    if (eco::externalDeclarationNames(lm, /*parallel=*/false, nullptr) != externs)
         return fail("the loaded module's external names differ");
     // The lists so far come from the serial walk. The parallel one must give the same, on both modules.
-    if (eco::externalDeclarationNames(module, /*parallel=*/true) != externs ||
-        eco::externalDeclarationNames(lm, /*parallel=*/true) != externs)
+    if (eco::externalDeclarationNames(module, /*parallel=*/true, nullptr) != externs ||
+        eco::externalDeclarationNames(lm, /*parallel=*/true, nullptr) != externs)
         return fail("the parallel walk's external names differ from the serial walk's");
 
     // The first pass builds the unit modules with the facts of tier 0, the second with those of tier 1.
@@ -587,6 +591,164 @@ int programItemsCheck(const std::string &input, mlir::ModuleOp module, const eco
     return 0;
 }
 
+/// The files of `--split-warm`, in order, and the number of `--split-drop`, or 0. Set only while the command line is read.
+std::vector<std::string> gSplitWarm;
+unsigned gSplitDrop = 0;
+
+/// A store of lowered fragments in memory.
+class MemoryPartStore : public eco::PartStore {
+public:
+    std::unique_ptr<llvm::MemoryBuffer> load(eco::PartEntry kind, const eco::PartKey &key) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = entries_.find({kind, key});
+        return it == entries_.end() ? nullptr : llvm::MemoryBuffer::getMemBufferCopy(it->second);
+    }
+    void store(eco::PartEntry kind, const eco::PartKey &key, std::string bytes) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        entries_[{kind, key}] = std::move(bytes);
+    }
+    /// Removes about one in `n` of the entries, chosen by their keys, or none if `n` is 0.
+    void drop(unsigned n) {
+        for (auto it = entries_.begin(); n && it != entries_.end();)
+            it = it->first.second[0] % n == 0 ? entries_.erase(it) : std::next(it);
+    }
+    /// Returns the size of all the entries together.
+    size_t bytes() const {
+        size_t sum = 0;
+        for (const auto &e : entries_)
+            sum += e.second.size();
+        return sum;
+    }
+
+private:
+    std::mutex mutex_;   ///< Guards `entries_` while fragments are lowered.
+    std::map<std::pair<eco::PartEntry, eco::PartKey>, std::string> entries_;
+};
+
+/// Carries out `--split-check`, as the file comment describes it, on the prepared `module`, for the unit cap `unitMaxOps`
+/// and the settings `fp` and `tp` of the two levels. `bundle` is the program as a bundle, and `input` the file it was read
+/// from. With `shattered`, `bundle` was made by `bundleOfOperations`, and so are those of the earlier programs.
+///
+/// Returns the exit status.
+int splitCheck(const std::string &input, llvm::StringRef bundle, mlir::ModuleOp module, bool shattered, uint64_t unitMaxOps,
+               const eco::SplitFactsParams &fp, const eco::SplitFactsParams &tp) {
+    auto fail = [&](llvm::Error e) {
+        llvm::outs() << "split-check: " << llvm::toString(std::move(e)) << "\n";
+        return 1;
+    };
+    eco::PartsStats st;
+    MemoryPartStore store;
+    for (const std::string &file : gSplitWarm) {
+        auto earlier = llvm::MemoryBuffer::getFile(file);
+        if (!earlier)
+            return fail(llvm::createStringError("cannot read " + file));
+        // In a context of its own, as an earlier run would.
+        std::unique_ptr<mlir::MLIRContext> c = loaderContext();
+        std::string own = file == input ? bundle.str() : (*earlier)->getBuffer().str();
+        if (shattered && file != input) {
+            llvm::SourceMgr sm;
+            sm.AddNewSourceBuffer(std::move(*earlier), llvm::SMLoc());
+            auto m = eco::loadProgramModule(sm, mlir::ParserConfig(c.get()));
+            if (!m)
+                return fail(llvm::createStringError("cannot parse " + file));
+            own = eco::bundleOfOperations(*m);
+        }
+        auto done = eco::lowerProgramInParts(own, *c, &store);
+        if (!done)
+            return fail(done.takeError());
+    }
+    store.drop(gSplitDrop);
+    auto scan = std::make_shared<eco::symscan::ProgramScan>();
+    auto parts = eco::lowerProgramInParts(bundle, *module.getContext(), gSplitWarm.empty() ? nullptr : &store, &st, scan);
+    if (!parts)
+        return fail(parts.takeError());
+    if (!gSplitWarm.empty())
+        llvm::outs() << "split-check: found symbols " << st.symbolHits << ", facts " << st.factHits << ", lowered "
+                     << st.loweredHits << "; parsed " << st.parsed << "; the store holds " << store.bytes() << " bytes\n";
+    llvm::outs() << "split-check: " << st.parts << " parts, " << st.rerun << " lowered twice, " << st.duplicates
+                 << " equal copies, " << st.interfaceBytes << " interface bytes; seconds: parse "
+                 << llvm::format("%.2f, early %.2f, exchange %.2f, late %.2f, splice %.2f, link %.2f, program %.2f\n",
+                                 st.parse, st.early, st.exchange, st.late, st.splice, st.link, st.program);
+    mlir::ModuleOp other = **parts;
+    eco::prepareSplitSource(other, scan.get());
+    auto result = eco::comparePrograms(
+        module, other, unitMaxOps, {fp, tp}, eco::jit::kJITLinkDataSliceGlobals,
+        [](const std::string &what) { llvm::outs() << "split-check: " << what << "\n"; },
+        [](const std::string &x, const std::string &y) {
+            if (!gItemsDump.empty())
+                std::call_once(gItemsDumped, [&] {
+                    writeFile(gItemsDump + "/fresh.mlir", x);
+                    writeFile(gItemsDump + "/loaded.mlir", y);
+                });
+        },
+        scan.get());
+    if (!result)
+        return fail(result.takeError());
+    if (scan->bodies && !scan->bodies->ensureAll())
+        return fail(llvm::createStringError("the body of a function cannot be read"));
+    // The scans that came with the parts, against new ones.
+    const eco::symscan::ProgramScan fresh = eco::symscan::scanProgram(other);
+    // The passes over the whole program add module flags, which refer to nothing.
+    auto referring = [](const eco::symscan::ProgramScan &p) {
+        std::vector<eco::symscan::SymbolScan> out;
+        for (const eco::symscan::SymbolScan &s : p.others)
+            if (!s.refs.empty())
+                out.push_back(s);
+        return out;
+    };
+    // The calls of outside functions have been made compact since the scan was made, and a new scan does not see them as
+    // calls. What else it says of a function must be the same, but for the bytes that it allocates, which are counted at
+    // such calls. The capacity stamps come from those, and the comparison above covers them.
+    auto sameButCompact = [&](const eco::symscan::SymbolScan &a, const eco::symscan::SymbolScan &b) {
+        auto calls = [&](const eco::symscan::SymbolScan &s) {
+            std::vector<std::pair<llvm::StringRef, uint8_t>> out;
+            for (const eco::symscan::Call &c : s.calls) {
+                if (c.name == eco::symscan::kNoName) {
+                    out.push_back({"", c.bits});
+                    continue;
+                }
+                const eco::symscan::SymbolScan *callee = fresh.find(s.names[c.name]);
+                if ((callee && callee->defined) || !(c.bits & eco::symscan::CallHasCallee))
+                    out.push_back({s.names[c.name].getValue(), c.bits});
+            }
+            return out;
+        };
+        auto refs = [&](const eco::symscan::SymbolScan &s) {
+            std::map<llvm::StringRef, int> out;
+            for (const eco::symscan::Ref &r : s.refs) {
+                const eco::symscan::SymbolScan *target = fresh.find(s.names[r.name]);
+                out[s.names[r.name].getValue()] = target && target->defined ? r.bits : -1;
+            }
+            return out;
+        };
+        return a.defined == b.defined && a.ops == b.ops && a.instructions == b.instructions &&
+               a.inlineAsm == b.inlineAsm && a.otherCalls == b.otherCalls && a.abiReason == b.abiReason &&
+               calls(a) == calls(b) && refs(a) == refs(b);
+    };
+    const auto newOthers = referring(fresh), keptOthers = referring(*scan);
+    unsigned scanDifferences = !std::equal(newOthers.begin(), newOthers.end(), keptOthers.begin(), keptOthers.end(), sameButCompact);
+    for (auto &s : fresh.symbols) {
+        const eco::symscan::SymbolScan *kept = scan->find(s.first);
+        if (kept && sameButCompact(*kept, s.second))
+            continue;
+        if (++scanDifferences <= 5)
+            llvm::outs() << "split-check: another scan of " << s.first.getValue() << "\n";
+    }
+    if (scanDifferences) {
+        llvm::outs() << "split-check: " << scanDifferences << " scans differ\n";
+        return 1;
+    }
+    if (result->movedFunctions)
+        llvm::outs() << "split-check: note: " << result->movedFunctions << " functions have another index\n";
+    if (result->differences) {
+        llvm::outs() << "split-check: " << result->differences << " differences\n";
+        return 1;
+    }
+    llvm::outs() << "split-check: identical (" << result->units << " units at both levels, " << result->dataSlices
+                 << " data slices)\n";
+    return 0;
+}
+
 } // namespace
 
 /// Runs the tool as the file comment describes, and returns the exit status.
@@ -612,7 +774,7 @@ int main(int argc, char **argv) {
     bool profile = false;
     bool profileLower = false;
     unsigned dataSlicesCheck = 0;   // The global definitions per slice, or 0 when the check is not asked for.
-    bool programItems = false, twice = false;
+    bool programItems = false, twice = false, split = false, shattered = false;
     for (int i = 1; i < argc; ++i) {
         llvm::StringRef a(argv[i]);
         if (a.size() == 3 && a.starts_with("-O") && a[2] >= '0' && a[2] <= '3') {
@@ -643,6 +805,15 @@ int main(int argc, char **argv) {
             profileLower = true;
         } else if (a == "--program-items-check") {
             programItems = true;
+        } else if (a == "--split-check") {
+            split = true;
+        } else if (a.consume_front("--split-warm=")) {
+            gSplitWarm.push_back(a.str());
+        } else if (a.consume_front("--split-drop=")) {
+            if (a.getAsInteger(10, gSplitDrop))
+                return usage();
+        } else if (a == "--split-check=shatter") {
+            split = shattered = true;
         } else if (a == "--module-format=text") {
             gModuleFormat = eco::jit::ProgramModuleFormat::Text;
         } else if (a == "--module-format=generic") {
@@ -685,7 +856,7 @@ int main(int argc, char **argv) {
             return usage();
         }
     }
-    if (input.empty() || (out.empty() && !dataSlicesCheck && !programItems) || !haveLevel)
+    if (input.empty() || (out.empty() && !dataSlicesCheck && !programItems && !split) || !haveLevel)
         return usage();
 
     llvm::InitializeNativeTarget();
@@ -711,6 +882,10 @@ int main(int argc, char **argv) {
         llvm::errs() << "eco-native-lower-check: invalid MLIR\n";
         return 1;
     }
+    // The program as `--split-check` lowers it in parts. Taken now, because the pipeline changes the module.
+    std::string bundle;
+    if (split)
+        bundle = shattered ? eco::bundleOfOperations(*module) : sm.getMemoryBuffer(sm.getMainFileID())->getBuffer().str();
     if (mlir::failed(eco::runEcoToLLVMPipeline(*module, eco::closedWorldPipelineOptions(),
                                                nullptr))) {
         llvm::errs() << "eco-native-lower-check: the MLIR pipeline failed\n";
@@ -770,8 +945,8 @@ int main(int argc, char **argv) {
     // that level has the same settings as `-O<l>`, they would equal `facts`, which then serve for both.
     std::unique_ptr<eco::SplitFacts> ownTierFacts;
     const eco::SplitFacts *tierFacts = facts->get();
-    if (!hotUnits.empty() || programItems) {
-        const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
+    const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
+    if (!hotUnits.empty() || programItems || split) {
         if (tp.imports != fp.imports || tp.leafMaxOps != fp.leafMaxOps ||
             tp.soloThreshold != fp.soloThreshold) {
             auto tf = eco::buildSplitFacts(*module, tp.imports, tp.leafMaxOps, tp.soloThreshold);
@@ -788,6 +963,8 @@ int main(int argc, char **argv) {
 
     if (programItems)
         return programItemsCheck(input, *module, *plan, **facts, *tierFacts, twice);
+    if (split)
+        return splitCheck(input, bundle, *module, shattered, plan->maxOps, fp, tp);
 
     if (dataSlicesCheck) {
         auto print = [](mlir::ModuleOp m) {

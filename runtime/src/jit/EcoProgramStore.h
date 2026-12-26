@@ -74,6 +74,9 @@ struct ProgramStoreJob {
     ProgramCache *cache = nullptr;      ///< If null, nothing is stored.
     ProgramKey key;
     mlir::ModuleOp module;              ///< The frozen module. Must not be null if `storeModule` is set.
+    /// If not empty, this is stored as the module item, and `module` is not looked at. For a program lowered in parts,
+    /// whose module can be made again from the results for its fragments.
+    std::string recipe;
     const UnitPlan *plan = nullptr;     ///< Must not be null if `storePlan` is set.
     const SplitFacts *facts = nullptr;  ///< Must be bound to their module. If null, no facts are stored.
     std::vector<std::string> externs;   ///< The external names, as `encodeExternNames` needs them.

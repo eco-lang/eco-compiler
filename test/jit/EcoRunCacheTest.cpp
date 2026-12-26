@@ -1739,6 +1739,110 @@ void configCase() {
     result("ConfigSwitches", ok, why);
 }
 
+/// Checks the storing, checking and deleting of parts, the results for single fragments of a program.
+void partCases() {
+    using eco::jit::CachedKind;
+    const CachedKind kinds[] = {CachedKind::PartSymbols, CachedKind::PartFacts, CachedKind::PartLowered};
+    {
+        // Each kind gives back what was stored under it, in the same run and in the next, and nothing for another kind,
+        // another content or another engine key. An empty part is declined.
+        const std::string d = caseDir("PartRoundTrip");
+        bool ok = true;
+        {
+            auto c = openCache(d);
+            for (unsigned i = 0; i < 3; ++i)
+                c->storePart(kinds[i], contentOf("a"), bytesOf(100 + i, (char)i));
+            c->storePart(kinds[0], contentOf("empty"), "");
+            c->waitIdleForTest(10000);
+            ok = c->counters().partStored == 3 && c->counters().storeSkipped == 1;
+        }
+        auto c = openCache(d);
+        for (unsigned i = 0; i < 3; ++i) {
+            auto b = c->loadPart(kinds[i], contentOf("a"));
+            ok = ok && b && b->getBuffer() == bytesOf(100 + i, (char)i);
+        }
+        ok = ok && !c->loadPart(kinds[0], contentOf("b")) && !c->loadPart(kinds[0], contentOf("empty")) &&
+             c->counters().partHits == 3 && c->counters().partMisses == 2 && c->counters().hits == 0 &&
+             c->counters().programHits == 0;
+        cache::EngineInputs in = baseInputs();
+        in.cpu = "another";
+        const cache::EngineKey other = keyOf(in);
+        ok = ok && !openCache(d, 1ull << 30, &other)->loadPart(kinds[0], contentOf("a"));
+        result("PartRoundTrip", ok);
+    }
+    {
+        // A part that is damaged, cut off, of another kind or of another content is a miss and is deleted.
+        const std::string d = caseDir("PartCorrupt");
+        auto c = openCache(d);
+        c->storePart(kinds[2], contentOf("a"), bytesOf(5000, 1));
+        c->storePart(kinds[2], contentOf("b"), bytesOf(5000, 1));
+        c->storePart(kinds[1], contentOf("a"), bytesOf(5000, 1));
+        c->waitIdleForTest(10000);
+        const std::string path = c->partPath(kinds[2], contentOf("a"));
+        const std::string good = readAll(path);
+        bool ok = !good.empty();
+        std::string why;
+        auto check = [&](const std::string &name, const std::string &bytes) {
+            writeAllTo(path, bytes);
+            const bool hit = (bool)c->loadPart(kinds[2], contentOf("a"));
+            if (hit || exists(path)) {
+                ok = false;
+                why += name + (hit ? " hit; " : " kept; ");
+            }
+        };
+        for (size_t at : {size_t(3), size_t(20), size_t(200), good.size() - 1}) {
+            std::string flip = good;
+            flip[at] ^= 1;
+            check("byte " + std::to_string(at), flip);
+        }
+        check("cut off", good.substr(0, good.size() - 1));
+        check("another content", readAll(c->partPath(kinds[2], contentOf("b"))));
+        check("another kind", readAll(c->partPath(kinds[1], contentOf("a"))));
+        writeAllTo(path, good);
+        ok = ok && c->loadPart(kinds[2], contentOf("a"));
+        result("PartCorrupt", ok, why);
+    }
+    {
+        // Over the limit, the oldest parts go first, those that this run has used stay, and entries are not touched.
+        const std::string d = caseDir("PartEviction");
+        std::string unitPath;
+        {
+            auto c = openCache(d);
+            for (int i = 0; i < 6; ++i)
+                c->storePart(kinds[2], contentOf("p" + std::to_string(i)), bytesOf(200000, (char)i));
+            UnitCacheKey k = keyFor(*c, "unit");
+            putEntry(*c, k, bytesOf(100, 1), "eco-unit-facts=2\n");
+            unitPath = c->entryPath(k.digest);
+            c->waitIdleForTest(10000);
+        }
+        cache::Config cfg;
+        cfg.enabled = true;
+        cfg.dir = d;
+        cfg.partsMaxBytes = 900000;
+        std::string why;
+        auto c = cache::Cache::open(cfg, processEngine(), "00112233445566778899aabbccddeeff00112233", "prog", why);
+        bool ok = c != nullptr;
+        if (ok) {
+            for (int i = 0; i < 6; ++i)
+                setMtime(c->partPath(kinds[2], contentOf("p" + std::to_string(i))), 5000 - i * 100);
+            ok = (bool)c->loadPart(kinds[2], contentOf("p0"));
+            c->evictNowForTest();
+            for (int i = 0; i < 6; ++i) {
+                const bool kept = exists(c->partPath(kinds[2], contentOf("p" + std::to_string(i))));
+                why += kept ? "1" : "0";
+            }
+            // About 0.8 of 1.2 million bytes may stay: the one in use and the newest three.
+            ok = ok && why == "100111" && exists(unitPath) && c->counters().partEvicted == 2;
+            // This run may hand over no more than the limit.
+            const uint64_t before = c->counters().storeSkipped;
+            c->storePart(kinds[2], contentOf("big"), bytesOf(900001, 1));
+            ok = ok && c->counters().storeSkipped == before + 1;
+        }
+        result("PartEviction", ok, "kept " + why);
+    }
+}
+
+
 } // namespace
 
 /// Checks entries for tier-1 objects. They have a kind and a key of their own, so that a unit's tier-0 and tier-1
@@ -2145,6 +2249,7 @@ int main(int argc, char **argv) {
     configCase();
     hotCases();
     programCases();
+    partCases();
     runProfileCacheCases();
     runProfileLibraryCases(result);
     std::printf("%d passed, %d failed\n", passed, failed);

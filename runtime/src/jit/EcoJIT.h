@@ -65,6 +65,10 @@ namespace Elm {
 class StackMap;
 }
 
+namespace eco::symscan {
+struct ProgramScan;
+}
+
 namespace eco {
 
 namespace jit {
@@ -390,7 +394,11 @@ private:
 ///
 /// `module` must not be null, and must not change during the call. With `parallel`, the search for uses is shared
 /// among the threads of the module's MLIR context. The result is the same.
-std::vector<std::string> externalDeclarationNames(mlir::Operation *module, bool parallel = false);
+///
+/// `scan`, which may be null, is the scan of the module. With it no function is looked into, so other threads may read
+/// functions' bodies in meanwhile.
+std::vector<std::string> externalDeclarationNames(mlir::Operation *module, bool parallel = false,
+                                                  const symscan::ProgramScan *scan = nullptr);
 
 } // namespace eco
 

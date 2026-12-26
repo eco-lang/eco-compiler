@@ -12,12 +12,16 @@
 
 #include "EcoUnitDigest.h"
 
+#include "mlir/IR/AsmState.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/OperationSupport.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/BLAKE3.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstring>
 #include <limits>
+#include <optional>
 
 namespace eco::jit {
 
@@ -237,23 +241,194 @@ bool parseProfile(llvm::ArrayRef<std::string> lines, eco::ProfileLayout &p) {
 
 } // namespace
 
+namespace {
+
+/// Computes the digest of `moduleStructureDigest`. An object is used for one module.
+///
+/// Every value and block is given a number, in the order in which they are defined, so that a use can refer to one that
+/// is defined later. Each item is written with a length or a count before anything of varying size, so that two different
+/// structures cannot give the same bytes.
+class StructureHasher {
+public:
+    explicit StructureHasher(mlir::ModuleOp module) : state_(module.getContext(), printingFlags()) {}
+
+    /// Returns the digest of `module`, or `std::nullopt` if it holds an attribute that says less when it is printed alone
+    /// than when the module is printed.
+    std::optional<Digest> run(mlir::ModuleOp module) {
+        number(module);
+        operation(module);
+        flush();
+        if (unsupported_)
+            return std::nullopt;
+        return hasher_.final();
+    }
+
+    /// Returns flags for the printer that leave nothing out, whatever defaults the command line has set.
+    static mlir::OpPrintingFlags printingFlags() {
+        mlir::OpPrintingFlags flags;
+        flags.printGenericOpForm(true)
+            .enableDebugInfo(/*enable=*/true, /*prettyForm=*/false)
+            .assumeVerified(true)
+            .skipRegions(false)
+            .useLocalScope(false)
+            .printValueUsers(false)
+            .printUniqueSSAIDs(false)
+            .printNameLocAsPrefix(false)
+            .elideLargeElementsAttrs(std::numeric_limits<int64_t>::max())
+            .elideLargeResourceString(std::numeric_limits<int64_t>::max())
+            .printLargeElementsAttrWithHex(100);   // MLIR's own default.
+        return flags;
+    }
+
+private:
+    void number(mlir::Operation *op) {
+        for (mlir::Value v : op->getResults())
+            values_.try_emplace(v, values_.size());
+        for (mlir::Region &region : op->getRegions())
+            for (mlir::Block &block : region) {
+                blocks_.try_emplace(&block, blocks_.size());
+                for (mlir::Value v : block.getArguments())
+                    values_.try_emplace(v, values_.size());
+                for (mlir::Operation &inner : block)
+                    number(&inner);
+            }
+    }
+
+    void operation(mlir::Operation *op) {
+        text(op->getName().getStringRef());
+        attribute(op->getLoc());
+        attribute(op->getPropertiesAsAttribute());
+        attribute(op->getDiscardableAttrDictionary());
+        count(op->getNumOperands());
+        for (mlir::Value v : op->getOperands())
+            value(v);
+        count(op->getNumResults());
+        for (mlir::Type t : op->getResultTypes())
+            type(t);
+        count(op->getNumSuccessors());
+        for (mlir::Block *b : op->getSuccessors())
+            count(blocks_.lookup(b));
+        count(op->getNumRegions());
+        for (mlir::Region &region : op->getRegions()) {
+            count(region.getBlocks().size());
+            for (mlir::Block &block : region) {
+                count(block.getNumArguments());
+                for (mlir::BlockArgument a : block.getArguments()) {
+                    type(a.getType());
+                    attribute(a.getLoc());
+                }
+                count(block.getOperations().size());
+                for (mlir::Operation &inner : block)
+                    operation(&inner);
+            }
+        }
+    }
+
+    void value(mlir::Value v) {
+        auto it = values_.find(v);
+        // A module has no operand from outside it.
+        if (it == values_.end())
+            unsupported_ = true;
+        else
+            count(it->second);
+    }
+
+    /// Adds `a`, which may be null. The entries of a dictionary are added one by one, because the dictionary of a symbol
+    /// occurs only once while most of its entries occur in many.
+    void attribute(mlir::Attribute a) {
+        if (!a) {
+            count(0);
+            return;
+        }
+        if (auto d = mlir::dyn_cast<mlir::DictionaryAttr>(a)) {
+            count(1);
+            count(d.size());
+            for (mlir::NamedAttribute n : d) {
+                text(n.getName().getValue());
+                attribute(n.getValue());
+            }
+            return;
+        }
+        // The type of a string attribute is nearly always none. The printed form below covers one that is not.
+        if (auto s = mlir::dyn_cast<mlir::StringAttr>(a); s && mlir::isa<mlir::NoneType>(s.getType())) {
+            count(2);
+            text(s.getValue());
+            return;
+        }
+        count(3);
+        memo(a.getAsOpaquePointer(), [&](llvm::raw_ostream &os) {
+            // Where it is used, the identity of a distinct attribute shows only from its number in the module's text, and
+            // the content of a resource comes at the end of the text.
+            a.walk([&](mlir::Attribute inner) {
+                if (mlir::isa<mlir::DistinctAttr, mlir::DenseResourceElementsAttr>(inner))
+                    unsupported_ = true;
+            });
+            a.print(os, state_);
+        });
+    }
+
+    void type(mlir::Type t) {
+        memo(t.getAsOpaquePointer(), [&](llvm::raw_ostream &os) { t.print(os, state_); });
+    }
+
+    /// Adds the digest of what `print` writes, which is asked for only once for each `key`.
+    void memo(const void *key, llvm::function_ref<void(llvm::raw_ostream &)> print) {
+        auto [it, isNew] = printed_.try_emplace(key);
+        if (isNew) {
+            Blake3Stream os;
+            print(os);
+            it->second = os.finish();
+        }
+        raw(it->second.data(), it->second.size());
+    }
+
+    void count(uint64_t n) {
+        uint8_t bytes[8];
+        for (int k = 0; k < 8; ++k)
+            bytes[k] = (uint8_t)(n >> (8 * k));
+        raw(bytes, sizeof bytes);
+    }
+    void text(llvm::StringRef s) {
+        count(s.size());
+        raw(s.data(), s.size());
+    }
+    void raw(const void *p, size_t n) {
+        buffer_.append(static_cast<const char *>(p), n);
+        if (buffer_.size() >= (1 << 16))
+            flush();
+    }
+    void flush() {
+        hasher_.update(llvm::ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(buffer_.data()), buffer_.size()));
+        buffer_.clear();
+    }
+
+    mlir::AsmState state_;
+    llvm::BLAKE3 hasher_;
+    std::string buffer_;   ///< What has not been given to `hasher_` yet.
+    llvm::DenseMap<mlir::Value, uint64_t> values_;
+    llvm::DenseMap<mlir::Block *, uint64_t> blocks_;
+    /// The digests of printed attributes and types. The two never share an address, since both live in the context.
+    llvm::DenseMap<const void *, Digest> printed_;
+    bool unsupported_ = false;
+};
+
+} // namespace
+
 Digest unitContentDigest(mlir::ModuleOp module) {
     // Every flag is set, because the constructor takes defaults from MLIR's command-line options where a program has
     // registered them, and those must not change the text.
-    mlir::OpPrintingFlags flags;
-    flags.printGenericOpForm(true)
-        .enableDebugInfo(/*enable=*/true, /*prettyForm=*/false)
-        .assumeVerified(true)
-        .skipRegions(false)
-        .useLocalScope(false)
-        .printValueUsers(false)
-        .printUniqueSSAIDs(false)
-        .printNameLocAsPrefix(false)
-        .elideLargeElementsAttrs(std::numeric_limits<int64_t>::max())
-        .elideLargeResourceString(std::numeric_limits<int64_t>::max())
-        .printLargeElementsAttrWithHex(100);   // MLIR's own default.
+    const mlir::OpPrintingFlags flags = StructureHasher::printingFlags();
     Blake3Stream os;
     module->print(os, flags);
+    return os.finish();
+}
+
+Digest moduleStructureDigest(mlir::ModuleOp module) {
+    const std::optional<Digest> found = StructureHasher(module).run(module);
+    // The mark keeps the two kinds of digest apart.
+    Blake3Stream os;
+    const Digest d = found ? *found : unitContentDigest(module);
+    os << (found ? "structure" : "text") << llvm::StringRef(reinterpret_cast<const char *>(d.data()), d.size());
     return os.finish();
 }
 

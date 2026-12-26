@@ -37,6 +37,7 @@
 #define ECO_PIPELINE_H
 
 #include <string>
+#include <memory>
 #include <vector>
 
 #include "llvm/Support/LogicalResult.h"
@@ -47,6 +48,10 @@ class MLIRContext;
 class DialectRegistry;
 class ModuleOp;
 } // namespace mlir
+
+namespace eco::symscan {
+struct ProgramScan;
+}
 
 namespace eco {
 
@@ -91,6 +96,11 @@ struct EcoPipelineOptions {
     /// Returns whether the environment variable `ECO_TYPE_DESCS` selects the table form: true for `table`, and false
     /// for `native`, an empty value or no value. Any other value gives false, with a warning on stderr the first time.
     static bool typeDescsTableDefault();
+
+    /// Where the passes over the whole program keep what they read of its functions, for each other and for the caller.
+    /// If null, they share it only among themselves. A caller's object must not have been made, or be of the module as it is
+    /// when those passes start.
+    std::shared_ptr<symscan::ProgramScan> scan;
 };
 
 /// Adds Stage 1 to `pm`. Here and in the two builders below, `pm` must be anchored on `builtin.module`, as
@@ -143,6 +153,23 @@ void buildEcoToOptPipeline(mlir::PassManager &pm,
 ///   stamps.
 void buildEcoToLLVMPipeline(mlir::PassManager &pm,
                             const EcoPipelineOptions &opts = {});
+
+struct PartProducts;
+struct UnwindExchange;
+
+/// The three stretches of `buildEcoToLLVMPipeline`, for lowering the parts of a program one by one. The first two are run on
+/// each part and the third once on the program, after the lowered parts have been spliced and linked (`linkProgramParts`).
+///
+/// This is the first stretch: Stage 1 and Stage 2, up to and including `EcoSpanTemplate`. `unwind` goes to `EcoListTemplate`
+/// and must outlive `pm`. If it is null the module is a whole program, and `EcoEarlyGcFreeCensus` is added too.
+void buildPartEarlyPipeline(mlir::PassManager &pm, const EcoPipelineOptions &opts, UnwindExchange *unwind);
+
+/// Adds the second stretch: the M4 slot, Stage 2.5, and Stage 3 up to and including `EcoTailConversions`. `part` goes to
+/// `EcoToLLVM` and must outlive `pm`. It is null for a whole program.
+void buildPartLatePipeline(mlir::PassManager &pm, PartProducts *part);
+
+/// Adds the third stretch: `EcoReachability`, `EcoCapHoistPlan`, `EcoGcFreePropagation` and the census report.
+void buildProgramPipeline(mlir::PassManager &pm, const EcoPipelineOptions &opts);
 
 /// Selects how type descriptors are lowered, for the command-line option `--type-descs=<mode>`, by setting
 /// `ECO_TYPE_DESCS` in this process's environment. `mode` is `table` or `native`.

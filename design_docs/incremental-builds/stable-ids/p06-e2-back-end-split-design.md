@@ -462,7 +462,11 @@ steps marked, and before anything is offered for commit): also `full`, bootstrap
 `--split-check` over the 27-edit corpus, and the no-edit warm run (first 0.88 to 0.90 s, second 0.83
 to 0.87 s, unloaded machine).
 
-R10 defines the tiers for front-end steps; this back-end short tier is a proposal in its spirit.
+**Replaced by the user on 2026-12-26:** quick and light tests throughout part 06, the heavier ones saved for the end. After a step:
+build what changed, then the step's own gate on a few small programs and once on the compiler. From A3 on that gate is
+`--split-check`. Everything else in the two tiers above, and the tamper, thread sanitizer and timing runs, is one pass at the end
+of part 06, or before a commit is offered if that comes first. "Full set" in the table no longer applies. The split stays off by
+default until that pass, so "on by default" in A6 and B5 waits for it.
 
 | Step | Content | Own gate | Saving after e1 |
 |---|---|---|---|
@@ -517,7 +521,8 @@ A scratch tool lowered the compiler's bundle (577 fragments, 23 MB) with today's
 bytecode file per fragment: the fragment's own symbols, a full copy of each helper the back end made that it reaches, and
 declarations of the rest. 106 MB in all, against 102 MB as one module. Then a new process read, hashed and parsed the files
 into one context and spliced them into one module. The test gates were running on the machine, so these are upper bounds;
-they are to be repeated on an idle one. The files were in the page cache.
+they are to be repeated on an idle one. The files were in the page cache. **Repeated on an idle machine (2026-12-26): 0.80 to 0.85 s
+on 8 threads, 1.05 s on 4, 3.2 s on 1, over three runs each.**
 
 | Threads | Parse | Splice | Total |
 |---|---|---|---|
@@ -544,6 +549,9 @@ compiler, and of 245 of the 1,960 test programs (every eighth). All 9,627 droppe
 P4 analyses every candidate before it rewrites any; before, each was rewritten before the next was looked at. It also refuses a
 candidate whose element is defined by the very operation the push goes in front of, which used to give invalid IR.
 
+**A1 is in the tree (2026-12-26).** Checked there by the light rule of section 11: executables of the old and the new back end are
+equal for the compiler and for 89 small programs.
+
 **A2, first half (2026-12-26, in the same copy): passes 1 to 9 are local.** Each of the compiler's 577 fragments was run alone
 through them and compared with the whole program, function by function in printed form: all 64,288 are equal, and so are the 722
 pure constants and the 30 functions chosen for the unwind rewrite (of 86 candidates). 89 small programs agree too (12,945
@@ -560,6 +568,141 @@ In A1's P4 all bodies are now rewritten before any call is wrapped, so the resul
 
 Left of A2: the record's encoding and hash, the perturbation tests, and purity as passes 10 and 11 leave it (here it was taken
 after pass 9 on both sides).
+
+**A2 and A3 are done (2026-12-26), in the tree.** `codegen/EcoProgramParts.{h,cpp}` (`lowerProgramInParts`) lowers each fragment
+against its `PartInterface`; `linkProgramParts` (`Passes/EcoToLLVM.cpp`) makes the program-owned IR; `buildEcoToLLVMPipeline` is
+now three stretches, early and late per part and the program's. Nothing uses it but `eco-native-lower-check --split-check`.
+
+- **The compiler:** 85,118 units at both levels and 32 data slices print identically, locations included. So do 89 small programs.
+- **`--split-check=shatter`** cuts any program into one fragment per top-level op, so that every reference crosses fragments. It
+  was needed: no front-end program tried notices when purity of constants is withheld, and a shattered codegen test does. 415
+  programs (the 89, and `test/codegen`) are identical; 51 are invalid on purpose or do not lower, and 51 are declined, for ops
+  without a name, `llvm.func` definitions or undefined names, none of which the front end emits.
+- **Controls:** withholding the unwind decisions, the purity or the call signatures of all but one part makes the check fail.
+- The whole-program path makes the same executables as before (the compiler and the 89).
+
+Times for the compiler, 12 threads, nothing cached: parse 0.17 s, early passes 0.43, exchange 0.05, late passes 4.95, splice 0.12,
+link 0.53, whole-program passes 1.09. 37 of 577 fragments run the early passes twice.
+
+What differs from the sections above:
+
+1. The interface also lists the fragment's **own** functions chosen for the unwind rewrite, since the uses elsewhere decide it.
+2. Purity is taken after pass 11, not 9, because the span templates can change a body. The passes from 12 on start from there.
+3. Descriptors, signatures and capture counts are recorded by the part (`PartProducts`), and the descriptors are remade by the
+   link step. It does not run passes 17 and 18 on the saturated entries: they hold nothing those passes look at.
+4. **The link step takes 0.53 s, not 0.05,** so the estimate for a small edit is about 0.5 s too low until this is made faster.
+   Most of it should be the 29,700 ops of point 2 of A0 (not measured by part).
+5. Function indices differ from the whole-program path (the order of top-level ops), and so do stub numbers. Units, their
+   numbers and their keys do not.
+
+Left of the step: a program lowered in parts has not been *run* yet; that comes with A4, which connects it to `eco run`.
+
+### A4 and A5 as built (2026-12-26)
+
+- **Switch.** `ECO_RUN_LINK=parts` turns the split on, `verify` lowers in parts and whole and fails the load if the two
+  differ, `whole` is today's path and still the default. Another value is an error. `verify` does not read the program
+  entry, since it would then have nothing to check.
+- **Entries.** Three kinds, not two: `PartSymbols` (32), `PartFacts` (33) and `PartLowered` (34), under
+  `<build id>/parts/`. They have a limit of their own, 512 MB, and are written only after the engine has started. A
+  fragment with all three is never parsed in its source form.
+- **Keys.** A test that leaves the interface out of the key fails in 24 of 32 one-fact changes (closure target's type,
+  constant made impure or ordinary, list function used as a value, `eco.list_chunks`); with it none fails. Pairs of edited
+  Elm programs do NOT show this: the front end writes nearly all such changes into the using fragment's bytes. The cases
+  are `test/jit/JitPartsTest.cpp`.
+- **Data slices (A5) differ from 5.3.** No hash per global is stored. The slice's module is still built, and its digest is
+  taken from its structure, printing each attribute and type once (`moduleStructureDigest`). CPU time 3.1 s to 1.1 s. It
+  needs no trusted state. Sharing the slice plan out over threads gained 0.03 s and was dropped.
+
+Compiler, 12 cores, 8 compile threads, `.mlir` to start, seconds:
+
+| | whole | in parts |
+|---|---|---|
+| nothing cached | 13.3 | 12.4 |
+| nothing changed | 0.91-0.98 | 0.91-0.99 |
+| edit that adds 10 of 587 fragments | 11.7-11.8 | 4.9-5.1 |
+
+Of the 4.9 s: lowering in parts 2.4 (loading the lowered fragments 0.9, whole-program passes 0.7, link step 0.5), data unit
+0.95 (of which linking its objects 0.5), unit plan 0.8, split facts 0.45. The cache directory grows from 254 to 402 MB.
+
+A short run does not store the program entry (about 100 MB, written in the background at low priority), so the next run of
+the same program is not a "nothing changed" start. "Short" is longer than it sounds: a compile of 9 s after the start did
+not store it either, with the split or without. B5 is to remove this.
+
+### B1 and B2 as built so far (2026-12-26)
+
+- **One scan.** `symscan::scanSymbol` (`Passes/EcoSymbolScan.{h,cpp}`) reads a function once: the symbols it refers to and
+  how, its calls in order (in a loop, certain to run, through an address), operation counts, own allocation bytes. The
+  reachability, capacity and GC-free passes, the unit plan and the split facts all work from it, for `eco make` too. The
+  scan holds nothing that those passes change, so one scan serves them all (`EcoPipelineOptions::scan`).
+- **Same output.** Against the tools from before: lowered modules and unit plans equal for 89 programs and the compiler
+  (alias scope ids left out, which A1 renamed), machine code byte-identical for the 89 programs at `-O0` and `-O2`.
+- **Time.** Unit plan 0.83 s to 0.15 s (0.38 s of it from no longer building attribute dictionaries), split facts 0.45 s to
+  0.29 s, whole-program passes 0.96 s to 0.65 s. Compiler after an edit: 4.9 s to 4.0 s.
+- **Measuring.** `ECO_REACH_STATS`, `ECO_CAPHOIST_PLAN_STATS` and `ECO_GCFREE_PLAN_STATS` turn the run cache off, so a run
+  with them never shows the time after an edit.
+
+### B3 as built (2026-12-26)
+
+- **Deferred bodies, not an `IrSource`** (differs from section 7). MLIR's `BytecodeReader` can leave out the bodies of
+  isolated ops and read one later. Every top-level op of the program exists with all its attributes, and
+  `DeferredBodies` (`Passes/EcoDeferredBodies.h`) fills in a function's body when a unit is cut that needs it, under a lock
+  per fragment. No separate headers, no re-lowering, no eviction rule: a run keeps the bytes of its fragments in memory, so
+  nothing can go missing. D3's exit code 125 is needed only if checked bytes cannot be read.
+- **The scan is the authority.** A function that has not been read looks like a declaration. Whether one is defined is asked
+  of its scan (`ProgramScan::defines`). The scans are kept in the `PartLowered` entries (version 2), and those of closure
+  descriptors are made again, because the link step makes the descriptors again.
+- **Copies.** Definitions that occur in several fragments are read and compared, as before. No digest is trusted.
+- **Compact calls** are made in a function when it is read. A scan is from before that, so calls of outside functions are
+  `Call` edges in split facts made from it and `Address` edges in those made from the module. No unit differs.
+- **Checked:** `--split-check` makes the second program's units as a run does; 356 checks on 89 programs and the compiler
+  (86,239 units, two levels) identical; `eco run` on the 89 programs cold, warm, damaged and `verify`; compiler output equal.
+- **Not checked yet:** thread sanitizer (heavy pass).
+
+Compiler after an edit, `.mlir` to start: 3.8 s to 2.7 s. Loading the lowered fragments 0.86 s to 0.32 s, splice, link and
+whole-program passes 0.97 s to 0.85 s, split facts 0.29 s to 0.06 s. Of the 2.7 s, 1.0 s is the data unit.
+
+### B5 as built, and B4 left out (2026-12-26)
+
+- **Recipe.** The module item of a program lowered in parts is a line of text with a digest of its fragments' keys. The
+  background load lowers the program in parts from the cache, which is what a start after an edit does. If fragments are
+  gone they are lowered again there, so the set does not depend on them and needs no eviction rule. A recipe is only loaded
+  in parts, and a stored module only falls back to the whole pipeline.
+- **Compiler, nothing changed:** a run of `--version` takes 1.7 s in all and 1.6 GB, was 4.1 s and 2.8 GB. The module is
+  there after 1.5 s, was 3.8 s. Start 1.05 s, was 0.94 s, because the load runs beside it.
+- **Short runs store their set.** The 3 s run after an edit stores all of it.
+- **On by default** for the heavy pass, with `ECO_RUN_LINK=whole` as the way back.
+- **B4, the unit-key memo, is not built.** A compile right after an edit takes 7.3 s, one with nothing changed 3.4 s; 1.8 s
+  of the difference is before `main`. Cloning and digesting units to look them up is 4.5 s of processor time over 8 threads,
+  so B4 would save about half a second, at the price of keys that are claims and must be checked. For the later pass.
+
+### Heavy pass (2026-12-26)
+
+With lowering in parts as the default. **Passed:** `full` (its `eco run` step after the fixes below); bootstrap; the `eco run` E2E
+corpus (1,736 programs); the host tests plain, forced, drained and tiered; code locality; the four thread sanitizer programs,
+`jit-bodies-tsan` among them, which is new; `--program-items-check` and `--data-slices-check`; the 27 edits of the compiler, each
+warmed by the unedited one (`--split-check` identical, mostly 1 to 5 of 587 fragments lowered again, at most 16); 89 programs with
+cold, warm, damaged and missing entries and recipes.
+
+**Found and fixed:** a bad plan or facts item made the whole set of a recipe a miss; `EcoProgramParts.cpp` was in the library that
+`eco` links, without the bytecode writer it needs. It is now in `EcoProgramLoader` only.
+
+**Tier legs over the whole corpus:** tier-half, tier-drain and tier-default pass. The others fail on tests that fail without
+part 06 too:
+
+- `LiveHttpUpgradeGoneTest` hangs at times (tier-all, tier-rtdyld, both tiny-nursery legs). It also hung on an older `eco-run`.
+- **Tiny nursery (tier-gc, tier-gc-caf0): `FlateNativeTest`, `HashedViewTest` and `HashTypedTest` print wrong results.** So do
+  native executables from the compiler of before part 06, with `test/support/heap-tiny-nursery.json`. A bug in the runtime, open.
+- Four `WebSocketHttp2*` tests have `CHECK-NOT: failed`, and a GC statistics line that only these legs print has
+  `(failed 0)` in it. The tests or the line should change.
+
+**Compiler, `.mlir` to start / whole run, idle machine:**
+
+| | whole | in parts |
+|---|---|---|
+| nothing cached | 12.3 s / 27.2 s | 11.0 s / 24.7 s |
+| small edit, `--version` | 10.8 s / 16.6 s | 2.9 s / 3.1 s |
+| the same again | 10.7 s / 16.4 s (1.0 s / 4.1 s if a run was long enough to store the module) | 1.1 s / 1.7 s |
+| wide edit (193 of 577 fragments) | 11.9 s / 17.5 s | 7.8 s / 8.0 s |
 
 ## 14. Not verified
 

@@ -303,6 +303,9 @@ struct LazyEngineOptions {
     /// The split facts of the frozen module, bound to it, or null if `create` is to compute them. With
     /// `moduleLoad` they must be given, and that load binds them.
     std::unique_ptr<SplitFacts> prebuiltFacts;
+    /// The scan of the frozen module, or null. It must be set if the bodies of some functions have not been read. The split
+    /// facts are computed from it. It is kept after `create` only if the facts for tier 1 may need it.
+    std::shared_ptr<symscan::ProgramScan> scan;
     /// The cache keys that earlier runs of the program recorded for its units, or null. The engine
     /// reads it, and records the keys it computes, only with `unitCache`.
     std::shared_ptr<ProgramManifest> manifest;

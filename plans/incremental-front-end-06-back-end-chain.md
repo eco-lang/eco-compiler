@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-26
-remaining: "E1 is done: go. The user approved stages A and B (D1, D2). Stage A: A0 is measured (go), A1 is done and A2 half done, both in a copy of the sources outside the tree; results in the E2 design, section 13a. Left: the rest of A2, A3 to A6, then stage B."
+remaining: "Stages A and B are built, tested and on by default (ECO_RUN_LINK=whole goes back); results in the E2 design, section 13a. Left out for a later optimisation pass: B4, the unit-key memo, about half a second of a compile after an edit."
 ---
 
 # Part 06: the back end lowers only what changed

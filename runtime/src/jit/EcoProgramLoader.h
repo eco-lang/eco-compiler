@@ -40,6 +40,7 @@
 #include "EcoJIT.h"
 #include "EcoJITTypes.h"
 #include "EcoLazyEngine.h"
+#include "EcoPartCache.h"
 #include "EcoProgramCache.h"
 #include "EcoProgramStore.h"
 #include "EcoProgramModuleLoad.h"
@@ -65,7 +66,19 @@ namespace eco {
 class LoweringStats;
 }
 
+namespace eco { class PartStore; }
+
 namespace eco::jit {
+
+/// How a program that the program cache does not have is lowered.
+enum class ProgramLinkMode {
+    Whole,    ///< All of it at once.
+    Parts,    ///< Fragment by fragment, with the results for unchanged fragments from the cache, or else whole.
+    Verify,   ///< As `Parts` and also as `Whole`. The load fails if the two differ.
+};
+/// Sets `mode` to what the environment variable `ECO_RUN_LINK` names: `parts`, which is the default, `whole` or `verify`.
+/// Returns false, with `error` set, for any other value.
+bool programLinkModeFromEnvironment(ProgramLinkMode &mode, std::string &error);
 
 /// The settings of one load, and of the engine that it makes.
 ///
@@ -158,6 +171,17 @@ struct LoadOptions {
     bool externCheckHold = false;
     /// The program cache, or null for none. It is used only if `programKey` is set as well.
     ProgramCache *programCache = nullptr;
+    /// Where the results for single fragments are kept, or null for nowhere. Used when a program is lowered in parts.
+    PartCache *partCache = nullptr;
+    /// Set by `loadProgram` around `partCache`. Callers leave it null.
+    eco::PartStore *partStore = nullptr;
+    /// Where to leave the scan of the program for the steps after the lowering, or null. Set by the loader itself.
+    std::shared_ptr<symscan::ProgramScan> scan;
+    /// Where to leave what the program cache keeps in place of the module if the program is lowered in parts, or null. Set
+    /// by the loader itself.
+    std::string *recipe = nullptr;
+    /// Decides how the program is lowered in place of `ECO_RUN_LINK`. Set by the loader itself.
+    std::optional<ProgramLinkMode> link;
     std::optional<ProgramKey> programKey;  ///< The key of the input that is loaded. The load does not check that it is.
     ProgramStoreHold programStoreHold = ProgramStoreHold::None;   ///< For test hosts.
     ModuleLoadHold moduleLoadHold = ModuleLoadHold::None;         ///< For test hosts.
@@ -242,6 +266,8 @@ struct PreparedLowering {
     mlir::OwningOpRef<mlir::ModuleOp> module;   ///< Frozen: it must not be changed.
     UnitPlan plan;
     ObjectLoweringOptions lowering;        ///< As `objectLoweringOptionsFor` gives them.
+    std::shared_ptr<symscan::ProgramScan> scan; ///< Of the module.
+    std::string recipe;                    ///< Not empty if the program was lowered in parts.
 };
 
 /// Prepares the program in `mlir` for an engine, which is steps 1 to 4 of the file comment, without the program cache.

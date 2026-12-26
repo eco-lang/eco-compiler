@@ -54,7 +54,9 @@
 #ifndef ECO_TO_LLVM_INTERNAL_H
 #define ECO_TO_LLVM_INTERNAL_H
 
+#include "EcoSymbolScan.h"
 #include "EcoSlotCastBarriers.h"
+#include "../Passes.h"  // PartProducts
 #include "../dialect/EcoOps.h"  // eco::isEcoCharType / kEcoCharBits (Char = i32)
 
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
@@ -673,11 +675,31 @@ inline uint64_t packClosureWord(uint32_t nValues, uint32_t maxValues,
 // The runtime-function cache and the conversion's shared state
 //===----------------------------------------------------------------------===//
 
+/// The signature a call site presents to a saturated-call entry.
+///
+/// The backend guards a call of `sat[n]` on a closure with stage arity P by
+/// checking, in the closure's packed word, that P minus `n_values` is `n`,
+/// that P is at most `SAT_MAX_ARITY`, that the result kind is `rc` and that
+/// the kinds of the last `n` parameters are `kc`, and then that the entry is
+/// not null. So `sat[n]` of a target can only be reached from a site whose
+/// `kc` equals the target's kinds for its last `n` parameters and whose `rc`
+/// equals its result kind, and an entry is needed only for such a signature.
+/// If the set of recorded signatures and the sites disagree, a missing entry is
+/// null and its guard fails, so the site takes the array path; a spare entry is
+/// unused.
+struct SatSiteSig {
+    unsigned n;  ///< The number of new arguments.
+    uint64_t kc; ///< Their slot kinds, 2 bits each, argument 0 in the lowest bits.
+    uint8_t rc;  ///< The slot kind of the result.
+    /// Returns whether all three fields are equal.
+    bool operator==(const SatSiteSig &o) const {
+        return n == o.n && kc == o.kc && rc == o.rc;
+    }
+};
+
 /// State that one module conversion shares among its patterns: a cache of the
 /// module's top-level symbols, the declarations of the runtime functions
-/// generated code calls, and side tables that the body patterns read. The
-/// closure patterns also read a process-wide table that is not here (see
-/// `preMaterializeClosureArtifacts`).
+/// generated code calls, and side tables that the body patterns read.
 ///
 /// Patterns receive it by `const` reference; the members that must change
 /// through one are `mutable`, so `const` here does not mean read-only. It
@@ -710,6 +732,24 @@ struct EcoRuntime {
     /// once its operation is erased or replaced. Before the name is looked up again, the cache must be cleared or the
     /// entry replaced with `cacheSymbol`.
     mutable llvm::DenseMap<mlir::StringAttr, mlir::Operation*> symCache;
+
+    /// The distinct signatures of the module's closure call sites with 1 to 8 new
+    /// arguments. `preMaterializeClosureArtifacts` clears and refills it, serially;
+    /// afterwards it is only read, including by patterns on several threads.
+    mutable llvm::SmallVector<SatSiteSig, 16> satSigs;
+
+    /// For each target named by an `eco.papCreate` or `eco.papCreateGroup` (by its
+    /// `fast_evaluators` entry), the smallest number of captures any of them
+    /// gives it.
+    ///
+    /// A closure's `n_values` starts there and `eco.papExtend` only adds to it, so
+    /// no call can reach `sat[N]` for an N above the stage arity minus this. Filled
+    /// and read only by the serial pre-pass.
+    mutable llvm::StringMap<unsigned> minCaptured;
+
+    /// Where to describe what depends on the whole program instead of making it,
+    /// when the module is one part of a program, or null. Not owned.
+    eco::PartProducts *part = nullptr;
 
     /// The names of the eval-layout globals already created, so that each is
     /// created once. Eval layouts are named by content and referred to only by
@@ -791,6 +831,16 @@ struct EcoRuntime {
 
     /// Makes the state for converting `m`.
     explicit EcoRuntime(mlir::ModuleOp m) : module(m), ctx(m.getContext()) {}
+
+    /// The scans of the functions of the module, or null. Set when the module can have functions whose bodies have not
+    /// been read, which look like declarations.
+    const symscan::ProgramScan *scan = nullptr;
+
+    /// Returns whether `f`, a function of the module, has a body, read or not.
+    bool hasBody(mlir::LLVM::LLVMFuncOp f) const {
+        const symscan::SymbolScan *s = scan ? scan->find(f.getSymNameAttr()) : nullptr;
+        return s ? s->defined : !f.isExternal();
+    }
 
     /// Fills the symbol cache with every top-level operation of the module that
     /// has a symbol name, unless the cache already holds anything.
@@ -1838,9 +1888,9 @@ void preMaterializeStringCases(
 /// Creates every closure wrapper, saturated-call entry, evaluator descriptor and
 /// eval-layout global that the closure operations in `demand` will need.
 ///
-/// It also replaces process-wide tables, one of which the closure patterns read
-/// during the body conversion, so two modules must not be converted at the same
-/// time in one process.
+/// If `runtime.part` is not null, no saturated-call entry is created. The
+/// descriptors, call-site signatures and capture counts that `linkProgramParts`
+/// needs to create them are recorded there.
 void preMaterializeClosureArtifacts(
     mlir::OpBuilder &builder, const EcoRuntime &runtime,
     const mlir::TypeConverter *typeConverter,
@@ -1934,9 +1984,20 @@ void createProgramInfo(mlir::ModuleOp module, uint32_t flagsType, llvm::StringRe
 /// `runtime_id` is 0xFFFFFFFF. Also adds `__eco_type_roots`, a constant array of every descriptor's address in
 /// ascending key order, and the i32 constant `__eco_type_root_count`.
 ///
+/// If `part` is not null, the array and the count are left out and the descriptors are added to `part->typeDescs`.
+///
 /// Does nothing to a module without descriptors. Fails, with an error at the op, on a descriptor of unknown kind and
 /// on a module that also holds an `eco.type_table`.
-mlir::LogicalResult lowerTypeDescs(mlir::ModuleOp module);
+mlir::LogicalResult lowerTypeDescs(mlir::ModuleOp module, eco::PartProducts *part = nullptr);
+
+/// Adds the array of the addresses of the descriptors `names`, in that order, and their count, at `builder`.
+void createTypeRoots(mlir::OpBuilder &builder, mlir::Location loc, llvm::ArrayRef<std::string> names);
+
+/// Replaces the evaluator descriptors `descriptors` of `runtime.module`, which must exist and be named once each, by ones
+/// with their saturated-call entries, and creates those entries. `runtime.satSigs` and `runtime.minCaptured` must be those
+/// of the whole program.
+void remakeEvalDescs(mlir::OpBuilder &builder, const EcoRuntime &runtime,
+                     llvm::ArrayRef<const eco::PartProducts::Descriptor *> descriptors);
 
 /// The name of the array of descriptor addresses that `lowerTypeDescs` adds.
 inline constexpr const char *kTypeRootsName = "__eco_type_roots";

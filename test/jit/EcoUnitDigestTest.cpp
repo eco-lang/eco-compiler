@@ -17,7 +17,10 @@
 // `UnitRequest` and `LoweredUnit` objects by hand.
 //
 // What the cases establish, by the names they print:
+// All digest cases are about both digests, that of the text and that of the structure.
 // - SameTextSameDigest: the same text parsed in two contexts has the same digest.
+// - EachPartOfTheStructureCounts, DistinctAttributesCount: the digests change with one attribute, type, operand, operand
+//   order, successor, operation name, symbol or declaration, and with which of two alias scopes an operation names.
 // - ConstantChanges, AttributeChanges, HiddenDeclChanges, LocationCounts: the digest changes with the value of a
 //   constant, an attribute on a declaration, hidden visibility on a declaration, and the source location of one
 //   operation.
@@ -84,29 +87,47 @@ void result(const char *name, bool ok, const std::string &why = "") {
     }
 }
 
-/// Writes to `out` the content digest of `text`, parsed into a context of its own, and returns whether it parsed. If it
-/// did not, `out` is unchanged.
-bool digestOf(const std::string &text, Digest &out) {
+/// The two digests of one module.
+struct Digests {
+    Digest content{}, structure{};
+    bool operator==(const Digests &) const = default;
+};
+
+/// Writes to `out` the content digest and the structure digest of `text`, parsed into a context of its own, and returns
+/// whether it parsed. If it did not, `out` is unchanged. With `locations` false, all source locations are removed first.
+bool digestOf(const std::string &text, Digests &out, bool locations = true) {
     mlir::MLIRContext ctx;
     ctx.loadDialect<mlir::LLVM::LLVMDialect>();
     mlir::OwningOpRef<mlir::ModuleOp> m = mlir::parseSourceString<mlir::ModuleOp>(text, &ctx);
     if (!m)
         return false;
-    out = eco::jit::unitContentDigest(*m);
+    if (!locations)
+        m->walk([&](mlir::Operation *op) {
+            op->setLoc(mlir::UnknownLoc::get(&ctx));
+            for (mlir::Region &region : op->getRegions())
+                for (mlir::Block &block : region)
+                    for (mlir::BlockArgument arg : block.getArguments())
+                        arg.setLoc(mlir::UnknownLoc::get(&ctx));
+        });
+    out = {eco::jit::unitContentDigest(*m), eco::jit::moduleStructureDigest(*m)};
     return true;
 }
 
-/// Returns whether `a` and `b` both parse and have different digests. If not, `why` receives the reason. Otherwise it
-/// is unchanged.
-bool differ(const std::string &a, const std::string &b, std::string &why) {
-    Digest da, db;
-    if (!digestOf(a, da) || !digestOf(b, db)) {
+/// Returns whether `a` and `b` both parse and differ in both digests. If not, `why` receives the reason. Otherwise it is
+/// unchanged. `locations` is as for `digestOf`.
+bool differ(const std::string &a, const std::string &b, std::string &why, bool locations = true) {
+    Digests da, db;
+    if (!digestOf(a, da, locations) || !digestOf(b, db, locations)) {
         why = "does not parse";
         return false;
     }
-    if (da == db)
-        why = "same digest";
-    return da != db;
+    if (da.content == db.content)
+        why = "same content digest";
+    else if (da.structure == db.structure)
+        why = "same structure digest";
+    else
+        return true;
+    return false;
 }
 
 /// A module with a declaration, `callee`, and two definitions, `f` and `g`. Four of the digest cases edit it as text,
@@ -174,9 +195,78 @@ bool sameFacts(const eco::LoweredUnit &a, const eco::LoweredUnit &b) {
 int main() {
     std::string why;
     {
-        Digest a, b;
+        Digests a, b;
         bool ok = digestOf(kBase, a) && digestOf(kBase, b) && a == b;
         result("SameTextSameDigest", ok, "two contexts gave two digests");
+    }
+    {
+        // Each edit changes one thing of a module without locations, and nothing else would show it.
+        const std::string base = R"(module attributes {llvm.target_triple = "a"} {
+  llvm.mlir.global internal constant @t() {addr_space = 0 : i32} : !llvm.struct<(ptr, i64)> {
+    %0 = llvm.mlir.undef : !llvm.struct<(ptr, i64)>
+    %1 = llvm.mlir.addressof @f : !llvm.ptr
+    %2 = llvm.mlir.constant(4 : i64) : i64
+    %3 = llvm.insertvalue %1, %0[0] : !llvm.struct<(ptr, i64)>
+    %4 = llvm.insertvalue %2, %3[1] : !llvm.struct<(ptr, i64)>
+    llvm.return %4 : !llvm.struct<(ptr, i64)>
+  }
+  llvm.func @g(i64, i64) -> i64
+  llvm.func @f(%a: i64, %b: i64, %c: i1) -> i64 {
+    %0 = llvm.sub %a, %b : i64
+    llvm.cond_br %c, ^bb1(%0 : i64), ^bb2(%a : i64)
+  ^bb1(%x: i64):
+    llvm.return %x : i64
+  ^bb2(%y: i64):
+    %1 = llvm.add %y, %b {llvm.note = "n"} : i64
+    llvm.return %1 : i64
+  }
+}
+)";
+        const std::vector<std::pair<std::string, std::string>> edits = {
+            {"triple = \"a\"", "triple = \"b\""},
+            {"internal constant @t", "constant @t"},
+            {"constant(4 : i64)", "constant(5 : i64)"},
+            {"@f : !llvm.ptr", "@g : !llvm.ptr"},
+            {"llvm.return %4", "llvm.return %3"},
+            {"@g(i64, i64)", "@g(i64, i32)"},
+            {"@g(i64, i64) -> i64\n", "@g(i64, i64) -> i64\n  llvm.func @h()\n"},
+            {"llvm.sub %a, %b", "llvm.sub %b, %a"},
+            {"llvm.sub %a", "llvm.mul %a"},
+            {"^bb1(%0 : i64), ^bb2(%a : i64)", "^bb2(%0 : i64), ^bb1(%a : i64)"},
+            {"^bb1(%0 : i64), ^bb2(%a : i64)", "^bb1(%0 : i64), ^bb2(%b : i64)"},
+            {"note = \"n\"", "note = \"m\""},
+            {"note = \"n\"", "nota = \"n\""},
+            {"{llvm.note = \"n\"} ", ""},
+        };
+        Digests x, y;
+        std::string all;
+        if (!digestOf(base, x, false) || !digestOf("\n\n" + base, y, false) || !(x == y))
+            all = "the locations were not removed; ";
+        for (const auto &[from, to] : edits) {
+            std::string w;
+            if (replaced(base, from, to) == base || !differ(base, replaced(base, from, to), w, false))
+                all += "'" + from + "' to '" + to + "': " + w + "; ";
+        }
+        result("EachPartOfTheStructureCounts", all.empty(), all);
+    }
+    {
+        // Two scopes that print alike when each is printed alone. The function names the first or the second.
+        const std::string base = R"(#d = #llvm.alias_scope_domain<id = distinct[0]<>>
+#a = #llvm.alias_scope<id = distinct[1]<>, domain = #d>
+#b = #llvm.alias_scope<id = distinct[2]<>, domain = #d>
+module {
+  llvm.func @f(%p: !llvm.ptr) {
+    %0 = "llvm.load"(%p) <{alias_scopes = [#a], ordering = 0 : i64}> : (!llvm.ptr) -> i64
+    %1 = "llvm.load"(%p) <{alias_scopes = [#b], ordering = 0 : i64}> : (!llvm.ptr) -> i64
+    %2 = "llvm.load"(%p) <{alias_scopes = [#a], ordering = 0 : i64}> : (!llvm.ptr) -> i64
+    llvm.return
+  }
+}
+)";
+        std::string w;
+        const bool ok = differ(base, replaced(base, "%2 = \"llvm.load\"(%p) <{alias_scopes = [#a]",
+                                              "%2 = \"llvm.load\"(%p) <{alias_scopes = [#b]"), w, false);
+        result("DistinctAttributesCount", ok, w);
     }
     result("ConstantChanges", differ(kBase, replaced(kBase, "37 : i64", "38 : i64"), why), why);
     result("AttributeChanges",

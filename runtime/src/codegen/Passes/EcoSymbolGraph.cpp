@@ -13,6 +13,7 @@
 //
 //===----------------------------------------------------------------------===//
 #include "EcoSymbolGraph.h"
+#include "EcoSymbolScan.h"
 #include "EcoParallel.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -162,11 +163,9 @@ bool symrefValidate() {
     return on;
 }
 
-} // namespace
-
-Graph build(ModuleOp module, bool keepUnusedAddressOf, bool serial,
-            const std::atomic<bool> *cancel) {
-    Graph g;
+/// Adds a node to `g` for each top-level symbol of `module`, and returns the
+/// top-level operations that are not symbols.
+std::vector<Operation *> addNodes(ModuleOp module, Graph &g) {
     std::vector<Operation *> nonSymbol;
     for (Operation &op : *module.getBody()) {
         auto nameAttr =
@@ -196,6 +195,33 @@ Graph build(ModuleOp module, bool keepUnusedAddressOf, bool serial,
         g.index[nameAttr] = (uint32_t)g.nodes.size();
         g.nodes.push_back(n);
     }
+    return nonSymbol;
+}
+
+/// Sets the edges of `g` to `lists`, which has the sorted edges of each node.
+void addEdges(Graph &g, const std::vector<EdgeList> &lists) {
+    g.outBegin.resize(g.nodes.size() + 1, 0);
+    size_t total = 0;
+    for (size_t i = 0; i < lists.size(); ++i) {
+        g.outBegin[i] = (uint32_t)total;
+        total += lists[i].size();
+    }
+    g.outBegin[lists.size()] = (uint32_t)total;
+    g.outTarget.reserve(total);
+    g.outKind.reserve(total);
+    for (auto &l : lists)
+        for (auto &e : l) {
+            g.outTarget.push_back(e.first);
+            g.outKind.push_back(e.second);
+        }
+}
+
+} // namespace
+
+Graph build(ModuleOp module, bool keepUnusedAddressOf, bool serial,
+            const std::atomic<bool> *cancel) {
+    Graph g;
+    std::vector<Operation *> nonSymbol = addNodes(module, g);
 
     std::vector<EdgeList> lists(g.nodes.size());
     eco::forEachChunk(module.getContext(), g.nodes.size(),
@@ -227,20 +253,7 @@ Graph build(ModuleOp module, bool keepUnusedAddressOf, bool serial,
         }
     }
 
-    g.outBegin.resize(g.nodes.size() + 1, 0);
-    size_t total = 0;
-    for (size_t i = 0; i < lists.size(); ++i) {
-        g.outBegin[i] = (uint32_t)total;
-        total += lists[i].size();
-    }
-    g.outBegin[lists.size()] = (uint32_t)total;
-    g.outTarget.reserve(total);
-    g.outKind.reserve(total);
-    for (auto &l : lists)
-        for (auto &e : l) {
-            g.outTarget.push_back(e.first);
-            g.outKind.push_back(e.second);
-        }
+    addEdges(g, lists);
 
     for (Operation *op : nonSymbol) {
         EdgeList l;
@@ -251,6 +264,42 @@ Graph build(ModuleOp module, bool keepUnusedAddressOf, bool serial,
                 g.extraTakes.push_back(e.first);
         }
     }
+    return g;
+}
+
+Graph build(ModuleOp module, const symscan::ProgramScan &scan,
+            bool keepUnusedAddressOf, bool serial) {
+    Graph g;
+    addNodes(module, g);
+    for (Node &n : g.nodes)
+        if (n.isFunc)
+            n.isDef = scan.defines(n.name);
+    // The edges of one scan, without the references that the graph leaves out.
+    auto edgesOf = [&](const symscan::SymbolScan &s) {
+        EdgeList out;
+        for (const symscan::Ref &r : s.refs) {
+            uint8_t kind = r.bits & symscan::RefKinds;
+            if (keepUnusedAddressOf && (r.bits & symscan::RefUnused))
+                kind |= Address;
+            if (int t = kind ? g.lookup(s.names[r.name]) : -1; t >= 0)
+                out.push_back({(uint32_t)t, kind});
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    std::vector<EdgeList> lists(g.nodes.size());
+    eco::forEachChunk(module.getContext(), lists.size(), [&](size_t lo, size_t hi) {
+        for (size_t i = lo; i < hi; ++i)
+            if (const symscan::SymbolScan *s = scan.find(g.nodes[i].name))
+                lists[i] = edgesOf(*s);
+    }, 16, serial);
+    addEdges(g, lists);
+    for (const symscan::SymbolScan &s : scan.others)
+        for (auto &e : edgesOf(s)) {
+            g.extraRoots.push_back(e.first);
+            if (takesAddress(e.second))
+                g.extraTakes.push_back(e.first);
+        }
     return g;
 }
 

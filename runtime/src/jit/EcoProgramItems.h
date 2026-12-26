@@ -39,10 +39,15 @@
 #include <string>
 #include <vector>
 
+namespace eco::symscan {
+struct ProgramScan;
+}
+
 namespace eco {
 // EcoJIT.h declares this function too, with its documentation and the default argument. It is repeated here so that
 // code that does not use the engine can call it without that header.
-std::vector<std::string> externalDeclarationNames(mlir::Operation *module, bool parallel);
+std::vector<std::string> externalDeclarationNames(mlir::Operation *module, bool parallel,
+                                                  const symscan::ProgramScan *scan);
 } // namespace eco
 
 namespace eco::jit {

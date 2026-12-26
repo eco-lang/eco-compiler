@@ -34,6 +34,7 @@
 #include "EcoCapHoistCore.h"
 #include "EcoMarkerFacts.h"
 #include "EcoParallel.h"
+#include "EcoSymbolScan.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
@@ -143,10 +144,15 @@ struct EcoGcFreePropagationPass
     : public PassWrapper<EcoGcFreePropagationPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoGcFreePropagationPass)
 
+    explicit EcoGcFreePropagationPass(std::shared_ptr<eco::symscan::ProgramScan> scan) : scan(std::move(scan)) {}
+
     StringRef getArgument() const final { return "eco-gcfree-propagation"; }
     StringRef getDescription() const final {
         return "GC-free leaf propagation on llvm-dialect MLIR (CGEN_072)";
     }
+
+    /// The scan shared with other passes, or null.
+    std::shared_ptr<eco::symscan::ProgramScan> scan;
 
     void runOnOperation() override;
 };
@@ -162,8 +168,10 @@ void EcoGcFreePropagationPass::runOnOperation() {
 
     if (moduleFlag(module, gcfree::kPlanFlag))
         return;
+    symscan::ProgramScan own;
+    const symscan::ProgramScan &scans = symscan::scanOnce(module, scan.get(), own);
     for (auto f : module.getOps<LLVM::LLVMFuncOp>())
-        if (!f.isExternal() && isGcLeaf(f) &&
+        if (scans.defines(f.getSymNameAttr()) && isGcLeaf(f) &&
             !markers::isTrustedLeafDecl(f.getSymName())) {
             f.emitError("gc-leaf definition without a gc-free plan");
             return signalPassFailure();
@@ -192,7 +200,7 @@ void EcoGcFreePropagationPass::runOnOperation() {
         n.op = &op;
         if (auto f = dyn_cast<LLVM::LLVMFuncOp>(op)) {
             n.isFunc = true;
-            n.defined = !f.isExternal();
+            n.defined = scans.defines(nameAttr);
             auto l = f.getLinkage();
             n.interposable = l == LLVM::Linkage::Weak ||
                              l == LLVM::Linkage::Linkonce ||
@@ -241,101 +249,52 @@ void EcoGcFreePropagationPass::runOnOperation() {
     std::vector<std::string> noRow(nodes.size());
 
     auto scanFn = [&](int self) {
-        SymNode &sn = nodes[self];
-        auto fn = cast<LLVM::LLVMFuncOp>(sn.op);
-        bool p = sn.interposable;
+        const SymNode &sn = nodes[self];
+        const symscan::SymbolScan &scan = *scans.find(SymbolTable::getSymbolName(sn.op));
+        // Whether the call `c` may collect, or its callee was put in `callees` for the propagation to decide.
         llvm::DenseSet<int> seen;
-        fn.walk([&](Operation *op) -> WalkResult {
-            // The pass does not analyse these ops, so it assumes that they may collect.
-            if (isa<LLVM::InvokeOp, LLVM::LandingpadOp, LLVM::InlineAsmOp>(op) ||
-                (isa<CallOpInterface>(op) && !isa<LLVM::CallOp>(op))) {
-                p = true;
-                return WalkResult::interrupt();
-            }
-            auto call = dyn_cast<LLVM::CallOp>(op);
-            if (!call)
-                return WalkResult::advance();
-
-            // A call through the address of a function counts as direct if the types match, as it does for
-            // `llvm::CallBase::getCalledFunction`.
-            int ci = -1;
-            bool direct = false, viaOperand = false;
-            if (auto c = call.getCalleeAttr()) {
-                ci = lookup(c.getAttr());
-                direct = true;
-            } else if (auto ao = call->getOperand(0)
-                                     .getDefiningOp<LLVM::AddressOfOp>()) {
-                ci = lookup(ao.getGlobalNameAttr().getAttr());
-                auto gf = ci >= 0 ? dyn_cast<LLVM::LLVMFuncOp>(nodes[ci].op)
-                                  : LLVM::LLVMFuncOp();
-                if (gf && call.getCalleeFunctionType() == gf.getFunctionType())
-                    direct = true;
-                else
-                    viaOperand = true;
-            }
-
-            if (!direct) {
-                // A call through the address of a gc-leaf function without a body stays leaf although the types differ.
-                // The backend checks marked functions with `llvm::callsGCLeafFunction`. This relies on that function
-                // reading the attribute from the called operand without comparing types.
-                if (viaOperand && ci >= 0 && nodes[ci].isFunc &&
-                    !nodes[ci].defined && isGcLeaf(nodes[ci].op))
-                    return WalkResult::advance();
-                p = true;
-                return WalkResult::interrupt();
-            }
-            if (ci < 0 || !nodes[ci].isFunc) {
-                p = true; // The symbol is unresolved or is not a function.
-                return WalkResult::interrupt();
-            }
+        auto poisons = [&](const symscan::Call &c) {
+            const int ci = c.name == symscan::kNoName ? -1 : lookup(scan.names[c.name]);
+            if (ci < 0 || !nodes[ci].isFunc)
+                return true; // An unknown function, or a symbol that is unresolved or is not a function.
             const SymNode &g = nodes[ci];
+            // A call through the address of a gc-leaf function without a body stays leaf although the types differ. The
+            // backend checks marked functions with `llvm::callsGCLeafFunction`. This relies on that function reading the
+            // attribute from the called operand without comparing types.
+            if (!(c.bits & symscan::CallDirect))
+                return g.defined || !isGcLeaf(g.op);
             // This comes before the test for a body, because a covered callee poisons a caller that is not covered
             // even if the callee itself turns out to be GC-free.
-            if (g.covered && !sn.covered) {
-                p = true;
-                return WalkResult::interrupt();
-            }
+            if (g.covered && !sn.covered)
+                return true;
             if (g.defined) {
-                if (g.interposable) {
-                    p = true;
-                    return WalkResult::interrupt();
-                }
+                if (g.interposable)
+                    return true;
                 if (seen.insert(ci).second)
                     callees[self].push_back(ci);
-                return WalkResult::advance();
+                return false;
             }
-            llvm::StringRef name = cast<LLVM::LLVMFuncOp>(g.op).getSymName();
+            llvm::StringRef name = scan.names[c.name].getValue();
             switch (markers::finalView(name)) {
             case markers::Final::Leaf:
-                return WalkResult::advance();
+                return false;
             case markers::Final::Poison:
-                p = true;
-                return WalkResult::interrupt();
+                return true;
             case markers::Final::UnlessCovered:
-                if (sn.covered)
-                    return WalkResult::advance();
-                p = true;
-                return WalkResult::interrupt();
+                return !sn.covered;
             case markers::Final::ValueEq:
-                if (veq)
-                    return WalkResult::advance();
-                p = true;
-                return WalkResult::interrupt();
+                return !veq;
             case markers::Final::FromDecl:
                 break;
             }
             if (markers::isMarkerName(name)) {
                 noRow[self] = name.str();
-                p = true;
-                return WalkResult::interrupt();
+                return true;
             }
-            if (isGcLeaf(g.op) || markers::isLibmLeaf(name) ||
-                isLeafIntrinsic(name))
-                return WalkResult::advance();
-            p = true;
-            return WalkResult::interrupt();
-        });
-        poison[self] = p;
+            return !isGcLeaf(g.op) && !markers::isLibmLeaf(name) && !isLeafIntrinsic(name);
+        };
+        // The pass does not analyse inline assembly and calls of other kinds, so it assumes that they may collect.
+        poison[self] = sn.interposable || scan.inlineAsm || scan.otherCalls || llvm::any_of(scan.calls, poisons);
     };
     eco::forEachChunk(ctx, defs.size(), [&](size_t lo, size_t hi) {
         for (size_t k = lo; k < hi; ++k)
@@ -402,7 +361,7 @@ void EcoGcFreePropagationPass::runOnOperation() {
 } // namespace
 
 namespace eco {
-std::unique_ptr<mlir::Pass> createEcoGcFreePropagationPass() {
-    return std::make_unique<EcoGcFreePropagationPass>();
+std::unique_ptr<mlir::Pass> createEcoGcFreePropagationPass(std::shared_ptr<symscan::ProgramScan> scan) {
+    return std::make_unique<EcoGcFreePropagationPass>(std::move(scan));
 }
 } // namespace eco

@@ -7,7 +7,8 @@
 // The *content digest* is the BLAKE3 digest of the unit's MLIR module, printed as text. Whatever is part of the printed
 // module is covered: function bodies, declarations with their attributes and visibility, copies of functions imported
 // from other units, module attributes and source locations. The options of the lowering are not part of the module, so
-// the digest does not cover them, and a cache key needs them as well. `EcoUnitLoweringKey.h` writes them as text.
+// the digest does not cover them, and a cache key needs them as well. For the slices of a program's constant data, whose text
+// is very long, a digest of the module's structure is used instead. `EcoUnitLoweringKey.h` writes them as text.
 //
 // The *unit facts* are what the engine needs to know about an object and does not read from the object itself:
 //
@@ -46,6 +47,12 @@ namespace eco::jit {
 /// To identify the input of a lowering, call this before the lowering, which may rewrite the module. The command-line
 /// options that MLIR offers for its printer do not affect the result.
 Digest unitContentDigest(mlir::ModuleOp module);
+
+/// Returns a digest of `module` that tells apart what `unitContentDigest` tells apart, but is not equal to it.
+///
+/// It goes through the operations and prints each attribute and type once, however often the module uses it. For a module
+/// that repeats long types in many operations, as those of data slices do, that is many times faster than printing it.
+Digest moduleStructureDigest(mlir::ModuleOp module);
 
 /// Returns the facts of `lowered` as text. Equal facts give equal text. `decodeUnitFacts` can read the text back if
 /// the swap facts and the profile layout are consistent, as those that `lowerUnitModule` makes are. This function

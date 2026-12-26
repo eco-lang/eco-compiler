@@ -98,6 +98,10 @@
 #include <memory>
 #include <vector>
 
+namespace eco::symscan {
+struct ProgramScan;
+}
+
 namespace eco {
 
 /// Returns how many partitions `lowerMlirSplit` should make of `module` for `job`, where 1 means
@@ -191,7 +195,9 @@ SplitFactsParams splitFactsParamsForLevel(unsigned optLevel);
 ///
 /// The calls are replaced whatever `ECO_SPLIT_COMPACT_CALLS` says; only `lowerMlirSplit` reads that
 /// variable. After this the module must not change while units are cloned from it.
-void prepareSplitSource(mlir::ModuleOp module);
+///
+/// `scan`, which may be null, is the scan of the module. It is needed if the bodies of some functions have not been read.
+void prepareSplitSource(mlir::ModuleOp module, const symscan::ProgramScan *scan = nullptr);
 
 /// Registers on `ctx` the translations to LLVM IR that a piece needs, including that of
 /// `eco.mcall`. This is all the preparation needed by a module that was stored after
@@ -210,7 +216,8 @@ std::string encodeSplitFacts(const SplitFacts &facts);
 /// Returns an error under the conditions that `decodeSplitFactsUnbound` and `bindSplitFacts` give.
 /// `bytes` is not kept.
 llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFacts(mlir::ModuleOp module,
-                                                             llvm::StringRef bytes);
+                                                             llvm::StringRef bytes,
+                                                             const symscan::ProgramScan *scan = nullptr);
 
 /// Decodes bytes that `encodeSplitFacts` wrote without needing the module, for a module that is
 /// still being loaded. The facts are unbound, with their names interned in `ctx`.
@@ -234,7 +241,9 @@ llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFactsUnbound(mlir::MLIRCo
 /// facts are already bound. The functions that `decodeSplitFactsUnbound` lists, except
 /// `splitFactsBound`, read nothing that this writes, so binding does not interfere with a call of
 /// one on another thread. No other function that takes these facts may run meanwhile.
-llvm::Error bindSplitFacts(SplitFacts &facts, mlir::ModuleOp module);
+///
+/// `scan`, which may be null, is the scan of the module. It is needed if the bodies of some functions have not been read.
+llvm::Error bindSplitFacts(SplitFacts &facts, mlir::ModuleOp module, const symscan::ProgramScan *scan = nullptr);
 /// Returns whether `facts` are bound to a module. It must not run while another thread binds them.
 bool splitFactsBound(const SplitFacts &facts);
 /// Calls `f` with the name of each global of the facts' module, declared ones included, in module
@@ -258,10 +267,12 @@ bool splitFactsEqual(const SplitFacts &a, const SplitFacts &b, std::string &why)
 /// With `serial`, all the work is done on the calling thread. Otherwise it is spread over the
 /// thread pool of the module's context, if multithreading is on there. The facts are the same
 /// either way.
+///
+/// `scan` is the scan of the module, or null to have the module scanned here.
 llvm::Expected<std::unique_ptr<SplitFacts>> buildSplitFacts(
     mlir::ModuleOp module, bool imports, unsigned leafMaxOps,
     unsigned soloThreshold, const std::atomic<bool> *cancel = nullptr,
-    bool serial = false);
+    bool serial = false, const symscan::ProgramScan *scan = nullptr);
 
 /// Returns the node index of each name in `names`, in the same order, or `UINT32_MAX` for a name
 /// that is not a top-level symbol of the facts' module. The facts may be unbound.

@@ -39,7 +39,13 @@ class Run:
         return [e for e in self.events if e["event"] in names]
 
     def lookups(self):
-        return self.ev("hit", "miss")
+        """The lookups of compiled units and of program items. Those of lowered fragments have no head to tell them
+        apart by, and which there are depends on the program items; see `parts`."""
+        return [e for e in self.ev("hit", "miss") if not e["kind"].startswith("part-")]
+
+    def parts(self):
+        """The lookups of lowered fragments, as a set of kind and key."""
+        return {(e["kind"], e["key"]) for e in self.ev("hit", "miss") if e["kind"].startswith("part-")}
 
 def parse_report(path):
     events = []
@@ -156,6 +162,7 @@ def deterministic_keys():
     t1 = c.run(W("HelloRun.mlir"), cache=c.path("t1"), flags=["--jit-threads=1"])
     t8 = c.run(W("HelloRun.mlir"), cache=c.path("t8"), flags=["--jit-threads=8"])
     c.check(keys_of(t1) == keys_of(t8) == keys_of(a), "--jit-threads changed the keys")
+    c.check(a.parts() and a.parts() == b.parts() == t1.parts() == t8.parts(), "cold runs looked up different fragments")
     s1 = c.run(W("HelloRun.mlir"), cache=c.path("s1"), spec="default")
     s2 = c.run(W("HelloRun.mlir"), cache=c.path("s2"), spec="default")
     m1 = {(e["kind"], e["head"]): e["key"] for e in s1.lookups()}
@@ -215,15 +222,15 @@ def speculation_store_after_link(case_dir_cache=None):
     for e in r.events:
         if e["event"] == "linked" and e["reason"] == "miss":
             seen_linked_miss.add(e["key"])
-        # Program items (tiering 12, A3) are stored by the serialiser, not after a link.
-        if e["event"] == "store" and not e["kind"].startswith("program-"):
+        # Program items (tiering 12, A3) are stored by the serialiser and fragments after the start, not after a link.
+        if e["event"] == "store" and not e["kind"].startswith(("program-", "part-")):
             c.check(e["key"] in seen_linked_miss, f"store of {e['head']} without an earlier linked miss")
     rows, head = unit_log_rows(ul)
     ran = {head(int(x[0])) for x in rows if len(x) > 1 and (x[1] == "start" or x[1].startswith("call:"))}
     spec_only = {head(int(x[0])) for x in rows if len(x) > 1 and x[1] == "spec"} - ran
     linked = {e["head"] for e in r.ev("linked") if e["kind"] == "code"}
     c.check(linked == ran, f"linked heads differ from called units: {sorted(linked ^ ran)[:5]}")
-    stored = {e["head"] for e in r.ev("store") if not e["kind"].startswith("program-")}
+    stored = {e["head"] for e in r.ev("store") if not e["kind"].startswith(("program-", "part-"))}
     c.check(not (stored & spec_only), "a never-called unit was stored")
     print(f"  speculation-store-after-link: {len(spec_only)} units lowered by speculation only, none stored")
     c.finish()
@@ -498,9 +505,11 @@ def file_size_limit():
 
     def limit():
         resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
-    r = c.run(W("HelloRun.mlir"), cache=cache, preexec=limit)
+    r = c.run(W("HelloRun.mlir"), cache=cache, preexec=limit, flags=["--verbose"])
     c.check(r.rc == 0 and filt_out(r.out) == "Hello from eco-run", f"rc {r.rc} out {r.out[:80]!r}")
-    c.check(r.ev("store-failed"), "no store-failed line")
+    # Counted on stderr, because the limit holds for the report as well and cuts it off.
+    n = re.search(r"(\d+) store failures", r.err)
+    c.check(n and int(n.group(1)) > 0, f"no store failed: {n and n.group(0)}")
     # Entries that fit under the limit may be stored; every one is whole and verifies.
     big = [p for p in entries(cache).values() if os.path.getsize(p) > 1024]
     c.check(not big, f"{len(big)} entries above the limit")

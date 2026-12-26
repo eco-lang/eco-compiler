@@ -398,10 +398,17 @@ struct EcoListTemplatePass
                         scf::SCFDialect, eco::EcoDialect>();
     }
 
+    explicit EcoListTemplatePass(eco::UnwindExchange *exchange = nullptr)
+        : exchange(exchange) {}
+
+    /// Where Phase 2 gets and leaves its facts when the module is a part of a
+    /// program, or null when it is a whole one. Not owned.
+    eco::UnwindExchange *exchange;
+
     void runOnOperation() override {
         ModuleOp m = getOperation();
 
-        bool enabled = false;
+        bool enabled = exchange && exchange->listChunks;
         for (auto f : m.getBody()->getOps<func::FuncOp>()) {
             if (f->hasAttr("eco.list_chunks")) {
                 enabled = true;
@@ -456,14 +463,55 @@ struct EcoListTemplatePass
         useIndexBuilt = useIndexFailed = finishFwdMade = false;
         useIndex.clear();
         UnwindBailStats ubAll, ubFoldrHelper;
+        // Three steps, so that a part of a program can be rewritten alone when
+        // the second is decided elsewhere: what a body allows, what the uses in
+        // the whole program allow, and the rewrite.
+        std::vector<UnwindCandidate> chosen;
         for (auto f : fns) {
             bool isFh =
                 f.getSymName().contains("List_foldrHelper_$_");
-            if (tryRewriteUnwind(m, f, declsMade,
-                                 debug ? &ubAll : nullptr,
-                                 (debug && isFh) ? &ubFoldrHelper : nullptr))
-                unwindRewritten++;
+            UnwindBailStats *all = debug ? &ubAll : nullptr;
+            UnwindBailStats *fh = (debug && isFh) ? &ubFoldrHelper : nullptr;
+            UnwindCandidate c;
+            c.f = f;
+            if (!analyseUnwindBody(c, all, fh))
+                continue;
+            if (!exchange) {
+                if (decideUnwind(m, c, all, fh))
+                    chosen.push_back(std::move(c));
+            } else if (!exchange->apply) {
+                exchange->candidates[f.getSymName()] = c.kind;
+            } else if (exchange->chosen.contains(f.getSymName())) {
+                chosen.push_back(std::move(c));
+            }
         }
+        if (exchange && !exchange->apply)
+            noteUnwindUses(fns);
+        // The calls, with their kinds. All bodies are rewritten before any call
+        // is wrapped, so that the result does not depend on the order of the
+        // functions.
+        SmallVector<std::pair<eco::CallOp, int64_t>> sites;
+        for (UnwindCandidate &c : chosen)
+            for (eco::CallOp call : c.outerSites)
+                sites.push_back({call, c.kind});
+        if (exchange && exchange->apply && !exchange->chosen.empty())
+            for (func::FuncOp f : fns)
+                f.walk([&](eco::CallOp call) {
+                    auto callee = call.getCalleeAttr();
+                    if (!callee || callee.getValue() == f.getSymName())
+                        return;
+                    auto it = exchange->chosen.find(callee.getValue());
+                    if (it != exchange->chosen.end())
+                        sites.push_back({call, it->second});
+                });
+        if (!chosen.empty() || !sites.empty())
+            declareUnwindFunctions(m, declsMade);
+        for (UnwindCandidate &c : chosen) {
+            rewriteUnwindBody(c);
+            unwindRewritten++;
+        }
+        for (auto &[call, kind] : sites)
+            wrapUnwindCall(call, kind);
         if (debug) {
             fprintf(stderr, "[eco-list-template] unwind rewritten=%u\n",
                     unwindRewritten);
@@ -489,11 +537,9 @@ struct EcoListTemplatePass
     }
 
     /// The Phase 2 index: for each symbol, the operations that refer to it. It is
-    /// built at most once per run, by the first `tryRewriteUnwind` call that
-    /// needs it. A prepend erased since then leaves a dangling pointer under
-    /// the name of the kernel function it called, so the entry of a cons kernel
-    /// function must not be read. `tryRewriteUnwind` reads only the entry of a
-    /// function whose return chain has a prepend and a self-call.
+    /// built at most once per run, by the first `decideUnwind` call, and must not
+    /// be read once a function has been rewritten, because the rewrite erases
+    /// prepends that it points to.
     /// `useIndexFailed` is never set to true. `finishFwdMade` records that
     /// `eco_scratch_finish_fwd` has been declared.
     bool useIndexBuilt = false, useIndexFailed = false, finishFwdMade = false;
@@ -941,28 +987,31 @@ struct EcoListTemplatePass
             setRunBarrier(run, run.front(), plan);
     }
 
-    /// Applies the Phase 2 rewrite to `f` if it qualifies, and returns whether
-    /// it did.
+    /// A function that Phase 2 may rewrite.
+    struct UnwindCandidate {
+        func::FuncOp f;
+        /// The return chain of `f`.
+        UnwindPlan plan;
+        /// The element kind of every prepend in the chain.
+        int64_t kind = 0;
+        /// The calls of `f` from other functions. `decideUnwind` fills it.
+        SmallVector<eco::CallOp, 8> outerSites;
+    };
+
+    /// Returns whether the body of `c.f` allows the Phase 2 rewrite, and fills
+    /// `c.plan` and `c.kind`. Nothing outside the function is read.
     ///
-    /// `f` qualifies when its body is one block returning one `!eco.value`, the
+    /// The body allows it when it is one block returning one `!eco.value`, the
     /// return chain (see `walkUnwind`) has at least one prepend and one
     /// self-call, every prepend has the same element kind and a push position,
     /// every self-call in the body ends the chain, and every head that an
-    /// operation defines is defined by one that dominates the push position or
-    /// is itself the operation at that position. In the last case the push is
-    /// placed before the operation that defines its head, which is invalid IR.
-    /// Also, every operation in the module that refers to `f`'s symbol must be
-    /// a direct `eco.call` of it. At least one of these calls must be outside
-    /// `f`, and each of those must return one `!eco.value` and not be musttail.
-    /// A function referred to in any other way, such as by a closure, is left
-    /// alone. The visibility of `f` is not tested, so callers outside the
-    /// module are not considered.
+    /// operation defines is defined by one that dominates the push position.
     ///
-    /// `declsMade` records whether the shared runtime declarations have been
-    /// added. Counts go to `all` and `fh` when they are not null.
-    bool tryRewriteUnwind(ModuleOp m, func::FuncOp f, bool &declsMade,
-                          UnwindBailStats *all = nullptr,
-                          UnwindBailStats *fh = nullptr) {
+    /// Counts go to `all` and `fh` when they are not null.
+    bool analyseUnwindBody(UnwindCandidate &c, UnwindBailStats *all,
+                           UnwindBailStats *fh) {
+        func::FuncOp f = c.f;
+        UnwindPlan &plan = c.plan;
         // Adds one to the same counter of both.
         auto bump = [&](unsigned UnwindBailStats::*slot) {
             if (all)
@@ -988,7 +1037,6 @@ struct EcoListTemplatePass
         }
         StringRef name = f.getSymName();
 
-        UnwindPlan plan;
         walkUnwind(term->getOperand(0), name, plan);
         if (!plan.ok) {
             bump(&UnwindBailStats::walkFail);
@@ -1003,7 +1051,7 @@ struct EcoListTemplatePass
             return false;
         }
 
-        int64_t kind = plan.links.front().kind;
+        const int64_t kind = c.kind = plan.links.front().kind;
         for (auto &l : plan.links)
             if (l.kind != kind || !l.pushAt) {
                 bump(&UnwindBailStats::kindMix);
@@ -1027,17 +1075,39 @@ struct EcoListTemplatePass
         for (auto &l : plan.links) {
             Value h = l.cons->getOperand(0);
             if (Operation *hd = h.getDefiningOp()) {
-                if (hd != l.pushAt && !dom.properlyDominates(hd, l.pushAt)) {
+                if (!dom.properlyDominates(hd, l.pushAt)) {
                     bump(&UnwindBailStats::domFail);
                     return false;
                 }
             }
         }
 
-        // Every use in the module must be a direct, non-musttail eco.call. One
-        // index of every symbol's uses serves all candidates. The only calls
-        // Phase 2 adds are of the scratch functions, and it erases no calls but
-        // prepends, so a candidate's uses do not change after the index is built.
+        return true;
+    }
+
+    /// Returns whether the uses of `c.f` in the whole module allow the Phase 2
+    /// rewrite, and lists its calls from other functions in `c.outerSites`.
+    ///
+    /// Every operation that refers to the symbol must be a direct `eco.call` of
+    /// it. At least one of these calls must be outside the function, and each of
+    /// those must return one `!eco.value` and not be musttail. A function
+    /// referred to in any other way, such as by a closure, is left alone. The
+    /// visibility of the function is not tested, so callers outside the module
+    /// are not considered.
+    ///
+    /// Counts go to `all` and `fh` when they are not null.
+    bool decideUnwind(ModuleOp m, UnwindCandidate &c, UnwindBailStats *all,
+                      UnwindBailStats *fh) {
+        func::FuncOp f = c.f;
+        StringRef name = f.getSymName();
+        auto bump = [&](unsigned UnwindBailStats::*slot) {
+            if (all)
+                all->*slot += 1;
+            if (fh)
+                fh->*slot += 1;
+        };
+        // One index of every symbol's uses serves all candidates. No candidate is
+        // rewritten before all have been decided.
         if (!useIndexBuilt) {
             useIndexBuilt = true;
             // Collected in parallel and merged in module order.
@@ -1069,7 +1139,6 @@ struct EcoListTemplatePass
         ArrayRef<Operation *> users;
         if (usersIt != useIndex.end())
             users = usersIt->second;
-        SmallVector<eco::CallOp, 8> outerSites;
         for (Operation *user : users) {
             auto call = dyn_cast<eco::CallOp>(user);
             if (!call || !call.getCalleeAttr() ||
@@ -1088,13 +1157,46 @@ struct EcoListTemplatePass
                 bump(&UnwindBailStats::useShape);
                 return false;
             }
-            outerSites.push_back(call);
+            c.outerSites.push_back(call);
         }
-        if (outerSites.empty()) {
+        if (c.outerSites.empty()) {
             bump(&UnwindBailStats::noOuter);
             return false;  // Nothing outside the function calls it.
         }
+        bump(&UnwindBailStats::ok);
+        return true;
+    }
 
+    /// Fills `barred` and `called` of `exchange` from the uses in `fns`, by the
+    /// rules of `decideUnwind`.
+    void noteUnwindUses(ArrayRef<func::FuncOp> fns) {
+        for (func::FuncOp f : fns)
+            f.walk([&](Operation *op) {
+                if (op == f.getOperation())
+                    return;
+                eco::symgraph::forEachSymbolRef(op, [&](SymbolRefAttr r, bool) {
+                    StringRef name = r.getRootReference().getValue();
+                    auto call = dyn_cast<eco::CallOp>(op);
+                    if (!call || !call.getCalleeAttr() ||
+                        call.getCalleeAttr().getValue() != name) {
+                        exchange->barred.insert(name);
+                        return;
+                    }
+                    if (name == f.getSymName())
+                        return;
+                    if ((call.getMusttail() && *call.getMusttail()) ||
+                        call->getNumResults() != 1 ||
+                        !isa<eco::ValueType>(call->getResult(0).getType()))
+                        exchange->barred.insert(name);
+                    else
+                        exchange->called.insert(name);
+                });
+            });
+    }
+
+    /// Declares the runtime functions that the Phase 2 rewrite calls. `declsMade`
+    /// records whether those shared with Phase 1 have been declared.
+    void declareUnwindFunctions(ModuleOp m, bool &declsMade) {
         MLIRContext *ctx = m.getContext();
         Type i64 = IntegerType::get(ctx, 64);
         Type value = eco::ValueType::get(ctx);
@@ -1118,7 +1220,15 @@ struct EcoListTemplatePass
             ensureDecl(m, kFinishFwdFn,
                        FunctionType::get(ctx, {i64, value, i64}, {value}),
                        {"i64", "value", "i64"}, {"value"});
+    }
 
+    /// Makes the body of `c.f` push its elements on the scratch stack instead of
+    /// prepending them. Its callers must be changed too (`wrapUnwindCall`).
+    void rewriteUnwindBody(UnwindCandidate &c) {
+        UnwindPlan &plan = c.plan;
+        const int64_t kind = c.kind;
+        MLIRContext *ctx = c.f.getContext();
+        Type i64 = IntegerType::get(ctx, 64);
         // All pushes are made before any prepend is erased, because a push
         // position can be a prepend. Links are listed outermost first, so
         // pushes at one position run outermost first.
@@ -1150,29 +1260,33 @@ struct EcoListTemplatePass
             l.cons->erase();
         }
 
-        for (auto call : outerSites) {
-            OpBuilder b(call);
-            Location loc = call.getLoc();
-            auto mark = eco::CallOp::create(b,
-                loc, TypeRange{i64}, ValueRange{},
-                FlatSymbolRefAttr::get(ctx, kMarkFn), nullptr, nullptr);
-            b.setInsertionPointAfter(call);
-            Value kc =
-                arith::ConstantOp::create(b, loc, b.getI64IntegerAttr(kind));
-            auto fin = eco::CallOp::create(b,
-                loc, TypeRange{value},
-                ValueRange{mark.getResults()[0], call->getResult(0), kc},
-                FlatSymbolRefAttr::get(ctx, kFinishFwdFn), nullptr, nullptr);
-            call->getResult(0).replaceAllUsesExcept(fin.getResults()[0],
-                                                    fin);
-        }
-        bump(&UnwindBailStats::ok);
-        return true;
+    }
+
+    /// Puts `call`, a call from outside of a function that `rewriteUnwindBody`
+    /// changed, between a mark of the scratch stack and the building of the list
+    /// from what the call left above it. `kind` is the element kind.
+    void wrapUnwindCall(eco::CallOp call, int64_t kind) {
+        MLIRContext *ctx = call.getContext();
+        Type i64 = IntegerType::get(ctx, 64);
+        Type value = eco::ValueType::get(ctx);
+        OpBuilder b(call);
+        Location loc = call.getLoc();
+        auto mark = eco::CallOp::create(b,
+            loc, TypeRange{i64}, ValueRange{},
+            FlatSymbolRefAttr::get(ctx, kMarkFn), nullptr, nullptr);
+        b.setInsertionPointAfter(call);
+        Value kc =
+            arith::ConstantOp::create(b, loc, b.getI64IntegerAttr(kind));
+        auto fin = eco::CallOp::create(b,
+            loc, TypeRange{value},
+            ValueRange{mark.getResults()[0], call->getResult(0), kc},
+            FlatSymbolRefAttr::get(ctx, kFinishFwdFn), nullptr, nullptr);
+        call->getResult(0).replaceAllUsesExcept(fin.getResults()[0], fin);
     }
 };
 
 } // namespace
 
-std::unique_ptr<Pass> eco::createEcoListTemplatePass() {
-    return std::make_unique<EcoListTemplatePass>();
+std::unique_ptr<Pass> eco::createEcoListTemplatePass(UnwindExchange *unwind) {
+    return std::make_unique<EcoListTemplatePass>(unwind);
 }

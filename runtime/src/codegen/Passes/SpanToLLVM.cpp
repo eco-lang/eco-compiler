@@ -2981,14 +2981,24 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
         mlir::SymbolTable symTable(module);
         SpanRuntimeFuncs rtFuncs = ensureRuntimeFunctions(module, builder, symTable);
 
-        // Make the alias scopes here, in module order. Each is a distinct attribute, so making them in the parallel
-        // chunks would let the order in which threads run change the output.
-        auto aliasDomain = LLVM::AliasScopeDomainAttr::get(ctx, StringAttr::get(ctx, "eco.span.array"));
+        // Make the alias scopes here, in module order. Most are distinct attributes, so making them in the parallel
+        // chunks would let the order in which threads run change the output. The domain has a fixed id, so that every run
+        // of this pass uses the same one. The scopes of an append helper have ids made from its name and their order in
+        // it, because each part of a program that is lowered alone has its own copy and the copies must be equal.
+        const StringAttr domainName = StringAttr::get(ctx, "eco.span.array");
+        auto aliasDomain = LLVM::AliasScopeDomainAttr::get(ctx, domainName, domainName);
         DenseMap<Operation *, LLVM::AliasScopeAttr> preAllocScopes;
         for (Operation *top : spanTops) {
+            auto name = top->getAttrOfType<StringAttr>(mlir::SymbolTable::getSymbolAttrName());
+            const bool copied = name && name.getValue().starts_with("__eco_list_append_k");
+            unsigned count = 0;
             top->walk([&](eco::SpanAllocOp a) {
-                if (isIndexCursor(cast<eco::SpanCursorType>(a.getCursor().getType())))
-                    preAllocScopes[a] = LLVM::AliasScopeAttr::get(aliasDomain);
+                if (!isIndexCursor(cast<eco::SpanCursorType>(a.getCursor().getType())))
+                    return;
+                preAllocScopes[a] =
+                    copied ? LLVM::AliasScopeAttr::get(ctx, StringAttr::get(ctx, name.getValue() + "." + Twine(count++)),
+                                                       aliasDomain, StringAttr())
+                           : LLVM::AliasScopeAttr::get(aliasDomain);
             });
         }
 

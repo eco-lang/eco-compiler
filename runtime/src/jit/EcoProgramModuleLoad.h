@@ -44,6 +44,10 @@
 #include <atomic>
 #include <thread>
 
+namespace eco::symscan {
+struct ProgramScan;
+}
+
 namespace eco {
 struct SplitFacts;
 class LoweringStats;
@@ -71,6 +75,12 @@ public:
     /// can call them.
     struct Options {
         std::unique_ptr<llvm::MemoryBuffer> bytes;   ///< As `writeProgramModule` wrote them. Must not be null.
+        /// If set, makes the module in place of reading `bytes`, which may then be null. It gets the program's input, which
+        /// must be in `source`, and must bring the module to the state that `coldPath` describes. It may leave the bodies
+        /// of functions unread and must then set `scan`. If it returns an error, the bytes count as bad.
+        std::function<llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>(
+            llvm::StringRef source, std::shared_ptr<const symscan::ProgramScan> &scan)>
+            make;
         /// The context to create the module in. Must not be null, and must outlive the `ProgramModuleLoad`.
         ///
         /// It must meet the requirements of `readProgramModule`. If other threads use it during the load,
@@ -124,6 +134,8 @@ public:
     /// Returns an error if the load failed, if its thread was parked, or if `stopForExit` came before the load began.
     /// Call it with no lock held: it can block for as long as the load and its fallback take, and until a hold ends.
     llvm::Expected<mlir::ModuleOp> wait();
+    /// Returns the scan that came with the module, or null if there is none. Call it only after `wait` gave the module.
+    const symscan::ProgramScan *scan() const { return scan_.get(); }
     /// Returns the module, valid as for `wait`, or a null module if the load has not succeeded. Does not wait.
     mlir::ModuleOp moduleIfReady() const;
     /// Returns whether the load has ended, in success, failure or a parked thread, without waiting for it. If so,
@@ -172,6 +184,7 @@ private:
 
     Options options_;   ///< The load thread uses it without a lock. Only `load` changes it.
     mlir::OwningOpRef<mlir::ModuleOp> module_;   ///< Written by the load; read by others only after it succeeded.
+    std::shared_ptr<const symscan::ProgramScan> scan_;   ///< As `module_`.
     std::atomic<bool> fellBack_{false};
     /// The last member, so that its destructor joins the thread, or detaches it if parked, before the others are
     /// destroyed.

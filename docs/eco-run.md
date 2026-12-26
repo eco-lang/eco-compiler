@@ -399,6 +399,14 @@ object is cached is switched over at once, and the others wait, holding no compi
 the module is there (user ruling U21 of 2026-12-21). `--verbose` prints `eco-run: tier: before the
 facts: ...` with how many waited and for how long.
 
+The optimised module itself is not stored for a program that `eco make` wrote as a bundle of
+fragments, which is the usual case. What each fragment was lowered to is stored instead, in an entry
+of its own, and the background load puts the module together from those. After an edit only the
+changed fragments are lowered again, so the compiler starts in about 3 s where it took about 12 s.
+`ECO_RUN_LINK=whole` lowers the whole program at once, as before, and stores the module.
+`ECO_RUN_LINK=verify` does both and stops with an error if they differ, which is slow and meant for
+checking `eco-run` itself.
+
 A prepared program that is damaged or of another build is deleted and the program is prepared
 again; it never changes what the program does. At most four prepared programs are kept per cache
 directory. `ECO_RUN_CACHE_PROGRAM=0` turns this level off and keeps the unit objects cached.

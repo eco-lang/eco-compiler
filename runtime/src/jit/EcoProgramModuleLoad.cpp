@@ -73,17 +73,20 @@ std::string ProgramModuleLoad::load() {
         options_.failParseForTest
             ? llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>(
                   llvm::createStringError("the parse failed (test hook)"))
+        : options_.make
+            ? options_.make(options_.source->getBuffer(), scan_)
             : readProgramModule(options_.bytes->getMemBufferRef(), *options_.context);
     if (!module)
         why = "program module: " + llvm::toString(module.takeError());
     else if (options_.facts)
-        if (llvm::Error err = bindSplitFacts(*options_.facts, **module))
+        if (llvm::Error err = bindSplitFacts(*options_.facts, **module, scan_.get()))
             why = "program module: " + llvm::toString(std::move(err));
     if (!why.empty()) {
         if (options_.onFailure)
             options_.onFailure(why);
         if (module && *module)
             module->release()->erase();
+        scan_.reset();
         if (!options_.coldPath || !options_.source)
             return why;
         auto cold = options_.coldPath(std::move(options_.source));

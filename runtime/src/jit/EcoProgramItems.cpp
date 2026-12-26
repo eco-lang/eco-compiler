@@ -1,5 +1,7 @@
 #include "EcoProgramItems.h"
 
+#include "../codegen/Passes/EcoSymbolScan.h"
+
 #include "EcoByteCodec.h"
 
 #include "mlir/Bytecode/BytecodeImplementation.h"
@@ -25,11 +27,22 @@ namespace eco {
 // among them, without the kinds that EcoJIT.h says are left out. MLIR gives no list of uses if it meets an unregistered
 // operation that might be a symbol table. Every declaration then counts as used, so that no name is missed. `eco.mcall`
 // is unregistered too, but it has no region, so it is not expected to be taken for a symbol table.
-std::vector<std::string> externalDeclarationNames(mlir::Operation *module, bool parallel) {
+std::vector<std::string> externalDeclarationNames(mlir::Operation *module, bool parallel,
+                                                  const symscan::ProgramScan *scan) {
     mlir::Region &body = module->getRegion(0);
     llvm::StringSet<> used;
     bool everyDeclarationUsed = false;
-    if (parallel && !body.empty()) {
+    if (scan) {
+        auto use = [&](const symscan::SymbolScan &s) {
+            for (const symscan::Ref &r : s.refs)
+                used.insert(s.names[r.name].getValue());
+        };
+        for (mlir::Operation &op : body.front())
+            if (auto name = op.getAttrOfType<mlir::StringAttr>(mlir::SymbolTable::getSymbolAttrName()))
+                use(*scan->find(name));
+        for (const symscan::SymbolScan &s : scan->others)
+            use(s);
+    } else if (parallel && !body.empty()) {
         // The walks only read the module, and each part writes only its own entries of `partUsed` and `partUnknown`.
         // The flags are `char` because neighbouring elements of a `std::vector<bool>` can share storage.
         std::vector<mlir::Operation *> ops;
@@ -72,7 +85,8 @@ std::vector<std::string> externalDeclarationNames(mlir::Operation *module, bool 
         return names;
     for (mlir::Operation &op : body.front()) {
         if (auto f = llvm::dyn_cast<mlir::LLVM::LLVMFuncOp>(op)) {
-            if (f.isExternal() && wanted(f.getSymName(), f.getLinkage()))
+            const bool defined = scan ? scan->defines(f.getSymNameAttr()) : !f.isExternal();
+            if (!defined && wanted(f.getSymName(), f.getLinkage()))
                 names.push_back(f.getSymName().str());
         } else if (auto g = llvm::dyn_cast<mlir::LLVM::GlobalOp>(op)) {
             if (!g.getValue() && !g.getInitializerBlock() &&

@@ -55,6 +55,10 @@
 #include <cstdint>
 #include <vector>
 
+namespace eco::symscan {
+struct ProgramScan;
+}
+
 namespace eco::symgraph {
 
 /// The ways one symbol can refer to another, as set out in the file comment.
@@ -151,6 +155,13 @@ struct Graph {
 /// once per process.
 Graph build(mlir::ModuleOp module, bool keepUnusedAddressOf = false,
             bool serial = false, const std::atomic<bool> *cancel = nullptr);
+
+/// Builds the same graph from `scan`, which must be of `module`, without
+/// looking into its functions. Symbols may have been erased from the module
+/// since the scan, and operations without references may have been added. With
+/// `serial`, all the work is done on the calling thread.
+Graph build(mlir::ModuleOp module, const symscan::ProgramScan &scan,
+            bool keepUnusedAddressOf = false, bool serial = false);
 
 /// Calls `fn(ref, isCallee)` for the symbol references held in `op`'s own
 /// attributes, inherent and discardable, but not in the operations nested

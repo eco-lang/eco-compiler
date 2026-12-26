@@ -487,11 +487,12 @@ struct EcoFoldProjectPass
 
         std::atomic<uint64_t> folded{0}, tagFolded{0}, skippedNonLocal{0}, deadErased{0}, joinThreaded{0};
         std::atomic<uint64_t> cafCallsErased{0};
-        // Filled before the chunks start and only read by them, so they can share it.
+        // Filled before the chunks start and only read by them, so they can share it. When a part of a program is lowered
+        // alone, a CAF of another part is only declared, and `eco.caf_pure` on the declaration says what its body would.
         PureCafs pureCafs;
         if (dceEnabled() && dropCafCallsEnabled())
             for (func::FuncOp f : getOperation().getOps<func::FuncOp>())
-                if (!f.isExternal() && f->hasAttr("eco.caf_memo") && cafBodyPure(f))
+                if (f.isExternal() ? f->hasAttr("eco.caf_pure") : f->hasAttr("eco.caf_memo") && cafBodyPure(f))
                     pureCafs.insert(f.getSymNameAttr());
         eco::forEachChunk(&getContext(), funcs.size(),
                           [&](size_t lo, size_t hi) {
@@ -517,6 +518,8 @@ struct EcoFoldProjectPass
 };
 
 } // namespace
+
+bool eco::isPureCafBody(func::FuncOp f) { return cafBodyPure(f); }
 
 std::unique_ptr<Pass> eco::createEcoFoldProjectPass() {
     return std::make_unique<EcoFoldProjectPass>();

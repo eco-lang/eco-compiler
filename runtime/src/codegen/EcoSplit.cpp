@@ -25,6 +25,8 @@
 
 #include "Passes/EcoCapHoistCore.h"
 #include "Passes/EcoSymbolGraph.h"
+#include "Passes/EcoSymbolScan.h"
+#include "Passes/EcoDeferredBodies.h"
 #include "Passes/EcoParallel.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -267,40 +269,43 @@ bool isPlainCall(LLVM::CallOp c) {
 /// compact call. Calls to defined functions stay as they are, because the symbol graph sees a call
 /// only in an `llvm.call` and takes the callee of a compact call for a function whose address is
 /// taken. The functions are changed in parallel.
-void compactCalls(ModuleOp module) {
+///
+/// With `scan`, a function whose body has not been read is treated when it is.
+void compactCalls(ModuleOp module, const symscan::ProgramScan *scan) {
     MLIRContext *ctx = module.getContext();
-    llvm::DenseSet<StringAttr> decls;
+    auto decls = std::make_shared<llvm::DenseSet<StringAttr>>();
     std::vector<LLVM::LLVMFuncOp> defs;
     for (auto f : module.getOps<LLVM::LLVMFuncOp>()) {
-        if (f.isExternal())
-            decls.insert(f.getSymNameAttr());
+        if (scan ? !scan->defines(f.getSymNameAttr()) : f.isExternal())
+            decls->insert(f.getSymNameAttr());
         else
             defs.push_back(f);
     }
     OperationName name(kCompactCall, ctx);
     StringAttr calleeKey = StringAttr::get(ctx, "callee");
-    eco::forEachChunk(ctx, defs.size(), [&](size_t lo, size_t hi) {
+    auto compact = [decls, name, calleeKey](Operation *function) {
         std::vector<LLVM::CallOp> calls;
-        for (size_t k = lo; k < hi; ++k) {
-            calls.clear();
-            defs[k].walk([&](LLVM::CallOp c) {
-                if (c.getCalleeAttr() &&
-                    decls.contains(c.getCalleeAttr().getAttr()) &&
-                    isPlainCall(c))
-                    calls.push_back(c);
-            });
-            for (LLVM::CallOp c : calls) {
-                OperationState st(c.getLoc(), name);
-                st.addOperands(c->getOperands());
-                st.addTypes(c->getResultTypes());
-                st.addAttribute(calleeKey, c.getCalleeAttr());
-                OpBuilder b(c);
-                Operation *n = b.create(st);
-                c->replaceAllUsesWith(n->getResults());
-                c->erase();
-            }
+        function->walk([&](LLVM::CallOp c) {
+            if (c.getCalleeAttr() && decls->contains(c.getCalleeAttr().getAttr()) && isPlainCall(c))
+                calls.push_back(c);
+        });
+        for (LLVM::CallOp c : calls) {
+            OperationState st(c.getLoc(), name);
+            st.addOperands(c->getOperands());
+            st.addTypes(c->getResultTypes());
+            st.addAttribute(calleeKey, c.getCalleeAttr());
+            OpBuilder b(c);
+            Operation *n = b.create(st);
+            c->replaceAllUsesWith(n->getResults());
+            c->erase();
         }
+    };
+    eco::forEachChunk(ctx, defs.size(), [&](size_t lo, size_t hi) {
+        for (size_t k = lo; k < hi; ++k)
+            compact(defs[k]);
     });
+    if (scan && scan->bodies)
+        scan->bodies->setAfterRead(compact);
 }
 
 /// The translation of compact calls to LLVM IR, an interface to be attached to the `eco` dialect.
@@ -365,6 +370,8 @@ struct SplitFacts {
     /// For decoded facts, the number of operations that `bindSplitFacts` must find for `nonSymbol`;
     /// 0 for computed ones.
     uint32_t unboundNonSymbol = 0;
+    /// The functions of the source whose bodies have not been read, or null.
+    std::shared_ptr<DeferredBodies> bodies;
     /// When the computing or decoding of these facts began, for the statistics.
     Clock::time_point started;
 
@@ -394,7 +401,8 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
                                               unsigned leafMaxOps,
                                               unsigned soloThreshold,
                                               const std::atomic<bool> *cancel = nullptr,
-                                              bool serial = false) {
+                                              bool serial = false,
+                                              const symscan::ProgramScan *scan = nullptr) {
     auto cancelled = [cancel] {
         return cancel && cancel->load(std::memory_order_relaxed);
     };
@@ -406,7 +414,15 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
     F->leafMaxOps = leafMaxOps;
     F->soloThreshold = soloThreshold;
     MLIRContext *ctx = src.getContext();
-    F->g = symgraph::build(src, /*keepUnusedAddressOf=*/true, serial, cancel);
+    symscan::ProgramScan own;
+    if (!scan) {
+        own = symscan::scanProgram(src, serial, cancel);
+        scan = &own;
+    }
+    if (cancelled())
+        return nullptr;
+    F->bodies = scan->bodies;
+    F->g = symgraph::build(src, *scan, /*keepUnusedAddressOf=*/true, serial);
     if (cancelled())
         return nullptr;
     symgraph::Graph &g = F->g;
@@ -418,18 +434,11 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
             defFns.push_back(i);
     std::vector<uint64_t> &cost = F->cost;
     cost.assign(n, 0);
-    eco::forEachChunk(ctx, defFns.size(), [&](size_t lo, size_t hi) {
-        for (size_t k = lo; k < hi; ++k) {
-            if (cancelled())
-                return;
-            uint32_t i = defFns[k];
-            uint64_t c = 1;
-            g.nodes[i].op->walk([&](Operation *) { ++c; });
-            cost[i] = c;
-        }
-    }, 16, serial);
-    if (cancelled())
-        return nullptr;
+    std::vector<const symscan::SymbolScan *> scanOf(n, nullptr);
+    for (uint32_t i : defFns) {
+        scanOf[i] = scan->find(g.nodes[i].name);
+        cost[i] = scanOf[i]->ops;
+    }
 
     // Solo callees. `bad` marks a node that is referred to in any way but by `Call` edges from one
     // other defined function.
@@ -450,29 +459,16 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
                 else
                     caller[t] = (int)i;
             }
-        std::vector<uint32_t> cand;
-        for (uint32_t t = 0; t < n; ++t)
-            if (!bad[t] && caller[t] >= 0 && g.nodes[t].isFunc &&
-                g.nodes[t].isDef && isGcLeafOp(g.nodes[t].op) &&
-                g.nodes[t].name.getValue() != "main")
-                cand.push_back(t);
         // That one function may still call it from several places.
-        eco::forEachChunk(ctx, cand.size(), [&](size_t lo, size_t hi) {
-            for (size_t k = lo; k < hi; ++k) {
-                if (cancelled())
-                    return;
-                uint32_t t = cand[k];
-                unsigned sites = 0;
-                g.nodes[caller[t]].op->walk([&](LLVM::CallOp c) {
-                    if (auto cal = c.getCalleeAttr())
-                        if (cal.getAttr() == g.nodes[t].name)
-                            ++sites;
-                });
-                solo[t] = sites == 1;
-            }
-        }, 16, serial);
-        if (cancelled())
-            return nullptr;
+        for (uint32_t t = 0; t < n; ++t) {
+            if (bad[t] || caller[t] < 0 || !g.nodes[t].isFunc || !g.nodes[t].isDef || !isGcLeafOp(g.nodes[t].op) ||
+                g.nodes[t].name.getValue() == "main")
+                continue;
+            const symscan::SymbolScan &by = *scanOf[caller[t]];
+            solo[t] = llvm::count_if(by.calls, [&](const symscan::Call &c) {
+                return (c.bits & symscan::CallHasCallee) && by.names[c.name] == g.nodes[t].name;
+            }) == 1;
+        }
     }
 
     // `$cap` bodies estimated to have more instructions than the backend's prepass inlines. They
@@ -483,53 +479,8 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
     capTooBig.assign(n, 0);
     if (imports && !envZero("ECO_SPLIT_SKIP_BIG_CAP")) {
         const uint64_t limit = capInlineMaxInsts();
-        std::vector<uint32_t> caps;
         for (uint32_t i : defFns)
-            if (F->isCap(i) && cost[i] > limit)
-                caps.push_back(i);
-        eco::forEachChunk(ctx, caps.size(), [&](size_t lo, size_t hi) {
-            for (size_t k = lo; k < hi; ++k) {
-                if (cancelled())
-                    return;
-                uint32_t i = caps[k];
-                llvm::DenseMap<Operation *, bool> folds;
-                std::function<bool(Operation *)> foldable =
-                    [&](Operation *op) -> bool {
-                    if (op->hasTrait<OpTrait::ConstantLike>() ||
-                        isa<LLVM::AddressOfOp, LLVM::UndefOp, LLVM::PoisonOp,
-                            LLVM::ZeroOp>(op))
-                        return true;
-                    if (op->getNumRegions() || op->getNumResults() == 0 ||
-                        isa<LLVM::CallOp, LLVM::CallIntrinsicOp>(op) ||
-                        !isMemoryEffectFree(op))
-                        return false;
-                    auto it = folds.find(op);
-                    if (it != folds.end())
-                        return it->second;
-                    folds[op] = false; // Ends the recursion if operands form a cycle.
-                    bool f = true;
-                    for (Value v : op->getOperands()) {
-                        Operation *d = v.getDefiningOp();
-                        if (!d || !foldable(d)) {
-                            f = false;
-                            break;
-                        }
-                    }
-                    return folds[op] = f;
-                };
-                uint64_t insts = 0;
-                g.nodes[i].op->walk([&](Operation *op) {
-                    if (isa<LLVM::LLVMFuncOp>(op) ||
-                        op->getName().getStringRef().starts_with("llvm.intr.dbg"))
-                        return;
-                    if (!foldable(op))
-                        ++insts;
-                });
-                capTooBig[i] = insts > limit;
-            }
-        }, 16, serial);
-        if (cancelled())
-            return nullptr;
+            capTooBig[i] = F->isCap(i) && scanOf[i]->instructions > limit;
     }
 
     std::vector<char> &addressTaken = F->addressTaken;
@@ -570,6 +521,8 @@ struct BuiltModule {
     std::vector<std::pair<uint32_t, Operation *>> moves;
     /// The first function whose declaration or copy fails the fact check, or empty if none does.
     std::string factFailure;
+    /// The first function whose body could not be read, or empty if there is none.
+    std::string unread;
 };
 
 /// Builds a module from `members` and stores it in `out`.
@@ -616,6 +569,8 @@ void buildModuleFromRoles(const SplitFacts &F,
     Operation *last = nullptr; // The last operation made in `m`.
     for (auto [i, role] : members) {
         Operation *op = g.nodes[i].op;
+        if (F.bodies && (role == 1 || role == 2) && !F.bodies->ensure(op) && out.unread.empty())
+            out.unread = g.nodes[i].name.getValue().str();
         switch (role) {
         case 1:
             if (owned == OwnedOps::Move) {
@@ -1012,9 +967,9 @@ void registerSplitTranslations(MLIRContext &ctx) {
     ctx.appendDialectRegistry(reg);
 }
 
-void prepareSplitSource(ModuleOp module) {
+void prepareSplitSource(ModuleOp module, const symscan::ProgramScan *scan) {
     registerSplitTranslations(*module.getContext());
-    compactCalls(module);
+    compactCalls(module, scan);
 }
 
 namespace {
@@ -1178,7 +1133,7 @@ llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFactsUnbound(MLIRContext 
     return std::move(F);
 }
 
-llvm::Error bindSplitFacts(SplitFacts &F, ModuleOp module) {
+llvm::Error bindSplitFacts(SplitFacts &F, ModuleOp module, const symscan::ProgramScan *scan) {
     auto bad = [](const llvm::Twine &why) {
         return llvm::createStringError(llvm::Twine("split facts: ") + why);
     };
@@ -1194,6 +1149,8 @@ llvm::Error bindSplitFacts(SplitFacts &F, ModuleOp module) {
             nonSymbol.push_back(&op);
             continue;
         }
+        if (scan && node.isFunc)
+            node.isDef = scan->defines(node.name);
         const uint32_t i = (uint32_t)ops.size();
         if (i >= F.n || node.name != F.g.nodes[i].name || nodeBits(node) != nodeBits(F.g.nodes[i]))
             return bad("node " + llvm::Twine(i) + " (" +
@@ -1206,15 +1163,18 @@ llvm::Error bindSplitFacts(SplitFacts &F, ModuleOp module) {
     for (uint32_t i = 0; i < F.n; ++i)
         F.g.nodes[i].op = ops[i];
     F.nonSymbol = std::move(nonSymbol);
+    if (scan)
+        F.bodies = scan->bodies;
     F.src = module;
     return llvm::Error::success();
 }
 
-llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFacts(ModuleOp module, llvm::StringRef in) {
+llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFacts(ModuleOp module, llvm::StringRef in,
+                                                             const symscan::ProgramScan *scan) {
     auto F = decodeSplitFactsUnbound(module.getContext(), in);
     if (!F)
         return F.takeError();
-    if (llvm::Error err = bindSplitFacts(**F, module))
+    if (llvm::Error err = bindSplitFacts(**F, module, scan))
         return std::move(err);
     return std::move(*F);
 }
@@ -1260,9 +1220,9 @@ bool splitFactsEqual(const SplitFacts &a, const SplitFacts &b, std::string &why)
 llvm::Expected<std::unique_ptr<SplitFacts>>
 buildSplitFacts(ModuleOp module, bool imports, unsigned leafMaxOps,
                 unsigned soloThreshold, const std::atomic<bool> *cancel,
-                bool serial) {
+                bool serial, const symscan::ProgramScan *scan) {
     std::unique_ptr<SplitFacts> facts = computeSplitFacts(
-        module, imports, leafMaxOps, soloThreshold, cancel, serial);
+        module, imports, leafMaxOps, soloThreshold, cancel, serial, scan);
     if (!facts)
         return llvm::make_error<LoweringCancelled>();
     return std::move(facts);
@@ -1417,6 +1377,8 @@ cloneUnitModule(ModuleOp module, const SplitFacts &F, const UnitModuleSpec &spec
     BuiltModule built;
     buildModuleFromRoles(F, members, /*withNonSymbolOps=*/spec.withGlobals,
                          OwnedOps::Clone, spec.hiddenProgramDecls, built);
+    if (!built.unread.empty())
+        return llvm::createStringError(std::errc::io_error, "the body of '%s' cannot be read", built.unread.c_str());
     if (!built.factFailure.empty())
         return llvm::createStringError(
             std::errc::invalid_argument,
@@ -1625,6 +1587,8 @@ llvm::Expected<OwningOpRef<ModuleOp>> cloneDataSliceModule(ModuleOp module, cons
     BuiltModule built;
     buildModuleFromRoles(F, members, /*withNonSymbolOps=*/true, OwnedOps::Clone,
                          /*hiddenProgramDecls=*/true, built);
+    if (!built.unread.empty())
+        return llvm::createStringError(std::errc::io_error, "the body of '%s' cannot be read", built.unread.c_str());
     if (!built.factFailure.empty())
         return llvm::createStringError(
             std::errc::invalid_argument,
@@ -1666,7 +1630,7 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
         if (base.stats)
             s = std::make_unique<LoweringStats::Scope>(
                 *base.stats, "  compact calls (parallel)");
-        compactCalls(module);
+        compactCalls(module, nullptr);
     }
 
     const bool imports =

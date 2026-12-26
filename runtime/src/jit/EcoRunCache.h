@@ -3,12 +3,13 @@
 // eco-run compiles a program to machine code while it runs, and without help it would repeat that work in every run.
 // This component keeps the results in a directory that the user names, so that a later run can read them instead.
 //
-// Four things are kept:
+// Five things are kept:
 //
 // - An entry is one compiled object of a unit, together with its facts. `EcoUnitCache.h` says what units, facts and
 //   tiers are.
 // - A program item is one part of a whole program in prepared form. `EcoProgramCache.h` describes the items and the
 //   program sets they form.
+// - A part is a result of lowering one fragment of a program. `EcoPartCache.h` describes them.
 // - A last-run record lists objects that a program's latest recorded run linked. The next run uses it to read their
 //   entries ahead of need, and to choose what to compile early.
 // - A run profile says which units were busy in recent runs. `EcoRunProfile.h` describes it and its file.
@@ -18,6 +19,7 @@
 //   <directory>/v1/<build ID>/stamp                         touched by runs of that build, at most once in each
 //   <directory>/v1/<build ID>/<2 hex digits>/<entry key>.o  entries, in directories named by the key's first two digits
 //   <directory>/v1/<build ID>/prog/<program key>/<item>.p   program items, one directory for each program set
+//   <directory>/v1/<build ID>/parts/<2 hex digits>/<part key>.l   parts, laid out as the entries are
 //   <directory>/v1/tmp/<process ID>-<16 hex digits>.tmp     files being written
 //   <directory>/v1/last/<64 hex digits>.run                 last-run records
 //   <directory>/v1/last/<64 hex digits>.prof                run profiles
@@ -35,8 +37,12 @@
 // with those in the engine key. Once a difference has been found, no more entries, program items or run profiles are
 // accepted for storing in that run.
 //
-// Entries and program items have the same file format: a header of `kHeaderBytes` bytes, the object or the item's
-// bytes, and then a text, which for an entry is its facts and for an item is a trailer that names the item. Numbers
+// A part key is made as an entry key is, without the settings of a lowering. The parts have a size limit of their own,
+// `kPartsMaxBytes`, and are deleted to keep to it in the way that entries are.
+//
+// Entries, program items and parts have the same file format: a header of `kHeaderBytes` bytes, the object or the item's
+// bytes, and then a text, which for an entry is its facts, for an item a trailer that names the item, and for a part a
+// fixed text. Numbers
 // in the header are little-endian:
 //
 //   offset  size  content
@@ -93,6 +99,7 @@
 #ifndef ECO_RUN_CACHE_H
 #define ECO_RUN_CACHE_H
 
+#include "EcoPartCache.h"
 #include "EcoProgramCache.h"
 #include "EcoRunProfile.h"
 #include "EcoUnitCache.h"
@@ -122,6 +129,8 @@ inline constexpr uint32_t kLayoutVersion = 1;
 inline constexpr size_t kHeaderBytes = 128;
 /// The size limit, in bytes, when `ECO_RUN_CACHE_MAX_SIZE` does not give one.
 inline constexpr uint64_t kDefaultMaxBytes = 1ull << 30;
+/// The size limit in bytes on the parts of all builds in the directory together. No setting changes it.
+inline constexpr uint64_t kPartsMaxBytes = 512ull << 20;
 
 /// What an environment variable whose name starts with `ECO_` means for the engine key.
 ///
@@ -256,6 +265,7 @@ struct Config {
     std::string dir;   ///< Absolute. Empty if `resolveConfig` turned the cache off.
     /// The size limit in bytes. It covers the entries of every build in the directory, but no program items.
     uint64_t maxBytes = kDefaultMaxBytes;
+    uint64_t partsMaxBytes = kPartsMaxBytes;   ///< The limit on the parts. Set to anything else only by tests.
     /// `offReason` says why the cache is off, if `enabled` is false. `warning` is a message for the user about a
     /// setting that was ignored, or empty.
     std::string offReason, warning;
@@ -341,6 +351,9 @@ struct Counters {
     /// Program items that were read, that were absent or could not be used, and that were stored, and program sets
     /// deleted to keep to `kProgramSetsMax`.
     uint64_t programHits = 0, programMisses = 0, programStored = 0, programEvicted = 0;
+    /// Parts that were read, that were absent or could not be used, that were stored, and that were deleted to keep to
+    /// `kPartsMaxBytes`.
+    uint64_t partHits = 0, partMisses = 0, partStored = 0, partEvicted = 0;
     /// Run profiles written, writes that failed, and snapshots given up at exit.
     uint64_t profileWrites = 0, profileWriteFailed = 0, profileDropped = 0;
 };
@@ -358,7 +371,9 @@ struct WriterState;
 /// Destroying a cache tells its threads to stop as soon as they notice and does not wait for them. What was still
 /// waiting to be written is dropped. The memory and the open directory that the threads use are never released, so
 /// that a thread that is still running stays safe.
-class Cache final : public eco::jit::UnitObjectCache, public eco::jit::ProgramCache {
+class Cache final : public eco::jit::UnitObjectCache,
+                    public eco::jit::ProgramCache,
+                    public eco::jit::PartCache {
 public:
     /// Opens the cache in the directory `cfg.dir`, or returns null and sets `whyNot` to the reason if the cache must
     /// be off.
@@ -427,6 +442,15 @@ public:
                     llvm::StringRef reason) override;
     /// Returns the path at which `item` of `key` is or would be stored.
     std::string programItemPath(const eco::jit::ProgramKey &key, eco::jit::ProgramItem item) const;
+
+    // Parts
+    /// Makes the checks of `lookup`, apart from the size limit. A hit counts as a use, as it does there.
+    std::unique_ptr<llvm::MemoryBuffer> loadPart(eco::jit::CachedKind kind, const eco::jit::Digest &content) override;
+    /// Declines the part if it is empty, if the keyed environment variables have changed, or if this run has already
+    /// handed over `kPartsMaxBytes`.
+    void storePart(eco::jit::CachedKind kind, const eco::jit::Digest &content, std::string bytes) override;
+    /// Returns the path at which the part `kind` of `content` is or would be stored.
+    std::string partPath(eco::jit::CachedKind kind, const eco::jit::Digest &content) const;
 
     /// Returns the engine key that the cache was opened with. The reference is valid while the cache exists.
     const EngineKey &engineKey() const { return engine_; }

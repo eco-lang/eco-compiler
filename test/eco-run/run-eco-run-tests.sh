@@ -1212,7 +1212,11 @@ if have "$HELLO"; then
     ok=1; why=
     [ "$(st report-lowering)" = 0 ] || { ok=0; why="$why status"; }
     [ "$(title_count report-lowering)" = 1 ] || { ok=0; why="$why title"; }
-    for w in 'MLIR parse + verify' 'MLIR lowering pipeline' 'JIT link + load' 'Runtime start' \
+    # Lowered in parts (the default for what eco make writes) or at once.
+    grep -qF 'MLIR lowering in parts' "$WORK/report-lowering.err" \
+        || { grep -qF 'MLIR parse + verify' "$WORK/report-lowering.err" && grep -qF 'MLIR lowering pipeline' "$WORK/report-lowering.err"; } \
+        || { ok=0; why="$why lowering"; }
+    for w in 'JIT link + load' 'Runtime start' \
              'eco-run: process start to guest main' 'eco-run: units lowered after main' 'eco-run: lazy pauses'; do
         grep -qF "$w" "$WORK/report-lowering.err" || { ok=0; why="$why '$w'"; }
     done
@@ -1248,7 +1252,7 @@ if have "$HELLO"; then
         "$R" --optimize --verbose --report-lowering --cache-dir="$WORK/srows-cache" "$HELLO"
     ok=1; why=
     [ "$(st report-startup-rows)" = 0 ] || { ok=0; why="$why status"; }
-    srows='start: before parse|  start: read input|  start: parse|  start: verify|start: open cache|start: JIT create|start: runtime symbols|start: external-name check|start: engine create|  start: split facts (base)|  start: engine tables|start: stub block|start: stub symbols|start: stub announce|start: data unit|start: start-up units'
+    srows='start: before parse|  start: read input|start: open cache|start: JIT create|start: runtime symbols|start: external-name check|start: engine create|  start: split facts (base)|  start: engine tables|start: stub block|start: stub symbols|start: stub announce|start: data unit|start: start-up units'
     if [ $LAZY = 1 ]; then
         srows="$srows|start: unit log tables|  data: slice modules|  data: lower slices|  data: link"
         if grep -q '^eco-run: tier: on' "$WORK/report-startup-rows.err"; then
@@ -1264,6 +1268,9 @@ if have "$HELLO"; then
         [ -n "$(csv_calls "$WORK/srows.csv" "$w")" ] || { ok=0; why="$why '$w'"; }
     done
     IFS=$oldifs
+    [ -n "$(csv_calls "$WORK/srows.csv" 'MLIR lowering in parts')" ] \
+        || { [ -n "$(csv_calls "$WORK/srows.csv" '  start: parse')" ] && [ -n "$(csv_calls "$WORK/srows.csv" '  start: verify')" ]; } \
+        || { ok=0; why="$why lowering"; }
     [ "$(filt_out "$WORK/report-startup-rows.out")" = 'Hello from eco-run' ] || { ok=0; why="$why stdout"; }
     result report-startup-rows $ok "failed:$why"
     rm -rf "$WORK/srows-cache"

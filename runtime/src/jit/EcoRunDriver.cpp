@@ -977,6 +977,9 @@ std::string usageText() {
     s += "                              tiering on also <prefix>.hot.csv, the count per unit)\n";
     s += "  ECO_RUN_CACHE=0             same as --no-cache\n";
     s += "  ECO_RUN_CACHE_MAX_SIZE=<n>  cache cap per directory, <n>[K|M|G], default 1G\n";
+    s += "  ECO_RUN_LINK=<m>            parts (default): lower the program in parts and reuse the\n";
+    s += "                              unchanged ones; whole: lower it at once; verify: do\n";
+    s += "                              both and stop if they differ\n";
     s += "  ECO_RUN_CACHE_REPORT=<file> append one line per cache decision to <file>\n";
     s += "  ECO_RUN_KEEP_PROFILE=<m>    off|record|on (default on): keep a profile of hot units between runs\n";
     s += "                              in the cache directory (default off)\n";
@@ -1244,8 +1247,19 @@ std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats 
         unitCache = openUnitCache(o, lo);
     }
     lo.unitCache = unitCache.get();
-    // The program key names the results of preparing this input, so that a later run can skip the work.
-    if (unitCache && unitCache->programEnabled()) {
+    jit::ProgramLinkMode link = jit::ProgramLinkMode::Whole;
+    {
+        std::string error;
+        if (!jit::programLinkModeFromEnvironment(link, error)) {
+            llvm::errs() << "eco-run: " << error << "\n";
+            return nullptr;
+        }
+    }
+    if (unitCache && unitCache->programEnabled())
+        lo.partCache = unitCache.get();
+    // The program key names the results of preparing this input, so that a later run can skip the work. To verify the
+    // work, a run must do it.
+    if (unitCache && unitCache->programEnabled() && link != jit::ProgramLinkMode::Verify) {
         std::optional<LoweringStats::Scope> scope;
         if (stats)
             scope.emplace(*stats, "start: program key");
