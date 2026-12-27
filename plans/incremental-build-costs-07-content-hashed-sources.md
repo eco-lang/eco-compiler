@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-26
+status: partial
+updated: 2026-12-27
+remaining: "Built and passes the plan's gates (incremental-build --edits all and --replay 20 with the series as built, elm-tests, run-compiler-io-tests); the timings are recorded. Owed, on the user's go: full, the bootstrap, heap-validate."
 ---
 
 # Part 07: content-hashed sources
@@ -292,3 +293,61 @@ paths. Recommendation: drop it, for the reasons in Design 2. Both make a moved p
   developer who rebuilds without a new version can reuse modules that the old compiler made. The
   series leaves this undone. After part 08, `d.dat` could hold `executableHash` at no cost.
 - Loading dependency details lazily, the other half of PR #52.
+
+## As built (2026-12-26)
+
+CH1 to CH6 are in the tree. Machine of every number here: Intel Xeon 6521P, 24 CPUs, 15 GB RAM,
+container. Single runs with other builds on the machine, so the times are indicative.
+
+**An entry (`Details.LocalData`)** holds `source`, `deps`, `hasMain`, `interface` and `imports`.
+`DetailsData.outlineHash` replaces `time`. `detailsFormatVersion` is 3.
+
+**What was run.**
+- `incremental-check.test.js` before the change: 10 of the 11 new cases fail, each for the reason it was
+  written for, and (s4), the built edit, passes. They were marked `todo` for that run. After it all 24
+  cases pass, on Stage 1 and, through a copy of the file that starts a native `eco`, natively. No `todo`
+  is left.
+- The compiler's frozen source with the new compiler, clean, with no edit, and after `nl-e1`, `x12-e6`
+  and `x13-e3`: the bundles are those of the references, with 325, 0, 1, 1 and 152 modules compiled.
+- `check-incremental-build.py --edits nl-e1` and `--replay 4 --seed 7`: OK, 1 `.ecot` file in each step.
+- The compiler with one module touched (18.7 s), with `elm.json` touched (18.7 s), and as a copy of the
+  project folder in another place (18.9 s): no module compiled, no new details, the bundle of the
+  reference. A build with no edit took 19.0 s, against 18.8 s with the compiler of before.
+- That build's phase timers, before and after: dependency check 179 and 168 ms, parse / check / build
+  96 and 101 ms.
+- Both edits in the middle of a build (Design 3 and 5) were made once by a script outside the tree, on
+  Stage 1. A module changed between the crawl and its compile, then changed back, was compiled again by
+  the next build. A package's source changed during its copy, then changed back, gave details that record
+  `"changed"`, and the next build replaced the copy. Both next builds gave the output of a clean build.
+
+**Deviations.**
+- The cases are named (s1) to (s7) in the file, as part 01 has (a) to (e) there. (s1) is this plan's (a),
+  (s2) its (b), (s3) and (s4) its (c), (s5) its (d), (s6) its (e).
+- Cases more than planned: `elm.json` with another dependency and the same time, a touched file of a
+  local package, and (s7), a local package with a file that is not UTF-8.
+- CH3 to CH5 were made in one go, so the `todo` marks were lifted together and not step by step.
+- `copiedFingerprint` (`Details.elm`) also gives `"changed"` when the fingerprint that names the copy is
+  not in the one `load` took: the source was edited between the two.
+- `Utils.Main.dirGetFileSize` had no caller left and is removed.
+- An outside root's entry has an empty `source`: it is never stored.
+
+**Left as it is.** When an import cannot be found, `handleCachedDepsStatus` reads the module again to
+place the error. If the file lost that import since the crawl, `toImportErrors` still crashes, as before.
+
+**Checks at the plan's end (2026-12-26, the coordinator).**
+- `elm-tests`: 23,754 passed, 0 failed.
+- `run-compiler-io-tests`: 39 passed, 0 failed, 5 skipped (the JVM cases, no JVM in this build), with all
+  24 cases of `incremental-check.test.js` among those that pass.
+
+**The corpus gate with the series as built (2026-12-27, the coordinator).** With the compiler of the
+finished tree (all nine parts): `check-incremental-build.py --edits all --state-file` passes for all
+27 edits (wall 5,151 s), `--replay 20` passes all 20 steps (wall 2,054 s), and `--edits all
+--unit-cache verify` passes for all 27 edits (wall 2,969 s). Every build printed `ASKED fallback=0`.
+The targets `unit-cache` and `state-file` pass in all their parts with the same compiler, and
+`elm-tests` on the finished tree is 23,881 passed, 0 failed. The timings are in
+`benchmarks/incremental-build-baseline.md`, "2026-12-27: parts 07, 06 and 05".
+
+**Measured for the record (2026-12-27).** One run on an idle machine with the compiler of this part
+(parts 01 to 04, 08, 09 and 07): nothing changed 18.7 s and 19.3 s (18.7 s and 18.8 s before this
+part), `nl-e1` 19.2 s (19.4 s), `x13-e3` 38.5 s. Reading and hashing the 387 sources in place of
+asking for their times costs nothing that a single run can show.

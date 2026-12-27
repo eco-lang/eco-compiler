@@ -1,4 +1,7 @@
-module Compiler.Monomorphize.Solver.Monomorphize exposing (monomorphizeWithReportAssigned, monomorphizeWithKeys, monomorphizeShuffled, monomorphizeStaged, Staged(..), Outcome, runStaged, mapStaged, Dumps)
+module Compiler.Monomorphize.Solver.Monomorphize exposing
+    ( monomorphizeWithReportAssigned, monomorphizeWithKeys, monomorphizeShuffled, Dumps
+    , Outcome, Staged(..), mapStaged, monomorphizeStaged, runStaged
+    )
 
 {-| The driver of the solver-based monomorphizer: it turns a typed optimized
 program graph into a monomorphized one, in which a polymorphic definition has a
@@ -114,12 +117,12 @@ import Compiler.Monomorphize.Solver.Engine as Engine exposing (Failure(..), S, W
 import Compiler.Monomorphize.Solver.FlowCheck as FlowCheck
 import Compiler.Monomorphize.Solver.GlobalIds as GlobalIds
 import Compiler.Monomorphize.Solver.KernelSetFacts as KernelSetFacts
-import Compiler.Monomorphize.Solver.SettleInputs as SettleInputs
 import Compiler.Monomorphize.Solver.LoopCheck as LoopCheck
 import Compiler.Monomorphize.Solver.LssInfer as LssInfer
 import Compiler.Monomorphize.Solver.MemberNames as MemberNames
 import Compiler.Monomorphize.Solver.MonoKeys as MonoKeys
 import Compiler.Monomorphize.Solver.ReadSet as ReadSet
+import Compiler.Monomorphize.Solver.SettleInputs as SettleInputs
 import Compiler.Monomorphize.Solver.SpecState as SpecState
 import Compiler.Monomorphize.Solver.StaleCheck as StaleCheck
 import Compiler.Monomorphize.Solver.Store as Store
@@ -134,6 +137,7 @@ import Data.BitSet as BitSet
 import Data.Map as DMap
 import Data.NonEmptyList as NE
 import Dict
+import Eco.Hash
 import Hash
 import Kv exposing (Kv)
 
@@ -286,6 +290,7 @@ type alias StageCtx =
     , loop : LoopCheck.Results
     , state : SpecState.Input
     , warm : Maybe SpecState.Warm
+    , duplicateKeys : Int -- of the last build's state file, which is then not used
     , definitions : Maybe DefFacts.Settled
     , stateOut : SpecState.Output
     , parts : Array (Maybe Contribution.Part) -- of the live specs, once `stageParts` has run
@@ -387,6 +392,7 @@ stageSetup state test names lssConfig limits entryPointName globalTypeEnv assign
                 , loop = LoopCheck.emptyResults
                 , state = state
                 , warm = Nothing
+                , duplicateKeys = 0
                 , definitions = Nothing
                 , stateOut = SpecState.noOutput
                 , parts = Array.empty
@@ -458,16 +464,41 @@ stageLoad ctx s =
         ( Config.CacheOn, Just bytes ) ->
             Stage "state file: load"
                 (\() ->
-                    case SpecState.parse bytes |> Maybe.andThen (\file -> SpecState.load (Maybe.map .table ctx.definitions) file s) of
-                        Just ( warm, sLoaded ) ->
+                    case loadStateFile (Maybe.map .table ctx.definitions) bytes s of
+                        Ok ( warm, sLoaded ) ->
                             stageWarmLoop ctx s warm sLoaded
 
-                        Nothing ->
-                            stageLoop ctx s
+                        Err refusal ->
+                            stageLoop { ctx | duplicateKeys = duplicateKeysOf refusal } s
                 )
 
         _ ->
             stageLoop ctx s
+
+
+{-| Reads the bytes of a state file into the run (`SpecState.load`).
+-}
+loadStateFile : Maybe ReadSet.Table -> Bytes -> S -> Result SpecState.Refusal ( SpecState.Warm, S )
+loadStateFile facts bytes s =
+    SpecState.parse bytes
+        |> Result.fromMaybe SpecState.Unreadable
+        |> Result.andThen (\file -> SpecState.load facts file s)
+
+
+{-| Returns the number of duplicate filing keys for which a state file was refused,
+or 0 when it was refused for another reason.
+-}
+duplicateKeysOf : SpecState.Refusal -> Int
+duplicateKeysOf refusal =
+    case refusal of
+        SpecState.DuplicateKeys n ->
+            n
+
+        SpecState.Unreadable ->
+            0
+
+        SpecState.OtherEntry ->
+            0
 
 
 {-| Runs the work loop with the records of the state file. When one of them cannot be
@@ -643,7 +674,7 @@ stageState ctx live sDrained sLive =
                                     ]
 
                                 Nothing ->
-                                    [ ( "records", 0 ) ]
+                                    [ ( "records", 0 ), ( "duplicateKeys", ctx.duplicateKeys ) ]
 
                         ( definitions, definitionCounts ) =
                             definitionsOut ctx s
@@ -716,14 +747,22 @@ computedModules ctx =
     Maybe.withDefault [] (Maybe.map .computed ctx.definitions)
 
 
-{-| Returns the counts that describe a state file: its specs, rows, strings and
-bytes.
+{-| Returns the counts that describe a state file: its sections, how many of them
+were copied from the last build's file, the specs, rows and strings of all
+sections, and its bytes.
 -}
 fileCounts : SpecState.Written -> Bytes -> List ( String, Int )
 fileCounts written bytes =
-    [ ( "specs", List.length written.file.specs )
-    , ( "rows", List.length written.file.rows )
-    , ( "strings", List.length written.file.strings )
+    let
+        total : (SpecState.Part -> Int) -> Int
+        total f =
+            List.foldl (\part n -> f part + n) 0 written.parts
+    in
+    [ ( "sections", List.length written.parts )
+    , ( "copied", List.length (List.filter (\part -> part.made == Nothing) written.parts) )
+    , ( "specs", total .specs )
+    , ( "rows", total .rows )
+    , ( "strings", total .strings )
     , ( "bytes", Bytes.width bytes )
     ]
 
@@ -734,8 +773,9 @@ read, with what the loop made (`SpecState.verify`), and reads this build's file 
 (`SpecState.readBack`).
 
 The run is finished with an `Err` when a record of the old file holds and is not what
-was made, or when the new file does not read back as it was written. An old record
-that no longer holds is only counted.
+was made, when a build in `on` mode would keep the old file or copy a section of it
+and the bytes are not those made here, or when the new file does not read back as it
+was written. An old record that no longer holds is only counted.
 
 -}
 stageStateVerify : StageCtx -> BitSet.BitSet -> List Mono.SpecId -> S -> S -> S -> Staged
@@ -752,12 +792,30 @@ stageStateVerify ctx live liveIds s sDrained sLive =
         ( definitions, definitionCounts ) =
             definitionsOut ctx s
 
+        loaded : Result SpecState.Refusal ( SpecState.Warm, S )
+        loaded =
+            ctx.state.bytes
+                |> Result.fromMaybe SpecState.Unreadable
+                |> Result.andThen (\oldBytes -> loadStateFile Nothing oldBytes s)
+
         old : Maybe SpecState.Verdict
         old =
-            ctx.state.bytes
-                |> Maybe.andThen SpecState.parse
-                |> Maybe.andThen (\file -> SpecState.load Nothing file s)
-                |> Maybe.map (\( warm, _ ) -> SpecState.verify warm written)
+            Result.toMaybe loaded
+                |> Maybe.map (\( warm, sLoaded ) -> SpecState.verify warm sLoaded liveIds written)
+
+        -- Compared by hash: `==` on `Bytes` is always true on JavaScript.
+        staleFile : List String
+        staleFile =
+            case ( loaded, ctx.state.bytes ) of
+                ( Ok ( warm, _ ), Just oldBytes ) ->
+                    if SpecState.unchanged warm liveIds && Eco.Hash.bytes128 oldBytes /= Eco.Hash.bytes128 bytes then
+                        [ "the file: a build would leave it as it is, but one from nothing writes other bytes" ]
+
+                    else
+                        []
+
+                _ ->
+                    []
     in
     Stage "state file: read back"
         (\() ->
@@ -768,17 +826,23 @@ stageStateVerify ctx live liveIds s sDrained sLive =
 
                 wrong : List String
                 wrong =
-                    Maybe.withDefault [] (Maybe.map .examples old)
+                    staleFile
+                        ++ Maybe.withDefault [] (Maybe.map .examples old)
                         ++ Maybe.withDefault [ "the file cannot be parsed" ] (Maybe.map .examples back)
 
                 oldCounts : List ( String, Int )
                 oldCounts =
                     case old of
                         Just v ->
-                            [ ( "kept", v.kept ), ( "wrong", v.wrong ), ( "changed", v.changed ), ( "idle", v.idle ), ( "fresh", v.fresh ), ( "gone", v.gone ) ]
+                            [ ( "kept", v.kept ), ( "wrong", v.wrong ), ( "changed", v.changed ), ( "idle", v.idle ), ( "fresh", v.fresh ), ( "gone", v.gone ), ( "sameSections", v.sameSections ), ( "staleSections", v.staleSections ) ]
 
                         Nothing ->
-                            []
+                            case loaded of
+                                Err refusal ->
+                                    [ ( "duplicateKeys", duplicateKeysOf refusal ) ]
+
+                                Ok _ ->
+                                    []
 
                 backCounts : List ( String, Int )
                 backCounts =
@@ -1438,6 +1502,7 @@ mergeConvergedSpecs holders s =
           }
         )
 
+
 {-| Returns the specs that `roots` reach through the references of the translated
 nodes, the roots included.
 -}
@@ -1601,15 +1666,15 @@ canonicalMergeRemap holders s =
                                 ( 0, 0 )
                 in
                 ( ( List.foldl
-                    (\idx a ->
-                        if idx == kept then
-                            a
+                        (\idx a ->
+                            if idx == kept then
+                                a
 
-                        else
-                            Dict.insert idx kept a
-                    )
-                    acc
-                    ids
+                            else
+                                Dict.insert idx kept a
+                        )
+                        acc
+                        ids
                   , ties + tie
                   )
                 , canon1

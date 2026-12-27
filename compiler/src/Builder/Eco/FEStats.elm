@@ -2,7 +2,7 @@ module Builder.Eco.FEStats exposing
     ( Handle
     , PhaseName(..), ModuleStage(..)
     , init, finalize, disabled, isEnabled
-    , withPhase, withPhaseLazy, withModuleStage, recordDetails
+    , withPhase, withPhaseLazy, withModuleStage, recordDetails, countAskedFallback
     , prettyPrint
     )
 
@@ -15,7 +15,9 @@ It can also have _detail lines_, the times of its own steps, which its caller
 measures and hands to `recordDetails`. A _module stage_ is one of three
 per-module steps (crawl, check, build), and gets a histogram over the modules it
 ran for: how many samples fell in each duration bucket, their count, sum,
-minimum and maximum, and the five slowest modules. A phase or module stage is
+minimum and maximum, and the five slowest modules. One count is kept beside the
+times: how often a module compiled only against the whole interfaces of its
+imports, not against the parts it asks for (`countAskedFallback`). A phase or module stage is
 timed by the wall clock from the start of its task to its success, so the time
 includes any the task spent waiting, and a task that fails is not recorded.
 
@@ -30,7 +32,7 @@ report to stderr. The report also shows how much of that time no phase covers.
 @docs Handle
 @docs PhaseName, ModuleStage
 @docs init, finalize, disabled, isEnabled
-@docs withPhase, withPhaseLazy, withModuleStage, recordDetails
+@docs withPhase, withPhaseLazy, withModuleStage, recordDetails, countAskedFallback
 @docs prettyPrint
 
 -}
@@ -132,8 +134,8 @@ type ModuleStage
 
 {-| Everything an enabled handle has recorded: the run's start and end times, the
 start and end of each phase that has succeeded, one histogram per module stage
-that has had a sample, and the detail lines given for a phase, each a label and a
-duration in milliseconds. `startMs` and `endMs` are milliseconds since the epoch.
+that has had a sample, the detail lines given for a phase, each a label and a
+duration in milliseconds, and the count of `countAskedFallback`. `startMs` and `endMs` are milliseconds since the epoch.
 `phases` and `details` are keyed by `phaseOrd`, and `modules` by `stageOrd`.
 
 `endMs` equals `startMs` until `finalize` is called.
@@ -145,6 +147,7 @@ type alias State =
     , phases : Dict Int PhaseStats
     , modules : Dict Int Histogram
     , details : Dict Int (List ( String, Int ))
+    , askedFallbacks : Int
     }
 
 
@@ -258,6 +261,7 @@ init enabled =
                             , phases = Dict.empty
                             , modules = Dict.empty
                             , details = Dict.empty
+                            , askedFallbacks = 0
                             }
                     in
                     Utils.newMVar stateEncoder state
@@ -380,6 +384,21 @@ recordDetails handle phase lines =
 
         Enabled mvar ->
             modifyState mvar (\state -> { state | details = Dict.insert (phaseOrd phase) lines state.details })
+
+
+{-| Counts one module that did not compile against the parts of its imports'
+interfaces that it asks for, and did against the whole ones. That is a fault of
+`Compiler.Canonicalize.ImportUse` (CANON\_007), so the count is 0 in a correct
+compiler. The module itself is good. Does nothing with a disabled handle.
+-}
+countAskedFallback : Handle -> Task Never ()
+countAskedFallback handle =
+    case handle of
+        Disabled ->
+            Task.succeed ()
+
+        Enabled mvar ->
+            modifyState mvar (\state -> { state | askedFallbacks = state.askedFallbacks + 1 })
 
 
 {-| Records a phase as running from `startMs` to `endMs`, replacing any earlier
@@ -518,8 +537,9 @@ insertDescending (( _, ms ) as entry) list =
 The report has a row for each phase, with its duration or `(not run)`, followed
 by the phase's detail lines. Then come a one-line summary of each module stage
 that has samples, the time no phase covers, and the total from `init` to the last
-`finalize`, which is 0 without a `finalize`. Last is each of those stages'
-histogram in full with its slowest modules.
+`finalize`, which is 0 without a `finalize`. Then comes each of those stages'
+histogram in full with its slowest modules, and last the line
+`ASKED fallback=<n>` with the count of `countAskedFallback`, which scripts read.
 
 -}
 prettyPrint : Handle -> Task Never ()
@@ -565,7 +585,7 @@ formatState state =
                , "  " ++ padRight 22 "Total (wall clock)" ++ formatMs totalMs
                ]
             ++ expandedLines
-            ++ [ "" ]
+            ++ [ "", "ASKED fallback=" ++ String.fromInt state.askedFallbacks, "" ]
         )
 
 
@@ -973,6 +993,7 @@ stateEncoder s =
         , BE.stdDict BE.int phaseStatsEncoder s.phases
         , BE.stdDict BE.int histogramEncoder s.modules
         , BE.stdDict BE.int (BE.list (BE.jsonPair BE.string BE.int)) s.details
+        , BE.int s.askedFallbacks
         ]
 
 
@@ -985,6 +1006,7 @@ stateDecoder =
         |> bdApply (BD.stdDict BD.int phaseStatsDecoder)
         |> bdApply (BD.stdDict BD.int histogramDecoder)
         |> bdApply (BD.stdDict BD.int (BD.list (BD.jsonPair BD.string BD.int)))
+        |> bdApply BD.int
 
 
 {-| Produces a decoder that applies the function `df` decodes to the value `da`

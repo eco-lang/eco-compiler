@@ -53,6 +53,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.CtorCensus as CtorCensus
 import Compiler.GenerateMlir.Intrinsics as Intrinsics
+import Compiler.GenerateMlir.Layouts as Layouts
 import Compiler.GenerateMlir.Ops as Ops
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.DecisionTree.Test as Test
@@ -192,7 +193,7 @@ generateMonoTest ctx ( dtPath, test ) =
     in
     case test of
         Test.IsCtor home ctorName index _ _ ->
-            case Ctx.nullableInfo ctx1 (Mono.dtPathType dtPath) of
+            case Ctx.nullableInfo "Patterns.generateMonoTest" ctx1 (Mono.dtPathType dtPath) of
                 Just info ->
                     if ctorName /= info.nullCtor then
                         System.Crash.crash ("N1: unrewritten test of the field constructor " ++ ctorName ++ " on a nullable value (NullableMaybe rewrites it)")
@@ -210,7 +211,7 @@ generateMonoTest ctx ( dtPath, test ) =
                         ( pathOps ++ [ isWordOp ], resVar, ctx3 )
 
                 Nothing ->
-                    case Ctx.tagFormOf ctx1 (Mono.dtPathType dtPath) ctorName of
+                    case Ctx.tagFormOf "Patterns.generateMonoTest" ctx1 (Mono.dtPathType dtPath) ctorName of
                         Just ( tagIndex, _ ) ->
                             generateWordTagTest ctx1 pathOps valVar tagIndex
 
@@ -653,7 +654,7 @@ generateMonoIndexOnHeap ctx targetType revAcc index containerKind resultType sub
         tagForm =
             case containerKind of
                 Mono.CustomContainer ctorName ->
-                    Ctx.tagFormOf ctx0 (Mono.getMonoPathType subPath) ctorName |> Maybe.map Tuple.second
+                    Ctx.tagFormOf "Patterns.generateMonoIndexOnHeap" ctx0 (Mono.getMonoPathType subPath) ctorName |> Maybe.map Tuple.second
 
                 _ ->
                     Nothing
@@ -843,7 +844,7 @@ generateMonoIndexOnHeap ctx targetType revAcc index containerKind resultType sub
                         else
                             ( [], subVar, ctx2 )
 
-                    else if Ctx.nullableInfo ctx2 containerType /= Nothing then
+                    else if Ctx.nullableInfo "Patterns.generateMonoIndexOnHeap" ctx2 containerType /= Nothing then
                         -- The field of a nullable value is the value itself.
                         if targetType == I1 || Types.isUnboxable targetType then
                             Intrinsics.unboxToType ctx2 subVar targetType
@@ -970,7 +971,7 @@ generateMonoUnboxOnHeap ctx targetType revAcc subPath =
 
         -- An unbox reads the field of a one-constructor type, and a tagged union has at least two.
         _ =
-            if Ctx.isTagged ctx containerType then
+            if Ctx.isTagged "Patterns.generateMonoUnboxOnHeap" ctx containerType then
                 System.Crash.crash "generateMonoUnboxOnHeap: an unbox step on a tagged union (HEAP_086)"
 
             else
@@ -1002,7 +1003,7 @@ generateMonoUnboxOnHeap ctx targetType revAcc subPath =
         unboxKinds ctxP =
             Ops.projectionLayout ctxP
                 (\_ ->
-                    case Mono.layoutMapGet containerType ctxP.typeRegistry.ctorShapes of
+                    case Layouts.ctorShapes "Patterns.generateMonoUnboxOnHeap" containerType ctxP.layouts of
                         Just (shape :: _) ->
                             Types.ctorSlotKinds (Types.computeCtorLayout shape)
 
@@ -1019,7 +1020,7 @@ generateMonoUnboxOnHeap ctx targetType revAcc subPath =
                     Ops.ecoProjectCustom ctxP rv 0 (unboxKinds ctxP) rt subVar
 
         fieldInfo =
-            case Mono.layoutMapGet containerType ctx1.typeRegistry.ctorShapes of
+            case Layouts.ctorShapes "Patterns.generateMonoUnboxOnHeap" containerType ctx1.layouts of
                 Just (shape :: _) ->
                     case (Types.computeCtorLayout shape).fields of
                         info :: _ ->
@@ -1122,7 +1123,7 @@ lookupCtorFieldInfo ctx containerType ctorName fieldIndex =
     let
         shapes : List Mono.CtorShape
         shapes =
-            Mono.layoutMapGet containerType ctx.typeRegistry.ctorShapes
+            Layouts.ctorShapes "Patterns.lookupCtorFieldInfo" containerType ctx.layouts
                 |> Maybe.withDefault []
     in
     case ctorFieldFromShapes ctorName fieldIndex shapes of
@@ -1148,7 +1149,7 @@ lookupCtorSlotKinds ctx containerType ctorName =
     let
         shapes : List Mono.CtorShape
         shapes =
-            Mono.layoutMapGet containerType ctx.typeRegistry.ctorShapes
+            Layouts.ctorShapes "Patterns.lookupCtorSlotKinds" containerType ctx.layouts
                 |> Maybe.withDefault []
     in
     case List.filter (\shape -> shape.name == ctorName) shapes of

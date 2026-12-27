@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-26
+status: partial
+updated: 2026-12-27
+remaining: "Built; passes the plan's gates (elm-tests, the JavaScript-host cases, incremental-build --edits all and --replay 20, with this part's successors and with the series as built); the timings are recorded. Owed, on the user's go: full, the bootstrap, heap-validate."
 ---
 
 # Part 01: stale importers
@@ -314,3 +315,56 @@ the other if killed builds turn out to be common.
 - Hashes of sources and paths (part 07), and dependencies on single names (part 06).
 - Reuse of dependency packages, which `Details.load` decides.
 - A lock between two builds of one project.
+
+## As built (2026-12-26)
+
+SI1 to SI4 are in the tree. SI5 is in but for the corpus and the replay, of which two edits were run.
+Machine of every number here: Intel Xeon 6521P, 24 CPUs, 15 GB RAM, container.
+
+**An entry (`Details.LocalData`)** holds `path`, `time`, `deps`, `hasMain`, `interface : String` and
+`imports : Dict ModuleName.Raw String`. `DetailsData` gained `kernelPackage` and lost `buildID`; the
+type `BuildID` is gone. `detailsFormatVersion` is 2.
+
+**What was run.**
+- `incremental-check.test.js` against the compiler of before: (a), (b), (c) and (e) fail, (d) passes.
+  (c) fails with "succeeds, but not with the output of a clean build". Against the new one all 8 cases
+  pass, on Stage 1 and, through a copy of the file that starts a native `eco`, natively.
+- (d) guards the marker: with the marker check taken out of `guida.js` by hand, (d) fails.
+- `check-incremental-build.py --edits nl-e1` with the compiler of before: OK, 5 `.ecot` files written.
+  The restored modification times were checked over all 27 edits with the builds stubbed out.
+- The compiler's source, clean and after `nl-e1` and `x12-e6`, with the new compiler: the bundles are
+  those of clean builds by the compiler of before; 325, 5 and 152 modules compiled, as in the recorded
+  baseline.
+
+**Deviations.**
+- The cases never carried a `todo`: SI3 and SI4 were made in one go, and the failures were seen first.
+- (c) kills when `Util.ecot` has contents, not when `Util.eci` changes. A kill at the first change can
+  catch the `.eci` emptied and not yet written, and then the next build cannot read it, compiles all
+  importers, and is right by luck.
+- In (c) and (d) the importers' own `g` takes the type of `Util.f`. With importers that only passed the
+  result to another function of `Util`, stale `.ecot` files gave the bytes of a clean build.
+- Two cases more than planned: a build with no edit compiles nothing, and an importer is reused when an
+  interface is again the one it was compiled against. The marker case also puts a marker there by hand
+  and checks that every module is compiled and the marker removed.
+- `compare` still passes `caches-off.json` to the clean build, now also without `eco-stuff`.
+- The counts "before" of SI2 were taken for `nl-e1` only. For the rest, the master's table has the
+  modules compiled, which is the same count.
+- `design_docs/theory/compiler/build-driver.md` described the build numbers and now describes the hashes
+  and the marker.
+
+**Checks at the plan's end (2026-12-26).**
+- `elm-tests`: 23,549 passed, 0 failed.
+- `run-compiler-io-tests`: passed, the 8 cases of `incremental-check.test.js` among them.
+- The frozen source of the compiler, clean and after each of the 27 edits from the clean build's
+  caches, with a native compiler of this tree: all 28 bundles equal those of clean builds by the
+  compiler of before the series, and the modules compiled are those of the recorded baseline
+  (`local-dev/incremental-dev/logs/tier2-p01.txt`).
+
+**Owed.** One run of `check-incremental-build.py --edits all` and `--replay 20` itself with a native
+`eco` of this tree; the recorded phase timing after `nl-e1`; and on the user's go `full`, `bootstrap`
+and the heap-validate run.
+
+**The corpus gate (2026-12-27, the coordinator).** With a native compiler of the tree as it was after parts 01,
+02, 03, 08, 09 (FP1 to FP4) and 04: `check-incremental-build.py --edits all --state-file` passes for all 27
+edits (bundle and state file equal those of a clean build), and `--replay 20` passes all 20 steps
+(`local-dev/incremental-dev/logs/gate-incr-edits-p04.txt`, `gate-incr-replay-p04.txt`).

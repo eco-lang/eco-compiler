@@ -464,7 +464,7 @@ types ecoConfig typeEnv (Mono.MonoGraph before) after mentioned =
         step t ( n, rows, memo ) =
             let
                 ( decided, memo1 ) =
-                    Slices.typeDigest ctx (erase t) memo
+                    Slices.nestedDigest ctx (erase t) memo
 
                 shapes : List String
                 shapes =
@@ -560,7 +560,7 @@ results ((Mono.MonoGraph g) as graph) =
 
         typesText : List Mono.MonoType -> Slices.Memo -> ( String, Slices.Memo )
         typesText ts memo =
-            List.foldl (\t ( acc, m ) -> Tuple.mapFirst (\d -> d :: acc) (Slices.typeDigest ctx t m)) ( [], memo ) ts
+            List.foldl (\t ( acc, m ) -> Tuple.mapFirst (\d -> d :: acc) (Slices.nestedDigest ctx t m)) ( [], memo ) ts
                 |> Tuple.mapFirst (String.join " ")
 
         closureText : AbiCloning.Row -> Slices.Memo -> ( String, Slices.Memo )

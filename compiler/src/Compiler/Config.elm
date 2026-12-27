@@ -210,7 +210,8 @@ are therefore off while `inject` is set.
     faults: 1 logs every translation as superseded, 2 widens the lambda sets of
     every demanded spec's stored type and translates it again, 4, with
     `loopCheck`, leaves out of the logged reads the facts that a spec's
-    definition does not name.
+    definition does not name, 8, with the value 256 of `loopCheck`, takes every
+    type named `Maybe` out of the layouts that code generation may read.
   - `freshVars` gives every boxed type variable of a demand its own fresh id.
   - `permutePicks` is a bitmask of representative picks made the other way
     round: 1 the last template to reach a `$hashed` worker, 2 the last type
@@ -228,7 +229,11 @@ are therefore off while `inject` is set.
     does not name, 32 the lambda sets of the specs against the flows between
     them, 64 what the steps after the loop decide with the nodes of some specs
     taken away, 128 what each spec mentions and what was decided on it, as rows
-    (`Compiler.Pipeline.StageDump`), by which two builds can be compared.
+    (`Compiler.Pipeline.StageDump`), by which two builds can be compared, 256
+    every read of a type's layout in code generation against the key of the
+    unit it is read for (`Compiler.GenerateMlir.Layouts`): a read of a layout
+    that the key does not cover stops the compiler. Its counts are on a line of
+    their own, `LAYOUTS`.
   - `loopSample`, when above 0, is about how many specs the checks 2, 4 and 16
     take. At 0, checks 2 and 16 take all of them and check 4 about 200.
   - `loopDump`, when not empty, is the file the rows of those checks go to. With
@@ -373,7 +378,9 @@ type alias NamesConfig =
 {-| How much a build leaves in the directory of the MLIR fragment cache
 (`Compiler.GenerateMlir.StoreSweep`): `maxKB` is the most it may hold in
 kilobytes, and with 0 nothing is ever removed; a file that no manifest names is
-kept for `graceMinutes` after its last use. Set by the file,
+kept for `graceMinutes` after it was written or a build last set its time, which can be
+long before its last use, because a build leaves the time of what its manifest names
+alone. Set by the file,
 `{ "names": { "cacheMaxKB": 262144, "cacheGraceMinutes": 60 } }`.
 -}
 type alias CacheLimits =

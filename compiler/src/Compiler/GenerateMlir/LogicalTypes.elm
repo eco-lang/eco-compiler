@@ -39,6 +39,7 @@ how a heap object stores it.
 
 -}
 
+import Compiler.GenerateMlir.Layouts as Layouts exposing (Layouts)
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
 import Dict
@@ -88,12 +89,12 @@ type AggKind
     | AKValue
 
 
-{-| Returns the logical type of `ty`. `ctorShapes` supplies the constructors of a
+{-| Returns the logical type of `ty`. `layouts` supplies the constructors of a
 custom type, and a custom type is described as `LCustom` only when
 `customDescFor` accepts it.
 -}
-monoTypeToLogical : Int -> Mono.LayoutMap (List Mono.CtorShape) -> Mono.MonoType -> LogicalTypeDesc
-monoTypeToLogical customMaxFields ctorShapes ty =
+monoTypeToLogical : Int -> Layouts -> Mono.MonoType -> LogicalTypeDesc
+monoTypeToLogical customMaxFields layouts ty =
     case ty of
         Mono.MInt ->
             LI64
@@ -121,19 +122,19 @@ monoTypeToLogical customMaxFields ctorShapes ty =
             LCons (kindOf (Hash.value headType)) AKValue
 
         Mono.MCustom _ _ _ ->
-            customDescFor customMaxFields ctorShapes ty
+            customDescFor customMaxFields layouts ty
 
         _ ->
             LValue
 
 
 {-| Returns `LCustom` for a custom type that has exactly one constructor in
-`ctorShapes`, with between one and `customMaxFields` fields, and `LValue` for
-any other, including one `ctorShapes` does not know.
+`layouts`, with between one and `customMaxFields` fields, and `LValue` for
+any other, including one `layouts` does not know.
 -}
-customDescFor : Int -> Mono.LayoutMap (List Mono.CtorShape) -> Mono.MonoType -> LogicalTypeDesc
-customDescFor customMaxFields ctorShapes ty =
-    case Mono.layoutMapGet ty ctorShapes of
+customDescFor : Int -> Layouts -> Mono.MonoType -> LogicalTypeDesc
+customDescFor customMaxFields layouts ty =
+    case Layouts.ctorShapes "LogicalTypes.customDescFor" ty layouts of
         Just [ singleCtor ] ->
             let
                 fieldCount =
@@ -253,15 +254,15 @@ kindChar k =
 {-| Returns the function op `op` with the logical types of `argTypes` and
 `resultType` attached, replacing any already there.
 
-`ctorShapes` supplies the constructors of each custom type, and a custom type
+`layouts` supplies the constructors of each custom type, and a custom type
 with more than `customMaxFields` fields is described as `"value"`.
 
 -}
-addLogicalTypesAttr : Int -> Mono.LayoutMap (List Mono.CtorShape) -> List Mono.MonoType -> Mono.MonoType -> MlirOp -> MlirOp
-addLogicalTypesAttr customMaxFields ctorShapes argTypes resultType op =
+addLogicalTypesAttr : Int -> Layouts -> List Mono.MonoType -> Mono.MonoType -> MlirOp -> MlirOp
+addLogicalTypesAttr customMaxFields layouts argTypes resultType op =
     addLogicalDescsAttr
-        (List.map (monoTypeToLogical customMaxFields ctorShapes) argTypes)
-        (monoTypeToLogical customMaxFields ctorShapes resultType)
+        (List.map (monoTypeToLogical customMaxFields layouts) argTypes)
+        (monoTypeToLogical customMaxFields layouts resultType)
         op
 
 

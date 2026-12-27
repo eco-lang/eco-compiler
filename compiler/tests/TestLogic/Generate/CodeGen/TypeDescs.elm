@@ -43,10 +43,11 @@ the first alone. Two types that share a first lane are therefore valid as
 descriptors, but the compile with a table crashes on them, so no such program can be
 checked here.
 
-Among what is not tested: a descriptor's `shape`; an `eco.dbg` or `eco.value.eq`
-that names no type at all, which is not reported; and that adding a type to a program
-leaves the other descriptors unchanged, which
-`Compiler.GenerateMlir.StableNamesLocalityTest` covers.
+Among what is not tested: an `eco.dbg` or `eco.value.eq` that names no type at all,
+which is not reported; a descriptor's `shape`, which
+`Compiler.GenerateMlir.DescPoolKeyTest` checks on a program with every kind of
+descriptor; and that adding a type to a program leaves the other descriptors unchanged,
+which `Compiler.GenerateMlir.StableNamesLocalityTest` covers.
 
 @docs expectTypeDescs, typeDescsConfig, descsToTable
 

@@ -8,6 +8,7 @@ module Compiler.IR.Typed.Optimized exposing
     , compareGlobal, toComparableGlobal, toKernelGlobal
     , typeOf, metaOf, tvarOf
     , globalGraphEncoder, globalGraphDecoder, localGraphEncoder, localGraphDecoder
+    , globalGraphDecoderWith, localGraphDecoderWith
     )
 
 {-| Monomorphization, which native and JVM output need, specializes each
@@ -20,8 +21,9 @@ Every expression carries a _meta_ as the last argument of its constructor: its
 canonical type and, where one was recorded, the solver variable the type
 checker gave it. The parameter `id` of `Expr id` and the other types is how
 type variables are named inside `Can.Type id`. The optimizer produces them
-named by `Name`; `Compiler.PreMono.AssignMVarIds` renumbers them. Only
-the `Name` form can be encoded.
+named by `Name`; a graph decoded for id assignment has them as
+`Compiler.IR.Typed.SharedType.Var`, and `Compiler.PreMono.AssignMVarIds` renumbers
+them. Only the `Name` form can be encoded.
 
 The definitions of one module form a `LocalGraph`, and the graphs of many
 modules merged together form a `GlobalGraph`. Both map a `Global`, a module and
@@ -92,6 +94,7 @@ of `elm/core` and no optional name. The scheme roots and the solver variable of 
 # Serialization
 
 @docs globalGraphEncoder, globalGraphDecoder, localGraphEncoder, localGraphDecoder
+@docs globalGraphDecoderWith, localGraphDecoderWith
 
 -}
 
@@ -636,13 +639,22 @@ decoded graph lacks.
 -}
 globalGraphDecoder : Bytes.Decode.Decoder (GlobalGraph Name)
 globalGraphDecoder =
+    globalGraphDecoderWith TypeTable.decoder
+
+
+{-| `globalGraphDecoder` with the type table read by `tableDecoder`, which decides what
+the variables of the decoded graph are: `TypeTable.sharedDecoder` gives the graph
+that id assignment takes.
+-}
+globalGraphDecoderWith : (StringTable -> Bytes.Decode.Decoder (TypeTable.Decoded id)) -> Bytes.Decode.Decoder (GlobalGraph id)
+globalGraphDecoderWith tableDecoder =
     formatVersionDecoder
         |> Bytes.Decode.andThen
             (\() ->
                 StringTable.tableDecoder
                     |> Bytes.Decode.andThen
                         (\st ->
-                            TypeTable.decoder st
+                            tableDecoder st
                                 |> Bytes.Decode.andThen
                                     (\tdt ->
                                         Bytes.Decode.map3
@@ -694,13 +706,22 @@ decoded graph lacks, `main` among it.
 -}
 localGraphDecoder : Bytes.Decode.Decoder (LocalGraph Name)
 localGraphDecoder =
+    localGraphDecoderWith TypeTable.decoder
+
+
+{-| `localGraphDecoder` with the type table read by `tableDecoder`, which decides what
+the variables of the decoded graph are: `TypeTable.sharedDecoder` gives the graph
+that id assignment takes.
+-}
+localGraphDecoderWith : (StringTable -> Bytes.Decode.Decoder (TypeTable.Decoded id)) -> Bytes.Decode.Decoder (LocalGraph id)
+localGraphDecoderWith tableDecoder =
     formatVersionDecoder
         |> Bytes.Decode.andThen
             (\() ->
                 StringTable.tableDecoder
                     |> Bytes.Decode.andThen
                         (\st ->
-                            TypeTable.decoder st
+                            tableDecoder st
                                 |> Bytes.Decode.andThen
                                     (\tdt ->
                                         Bytes.Decode.map3
@@ -743,7 +764,7 @@ globalDecoderS st =
 
 {-| Produces a decoder for a type scheme as `annotationEncoderD` writes it.
 -}
-annotationDecoderT : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Can.Annotation Name)
+annotationDecoderT : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder (Can.Annotation id)
 annotationDecoderT st tdt =
     Bytes.Decode.map2 Can.Forall
         (Can.freeVarsDecoderS st)
@@ -753,7 +774,7 @@ annotationDecoderT st tdt =
 {-| Produces a decoder for a meta, which reads its type and sets no solver
 variable.
 -}
-metaDecoderS : TypeTable.Decoded -> Bytes.Decode.Decoder (Meta Name)
+metaDecoderS : TypeTable.Decoded id -> Bytes.Decode.Decoder (Meta id)
 metaDecoderS tdt =
     Bytes.Decode.map (\t -> { tipe = t, tvar = Nothing }) (TypeTable.refDecoder tdt)
 
@@ -761,7 +782,7 @@ metaDecoderS tdt =
 {-| Produces a decoder for a node as `nodeEncoderD` writes it, filling what was
 not written with empty dependency sets. An unknown tag fails.
 -}
-nodeDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Node Name)
+nodeDecoderS : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder (Node id)
 nodeDecoderS st tdt =
     Bytes.Decode.unsignedInt8
         |> Bytes.Decode.andThen
@@ -818,7 +839,7 @@ nodeDecoderS st tdt =
 {-| Produces a decoder for a located name with its type, as
 `typedLocatedNameEncoderD` writes it.
 -}
-typedLocatedNameDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder ( A.Located Name, Can.Type Name )
+typedLocatedNameDecoderS : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder ( A.Located Name, Can.Type id )
 typedLocatedNameDecoderS st tdt =
     Bytes.Decode.map2 Tuple.pair
         (A.locatedDecoder (StringTable.stringDec st))
@@ -827,7 +848,7 @@ typedLocatedNameDecoderS st tdt =
 
 {-| Produces a decoder for a name with its type, as `typedNameEncoderD` writes it.
 -}
-typedNameDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder ( Name, Can.Type Name )
+typedNameDecoderS : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder ( Name, Can.Type id )
 typedNameDecoderS st tdt =
     Bytes.Decode.map2 Tuple.pair
         (StringTable.stringDec st)
@@ -838,7 +859,7 @@ typedNameDecoderS st tdt =
 `VarDebug` gets home `Debug` of `elm/core` and no optional name, and a
 `Function` or `TrackedFunction` no lambda id. An unknown tag fails.
 -}
-exprDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Expr Name)
+exprDecoderS : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder (Expr id)
 exprDecoderS st tdt =
     Bytes.Decode.unsignedInt8
         |> Bytes.Decode.andThen
@@ -1043,7 +1064,7 @@ exprDecoderS st tdt =
 {-| Produces a decoder for a definition as `defEncoderD` writes it. Any non-zero
 byte before a `TailDef`'s solver variable is read as present.
 -}
-defDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Def Name)
+defDecoderS : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder (Def id)
 defDecoderS st tdt =
     Bytes.Decode.unsignedInt8
         |> Bytes.Decode.andThen
@@ -1086,7 +1107,7 @@ defDecoderS st tdt =
 {-| Produces a decoder for a destructor as `exprEncoderD` writes one in a
 `Destruct`: its name, its path and its type.
 -}
-destructorDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Destructor Name)
+destructorDecoderS : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder (Destructor id)
 destructorDecoderS st tdt =
     Bytes.Decode.map3 Destructor
         (StringTable.stringDec st)
@@ -1125,7 +1146,7 @@ deciderDecoderS st decoder =
 
 {-| Produces a decoder for a choice as `choiceEncoderD` writes it.
 -}
-choiceDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Choice Name)
+choiceDecoderS : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder (Choice id)
 choiceDecoderS st tdt =
     Bytes.Decode.unsignedInt8
         |> Bytes.Decode.andThen

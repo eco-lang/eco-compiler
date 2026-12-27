@@ -304,11 +304,13 @@ if(NOT WIN32)
     # plans/jvm-phase2-08-driver.md): its cases that need no JVM tools always run; those that need
     # eco-jvmc, eco-runtime.jar and java run only when they are already built (run-jar-output-tests
     # below builds them and runs the file in full).
+    # And test/scripts/incremental-check.test.js: which modules an incremental build may reuse (BUILD_001).
     add_custom_target(run-compiler-io-tests
         COMMAND ${CMAKE_COMMAND} -E env GUIDA_JS_PATH=${BUILD_XHR_DIR}/bin/guida.js
             ECO_BUILD_DIR=${CMAKE_BINARY_DIR}
             ${NODE_EXECUTABLE} --test ${CMAKE_SOURCE_DIR}/test/scripts/compiler-io.test.js
                 ${CMAKE_SOURCE_DIR}/test/scripts/jar-output.test.js
+                ${CMAKE_SOURCE_DIR}/test/scripts/incremental-check.test.js
         DEPENDS guida
         COMMENT "Running the compiler IO tests (node)"
         USES_TERMINAL
@@ -960,6 +962,13 @@ function(eco_apply_unified_link target)
     # cmake/EcoMuslAllocator.cmake; plans/eco-run-jit-07-host-binary.md, M17).
     eco_link_musl_memfuncs_and_allocator(${target})
 
+    # The build id names the compiler in the stamp of its caches (Eco.Hash.executableHash, CGEN_118).
+    # Without one it hashes its whole file on every build. As for eco-run (runtime/src/jit/EcoRun.cmake),
+    # the last --build-id on the line wins over the driver's default.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(${target} PRIVATE "LINKER:--build-id=sha1")
+    endif()
+
     if(APPLE)
         # Darwin link line: ld64 via Apple Clang driver, no group syntax,
         # -force_load instead of --whole-archive, no libgcc/libstdc++/
@@ -1346,13 +1355,13 @@ add_custom_target(mlir-timing-report
 )
 
 # incremental-build: the compiler built by itself after an edit, with the front end's caches of the build before, must be the one
-# that a build without caches makes (test/scripts/check-incremental-build.py). The stages above build without them, so
+# that a clean build makes, one with no eco-stuff folder and without caches (test/scripts/check-incremental-build.py). The stages above build without them, so
 # `bootstrap` runs this with one edit. INCREMENTAL_ARGS passes options on, as in
 # `INCREMENTAL_ARGS="--edits all" cmake --build build --target incremental-build`.
 set(_bootstrap_incremental)
 if(NOT WIN32)
     set(_incremental_build ${PYTHON3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/scripts/check-incremental-build.py
-        --kernel-project ${BUILD_KERNEL_DIR})
+        --require-build-id --kernel-project ${BUILD_KERNEL_DIR})
     add_custom_target(incremental-build
         COMMAND ${_incremental_build} --eco $<TARGET_FILE:eco> --out ${CMAKE_BINARY_DIR}/test/incremental-build $$INCREMENTAL_ARGS
         USES_TERMINAL

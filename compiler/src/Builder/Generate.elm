@@ -67,6 +67,7 @@ import Builder.GraphAssembly as GA
 import Builder.Reporting.Exit as Exit
 import Builder.Stuff as Stuff
 import Bytes exposing (Bytes)
+import Bytes.Decode
 import Bytes.Encode
 import Compiler.Config as Config
 import Compiler.Core.Name as N exposing (Name)
@@ -90,6 +91,7 @@ import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Optimized as Opt
 import Compiler.IR.Typed.ModuleArtifact as TMod
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.SharedType as SharedType
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.MonoOpt.AbiCloning as AbiCloning
 import Compiler.MonoOpt.Borrow as Borrow
@@ -120,6 +122,7 @@ import Compiler.PreMono.LiftClosedArgs as LiftClosedArgs
 import Data.Map
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
+import System.Crash exposing (crash)
 import System.IO exposing (FilePath, MVar)
 import Task exposing (Task)
 import Time
@@ -703,10 +706,11 @@ type alias ModuleTyped =
 
 
 {-| The typed global graph and the global type env, with the build's modules and the
-dependencies merged in. `artefacts` holds the hashes of what they were read from.
+dependencies merged in. The graph has its repeated types marked as shared, for id
+assignment. `artefacts` holds the hashes of what they were read from.
 -}
 type MergedTypedData
-    = MergedTypedData (TOpt.GlobalGraph Name) TypeEnv.GlobalTypeEnv Artefacts
+    = MergedTypedData (TOpt.GlobalGraph SharedType.Var) TypeEnv.GlobalTypeEnv Artefacts
 
 
 {-| The hash of the files of all the packages, and that of the `.ecot` file of
@@ -754,9 +758,16 @@ finalizeAndMergeTypedObjects hashed (TypedLoadingObjects mvar cachedModulesList 
 
 
 {-| Merges the fresh modules' typed data into the dependencies' typed artifacts,
-then the cached modules' data one `.ecot` file at a time. When the
-dependencies' artifacts are an `Err`, fails with
+then the cached modules' data one `.ecot` file at a time.
+
+A fresh module's data is encoded as its `.ecot` file would be and read back, so that
+its types are shared like those of a cached module, and the rest of the build gets
+the same graph whether a module was compiled now or before (ECOT\_001). The bytes are
+made here because a build does not always write the file.
+
+When the dependencies' artifacts are an `Err`, fails with
 `GenerateCannotLoadPackageArtifacts` naming the unreadable files.
+
 -}
 streamLoadAndMerge :
     Bool
@@ -773,30 +784,45 @@ streamLoadAndMerge hashed cachedNames freshModules root maybeBuildDir loadedGlob
 
         Ok globalArtifacts ->
             let
-                ( mergedGraph, mergedEnv ) =
+                ( mergedGraph, mergedEnv, freshHashes ) =
                     Dict.foldl
-                        (\_ modTyped ( g, e ) ->
-                            ( GA.addTypedLocalGraph modTyped.graph g
-                            , Data.Map.insert ModuleName.toComparableCanonical modTyped.env.home modTyped.env e
+                        (\name typed ( g, e, hashes ) ->
+                            let
+                                bytes : Bytes
+                                bytes =
+                                    Bytes.Encode.encode (TMod.typedModuleArtifactEncoder { typedGraph = typed.graph, typeEnv = typed.env })
+
+                                artifact : TMod.SharedModuleArtifact
+                                artifact =
+                                    readBack name bytes
+                            in
+                            ( GA.addTypedLocalGraph artifact.typedGraph g
+                            , Data.Map.insert ModuleName.toComparableCanonical artifact.typeEnv.home artifact.typeEnv e
+                            , if hashed then
+                                -- The hash that the module's `.ecot` file will have when a later build reads it.
+                                Dict.insert (DefFacts.moduleKey artifact.typeEnv.home) (Slices.hashBytes bytes) hashes
+
+                              else
+                                hashes
                             )
                         )
-                        ( globalArtifacts.typedGraph, globalArtifacts.typeEnv )
+                        ( globalArtifacts.typedGraph, globalArtifacts.typeEnv, Dict.empty )
                         freshModules
-
-                -- The hash that the module's `.ecot` file will have when a later build reads it.
-                freshHash : ModuleTyped -> String
-                freshHash typed =
-                    Slices.hashBytes (Bytes.Encode.encode (TMod.typedModuleArtifactEncoder { typedGraph = typed.graph, typeEnv = typed.env }))
-
-                freshHashes : Dict String String
-                freshHashes =
-                    if hashed then
-                        Dict.foldl (\_ typed acc -> Dict.insert (DefFacts.moduleKey typed.env.home) (freshHash typed) acc) Dict.empty freshModules
-
-                    else
-                        Dict.empty
             in
             streamLoadAndMergeCached cachedNames root maybeBuildDir mergedGraph mergedEnv { packages = globalArtifacts.hash, modules = freshHashes }
+
+
+{-| Decodes the typed artifact of the module `name`, which was encoded just before.
+Crashes if it cannot be decoded, which is a fault of the encoder or the decoder.
+-}
+readBack : ModuleName.Raw -> Bytes -> TMod.SharedModuleArtifact
+readBack name bytes =
+    case Bytes.Decode.decode TMod.sharedModuleArtifactDecoder bytes of
+        Just artifact ->
+            artifact
+
+        Nothing ->
+            crash ("Builder.Generate: the typed artifact of module " ++ name ++ " cannot be read back")
 
 
 {-| Reads each module in `remaining` from its `.ecot` file and merges it into
@@ -807,7 +833,7 @@ streamLoadAndMergeCached :
     List ModuleName.Raw
     -> FilePath
     -> Maybe String
-    -> TOpt.GlobalGraph Name
+    -> TOpt.GlobalGraph SharedType.Var
     -> TypeEnv.GlobalTypeEnv
     -> Artefacts
     -> Task Never (Result Exit.Generate MergedTypedData)
@@ -817,7 +843,7 @@ streamLoadAndMergeCached remaining root maybeBuildDir graph env artefacts =
             Task.succeed (Ok (MergedTypedData graph env artefacts))
 
         name :: rest ->
-            File.readBinaryHashed TMod.typedModuleArtifactDecoder (Stuff.ecotWithBuildDir root maybeBuildDir name)
+            File.readBinaryHashed TMod.sharedModuleArtifactDecoder (Stuff.ecotWithBuildDir root maybeBuildDir name)
                 |> Task.andThen
                     (\maybeArtifact ->
                         case maybeArtifact of
@@ -962,23 +988,14 @@ buildMonoGraphFromMerged debugPolicy ecoConfig stats cacheRoot pkg roots ((Merge
 
 
 {-| Returns the program with its ids assigned (`Compiler.Pipeline.Steps.prepareRoot`)
-and its type environment, after adding the outside roots' typed graphs and type
-envs to the merged data. Fails as `checkTypedDebugUses` describes.
+and its type environment. Outside roots are among the merged modules. Fails as `checkTypedDebugUses` describes.
 
 The entry is the `main` of the first root, in package `pkg`.
 
 -}
 assignIds : DebugPolicy -> Config.EcoConfig -> Pkg.Name -> NE.Nonempty Build.Root -> MergedTypedData -> Task Exit.Generate ( EntryPrep.Assigned, TypeEnv.GlobalTypeEnv )
-assignIds debugPolicy ecoConfig pkg roots (MergedTypedData mergedGraph mergedEnv _) =
+assignIds debugPolicy ecoConfig pkg roots (MergedTypedData typedGraph globalTypeEnv _) =
     let
-        typedGraph : TOpt.GlobalGraph Name
-        typedGraph =
-            List.foldl addRootTypedGraph mergedGraph (NE.toList roots)
-
-        globalTypeEnv : TypeEnv.GlobalTypeEnv
-        globalTypeEnv =
-            List.foldl addRootTypeEnv mergedEnv (NE.toList roots)
-
         assigned : EntryPrep.Assigned
         assigned =
             -- The entry is the first root's `main`, not the first `main` of
@@ -2800,7 +2817,7 @@ writeMonoMlirStreamingBytecode debugPolicy ecoConfig stats root maybeBuildDir lo
                             FEStats.withPhaseLazy stats
                                 FEStats.PhaseMlir
                                 (\() ->
-                                    MLIR.streamMlirBytecode ecoConfig monoGraph (Stuff.unitCacheWithBuildDir root maybeBuildDir) target
+                                    MLIR.streamMlirBytecode ecoConfig monoGraph (Stuff.unitCacheWithBuildDir root maybeBuildDir) (entryKey entryHome) target
                                         |> Task.mapError never
                                 )
                                 |> Task.andThen (writeCodegenReports ecoConfig stats)
@@ -2834,7 +2851,7 @@ as it was.
 
 Under `--stats` the step times become the MLIR phase's detail lines, and the
 `UNITS` line is written to stderr, with a `CACHE` line when the fragment cache was
-on. `names.unitsDump` and `names.slicesDump` name the files for the unit dump and
+on and a `LAYOUTS` line when the reads of layouts were checked. `names.unitsDump` and `names.slicesDump` name the files for the unit dump and
 the slice dump; the second is written only when there are rows for it.
 
 -}
@@ -2853,6 +2870,12 @@ writeCodegenReports ecoConfig stats census =
 
                                     else
                                         "\nCACHE " ++ census.cacheLine
+                                   )
+                                ++ (if String.isEmpty census.guardLine then
+                                        ""
+
+                                    else
+                                        "\nLAYOUTS " ++ census.guardLine
                                    )
                             )
                         )
@@ -3067,41 +3090,3 @@ rootModuleName root =
 
         Build.Outside name _ _ _ ->
             name
-
-
-{-| Merges an outside root's typed graph into `graph`. An inside root, or an outside
-root with no typed graph, leaves it unchanged.
--}
-addRootTypedGraph : Build.Root -> TOpt.GlobalGraph Name -> TOpt.GlobalGraph Name
-addRootTypedGraph root graph =
-    case root of
-        Build.Inside _ ->
-            -- Inside roots are already in the modules list
-            graph
-
-        Build.Outside _ _ _ maybeTyped ->
-            case maybeTyped of
-                Just typed ->
-                    GA.addTypedLocalGraph typed.typedGraph graph
-
-                Nothing ->
-                    graph
-
-
-{-| Adds an outside root's type env to `globalEnv`. An inside root, or an outside root
-with no type env, leaves it unchanged.
--}
-addRootTypeEnv : Build.Root -> TypeEnv.GlobalTypeEnv -> TypeEnv.GlobalTypeEnv
-addRootTypeEnv root globalEnv =
-    case root of
-        Build.Inside _ ->
-            -- Inside roots are already in the modules list
-            globalEnv
-
-        Build.Outside _ _ _ maybeTyped ->
-            case maybeTyped of
-                Just typed ->
-                    Data.Map.insert ModuleName.toComparableCanonical typed.typeEnv.home typed.typeEnv globalEnv
-
-                Nothing ->
-                    globalEnv

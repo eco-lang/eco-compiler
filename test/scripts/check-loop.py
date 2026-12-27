@@ -5,7 +5,9 @@
 
 For every <program>.s<seed>.stats and .rows below <out-dir>: the counts of differences on the NAMES line must
 be 0, and the specs marked from the root rows along the `edge` rows' edges must be exactly the rows marked live.
-With 16 in the mask (test.loopCheck), every spec translated alone must have had its reads checked.
+With 16 in the mask (test.loopCheck), every spec translated alone must have had its reads checked. With 256, the
+LAYOUTS line must show that units were generated with the reads of layouts checked, and that the types they may read
+were not none in every run.
 Across the seeds of one program the live specs' filing keys, edges and roots must be the same.
 Prints the totals of every `lc` count, and the first differences.
 """
@@ -24,7 +26,8 @@ def keys(field):
 
 def main():
     out = sys.argv[1]
-    traced = len(sys.argv) > 2 and int(sys.argv[2]) & 16
+    mask = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+    traced = mask & 16
     totals = collections.Counter()
     bad = []
     programs = collections.defaultdict(dict)
@@ -45,6 +48,9 @@ def main():
             totals.update(lc)
             if traced and (not lc.get('lcTraced') or lc['lcTraced'] != lc['lcAlone']):
                 bad.append(f'{name}: {lc.get("lcTraced", 0)} of {lc.get("lcAlone", 0)} specs had their reads checked')
+            totals.update({k: counts[k] for k in ('lgUnits', 'lgTypes') if k in counts})
+            if mask & 256 and not counts.get('lgUnits'):
+                bad.append(f'{name}: no unit was generated with the reads of layouts checked')
             for k, v in lc.items():
                 if ZERO.match(k) and v:
                     bad.append(f'{name}: {k}={v}')
@@ -76,6 +82,8 @@ def main():
     for prog, seeds in programs.items():
         if len(set(seeds.values())) > 1:
             bad.append(f'{prog}: live specs or their edges differ between seeds {sorted(seeds)}')
+    if mask & 256 and not totals['lgTypes']:
+        bad.append('the layouts that may be read were none in every run')
     print(f'{runs} runs of {len(programs) or "?"} programs')
     for k in sorted(totals):
         print(f'  {k:28} {totals[k]}')

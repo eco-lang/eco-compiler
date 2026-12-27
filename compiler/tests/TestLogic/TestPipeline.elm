@@ -15,6 +15,7 @@ module TestLogic.TestPipeline exposing
     , globalOpt
     , interfaceAnnotations
     , interfacesTypeEnv
+    , localGraphToGlobalGraph
     , productionConfig
     , runSolverMonoKeys
     , runSolverWithState
@@ -159,6 +160,7 @@ import Compiler.LocalOpt.Typed.Module as TypedOptimize
 import Compiler.Monomorphize.Solver.SpecState as SpecState
 import Compiler.Nitpick.PatternMatches as PatternMatches
 import Compiler.Pipeline.Steps as Steps
+import Compiler.PreMono.AssignMVarIdsHelpers as AssignMVarIdsHelpers
 import Compiler.PreMono.EntryPrep as EntryPrep
 import Compiler.Reporting.Doc as D
 import Compiler.Reporting.Render.Type.Localizer as Localizer
@@ -646,7 +648,7 @@ monoStepsFrom ecoConfig passes { canonical, annotations, nodeTypes, kernelEnv, l
             buildGlobalTypeEnv canonical
 
         prepared =
-            Steps.prepareRoot ecoConfig (moduleHome canonical) globalGraph
+            Steps.prepareRoot ecoConfig (moduleHome canonical) (AssignMVarIdsHelpers.decodedGraph globalGraph)
 
         assigned =
             case passes of
@@ -893,7 +895,7 @@ work on in a build.
 runToAssigned : Src.Module -> Result String EntryPrep.Assigned
 runToAssigned srcModule =
     Result.map
-        (\{ canonical, localGraph } -> Steps.prepareRoot productionConfig (moduleHome canonical) (localGraphToGlobalGraph localGraph))
+        (\{ canonical, localGraph } -> Steps.prepareRoot productionConfig (moduleHome canonical) (AssignMVarIdsHelpers.decodedGraph (localGraphToGlobalGraph localGraph)))
         (runToTypedOpt srcModule)
 
 
@@ -956,7 +958,7 @@ runSolverMonoKeys names srcModule =
             (\{ canonical, localGraph } ->
                 let
                     assigned =
-                        (Steps.preMono ecoConfig (Steps.prepareRoot ecoConfig (moduleHome canonical) (localGraphToGlobalGraph localGraph))).assigned
+                        (Steps.preMono ecoConfig (Steps.prepareRoot ecoConfig (moduleHome canonical) (AssignMVarIdsHelpers.decodedGraph (localGraphToGlobalGraph localGraph)))).assigned
                 in
                 Steps.monomorphizeWithDump ecoConfig (buildGlobalTypeEnv canonical) assigned
                     |> Result.map (\( g, _, dumps ) -> ( g, dumps.keys ))
@@ -978,7 +980,7 @@ runSolverWithState state srcModule =
                 let
                     prepared : EntryPrep.Assigned
                     prepared =
-                        Steps.prepareRoot productionConfig (moduleHome canonical) (localGraphToGlobalGraph localGraph)
+                        Steps.prepareRoot productionConfig (moduleHome canonical) (AssignMVarIdsHelpers.decodedGraph (localGraphToGlobalGraph localGraph))
 
                     pre : Steps.PreMono
                     pre =

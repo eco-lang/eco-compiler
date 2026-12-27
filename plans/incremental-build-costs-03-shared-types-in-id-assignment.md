@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-26
+status: partial
+updated: 2026-12-27
+remaining: "Built; passes the plan's gates (elm-tests, all 27 edits against references of before the series, incremental-build --edits all and --replay 20); measured. Owed, on the user's go: full, the bootstrap, full-jvm, heap-validate."
 ---
 
 # Part 03: id assignment keeps shared types shared
@@ -356,6 +357,64 @@ The run is long: 28 old and 28 new clean builds at about 100 s each (the recorde
 - Add ECOT_004 to `design_docs/invariants.csv` and amend ECOT_001 as given under Invariants,
   without timings.
 - Set this plan's status.
+
+## As built (2026-12-26)
+
+TS-1 to TS-4 are in the tree, and the invariants of TS-6 (ECOT_004 new, ECOT_001 amended). Machine of every
+number here: Intel Xeon 6521P, 24 CPUs, 15 GB RAM, container. Other builds were running on it.
+
+**What was run.**
+- The compiler's source with the compiler of this tree (`eco-p03`), clean and after four edits from the clean
+  build's caches. All five bundles are those of clean builds by the compiler of before the series.
+
+| Build | Modules compiled | Id assignment, part 02's compiler | Id assignment now | Peak RSS, part 02's compiler | Peak RSS now |
+|---|---|---|---|---|---|
+| clean | 325 | 4.7 s | 0.38 s | 10.5 GB | 8.4 GB |
+| nl-e1 | 1 | 4.0 s | 0.39 s | 8.3 GB | 3.8 GB |
+| x13-e3 | 152 | 4.4 s | 0.36 s | 9.0 GB | 5.0 GB |
+| x12-e4 | 24 | 4.3 s | 0.40 s | 8.5 GB | 4.3 GB |
+| nl-e5 | 31 | 4.1 s | 0.42 s | 9.2 GB | 4.3 GB |
+
+  "Typed graph load" on the clean build went from 3.4 to 3.9 s, on x13-e3 from 2.7 to 2.9 s, and on nl-e1
+  from 1.1 to 0.9 s. These numbers are indicative only.
+- `check-incremental-build.py --edits nl-e1 --reference` with part 02's compiler on both sides, and with this one
+  against it: both pass, base and edit.
+- The new tests, and the test modules that use the changed helpers (20 files, 543 tests). They pass.
+- Stage 1 builds with stock Elm, and `incremental-check.test.js` passes on it (13 cases).
+- A `Main.elm` outside the source directories, alone and with an inside root, cold and warm: the bundle is the
+  old compiler's. The same program is equal with the substitution engine, and from the JavaScript host.
+
+**Tests seen to fail.**
+- With `sharedModule` ignored, two tests of `AssignMVarIdsTest` fail: the two modules' arrows get one id.
+- With `expand` answering `TUnit` for a `Shared`, the first three tests of `EntryPrepTest` fail, and `--reference`
+  fails on the base. That bundle lacks the one use of `registerFlagsType` that the prototype's lacked.
+
+**Deviations.**
+- `SharedType.nameOf` is exposed as well: `rewriteCanType` needs it for extension variables and alias
+  parameters, and it is where a misplaced `Shared` crashes.
+- The memo is in a function of its own, `rewriteShared`, called from the new case of `rewriteCanType`.
+- `typedModuleArtifactDecoder` stays beside the new `sharedModuleArtifactDecoder`: `Builder/Build.elm` names it for
+  an MVar.
+- ECOT_001 also lists the source-lambda ids of functions, which the codec does not write either.
+- The census and the solver-root flag are both on in one half of the equality test, so the census counts are
+  compared too.
+- `--reference` also compares the first build, made with the caches empty, before any edit.
+
+**Checks at the plan's end (2026-12-26).**
+- `elm-tests`: 23,741 passed, 0 failed.
+- The frozen source of the compiler, clean and after each of the 27 edits, with a native compiler of this
+  tree: all 28 bundles equal those of clean builds by the compiler of before the series
+  (`local-dev/incremental-dev/logs/tier2-p03.txt`).
+- Measured once on an idle machine (Intel Xeon 6521P, 24 CPUs, 15 GB RAM, container), against a compiler
+  of the same kind from before the series; the table is in `benchmarks/incremental-build-baseline.md`.
+  Id assignment after `nl-e1`: 3.7 s to 0.39 s. Wall: nothing changed 23.1 s to 19.3 s, `nl-e1` 27.7 s to
+  22.2 s (1.8 s of that is part 02's), clean 99.4 s to 92.4 s. Peak memory: nothing changed 6.8 GB to
+  2.3 GB, `nl-e1` 8.3 GB to 3.8 GB, clean 10.5 GB to 6.1 GB.
+
+**The corpus gate (2026-12-27, the coordinator).** With a native compiler of the tree as it was after parts 01,
+02, 03, 08, 09 (FP1 to FP4) and 04: `check-incremental-build.py --edits all --state-file` passes for all 27
+edits (bundle and state file equal those of a clean build), and `--replay 20` passes all 20 steps
+(`local-dev/incremental-dev/logs/gate-incr-edits-p04.txt`, `gate-incr-replay-p04.txt`).
 
 ## Gates
 

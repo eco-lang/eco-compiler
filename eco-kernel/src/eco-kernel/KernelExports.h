@@ -153,8 +153,8 @@ int64_t Eco_Kernel_Hash_string64(int64_t seed, HPtr str);
 /// `Eco::Kernel::Hash::bytes128Hex` defines the hash.
 HPtr Eco_Kernel_Hash_bytes128(HPtr bytes);
 
-/// Returns the same hash of the running executable's file, or the empty String if the file cannot be found or read.
-/// `Eco::Kernel::Hash::executableHashHex` says when the file is read.
+/// Returns a String that identifies the build of the running executable: its build ID, or the same hash of its file if
+/// it has none. It is empty if neither can be had. `Eco::Kernel::Hash::executableHashHex` says more.
 HPtr Eco_Kernel_Hash_executableHash();
 
 //===----------------------------------------------------------------------===//

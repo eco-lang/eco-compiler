@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-26
+status: partial
+updated: 2026-12-27
+remaining: "Built, and PN7 passes in full (incremental-build --edits all and --replay 20, elm-tests, run-compiler-io-tests); the timings are recorded. Owed, on the user's go: full, the bootstrap, heap-validate."
 ---
 
 # Part 06: recompile an importer only when a name it uses changed
@@ -9,6 +10,91 @@ Part of `incremental-build-costs-00-master.md`.
 
 Requires part 01 (interface hashes in each module's entry in `d.dat`) and part 02 (no solver indices in
 interfaces). Lands after part 07.
+
+## As built (2026-12-26)
+
+PN1 to PN6 and PN8 are in the tree. PN7 is the coordinator's, and was run here for two edits alone and a short
+replay. Machine of every number: Intel Xeon 6521P, 24 CPUs, 15 GB RAM, container. Single runs with other builds
+on the machine, so the times are indicative.
+
+**An entry's `imports`** is `Dict ModuleName.Raw Imported`, and `Imported` is
+`{ interface : String, part : Maybe AskedPart }` with `AskedPart = { asked : I.Asked, hash : String }`.
+`detailsFormatVersion` is 4. `RCached` carries a `Maybe Details.Local`, the refreshed entry. In `Build.elm`,
+`compileAgainstAsked` makes the two attempts and `compareImports` compares.
+
+**What was run.**
+- PN1 on Stage 1 before the change: the seven cases marked "reused" and the turned case of part 02 fail,
+  because `User.ecot` (or `Mid.ecot`) was written; the others pass. After PN6 all 48 cases of the file pass, on
+  Stage 1 and, through a copy that starts a native `eco`, natively. No `todo` is left. Every build of the file
+  that succeeds is asked for `ASKED fallback=0`.
+- PN2 and PN3: 81 unit tests, run alone, pass.
+- PN4 alone (a compiler without PN5 and PN6): bundles of the references with 325, 1 (`nl-e1`) and 152
+  (`x13-e3`) modules compiled, as the compiler of before, and `fallback=0` in each. All 325 `.ecot` and 325
+  `.eci` files of its clean build are byte for byte those of the compiler of before. The same holds for the
+  final compiler.
+- "Parse / check / build" of the clean self-build: 26.1 s before, 26.0 s with PN4, 27.3 s with PN5 and PN6.
+  Differences of that size are within what single runs vary by.
+- The final compiler on the compiler's source; every bundle is that of the reference, `fallback=0` in all six:
+
+| Build | Modules before | Modules now | Parse / check / build now |
+|---|---|---|---|
+| clean | 325 | 325 | 27.3 s |
+| nl-e1 | 1 | 1 | 0.15 s |
+| nl-e5 | 31 | 2 | 0.31 s |
+| x12-e4 | 24 | 21 | 10.4 s |
+| x13-e3 | 152 | 2 | 0.15 s (17.0 s before) |
+| x13-e7 | 152 | 3 | 0.25 s |
+
+- `check-incremental-build.py`: `--edits nl-e1,x13-e3` is as expected, with 1 and 2 `.ecot` files written. So is
+  `--edits x13-e3,x13-e7,nl-e5,x12-e4 --replay 6 --seed 1`, six steps of the edits that really change an
+  interface, two of them taken back: 3, 2, 21, 2, 21 and 2 files written. All 13 of its builds have
+  `fallback=0`. Three steps of a replay over all edits (`--seed 6`) were as expected too. It was stopped for the
+  one above, since none of its edits so far had changed an interface.
+- `cli-errors.test.js` on Stage 1: 25 of 25 pass.
+- A small project built by the compiler of part 07 and then by this one: both modules compiled once, the right
+  output, nothing compiled after that.
+- `d.dat` of the self-build grew from 0.83 to 1.18 MB.
+
+**The check that the count can fail does not work as the plan has it.** With `PCtor` left out of the walk the
+gate script passes with `fallback=0`. The compiler imports no project module with `exposing (..)`, so each bare
+constructor comes from a `T(..)` in an import line, which already asks for the whole type. With `PCtorQual` left
+out the script fails as it should: `fallback=198` in the base build and 1 after `nl-e1`. The missing `PCtor` is
+found by the check test (`fallback=1` in the case with a clash of constructors in a pattern). So the gate script
+says nothing about names written without a prefix. The check test and `ImportUseTest` are what cover those.
+
+**Deviations.**
+- `checkDeps` does not mark foreign interfaces. The hashes it returns are those of the project's imports only,
+  so an interface with no hash is a package's.
+- A type whose constructors are not exposed is left out of the part when only the name of one of its
+  constructors is asked for. The text of "Functions" would keep its name.
+- A module with no import from the project is compiled in one attempt.
+- The cases are named (n) in the test file, 24 of them. "Change a value's type" is two cases, compiled again and
+  a type error, and PN5's corrupt interface and PN6's refreshed entry are three cases together.
+- `check-incremental-build.py` also asks for the count in the build of `--state-file`, not of `--reference`.
+- `design_docs/theory/compiler/build-driver.md` describes the asked parts.
+
+**Owed.** `check-incremental-build.py --edits all` and `--replay 20`; `elm-tests` and `run-compiler-io-tests`
+as whole targets; the recorded timing; and on the user's go `full`, `bootstrap` and the heap-validate run.
+
+**Checks at the plan's end (2026-12-27, the coordinator).**
+- `elm-tests`: 23,835 passed, 0 failed.
+- `run-compiler-io-tests`: 63 passed, 0 failed, 5 skipped (the JVM cases), with all 48 cases of
+  `incremental-check.test.js` among those that pass and no `todo`.
+
+**The corpus gate with the series as built (2026-12-27, the coordinator).** With the compiler of the
+finished tree (all nine parts): `check-incremental-build.py --edits all --state-file` passes for all
+27 edits (wall 5,151 s), `--replay 20` passes all 20 steps (wall 2,054 s), and `--edits all
+--unit-cache verify` passes for all 27 edits (wall 2,969 s). Every build printed `ASKED fallback=0`.
+The targets `unit-cache` and `state-file` pass in all their parts with the same compiler, and
+`elm-tests` on the finished tree is 23,881 passed, 0 failed. The timings are in
+`benchmarks/incremental-build-baseline.md`, "2026-12-27: parts 07, 06 and 05".
+
+**Measured for the record (2026-12-27).** One run on an idle machine, against the compiler of part
+07 or part 04. After `x13-e3` (an interface change seen by 151 importers) 2 modules are compiled
+where 152 were, and the build takes 19.7 s where it took 38.5 s. After `x13-e7`, 3 modules where
+152, and 19.0 s where 37.3 s. After `nl-e5`, 2 modules where 31, and 21.5 s where 30.9 s. After
+`x12-e4`, 21 modules where 24, and 43.8 s where 44.8 s. Over the 27 edits the sum of modules
+compiled is 51 where it was 382. These are the plan's gate counts.
 
 ## Aim
 

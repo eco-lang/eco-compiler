@@ -14,9 +14,14 @@ the mode under test, every build below must succeed and write the reference's by
 
 With --edits, in `on` mode, each edit of test/read-set/edits.json is made to test/read-set/program with a warm cache
 and the output compared with a build of the edited program with the cache off (gate G1), and the edit is then built once more in `verify` mode
-(gate G2), which fails if a unit has another fragment than the cache has under its key.
+(gate G2), which fails if a unit has another fragment than the cache has under its key. The same is done with the edits of
+test/layout-set, each of which changes the layout of a type and must change the output
+(plans/incremental-build-costs-05-layout-in-slices.md, LS3). An edit can name modules under `cached`, whose units must all be
+found in the cache, and settings under `config`, with which the program is then compiled before the edit and after it.
 
-usage: check-unit-cache.py --eco ECO --out DIR [--mode verify|on] [--build optimized|dev] [--edits] [--seed N] [SUITE/PROGRAM ...]
+With --edit-set NAME only the edits of test/NAME are made. PROGRAM `none` leaves the programs out.
+
+usage: check-unit-cache.py --eco ECO --out DIR [--mode verify|on] [--build optimized|dev] [--edits [--edit-set NAME]] [--seed N] [SUITE/PROGRAM ...]
 
 Exit 0 iff every build was as described. Local only (CMake target `unit-cache`).
 """
@@ -41,6 +46,13 @@ PROGRAMS = [
 ]
 
 
+# The edited programs: the folder below test, and the options that the program needs.
+EDIT_SETS = {
+    "read-set": ("--kernel-package", "eco/readset"),
+    "layout-set": (),
+}
+
+
 class Gate:
     def __init__(self, args):
         self.args = args
@@ -52,11 +64,11 @@ class Gate:
         self.failures += 1
         print("FAIL " + what, flush=True)
 
-    def build(self, cwd, main, tag, cache, workdir, extra=()):
-        """Compiles `main` in `cwd`; returns (bundle bytes or None, CACHE counts, log)."""
+    def build(self, cwd, main, tag, cache, workdir, extra=(), slices=None, config=None):
+        """Compiles `main` in `cwd`, writing the slice dump to the file `slices` if one is given, with the settings `config` too; returns (bundle bytes or None, CACHE counts, log)."""
         cfg = os.path.join(workdir, f"{cache}.json")
         with open(cfg, "w", encoding="utf-8") as f:
-            json.dump({"names": {"unitCache": cache, "specState": "off"}}, f)
+            json.dump({"names": {"unitCache": cache, "specState": "off", **({"slicesDump": slices} if slices else {})}, **(config or {})}, f)
         out = os.path.join(workdir, "out.mlir")
         if os.path.exists(out):
             os.remove(out)
@@ -195,23 +207,42 @@ class Gate:
             if os.path.isdir(d):
                 shutil.move(d, os.path.join(workdir, f"builddir-{time.time_ns()}"))
 
-    def edits(self):
-        with open(os.path.join(ROOT, "test", "read-set", "edits.json"), encoding="utf-8") as f:
+    def not_found(self, slices, modules):
+        """Which units of `modules` the build that wrote the slice dump `slices` did not find in the cache; a module without units counts."""
+        found = {}
+        with open(slices, encoding="utf-8") as f:
+            for row in (line.rstrip("\n").split("\t") for line in f):
+                if row[0] == "cache":
+                    found.setdefault(row[1].split(":")[-1].split("#")[0], []).append((row[1], row[2]))
+        return [m for m in modules if m not in found] + [f"{unit} ({state})" for m in modules for unit, state in found.get(m, []) if state != "hit"]
+
+    def edits(self, folder, extra):
+        with open(os.path.join(ROOT, "test", folder, "edits.json"), encoding="utf-8") as f:
             spec = json.load(f)
-        source = os.path.join(ROOT, "test", "read-set", "program")
-        work = os.path.join(self.args.out, "edits")
+        source = os.path.join(ROOT, "test", folder, "program")
+        work = os.path.join(self.args.out, f"edits-{folder}")
         os.makedirs(work)
         shutil.copytree(source, os.path.join(work, "program"), ignore=shutil.ignore_patterns("eco-stuff"))
         cwd = os.path.join(work, "program")
         main = "src/Main.elm"
-        extra = ("--kernel-package", "eco/readset")
         base = self.build(cwd, main, "base", "on", work, extra)
         if base[0] is None:
-            self.fail("edits: the program does not compile")
+            self.fail(f"edits of {folder}: the program does not compile")
             return
+        # Each edit starts from the cache of the unedited program, so that a wrong unit that one edit leaves behind does not fail the next.
+        kept = os.path.join(work, "cache-of-base")
+        shutil.copytree(self.cache_dir(cwd), kept)
         for name, edit in spec.items():
             if any(":" in file and not file.startswith("new:") for file, _, _ in edit["edit"]):
                 print(f"  edit {name}: of a package, left out")
+                continue
+            cache = self.cache_dir(cwd)
+            shutil.rmtree(cache)
+            shutil.copytree(kept, cache)
+            config = edit.get("config")
+            unedited = self.build(cwd, main, f"{name}-base", "on", work, extra, config=config) if config else base
+            if unedited[0] is None:
+                self.fail(f"edit {name}: the program does not compile with its settings")
                 continue
             old = {}
             for file, a, b in edit["edit"]:
@@ -229,23 +260,29 @@ class Gate:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(text.replace(a, b, 1))
             entry = f"src/{edit.get('main', 'Main.elm')}"
-            warm = self.build(cwd, entry, f"{name}-on", "on", work, extra)
-            verify = self.build(cwd, entry, f"{name}-verify", "verify", work, extra)
-            clean = self.build(cwd, entry, f"{name}-off", "off", work, extra)
+            slices = os.path.join(work, f"{name}.slices") if edit.get("cached") else None
+            warm = self.build(cwd, entry, f"{name}-on", "on", work, extra, slices, config)
+            verify = self.build(cwd, entry, f"{name}-verify", "verify", work, extra, config=config)
+            clean = self.build(cwd, entry, f"{name}-off", "off", work, extra, config=config)
             if clean[0] is None:
                 self.fail(f"edit {name}: does not compile")
             else:
-                c = self.expect(f"edit {name}", clean[0], warm, [("some unit found", lambda c: c["hits"] > 0)])
+                c = self.expect(f"edit {name}", clean[0], warm, [("some unit of specs found", lambda c: c["hits"] - c["pool"] > 0)])
                 self.expect(f"edit {name} verify", clean[0], verify, [("every unit found", lambda c: c["misses"] == 0)])
+                if folder == "layout-set" and clean[0] == unedited[0]:
+                    self.fail(f"edit {name}: does not change the output, so it shows nothing")
+                missed = self.not_found(slices, edit["cached"]) if slices and warm[0] is not None else []
+                if missed:
+                    self.fail(f"edit {name}: not found in the cache, although nothing they depend on has changed: {', '.join(missed)}")
                 if c:
-                    print(f"  edit {name}: {c['hits']} found, {c['misses']} generated", flush=True)
+                    print(f"  edit {name}: {c['hits']} found ({c['pool']} of the descriptor pool), {c['misses']} generated", flush=True)
             for path, text in old.items():
                 if text is None:
                     os.remove(path)
                     continue
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(text)
-            self.expect(f"edit {name} undone", base[0], self.build(cwd, main, f"{name}-undone", "on", work, extra), [("every unit found", lambda c: c["misses"] == 0)])
+            self.expect(f"edit {name} undone", unedited[0], self.build(cwd, main, f"{name}-undone", "on", work, extra, config=config), [("every unit found", lambda c: c["misses"] == 0)])
 
 
 def main():
@@ -255,6 +292,7 @@ def main():
     ap.add_argument("--mode", choices=("verify", "on"), default="verify")
     ap.add_argument("--build", choices=("optimized", "dev"), default="optimized")
     ap.add_argument("--edits", action="store_true")
+    ap.add_argument("--edit-set", choices=sorted(EDIT_SETS), default=None, help="with --edits: only these edits")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("programs", nargs="*")
     args = ap.parse_args()
@@ -265,9 +303,12 @@ def main():
     os.makedirs(args.out)
     gate = Gate(args)
     for name in args.programs or PROGRAMS:
-        gate.program(name)
+        if name != "none":
+            gate.program(name)
     if args.edits:
-        gate.edits()
+        for folder, extra in EDIT_SETS.items():
+            if args.edit_set in (None, folder):
+                gate.edits(folder, extra)
     print(f"unit-cache ({args.mode}, {args.build}): " + ("PASS" if gate.failures == 0 else f"FAIL ({gate.failures})"))
     return 1 if gate.failures else 0
 

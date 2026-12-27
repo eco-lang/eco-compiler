@@ -53,6 +53,7 @@ import Compiler.Core.Name as Name
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.Expr as Expr
 import Compiler.GenerateMlir.Intrinsics as Intrinsics
+import Compiler.GenerateMlir.Layouts as Layouts
 import Compiler.GenerateMlir.Ops as Ops
 import Compiler.GenerateMlir.Patterns as Patterns
 import Compiler.GenerateMlir.Types as Types
@@ -492,7 +493,7 @@ planParamGroups ctx paramPairs paramMonoTypes body =
                             (Mono.tupleToList (Types.tupleSlotTypes layout))
 
                     Mono.MCustom _ _ _ ->
-                        case Mono.layoutMapGet monoTy ctx.typeRegistry.ctorShapes of
+                        case Layouts.ctorShapes "TailRec.planParamGroups" monoTy ctx.layouts of
                             Just [ shape ] ->
                                 if List.length shape.fieldTypes >= 2 && List.length shape.fieldTypes <= 6 then
                                     let
@@ -1291,7 +1292,7 @@ compileCaseFanOutStep ctx loopSpec path ((NE.Nonempty ( firstTest, _ ) _) as non
             List.map Tuple.first edges
 
         tagged =
-            Patterns.caseKindFromTest firstTest == "ctor" && Ctx.isTagged ctx (Mono.dtPathType path)
+            Patterns.caseKindFromTest firstTest == "ctor" && Ctx.isTagged "TailRec.compileCaseFanOutStep" ctx (Mono.dtPathType path)
 
         caseKind =
             if tagged then

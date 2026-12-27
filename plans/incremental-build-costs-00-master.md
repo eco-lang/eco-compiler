@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-26
+status: partial
+updated: 2026-12-27
+remaining: "All nine parts are built (part 09 as FP1 to FP4) and pass their own gates and the corpus gate. Owed: the user's decision on the pack (part 09, FP5 to FP9); on the user's go full, the bootstrap, heap-validate and the eco-run gates; part 08's timing with a compiler that has a build id, and its static musl build."
 ---
 
 # Incremental build costs: master plan
@@ -54,7 +55,7 @@ Findings that shape the series:
 | 05 | `incremental-build-costs-05-layout-in-slices.md` | A guard on the layouts that code generation reads; then a type's digest stops covering the layouts of types it only contains | medium | about 2 s on `nl-e5` only (E) |
 | 06 | `incremental-build-costs-06-per-name-dependencies.md` | An importer is compiled against, and depends on, only the names it asks an import for | large, `d.dat` format | about 17 s when a widely imported module's interface really changes (E) |
 | 07 | `incremental-build-costs-07-content-hashed-sources.md` | Sources, `elm.json` and local packages are checked by content | medium, `d.dat` format | avoids full recompiles of 27 s; fixes missed changes |
-| 08 | `incremental-build-costs-08-build-id-stamp.md` | The stamp uses the linker's build id | small | about 0.8 s on every build with the `eco` that CMake links, 324.9 MB; about 0.25 s with a compiler made by `eco make --output` (E) |
+| 08 | `incremental-build-costs-08-build-id-stamp.md` | The stamp uses the linker's build id | small | about 0.55 s on every build with the `eco` that CMake links, 328.7 MB (M); about 0.25 s with a compiler made by `eco make --output` (E) |
 | 09 | `incremental-build-costs-09-fragment-pack-and-pool-cache.md` | Descriptor pool units are cached (FP1, FP2); no file time is set for units the manifest already names (FP3); then, if the numbers still call for it, an entry point's units go in one pack file | small (FP1 to FP3), medium (the pack) | pool about 0.36 s; FP3 about 0.3 s; the pack about 0.1 s more of lookup and most of the sweep's 0.1 to 0.4 s (E) |
 
 Each part lists its own steps, checks, gates, risks and the decisions that are the user's.
@@ -138,6 +139,22 @@ build. Other builds ran on the machine during some of these, one large build at 
 edits (nl-e1 to nl-e3) show a cache lookup of 1.6 to 1.8 s where later ones show 0.6 s; the cause
 is not known. Wall times of single runs vary by 1 to 2 s.
 
+**Retaken on a clean build, with the back end (2026-12-26).** `benchmarks/incremental-build-baseline.md`
+has the same machine's figures for the tree with part 06 of the front-end series in, the `eco` that
+CMake links (328.7 MB) and `eco-run`, three runs each, the compiler started under the JIT with
+`--version`. Use it as the baseline for no edit, `nl-e1` and the cold build; the table above stays
+the baseline of the other 25 edits until they are retaken.
+
+| | Front end | `eco-run` to `main` | Whole run |
+|---|---|---|---|
+| Cold, no `eco-stuff` | 100.0 to 102.1 s | 7.5 to 8.0 s | 108.3 to 110.2 s |
+| No edit | 23.4 to 23.7 s | 1.31 to 1.36 s | 25.2 to 25.7 s |
+| `nl-e1` | 28.3 to 29.0 s | 3.19 to 3.22 s | 31.7 to 32.4 s |
+
+The front end is about nine tenths of the whole run in each row. In the three `nl-e1` runs the
+cache lookup took 0.53 to 0.58 s, so the 1.6 s above was not repeated, and 30.61 s is about 2 s
+high. The hash of the executable is about 0.55 s of "typed graph load" with this `eco`.
+
 ## Expected result
 
 All estimates (E), from the parts' own numbers. They are sums of savings measured or estimated one
@@ -146,7 +163,7 @@ at a time, and savings do not always add.
 | Build | Today (M) | After the series (E) | Mostly from |
 |---|---|---|---|
 | No edit | 23.9 s | about 19 to 20 s | 03, 08, 09 |
-| A private edit in one module (`nl-e1`) | 28 to 31 s | about 21 to 22 s | 02, 03, 04 |
+| A private edit in one module (`nl-e1`) | 28 to 29 s | about 21 to 22 s | 02, 03, 04 |
 | An unused private function in a module that 151 modules import (`x12-e6`, `x13-e9`) | 43 to 46 s | about 21 to 23 s | 02, 03 |
 | A new exposed function there (`x13-e3`) | 44 s | about 21 to 23 s | 06, 03 |
 | A new constructor of a widely held type (`nl-e5`) | 38 s | about 22 to 24 s | 06, 05, 03 |
@@ -156,6 +173,51 @@ at a time, and savings do not always add.
 
 And the three stale-module cases of part 01 can no longer happen, with a gate that would have
 shown them.
+
+## Outcome (2026-12-27)
+
+All nine parts are built, part 09 as FP1 to FP4 only. Nothing is committed. Each part's file has an
+"As built" section with its deviations and checks.
+
+Measured once on an idle machine (Intel Xeon 6521P, 24 CPUs, 15 GB RAM, container), front end only,
+with compilers made by `eco make --output` from the tree before the series and from the finished
+tree. "Today (M)" above was taken with the `eco` that CMake links, so the row to compare with is
+"before" here. Wall seconds; the tables and phases are in
+`benchmarks/incremental-build-baseline.md`.
+
+| Build | Before | Expected above | As built |
+|---|---|---|---|
+| Clean | 99.4 s, 10.5 GB | not estimated | 94.9 s, 6.2 GB |
+| No edit | 23.1 s | about 19 to 20 s | 18.8 s |
+| `nl-e1` | 27.7 s | about 21 to 22 s | 19.2 s |
+| `x12-e6` | 42.1 s | about 21 to 23 s | 18.7 s |
+| `x13-e3` | 44.2 s | about 21 to 23 s | 19.2 s |
+| `x13-e7` | 44.4 s (indicative) | not estimated | 18.9 s |
+| `nl-e5` | 39.5 s (indicative) | about 22 to 24 s | 19.9 s |
+| `x12-e4` | 54.4 s (indicative) | about 43 to 45 s | 45.1 s |
+| Project folder copied, or `elm.json` or a source touched | every module compiled | + 0 | no module compiled (part 07's own check) |
+| Peak memory of an incremental build | 6.8 to 9.5 GB | about 4.5 to 5.5 GB | 2.3 to 3.4 GB |
+
+Over the 27 corpus edits the modules compiled sum to 51, against 790 before. In the gate's own timing 23 of
+the 27 edits build in 19.1 to 20.4 s; the others are `x13-e5` (21.2 s), `x12-e9` (23.0 s), `x13-e4`
+(23.9 s) and `x12-e4` (43.2 s).
+
+Checked with the compiler of the finished tree: `elm-tests` (23,881 passed, 0 failed);
+`run-compiler-io-tests` (63 pass, 0 fail, 5 skipped for the JVM; run after part 06, before part
+05); the targets `unit-cache`, `state-file` and `loop-check` (optimized, dev and on the compiler
+itself); `check-incremental-build.py` three ways (`--edits all --state-file`, `--replay 20`,
+`--edits all --unit-cache verify`), each "all as expected" with `ASKED fallback=0` in every build.
+
+The output is also the same as before the series: for the clean build and each of the 27 edits, the
+finished compiler's bundle of the frozen source has the bytes of the bundle that a clean build by
+the compiler of before the series made (`local-dev/incremental-dev/self.sh`). Stage 1 builds from
+the finished tree with stock `elm make`.
+
+Not yet run, and owed on the user's go: `full`, the bootstrap, heap-validate, the `eco-run` gates.
+Not verified at all: macOS, Windows, and the static musl release build (part 08).
+
+Open: the pack of part 09. With FP1 to FP4 in, what a pack could still save is about 0.25 s of a
+build of about 19 s, so the recommendation is not to build it.
 
 ## How the plans were checked
 
@@ -185,10 +247,10 @@ The series was read against it:
 - **Smaller output units gain nothing there either.** By that part's own record (its E2 design,
   section 13a) an edit of the corpus lowers mostly 1 to 5 of 587 fragments again, and a fragment
   costs the back end up to three entries.
-- **The front end is now most of the wait from an edit to `main`.** The same record gives the back
-  end's time from the bundle to the program's start after a small edit as 2.9 s, from 10.8 s. Its
-  machine is not named, so those figures are not comparable with the ones here; the direction is
-  what matters. What this series saves, and the 19 s it leaves, are now nearly the whole wait.
+- **The front end is now most of the wait from an edit to `main`.** Measured on this machine
+  (`benchmarks/incremental-build-baseline.md`): after `nl-e1` the front end takes 28.3 to 29.0 s
+  and `eco-run` 3.2 s to `main`. What this series saves, and the 19 s it leaves, are now nine
+  tenths of the wait.
 - **The baseline stands.** It is of builds to the bundle, which run no code that changed. Only the
   size of the CMake-linked `eco` in part 08 is to be read again.
 - **References.** Line numbers into `test/CMakeLists.txt` moved by one and are corrected in parts

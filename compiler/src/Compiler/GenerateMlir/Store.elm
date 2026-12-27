@@ -51,8 +51,9 @@ flushed to the disk, so a power failure can damage one; the check finds that whe
 the file is read.
 
 **What no build needs any more is removed** by `Compiler.GenerateMlir.StoreSweep`,
-which goes by the time a file was last used. So a build that takes a file sets its
-time to now (`touchEntry`, `touchFragment`).
+which goes by the manifests and by the time a file was last used. So a build that takes a
+file which its manifest does not name sets the file's time to now (`touchEntry`,
+`touchFragment`).
 
 @docs Store, open, pathOf
 @docs Found, Kind

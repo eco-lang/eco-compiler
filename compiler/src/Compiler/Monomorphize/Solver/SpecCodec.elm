@@ -18,7 +18,8 @@ in that run: `SpecId`s, member ids, type variables, closure numbers and
 source-lambda ids. The stored form replaces them.
 
 The types of an item and the members of its lambda sets are _rows_ (`Row`) of
-one table for the whole file. A row names the rows it is made of by their index:
+one table for each section of the file (`SpecState.Section`), which has the
+specs of one module. A row names the rows it is made of by their index:
 
   - a type names its parts, and its lambda sets name their members;
   - a member is written by its key (`Engine.MemberKey`), and a source lambda by
@@ -28,7 +29,8 @@ one table for the whole file. A row names the rows it is made of by their index:
 
 The node itself is a _blob_ of bytes. It names rows, strings and specs by
 numbers of the item's own, given in the order the encoder meets them, and the
-item keeps the lists that lead from those numbers to the file's tables (`Item`).
+item keeps the lists that lead from those numbers to the section's tables
+(`Item`), and for a spec to its place in the section.
 So a blob does not depend on where its rows are in the tables, and can be copied
 from one file to the next without being decoded.
 

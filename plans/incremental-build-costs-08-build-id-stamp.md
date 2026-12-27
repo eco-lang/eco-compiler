@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-26
+status: partial
+updated: 2026-12-27
+remaining: "BI1 to BI3 are built; the corpus gate passes for all 27 edits through the fallback path. Owed: the recorded timing with a compiler that has a build id (needs the bootstrap), the static musl release build (host Docker), and on the user's go full, the bootstrap, heap-validate. Not verified on macOS or Windows."
 ---
 
 # Part 08: the build id as the cache stamp
@@ -46,7 +47,10 @@ The builds below were made with the 138.6 MB compiler:
   bootstrap's final `eco` is of the first kind; its stage compilers (`eco-2`, `eco-compiler`) are
   of the second.
 - So the compiler that users and developers run already carries the id, and still reads and hashes
-  its whole file: about 0.8 s at 324.9 MB, more than the builds above show.
+  its whole file. Measured with the `eco` of a clean build, 328.7 MB
+  (`benchmarks/incremental-build-baseline.md`): a 3-module project built again with nothing
+  changed takes 0.87 s, and 0.57 s of it is the phase that holds the hash (M). The C++ copy in the
+  table above gave 0.8 s for that size, which was too high.
 
 ## Design
 
@@ -129,12 +133,12 @@ or the hash of its executable when it has none".
 
 ## Gates
 
-- Baseline: before BI2, time the 3-module build once with the CMake-linked `eco` or `eco-quick`,
-  and read its size again: 324.9 MB is of the tree before part 06 of the front-end series landed,
-  which changed the back end that `eco` links.
+- Baseline, taken 2026-12-26 with the CMake-linked `eco` of the tree with part 06 of the front-end
+  series in: the 3-module build with nothing changed takes 0.87 s, of which "typed graph load",
+  the phase that holds the hash, is 0.57 s.
   The numbers under "What we know" are of a compiler of the other kind and are not that baseline.
-- After BI3 the phase that computes the hash is shorter by the hash's time: about 0.8 s for the
-  324.9 MB `eco` (E, from the C++ copy), on every build of every project. A compiler made by
+- After BI3 the phase that computes the hash is shorter by the hash's time: about 0.55 s for the
+  328.7 MB `eco` (M, the 3-module build above), on every build of every project. A compiler made by
   `eco make --output=<exe>` takes the `mmap` fallback and saves about 0.25 s (E): the 3-module
   build then takes about 0.3 s in place of 0.53 s, and `nl-e1` about 0.25 s less of 28 s, which a
   single run may not show.
@@ -153,6 +157,51 @@ or the hash of its executable when it has none".
 
 No decision is needed. If the build id were not wanted, the `mmap` fallback alone would save about
 0.25 s per build.
+
+## As built
+
+Built 2026-12-26, all three steps. Machine as above.
+
+- **BI1.** `BuildIdNote.hpp` has one function more than the plan names: `mainProgramBuildId`, which holds the
+  walk to the main program for each platform. `EcoRunBuildId.cpp` and `Hash.cpp` both call it. The second run
+  of a small program under `eco-run` printed `lowered in parts: 4, 4 of them from the cache`, and 3 unit
+  hits and a program hit.
+- **BI2.** `fileHashHex` returns `""` for anything but a regular file on Linux and macOS. The file must not be
+  made shorter while it is mapped. The tests are EH1 to EH3 in the suite `ExecutableHash`. EH3 was seen to
+  fail while `executableHashHex` still hashed the file. The branch that reads the file (Windows) was compiled
+  and run on Linux only, where it gave the same digits as the mapped one.
+- **BI3.** `eco-quick` was used, which is built from the bundle of the last bootstrap, so its Elm code is older
+  than parts 01 to 03. It has a 20-byte id, and a build no longer opens it by its path. `strace` still shows
+  one open of `/proc/self/exe`, as before this part: `StackMapSection.hpp` reads the section headers there. A second link gave the same id
+  and the same bytes, a change to a runtime C++ file gave another id and another folder under `mlir-cache/`,
+  and taking the change back gave the first id again.
+  `check-incremental-build.py --require-build-id` accepts `eco-quick` (`nl-e1` passed) and refuses a compiler
+  made by `eco make --output=<exe>`.
+- **The fallback.** A compiler made by `eco make --output=<exe>` with the new kernel gives the reference
+  bundles for the clean build and `nl-e1`.
+- **Indicative times, not the record:** the 3-module build with nothing changed took 0.82 to 0.91 s with the
+  old `eco` and 0.40 to 0.44 s with `eco-quick`, and "typed graph load" 597 to 640 ms and 147 to 154 ms.
+- **CGEN_118** is amended as the design says. Its last clause now says "no executable to identify".
+
+Owed: the gates above, on the user's go, and the musl release build.
+
+**The corpus gate (2026-12-27, the coordinator).** With a native compiler of the tree as it was after parts 01,
+02, 03, 08, 09 (FP1 to FP4) and 04: `check-incremental-build.py --edits all --state-file` passes for all 27
+edits (bundle and state file equal those of a clean build), and `--replay 20` passes all 20 steps
+(`local-dev/incremental-dev/logs/gate-incr-edits-p04.txt`, `gate-incr-replay-p04.txt`).
+
+**The corpus gate with the series as built (2026-12-27, the coordinator).** With the compiler of the
+finished tree (all nine parts): `check-incremental-build.py --edits all --state-file` passes for all
+27 edits (wall 5,151 s), `--replay 20` passes all 20 steps (wall 2,054 s), and `--edits all
+--unit-cache verify` passes for all 27 edits (wall 2,969 s). Every build printed `ASKED fallback=0`.
+The targets `unit-cache` and `state-file` pass in all their parts with the same compiler, and
+`elm-tests` on the finished tree is 23,881 passed, 0 failed. The timings are in
+`benchmarks/incremental-build-baseline.md`, "2026-12-27: parts 07, 06 and 05".
+
+The compilers of the corpus gate are made by `eco make --output=<exe>` and have no build id, so the
+gate covers this part's fallback (the executable is mapped and hashed). The path with a build id is
+covered by the tests EH1 to EH3 and by the checks above with `eco-quick`. The recorded timing with
+a compiler that has a build id waits for the next bootstrap, which makes `eco` again.
 
 ## Not in this plan
 

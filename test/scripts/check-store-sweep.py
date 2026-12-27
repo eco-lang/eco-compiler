@@ -9,12 +9,14 @@ of a build without any cache. What a build of each program needs is known from a
   history    going back and forth between the last three programs, with every file older than the grace period: the swept
              store finds exactly what the unswept one does
   dead       after four edits, the swept store holds what its last three builds need and nothing else
-  grace      files younger than the grace period stay, whoever needs them
-  refresh    a build that takes a file sets its time, so files that looked old no longer do
+  grace      files written or touched within the grace period stay, whoever needs them
+  refresh    a build that takes a file sets its time if the entry point's manifest does not name it, so a file that
+             looked old no longer does, and leaves the time of a file that it names
   entries    a build of another entry point removes nothing that the first one needs, its state file included
   stamps     the last three configurations stay however old; a fourth goes, with its directory; one just used stays
   limit      with a size limit the store is not larger, and the next build still finds everything; a limit smaller than
-             one build needs leaves exactly what that build used
+             one build needs leaves exactly what that build used; files that no manifest names, and then those of an older
+             stamp, go before the older files of an entry point whose manifest is new
   strangers  files and directories the store did not make are never touched; an old temporary file goes
   damage     a damaged manifest, a missing one, and a file in place of the manifests' directory: the build goes on
 
@@ -28,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -110,6 +113,14 @@ class Project:
         store = self.store()
         return {os.path.relpath(os.path.join(d, n), store) for d, _, names in os.walk(store) for n in names
                 if n.endswith((".ecuk", ".mlirbc"))}
+
+    def time(self, file):
+        return os.path.getmtime(os.path.join(self.store(), file))
+
+    def is_unit(self, file):
+        """Whether it is the record or the fragment of a unit. The state file and the definitions file are entries of
+        another kind, and every build writes them. The kind is the third field of an entry (Store.elm), 1 for a record."""
+        return file.endswith(".mlirbc") or struct.unpack_from("<I", read(os.path.join(self.store(), file)), 8)[0] == 1
 
     def stamps(self):
         store = self.store()
@@ -202,17 +213,26 @@ class Gate:
         for edit in ("union", "signature", "interface"):
             self.check(f"dead: {edit} still found", self.build("dead", swept, edit)["CACHE"].get("misses") == 0)
 
-        young = swept.files()
-        for edit in ("class", "target", "annotation", "body"):
+        young = {f for f in swept.files() if swept.time(f) > time.time() - HOUR / 2}
+        # In development mode `target` and `annotation` give one program, so there are four different ones in either mode.
+        for edit in ("class", "target", "union", "annotation", "body"):
             self.build("grace", swept, edit)
         self.check("grace: no young file removed", young <= swept.files(), str(len(young - swept.files())))
+        named = self.needed("union") | self.needed("annotation") | self.needed("body")
+        self.check("grace: the test has young files that no manifest names", len(young - named) > 0)
 
-        swept.age(aged)
+        # `class` is out of the last three builds now, and its files are within the grace period, before and after this.
+        swept.age(0.5)
+        times = {f: swept.time(f) for f in self.needed("class") if swept.is_unit(f)}
         before = time.time()
+        self.found_all("refresh", self.build("refresh", swept, "class"), records=False)
+        self.check("refresh: the test has files of both kinds", 0 < len(set(times) - named) < len(times), f"{len(set(times) - named)} of {len(times)} not named")
+        old = [f for f in set(times) - named if swept.time(f) <= before - 5]
+        self.check("refresh: a file that the manifest does not name gets a new time", not old, str(len(old)))
+        new = [f for f in set(times) & named if swept.time(f) != times[f]]
+        self.check("refresh: a file that it names keeps its time", not new, str(len(new)))
+        # The state file is that of the last build, and the next part begins with `body`.
         self.build("refresh", swept, "body")
-        times = {f: os.path.getmtime(os.path.join(swept.store(), f)) for f in self.needed("body")}
-        self.check("refresh: time set", all(t > before - 5 for t in times.values()), str(sum(t <= before - 5 for t in times.values())))
-        self.check("refresh: only the files used", any(os.path.getmtime(os.path.join(swept.store(), f)) < before - HOUR for f in swept.files()))
 
         for _ in range(4):
             swept.age(aged)
@@ -262,6 +282,8 @@ class Gate:
         self.check("limit: smaller than one build", have == want, f"{len(have - want)} too many, {len(want - have)} gone")
         self.found_all("limit: the next build again", self.build("limit", swept, "interface"))
 
+        self.limit_order(swept)
+
         store = swept.store()
         stamp = max(swept.stamps(), key=lambda s: sum(f.startswith(s) for f in swept.files()))
         some = next(f for f in sorted(swept.files()) if f.startswith(os.path.join(stamp, "frag")))
@@ -294,6 +316,37 @@ class Gate:
             self.build("damage", swept, "union")
             self.found_all(f"damage {kind}: after another build", self.build("damage", swept, "body"), records=False)
         self.check("damage: the file is still there", os.path.isfile(man))
+
+
+    def limit_order(self, p):
+        """What a limit removes first, in a store that has the files of `interface` in configuration 0 and no others."""
+        lim = {"cacheGraceMinutes": 100 * 60, "cacheMaxKB": 1 << 20}
+        (stamp,) = {f.split(os.sep)[0] for f in p.files()}
+        # The second entry point's files are the oldest. Then a stamp, and builds that push `interface` out of the last three.
+        self.build("limit order", p, "entry", limits=lim)
+        p.age(1)
+        self.build("limit order", p, "body", 1, limits=lim)
+        for edit in ("body", "union", "signature"):
+            self.build("limit order", p, edit, limits=lim)
+        p.age(10)
+        # This one uses what the build before it did, so it writes the time of its manifest and leaves those of its units.
+        self.found_all("limit order: the second entry point", self.build("limit order", p, "entry", limits=lim))
+        here = lambda *edits: {os.path.join(stamp, *f.split(os.sep)[1:]) for e in edits for f in self.needed(e)}
+        other = here("entry")
+        unnamed = here("interface") - here("body", "union", "signature", "entry")
+        older = {f for f in p.files() if not f.startswith(stamp)}
+        size = lambda files: sum(os.path.getsize(os.path.join(p.store(), f)) for f in files)
+        only = {f for f in other - here("body", "union", "signature") if p.is_unit(f)}
+        self.check("limit order: the test has files of each kind", bool(unnamed and older and only), f"{len(unnamed)} {len(older)} {len(only)}")
+        self.check("limit order: the second entry point's files are the oldest", max((p.time(f) for f in only), default=0) < min((p.time(f) for f in older), default=0))
+        max_kb = (p.size() - size(unnamed) - size(older) // 2) // 1024
+        # `union` was used before, but not last, so the manifest changes and the sweep runs.
+        sweep = self.build("limit order", p, "union", limits={**lim, "cacheMaxKB": max_kb})["SWEEP"]
+        have = p.files()
+        self.check("limit order: files that no manifest names go first", not unnamed & have, f"{len(unnamed & have)} stay, {sweep}")
+        self.check("limit order: then those of the older stamp", 0 < len(older - have) < len(older), f"{len(older - have)} of {len(older)} gone, {sweep}")
+        self.check("limit order: those of the second entry point stay", other <= have, f"{len(other - have)} gone, {sweep}")
+        self.found_all("limit order: the second entry point after it", self.build("limit order", p, "entry", limits=lim))
 
 
 def main():

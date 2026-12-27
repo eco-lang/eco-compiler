@@ -919,7 +919,7 @@ generateClosureFunc ctx funcName closureInfo body monoType maybeSret maybePsplit
         funcOpWithLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctx2.ecoConfig.logicalTypes.customMaxFields
-                ctx2.typeRegistry.ctorShapes
+                ctx2.layouts
                 argMonoTypes
                 extractedReturnType
                 funcOp
@@ -1098,7 +1098,7 @@ generateListTemplateBody ctx funcName info params monoType =
             in
             Just
                 ( [ LogicalTypes.addLogicalTypesAttr ctxFunc.ecoConfig.logicalTypes.customMaxFields
-                        ctxFunc.typeRegistry.ctorShapes
+                        ctxFunc.layouts
                         (List.map Tuple.second params)
                         resultMonoType
                         funcOp
@@ -1224,7 +1224,7 @@ filterMapRegions ctx params payloadKind =
                         Nothing
 
                     else
-                        case Ctx.nullableInfo ctxR maybeTy of
+                        case Ctx.nullableInfo "Functions.filterMapRegions" ctxR maybeTy of
                             Just nullInfo ->
                                 let
                                     ( isWordVar, c1 ) =
@@ -1424,7 +1424,7 @@ generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sret
         shimWithLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctxS5.ecoConfig.logicalTypes.customMaxFields
-                ctxS5.typeRegistry.ctorShapes
+                ctxS5.layouts
                 argMonoTypes2
                 extractedReturnType
                 shimOp
@@ -1611,7 +1611,7 @@ generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType ps
         shimWithLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctxS4.ecoConfig.logicalTypes.customMaxFields
-                ctxS4.typeRegistry.ctorShapes
+                ctxS4.layouts
                 (List.map Tuple.second closureInfo.params)
                 extractedReturnType
                 shimOp
@@ -1685,7 +1685,7 @@ generateTailFunc ctx funcName params expr monoType maybeSret =
         funcOpWithLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctx2.ecoConfig.logicalTypes.customMaxFields
-                ctx2.typeRegistry.ctorShapes
+                ctx2.layouts
                 argMonoTypes
                 actualReturnType
                 funcOp
@@ -1726,7 +1726,7 @@ generateTailFunc ctx funcName params expr monoType maybeSret =
                 shimWithLogical =
                     LogicalTypes.addLogicalTypesAttr
                         ctxS5.ecoConfig.logicalTypes.customMaxFields
-                        ctxS5.typeRegistry.ctorShapes
+                        ctxS5.layouts
                         argMonoTypes
                         actualReturnType
                         shimOp
@@ -1772,7 +1772,7 @@ generateCtor ctx funcName home ctorLayout monoType =
         attachLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctxWithType.ecoConfig.logicalTypes.customMaxFields
-                ctxWithType.typeRegistry.ctorShapes
+                ctxWithType.layouts
                 ctorArgMonoTypes
                 ctorResultMonoType
 
@@ -1798,7 +1798,7 @@ generateCtor ctx funcName home ctorLayout monoType =
                 Ctx.freshVar ctxWithType
 
             ( ctx2, valueOp ) =
-                case Ctx.nullableInfo ctx1 ctorResultMonoType of
+                case Ctx.nullableInfo "Functions.generateCtor" ctx1 ctorResultMonoType of
                     Just info ->
                         Ops.ecoNullWord ctx1 resultVar info.nullWord
 
@@ -1878,7 +1878,7 @@ generateCtor ctx funcName home ctorLayout monoType =
 
             -- The field constructor of a nullable type returns its (boxed) argument itself.
             nullableField =
-                case ( Ctx.nullableInfo ctxBoxed ctorResultMonoType, slotPairsRev ) of
+                case ( Ctx.nullableInfo "Functions.generateCtor" ctxBoxed ctorResultMonoType, slotPairsRev ) of
                     ( Just info, [ ( slotVar, _ ) ] ) ->
                         if info.valueCtor == ctorLayout.name then
                             Just slotVar
@@ -1891,7 +1891,7 @@ generateCtor ctx funcName home ctorLayout monoType =
 
             -- Index 0 needs no op, since it leaves the word as it is.
             tagForm =
-                Ctx.tagFormOf ctxBoxed ctorResultMonoType ctorLayout.name
+                Ctx.tagFormOf "Functions.generateCtor" ctxBoxed ctorResultMonoType ctorLayout.name
 
             tagged ctxT var =
                 case tagForm of
@@ -1988,7 +1988,7 @@ generateEnum ctx funcName tag monoType ctorName =
         funcOpWithLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctxOut.ecoConfig.logicalTypes.customMaxFields
-                ctxOut.typeRegistry.ctorShapes
+                ctxOut.layouts
                 []
                 enumResultMonoType
                 funcOp
@@ -2062,7 +2062,7 @@ generateExtern ctx funcName monoType =
         funcOpWithLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctxOut.ecoConfig.logicalTypes.customMaxFields
-                ctxOut.typeRegistry.ctorShapes
+                ctxOut.layouts
                 argMonoTypes
                 resultMonoType
                 funcOp
@@ -2157,7 +2157,7 @@ generateManagerLeaf ctx funcName homeModuleName monoType =
         funcOpWithLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctxOut.ecoConfig.logicalTypes.customMaxFields
-                ctxOut.typeRegistry.ctorShapes
+                ctxOut.layouts
                 argMonoTypes
                 resultMonoType
                 funcOp

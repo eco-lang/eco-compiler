@@ -65,13 +65,14 @@ bytes128 b =
     Eco.Kernel.Hash.bytes128 b
 
 
-{-| The `bytes128` hash of the file of the running executable. For a program
-compiled to an executable of its own, it identifies the build. Under `eco run`
-the executable is the one that runs programs, whichever program that is.
+{-| Identifies the build of the running executable, in hexadecimal digits: the
+build id that the linker stored in it, or the `bytes128` hash of its file if it
+has none. The two differ in length. Under `eco run` the executable is the one
+that runs programs, whichever program that is.
 
-It is the empty string when there is no such hash: always under JavaScript and
-on the JVM, and natively when the file cannot be found or read. Two empty
-strings therefore do not mean the same build.
+It is the empty string when there is neither: always under JavaScript and on the
+JVM, and natively when the file cannot be found or read. Two empty strings
+therefore do not mean the same build.
 
 -}
 executableHash : String

@@ -92,11 +92,11 @@ import Compiler.Core.Name as Name
 import Compiler.Core.StableHash as StableHash
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.GenerateMlir.Context as Ctx
+import Compiler.GenerateMlir.Layouts as Layouts
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Kernel.Visibility as Visibility
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.StableNames as StableNames
-import Compiler.MonoOpt.EraseWrappers as EraseWrappers
 import Dict
 import Hash
 import Set
@@ -518,7 +518,7 @@ heapRecordLayout registry fields =
     let
         erasedLayout =
             Types.computeRecordLayout
-                (Dict.map (\_ t -> Hash.hashed (EraseWrappers.eraseType registry.erasable (Hash.value t))) fields)
+                (Dict.map (\_ t -> Hash.hashed (Layouts.eraseType (Hash.value t) registry.layouts)) fields)
     in
     { erasedLayout
         | fields =
@@ -763,7 +763,7 @@ addCustomType typeIds typeId monoType accum =
                 |> List.sortBy .tag
 
         kind =
-            if Mono.layoutMapMember monoType accum.registry.erasedKeys then
+            if Layouts.isErasedWrapper monoType accum.registry.layouts then
                 TKWrapper
 
             else
@@ -1222,7 +1222,7 @@ typeDescContent registry ref monoType =
                             ( TKTagged, [ ( "ctors", ctorsAttr (\shape -> List.member ( shape.name, Mono.TagBare ) forms) ) ] )
 
                         Nothing ->
-                            ( if Mono.layoutMapMember monoType registry.erasedKeys then
+                            ( if Layouts.isErasedWrapper monoType registry.layouts then
                                 TKWrapper
 
                               else

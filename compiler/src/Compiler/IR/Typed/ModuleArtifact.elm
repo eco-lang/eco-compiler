@@ -1,6 +1,6 @@
 module Compiler.IR.Typed.ModuleArtifact exposing
-    ( TypedModuleArtifact
-    , typedModuleArtifactEncoder, typedModuleArtifactDecoder
+    ( TypedModuleArtifact, SharedModuleArtifact
+    , typedModuleArtifactEncoder, typedModuleArtifactDecoder, sharedModuleArtifactDecoder
     )
 
 {-| Monomorphization needs, for each module, both its typed optimized code and
@@ -19,15 +19,20 @@ are not written and come back as empty or placeholder values; the docstrings of
 `Compiler.IR.Typed.Optimized` and `Compiler.IR.Typed.TypeEnv` list them. Code that
 reads one of those parts from a decoded artifact needs it to be written first.
 
+For id assignment an artifact is read with `sharedModuleArtifactDecoder`, which
+marks its types as shared where they may be (`Compiler.IR.Typed.SharedType`). An
+artifact of a module compiled in the same build is written and read back in memory,
+so that every typed graph that reaches id assignment has been decoded.
+
 
 # Types
 
-@docs TypedModuleArtifact
+@docs TypedModuleArtifact, SharedModuleArtifact
 
 
 # Serialization
 
-@docs typedModuleArtifactEncoder, typedModuleArtifactDecoder
+@docs typedModuleArtifactEncoder, typedModuleArtifactDecoder, sharedModuleArtifactDecoder
 
 -}
 
@@ -35,7 +40,9 @@ import Bytes.Decode
 import Bytes.Encode
 import Compiler.Core.Name exposing (Name)
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.SharedType as SharedType
 import Compiler.IR.Typed.TypeEnv as TypeEnv
+import Compiler.IR.Typed.TypeTable as TypeTable
 
 
 
@@ -46,6 +53,15 @@ import Compiler.IR.Typed.TypeEnv as TypeEnv
 -}
 type alias TypedModuleArtifact =
     { typedGraph : TOpt.LocalGraph Name
+    , typeEnv : TypeEnv.ModuleTypeEnv
+    }
+
+
+{-| One module's typed artifact as it is read back: the graph has its repeated types
+marked as shared.
+-}
+type alias SharedModuleArtifact =
+    { typedGraph : TOpt.LocalGraph SharedType.Var
     , typeEnv : TypeEnv.ModuleTypeEnv
     }
 
@@ -72,4 +88,13 @@ typedModuleArtifactDecoder : Bytes.Decode.Decoder TypedModuleArtifact
 typedModuleArtifactDecoder =
     Bytes.Decode.map2 TypedModuleArtifact
         TOpt.localGraphDecoder
+        TypeEnv.moduleTypeEnvDecoder
+
+
+{-| `typedModuleArtifactDecoder` with the graph's repeated types marked as shared.
+-}
+sharedModuleArtifactDecoder : Bytes.Decode.Decoder SharedModuleArtifact
+sharedModuleArtifactDecoder =
+    Bytes.Decode.map2 SharedModuleArtifact
+        (TOpt.localGraphDecoderWith TypeTable.sharedDecoder)
         TypeEnv.moduleTypeEnvDecoder

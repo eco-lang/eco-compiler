@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-26
+status: partial
+updated: 2026-12-27
+remaining: "FP1 to FP4 are built, measured and pass their gates (elm-tests, unit-cache, state-file, incremental-build --edits all and --replay 20). FP5 to FP9 (the pack) await the user's decision on the measured numbers; the coordinator's recommendation is not to build it. Owed, on the user's go: full, the bootstrap, heap-validate."
 ---
 
 # Part 09: one pack for the fragments, and a cached descriptor pool
@@ -379,6 +380,90 @@ descriptors, but does not show that the modules they were made from were compile
 
 Owed at the end, on the user's go: `cmake --build build --target full`, `bootstrap`, and the
 `build-validate` run.
+
+## As built: FP1 to FP4 (2026-12-26)
+
+Times below are indicative: single runs on the machine named above, with other small builds running
+during some of them. The timings for the record are still to be taken.
+
+**FP1.** `Slices.descPoolKey` as designed. The tests are in `DescPoolKeyTest.elm`, 6 of 6 pass. The
+fixture is one program with all ten kinds of descriptor. It is parsed as a module of elm/core,
+because an erased wrapper has a descriptor only where something prints it, and the test interfaces
+have no `Debug`.
+
+**FP2.** `finishUnits` takes the whole `Writer` and hands the pool to a new function,
+`Backend.emitPoolUnits`. The time of making the keys counts as "slices".
+- *Check 1.* With a key of symbols only, `check-incremental-build.py --edits nl-e5` **failed** as it
+  must: "units taken 469 and made 118; the output is not that of a clean build". That key is gone.
+- With the real key the self-build is byte-identical to the reference for the base, no edit, nl-e1,
+  nl-e5, x12-e4 and x13-e11. Pool units found: 32, 32, 31, 0 and 31 for the last five.
+- The CACHE line is now `hits= misses= pool= damaged= noFragment= written= unwritten= unread=`.
+  `pool` is a part of `hits`, and is counted under `verify` too. Hits and misses include the 32 pool
+  units, so the compiler has 586 units there and 554 on the UNITS line.
+- "encoding" on nl-e1: 465 ms before, 25 ms after. With no edit: 1 ms.
+
+**FP3.** As designed. `openCache` reads the manifest through a new `StoreSweep.readNamed`, and its
+time counts as "cache lookup". Each of a unit's two files is judged on its own: a fragment that the
+manifest names keeps its time even if the unit's key is new.
+- "cache lookup" on nl-e1: 613 ms for 554 units before, 384 ms for 586 after. With no edit: 345 ms.
+- `check-store-sweep.py` passes, optimized and dev. The changed parts were seen to fail: `refresh` on
+  the compiler of before this part, and `limit` on one built with the manifest's time left out of
+  `StoreSweep`.
+- If a manifest is lost, the files it named have only their own time, and those that are old go with
+  the next sweep. The design did not mention this. It costs a slower build and nothing else.
+
+**FP4. Entry points share little.** The second build of each pair, into the store of the first:
+
+| First, then second | Units of specs found | Pool units found |
+|---|---|---|
+| The compiler: `Terminal/Main`, then `API/Main` (its other program, 23,834 of 45,579 specs) | 65 of 336 (19 %) | 0 of 32 |
+| `test/elm`: eleven programs, one after the other | 0 in each of the ten later builds | 0 to 4 |
+
+A unit holds the specs of one module that the program needs, so two programs share a unit only when
+they need the same ones. For decision 1 this means that a pack for each entry point would lose little.
+
+**Deviations.**
+- `cacheFormatVersion` stays 1. The step that raises it is FP6. What a slice covers did not change,
+  and the stamp tells the new compiler from the old one in any case.
+- In `check-store-sweep.py`, `grace` builds one more edit (`union`), because `target` and
+  `annotation` give the same program in development mode.
+- Of FP9, what belongs to FP1 to FP3 is done: CGEN_114, CGEN_118 (4), `docs/options.md`,
+  `Config.CacheLimits` and the docstrings.
+
+**Measured for the record (2026-12-26).** One run each on an idle machine (Intel Xeon 6521P, 24 CPUs,
+15 GB RAM, container), against a compiler of the tree before this part; the table is in
+`benchmarks/incremental-build-baseline.md`. `elm-tests` passes, 23,747 of 23,747.
+
+| | Before | After FP1 to FP4 | The gate's estimate |
+|---|---|---|---|
+| "encoding", nothing changed | 0.46 s | 0.00 s | under 0.1 s |
+| "cache lookup", nothing changed | 0.59 s | 0.39 s | about 0.3 s |
+| "cache lookup", nl-e1 | 0.53 s | 0.37 s | |
+| Store sweep, nl-e1 | 0.11 s | 0.13 s | |
+| Wall, nothing changed | 19.4 s | 18.4 s | |
+| Wall, nl-e1 | 21.9 s | 21.0 s | |
+
+**What is left for the pack (FP5 to FP9).** By the gates' own estimates the pack would take "cache
+lookup" from 0.39 s to about 0.2 s and the sweep after nl-e1 from 0.13 s to under 0.05 s: about
+0.25 s of a 21 s build. The sweep was already 0.11 s before this part, not the 421 ms the gate table
+has.
+
+**Checks at the plan's end (2026-12-26).**
+- `CACHE_ECO=<compiler of this tree> cmake --build build --target unit-cache`: PASS in all six parts (verify
+  and on, optimized and dev, and the sweep in both).
+- The frozen source of the compiler after each of the 27 edits: all bundles equal those of clean builds by
+  the compiler of before the series (`local-dev/incremental-dev/logs/tier2-p09.txt`).
+- `state-file` was not run for this part: part 04 had already changed `check-state-file.py` to read counts
+  that only its compiler prints. It is run with part 04.
+
+**Owed.** The gates in `remaining` above. Of `unit-cache`, these parts were run by hand and pass:
+`--mode on --edits` optimized (2 programs) and dev (1), `--mode verify` optimized (1), and the sweep in both
+modes.
+
+**The corpus gate (2026-12-27, the coordinator).** With a native compiler of the tree as it was after parts 01,
+02, 03, 08, 09 (FP1 to FP4) and 04: `check-incremental-build.py --edits all --state-file` passes for all 27
+edits (bundle and state file equal those of a clean build), and `--replay 20` passes all 20 steps
+(`local-dev/incremental-dev/logs/gate-incr-edits-p04.txt`, `gate-incr-replay-p04.txt`).
 
 ## Risks and open decisions
 

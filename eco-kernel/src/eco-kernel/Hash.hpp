@@ -1,9 +1,9 @@
-//===- Hash.hpp - Hashes of Strings, of bytes and of the executable -------===//
+//===- Hash.hpp - Hashes of Strings and of bytes, and the build's identity ===//
 //
 // Hashing a String in Elm means folding a function over its characters, which is a lot of work for a hash that a table
 // needs at every lookup. This component does it in a C++ loop. It has two hashes of a String that give an Int, and a
-// 128-bit content hash of a run of bytes, for naming or checking contents, which it can also take of the running
-// executable's file.
+// 128-bit content hash of a run of bytes, for naming or checking contents, which it can also take of a file. It also
+// gives a string that identifies the running executable's build.
 //
 // The two String hashes run over the String's UTF-16 code units and differ in width.
 //
@@ -21,8 +21,8 @@
 // Eco programs that run on JavaScript or the JVM do not call this code but a twin of it (`Eco/Kernel/Hash.js`,
 // `eco.kernel.eco.Hash`), kept in step by hand. The narrow hash and the hash of bytes are the same on all three, for
 // a seed that a JS number holds exactly. The wide hash is not: each of the three computes it differently, so a wide
-// hash must not be stored for, or compared with, another host. The hash of the executable is always empty in the
-// twins.
+// hash must not be stored for, or compared with, another host. The string that identifies the build is always
+// empty in the twins.
 //
 // Nothing here allocates on the Elm heap, so on the thread that runs Elm code a call starts no collection, and the
 // addresses passed in stay valid throughout it.
@@ -63,13 +63,23 @@ int64_t string64(void* str, int64_t seed);
 /// digits. It is not a cryptographic hash. `data` may be null when `len` is 0.
 void bytes128Hex(const uint8_t* data, uint64_t len, char out[32]);
 
-/// Returns the `bytes128Hex` digits of the file at the running executable's path, or the empty string if that path
-/// cannot be found or the file cannot be read.
+/// Returns the `bytes128Hex` digits of the contents of the file at `path`, or the empty string if it cannot be read.
 ///
-/// It can serve as a build id. A change in the C++ runtime can change the executable without changing any Elm source,
-/// and a hash of the sources would miss it. When a JIT host runs an Elm program, the executable is the host.
+/// On Linux and macOS only a regular file is hashed, and it is mapped into memory, not copied. It must not be made
+/// shorter during the call: reading a mapped page past the end of the file ends the process.
+std::string fileHashHex(const std::string& path);
+
+/// Returns a string that identifies the build of the running executable: its build ID in lowercase hex digits if the
+/// linker stored one (`platform/BuildIdNote.hpp`), and otherwise `fileHashHex` of its file. It is the empty string if
+/// there is no build ID and the file cannot be found or read. The two kinds may differ in length: a build ID is most
+/// often 40 digits, and a hash is 32.
 ///
-/// The result is computed once, by reading the whole file into memory. Once a call has returned, later calls return
+/// A change in the C++ runtime can change the executable without changing any Elm source, and a hash of the sources
+/// would miss it. Both kinds see it, because the linker computes the build ID from its output. Neither covers the
+/// shared libraries that the executable loads, and a tool that patches the executable after linking keeps the build ID.
+/// When a JIT host runs an Elm program, the executable is the host.
+///
+/// The result is computed once. Reading a build ID does not open the file. Once a call has returned, later calls return
 /// the same string, whatever has happened to the file since. The function may be called from any thread, and a call
 /// made while another is computing the result waits for it. The reference is valid until the process's static objects
 /// are destroyed at exit.

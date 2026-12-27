@@ -7,7 +7,7 @@ module Compiler.PreMono.AssignMVarIds exposing
 type variable is a name, and one name can stand for different variables in
 different definitions. This module gives the type variables, lambdas and arrows
 of a merged typed graph ids that mean the same throughout the program, turning
-a `TOpt.GlobalGraph Name` into a `TOpt.GlobalGraph MVarId`.
+a `TOpt.GlobalGraph SharedType.Var` into a `TOpt.GlobalGraph MVarId`.
 
 Three supplies of ids are drawn from as the graph is walked. An _MVarId_ names a
 type variable. A source-lambda id is stamped onto every `Function` and
@@ -39,6 +39,17 @@ every arrow stamped with one `SolverRoot` of one module gets one `ArrowId`.
 Otherwise, and for any arrow without a `SolverRoot` stamp, each occurrence gets
 a fresh `ArrowId`.
 
+In the graph a type is not always written out: a variable `SharedType.Shared n t`
+stands for the type `t`, row `n` of the type table that the graph's module was read
+with (`Compiler.IR.Typed.SharedType`). With solver roots in use the walk rewrites
+such a row once in a module and returns the same type each time it is met again.
+This changes no id. The types that are shared have no variable, and every arrow in
+them has a solver root, so a second walk would draw nothing from the supplies and
+return an equal type. The modules of a package share one table, but a root index
+means another arrow in each of them, so what was rewritten in one module is not used
+in another. Without solver roots every occurrence is rewritten, because each of its
+arrows needs an id of its own.
+
 The walk visits the annotations and then the nodes, each in key order, so the
 ids are the same every time a given graph is processed with the same flags. The
 returned state holds the supplies where the walk left them; `freshMVarId`,
@@ -57,6 +68,7 @@ import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.SharedType as SharedType
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Type.SolverRoots as SolverRoots
 import Data.Map as DMap
@@ -71,8 +83,10 @@ counts of an optional census.
 `nextLam` is the source-lambda id supply; ids are drawn from it in order from
 `TypeIds.firstSrcLambdaId`, so the number minted is the distance between the
 two. `rootEnv` and `arrowRootEnv` map a pair of home module and solver root
-index to the MVarId or `ArrowId` given to that root, and are empty in the state
-`assignIds` returns.
+index to the MVarId or `ArrowId` given to that root. `sharedTypes` maps the rows
+of shared types that the walk has met in the module `sharedModule` (a home module's
+key) to those types with ids assigned; it starts again when the walk meets a shared
+type in another module. All of these are empty in the state `assignIds` returns.
 
 The census, kept only when `stampCensusOn` is set, classifies each type the walk
 starts on (not each subtree) by the number of new `ArrowId`s it drew from the
@@ -90,6 +104,8 @@ type alias GlobalMVarState =
     , nextLam : TypeIds.SrcLambdaId
     , nextArrow : TypeIds.ArrowId
     , arrowRootEnv : Dict ( String, Int ) TypeIds.ArrowId
+    , sharedModule : String
+    , sharedTypes : Dict Int (Can.Type TypeIds.MVarId)
 
     -- The census
     , stampCensusOn : Bool
@@ -234,11 +250,11 @@ arrow, as the module docstring describes, and the state the supplies ended in.
 
 The first flag makes arrows of one module stamped with the same `SolverRoot`
 share an `ArrowId`; the second turns the census on. The output graph's
-scheme-roots table is empty, and so are `rootEnv` and `arrowRootEnv` in the
-returned state.
+scheme-roots table is empty, and so are `rootEnv`, `arrowRootEnv` and
+`sharedTypes` in the returned state.
 
 -}
-assignIds : Bool -> Bool -> TOpt.GlobalGraph Name -> ( TOpt.GlobalGraph TypeIds.MVarId, GlobalMVarState )
+assignIds : Bool -> Bool -> TOpt.GlobalGraph SharedType.Var -> ( TOpt.GlobalGraph TypeIds.MVarId, GlobalMVarState )
 assignIds useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations allSchemeRoots) =
     let
         state0 =
@@ -248,6 +264,8 @@ assignIds useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations all
             , nextLam = TypeIds.firstSrcLambdaId
             , nextArrow = TypeIds.firstArrowId
             , arrowRootEnv = Dict.empty
+            , sharedModule = ""
+            , sharedTypes = Dict.empty
             , stampCensusOn = censusOn
             , arrowsStamped = 0
             , typesAll = 0
@@ -264,7 +282,7 @@ assignIds useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations all
             rewriteNodes useSolverRoots allSchemeRoots nodes state1
     in
     ( TOpt.GlobalGraph newNodes fields newAnnotations DMap.empty
-    , { state2 | rootEnv = Dict.empty, arrowRootEnv = Dict.empty }
+    , { state2 | rootEnv = Dict.empty, arrowRootEnv = Dict.empty, sharedModule = "", sharedTypes = Dict.empty }
     )
 
 
@@ -400,7 +418,7 @@ its own scope.
 rewriteAnnotationsByGlobal :
     Bool
     -> TOpt.SchemeRootsByGlobal
-    -> TOpt.AnnotationsByGlobal Name
+    -> TOpt.AnnotationsByGlobal SharedType.Var
     -> GlobalMVarState
     -> ( TOpt.AnnotationsByGlobal TypeIds.MVarId, GlobalMVarState )
 rewriteAnnotationsByGlobal useSolverRoots allSchemeRoots annotations state =
@@ -436,7 +454,7 @@ rewriteAnnotation :
     Bool
     -> String
     -> SolverRoots.SchemeRootsForDef
-    -> Can.Annotation Name
+    -> Can.Annotation SharedType.Var
     -> GlobalMVarState
     -> ( Can.Annotation TypeIds.MVarId, GlobalMVarState )
 rewriteAnnotation useSolverRoots moduleKey schemeRootsForDef (Can.Forall freeVars tipe) state =
@@ -472,7 +490,7 @@ scope.
 rewriteNodes :
     Bool
     -> TOpt.SchemeRootsByGlobal
-    -> DMap.Dict String TOpt.Global (TOpt.Node Name)
+    -> DMap.Dict String TOpt.Global (TOpt.Node SharedType.Var)
     -> GlobalMVarState
     -> ( DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId), GlobalMVarState )
 rewriteNodes useSolverRoots allSchemeRoots nodes state =
@@ -505,7 +523,7 @@ rewriteNodes useSolverRoots allSchemeRoots nodes state =
 {-| Returns `node` with ids assigned. `Link` and `Manager` nodes carry no types
 and are returned unchanged.
 -}
-rewriteNode : Ctx -> TOpt.Node Name -> ( TOpt.Node TypeIds.MVarId, Ctx )
+rewriteNode : Ctx -> TOpt.Node SharedType.Var -> ( TOpt.Node TypeIds.MVarId, Ctx )
 rewriteNode ctx node =
     case node of
         TOpt.Define expr deps meta ->
@@ -580,7 +598,7 @@ rewriteNode ctx node =
 
 {-| Returns `meta` with ids assigned in its type; its `tvar` is kept.
 -}
-rewriteMeta : Ctx -> TOpt.Meta Name -> ( TOpt.Meta TypeIds.MVarId, Ctx )
+rewriteMeta : Ctx -> TOpt.Meta SharedType.Var -> ( TOpt.Meta TypeIds.MVarId, Ctx )
 rewriteMeta ctx meta =
     let
         ( newType, ctx1 ) =
@@ -598,7 +616,7 @@ rewriteMeta ctx meta =
 {-| Returns `expr` with ids assigned throughout, each function getting a fresh
 source-lambda id. An expression's own type is walked before its subexpressions.
 -}
-rewriteExpr : Ctx -> TOpt.Expr Name -> ( TOpt.Expr TypeIds.MVarId, Ctx )
+rewriteExpr : Ctx -> TOpt.Expr SharedType.Var -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 rewriteExpr ctx expr =
     case expr of
         TOpt.Bool region val meta ->
@@ -903,7 +921,7 @@ rewriteExpr ctx expr =
 
 {-| Returns the expressions with ids assigned, in order.
 -}
-rewriteExprList : Ctx -> List (TOpt.Expr Name) -> ( List (TOpt.Expr TypeIds.MVarId), Ctx )
+rewriteExprList : Ctx -> List (TOpt.Expr SharedType.Var) -> ( List (TOpt.Expr TypeIds.MVarId), Ctx )
 rewriteExprList ctx exprs =
     List.foldl
         (\e ( acc, c ) ->
@@ -920,7 +938,7 @@ rewriteExprList ctx exprs =
 
 {-| Returns the named expressions with ids assigned, in order.
 -}
-rewriteNamedExprList : Ctx -> List ( Name, TOpt.Expr Name ) -> ( List ( Name, TOpt.Expr TypeIds.MVarId ), Ctx )
+rewriteNamedExprList : Ctx -> List ( Name, TOpt.Expr SharedType.Var ) -> ( List ( Name, TOpt.Expr TypeIds.MVarId ), Ctx )
 rewriteNamedExprList ctx pairs =
     List.foldl
         (\( name, e ) ( acc, c ) ->
@@ -937,7 +955,7 @@ rewriteNamedExprList ctx pairs =
 
 {-| Returns the `if` branches with ids assigned, each condition before its body.
 -}
-rewriteBranches : Ctx -> List ( TOpt.Expr Name, TOpt.Expr Name ) -> ( List ( TOpt.Expr TypeIds.MVarId, TOpt.Expr TypeIds.MVarId ), Ctx )
+rewriteBranches : Ctx -> List ( TOpt.Expr SharedType.Var, TOpt.Expr SharedType.Var ) -> ( List ( TOpt.Expr TypeIds.MVarId, TOpt.Expr TypeIds.MVarId ), Ctx )
 rewriteBranches ctx branches =
     List.foldl
         (\( cond, body ) ( acc, c ) ->
@@ -957,7 +975,7 @@ rewriteBranches ctx branches =
 
 {-| Returns the function arguments with ids assigned in their types.
 -}
-rewriteTypedArgs : Ctx -> List ( Name, Can.Type Name ) -> ( List ( Name, Can.Type TypeIds.MVarId ), Ctx )
+rewriteTypedArgs : Ctx -> List ( Name, Can.Type SharedType.Var ) -> ( List ( Name, Can.Type TypeIds.MVarId ), Ctx )
 rewriteTypedArgs ctx args =
     List.foldl
         (\( name, tipe ) ( acc, c ) ->
@@ -974,7 +992,7 @@ rewriteTypedArgs ctx args =
 
 {-| Returns the located function arguments with ids assigned in their types.
 -}
-rewriteTrackedArgs : Ctx -> List ( A.Located Name, Can.Type Name ) -> ( List ( A.Located Name, Can.Type TypeIds.MVarId ), Ctx )
+rewriteTrackedArgs : Ctx -> List ( A.Located Name, Can.Type SharedType.Var ) -> ( List ( A.Located Name, Can.Type TypeIds.MVarId ), Ctx )
 rewriteTrackedArgs ctx args =
     List.foldl
         (\( locName, tipe ) ( acc, c ) ->
@@ -991,7 +1009,7 @@ rewriteTrackedArgs ctx args =
 
 {-| Returns the record fields with ids assigned, in field-name order.
 -}
-rewriteDictExprs : Ctx -> Dict Name (TOpt.Expr Name) -> ( Dict Name (TOpt.Expr TypeIds.MVarId), Ctx )
+rewriteDictExprs : Ctx -> Dict Name (TOpt.Expr SharedType.Var) -> ( Dict Name (TOpt.Expr TypeIds.MVarId), Ctx )
 rewriteDictExprs ctx dict =
     Dict.foldl
         (\key e ( acc, c ) ->
@@ -1007,7 +1025,7 @@ rewriteDictExprs ctx dict =
 
 {-| Returns the located record fields with ids assigned, in field-name order.
 -}
-rewriteDataMapExprs : Ctx -> DMap.Dict String (A.Located Name) (TOpt.Expr Name) -> ( DMap.Dict String (A.Located Name) (TOpt.Expr TypeIds.MVarId), Ctx )
+rewriteDataMapExprs : Ctx -> DMap.Dict String (A.Located Name) (TOpt.Expr SharedType.Var) -> ( DMap.Dict String (A.Located Name) (TOpt.Expr TypeIds.MVarId), Ctx )
 rewriteDataMapExprs ctx dmap =
     let
         toComparable (A.At _ name) =
@@ -1027,7 +1045,7 @@ rewriteDataMapExprs ctx dmap =
 
 {-| Returns a `Cycle`'s value definitions with ids assigned, each in a new scope.
 -}
-rewriteValueDefs : Ctx -> List ( Name, TOpt.Expr Name ) -> ( List ( Name, TOpt.Expr TypeIds.MVarId ), Ctx )
+rewriteValueDefs : Ctx -> List ( Name, TOpt.Expr SharedType.Var ) -> ( List ( Name, TOpt.Expr TypeIds.MVarId ), Ctx )
 rewriteValueDefs ctx defs =
     List.foldl
         (\( name, expr ) ( acc, outerCtx ) ->
@@ -1044,7 +1062,7 @@ rewriteValueDefs ctx defs =
 
 {-| Returns the definitions with ids assigned, in order.
 -}
-rewriteDefs : Ctx -> List (TOpt.Def Name) -> ( List (TOpt.Def TypeIds.MVarId), Ctx )
+rewriteDefs : Ctx -> List (TOpt.Def SharedType.Var) -> ( List (TOpt.Def TypeIds.MVarId), Ctx )
 rewriteDefs ctx defs =
     List.foldl
         (\d ( acc, c ) ->
@@ -1062,7 +1080,7 @@ rewriteDefs ctx defs =
 {-| Returns the definition with ids assigned in a new scope: its type
 first, then any arguments, then its body. A `TailDef`'s `tvar` is kept.
 -}
-rewriteDef : Ctx -> TOpt.Def Name -> ( TOpt.Def TypeIds.MVarId, Ctx )
+rewriteDef : Ctx -> TOpt.Def SharedType.Var -> ( TOpt.Def TypeIds.MVarId, Ctx )
 rewriteDef outerCtx def =
     case def of
         TOpt.Def region name body canType ->
@@ -1097,7 +1115,7 @@ rewriteDef outerCtx def =
 
 {-| Returns the destructor with ids assigned in its type.
 -}
-rewriteDestructor : Ctx -> TOpt.Destructor Name -> ( TOpt.Destructor TypeIds.MVarId, Ctx )
+rewriteDestructor : Ctx -> TOpt.Destructor SharedType.Var -> ( TOpt.Destructor TypeIds.MVarId, Ctx )
 rewriteDestructor ctx (TOpt.Destructor name path meta) =
     let
         ( newMeta, ctx1 ) =
@@ -1108,7 +1126,7 @@ rewriteDestructor ctx (TOpt.Destructor name path meta) =
 
 {-| Returns the decision tree with ids assigned in its inline branches.
 -}
-rewriteDecider : Ctx -> TOpt.Decider (TOpt.Choice Name) -> ( TOpt.Decider (TOpt.Choice TypeIds.MVarId), Ctx )
+rewriteDecider : Ctx -> TOpt.Decider (TOpt.Choice SharedType.Var) -> ( TOpt.Decider (TOpt.Choice TypeIds.MVarId), Ctx )
 rewriteDecider ctx decider =
     case decider of
         TOpt.Leaf choice ->
@@ -1150,7 +1168,7 @@ rewriteDecider ctx decider =
 
 {-| Returns the choice with ids assigned; a jump is unchanged.
 -}
-rewriteChoice : Ctx -> TOpt.Choice Name -> ( TOpt.Choice TypeIds.MVarId, Ctx )
+rewriteChoice : Ctx -> TOpt.Choice SharedType.Var -> ( TOpt.Choice TypeIds.MVarId, Ctx )
 rewriteChoice ctx choice =
     case choice of
         TOpt.Inline expr ->
@@ -1166,7 +1184,7 @@ rewriteChoice ctx choice =
 
 {-| Returns the jump targets with ids assigned, in order.
 -}
-rewriteJumps : Ctx -> List ( Int, TOpt.Expr Name ) -> ( List ( Int, TOpt.Expr TypeIds.MVarId ), Ctx )
+rewriteJumps : Ctx -> List ( Int, TOpt.Expr SharedType.Var ) -> ( List ( Int, TOpt.Expr TypeIds.MVarId ), Ctx )
 rewriteJumps ctx jumps =
     List.foldl
         (\( idx, e ) ( acc, c ) ->
@@ -1196,7 +1214,7 @@ the advance of the `ArrowId` supply during the call, and the stamped count the
 advance of `arrowsStamped`, which nothing increments.
 
 -}
-rewriteCanTypeTop : Ctx -> Can.Type Name -> ( Can.Type TypeIds.MVarId, Ctx )
+rewriteCanTypeTop : Ctx -> Can.Type SharedType.Var -> ( Can.Type TypeIds.MVarId, Ctx )
 rewriteCanTypeTop ctx canType =
     let
         arrowsBefore =
@@ -1250,12 +1268,15 @@ rewriteCanTypeTop ctx canType =
 
 {-| Returns `canType` with every variable resolved by `ensureBinder` and every
 arrow given an `ArrowId`. An alias's parameter names are resolved like any
-other variable.
+other variable. A type marked as shared is rewritten by `rewriteShared`.
 -}
-rewriteCanType : Ctx -> Can.Type Name -> ( Can.Type TypeIds.MVarId, Ctx )
+rewriteCanType : Ctx -> Can.Type SharedType.Var -> ( Can.Type TypeIds.MVarId, Ctx )
 rewriteCanType ctx canType =
     case canType of
-        Can.TVar name ->
+        Can.TVar (SharedType.Shared row tipe) ->
+            rewriteShared row tipe ctx
+
+        Can.TVar (SharedType.Named name) ->
             let
                 ( mvarId, ctx1 ) =
                     ensureBinder name ctx
@@ -1299,10 +1320,10 @@ rewriteCanType ctx canType =
 
                 ( newExt, ctx2 ) =
                     case maybeExt of
-                        Just extName ->
+                        Just ext ->
                             let
                                 ( mvarId, c ) =
-                                    ensureBinder extName ctx1
+                                    ensureBinder (SharedType.nameOf ext) ctx1
                             in
                             ( Just mvarId, c )
 
@@ -1336,10 +1357,10 @@ rewriteCanType ctx canType =
             let
                 ( newArgs, ctx1 ) =
                     List.foldl
-                        (\( argName, t ) ( acc, c ) ->
+                        (\( param, t ) ( acc, c ) ->
                             let
                                 ( paramId, c0 ) =
-                                    ensureBinder argName c
+                                    ensureBinder (SharedType.nameOf param) c
 
                                 ( newT, c1 ) =
                                     rewriteCanType c0 t
@@ -1356,9 +1377,53 @@ rewriteCanType ctx canType =
             ( Can.TAlias canonical name newArgs newAliasType, ctx2 )
 
 
+{-| Returns `tipe`, row `row` of the type table of the current module, with ids
+assigned: from `sharedTypes` when the row was met in this module before, and
+otherwise by rewriting it. Without solver roots it is rewritten each time.
+-}
+rewriteShared : Int -> Can.Type SharedType.Var -> Ctx -> ( Can.Type TypeIds.MVarId, Ctx )
+rewriteShared row tipe ctx =
+    if ctx.useSolverRoots then
+        case Dict.get row (sharedTypesOf ctx) of
+            Just rewritten ->
+                ( rewritten, ctx )
+
+            Nothing ->
+                let
+                    ( rewritten, ctx1 ) =
+                        rewriteCanType ctx tipe
+
+                    st =
+                        ctx1.state
+                in
+                ( rewritten
+                , { ctx1
+                    | state =
+                        { st
+                            | sharedModule = ctx.moduleKey
+                            , sharedTypes = Dict.insert row rewritten (sharedTypesOf ctx1)
+                        }
+                  }
+                )
+
+    else
+        rewriteCanType ctx tipe
+
+
+{-| Returns the shared types already rewritten in the current module, by row.
+-}
+sharedTypesOf : Ctx -> Dict Int (Can.Type TypeIds.MVarId)
+sharedTypesOf ctx =
+    if ctx.state.sharedModule == ctx.moduleKey then
+        ctx.state.sharedTypes
+
+    else
+        Dict.empty
+
+
 {-| Returns the types with ids assigned, in order.
 -}
-rewriteCanTypeList : Ctx -> List (Can.Type Name) -> ( List (Can.Type TypeIds.MVarId), Ctx )
+rewriteCanTypeList : Ctx -> List (Can.Type SharedType.Var) -> ( List (Can.Type TypeIds.MVarId), Ctx )
 rewriteCanTypeList ctx types =
     List.foldl
         (\t ( acc, c ) ->
@@ -1375,7 +1440,7 @@ rewriteCanTypeList ctx types =
 
 {-| Returns the record field types with ids assigned, in field-name order.
 -}
-rewriteFieldTypes : Ctx -> Dict Name (Can.FieldType Name) -> ( Dict Name (Can.FieldType TypeIds.MVarId), Ctx )
+rewriteFieldTypes : Ctx -> Dict Name (Can.FieldType SharedType.Var) -> ( Dict Name (Can.FieldType TypeIds.MVarId), Ctx )
 rewriteFieldTypes ctx fields =
     Dict.foldl
         (\fieldName (Can.FieldType idx t) ( acc, c ) ->
@@ -1391,7 +1456,7 @@ rewriteFieldTypes ctx fields =
 
 {-| Returns the alias's expansion with ids assigned.
 -}
-rewriteAliasType : Ctx -> Can.AliasType Name -> ( Can.AliasType TypeIds.MVarId, Ctx )
+rewriteAliasType : Ctx -> Can.AliasType SharedType.Var -> ( Can.AliasType TypeIds.MVarId, Ctx )
 rewriteAliasType ctx aliasType =
     case aliasType of
         Can.Holey t ->

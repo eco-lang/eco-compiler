@@ -7,6 +7,7 @@ module Compiler.IR.Canonical.Interface exposing
     , fromModule
     , public, private, privatize
     , toPublicUnion, toPublicAlias, extractUnion, extractAlias
+    , Asked, nothingAsked, askedPart, askedEncoder, askedDecoder
     , interfaceEncoder, interfaceDecoder, dependencyInterfaceEncoder, dependencyInterfaceDecoder
     )
 
@@ -77,6 +78,11 @@ interfaces, in the format `Utils.Bytes.Encode` describes.
 @docs toPublicUnion, toPublicAlias, extractUnion, extractAlias
 
 
+# The Part an Importer Asks For
+
+@docs Asked, nothingAsked, askedPart, askedEncoder, askedDecoder
+
+
 # Binary Encoding/Decoding
 
 @docs interfaceEncoder, interfaceDecoder, dependencyInterfaceEncoder, dependencyInterfaceDecoder
@@ -91,6 +97,7 @@ import Compiler.Elm.Package as Pkg
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Source.Binop as Binop
 import Dict exposing (Dict)
+import Set exposing (Set)
 import System.Crash exposing (crash)
 import Utils.Bytes.Decode as BD
 import Utils.Bytes.Encode as BE
@@ -319,6 +326,179 @@ toPublicAlias iAlias =
 
         PrivateAlias _ ->
             Nothing
+
+
+
+-- ====== ASKED PART ======
+
+
+{-| The names a module asks one of its imports for, each list sorted and without
+repeats. `Compiler.Canonicalize.ImportUse` makes it.
+
+`values`, `types` and `ctors` are names used as a value, as a type and as a
+constructor. They are apart because a type and a constructor often share a name,
+and to ask for the type alone is to ask for less. `openTypes` are the types that
+the import lists as `Type(..)`, and `ops` the operators.
+
+-}
+type alias Asked =
+    { values : List Name
+    , types : List Name
+    , ctors : List Name
+    , openTypes : List Name
+    , ops : List Name
+    }
+
+
+{-| The `Asked` of an import that nothing is asked of.
+-}
+nothingAsked : Asked
+nothingAsked =
+    { values = [], types = [], ctors = [], openTypes = [], ops = [] }
+
+
+{-| Cuts an interface down to what an importer that asks for `names` can see of
+it. The importer is compiled against the result, and depends on nothing else of
+the interface (CANON\_007).
+
+A value or an operator is kept if it is asked for. A public alias is kept, whole,
+if its name is asked for as a type or as a constructor, since an alias of a
+closed record defines a constructor. An open custom type is kept whole if it is
+in `openTypes` or if one of its constructors is asked for, because a use of a
+constructor carries the type's whole declaration.
+
+A custom type of which only the name can be used, because the module does not
+expose its constructors or the importer does not ask for them, becomes a
+`ClosedUnion` with its type parameters and nothing else: no constructors, and
+`opts` that are always `Normal`. So a change to its constructors leaves the part
+as it was. Private types and aliases are left out, whatever is asked for.
+
+-}
+askedPart : Asked -> Interface -> Interface
+askedPart names (Interface i) =
+    let
+        asTypes : Set Name
+        asTypes =
+            Set.fromList (names.types ++ names.openTypes)
+
+        openTypes : Set Name
+        openTypes =
+            Set.fromList names.openTypes
+
+        ctors : Set Name
+        ctors =
+            Set.fromList names.ctors
+
+        hasAskedCtor : Can.Union -> Bool
+        hasAskedCtor (Can.Union unionData) =
+            List.any (\(Can.Ctor ctor) -> Set.member ctor.name ctors) unionData.alts
+
+        nameOnly : Name -> Can.Union -> Maybe Union
+        nameOnly name (Can.Union unionData) =
+            if Set.member name asTypes then
+                Just (ClosedUnion (Can.Union { vars = unionData.vars, alts = [], numAlts = 0, opts = Can.Normal }))
+
+            else
+                Nothing
+
+        unionPart : Name -> Union -> Maybe Union
+        unionPart name iUnion =
+            case iUnion of
+                OpenUnion union ->
+                    if Set.member name openTypes || hasAskedCtor union then
+                        Just iUnion
+
+                    else
+                        nameOnly name union
+
+                ClosedUnion union ->
+                    nameOnly name union
+
+                PrivateUnion _ ->
+                    Nothing
+
+        aliasPart : Name -> Alias -> Maybe Alias
+        aliasPart name iAlias =
+            case iAlias of
+                PublicAlias _ ->
+                    if Set.member name asTypes || Set.member name ctors then
+                        Just iAlias
+
+                    else
+                        Nothing
+
+                PrivateAlias _ ->
+                    Nothing
+    in
+    Interface
+        { home = i.home
+        , values = pick names.values i.values
+        , unions = filterMap unionPart i.unions
+        , aliases = filterMap aliasPart i.aliases
+        , binops = pick names.ops i.binops
+        }
+
+
+{-| Returns the entries of `dict` with the given names. A name that has no entry
+is passed over.
+-}
+pick : List Name -> Dict Name a -> Dict Name a
+pick names dict =
+    List.foldl
+        (\name acc ->
+            case Dict.get name dict of
+                Just value ->
+                    Dict.insert name value acc
+
+                Nothing ->
+                    acc
+        )
+        Dict.empty
+        names
+
+
+{-| Returns `dict` with each entry replaced by what `f` makes of it, without those
+for which it gives `Nothing`.
+-}
+filterMap : (Name -> a -> Maybe b) -> Dict Name a -> Dict Name b
+filterMap f dict =
+    Dict.foldl
+        (\name value acc ->
+            case f name value of
+                Just kept ->
+                    Dict.insert name kept acc
+
+                Nothing ->
+                    acc
+        )
+        Dict.empty
+        dict
+
+
+{-| Encodes the names asked of an import as five lists, in the order of the
+fields.
+-}
+askedEncoder : Asked -> Bytes.Encode.Encoder
+askedEncoder names =
+    Bytes.Encode.sequence
+        [ BE.list BE.string names.values
+        , BE.list BE.string names.types
+        , BE.list BE.string names.ctors
+        , BE.list BE.string names.openTypes
+        , BE.list BE.string names.ops
+        ]
+
+
+{-| A decoder for what `askedEncoder` writes.
+-}
+askedDecoder : Bytes.Decode.Decoder Asked
+askedDecoder =
+    Bytes.Decode.map5 Asked
+        (BD.list BD.string)
+        (BD.list BD.string)
+        (BD.list BD.string)
+        (BD.list BD.string)
+        (BD.list BD.string)
 
 
 

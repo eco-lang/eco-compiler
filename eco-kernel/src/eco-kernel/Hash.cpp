@@ -1,15 +1,22 @@
-//===- Hash.cpp - Hashes of Strings, of bytes and of the executable -------===//
+//===- Hash.cpp - Hashes of Strings and of bytes, and the build's identity ===//
 
 #include "Hash.hpp"
 
 #include "allocator/StringOps.hpp"
+#include "platform/BuildIdNote.hpp"
 
 #include <cstdio>
+#include <filesystem>
+#include <system_error>
 #include <vector>
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
-#elif defined(__APPLE__)
+#endif
+#if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #elif defined(_WIN32)
 #include <windows.h>
@@ -207,30 +214,61 @@ void bytes128Hex(const uint8_t* data, uint64_t len, char out[32]) {
     }
 }
 
+std::string fileHashHex(const std::string& path) {
+    char out[32];
+#if defined(__linux__) || defined(__APPLE__)
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return std::string();
+    }
+    struct stat st;
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return std::string();
+    }
+    const size_t size = static_cast<size_t>(st.st_size);
+    if (size == 0) {
+        // `mmap` refuses a length of 0.
+        ::close(fd);
+        bytes128Hex(nullptr, 0, out);
+        return std::string(out, 32);
+    }
+    void* map = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (map == MAP_FAILED) {
+        return std::string();
+    }
+    bytes128Hex(static_cast<const uint8_t*>(map), size, out);
+    ::munmap(map, size);
+#else
+    std::error_code error;
+    const uintmax_t size = std::filesystem::file_size(path, error);
+    if (error) {
+        return std::string();
+    }
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        return std::string();
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    const size_t n = std::fread(bytes.data(), 1, bytes.size(), f);
+    std::fclose(f);
+    if (n != bytes.size()) {
+        return std::string();
+    }
+    bytes128Hex(bytes.data(), bytes.size(), out);
+#endif
+    return std::string(out, 32);
+}
+
 const std::string& executableHashHex() {
     static const std::string id = [] {
-        std::string path = executablePath();
-        if (path.empty()) {
-            return std::string();
+        std::string build_id = eco::platform::mainProgramBuildId();
+        if (!build_id.empty()) {
+            return build_id;
         }
-        std::FILE* f = std::fopen(path.c_str(), "rb");
-        if (!f) {
-            return std::string();
-        }
-        std::vector<uint8_t> bytes;
-        uint8_t chunk[1 << 16];
-        size_t n;
-        while ((n = std::fread(chunk, 1, sizeof chunk, f)) > 0) {
-            bytes.insert(bytes.end(), chunk, chunk + n);
-        }
-        bool failed = std::ferror(f) != 0;
-        std::fclose(f);
-        if (failed) {
-            return std::string();
-        }
-        char out[32];
-        bytes128Hex(bytes.data(), bytes.size(), out);
-        return std::string(out, 32);
+        const std::string path = executablePath();
+        return path.empty() ? std::string() : fileHashHex(path);
     }();
     return id;
 }

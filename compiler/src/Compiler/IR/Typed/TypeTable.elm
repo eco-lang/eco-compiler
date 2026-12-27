@@ -1,7 +1,7 @@
 module Compiler.IR.Typed.TypeTable exposing
     ( Builder, empty, fromIds, intern, internMeta, add, size, collectStrings
     , TypeTable, freeze, reference, refMaybe, encoder
-    , Decoded, decoder, refDecoder, decodedTypes
+    , Decoded, decoder, sharedDecoder, decoderWith, refDecoder, decodedTypes
     )
 
 {-| Each expression of a typed artifact carries a whole `Can.Type Name`, so the
@@ -37,7 +37,8 @@ bytes each reference takes; an unsigned 32-bit big-endian count of rows; and
 the rows in id order. The width is 1, 2 or 4 bytes, by the rule
 `Compiler.Core.StringTable` uses for its index width. `decoder` reads the table
 back into a `Decoded` in one forward pass, and `refDecoder` reads a reference
-against it.
+against it. `sharedDecoder` reads the same bytes and marks the rows that id
+assignment needs to rewrite only once (`Compiler.IR.Typed.SharedType`).
 
 A builder finds a type's id through interned types
 (`Compiler.IR.Typed.TypeIntern`), which give each distinct type one _interned
@@ -60,7 +61,7 @@ the ids in the encoding are those of the rows.
 
 # Decoding
 
-@docs Decoded, decoder, refDecoder, decodedTypes
+@docs Decoded, decoder, sharedDecoder, decoderWith, refDecoder, decodedTypes
 
 -}
 
@@ -72,6 +73,7 @@ import Compiler.Core.Name exposing (Name)
 import Compiler.Core.StringTable as StringTable exposing (StringTable)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
+import Compiler.IR.Typed.SharedType as SharedType
 import Compiler.IR.Typed.TypeIntern as TypeIntern
 import Compiler.IR.Typed.TypeVars as Vars
 import Dict
@@ -596,31 +598,52 @@ entryEncoder st width entry =
 {-| A type table read back from its encoding, against which `refDecoder`
 reads references.
 
-It is obtained only from `decoder`, which succeeds only when every row refers
-to rows before it, so each of its types is a complete `Can.Type`.
+It is obtained only from `decoderWith` and the decoders made with it, which
+succeed only when every row refers to rows before it, so each of its types is a
+complete `Can.Type`. `id` is the type of the variables in the types.
 
 -}
-type Decoded
-    = Decoded (Array (Can.Type Name)) Int
+type Decoded id
+    = Decoded (Array (Can.Type id)) Int
 
 
 {-| Returns the types of a decoded table, each at its id. Exposed for tests.
 -}
-decodedTypes : Decoded -> Array (Can.Type Name)
+decodedTypes : Decoded id -> Array (Can.Type id)
 decodedTypes (Decoded arr _) =
     arr
 
 
+{-| Produces a decoder for a table written by `encoder`, with the types as they
+were encoded; see `decoderWith`.
+-}
+decoder : StringTable -> BD.Decoder (Decoded Name)
+decoder =
+    decoderWith identity (\_ t -> t)
+
+
+{-| Produces a decoder for a table written by `encoder`, with each row that may be
+shared marked with its id (`SharedType.share`); see `decoderWith`.
+-}
+sharedDecoder : StringTable -> BD.Decoder (Decoded SharedType.Var)
+sharedDecoder =
+    decoderWith SharedType.Named SharedType.share
+
+
 {-| Produces a decoder for a table written by `encoder`, reading strings with
 `st`, which must be the string table the encoding was written against.
+
+`toVar` makes a variable from its name, for type variables, extension variables
+and alias parameters. `onRow` is given each row's id and type and returns the type
+that references to the row give, those of later rows too.
 
 A row refers only to rows before it, so each type is rebuilt from types already
 decoded, in one forward pass. The decode fails on a row with an unknown tag and
 on a reference to a row not yet read, the row itself included.
 
 -}
-decoder : StringTable -> BD.Decoder Decoded
-decoder st =
+decoderWith : (Name -> id) -> (Int -> Can.Type id -> Can.Type id) -> StringTable -> BD.Decoder (Decoded id)
+decoderWith toVar onRow st =
     BD.unsignedInt8
         |> BD.andThen
             (\width ->
@@ -633,8 +656,8 @@ decoder st =
                                         BD.succeed (BD.Done (Decoded arr width))
 
                                     else
-                                        entryDecoder st width arr
-                                            |> BD.map (\t -> BD.Loop ( remaining - 1, Array.push t arr ))
+                                        entryDecoder toVar st width arr
+                                            |> BD.map (\t -> BD.Loop ( remaining - 1, Array.push (onRow (Array.length arr) t) arr ))
                                 )
                         )
             )
@@ -658,7 +681,7 @@ rawRef width =
 {-| Produces a decoder that gives the type at `id` in `arr`, and fails if `arr`
 has nothing at `id`.
 -}
-resolve : Array (Can.Type Name) -> Int -> BD.Decoder (Can.Type Name)
+resolve : Array (Can.Type id) -> Int -> BD.Decoder (Can.Type id)
 resolve arr id =
     case Array.get id arr of
         Just t ->
@@ -670,16 +693,20 @@ resolve arr id =
 
 {-| Produces a decoder for one row written by `entryEncoder`, giving the
 `Can.Type` it stands for, with its references resolved against `arr`, the
-types of the rows read before it.
+types of the rows read before it, and each variable made with `toVar`.
 
 The arrow slot is read back with `Can.arrowSlotFromInt`. An alias whose flag
 byte is anything other than 1 is read as `Holey`.
 
 -}
-entryDecoder : StringTable -> Int -> Array (Can.Type Name) -> BD.Decoder (Can.Type Name)
-entryDecoder st width arr =
+entryDecoder : (Name -> id) -> StringTable -> Int -> Array (Can.Type id) -> BD.Decoder (Can.Type id)
+entryDecoder toVar st width arr =
     let
-        refD : BD.Decoder (Can.Type Name)
+        varD : BD.Decoder id
+        varD =
+            BD.map toVar (StringTable.stringDec st)
+
+        refD : BD.Decoder (Can.Type id)
         refD =
             rawRef width |> BD.andThen (resolve arr)
     in
@@ -691,7 +718,7 @@ entryDecoder st width arr =
                         BD.map3 (\slot a b -> Can.TLambda (Can.arrowSlotFromInt slot) a b) UBD.uintV refD refD
 
                     1 ->
-                        BD.map Can.TVar (StringTable.stringDec st)
+                        BD.map Can.TVar varD
 
                     2 ->
                         BD.map3 Can.TType (ModuleName.canonicalDecoderS st) (StringTable.stringDec st) (UBD.list refD)
@@ -702,7 +729,7 @@ entryDecoder st width arr =
                                 Can.TRecord (Dict.fromList (List.map (\( k, i, t ) -> ( k, Can.FieldType i t )) fields)) ext
                             )
                             (UBD.list (BD.map3 (\k i t -> ( k, i, t )) (StringTable.stringDec st) UBD.uintV refD))
-                            (UBD.maybe (StringTable.stringDec st))
+                            (UBD.maybe varD)
 
                     4 ->
                         BD.succeed Can.TUnit
@@ -725,7 +752,7 @@ entryDecoder st width arr =
                             )
                             (ModuleName.canonicalDecoderS st)
                             (StringTable.stringDec st)
-                            (UBD.list (BD.map2 Tuple.pair (StringTable.stringDec st) refD))
+                            (UBD.list (BD.map2 Tuple.pair varD refD))
                             BD.unsignedInt8
                             refD
 
@@ -737,7 +764,7 @@ entryDecoder st width arr =
 {-| Produces a decoder for a reference written by `reference`, giving the type it
 names in the decoded table. It fails on an id the table does not have.
 -}
-refDecoder : Decoded -> BD.Decoder (Can.Type Name)
+refDecoder : Decoded id -> BD.Decoder (Can.Type id)
 refDecoder (Decoded arr width) =
     rawRef width |> BD.andThen (resolve arr)
 

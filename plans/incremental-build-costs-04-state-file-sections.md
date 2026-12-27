@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-26
+status: partial
+updated: 2026-12-27
+remaining: "Built; neither stop rule of SF5 fires; passes the plan's gates (elm-tests, the state-file target, incremental-build --edits all --state-file and --replay 20). Owed, on the user's go: full, the bootstrap, heap-validate."
 ---
 
 # Part 04: the state file in sections
@@ -308,6 +309,71 @@ yes, since a build after an edit is the common case and gains about 1.6 s. If th
 plan should wait until something makes the load cheaper.
 
 **Decided (user, 2026-12-26):** yes, it is allowed.
+
+## As built (2026-12-26)
+
+SF1 to SF4 and SF6 are in the tree. SF5 has indicative figures only, below.
+
+**Indicative figures** (Intel Xeon 6521P, 24 CPUs, 15 GB RAM, container, one run each, started with
+the one-minute load below 1.0). "Before" is `eco-p09`, the compiler without this part, measured by
+the coordinator. No memory figure of that compiler was compared.
+
+| Build | Load | Write | Copied of 411 | File | Peak memory |
+|---|---|---|---|---|---|
+| before: no edit | 1.9 s | 0.00 s | | | |
+| before: nl-e1 | 1.9 s | 2.2 s | | | |
+| before: no file | | 5.4 s | | | |
+| SF2, no section copied: no edit | 2.4 s | 4 ms | | | 2.39 GB |
+| SF2, no section copied: nl-e1 | 2.4 s | 1.9 s | 0 | 21.43 MB | 3.21 GB |
+| no file | | 4.8 s | 0 | 21.43 MB | 7.48 GB |
+| no edit | 2.7 s | 5 ms | | | 2.40 GB |
+| nl-e1 | 2.3 s | 126 ms | 408 | 21.43 MB | 2.34 GB |
+| nl-e5 | 2.3 s | 85 ms | 409 | 21.43 MB | 3.02 GB |
+| x12-e4 | 2.2 s | 1.5 s | 372 | 21.43 MB | 3.19 GB |
+| x13-e7 | 2.4 s | 86 ms | 409 | 21.43 MB | 5.05 GB |
+
+- SF2's rule (at most 0.6 s more load): met, 0.5 s.
+- SF5's first rule (nl-e1 gains at least 1.0 s): met, 4.1 s to 2.4 s, 1.7 s.
+- SF5's second rule (no edit loses at most 0.6 s): **the one run is over it, 0.8 s.** That run was
+  slower than SF2's in almost every phase, also those that this part does not touch (representation
+  2.0 to 2.2 s, MLIR codegen 3.5 to 4.0 s), and the four builds after an edit loaded in 2.2 to
+  2.4 s. The run was not repeated and nothing was tuned. The measurement for the record decides.
+
+**Deviations.**
+- `load` returns a `Result` with the reason of a refusal (`Refusal`), from which `duplicateKeys`
+  comes. On the STATE line it is there when no file was used, and absent when one was.
+- `Filling` has one `indexOf` for the section's specs and the outside specs named so far, in place
+  of an `outsideOf` beside a fixed `indexOf`. The numbering is the one of the design.
+- Accessors, and the specs of the core packages, are in the file of the unit tests' small program
+  already without an added record accessor; `vs` was added so that `TestMod` surely names a spec of
+  the accessors' section.
+- `verify` takes the state that the old file was loaded into, for the filing keys of old specs.
+- SF2 was checked with the copying switched off in the finished code, not as a separate change.
+
+**Checked.** The light tier only: `SpecStateTest` (16 tests), `check-state-file.py --edits`
+(optimized after SF2, optimized and dev after SF3), the bundles of the four edits above, and
+`verify` builds of nl-e1, nl-e5 and x12-e4 (`wrong`, `staleSections`, `differ` and `unread` 0,
+`sameSections` 408, 409 and 372). The state file against that of a clean build: equal for nl-e1
+(`check-incremental-build.py --edits nl-e1 --state-file`), and `check-definitions.py --build
+optimized` passes. In MONO_043 a `;` inside the text, which added a column, became a dash.
+
+**Measured for the record (2026-12-26, the coordinator).** One run each on an idle machine (the same
+machine), against the compiler without this part; the table is in
+`benchmarks/incremental-build-baseline.md`. `elm-tests` passes, 23,754 of 23,754.
+
+| Build | Load, before | Load, now | Write, before | Write, now | Wall, before | Wall, now |
+|---|---|---|---|---|---|---|
+| No edit (two runs each) | 1.9 s | 2.3 s | 0.00 s | 0.00 s | 18.4, 18.4 s | 18.7, 18.8 s |
+| nl-e1 | 1.9 s | 2.4 s | 2.2 s | 0.14 s | 21.0 s | 19.4 s |
+
+**The stop rules do not fire.** nl-e1 gains 1.6 s over load and write together (at least 1.0 s was
+required), and a build with no edit loses 0.4 s (at most 0.6 s). The 0.8 s of the implementer's one
+run was a slow run: it did not repeat in two runs on an idle machine.
+
+**The corpus gate (2026-12-27, the coordinator).** With a native compiler of the tree as it was after parts 01,
+02, 03, 08, 09 (FP1 to FP4) and 04: `check-incremental-build.py --edits all --state-file` passes for all 27
+edits (bundle and state file equal those of a clean build), and `--replay 20` passes all 20 steps
+(`local-dev/incremental-dev/logs/gate-incr-edits-p04.txt`, `gate-incr-replay-p04.txt`).
 
 ## Not in this plan
 

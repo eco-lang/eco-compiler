@@ -1,0 +1,88 @@
+{
+  "carried": {
+    "why": "a new constructor in an enum that Carry only passes on, inside a record, a tuple and a list",
+    "edit": [
+      ["Types.elm", "    | Blue\n", "    | Blue\n    | Green\n"],
+      ["Make.elm", "{ kind = Blue, size = 2 } ]", "{ kind = Green, size = 2 } ]"]
+    ],
+    "cached": ["Carry"]
+  },
+  "new-ctor": {
+    "why": "a constructor's field changes, so that the type stops being a tagged union; Match tests for another constructor",
+    "edit": [
+      ["Types.elm", "    = Named String\n", "    = Named Int\n"],
+      ["Make.elm", "[ Named \"a\", ", "[ Named 5, "]
+    ]
+  },
+  "second-ctor": {
+    "why": "a second constructor for a type that Param takes as a parameter and puts into a list",
+    "edit": [
+      ["Types.elm", "    = Only Int Int\n", "    = Only Int Int\n    | Other\n"]
+    ]
+  },
+  "field-kind": {
+    "why": "a constructor's field from Int to String; Project reads another field of it. A read depends on the kinds of the other fields only through its layout attribute, which the JVM back end asks for. The gate undoes the edit too, which is the change back",
+    "config": { "projectionLayouts": true },
+    "edit": [
+      ["Types.elm", "    = Fields Int Int\n", "    = Fields String Int\n"],
+      ["Make.elm", "[ Fields 1 2, Fields 3 4 ]", "[ Fields \"1\" 2, Fields \"3\" 4 ]"]
+    ]
+  },
+  "build": {
+    "why": "a type inside a constructor's field gets a constructor without fields, so that the type of BuildType stops being a tagged union; Construct builds it with the other constructor",
+    "edit": [
+      ["Types.elm", "    = Inner Int Int\n", "    = Inner Int Int\n    | NoInner\n"]
+    ]
+  },
+  "null-word": {
+    "why": "the type of the payload can no longer be the Empty constant, so the type Maybe Payload gets another null word; Null matches that type and ignores the payload",
+    "edit": [
+      ["Types.elm", "    | Some String\n", "    | Some ( Int, Int )\n"],
+      ["Make.elm", "Just (Some \"a\")", "Just (Some ( 1, 2 ))"]
+    ]
+  },
+  "callback": {
+    "why": "as null-word, for the Maybe that the callback of List.filterMap returns; the code that reads it is the specialization of filterMap, in the unit of List",
+    "edit": [
+      ["Types.elm", "    | Found String\n", "    | Found ( Int, Int )\n"],
+      ["Make.elm", "Just (Found \"b\")", "Just (Found ( 3, 4 ))"]
+    ]
+  },
+  "result-only": {
+    "why": "a field of a type with one constructor changes kind; Pick returns the type, taken out of a record",
+    "edit": [
+      ["Types.elm", "    = ResultOnly Int Int\n", "    = ResultOnly String Int\n"],
+      ["Make.elm", "ResultOnly 1 2", "ResultOnly \"1\" 2"]
+    ]
+  },
+  "capture": {
+    "why": "as result-only; a closure in Capture captures the type and puts it into a list",
+    "edit": [
+      ["Types.elm", "    = Captured Int Int\n", "    = Captured String Int\n"],
+      ["Make.elm", "Captured 1 2", "Captured \"1\" 2"]
+    ]
+  },
+  "encoder": {
+    "why": "a field changes kind that the encoder in EncodeLib ignores; code generation copies that encoder into Encode, and the layout attribute on its read has the kind",
+    "config": { "projectionLayouts": true },
+    "edit": [
+      ["Types.elm", "    = Encoded Int Int\n", "    = Encoded String Int\n"],
+      ["Make.elm", "[ Encoded 1 2, Encoded 3 4 ]", "[ Encoded \"1\" 2, Encoded \"3\" 4 ]"]
+    ]
+  },
+  "decoder": {
+    "why": "as new-ctor; Decode uses the type's constructor only in Bytes.Decode.map",
+    "edit": [
+      ["Types.elm", "    = DNamed String\n", "    = DNamed Int\n"],
+      ["Make.elm", "[ DNamed \"a\", ", "[ DNamed 5, "]
+    ]
+  },
+  "shown": {
+    "why": "a new constructor in an enum that Show only prints and compares, inside a list",
+    "edit": [
+      ["Types.elm", "    | Off\n", "    | Off\n    | Between\n"],
+      ["Make.elm", "[ On, Off ]", "[ On, Between ]"]
+    ],
+    "cached": ["Show"]
+  }
+}

@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-26
+status: partial
+updated: 2026-12-27
+remaining: "Built; passes the plan's gates (elm-tests, the JavaScript-host cases, incremental-build --edits all and --replay 20); the timings are recorded. Owed, on the user's go: full, the bootstrap, heap-validate."
 ---
 
 # Part 02: interfaces without solver indices
@@ -177,3 +178,50 @@ No decision is open.
 - Importers recompiled because of a real interface change they do not use: part 06.
 - Stale importers: part 01.
 - Private types and aliases stored in the interface: part 06.
+
+## As built (2026-12-26)
+
+IF1, IF2 and IF4 are in the tree. IF3 was run for three of the 27 edits. Machine of every number here: Intel
+Xeon 6521P, 24 CPUs, 15 GB RAM, container.
+
+**What was run.**
+- `incremental-check.test.js` on Stage 1 before the patch: the four cases on private edits fail with
+  "whether Util.eci changed" (as `todo`), the case with one more exposed function passes. After the patch,
+  with the marks removed, all 13 cases of the file pass.
+- The compiler's source with a native compiler of this tree (`eco-p02`), clean and after each edit from the
+  clean build's caches. All four bundles are those of clean builds by the compiler of before the series.
+
+| Build | Modules before (master's table) | Modules now |
+|---|---|---|
+| clean | all | 325 |
+| nl-e1 | 5 | 1 |
+| x12-e6 | 152 | 1 |
+| x13-e9 | 152 | 1 |
+
+**Checked by reading.** `TypedArtifacts.annotations` has three users, two in `Builder/Build.elm` and one in
+`Builder/Deps/Details.elm`, and each only passes it to `I.fromModule`. The typed optimizer is still given the
+stamped annotations, and through it the `.ecot` file. The solver builds annotations with `Can.tLambda`, so
+all their slots are `NoArrow` before stamping.
+
+**Deviations.**
+- The cases are named (f) in the test file. They also check that exactly the expected modules are compiled:
+  `Util` alone for the private edits, `Util` and `Mid` when `Util` exposes one more function.
+- The new text of `LSS_031` replaces up to the last `;` of the row: the old text had `;` inside it.
+- `elm-format` also moved one import of `Compile.elm` (`TypeIntern`) into order.
+
+**Checks at the plan's end (2026-12-26).**
+- `elm-tests`: 23,549 passed, 0 failed. The 13 cases of `incremental-check.test.js` pass on Stage 1.
+- The frozen source of the compiler after each of the 27 edits, from a clean build's caches, with a native
+  compiler of this tree: all 27 bundles equal those of clean builds by the compiler of before the series
+  (`local-dev/incremental-dev/logs/tier2-p02.txt`).
+- Modules compiled, over the 27 edits: 1 in 23 of them. The others: `nl-e5` 31 (33 before), `x12-e4` 24 (24),
+  `x13-e3` 152 (152) and `x13-e7` 152 (159), whose interfaces really change (part 06). The sum over the corpus
+  falls from 790 to 382.
+
+**Owed.** One run of `check-incremental-build.py --edits all` itself; the recorded phase timing after `nl-e1`
+and `x12-e6`; and on the user's go `full`, `bootstrap` and the heap-validate run.
+
+**The corpus gate (2026-12-27, the coordinator).** With a native compiler of the tree as it was after parts 01,
+02, 03, 08, 09 (FP1 to FP4) and 04: `check-incremental-build.py --edits all --state-file` passes for all 27
+edits (bundle and state file equal those of a clean build), and `--replay 20` passes all 20 steps
+(`local-dev/incremental-dev/logs/gate-incr-edits-p04.txt`, `gate-incr-replay-p04.txt`).

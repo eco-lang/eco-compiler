@@ -115,6 +115,7 @@ import Compiler.Nitpick.PatternMatches as PatternMatches
 import Compiler.Parse.Error as Syntax
 import Compiler.Parse.Module as Parse
 import Compiler.Pipeline.Steps as Steps
+import Compiler.PreMono.AssignMVarIdsHelpers as AssignMVarIdsHelpers
 import Compiler.PreMono.EntryPrep as EntryPrep
 import Compiler.Reporting.Result as RResult
 import Compiler.Type.Constrain.Erased.Module as TypeErased
@@ -630,7 +631,7 @@ monomorphize entry results =
                     Pipeline.productionConfig
 
                 assigned =
-                    (Steps.preMono cfg (EntryPrep.assignIn (Steps.assignFlagsFor cfg) home entry globalGraph)).assigned
+                    (Steps.preMono cfg (EntryPrep.assignIn (Steps.assignFlagsFor cfg) home entry (AssignMVarIdsHelpers.decodedGraph globalGraph))).assigned
             in
             Steps.checkMinted cfg assigned
                 |> Result.andThen (\_ -> Steps.monomorphizeEntry cfg entry globalTypeEnv assigned)

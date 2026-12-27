@@ -145,7 +145,7 @@ addKernelDep chunk deps =
 schemes and scheme roots (see `TOpt.GlobalGraph`) of both, keeping the first
 graph's entry where both have one.
 -}
-addTypedGlobalGraph : TOpt.GlobalGraph Name -> TOpt.GlobalGraph Name -> TOpt.GlobalGraph Name
+addTypedGlobalGraph : TOpt.GlobalGraph id -> TOpt.GlobalGraph id -> TOpt.GlobalGraph id
 addTypedGlobalGraph (TOpt.GlobalGraph nodes1 fields1 ann1 roots1) (TOpt.GlobalGraph nodes2 fields2 ann2 roots2) =
     TOpt.GlobalGraph
         (Data.Map.union nodes1 nodes2)
@@ -164,7 +164,7 @@ nodes and taking, for each node, the entry under that node's name. An entry
 whose name has no node is therefore not carried over.
 
 -}
-addTypedLocalGraph : TOpt.LocalGraph Name -> TOpt.GlobalGraph Name -> TOpt.GlobalGraph Name
+addTypedLocalGraph : TOpt.LocalGraph id -> TOpt.GlobalGraph id -> TOpt.GlobalGraph id
 addTypedLocalGraph (TOpt.LocalGraph data) (TOpt.GlobalGraph nodes2 fields2 ann2 roots2) =
     let
         globalAnnotations =

@@ -4028,7 +4028,7 @@ nullableValueCall ctx func args resultType =
         ( Mono.MonoVarGlobal _ specId _, [ arg ] ) ->
             case Kv.get specId ctx.ctorBySpec of
                 Just shape ->
-                    case Ctx.nullableInfo ctx resultType of
+                    case Ctx.nullableInfo "Expr.nullableValueCall" ctx resultType of
                         Just info ->
                             if shape.name == info.valueCtor then
                                 Just arg
@@ -4092,7 +4092,7 @@ tryCtorInlineHeap ctx func args resultType =
                             (List.length args == List.length shape.fieldTypes)
                                 && not (List.isEmpty args)
                         then
-                            case Ctx.tagFormOf ctx resultType shape.name of
+                            case Ctx.tagFormOf "Expr.tryCtorInlineHeap" ctx resultType shape.name of
                                 Just ( index, form ) ->
                                     Just (generateTaggedCreate ctx shape args index form)
 
@@ -6502,7 +6502,7 @@ generateFanOutWithJumps ctx path ((NE.Nonempty ( firstTest, _ ) _) as nonemptyEd
 
         -- A tagged union is dispatched on the index its word carries, as an Int case.
         tagged =
-            Patterns.caseKindFromTest firstTest == "ctor" && Ctx.isTagged ctx (Mono.dtPathType path)
+            Patterns.caseKindFromTest firstTest == "ctor" && Ctx.isTagged "Expr.generateFanOutWithJumps" ctx (Mono.dtPathType path)
 
         caseKind =
             if tagged then
@@ -7088,11 +7088,11 @@ promotableCtorCall ctx name specId cargs resultType callInfo body =
     else if not saturatedDirect then
         Nothing
 
-    else if Ctx.nullableInfo ctx resultType /= Nothing then
+    else if Ctx.nullableInfo "Expr.promotableCtorCall" ctx resultType /= Nothing then
         -- A nullable value is its field, never an aggregate.
         Nothing
 
-    else if Ctx.isTagged ctx resultType then
+    else if Ctx.isTagged "Expr.promotableCtorCall" ctx resultType then
         -- A tagged union's value is a tagged word, never an aggregate.
         Nothing
 

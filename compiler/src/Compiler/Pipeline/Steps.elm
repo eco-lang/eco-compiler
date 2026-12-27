@@ -76,6 +76,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.SharedType as SharedType
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Compiler.MonoOpt.CafCensus as CafCensus
@@ -152,7 +153,7 @@ Ids exist from here on, so a pre-mono pass that creates or copies a node must
 mint fresh ids for it through `Compiler.PreMono.Fresh`.
 
 -}
-prepareRoot : Config.EcoConfig -> ModuleName.Canonical -> TOpt.GlobalGraph Name -> EntryPrep.Assigned
+prepareRoot : Config.EcoConfig -> ModuleName.Canonical -> TOpt.GlobalGraph SharedType.Var -> EntryPrep.Assigned
 prepareRoot ecoConfig rootHome typedGraph =
     EntryPrep.assignIn (assignFlagsFor ecoConfig) rootHome "main" typedGraph
 

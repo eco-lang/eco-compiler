@@ -1,7 +1,8 @@
 module Compiler.GenerateMlir.Backend exposing
     ( streamMlirToWriter, streamMlirBytecode
-    , buildContext, generateNodeOps, Trailer, TypeCensus, generateTrailer
+    , buildContext, generateNodeOps, Trailer, generateTrailer
     , constThunkReport, ctorCensusText, hashedCensusReport
+    , TypeCensus
     )
 
 {-| The entry point of MLIR generation: it turns a whole monomorphized program
@@ -70,9 +71,9 @@ generated. The second can also take units from the fragment cache
 -}
 
 import Array exposing (Array)
+import Bytes
 import Compiler.Config as Config
 import Compiler.Core.Name as Name
-import Bytes
 import Compiler.GenerateMlir.Bundle as Bundle
 import Compiler.GenerateMlir.ConstThunks as ConstThunks
 import Compiler.GenerateMlir.Context as Ctx
@@ -80,6 +81,7 @@ import Compiler.GenerateMlir.CtorCensus as CtorCensus
 import Compiler.GenerateMlir.Functions as Functions
 import Compiler.GenerateMlir.HashedSpine as HashedSpine
 import Compiler.GenerateMlir.Lambdas as Lambdas
+import Compiler.GenerateMlir.Layouts as Layouts
 import Compiler.GenerateMlir.NamesDump as NamesDump
 import Compiler.GenerateMlir.ParamSplit as ParamSplit
 import Compiler.GenerateMlir.Slices as Slices
@@ -521,6 +523,9 @@ The other fields are filled in by the streaming writers only.
     `Slices.unitSlices` for the unit's specs, `frag <unit> <hash>` with the hash of the
     fragment's bytes, and with the fragment cache on `cache <unit> <what was found>`.
   - `cacheLine` holds the counts of the fragment cache, and is empty when it is off.
+  - `guardLine`, under the value 256 of `test.loopCheck`, says how many units were
+    generated with a guard on the layouts they read, and how many types the guards had
+    in all. It is empty otherwise.
   - `cacheUse` is what the build used of the fragment cache (`StoreSweep.sweep`).
 
 -}
@@ -534,6 +539,7 @@ type alias TypeCensus =
     , unitsDump : List String
     , slicesDump : List String
     , cacheLine : String
+    , guardLine : String
     , cacheUse : Maybe StoreSweep.Use
     }
 
@@ -582,7 +588,6 @@ generateTail main ports flagsDecoder flagsType lambdaSymbols finalCtx =
 
         ( mainOps, ctxAfterMain ) =
             Functions.generateMainEntry ctxTyped typeIds ports flagsDecoder ctxTyped.ecoSystemManagers main
-
     in
     { mainOps = mainOps
     , typedCtx = ctxTyped
@@ -608,10 +613,10 @@ generateTail main ports flagsDecoder flagsType lambdaSymbols finalCtx =
         , unitsDump = []
         , slicesDump = []
         , cacheLine = ""
+        , guardLine = ""
         , cacheUse = Nothing
         }
     }
-
 
 
 {-| Generates the kernel declarations recorded in `ctx`, by symbol. Each is generated
@@ -626,6 +631,8 @@ kernelDeclOpsOf ctx =
             { ctx | nextOpId = 0 }
     in
     Dict.foldr (\_ info acc -> Tuple.second (Functions.generateKernelDecl base info) :: acc) [] ctx.kernelDecls
+
+
 
 -- ====== STREAMING ======
 
@@ -686,7 +693,8 @@ the file is a bundle of the fragments (`Compiler.GenerateMlir.Bundle`). Otherwis
 one module.
 
 `cacheRoot` is the directory of the fragment cache (`Compiler.GenerateMlir.Store`),
-which `names.unitCache` turns on. Only a bundle uses it.
+which `names.unitCache` turns on, and `entry` the name of this entry point's manifest
+there (`Compiler.GenerateMlir.StoreSweep`). Only a bundle uses them.
 
 -}
 streamMlirBytecode :
@@ -694,10 +702,11 @@ streamMlirBytecode :
     -> Mono.MonoGraph
     -> String
     -> String
+    -> String
     -> Task Never TypeCensus
-streamMlirBytecode ecoConfig monoGraph0 cacheRoot target =
+streamMlirBytecode ecoConfig monoGraph0 cacheRoot entry target =
     if Config.bundleOn ecoConfig.names then
-        openCache ecoConfig cacheRoot
+        openCache ecoConfig cacheRoot entry
             |> Task.andThen (\cache -> streamUnits ecoConfig monoGraph0 cache bundleWriter [])
             |> Task.andThen (finishBundle target)
 
@@ -713,7 +722,8 @@ streamMlirBytecode ecoConfig monoGraph0 cacheRoot target =
             |> Task.andThen (finishBytecode target)
 
 
-{-| The writer that makes a fragment of each unit, newest first. -}
+{-| The writer that makes a fragment of each unit, newest first.
+-}
 bundleWriter : Writer (List Bundle.Fragment)
 bundleWriter =
     { emit = \u frags -> Task.succeed (Bundle.encodeFragment u.unit u.ops :: frags)
@@ -825,7 +835,8 @@ emptyShared =
 in the units taken from the cache. `out` is the writer's state. The four `Ms` fields add
 up the time of each step over the units, and `unitEmitMs` lists each generated unit's
 encoding time. `managers` are the eco/system effect managers the units reached, while in
-a bundle `ctx` holds those of one unit.
+a bundle `ctx` holds those of one unit. `guarded` counts the units generated with a guard on
+layouts, and the types of the guards (`guardOf`).
 
 -}
 type alias Loop s =
@@ -848,6 +859,7 @@ type alias Loop s =
     , cache : Maybe CacheState
     , managers : Set.Set String
     , reusedLambdas : Set.Set String
+    , guarded : { units : Int, types : Int }
     }
 
 
@@ -876,8 +888,10 @@ slicesOn ecoConfig =
 
 A unit is a `hit` when its record and fragment were both read, `noFragment` when its
 record was and the fragment is missing, `damaged` when either failed its check, and a
-miss when it has no record. `unwritten` counts the units that could not be written, and
-`unread` those that did not read back as they were written. `used` holds the unit keys and
+miss when it has no record. `pool` is how many of the hits are units of the type
+descriptor pool. `unwritten` counts the units that could not be written, and
+`unread` those that did not read back as they were written. `named` is what the manifest
+of the entry point named when the store was opened. `used` holds the unit keys and
 fragment hashes that the build found or wrote. `replayMs` is the time spent
 on what follows a unit that is taken from the cache (`reuseUnit`).
 
@@ -885,7 +899,9 @@ on what follows a unit that is taken from the cache (`reuseUnit`).
 type alias CacheState =
     { mode : Config.UnitCache
     , store : Store.Store
+    , named : StoreSweep.Named
     , hits : Int
+    , pool : Int
     , misses : Int
     , damaged : Int
     , noFragment : Int
@@ -915,7 +931,8 @@ except that the cache is off where a unit's key does not cover its output, or wh
 reused unit would leave something out:
 
   - without a bundle, a unit has no fragment;
-  - without a hash of the running executable, the stamp does not name the compiler;
+  - without a build id or hash of the running executable, the stamp does not name
+    the compiler;
   - with the constructor census, code generation numbers the constructors of the
     program by position;
   - with `test.inject` the output can be wrong on purpose;
@@ -939,39 +956,55 @@ unitCacheMode ecoConfig =
         Config.CacheOff
 
 
-{-| Opens the fragment cache in the directory `root`, or gives `Nothing` when it is
-off (`unitCacheMode`) or cannot be opened.
+{-| Opens the fragment cache in the directory `root` and reads the manifest `entry`, or
+gives `Nothing` when the cache is off (`unitCacheMode`) or cannot be opened. The time of
+reading the manifest counts as time spent on lookups.
 -}
-openCache : Config.EcoConfig -> String -> Task Never (Maybe CacheState)
-openCache ecoConfig root =
+openCache : Config.EcoConfig -> String -> String -> Task Never (Maybe CacheState)
+openCache ecoConfig root entry =
     case unitCacheMode ecoConfig of
         Config.CacheOff ->
             Task.succeed Nothing
 
         mode ->
+            let
+                begin : Store.Store -> Task Never CacheState
+                begin store =
+                    timeTask (\() -> StoreSweep.readNamed store entry)
+                        |> Task.map
+                            (\( named, ms ) ->
+                                { mode = mode
+                                , store = store
+                                , named = named
+                                , hits = 0
+                                , pool = 0
+                                , misses = 0
+                                , damaged = 0
+                                , noFragment = 0
+                                , written = 0
+                                , unwritten = 0
+                                , unread = 0
+                                , used = []
+                                , lookupMs = ms
+                                , replayMs = 0
+                                , writeMs = 0
+                                }
+                            )
+            in
             Store.open root (Slices.stamp ecoConfig)
-                |> Task.map
-                    (Maybe.map
-                        (\store ->
-                            { mode = mode
-                            , store = store
-                            , hits = 0
-                            , misses = 0
-                            , damaged = 0
-                            , noFragment = 0
-                            , written = 0
-                            , unwritten = 0
-                            , unread = 0
-                            , used = []
-                            , lookupMs = 0
-                            , replayMs = 0
-                            , writeMs = 0
-                            }
-                        )
+                |> Task.andThen
+                    (\maybeStore ->
+                        case maybeStore of
+                            Just store ->
+                                Task.map Just (begin store)
+
+                            Nothing ->
+                                Task.succeed Nothing
                     )
 
 
-{-| What a build used of the fragment cache, for the sweep. -}
+{-| What a build used of the fragment cache, for the sweep.
+-}
 cacheUseOf : CacheState -> StoreSweep.Use
 cacheUseOf cache =
     { store = cache.store
@@ -982,11 +1015,13 @@ cacheUseOf cache =
 
 
 {-| Reads the record and the fragment stored under the unit key `key`. A record of
-another unit than `unit` counts as damaged. When both are there their times are
-set to now, so that no other build's sweep removes them.
+another unit than `unit` counts as damaged. When both are there, one that is not in
+`named` has its time set to now, so that no other build's sweep removes it. One that is
+in it needs no new time, because a sweep goes by the manifest
+(`Compiler.GenerateMlir.StoreSweep`).
 -}
-lookupUnit : Store.Store -> Units.UnitId -> String -> Task Never Lookup
-lookupUnit store unit key =
+lookupUnit : Store.Store -> StoreSweep.Named -> Units.UnitId -> String -> Task Never Lookup
+lookupUnit store named unit key =
     let
         decodeRecord : Bytes.Bytes -> Maybe ( UnitRecord, String )
         decodeRecord payload =
@@ -999,6 +1034,14 @@ lookupUnit store unit key =
                         else
                             Nothing
                     )
+
+        touchUnless : Bool -> Task Never () -> Task Never ()
+        touchUnless isNamed touch =
+            if isNamed then
+                Task.succeed ()
+
+            else
+                touch
     in
     Store.readEntry store Store.UnitEntry key decodeRecord
         |> Task.andThen
@@ -1016,8 +1059,8 @@ lookupUnit store unit key =
                                 (\foundFragment ->
                                     case foundFragment of
                                         Store.Found bytes ->
-                                            Store.touchEntry store Store.UnitEntry key
-                                                |> Task.andThen (\_ -> Store.touchFragment store record.fragment)
+                                            touchUnless (Set.member key named.entries) (Store.touchEntry store Store.UnitEntry key)
+                                                |> Task.andThen (\_ -> touchUnless (Set.member record.fragment named.fragments) (Store.touchFragment store record.fragment))
                                                 |> Task.map (\_ -> { record = Just ( record, recordHash ), fragment = Just bytes, state = "hit" })
 
                                         Store.Missing ->
@@ -1035,7 +1078,7 @@ cacheLookupStep : Maybe CacheState -> Units.UnitId -> Maybe String -> Task Never
 cacheLookupStep maybeCache unit maybeKey =
     case ( maybeCache, maybeKey ) of
         ( Just cache, Just key ) ->
-            timeTask (\() -> lookupUnit cache.store unit key)
+            timeTask (\() -> lookupUnit cache.store cache.named unit key)
                 |> Task.map
                     (\( found, ms ) ->
                         let
@@ -1106,7 +1149,7 @@ cacheStoreStep maybeCache unit maybeKey maybeLookup made =
 
                         readBack ok =
                             if ok && cache.mode == Config.CacheVerify then
-                                lookupUnit cache.store unit key
+                                lookupUnit cache.store cache.named unit key
                                     |> Task.map
                                         (\again ->
                                             { cache
@@ -1191,6 +1234,7 @@ renderCache : CacheState -> String
 renderCache c =
     [ ( "hits", c.hits )
     , ( "misses", c.misses )
+    , ( "pool", c.pool )
     , ( "damaged", c.damaged )
     , ( "noFragment", c.noFragment )
     , ( "written", c.written )
@@ -1232,7 +1276,8 @@ code uses, and the accumulators that record them are emptied between units
 
 With `cache`, each unit of specs is looked up in the fragment cache by its unit key,
 and written to it if it is not there. With `CacheOn`, one that is found whole is taken
-from the cache and not generated.
+from the cache and not generated. The units of the type descriptor pool are looked up too
+(`emitPoolUnits`).
 
 -}
 streamUnits : Config.EcoConfig -> Mono.MonoGraph -> Maybe CacheState -> Writer s -> s -> Task Never ( s, TypeCensus )
@@ -1280,10 +1325,11 @@ streamUnits ecoConfig monoGraph0 cache writer s0 =
                     , cache = cache
                     , managers = Set.empty
                     , reusedLambdas = Set.empty
+                    , guarded = { units = 0, types = 0 }
                     }
                     |> Task.map (\loop -> ( loop, tableTimes ))
             )
-        |> Task.andThen (finishUnits ecoConfig main ports flagsDecoder flagsType writer.emit)
+        |> Task.andThen (finishUnits ecoConfig main ports flagsDecoder flagsType writer)
 
 
 {-| Emits the units left in `st.remaining`, one after the other.
@@ -1338,8 +1384,8 @@ to the output, and passes on to the rest of the build what its record `record` h
 such as:
 
   - its symbols and kernel declarations, for the duplicate check;
-  - its types, which are registered, so that the descriptor pool, which is generated
-    in every build, has their descriptors;
+  - its types, which are registered, so that the descriptor pool has their descriptors,
+    which are generated in every build;
   - the effect managers it reaches, for the main entry;
   - its row of the census.
 
@@ -1414,11 +1460,42 @@ generateUnit :
     -> Maybe String
     -> Maybe Lookup
     -> Task Never (Loop s)
-generateUnit ecoConfig writer st unit specs rest maybeKey maybeLookup =
-    timeTask (\() -> Task.succeed (generateUnitNodes st.ctx specs))
+generateUnit ecoConfig writer st0 unit specs rest maybeKey maybeLookup =
+    let
+        guard : Maybe Layouts.Guard
+        guard =
+            guardOf ecoConfig st0.ctx unit specs
+
+        st : Loop s
+        st =
+            case guard of
+                Just { types } ->
+                    { st0 | guarded = { units = st0.guarded.units + 1, types = st0.guarded.types + Mono.layoutMapSize types } }
+
+                Nothing ->
+                    st0
+
+        -- The guard is for the nodes and the lambdas. What comes after them is not part of the unit.
+        guardedCtx : Ctx.Context
+        guardedCtx =
+            if guard == Nothing then
+                st.ctx
+
+            else
+                Ctx.withLayoutGuard guard st.ctx
+
+        unguarded : UnitLambdas -> UnitLambdas
+        unguarded lam =
+            if guard == Nothing then
+                lam
+
+            else
+                { lam | ctx = Ctx.withLayoutGuard Nothing lam.ctx }
+    in
+    timeTask (\() -> Task.succeed (generateUnitNodes guardedCtx specs))
         |> Task.andThen
             (\( ( chunks, ctxNodes ), nodesMs ) ->
-                timeTask (\() -> Task.succeed (unitLambdas ecoConfig st.generated ctxNodes))
+                timeTask (\() -> Task.succeed (unguarded (unitLambdas ecoConfig st.generated ctxNodes)))
                     |> Task.andThen
                         (\( lam, lambdasMs ) ->
                             timeTask (\() -> Task.succeed (unitOutput ecoConfig st unit (List.concatMap Tuple.second chunks ++ lam.ops) lam.ctx))
@@ -1442,6 +1519,58 @@ generateUnit ecoConfig writer st unit specs rest maybeKey maybeLookup =
                                     )
                         )
             )
+
+
+{-| Tells whether the layouts that code generation reads are checked, which is the value
+256 of `test.loopCheck`.
+-}
+guardOn : Config.EcoConfig -> Bool
+guardOn ecoConfig =
+    modBy 2 (ecoConfig.test.loopCheck // 256) == 1
+
+
+{-| Returns the guard on the layouts that generating the unit `unit` may read, those that
+its key covers, when they are checked (`guardOn`). The bit of value 8 in `test.inject`
+leaves out the types named `Maybe`, to show that the check finds a read.
+-}
+guardOf : Config.EcoConfig -> Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> Maybe Layouts.Guard
+guardOf ecoConfig ctx unit specs =
+    if guardOn ecoConfig then
+        let
+            covered : Mono.LayoutMap ()
+            covered =
+                Slices.typesWithLayout ctx unit specs
+
+            isMaybe : Mono.MonoType -> Bool
+            isMaybe t =
+                case t of
+                    Mono.MCustom _ "Maybe" _ ->
+                        True
+
+                    _ ->
+                        False
+        in
+        Just
+            { unit = Units.unitLabel unit
+            , types =
+                if modBy 2 (ecoConfig.test.inject // 8) == 1 then
+                    Mono.layoutMapFoldl
+                        (\t () acc ->
+                            if isMaybe t then
+                                acc
+
+                            else
+                                Mono.layoutMapInsert t () acc
+                        )
+                        Mono.layoutMapEmpty
+                        covered
+
+                else
+                    covered
+            }
+
+    else
+        Nothing
 
 
 {-| Returns the record that the cache keeps of a generated unit.
@@ -1484,7 +1613,7 @@ unitSliceStep ecoConfig maybeState ctx unit specs =
                             ( rows, memo ) =
                                 if slicesOn ecoConfig && modBy 2 (ecoConfig.test.loopCheck // 128) == 1 then
                                     List.foldl
-                                        (\( specId, node ) ( acc, m ) -> Tuple.mapFirst (\entry -> SpecFacts.countsRow ecoConfig ctx.typeRegistry.ctorShapes specId node :: entry :: acc) (Slices.entryRow ctx specId node m))
+                                        (\( specId, node ) ( acc, m ) -> Tuple.mapFirst (\entry -> SpecFacts.countsRow ecoConfig (Layouts.allCtorShapes ctx.layouts) specId node :: entry :: acc) (Slices.entryRow ctx specId node m))
                                         ( List.reverse us.rows ++ ss.rows, memo0 )
                                         specs
 
@@ -1840,8 +1969,9 @@ and the census with the times.
 
 Without `Config.bundleOn` that is the shared unit (the kernel declarations, then the
 type information) and the link unit (the main entry), whose ops are not sorted. With it,
-that is the units of the type descriptor pool (`descPoolUnits`), and then the link unit
-with its own kernel declarations. The fragment cache is not used for any of them.
+that is the units of the type descriptor pool (`descPoolUnits`), which can come from the
+fragment cache (`emitPoolUnits`), and then the link unit with its own kernel declarations,
+which is never kept there.
 
 -}
 finishUnits :
@@ -1850,10 +1980,10 @@ finishUnits :
     -> List Mono.PortRegistration
     -> Maybe Mono.SpecId
     -> Maybe Mono.MonoType
-    -> (UnitOut -> s -> Task Never s)
+    -> Writer s
     -> ( Loop s, List ( String, Int ) )
     -> Task Never ( s, TypeCensus )
-finishUnits ecoConfig main ports flagsDecoder flagsType emit ( st, tableTimes ) =
+finishUnits ecoConfig main ports flagsDecoder flagsType writer ( st, tableTimes ) =
     let
         bundle =
             Config.bundleOn ecoConfig.names
@@ -1893,13 +2023,14 @@ finishUnits ecoConfig main ports flagsDecoder flagsType emit ( st, tableTimes ) 
                             in
                             [ { unit = Units.sharedUnit, ops = ops, fresh = ops } ]
                 in
-                timeTask
-                    (\() ->
-                        List.foldl (\u acc -> acc |> Task.andThen (emit u)) (Task.succeed st.out) before
-                            |> Task.andThen (emit linkOut)
-                    )
+                emitPoolUnits ecoConfig writer before { out = st.out, cache = st.cache, slices = st.slices, made = 0, emitMs = 0 }
+                    |> Task.andThen
+                        (\pool ->
+                            timeTask (\() -> writer.emit linkOut pool.out)
+                                |> Task.map (\( out, linkMs ) -> ( pool, out, linkMs ))
+                        )
                     |> Task.map
-                        (\( out, emitTailMs ) ->
+                        (\( pool, out, linkMs ) ->
                             let
                                 linkLabel =
                                     Units.unitLabel Units.linkUnit
@@ -1928,20 +2059,22 @@ finishUnits ecoConfig main ports flagsDecoder flagsType emit ( st, tableTimes ) 
                                     tail.typeCensus
 
                                 ( slicesRows, sliceTimes ) =
-                                    case ( st.slices, slicesOn ecoConfig ) of
+                                    case ( pool.slices, slicesOn ecoConfig ) of
                                         ( Just ss, False ) ->
                                             ( [], [ ( "slices", ss.slicesMs ) ] )
 
                                         ( Just ss, True ) ->
                                             let
-                                                contentRows u acc =
-                                                    let
-                                                        hashes =
-                                                            opHashesOf u.ops
-                                                    in
-                                                    unitOpRows u.unit (Slices.contentUnitKey ss.stamp u.unit (List.map Tuple.second hashes)) hashes acc
+                                                poolRows u acc =
+                                                    unitOpRows u.unit (Maybe.withDefault "" (Slices.descPoolKey ss.stamp u.unit u.ops)) (opHashesOf u.ops) acc
+
+                                                linkHashes =
+                                                    opHashesOf linkOut.ops
+
+                                                linkKey =
+                                                    Slices.contentUnitKey ss.stamp linkOut.unit (List.map Tuple.second linkHashes)
                                             in
-                                            ( List.reverse (List.foldl contentRows ss.rows (before ++ [ linkOut ]))
+                                            ( List.reverse (unitOpRows linkOut.unit linkKey linkHashes (List.foldl poolRows ss.rows before))
                                             , [ ( "slices", ss.slicesMs ), ( "op hashes", ss.opHashMs ) ]
                                             )
 
@@ -1949,7 +2082,7 @@ finishUnits ecoConfig main ports flagsDecoder flagsType emit ( st, tableTimes ) 
                                             ( [], [] )
 
                                 cacheTimes =
-                                    case st.cache of
+                                    case pool.cache of
                                         Just cache ->
                                             [ ( "cache lookup", cache.lookupMs ), ( "cache replay", cache.replayMs ), ( "cache write", cache.writeMs ) ]
 
@@ -1959,7 +2092,7 @@ finishUnits ecoConfig main ports flagsDecoder flagsType emit ( st, tableTimes ) 
                                 fragmentsInfo =
                                     if bundle then
                                         " fragments="
-                                            ++ String.fromInt (List.length st.unitEmitMs + List.length before + 1)
+                                            ++ String.fromInt (List.length st.unitEmitMs + pool.made + 1)
                                             ++ " kernelDecls="
                                             ++ String.fromInt (Dict.size sharedAfter.firstDecls)
                                             ++ "/"
@@ -1986,19 +2119,122 @@ finishUnits ecoConfig main ports flagsDecoder flagsType emit ( st, tableTimes ) 
                                            , ( "lambda processing", st.lambdasMs )
                                            , ( "unit sorting", st.sortMs )
                                            , ( "trailer generation", tailMs )
-                                           , ( "encoding", st.emitMs + emitTailMs )
+                                           , ( "encoding", st.emitMs + pool.emitMs + linkMs )
                                            ]
                                         ++ sliceTimes
                                         ++ cacheTimes
                                 , slicesDump = slicesRows
                                 , unitsLine = Units.renderSizes st.census ++ fragmentsInfo
                                 , unitsDump = unitsDump
-                                , cacheLine = Maybe.withDefault "" (Maybe.map renderCache st.cache)
-                                , cacheUse = Maybe.map cacheUseOf st.cache
+                                , cacheLine = Maybe.withDefault "" (Maybe.map renderCache pool.cache)
+                                , guardLine =
+                                    if guardOn ecoConfig then
+                                        "lgUnits=" ++ String.fromInt st.guarded.units ++ " lgTypes=" ++ String.fromInt st.guarded.types
+
+                                    else
+                                        ""
+                                , cacheUse = Maybe.map cacheUseOf pool.cache
                               }
                             )
                         )
             )
+
+
+{-| What `emitPoolUnits` passes from one unit to the next: the writer's state `out`, the
+cache and the slice state as in `Loop`, how many units were encoded (`made`), and the time
+that took.
+-}
+type alias PoolState s =
+    { out : s
+    , cache : Maybe CacheState
+    , slices : Maybe SliceState
+    , made : Int
+    , emitMs : Int
+    }
+
+
+{-| Emits the units before the link unit, one after the other. With the fragment cache
+on, these are the units of the type descriptor pool, and each goes through the same steps
+as a unit of specs: it is looked up under its key (`Slices.descPoolKey`), and then taken
+from the cache, or encoded and written to it. Without a cache each is encoded.
+
+The time of making a key counts as time spent on slices.
+
+-}
+emitPoolUnits : Config.EcoConfig -> Writer s -> List UnitOut -> PoolState s -> Task Never (PoolState s)
+emitPoolUnits ecoConfig writer units st =
+    case units of
+        [] ->
+            Task.succeed st
+
+        u :: rest ->
+            poolKeyStep st.cache st.slices u
+                |> Task.andThen
+                    (\( slices, maybeKey ) ->
+                        cacheLookupStep st.cache u.unit maybeKey
+                            |> Task.andThen
+                                (\( cache, maybeLookup ) ->
+                                    let
+                                        counted : Maybe CacheState
+                                        counted =
+                                            if Maybe.map .state maybeLookup == Just "hit" then
+                                                Maybe.map (\c -> { c | pool = c.pool + 1 }) cache
+
+                                            else
+                                                cache
+
+                                        st1 : PoolState s
+                                        st1 =
+                                            { st | cache = counted, slices = noteLookup ecoConfig u.unit maybeLookup slices }
+                                    in
+                                    case reusable counted maybeLookup of
+                                        Just ( record, bytes ) ->
+                                            Task.succeed { st1 | out = writer.reuse { unit = u.unit, bytes = bytes, hash = record.fragment } st1.out }
+
+                                        Nothing ->
+                                            timeTask (\() -> writer.emit u st1.out)
+                                                |> Task.andThen
+                                                    (\( out, ms ) ->
+                                                        writer.last out
+                                                            |> Maybe.map (\fragment -> ( poolRecordOf u fragment, fragment ))
+                                                            |> cacheStoreStep counted u.unit maybeKey maybeLookup
+                                                            |> Task.map (\stored -> { st1 | out = out, cache = stored, made = st1.made + 1, emitMs = st1.emitMs + ms })
+                                                    )
+                                )
+                    )
+                |> Task.andThen (emitPoolUnits ecoConfig writer rest)
+
+
+{-| Returns the key of a unit of the type descriptor pool when the cache is on, with the
+slice state, to which the time of making the key is added.
+-}
+poolKeyStep : Maybe CacheState -> Maybe SliceState -> UnitOut -> Task Never ( Maybe SliceState, Maybe String )
+poolKeyStep maybeCache maybeState u =
+    case ( maybeCache, maybeState ) of
+        ( Just _, Just ss ) ->
+            timeTask (\() -> Task.succeed (Slices.descPoolKey ss.stamp u.unit u.ops))
+                |> Task.map (\( maybeKey, ms ) -> ( Just { ss | slicesMs = ss.slicesMs + ms }, maybeKey ))
+
+        _ ->
+            Task.succeed ( maybeState, Nothing )
+
+
+{-| Returns the record that the cache keeps of a unit of the type descriptor pool. The
+rest of the build needs nothing from such a unit, so the record holds no symbols and no
+types.
+-}
+poolRecordOf : UnitOut -> Bundle.Fragment -> UnitRecord
+poolRecordOf u fragment =
+    { unit = Units.unitLabel u.unit
+    , fragment = fragment.hash
+    , specs = 0
+    , ops = List.length u.ops
+    , symbols = []
+    , lambdas = []
+    , decls = []
+    , managers = []
+    , types = []
+    }
 
 
 {-| Returns the units of the type descriptor pool (`Units.typeDescUnit`) that hold

@@ -6,7 +6,7 @@ module Compiler.GenerateMlir.Context exposing
     , extractNodeSignature, signatureOf, kernelFuncSignatureFromType
     , KernelDeclInfo
     , registerKernelInstance
-    , PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec(..), SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref(..), withArity0BySpec, withCtorCensus, withReprInfo, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted, withHashedPromoted
+    , PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec(..), SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref(..), withArity0BySpec, withCtorCensus, withReprInfo, withLayoutGuard, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted, withHashedPromoted
     )
 
 {-| MLIR code generation is written as pure functions, so the state it needs
@@ -89,7 +89,7 @@ descriptions. How the output refers to a type depends on the configuration;
 
 # Promotions and constant tables
 
-@docs PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec, SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref, withArity0BySpec, withCtorCensus, withReprInfo, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted
+@docs PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec, SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref, withArity0BySpec, withCtorCensus, withReprInfo, withLayoutGuard, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted
 
 -}
 
@@ -100,11 +100,11 @@ import Compiler.GenerateMlir.CtorCensus as CtorCensus
 import Compiler.GenerateMlir.HashedSpine as HashedSpine
 import Compiler.Core.Name as Name
 import Compiler.GenerateMlir.KernelAbi as KernelAbi
+import Compiler.GenerateMlir.Layouts as Layouts exposing (Layouts)
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Kernel.Facts as KernelFacts
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.StableNames as StableNames
-import Compiler.MonoOpt.EraseWrappers as EraseWrappers
 import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Dict
 import Hash
@@ -314,8 +314,8 @@ function is still emitted.
 `entryMainSpec` is the SpecId of the program's `main` (`Mono.MainInfo`); a `main`
 of any other module is an ordinary top-level value.
 
-`nullable` and `tagged` are the tables of `Mono.ReprInfo` with those names, and
-the type registry holds them too.
+`layouts` says how each custom type is represented. `nullableInfo`, `tagFormOf` and
+`isTagged` read it for the code of a unit.
 
 -}
 type alias Context =
@@ -350,8 +350,7 @@ type alias Context =
     , listTemplates : ListTemplate.Templates
     , entryMainSpec : Maybe Mono.SpecId
     , ctorCensus : CtorCensus.Table
-    , nullable : Mono.LayoutMap Mono.NullableInfo
-    , tagged : Mono.LayoutMap (List ( Name.Name, Mono.TagForm ))
+    , layouts : Layouts
     }
 
 
@@ -376,11 +375,7 @@ What a TypeId is depends on the configuration.
 newest first. Types that differ only in lambda sets, or in anything else that
 `Mono.LayoutMap` ignores, are one registered type.
 
-`ctorShapes` holds constructors of custom types, by type. `printShapes`,
-`erasedKeys`, `nullable` and `tagged` are the tables of `Mono.ReprInfo`, and
-`erasable` is made from the first two. `printShapes` holds the constructors as
-they were before wrapper types were erased, so that `Debug.toString` can print the
-wrappers.
+`layouts` is the `layouts` of the context, kept here for what describes a type.
 
 `used`, when it is `Just`, collects by TypeId the types asked for since it was
 last emptied (`collectUsedTypes`).
@@ -394,12 +389,7 @@ type alias TypeRegistry =
     , typeKeyCollisions : Int
     , typeDescPairs : Dict.Dict Int ( Int, Int )
     , typePairsUsed : Dict.Dict ( Int, Int ) Mono.MonoType
-    , ctorShapes : Mono.LayoutMap (List Mono.CtorShape)
-    , printShapes : Mono.LayoutMap (List Mono.CtorShape)
-    , erasedKeys : Mono.LayoutMap ()
-    , erasable : EraseWrappers.Erasable
-    , nullable : Mono.LayoutMap Mono.NullableInfo
-    , tagged : Mono.LayoutMap (List ( Name.Name, Mono.TagForm ))
+    , layouts : Layouts
     , repOverride : Dict.Dict Int Mono.MonoType -- see `noteRepresentative`
     , repSwaps : Int -- how many times the probe changed a representative
     , used : Maybe (Dict.Dict Int Mono.MonoType)
@@ -467,12 +457,17 @@ type alias PendingLambda =
 
 
 {-| Creates a context with zeroed counters, empty scope and accumulators, the
-given registry of specializations and signature table, and the given constructor
-shapes in its type registry. The other tables are empty and `ecoConfig` is
+given registry of specializations and signature table, and the layouts made from
+the given constructor shapes. The other tables are empty and `ecoConfig` is
 `Config.default`, until a `with*` function installs them.
 -}
 initContext : Mono.SpecializationRegistry -> Array (Maybe FuncSignature) -> Mono.LayoutMap (List Mono.CtorShape) -> Context
 initContext registry signatures initialCtorShapes =
+    let
+        layouts : Layouts
+        layouts =
+            Layouts.fromCtorShapes initialCtorShapes
+    in
     { nextVar = 0
     , nextOpId = 0
     , registry = registry
@@ -483,10 +478,7 @@ initContext registry signatures initialCtorShapes =
     , currentLetSiblings = Dict.empty
     , kernelDecls = Dict.empty
     , ecoSystemManagers = Set.empty
-    , typeRegistry =
-        { emptyTypeRegistry
-            | ctorShapes = initialCtorShapes
-        }
+    , typeRegistry = { emptyTypeRegistry | layouts = layouts }
     , decoderExprs = Dict.empty
     , currentFuncName = ""
     , localFnOrdinal = 0
@@ -507,8 +499,7 @@ initContext registry signatures initialCtorShapes =
     , listTemplates = ListTemplate.empty
     , entryMainSpec = Nothing
     , ctorCensus = CtorCensus.empty
-    , nullable = Mono.layoutMapEmpty
-    , tagged = Mono.layoutMapEmpty
+    , layouts = layouts
     }
 
 
@@ -587,30 +578,19 @@ emptyTypeRegistry =
     , typeKeyCollisions = 0
     , typeDescPairs = Dict.empty
     , typePairsUsed = Dict.empty
-    , ctorShapes = Mono.layoutMapEmpty
-    , printShapes = Mono.layoutMapEmpty
-    , erasedKeys = Mono.layoutMapEmpty
-    , erasable = EraseWrappers.erasableFromList []
+    , layouts = Layouts.empty
     , repOverride = Dict.empty
     , repSwaps = 0
     , used = Nothing
-    , nullable = Mono.layoutMapEmpty
-    , tagged = Mono.layoutMapEmpty
     }
 
 
-{-| Returns the constructors that the custom type `mt` is described with: from
-`printShapes` when it has the type, else from `ctorShapes`. The list is empty when
-neither has it.
+{-| Returns the constructors that the custom type `mt` is described with
+(`Layouts.describedShapes`).
 -}
 printShapesOf : TypeRegistry -> Mono.MonoType -> List Mono.CtorShape
 printShapesOf reg mt =
-    case Mono.layoutMapGet mt reg.printShapes of
-        Just shapes ->
-            shapes
-
-        Nothing ->
-            Mono.layoutMapGet mt reg.ctorShapes |> Maybe.withDefault []
+    Layouts.describedShapes mt reg.layouts
 
 
 {-| Returns the context with the graph's tables of changed representations
@@ -618,141 +598,68 @@ installed, in the context and in its type registry.
 -}
 withReprInfo : Mono.ReprInfo -> Context -> Context
 withReprInfo repr ctx =
+    ctx |> withLayouts (Layouts.withReprInfo repr ctx.layouts)
+
+
+{-| Returns the context with a guard on the layouts that the code of a unit may read, or
+with none (`Layouts.withGuard`).
+-}
+withLayoutGuard : Maybe Layouts.Guard -> Context -> Context
+withLayoutGuard guard ctx =
+    ctx |> withLayouts (Layouts.withGuard guard ctx.layouts)
+
+
+{-| Returns the context with the layouts `layouts`, in it and in its type registry.
+-}
+withLayouts : Layouts -> Context -> Context
+withLayouts layouts ctx =
     let
         reg =
             ctx.typeRegistry
     in
-    { ctx
-        | typeRegistry =
-            { reg
-                | printShapes = repr.printShapes
-                , erasedKeys = repr.erasedKeys
-                , erasable = erasableOf repr
-                , nullable = repr.nullable
-                , tagged = repr.tagged
-            }
-        , nullable = repr.nullable
-        , tagged = repr.tagged
-    }
-
-
-{-| Returns the erased wrapper types, each with its field's type from before
-erasure, in the form `EraseWrappers.eraseType` takes.
--}
-erasableOf : Mono.ReprInfo -> EraseWrappers.Erasable
-erasableOf repr =
-    Mono.layoutMapFoldl
-        (\key _ acc ->
-            case Mono.layoutMapGet key repr.printShapes of
-                Just [ { fieldTypes } ] ->
-                    case fieldTypes of
-                        [ field ] ->
-                            ( key, field ) :: acc
-
-                        _ ->
-                            acc
-
-                _ ->
-                    acc
-        )
-        []
-        repr.erasedKeys
-        |> EraseWrappers.erasableFromList
+    { ctx | layouts = layouts, typeRegistry = { reg | layouts = layouts } }
 
 
 {-| Returns the tag and form of the constructor `ctorName` of `t` when `t` is a
 tagged union (`Mono.TagForm`), and `Nothing` when it is not or has no such
-constructor.
+constructor. `reader` names the caller (`Compiler.GenerateMlir.Layouts`).
 -}
-tagFormOf : Context -> Mono.MonoType -> Name.Name -> Maybe ( Int, Mono.TagForm )
-tagFormOf ctx t ctorName =
-    case t of
-        Mono.MCustom _ _ _ ->
-            case Mono.layoutMapGet t ctx.tagged of
-                Just forms ->
-                    case ( List.filter (\( n, _ ) -> n == ctorName) forms, Mono.layoutMapGet t ctx.typeRegistry.ctorShapes ) of
-                        ( ( _, form ) :: _, Just shapes ) ->
-                            case List.filter (\sh -> sh.name == ctorName) shapes of
-                                sh :: _ ->
-                                    Just ( sh.tag, form )
-
-                                [] ->
-                                    Nothing
-
-                        _ ->
-                            Nothing
-
-                Nothing ->
-                    Nothing
-
-        _ ->
-            Nothing
+tagFormOf : String -> Context -> Mono.MonoType -> Name.Name -> Maybe ( Int, Mono.TagForm )
+tagFormOf reader ctx t ctorName =
+    Layouts.tagForm reader t ctorName ctx.layouts
 
 
-{-| Returns whether `t` is a tagged union (`Mono.TagForm`).
+{-| Returns whether `t` is a tagged union (`Mono.TagForm`). `reader` names the caller
+(`Compiler.GenerateMlir.Layouts`).
 -}
-isTagged : Context -> Mono.MonoType -> Bool
-isTagged ctx t =
-    case t of
-        Mono.MCustom _ _ _ ->
-            Mono.layoutMapMember t ctx.tagged
-
-        _ ->
-            False
+isTagged : String -> Context -> Mono.MonoType -> Bool
+isTagged reader ctx t =
+    Layouts.isTagged reader t ctx.layouts
 
 
-{-| Returns the constructor forms of `printType`, a registered type that can
-mention erased wrapper types, when its erased form is a tagged union. Returns
-`Nothing` otherwise, and also when `printType` is itself an erased wrapper.
+{-| Returns the constructor forms that the registered type `printType` is described with
+(`Layouts.describedTagForms`).
 -}
 taggedOfPrintType : TypeRegistry -> Mono.MonoType -> Maybe (List ( Name.Name, Mono.TagForm ))
 taggedOfPrintType reg printType =
-    case printType of
-        Mono.MCustom _ _ _ ->
-            if Mono.layoutMapMember printType reg.erasedKeys then
-                Nothing
-
-            else
-                Mono.layoutMapGet (EraseWrappers.eraseType reg.erasable printType) reg.tagged
-
-        _ ->
-            Nothing
+    Layouts.describedTagForms printType reg.layouts
 
 
-{-| Returns how `printType`, a registered type that can mention erased wrapper
-types, is represented when its erased form is nullable. The lookup needs the
-erased form, since `nullable` holds `Maybe String` and not `Maybe (Box String)`.
-
-Returns `Nothing` for any other type, and when `printType` is itself an erased wrapper. Its field's type
-carries the representation, so `type W = W (Maybe String)` is described as a
-wrapper although its erased form is nullable.
-
+{-| Returns how the registered type `printType` is described when its erased form is
+nullable (`Layouts.describedNullable`).
 -}
 nullableOfPrintType : TypeRegistry -> Mono.MonoType -> Maybe Mono.NullableInfo
 nullableOfPrintType reg printType =
-    case printType of
-        Mono.MCustom _ _ _ ->
-            if Mono.layoutMapMember printType reg.erasedKeys then
-                Nothing
-
-            else
-                Mono.layoutMapGet (EraseWrappers.eraseType reg.erasable printType) reg.nullable
-
-        _ ->
-            Nothing
+    Layouts.describedNullable printType reg.layouts
 
 
 {-| Returns how the type `t` is represented when `Compiler.MonoOpt.NullableMaybe`
-made it nullable, and `Nothing` otherwise.
+made it nullable, and `Nothing` otherwise. `reader` names the caller
+(`Compiler.GenerateMlir.Layouts`).
 -}
-nullableInfo : Context -> Mono.MonoType -> Maybe Mono.NullableInfo
-nullableInfo ctx t =
-    case t of
-        Mono.MCustom _ _ _ ->
-            Mono.layoutMapGet t ctx.nullable
-
-        _ ->
-            Nothing
+nullableInfo : String -> Context -> Mono.MonoType -> Maybe Mono.NullableInfo
+nullableInfo reader ctx t =
+    Layouts.nullable reader t ctx.layouts
 
 
 {-| Returns the TypeId of `monoType`, registering it first if it is new.

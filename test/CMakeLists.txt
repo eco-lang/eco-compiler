@@ -257,6 +257,7 @@ add_executable(test
         kernel/BrowserKernelTest.cpp
         kernel/BytesKernelTest.cpp
         kernel/DebugKernelTest.cpp
+        kernel/ExecutableHashTest.cpp
         kernel/IntArithTest.cpp
         kernel/ListSortKernelTest.cpp
         kernel/JsArrayKernelTest.cpp
@@ -386,6 +387,10 @@ target_link_libraries(test LLVMOrcDebugging)
 # JitTooling/* (plans/eco-run-jit-15-tooling-and-release.md): the code map, the crash reporter and
 # eco-run's tooling functions (JitTooling.cpp, in EcoRunDriver).
 target_link_libraries(test EcoRunDriver EcoRunCrashReport)
+# ExecutableHash reads the test binary's own build id.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test PRIVATE "LINKER:--build-id=sha1")
+endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     # HEAP_101 (plans/eco-run-jit-08-jit-frame-walk.md): stand-ins for JIT frames (frame
@@ -743,7 +748,8 @@ endif()
 # The gate of the solver's work loop (test/scripts/check-loop.sh; plans/incremental-front-end-05-skip-global-
 # phase.md, R1 to R3 and S1): every E2E program compiled with `test.loopCheck`, which marks the live specs along the
 # logged demands, translates each spec again on its own, stopping at a read of the program that the spec's record does not name,
-# and rebuilds the run-wide tables from each spec's part.
+# and rebuilds the run-wide tables from each spec's part. The back end stops at a read of a type's layout that the key of the unit
+# does not cover (CGEN_118; plans/incremental-build-costs-05-layout-in-slices.md).
 # Local only, not part of check or full. Needs LOOP_ECO (a native eco); LOOP_SEEDS, LOOP_CHECKS, LOOP_FILTER,
 # LOOP_SELF, LOOP_SAMPLE, LOOP_MODE and JOBS pass through.
 if(NOT WIN32)
@@ -772,7 +778,8 @@ endif()
 
 # The gate of the MLIR fragment cache on disk (test/scripts/check-unit-cache.py; plans/incremental-front-end-04-
 # mlir-fragment-cache.md, C4 and C5): programs compiled with the cache cold, warm and with its files damaged, whose output must
-# be that of a build without the cache, and a program edited with a warm cache; in optimized and in development mode. Local only. Needs CACHE_ECO (a native eco).
+# be that of a build without the cache, and the programs of test/read-set and test/layout-set edited with a warm cache; in optimized
+# and in development mode. Local only. Needs CACHE_ECO (a native eco).
 if(NOT WIN32)
     set(_unit_cache ${CMAKE_SOURCE_DIR}/test/scripts/check-unit-cache.py --eco $$CACHE_ECO)
     # The sweep of the store both caches are kept in; part of state-file too.

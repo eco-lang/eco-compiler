@@ -17,7 +17,24 @@ What the tests establish:
   - "verify": with the same edit, translating everything finds no record that
     holds and differs, and every stored node can be read back and does not differ
     from the one translated, source positions aside.
-  - "file: round trip": the file parses and is written again as the same bytes.
+  - "verify: a file that a clean build would not write": verify fails on a file
+    whose records all hold, and which a build would therefore leave in place, when
+    its bytes are not those of a run from nothing.
+  - "a section is copied": after the edit, which leaves the section of the
+    accessors alone, some sections are copied as bytes, and the file is still
+    that of a run from nothing.
+  - "a section with a spec that no write names": a section that lists a spec
+    without a record, which nothing names any more, is not copied, although all
+    its records hold.
+  - "verify: sections that would be copied" and "verify: a section that would be
+    copied and is not the one made": verify compares the sections that a build
+    would copy with those made from nothing, and fails when one differs.
+  - "file: round trip": the file and each of its sections parse and are written
+    again as the same bytes.
+  - "file: sections": the accessors have a section of their own, and the section
+    of the module names a spec of another.
+  - "file: two specs under one key": a file in which two specs have one filing
+    key is not used, and the run says so.
   - "file: cut short": no proper prefix of the file parses.
   - "unreadable file": given bytes that are no state file, a run takes no record
     and writes what a run from nothing writes.
@@ -34,7 +51,7 @@ Among what is not tested: the configurations in which a build leaves the file of
 import Bytes exposing (Bytes)
 import Bytes.Decode as BD
 import Bytes.Encode as BE
-import Compiler.AST.SourceBuilder exposing (TypedDef, binopsExpr, callExpr, intExpr, lambdaExpr, listExpr, makeModuleWithTypedDefs, pVar, qualVarExpr, tLambda, tType, varExpr)
+import Compiler.AST.SourceBuilder exposing (TypedDef, accessorExpr, binopsExpr, callExpr, intExpr, lambdaExpr, listExpr, makeModuleWithTypedDefs, pVar, qualVarExpr, recordExpr, tLambda, tType, varExpr)
 import Compiler.Config as Config
 import Compiler.IR.Source as Src
 import Compiler.Monomorphize.Solver.SpecState as SpecState
@@ -78,11 +95,85 @@ suite =
                     |> Result.andThen (\file -> run Config.CacheVerify (Just file) after)
                     |> Result.map (\out -> ( count "wrong" out, count "differ" out, count "unread" out ))
                     |> Expect.equal (Ok ( 0, 0, 0 ))
+        , test "verify: a file that a clean build would not write" <|
+            \_ ->
+                fileOf before
+                    |> Result.andThen (forge "eco/example/TestMod" unusedString)
+                    |> Result.map (\file -> failure (run Config.CacheVerify (Just file) before))
+                    |> Expect.equal (Ok True)
+        , test "a section is copied" <|
+            \_ ->
+                Result.map2
+                    (\file clean ->
+                        run Config.CacheOn (Just file) after
+                            |> Result.map (\out -> ( Maybe.map ints out.bytes == Just (ints clean), count "copied" out > 0, count "copied" out < count "sections" out ))
+                    )
+                    (fileOf before)
+                    (fileOf after)
+                    |> Result.andThen identity
+                    |> Expect.equal (Ok ( True, True, True ))
+        , test "a section with a spec that no write names" <|
+            \_ ->
+                Result.map3
+                    (\file forged clean ->
+                        Result.map2
+                            (\out outForged -> ( Maybe.map ints outForged.bytes == Just (ints clean), count "copied" out - count "copied" outForged ))
+                            (run Config.CacheOn (Just file) after)
+                            (run Config.CacheOn (Just forged) after)
+                    )
+                    (fileOf before)
+                    (fileOf before |> Result.andThen (forge "" unnamedSpec))
+                    (fileOf after)
+                    |> Result.andThen identity
+                    |> Expect.equal (Ok ( True, 1 ))
+        , test "verify: sections that would be copied" <|
+            \_ ->
+                fileOf before
+                    |> Result.andThen (\file -> run Config.CacheVerify (Just file) after)
+                    |> Result.map (\out -> ( count "sameSections" out > 0, count "staleSections" out ))
+                    |> Expect.equal (Ok ( True, 0 ))
+        , test "verify: a section that would be copied and is not the one made" <|
+            \_ ->
+                fileOf before
+                    |> Result.andThen (forge "" unusedString)
+                    |> Result.map (\file -> failure (run Config.CacheVerify (Just file) after))
+                    |> Expect.equal (Ok True)
         , test "file: round trip" <|
             \_ ->
                 fileOf before
-                    |> Result.map (\file -> Maybe.map (SpecState.encode >> ints) (SpecState.parse file) == Just (ints file))
-                    |> Expect.equal (Ok True)
+                    |> Result.map
+                        (\file ->
+                            ( Maybe.map (SpecState.encode >> ints) (SpecState.parse file) == Just (ints file)
+                            , sectionsOf file
+                                |> List.map (\( _, bytes ) -> Maybe.map (SpecState.encodeSection >> ints) (SpecState.parseSection bytes) == Just (ints bytes))
+                                |> List.all identity
+                            )
+                        )
+                    |> Expect.equal (Ok ( True, True ))
+        , test "file: sections" <|
+            \_ ->
+                fileOf before
+                    |> Result.map
+                        (\file ->
+                            ( List.map Tuple.first (sectionsOf file) |> List.filter (\home -> List.member home [ "", "eco/example/TestMod" ])
+                            , sectionsOf file
+                                |> List.filterMap (\( home, bytes ) -> Maybe.map (\section -> ( home, section.outside /= [] )) (SpecState.parseSection bytes))
+                                |> List.filter (\( home, _ ) -> home == "eco/example/TestMod")
+                            )
+                        )
+                    |> Expect.equal (Ok ( [ "", "eco/example/TestMod" ], [ ( "eco/example/TestMod", True ) ] ))
+        , test "file: two specs under one key" <|
+            \_ ->
+                fileOf before
+                    |> Result.andThen
+                        (\file ->
+                            SpecState.parse file
+                                |> Maybe.map (\f -> SpecState.encode { f | sections = f.sections ++ f.sections })
+                                |> Result.fromMaybe "the file cannot be parsed"
+                        )
+                    |> Result.andThen (\file -> run Config.CacheOn (Just file) before)
+                    |> Result.map (\out -> ( count "taken" out, count "duplicateKeys" out > 0 ))
+                    |> Expect.equal (Ok ( 0, True ))
         , test "file: cut short" <|
             \_ ->
                 fileOf before
@@ -139,6 +230,69 @@ runWith : { mode : Config.UnitCache, bytes : Maybe Bytes, artefact : String, def
 runWith input program =
     Pipeline.runSolverWithState input program
         |> Result.map Tuple.second
+
+
+{-| Tells whether a run failed because of its state file.
+-}
+failure : Result String a -> Bool
+failure result =
+    case result of
+        Ok _ ->
+            False
+
+        Err message ->
+            String.contains "MONO_043" message
+
+
+{-| Returns the sections of a file, or none if it cannot be parsed.
+-}
+sectionsOf : Bytes -> List ( String, Bytes )
+sectionsOf file =
+    Maybe.withDefault [] (Maybe.map .sections (SpecState.parse file))
+
+
+{-| Returns the file with the section of `home` changed by `change`. It is an
+error when the file has no such section.
+-}
+forge : String -> (SpecState.Section -> SpecState.Section) -> Bytes -> Result String Bytes
+forge home change file =
+    let
+        changedSection : ( String, Bytes ) -> ( String, Bytes )
+        changedSection ( name, bytes ) =
+            if name == home then
+                ( name, Maybe.withDefault bytes (Maybe.map (change >> SpecState.encodeSection) (SpecState.parseSection bytes)) )
+
+            else
+                ( name, bytes )
+    in
+    case SpecState.parse file of
+        Just f ->
+            if List.member home (List.map Tuple.first f.sections) then
+                Ok (SpecState.encode { f | sections = List.map changedSection f.sections })
+
+            else
+                Err ("the file has no section of " ++ home)
+
+        Nothing ->
+            Err "the file cannot be parsed"
+
+
+{-| Adds a string that nothing uses to a section.
+-}
+unusedString : SpecState.Section -> SpecState.Section
+unusedString section =
+    { section | strings = section.strings ++ [ "a string that nothing uses" ] }
+
+
+{-| Adds a spec without a record to the section of the accessors: the accessor of
+another field, with the filing type of a spec that is there.
+-}
+unnamedSpec : SpecState.Section -> SpecState.Section
+unnamedSpec section =
+    { section
+        | strings = section.strings ++ [ "forgotten" ]
+        , specs = section.specs ++ List.map (\spec -> { spec | names = [ List.length section.strings ], key = ( 1, 2 ), body = Nothing }) (List.take 1 section.specs)
+    }
 
 
 {-| Runs `program` from nothing and then again with the definitions file of the
@@ -229,6 +383,20 @@ hs =
     }
 
 
+{-| `vs n = List.length (List.map .v [ { v = n } ])`. The accessor function `.v`
+is in a section of the file of its own.
+-}
+vs : TypedDef
+vs =
+    { name = "vs"
+    , args = [ pVar "n" ]
+    , tipe = tLambda int int
+    , body =
+        callExpr (qualVarExpr "List" "length")
+            [ callExpr (qualVarExpr "List" "map") [ accessorExpr "v", listExpr [ recordExpr [ ( "v", varExpr "n" ) ] ] ] ]
+    }
+
+
 {-| Builds `List.length (List.map (\h -> h 1) (name y))`.
 -}
 applied : String -> Src.Expr
@@ -237,13 +405,21 @@ applied name =
         [ callExpr (qualVarExpr "List" "map") [ lambdaExpr [ pVar "h" ] (callExpr (varExpr "h") [ intExpr 1 ]), callExpr (varExpr name) [ varExpr "y" ] ] ]
 
 
-{-| The program before the edit: `fs`, and a `testValue` that uses it.
+{-| Builds `vs y + e`.
+-}
+plusVs : Src.Expr -> Src.Expr
+plusVs e =
+    binopsExpr [ ( callExpr (varExpr "vs") [ varExpr "y" ], "+" ) ] e
+
+
+{-| The program before the edit: `fs`, `vs`, and a `testValue` that uses them.
 -}
 before : Src.Module
 before =
     makeModuleWithTypedDefs "TestMod"
         [ fs
-        , { name = "testValue", args = [ pVar "y" ], tipe = tLambda int int, body = applied "fs" }
+        , vs
+        , { name = "testValue", args = [ pVar "y" ], tipe = tLambda int int, body = plusVs (applied "fs") }
         ]
 
 
@@ -253,7 +429,8 @@ changed : Src.Module
 changed =
     makeModuleWithTypedDefs "TestMod"
         [ fs
-        , { name = "testValue", args = [ pVar "y" ], tipe = tLambda int int, body = binopsExpr [ ( applied "fs", "+" ) ] (intExpr 1) }
+        , vs
+        , { name = "testValue", args = [ pVar "y" ], tipe = tLambda int int, body = plusVs (binopsExpr [ ( applied "fs", "+" ) ] (intExpr 1)) }
         ]
 
 
@@ -265,5 +442,6 @@ after =
     makeModuleWithTypedDefs "TestMod"
         [ hs
         , fs
-        , { name = "testValue", args = [ pVar "y" ], tipe = tLambda int int, body = binopsExpr [ ( applied "fs", "+" ) ] (applied "hs") }
+        , vs
+        , { name = "testValue", args = [ pVar "y" ], tipe = tLambda int int, body = plusVs (binopsExpr [ ( applied "fs", "+" ) ] (applied "hs")) }
         ]

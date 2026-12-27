@@ -14,13 +14,17 @@ eco/system's `Environment` takes none from the host: the runtime builds the
 `Environment` by calling `System.environmentInit` with `()`. Any other entry has
 no flags.
 
-`assignIn` turns a `TOpt.GlobalGraph Name` into an `Assigned` value in two
+`assignIn` turns a `TOpt.GlobalGraph SharedType.Var` into an `Assigned` value in two
 steps. First, for an `Environment` program only, it adds the _flags init_: a
 synthetic `Define` named `flagsDecoderName` (`main$flagsDecoder`) in the
 entry's home module, whose body is a reference to `System.environmentInit`.
 Then it runs `AssignMVarIds.assignIds`, whose module docstring describes the
 ids. The node is built with names and so is inserted before the ids are
 assigned.
+
+Before the assignment a type in the graph may be marked as shared
+(`Compiler.IR.Typed.SharedType`), so the entry's type is expanded before it is
+looked at.
 
 The entry is the `Define` or `TrackedDefine` with a given name in a given root
 module. An entry of another kind, such as one in a recursive group, is not found.
@@ -40,9 +44,10 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Canonical.Alias as Type
 import Compiler.IR.Runtime.EcoEnvironment as EcoEnvironment
 import Compiler.IR.Typed.Optimized as TOpt
-import Compiler.LocalOpt.Typed.Names as Names
+import Compiler.IR.Typed.SharedType as SharedType
 import Compiler.PreMono.AssignMVarIds as AssignMVarIds
 import Data.Map as DMap
+import Data.Set as EverySet
 
 
 {-| A typed graph after id assignment, with the id supplies as the assignment left
@@ -94,7 +99,7 @@ The pair is passed to `AssignMVarIds.assignIds` as its `useSolverRoots` and
 `censusOn` arguments.
 
 -}
-assignIn : ( Bool, Bool ) -> ModuleName.Canonical -> Name -> TOpt.GlobalGraph Name -> Assigned
+assignIn : ( Bool, Bool ) -> ModuleName.Canonical -> Name -> TOpt.GlobalGraph SharedType.Var -> Assigned
 assignIn ( useSolverRoots, censusOn ) entryHome entryPointName graph =
     let
         ( graphWithFlags, flagsKind ) =
@@ -151,14 +156,14 @@ and the kind of the entry's flags, as `classifyFlags` decides for the entry name
 The entry is the `Define` or `TrackedDefine` with that name in `entryHome`.
 
 -}
-insertFlagsInitNode : ModuleName.Canonical -> Name -> TOpt.GlobalGraph Name -> ( TOpt.GlobalGraph Name, FlagsKind )
+insertFlagsInitNode : ModuleName.Canonical -> Name -> TOpt.GlobalGraph SharedType.Var -> ( TOpt.GlobalGraph SharedType.Var, FlagsKind )
 insertFlagsInitNode entryHome entryPointName ((TOpt.GlobalGraph nodes _ _ _) as graph) =
     case findEntryPointId entryHome entryPointName nodes of
         Nothing ->
             ( graph, None )
 
         Just ( _, tipe ) ->
-            classifyFlags entryHome tipe graph
+            classifyFlags entryHome (SharedType.expand tipe) graph
 
 
 {-| Classifies the flags of an entry in `home` of type `tipe`.
@@ -170,33 +175,30 @@ in `home`, whose body is a reference to `System.environmentInit`, and is
 `Environment`. Any other `Program` is `Host`, and any other type `None`.
 
 -}
-classifyFlags : ModuleName.Canonical -> Can.Type Name -> TOpt.GlobalGraph Name -> ( TOpt.GlobalGraph Name, FlagsKind )
+classifyFlags : ModuleName.Canonical -> Can.Type Name -> TOpt.GlobalGraph SharedType.Var -> ( TOpt.GlobalGraph SharedType.Var, FlagsKind )
 classifyFlags home tipe ((TOpt.GlobalGraph nodes fields annots roots) as graph) =
     case Type.deepDealias tipe of
         Can.TType hm nm [ flagsType, _, _ ] ->
             if hm == ModuleName.platform && nm == Name.program then
                 if EcoEnvironment.isEnvironmentFlags tipe then
                     let
-                        initCanType : Can.Type Name
-                        initCanType =
-                            Can.tLambda Can.TUnit flagsType
+                        initMeta : TOpt.Meta SharedType.Var
+                        initMeta =
+                            { tipe = SharedType.fromNames (Can.tLambda Can.TUnit flagsType), tvar = Nothing }
 
-                        ( deps, initExpr ) =
-                            Names.run
-                                (Names.registerGlobal A.zero
-                                    EcoEnvironment.systemHome
-                                    EcoEnvironment.environmentInitName
-                                    initCanType
-                                    Nothing
-                                )
+                        environmentInit : TOpt.Global
+                        environmentInit =
+                            TOpt.Global EcoEnvironment.systemHome EcoEnvironment.environmentInitName
 
                         initGlobal : TOpt.Global
                         initGlobal =
                             TOpt.Global home flagsDecoderName
 
-                        node : TOpt.Node Name
+                        node : TOpt.Node SharedType.Var
                         node =
-                            TOpt.Define initExpr deps { tipe = initCanType, tvar = Nothing }
+                            TOpt.Define (TOpt.VarGlobal A.zero environmentInit initMeta)
+                                (EverySet.insert TOpt.toComparableGlobal environmentInit EverySet.empty)
+                                initMeta
                     in
                     ( TOpt.GlobalGraph (DMap.insert TOpt.toComparableGlobal initGlobal node nodes) fields annots roots
                     , Environment initGlobal

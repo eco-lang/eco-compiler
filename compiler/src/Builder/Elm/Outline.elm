@@ -2,7 +2,7 @@ module Builder.Elm.Outline exposing
     ( Outline(..), AppOutline(..), AppOutlineData, PkgOutline(..), PkgOutlineData
     , SrcDir(..), srcDirEncoder, srcDirDecoder
     , Exposed(..), flattenExposed
-    , read, write
+    , read, parseAndValidateOutline, write
     , Decoder, decoder
     , getAllModulePaths
     , defaultSummary
@@ -49,7 +49,7 @@ and of its dependencies.
 
 # File Operations
 
-@docs read, write
+@docs read, parseAndValidateOutline, write
 
 
 # JSON Decoding

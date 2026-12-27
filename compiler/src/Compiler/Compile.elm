@@ -64,10 +64,10 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Optimized as Opt
 import Compiler.IR.Source as Src
-import Compiler.IR.Typed.TypeIntern as TypeIntern
 import Compiler.IR.Typed.Canonical as TCan
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
+import Compiler.IR.Typed.TypeIntern as TypeIntern
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.LocalOpt.Erased.Module as Optimize
 import Compiler.LocalOpt.Erased.Names as ErasedNames
@@ -104,8 +104,10 @@ type Artifacts
 
 {-| What the typed path produces for one module.
 
-Function arrows in `annotations` are stamped where
-`SolverRoots.stampArrowRootsInAnnotation` matches them with the solver's types.
+`annotations` are the solver's, with no arrow stamped, because the module's
+interface is built from them: a stamp is an index into this module's solver
+state, which an edit that no importer can see may shift. The stamped annotations
+are in `typedObjects`.
 `objects` is not an erased graph of the module. It is `Opt.typedPathStub`, which
 records only whether the module has a `main`. `typedObjects` is the typed local
 graph. `typeEnv` holds the custom types and type aliases the module declares.
@@ -217,7 +219,7 @@ compileTyped pkg ifaces modul =
                             |> Task.andThen
                                 (\census ->
                                     case typeCheckTyped modul canonical census of
-                                        Ok { annotations, typedCanonical, nodeTypes, kernelEnv, nodeVars, annotationVars, allSchemeRoots, stampWalked, stampSkipped, annWalked, typeIds } ->
+                                        Ok { annotations, interfaceAnnotations, typedCanonical, nodeTypes, kernelEnv, nodeVars, annotationVars, allSchemeRoots, stampWalked, stampSkipped, annWalked, typeIds } ->
                                             emitStampGuard census modName stampWalked stampSkipped annWalked
                                                 |> Task.andThen
                                                     (\_ -> phase)
@@ -240,7 +242,7 @@ compileTyped pkg ifaces modul =
                                                                                         in
                                                                                         TypedArtifacts
                                                                                             { canonical = canonical
-                                                                                            , annotations = annotations
+                                                                                            , annotations = interfaceAnnotations
                                                                                             , objects =
                                                                                                 case typedObjects of
                                                                                                     TOpt.LocalGraph d ->
@@ -350,6 +352,8 @@ The parts of a successful result are:
     variable is stamped against it, as `SolverRoots.stampArrowRoots` describes. An
     arrow that is not matched with a function type of the solver keeps the slot it
     had.
+  - `interfaceAnnotations`, the same annotations before stamping, for the
+    module's interface.
   - `typedCanonical`, the module with those node types put on its definitions'
     bodies.
   - `nodeVars` and `annotationVars`, the solver variables of the nodes and of
@@ -375,6 +379,7 @@ typeCheckTyped :
         Result
             E.Error
             { annotations : Dict.Dict Name (Can.Annotation Name)
+            , interfaceAnnotations : Dict.Dict Name (Can.Annotation Name)
             , typedCanonical : TCan.Module
             , nodeTypes : TCan.ExprTypes
             , nodeVars : TCan.ExprVars
@@ -505,6 +510,7 @@ typeCheckTyped modul canonical census =
             in
             Ok
                 { annotations = stampedAnnotations
+                , interfaceAnnotations = solvedAnnotations
                 , typedCanonical = TCanBuild.fromCanonical canonical stampedNodeTypes rootedNodeVars
                 , nodeTypes = stampedNodeTypes
                 , kernelEnv = kernelEnv

@@ -1,6 +1,7 @@
 module Compiler.GenerateMlir.StoreSweep exposing
     ( Use, sweep, Report, render
     , Generation, push, encodeManifest, decodeManifest
+    , Named, readNamed
     , Item, Rank(..), overLimit
     )
 
@@ -24,12 +25,20 @@ edit does not push the build before an edit out.
     and of earlier builds. **What this build used stays**, even if that alone is over the
     limit.
 
-A file is used when it is written, and when a build takes it, which sets its time.
+**When a file was last used** is not always the file's own time. A build sets the time
+of a file when it writes it, and when it takes one that its manifest does not name.
+For most of what it takes it leaves the time alone, which saves two file operations for
+each unit, because no file goes for its age while a manifest names it. So a named file was
+last used at its own time or that of the newest manifest that names it, whichever is
+later, and a file of another stamp at its own time or that of the stamp's newest manifest.
+What drops out of the last three builds of its entry point can have an old time, and then
+goes at once.
 
 **A sweep cannot do harm beyond a slower build.** A file that is gone counts as
 missing, and is made again. So a build that runs at the same time needs no lock:
 what it has taken it has read whole, and what it has written is younger than the
-grace period.
+grace period. When a manifest is lost, so is the protection of the files it named, and
+those with an old time go with the next sweep.
 
 **When.** A build that wrote nothing and changed no manifest made nothing old, and
 does not sweep; it only sets the time of its manifest, which is when its stamp
@@ -45,6 +54,7 @@ removed when it is empty.
 # Manifests
 
 @docs Generation, push, encodeManifest, decodeManifest
+@docs Named, readNamed
 
 
 # The limit
@@ -58,6 +68,7 @@ import Bytes.Decode as BD
 import Bytes.Encode as BE
 import Compiler.Config as Config
 import Compiler.GenerateMlir.Store as Store
+import Dict exposing (Dict)
 import Set exposing (Set)
 import System.IO exposing (FilePath)
 import Task exposing (Task)
@@ -193,11 +204,51 @@ decodeManifest payload =
     BD.decode (counted (BD.map2 Generation (counted (BD.string 32)) (counted (BD.string 32)))) payload
 
 
+{-| The entries and the fragments that some generation of a manifest names.
+-}
+type alias Named =
+    { entries : Set String
+    , fragments : Set String
+    }
+
+
+{-| Reads what the manifest of the entry point `entry` names, which is nothing when
+there is no manifest or it is damaged.
+-}
+readNamed : Store.Store -> String -> Task Never Named
+readNamed store entry =
+    readManifest store entry
+        |> Task.map
+            (\gens ->
+                { entries = Set.fromList (List.concatMap .entries gens)
+                , fragments = Set.fromList (List.concatMap .fragments gens)
+                }
+            )
+
+
+{-| Reads the manifest of the entry point `entry`. One that is missing or damaged has no
+generations.
+-}
+readManifest : Store.Store -> String -> Task Never (List Generation)
+readManifest store entry =
+    Store.readEntry store Store.ManifestEntry entry decodeManifest
+        |> Task.map
+            (\found ->
+                case found of
+                    Store.Found gens ->
+                        gens
+
+                    _ ->
+                        []
+            )
+
+
 
 -- ====== THE LIMIT ======
 
 
-{-| A file of the store that the size limit may remove.
+{-| A file of the store that the size limit may remove. `modified` is when it was last
+used, which can be later than the time of the file.
 -}
 type alias Item =
     { path : FilePath
@@ -285,19 +336,10 @@ sweep limits root entry use =
     Time.now
         |> Task.andThen
             (\start ->
-                Store.readEntry use.store Store.ManifestEntry entry decodeManifest
+                readManifest use.store entry
                     |> Task.andThen
-                        (\found ->
+                        (\old ->
                             let
-                                old : List Generation
-                                old =
-                                    case found of
-                                        Store.Found gens ->
-                                            gens
-
-                                        _ ->
-                                            []
-
                                 gensNow : List Generation
                                 gensNow =
                                     push new old
@@ -381,8 +423,8 @@ sweepAll limits root entry store current =
                         List.partition (\item -> item.rank == Unnamed && item.modified < graceBefore) items
                 in
                 Task.map2 (\a b -> ( List.concat a, List.concat b ))
-                    (Utils.listTraverse (\s -> filesOf s.dir |> Task.andThen (itemsOf (\_ -> Unnamed))) retired)
-                    (Utils.listTraverse (\s -> filesOf s.dir |> Task.andThen (itemsOf (\_ -> Earlier))) others)
+                    (Utils.listTraverse (\s -> filesOf s.dir |> Task.andThen (itemsOf (\_ -> { rank = Unnamed, used = s.used }))) retired)
+                    (Utils.listTraverse (\s -> filesOf s.dir |> Task.andThen (itemsOf (\_ -> { rank = Earlier, used = s.used }))) others)
                     |> Task.andThen
                         (\( retiredItems, otherItems ) ->
                             let
@@ -433,72 +475,70 @@ currentItems idleBefore entry store current =
         manifestNames names =
             List.filter ((/=) entry) (List.filterMap (stripExtension ".ecum") names)
 
-        readOther : String -> Task Never (List Generation)
+        pathOfManifest : String -> FilePath
+        pathOfManifest name =
+            store.dir ++ "/man/" ++ name ++ ".ecum"
+
+        -- The manifest and when it was last used.
+        readAt : String -> Task Never ( Int, List Generation )
+        readAt name =
+            Task.map2 (\info gens -> ( Maybe.withDefault 0 (Maybe.map .modified info), gens ))
+                (Utils.dirFileInfo (pathOfManifest name))
+                (readManifest store name)
+
+        readOther : String -> Task Never ( Int, List Generation )
         readOther name =
-            Utils.dirModifiedBefore idleBefore (store.dir ++ "/man/" ++ name ++ ".ecum")
+            Utils.dirModifiedBefore idleBefore (pathOfManifest name)
                 |> Task.andThen
                     (\old ->
                         if old then
-                            Task.succeed []
+                            Task.succeed ( 0, [] )
 
                         else
-                            readManifest name
-                    )
-
-        readManifest : String -> Task Never (List Generation)
-        readManifest name =
-            Store.readEntry store Store.ManifestEntry name decodeManifest
-                |> Task.map
-                    (\found ->
-                        case found of
-                            Store.Found gens ->
-                                gens
-
-                            _ ->
-                                []
+                            readAt name
                     )
     in
     Utils.dirEntriesIfPossible (store.dir ++ "/man")
         |> Task.andThen (\names -> Utils.listTraverse readOther (manifestNames (List.map Tuple.first names)))
         |> Task.andThen
             (\others ->
-                readManifest entry
+                readAt entry
                     |> Task.map (\own -> own :: others)
             )
         |> Task.andThen
             (\manifests ->
                 let
-                    earlier : Set String
-                    earlier =
-                        pathsOf (List.concat manifests)
+                    -- Each named file with the time of the newest manifest that names it.
+                    named : Dict FilePath Int
+                    named =
+                        manifests
+                            |> List.sortBy Tuple.first
+                            |> List.foldl (\( used, gens ) acc -> List.foldl (addPaths used) acc gens) Dict.empty
 
-                    inUse : Set String
+                    inUse : Dict FilePath Int
                     inUse =
-                        pathsOf [ current ]
+                        addPaths store.opened current Dict.empty
 
-                    pathsOf : List Generation -> Set String
-                    pathsOf gens =
-                        List.foldl
-                            (\g acc ->
-                                List.foldl (\k -> Set.insert (Store.pathOf store "key" k ".ecuk"))
-                                    (List.foldl (\h -> Set.insert (Store.pathOf store "frag" h ".mlirbc")) acc g.fragments)
-                                    g.entries
-                            )
-                            Set.empty
-                            gens
+                    addPaths : Int -> Generation -> Dict FilePath Int -> Dict FilePath Int
+                    addPaths used g acc =
+                        List.foldl (\k -> Dict.insert (Store.pathOf store "key" k ".ecuk") used)
+                            (List.foldl (\h -> Dict.insert (Store.pathOf store "frag" h ".mlirbc") used) acc g.fragments)
+                            g.entries
 
-                    rankOf : FilePath -> Rank
-                    rankOf path =
-                        if Set.member path inUse || path == store.dir ++ "/man/" ++ entry ++ ".ecum" then
-                            InUse
-
-                        else if Set.member path earlier then
-                            Earlier
+                    statusOf : FilePath -> Status
+                    statusOf path =
+                        if Dict.member path inUse || path == pathOfManifest entry then
+                            { rank = InUse, used = store.opened }
 
                         else
-                            Unnamed
+                            case Dict.get path named of
+                                Just used ->
+                                    { rank = Earlier, used = used }
+
+                                Nothing ->
+                                    { rank = Unnamed, used = 0 }
                 in
-                filesOf store.dir |> Task.andThen (itemsOf rankOf)
+                filesOf store.dir |> Task.andThen (itemsOf statusOf)
             )
         |> Task.map (List.map (keepManifest idleBefore))
 
@@ -515,13 +555,29 @@ keepManifest idleBefore item =
         item
 
 
-itemsOf : (FilePath -> Rank) -> List FilePath -> Task Never (List Item)
-itemsOf rankOf paths =
+{-| What is known of a file without looking at it: who names it, and when what names it
+was last used, or 0.
+-}
+type alias Status =
+    { rank : Rank
+    , used : Int
+    }
+
+
+itemsOf : (FilePath -> Status) -> List FilePath -> Task Never (List Item)
+itemsOf statusOf paths =
+    let
+        itemOf : FilePath -> Utils.FileInfo -> Item
+        itemOf path info =
+            let
+                status : Status
+                status =
+                    statusOf path
+            in
+            { path = path, bytes = info.bytes, modified = max info.modified status.used, rank = status.rank }
+    in
     Utils.listTraverse
-        (\path ->
-            Utils.dirFileInfo path
-                |> Task.map (Maybe.map (\info -> { path = path, bytes = info.bytes, modified = info.modified, rank = rankOf path }))
-        )
+        (\path -> Utils.dirFileInfo path |> Task.map (Maybe.map (itemOf path)))
         paths
         |> Task.map (List.filterMap identity)
 

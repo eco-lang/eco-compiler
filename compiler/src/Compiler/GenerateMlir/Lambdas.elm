@@ -508,7 +508,7 @@ generateLambdaFuncNamed ctx lambda =
                 fastCloneOp =
                     LogicalTypes.addLogicalTypesAttr
                         ctx2.ecoConfig.logicalTypes.customMaxFields
-                        ctx2.typeRegistry.ctorShapes
+                        ctx2.layouts
                         (captureMonoTypes ++ paramMonoTypes)
                         lambda.returnType
                         fastCloneOpRaw
@@ -552,7 +552,7 @@ generateLambdaFuncNamed ctx lambda =
                 fastCloneOp =
                     LogicalTypes.addLogicalTypesAttr
                         ctx2.ecoConfig.logicalTypes.customMaxFields
-                        ctx2.typeRegistry.ctorShapes
+                        ctx2.layouts
                         (captureMonoTypes ++ paramMonoTypes)
                         lambda.returnType
                         fastCloneOpRaw

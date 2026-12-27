@@ -447,7 +447,7 @@ loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput ma
             (\ecoConfig ->
                 FEStats.withPhase stats
                     FEStats.PhaseDeps
-                    (Task.eio Exit.MakeBadDetails (Details.load style scope root maybeBuildDir (Just (Config.hash ecoConfig)) (shouldUseTypedOpt maybeOutput) showPackageErrors localPackages registryPolicy))
+                    (Task.eio Exit.MakeBadDetails (Details.load style scope root maybeBuildDir (Just (Config.hash ecoConfig)) maybeKernelPackage (shouldUseTypedOpt maybeOutput) showPackageErrors localPackages registryPolicy))
                     |> Task.andThen (buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode)
             )
 
@@ -806,7 +806,6 @@ handleElfOutput ctx target artifacts =
             Task.throw (Exit.MakeNonMainFilesIntoJavaScript name names)
 
 
-
 {-| Builds a runnable jar at `target`. Fails with `MakeNonMainFilesIntoJavaScript`
 when any root does not define `main`.
 
@@ -900,7 +899,6 @@ handleJarOutput ctx target artifacts =
 
         name :: names ->
             Task.throw (Exit.MakeNonMainFilesIntoJavaScript name names)
-
 
 
 {-| Writes the program of `eco run` and returns what `run` hands to eco-run. Fails

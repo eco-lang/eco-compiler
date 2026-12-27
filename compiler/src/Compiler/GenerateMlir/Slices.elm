@@ -1,9 +1,9 @@
 module Compiler.GenerateMlir.Slices exposing
     ( Stamp, stamp, cacheFormatVersion
     , Memo, emptyMemo
-    , UnitSlices, unitSlices, contentUnitKey
+    , UnitSlices, unitSlices, descPoolKey, contentUnitKey
     , opHash, hashBytes
-    , nodeDigest, typeDigest, entryRow
+    , nodeDigest, typeDigest, nestedDigest, entryRow, typesWithLayout
     )
 
 {-| The MLIR generated for a part of the program can be taken from an earlier build
@@ -40,15 +40,26 @@ A slice hash is made of these components, each hashed on its own, and the stamp:
   - `c5b`, the stable symbols of the closures met in the others.
 
 The layout of a custom type is not a component. It is part of the _digest_ by which a
-type is written (`typeDigest`), so a type mentioned in a component brings it along. The
-layout names the types of the constructors' fields, but not the layouts of those types.
+type is written (`typeDigest`), so a type mentioned in a component brings it along. A type
+is _mentioned_ when it is written on its own: as the type of an expression, a parameter, a
+capture or a step of a path, or in a row or a signature. An argument or result of a function
+type that is mentioned counts as mentioned too.
+
+The types inside a list, tuple, record or custom type that is mentioned, and those of a
+constructor's fields, come without their layouts. Code that takes such a value apart has an
+expression or a path step of the inner type, which is mentioned there. So a change of a
+layout does not change the slice of code that only passes the type on. This takes it that
+code generation reads no layout but those of mentioned types, which the value 256 of
+`test.loopCheck` checks (`Compiler.GenerateMlir.Layouts`).
 
 The _stamp_ (`stamp`) stands for the compiler and its settings. The unit key is the
 hash of the stamp, the unit's label, and the symbols and slice hashes of its specs in
 symbol order.
 
-The units of the type descriptor pool and the link unit have no such key. They are
-generated in every build, and `contentUnitKey` makes a key with their contents instead.
+A unit of the type descriptor pool has no specs. Its descriptors are generated in every
+build, and its key (`descPoolKey`) is made from what they say of themselves, so that they
+need not be encoded again. The link unit is generated in every build and has no key in the
+cache. `contentUnitKey` makes one with its contents for the slice dump.
 
 What is hashed is written with `Bytes.Encode` and never read back. The tags and lengths
 in it are there to keep different inputs from being written as the same bytes. They do
@@ -57,9 +68,9 @@ not help with a large Int: it is written as a 64-bit float, so two different Int
 
 @docs Stamp, stamp, cacheFormatVersion
 @docs Memo, emptyMemo
-@docs UnitSlices, unitSlices, contentUnitKey
+@docs UnitSlices, unitSlices, descPoolKey, contentUnitKey
 @docs opHash, hashBytes
-@docs nodeDigest, typeDigest, entryRow
+@docs nodeDigest, typeDigest, nestedDigest, entryRow, typesWithLayout
 
 -}
 
@@ -72,6 +83,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.HashedSpine as HashedSpine
+import Compiler.GenerateMlir.Layouts as Layouts
 import Compiler.GenerateMlir.Types as Types
 import Compiler.GenerateMlir.Units as Units
 import Compiler.IR.Canonical as Can
@@ -85,7 +97,7 @@ import Dict exposing (Dict)
 import Eco.Hash
 import Hash
 import Kv exposing (Kv)
-import Mlir.Mlir exposing (MlirOp, MlirType)
+import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirType)
 import Mlir.Pretty as Pretty
 import Set exposing (Set)
 
@@ -99,7 +111,7 @@ stamp. It must be raised when either changes.
 -}
 cacheFormatVersion : Int
 cacheFormatVersion =
-    1
+    2
 
 
 {-| A hash that stands for the compiler and its settings, as 32 hex digits. `stamp` says
@@ -112,11 +124,11 @@ type alias Stamp =
 {-| Returns the stamp of this compiler with the settings `ecoConfig`: the hash of the
 cache format version, `Eco.Hash.executableHash` and `Config.hash`.
 
-On a host with no executable to hash, `executableHash` is empty and the stamp does not
-tell compilers apart. A setting that `Config.hash` leaves out does not change the
-stamp. Neither do the two shuffle settings of `test`, which are reset first: the output
-is not meant to depend on them, and with a common stamp the cache can be used to check
-that.
+`executableHash` is the build id of the compiler's executable, or the hash of its file.
+On a host that has neither it is empty, and the stamp does not tell compilers apart. A
+setting that `Config.hash` leaves out does not change the stamp. Neither do the two
+shuffle settings of `test`, which are reset first: the output is not meant to depend on
+them, and with a common stamp the cache can be used to check that.
 
 -}
 stamp : Config.EcoConfig -> Stamp
@@ -159,8 +171,39 @@ opHash op =
     hashBytes (BE.encode (BE.string (Pretty.ppTopLevelOp op)))
 
 
+{-| Returns the key of a unit of the type descriptor pool, made from the stamp, the
+unit's label, and the symbol and the `shape` of each of its descriptors `descs`, in order.
+Returns `Nothing` when one of the ops has no integer `shape`.
+
+`shape` is a hash of all else in the descriptor (`Compiler.GenerateMlir.TypeTable`), and
+the fragment is made from the descriptors alone. So units with one key have one fragment,
+as long as no attribute is added to a descriptor after its `shape` is computed.
+
+-}
+descPoolKey : Stamp -> Units.UnitId -> List MlirOp -> Maybe String
+descPoolKey stampHash unit descs =
+    let
+        encodeDescs : List MlirOp -> List BE.Encoder -> Maybe (List BE.Encoder)
+        encodeDescs left revEncs =
+            case left of
+                [] ->
+                    Just (List.reverse revEncs)
+
+                op :: rest ->
+                    case Dict.get "shape" op.attrs of
+                        Just (IntAttr _ shape) ->
+                            encodeDescs rest (int shape :: str (Units.opSymbol op) :: revEncs)
+
+                        _ ->
+                            Nothing
+    in
+    encodeDescs descs []
+        |> Maybe.map (\encs -> hashEncoders (str stampHash :: str (Units.unitLabel unit) :: int (List.length descs) :: encs))
+
+
 {-| Returns a key for a unit made from the stamp, the unit's label and the hashes of its
-ops (`opHash`), in order. It is for units that have no slices.
+ops (`opHash`), in order. The fragment cache does not use it. It is what the slice dump
+shows for the link unit, which has no slices.
 -}
 contentUnitKey : Stamp -> Units.UnitId -> List String -> String
 contentUnitKey stampHash unit opHashes =
@@ -174,14 +217,15 @@ contentUnitKey stampHash unit opHashes =
 {-| What has been computed so far and can be used again for other specs and units of
 the same program.
 
-`types` holds the digests of types with the layouts in them, and `shapes` those
-without. `shallow` and `inline` hold entries by SpecId: the shallow entry of a spec, and
+`types` holds the digests that `typeDigest` gives, `shapes` those without layouts, and
+`nested` those of `nestedDigest`. `shallow` and `inline` hold entries by SpecId: the shallow entry of a spec, and
 the entry made from its inlinable body.
 
 -}
 type alias Memo =
     { types : Kv Mono.MonoType String
     , shapes : Kv Mono.MonoType String
+    , nested : Kv Mono.MonoType String
     , shallow : Dict Int Shallow
     , inline : Dict Int Shallow
     }
@@ -191,7 +235,7 @@ type alias Memo =
 -}
 emptyMemo : Memo
 emptyMemo =
-    { types = Kv.empty, shapes = Kv.empty, shallow = Dict.empty, inline = Dict.empty }
+    { types = Kv.empty, shapes = Kv.empty, nested = Kv.empty, shallow = Dict.empty, inline = Dict.empty }
 
 
 {-| What a spec contributes to the slice of a spec that refers to it.
@@ -263,6 +307,29 @@ unitSlices withRows stampHash ctx unit specs memo0 =
                 )
     in
     ( { key = key, rows = List.reverse revRows }, memoOut )
+
+
+{-| Returns the custom types whose layout is in the key of the unit `unit` with the specs
+`specs`. They are what `unitSlices` leaves in the memo's `types` when it starts with an
+empty memo, since every type whose layout it hashes goes there.
+-}
+typesWithLayout : Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> Mono.LayoutMap ()
+typesWithLayout ctx unit specs =
+    let
+        ( _, memo ) =
+            unitSlices False "" ctx unit specs emptyMemo
+    in
+    Kv.foldUnordered
+        (\t _ acc ->
+            case t of
+                Mono.MCustom _ _ _ ->
+                    Mono.layoutMapInsert t () acc
+
+                _ ->
+                    acc
+        )
+        Mono.layoutMapEmpty
+        memo.types
 
 
 {-| The slice hash of one spec, with the components it is made of, as the module
@@ -766,34 +833,70 @@ Unless `primitiveDigest` gives it, the digest is a hash of the type's structure,
 from the digests of the types in it. A custom type counts by its home, name and arguments,
 and by its layout (`layoutHash`). A function type counts without its lambda set.
 
+The layouts in it are that of `t` itself and, when `t` is a function type, those of its
+arguments and result, by the same rule. Code generation takes function types apart, and may
+read the layout of a part that is mentioned nowhere else. The types inside a list, tuple,
+record or custom type count without their layouts (`shapeDigest`).
+
 -}
 typeDigest : Ctx.Context -> Mono.MonoType -> Memo -> ( String, Memo )
 typeDigest ctx t memo =
-    digestWith (Just ctx) t memo
+    digestWith (OwnLayout ctx) t memo
 
 
-{-| Returns the digest of `t` without layouts, and the memo with it. It is for the
-fields of a constructor: a recursive type has itself in a field, so a layout made from
-layouts would never end.
+{-| Returns a digest of `t` with the layout of every type in it, at any depth but in the
+fields of constructors, and the memo with it. No slice has it. It is for comparing what is
+known of the types themselves (`Compiler.Pipeline.StageDump`).
+-}
+nestedDigest : Ctx.Context -> Mono.MonoType -> Memo -> ( String, Memo )
+nestedDigest ctx t memo =
+    digestWith (NestedLayouts ctx) t memo
+
+
+{-| Returns the digest of `t` without layouts, and the memo with it. It is for the types
+inside another type, and for the fields of a constructor. A recursive type has itself in a
+field, so a layout made from layouts would never end.
 -}
 shapeDigest : Mono.MonoType -> Memo -> ( String, Memo )
 shapeDigest t memo =
-    digestWith Nothing t memo
+    digestWith NoLayout t memo
 
 
-{-| Returns the digest of `t`, with layouts from the context if one is given and
-without them otherwise, and the memo with it.
+{-| Which layouts a digest has in it: none, those that `typeDigest` describes, or those
+that `nestedDigest` does.
 -}
-digestWith : Maybe Ctx.Context -> Mono.MonoType -> Memo -> ( String, Memo )
-digestWith maybeCtx t memo =
+type Cover
+    = NoLayout
+    | OwnLayout Ctx.Context
+    | NestedLayouts Ctx.Context
+
+
+{-| Returns the digest of `t` with the layouts that `cover` says, and the memo with it.
+-}
+digestWith : Cover -> Mono.MonoType -> Memo -> ( String, Memo )
+digestWith cover t memo =
     let
+        table : Memo -> Kv Mono.MonoType String
         table m =
-            case maybeCtx of
-                Just _ ->
+            case cover of
+                NoLayout ->
+                    m.shapes
+
+                OwnLayout _ ->
                     m.types
 
-                Nothing ->
-                    m.shapes
+                NestedLayouts _ ->
+                    m.nested
+
+        -- What the types inside a list, tuple, record or custom type are digested with.
+        inside : Cover
+        inside =
+            case cover of
+                OwnLayout _ ->
+                    NoLayout
+
+                _ ->
+                    cover
     in
     case primitiveDigest t of
         Just d ->
@@ -806,12 +909,12 @@ digestWith maybeCtx t memo =
 
                 Nothing ->
                     let
-                        children ts m0 =
+                        children childCover ts m0 =
                             List.foldr
                                 (\c ( ds, m ) ->
                                     let
                                         ( d, m1 ) =
-                                            digestWith maybeCtx (Hash.value c) m
+                                            digestWith childCover (Hash.value c) m
                                     in
                                     ( str d :: ds, m1 )
                                 )
@@ -824,31 +927,34 @@ digestWith maybeCtx t memo =
                         ( encs, memo1 ) =
                             case t of
                                 Mono.MList e ->
-                                    Tuple.mapFirst ((::) (BE.unsignedInt8 7)) (withCount (children [ e ] memo))
+                                    Tuple.mapFirst ((::) (BE.unsignedInt8 7)) (withCount (children inside [ e ] memo))
 
                                 Mono.MTuple shape ->
-                                    Tuple.mapFirst ((::) (BE.unsignedInt8 8)) (withCount (children (Mono.tupleToList shape) memo))
+                                    Tuple.mapFirst ((::) (BE.unsignedInt8 8)) (withCount (children inside (Mono.tupleToList shape) memo))
 
                                 Mono.MRecord fields ->
-                                    Tuple.mapFirst (\ds -> BE.unsignedInt8 9 :: List.map str (Dict.keys fields) ++ ds) (withCount (children (Dict.values fields) memo))
+                                    Tuple.mapFirst (\ds -> BE.unsignedInt8 9 :: List.map str (Dict.keys fields) ++ ds) (withCount (children inside (Dict.values fields) memo))
 
                                 Mono.MCustom (ModuleName.Canonical ( author, project ) moduleName) name args ->
                                     let
                                         ( ds, m1 ) =
-                                            withCount (children args memo)
+                                            withCount (children inside args memo)
 
                                         ( lay, m2 ) =
-                                            case maybeCtx of
-                                                Just ctx ->
+                                            case cover of
+                                                NoLayout ->
+                                                    ( "", m1 )
+
+                                                OwnLayout ctx ->
                                                     layoutHash ctx t m1
 
-                                                Nothing ->
-                                                    ( "", m1 )
+                                                NestedLayouts ctx ->
+                                                    layoutHash ctx t m1
                                     in
                                     ( BE.unsignedInt8 10 :: str author :: str project :: str moduleName :: str name :: str lay :: ds, m2 )
 
                                 Mono.MFunction _ args result ->
-                                    Tuple.mapFirst ((::) (BE.unsignedInt8 11)) (withCount (children (args ++ [ result ]) memo))
+                                    Tuple.mapFirst ((::) (BE.unsignedInt8 11)) (withCount (children cover (args ++ [ result ]) memo))
 
                                 _ ->
                                     ( [ BE.unsignedInt8 0 ], memo )
@@ -856,12 +962,15 @@ digestWith maybeCtx t memo =
                         digest =
                             hashEncoders encs
                     in
-                    case maybeCtx of
-                        Just _ ->
+                    case cover of
+                        NoLayout ->
+                            ( digest, { memo1 | shapes = Kv.insert t digest memo1.shapes } )
+
+                        OwnLayout _ ->
                             ( digest, { memo1 | types = Kv.insert t digest memo1.types } )
 
-                        Nothing ->
-                            ( digest, { memo1 | shapes = Kv.insert t digest memo1.shapes } )
+                        NestedLayouts _ ->
+                            ( digest, { memo1 | nested = Kv.insert t digest memo1.nested } )
 
 
 {-| Adds the name of a module, with its package.
@@ -878,8 +987,9 @@ whether it was erased itself, and how it is represented if it is nullable or tag
 layoutHash : Ctx.Context -> Mono.MonoType -> Memo -> ( String, Memo )
 layoutHash ctx t memo0 =
     let
-        reg =
-            ctx.typeRegistry
+        entry : Layouts.Entry
+        entry =
+            Layouts.entryOf t ctx.layouts
 
         shapeE ft a =
             let
@@ -896,11 +1006,11 @@ layoutHash ctx t memo0 =
 
         laid =
             emptyAcc memo0
-                |> maybeE shapesE (Mono.layoutMapGet t reg.ctorShapes)
-                |> maybeE shapesE (Mono.layoutMapGet t reg.printShapes)
-                |> boolE (Mono.layoutMapMember t reg.erasedKeys)
-                |> maybeE (\n a -> a |> strE n.nullCtor |> strE n.valueCtor |> nullWordE n.nullWord) (Mono.layoutMapGet t ctx.nullable)
-                |> maybeE (listE (\( n, form ) a -> a |> strE n |> tagFormE form)) (Mono.layoutMapGet t ctx.tagged)
+                |> maybeE shapesE entry.ctorShapes
+                |> maybeE shapesE entry.printShapes
+                |> boolE entry.erased
+                |> maybeE (\n a -> a |> strE n.nullCtor |> strE n.valueCtor |> nullWordE n.nullWord) entry.nullable
+                |> maybeE (listE (\( n, form ) a -> a |> strE n |> tagFormE form)) entry.tagged
     in
     ( hashEncoders (List.reverse laid.enc), laid.st.memo )
 

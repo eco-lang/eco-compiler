@@ -130,6 +130,7 @@
 #include "kernel/DebugKernelTest.hpp"
 #include "kernel/IntArithTest.hpp"
 #include "kernel/JsArrayKernelTest.hpp"
+#include "kernel/ExecutableHashTest.hpp"
 #include "kernel/KernelExportsTest.hpp"
 #include "kernel/RegexKernelTest.hpp"
 #include "kernel/TaskEffectManagerTest.hpp"
@@ -1630,6 +1631,10 @@ int main(int argc, char* argv[]) {
     Testing::TestSuite kernelExportsTests("KernelExports");
     registerKernelExportsTests(kernelExportsTests);
 
+    // The string that names the running executable's build, and the hash of a file.
+    Testing::TestSuite executableHashTests("ExecutableHash");
+    registerExecutableHashTests(executableHashTests);
+
     // Appending every form of String and List, and comparing the empty String constant with a String object of length
     // 0.
     Testing::TestSuite utilsAppendEqualityTests("UtilsAppendEquality");
@@ -1797,6 +1802,7 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(hpointerLayoutTests));
     suite.add(std::move(concurrencyRegisterTests));
     suite.add(std::move(kernelExportsTests));
+    suite.add(std::move(executableHashTests));
     suite.add(std::move(utilsAppendEqualityTests));
     suite.add(std::move(virtualDomKernelTests));
     suite.add(std::move(jsonKernelTests));

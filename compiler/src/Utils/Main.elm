@@ -3,8 +3,9 @@ module Utils.Main exposing
     , fpSplitFileName, fpSplitDirectories, fpJoinPath, fpMakeRelative, fpAddTrailingPathSeparator
     , fpPathSeparator, fpIsRelative, fpTakeFileName, fpTakeExtension, fpTakeDirectory
     , dirDoesFileExist, dirDoesDirectoryExist, dirCreateDirectoryIfMissing
-    , dirGetCurrentDirectory, dirGetAppUserDataDirectory, dirGetModificationTime, dirModifiedBefore, dirListDirectory, dirEntriesIfPossible, FileInfo, dirFileInfo
-    , dirRemoveEmptyDirectory, dirTouchIfPossible, dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirPublishDirectory, dirCreateIfPossible, dirRemoveFileIfPossible, dirGetFileSize, dirCanonicalizePath, dirTouch
+    , dirGetCurrentDirectory, dirGetAppUserDataDirectory, dirGetModificationTime, dirModifiedBefore, dirListDirectory
+    , dirEntriesIfPossible, FileInfo, dirFileInfo, dirRemoveEmptyDirectory, dirTouchIfPossible
+    , dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirPublishDirectory, dirCreateIfPossible, dirRemoveFileIfPossible, dirCanonicalizePath, dirTouch
     , appDataDirFor
     , envLookupEnv, envGetProgName, envGetArgs
     , lockWithFileLock
@@ -84,7 +85,7 @@ here are defined in `System.IO`.
 @docs dirDoesFileExist, dirDoesDirectoryExist, dirCreateDirectoryIfMissing
 @docs dirGetCurrentDirectory, dirGetAppUserDataDirectory, dirGetModificationTime, dirModifiedBefore, dirListDirectory
 @docs dirEntriesIfPossible, FileInfo, dirFileInfo, dirRemoveEmptyDirectory, dirTouchIfPossible
-@docs dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirPublishDirectory, dirCreateIfPossible, dirRemoveFileIfPossible, dirGetFileSize, dirCanonicalizePath, dirTouch
+@docs dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirPublishDirectory, dirCreateIfPossible, dirRemoveFileIfPossible, dirCanonicalizePath, dirTouch
 @docs appDataDirFor
 
 
@@ -1261,16 +1262,6 @@ dirRemoveDirectoryRecursiveIfExists path =
                     _ ->
                         Task.fail err
             )
-        |> IO.crashOnError
-
-
-{-| Returns the size in bytes of the file at `path`. Crashes the program if it
-cannot be read, so check that it exists first.
--}
-dirGetFileSize : FilePath -> Task Never Int
-dirGetFileSize path =
-    onPath path (FileSystem.metadata { resolveLink = True })
-        |> Task.map .byteSize
         |> IO.crashOnError
 
 

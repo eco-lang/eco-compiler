@@ -8,7 +8,8 @@ the one written from nothing:
   cold      no file: every spec is translated and the file is written
   warm      every record is taken, and the file is left alone
   shuffled  the same with the solver's work order shuffled; and from nothing with another shuffled order
-  verify    everything is translated: no record that holds differs from its translation, and every node reads back
+  verify    everything is translated: no record that holds differs from its translation, no section that would be
+            copied differs from the one made, and every node reads back
   poison    the file damaged, once for each kind of damage: cut short, emptied, one bit changed, a byte added,
             another program's file under its name, removed. No record is taken and the file is written again.
   healed    after each poisoning, every record is taken again
@@ -16,7 +17,8 @@ the one written from nothing:
 
 With --edits, each edit of test/read-set/edits.json is made to test/read-set/program. Starting from the file of the
 program before the edit, a build in `on` mode and one in `verify` mode are compared with a build of the edited program
-without a file.
+without a file. At least one of the first must copy a section, and at least one of the second must find a section that would
+be copied and is the one made, or the edits would show nothing about sections.
 
 usage: check-state-file.py --eco ECO --out DIR [--build optimized|dev] [--edits] [--seed N] [SUITE/PROGRAM ...]
 
@@ -135,8 +137,8 @@ class Gate:
 
     ALL_TAKEN = [("every record taken", lambda c: c.get("taken", 0) == c["live"] > 0 and c["written"] == 0)]
     NONE_TAKEN = [("no record taken and the file written", lambda c: c.get("taken", 0) == 0 and c["written"] == 1)]
-    VERIFIED = [("no wrong record and no node that reads back otherwise",
-                 lambda c: c["kept"] > 0 and c["wrong"] == c["differ"] == c["unread"] == 0)]
+    VERIFIED = [("no wrong record, no stale section and no node that reads back otherwise",
+                 lambda c: c.get("kept", 0) > 0 and all(c.get(k) == 0 for k in ("wrong", "staleSections", "differ", "unread")))]
 
     def poison(self, path, kind):
         data = read(path)
@@ -218,6 +220,7 @@ class Gate:
             return
         base_path = self.state_file("edits", cwd)
         base_file = read(base_path)
+        copied = same_sections = 0
         for name, edit in spec.items():
             if any(":" in file and not file.startswith("new:") for file, _, _ in edit["edit"]):
                 print(f"  edit {name}: of a package, left out")
@@ -248,9 +251,17 @@ class Gate:
                     c = self.expect(f"edit {name} {tag}", clean[0], run(f"{name}-{tag}", main, config), self.VERIFIED if tag == "verify" else [])
                     self.same_file(f"edit {name} {tag}", path, want)
                     if tag == "on":
-                        print(f"  edit {name}: {c.get('taken', 0)} of {c.get('live')} taken", flush=True)
+                        # There is no `copied` when no file was written.
+                        copied += c.get("copied", 0)
+                        print(f"  edit {name}: {c.get('taken', 0)} of {c.get('live')} taken, {c.get('copied')} of {c.get('sections')} sections copied", flush=True)
+                    else:
+                        same_sections += c.get("sameSections", 0)
             for path, data in old.items():
                 os.remove(path) if data is None else write(path, data)
+        if copied == 0:
+            self.fail("edits: no build copied a section")
+        if same_sections == 0:
+            self.fail("edits: no verify build found a section that would be copied")
 
 
 def main():
