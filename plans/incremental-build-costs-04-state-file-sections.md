@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-27
-remaining: "Built; neither stop rule of SF5 fires; passes the plan's gates (elm-tests, the state-file target, incremental-build --edits all --state-file and --replay 20). Owed, on the user's go: full, the bootstrap, heap-validate."
 ---
 
 # Part 04: the state file in sections

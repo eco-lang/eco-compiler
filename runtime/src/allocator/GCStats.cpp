@@ -2722,7 +2722,7 @@ void GCStats::printStackWalkBlock() const {
     std::cout << buf << std::endl;
     std::snprintf(buf, sizeof buf, "  host unwinder re-seeds:  %llu", (unsigned long long)w.reseeds);
     std::cout << buf << std::endl;
-    std::snprintf(buf, sizeof buf, "  public unwinder lookups: %llu (failed %llu)",
+    std::snprintf(buf, sizeof buf, "  public unwinder lookups: %llu (%llu without unwind information)",
                   (unsigned long long)w.public_lookups, (unsigned long long)w.public_failures);
     std::cout << buf << std::endl;
     if (w.resolver_checks > 0) {

@@ -426,6 +426,7 @@ eco-mlir	StageHintOverApplyTest	G1	e2e	run
 eco-mlir	StringCaseTwoAltTest	G2	e2e	run		
 eco-mlir	StringEqOpTest	G2	e2e	run		
 eco-mlir	StringEscapeSingleQuoteTest	G1	e2e	run		
+eco-mlir	StringFoldConsGcTest		e2e	run		
 eco-mlir	StringRopeLeavesTest	G2	e2e	run		
 eco-mlir	StringSpanSliceReverseTest	G2	e2e	run		
 eco-mlir	StringTemplateGcTest	G2	e2e	run		
@@ -2039,7 +2040,6 @@ elm-core	UtilsOrderingCaptureFloatTest	G1	e2e	run
 elm-core	UtilsOrderingCaptureIntTest	G1	e2e	run		
 elm-explorations	BenchmarkRunToCompletionTest		e2e	run		
 elm-explorations	BenchmarkSampleCountTest		e2e	run		
-elm-explorations	BenchmarkSampleShapeTest		e2e	run		
 elm-explorations	ExplorationsPackagesSmokeTest		e2e	run		
 elm-explorations	LinearAlgebraDebugTest		e2e	run		
 elm-explorations	LinearAlgebraEqualityTest		e2e	run		

@@ -141,16 +141,28 @@ struct TestTarget : eco::jit::ResolveTarget {
     }
     [[noreturn]] void failFromInitialiser(uint32_t) override { std::abort(); }
 
-    /// Walks the stack from here with the platform's unwinder, and sets `walkError` to what is wrong, or to an empty
-    /// string.
+    /// Walks the stack from here twice, with an unwinder cursor and with a Fast one, and sets `walkError` to what is
+    /// wrong, or to an empty string. A Fast cursor is the one that a collection uses in a process with JIT code
+    /// (HEAP_101). It steps the resolver's frame with the private libunwind where one is linked, and it can leave
+    /// that frame for `f`'s only if `f`'s code is registered with `JitCode`.
     ///
-    /// Within 16 steps the walk must reach the resolver and then a frame outside it, whose instruction pointer must be
-    /// above the start of `callerRange` and not past its end. On x86-64, `rbp` at the resolver's frame must also point
-    /// at a frame record: the word at `rbp + 8` must be in `callerRange`, where the start counts and the end does not.
+    /// Within 16 steps each walk must reach the resolver and then a frame outside it, whose instruction pointer must
+    /// be above the start of `callerRange` and not past its end. On x86-64, `rbp` at the resolver's frame must also
+    /// point at a frame record: the word at `rbp + 8` must be in `callerRange`, where the start counts and the end does
+    /// not.
     void checkWalk() {
         Elm::StackUnwind::Context ctx(Elm::StackUnwind::NoCapture{});
         Elm::StackUnwind::captureHere(ctx);
-        Elm::StackUnwind::Cursor c(ctx);
+        walkError = walkFrom(ctx, Elm::StackUnwind::Cursor::Walk::Unwinder);
+        if (!walkError.empty()) return;
+        const std::string fast = walkFrom(ctx, Elm::StackUnwind::Cursor::Walk::Fast);
+        if (!fast.empty()) walkError = "Fast cursor: " + fast;
+    }
+
+    /// Makes one walk for `checkWalk` from `ctx` with a cursor of kind `kind`, and returns what is wrong, or an empty
+    /// string.
+    std::string walkFrom(Elm::StackUnwind::Context &ctx, Elm::StackUnwind::Cursor::Walk kind) {
+        Elm::StackUnwind::Cursor c(ctx, kind);
         const uint64_t rlo = reinterpret_cast<uint64_t>(&__eco_jit_resolver);
         const uint64_t rhi = reinterpret_cast<uint64_t>(&__eco_jit_resolver_end);
         bool sawResolver = false;
@@ -160,27 +172,50 @@ struct TestTarget : eco::jit::ResolveTarget {
                 sawResolver = true;
 #if defined(__x86_64__)
                 uintptr_t rbp = 0;
-                if (!c.getRegister(6, rbp)) {   // 6 is the DWARF number of rbp
-                    walkError = "no rbp at the resolver frame";
-                    return;
-                }
+                if (!c.getRegister(6, rbp))   // 6 is the DWARF number of rbp
+                    return "no rbp at the resolver frame";
                 uint64_t ret = *reinterpret_cast<uint64_t *>(rbp + 8);
-                if (ret < callerRange.first || ret >= callerRange.second) {
-                    walkError = "[rbp+8] at the resolver frame is not a return address into f";
-                    return;
-                }
+                if (ret < callerRange.first || ret >= callerRange.second)
+                    return "[rbp+8] at the resolver frame is not a return address into f";
 #endif
                 continue;
             }
-            if (sawResolver) {
-                walkError = (ip > callerRange.first && ip <= callerRange.second)
-                                ? ""
-                                : "the frame after the resolver is not f's body";
-                return;
-            }
+            if (sawResolver)
+                return (ip > callerRange.first && ip <= callerRange.second)
+                           ? ""
+                           : "the frame after the resolver is not f's body";
         }
-        walkError = sawResolver ? "the walk ended after the resolver" : "the walk never met the resolver";
+        return sawResolver ? "the walk ended after the resolver" : "the walk never met the resolver";
     }
+};
+
+/// Tells the stack walker where the JIT code of a test is, as `LazyEngine::start` does for a program: the code slab is
+/// `Kind::Code`, the code part of the stub block is `Kind::Stubs`, and on x86-64 ELF the resolver is `Kind::Resolver`.
+/// The destructor removes the ranges.
+///
+/// `StackUnwind::JitCode` requires a range to be there before its code can run. Without the slab's range a Fast cursor
+/// cannot leave the resolver's frame for the frame of the JIT function that made the lazy call, and check mode
+/// (`ECO_GC_WALK_CHECK=1`, or an `ECO_HEAP_VALIDATE` build) aborts in `eco_jit_resolve` on a thread that has a heap.
+///
+/// Make it before any of the code runs, and let it be destroyed before the slab is freed and after every thread that
+/// could run the code or walk a stack has stopped.
+struct JitCodeRanges {
+    std::vector<uint64_t> ids;   ///< What `JitCode::add` returned for each range.
+
+    JitCodeRanges(std::pair<uint64_t, uint64_t> slab, std::pair<uint64_t, uint64_t> stubCode) {
+        namespace JitCode = Elm::StackUnwind::JitCode;
+        ids.push_back(JitCode::add(slab.first, slab.second, JitCode::Kind::Code));
+        ids.push_back(JitCode::add(stubCode.first, stubCode.second, JitCode::Kind::Stubs));
+#if defined(__x86_64__) && defined(__ELF__)
+        ids.push_back(JitCode::add(reinterpret_cast<uintptr_t>(&__eco_jit_resolver),
+                                   reinterpret_cast<uintptr_t>(&__eco_jit_resolver_end), JitCode::Kind::Resolver));
+#endif
+    }
+    ~JitCodeRanges() {
+        for (uint64_t id : ids) Elm::StackUnwind::JitCode::remove(id);
+    }
+    JitCodeRanges(const JitCodeRanges &) = delete;
+    JitCodeRanges &operator=(const JitCodeRanges &) = delete;
 };
 
 // Only x86-64 ELF and arm64 Mach-O have a resolver. On any other target `__eco_jit_resolver` is a stand-in that ends
@@ -214,6 +249,9 @@ void testLazyCallThroughResolver() {
                                               reinterpret_cast<const void *>(&__eco_jit_resolver));
     if (!stubsOr) TEST_FAIL("StubBlock::create: " + llvm::toString(stubsOr.takeError()));
     std::unique_ptr<eco::jit::StubBlock> stubs = std::move(*stubsOr);
+    // No code of the fixture can run yet. Declared after `jit` and `stubs`, and before the scheduler, so that the ranges
+    // go after the scheduler's threads have stopped and before the slab is freed.
+    JitCodeRanges ranges(jit->codeSlabRange(), stubs->codeRange());
     std::vector<std::pair<std::string, uint64_t>> stubSyms, slotSyms;
     for (uint32_t i = 0; i < 3; ++i) {
         stubSyms.push_back({fns[i].name, stubs->stubAddress(i)});

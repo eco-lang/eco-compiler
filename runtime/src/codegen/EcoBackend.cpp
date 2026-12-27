@@ -3172,9 +3172,42 @@ static void expandListNodeKindMarkers(Module &m) {
     marker->eraseFromParent();
 }
 
-/// Returns an earlier call of `marker` on the same String as `at` with no call that may collect
-/// between the two, or null when it finds none. It walks back through unique predecessors for at
-/// most 4096 instructions, as `noGcPointSince` does.
+/// Returns whether a collection may run at the call `cb`, or just before it, once the passes that
+/// follow in `runEcoBackend` have run. It may when `reresolveCallMayCollect` says so, and also at
+/// three sorts of call whose callee is gc-leaf:
+///
+/// - A marker that the marker table does not call leaf (`markers::finalView`). `__eco_alloc_inline`
+///   expands into an allocation with a slow path, `__eco_value_eq` into a call of
+///   `Elm_Kernel_Utils_equal`, and `__eco_sat_begin` and `__eco_sat_end` bracket a closure call.
+/// - A call of a function that capacity hoisting covers (CGEN_074). The function itself cannot
+///   collect, but its caller reserves its room before the call, in a check whose slow path is
+///   `eco_ensure_nursery_slow`.
+///
+/// A raw pointer into a heap object that is computed before such a call must not be used after it,
+/// because RS4GC relocates only `ptr addrspace(1)` values. For a caller that is itself covered the
+/// answer is more cautious than it need be.
+static bool callMayReachCollection(const CallBase &cb) {
+    if (reresolveCallMayCollect(cb))
+        return true;
+    const Function *f = cb.getCalledFunction();
+    if (!f)
+        return false; // Inline assembly.
+    switch (markers::finalView(f->getName())) {
+    case markers::Final::Leaf:
+        return false;
+    case markers::Final::Poison:
+    case markers::Final::UnlessCovered:
+    case markers::Final::ValueEq:
+        return true;
+    case markers::Final::FromDecl:
+        break;
+    }
+    return f->hasFnAttribute(caphoist::kAttrCovered);
+}
+
+/// Returns an earlier call of `marker` on the same String as `at` with no call between the two
+/// where a collection may run, as `callMayReachCollection` decides, or null when it finds none. It
+/// walks back through unique predecessors for at most 4096 instructions, as `noGcPointSince` does.
 static CallInst *earlierStringDataRead(Function *marker, CallInst *at) {
     Value *str = at->getArgOperand(0);
     BasicBlock *bb = at->getParent();
@@ -3187,7 +3220,7 @@ static CallInst *earlierStringDataRead(Function *marker, CallInst *at) {
                 continue;
             if (cb->getCalledFunction() == marker && cb->getArgOperand(0) == str)
                 return cast<CallInst>(cb);
-            if (reresolveCallMayCollect(*cb))
+            if (callMayReachCollection(*cb))
                 return nullptr;
         }
         bb = bb->getUniquePredecessor();
@@ -3342,9 +3375,9 @@ static void expandStringDataMarkers(Module &m) {
     MDNode *coldSwitch = MDBuilder(ctx).createBranchWeights({1, 1u << 10, 1u << 10, 1u << 10, 1u << 10, 1u << 10});
     FunctionCallee slotToHPtr = leafDecl(eco::kSlotToHPtrSym, FunctionType::get(as1, {i64Ty}, false), false);
 
-    // A cursor rebuilt after a callback that cannot collect then takes the data pointer that its
-    // offsets were computed from, so `data + (ptr - data)` folds back to `ptr` below. The earlier
-    // read is reached only through unique predecessors, so it dominates.
+    // A cursor rebuilt after a callback at which no collection can run then takes the data pointer
+    // that its offsets were computed from, so `data + (ptr - data)` folds back to `ptr` below. The
+    // earlier read is reached only through unique predecessors, so it dominates.
     for (CallInst *ci : markerCalls(marker))
         if (CallInst *prev = earlierStringDataRead(marker, ci))
             ci->replaceAllUsesWith(prev), ci->eraseFromParent();

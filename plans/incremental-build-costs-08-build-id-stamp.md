@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-27
-remaining: "BI1 to BI3 are built; the corpus gate passes for all 27 edits through the fallback path. Owed: the recorded timing with a compiler that has a build id (needs the bootstrap), the static musl release build (host Docker), and on the user's go full, the bootstrap, heap-validate. Not verified on macOS or Windows."
+remaining: "BI1 to BI3 are built and pass their gates; full and the bootstrap (its incremental-build check with a build id) pass. Owed: the static musl release build (host Docker). Not verified on macOS or Windows."
 ---
 
 # Part 08: the build id as the cache stamp
@@ -183,7 +183,7 @@ Built 2026-12-26, all three steps. Machine as above.
   old `eco` and 0.40 to 0.44 s with `eco-quick`, and "typed graph load" 597 to 640 ms and 147 to 154 ms.
 - **CGEN_118** is amended as the design says. Its last clause now says "no executable to identify".
 
-Owed: the gates above, on the user's go, and the musl release build.
+Owed: the musl release build. The gates were run on 2026-12-27: the master plan, Outcome, "The full gates".
 
 **The corpus gate (2026-12-27, the coordinator).** With a native compiler of the tree as it was after parts 01,
 02, 03, 08, 09 (FP1 to FP4) and 04: `check-incremental-build.py --edits all --state-file` passes for all 27
@@ -200,8 +200,12 @@ The targets `unit-cache` and `state-file` pass in all their parts with the same 
 
 The compilers of the corpus gate are made by `eco make --output=<exe>` and have no build id, so the
 gate covers this part's fallback (the executable is mapped and hashed). The path with a build id is
-covered by the tests EH1 to EH3 and by the checks above with `eco-quick`. The recorded timing with
-a compiler that has a build id waits for the next bootstrap, which makes `eco` again.
+covered by the tests EH1 to EH3 and by the checks above with `eco-quick`. **Timing with a build
+id (2026-12-27).** With the `eco` that CMake links from the finished tree (330.9 MB, build id
+present), three runs each on an idle machine: typed graph load with nothing changed is 0.73 to
+0.76 s against 1.2 s in the baseline, and 0.67 to 0.79 s against 1.6 s after `nl-e1`. Part 08
+expected about 0.55 s; about 0.45 s is seen, some of it part 03's. The bundles have the baseline's
+bytes. Tables: `benchmarks/incremental-build-baseline.md`, "Retake after the series".
 
 ## Not in this plan
 

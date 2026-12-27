@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-27
-remaining: "LS1 to LS5 are built and pass the plan's gates (loop-check optimized, dev and on the compiler; unit-cache; incremental-build --edits all, --replay 20 and --unit-cache verify; elm-tests). Owed, on the user's go: full, the bootstrap, heap-validate."
 ---
 
 # Part 05: a slice hashes the layouts its code can read
@@ -428,9 +427,10 @@ before this part. `x12-e4` stays at 172 of 586 (170 of 589 in the gate's copy of
 used type, and the units that read it are rightly made again. The tables are in `benchmarks/incremental-build-baseline.md`,
 "2026-12-27: parts 07, 06 and 05".
 
-### Owed
+### The full gates (2026-12-27)
 
-On the user's go: `full`, the bootstrap, the heap-validate build.
+`full` and the bootstrap pass. The heap-validate build and the tier legs under the tiny nursery have failures that are
+not this part's: the master plan, Outcome, "The full gates".
 
 ## Not in this plan
 

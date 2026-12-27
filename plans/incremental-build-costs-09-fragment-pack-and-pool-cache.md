@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-27
-remaining: "FP1 to FP4 are built, measured and pass their gates (elm-tests, unit-cache, state-file, incremental-build --edits all and --replay 20). FP5 to FP9 (the pack) await the user's decision on the measured numbers; the coordinator's recommendation is not to build it. Owed, on the user's go: full, the bootstrap, heap-validate."
+remaining: "FP1 to FP4 are built, measured and pass their gates; full and the bootstrap pass. FP5 to FP9 (the pack) await the user's decision on the measured numbers; the coordinator's recommendation is not to build it."
 ---
 
 # Part 09: one pack for the fragments, and a cached descriptor pool
@@ -456,7 +456,7 @@ has.
 - `state-file` was not run for this part: part 04 had already changed `check-state-file.py` to read counts
   that only its compiler prints. It is run with part 04.
 
-**Owed.** The gates in `remaining` above. Of `unit-cache`, these parts were run by hand and pass:
+**Gates.** Run on 2026-12-27: the master plan, Outcome, "The full gates". Of `unit-cache`, these parts were run by hand and pass:
 `--mode on --edits` optimized (2 programs) and dev (1), `--mode verify` optimized (1), and the sweep in both
 modes.
 

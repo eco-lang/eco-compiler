@@ -54,6 +54,14 @@ namespace eco {
 /// function of the module, so no later pass may rely on it.
 inline constexpr llvm::StringLiteral kCseSafeAttrName{"eco.cse_safe"};
 
+/// The name of the unit attribute on a module that holds one fragment of a program and not the whole of it.
+///
+/// `lowerProgramInParts` sets it while it runs passes on a fragment and removes it before the fragments are joined.
+/// A fragment may name a type descriptor that another fragment defines, so in such a module the verifier accepts a
+/// descriptor symbol that the module does not define. `lowerProgramInParts` refuses a program in which a fragment
+/// names something that no fragment defines.
+inline constexpr llvm::StringLiteral kProgramFragmentAttrName{"eco.program_fragment"};
+
 /// The width in bits of the integer type that holds an Elm Char, one Unicode code point, as an SSA value, in a call
 /// and in an LLVM struct. In the native heap, a slot of kind 3 (Char) holds the code point zero-extended to 64 bits.
 inline constexpr unsigned kEcoCharBits = 32;

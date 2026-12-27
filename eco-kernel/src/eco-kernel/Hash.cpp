@@ -241,9 +241,9 @@ std::string fileHashHex(const std::string& path) {
     bytes128Hex(static_cast<const uint8_t*>(map), size, out);
     ::munmap(map, size);
 #else
-    std::error_code error;
-    const uintmax_t size = std::filesystem::file_size(path, error);
-    if (error) {
+    std::error_code ec;
+    const uintmax_t size = std::filesystem::file_size(path, ec);
+    if (ec) {
         return std::string();
     }
     std::FILE* f = std::fopen(path.c_str(), "rb");

@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-27
-remaining: "Built; passes the plan's gates (elm-tests, the JavaScript-host cases, incremental-build --edits all and --replay 20, with this part's successors and with the series as built); the timings are recorded. Owed, on the user's go: full, the bootstrap, heap-validate."
 ---
 
 # Part 01: stale importers

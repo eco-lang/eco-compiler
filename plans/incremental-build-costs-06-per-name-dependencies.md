@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-27
-remaining: "Built, and PN7 passes in full (incremental-build --edits all and --replay 20, elm-tests, run-compiler-io-tests); the timings are recorded. Owed, on the user's go: full, the bootstrap, heap-validate."
 ---
 
 # Part 06: recompile an importer only when a name it uses changed

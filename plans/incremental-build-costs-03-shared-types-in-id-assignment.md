@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-27
-remaining: "Built; passes the plan's gates (elm-tests, all 27 edits against references of before the series, incremental-build --edits all and --replay 20); measured. Owed, on the user's go: full, the bootstrap, full-jvm, heap-validate."
 ---
 
 # Part 03: id assignment keeps shared types shared

@@ -272,3 +272,121 @@ part of this series touches them.
 
 Part 08 is not seen in these rows: the compilers here have no build id. Its timing with a compiler
 that has one waits for the next bootstrap.
+
+## Retake after the series (2026-12-27)
+
+The measurement of the top of this file, taken again on the same machine (Intel Xeon 6521P,
+24 CPUs, 15 GB RAM, container) with `eco` and `eco-run` built by CMake from the finished tree
+(`cmake --build build --target eco eco-run`: 19 min 6 s for `eco`, peak memory 13.0 GB; `eco-run`
+was up to date). `eco` is 330.9 MB and has a linker build id. The workload is the same source the
+baseline compiled (`compiler/src` as it was on 2026-12-26), with the same two commands, a private
+`ECO_HOME` filled by one untimed build, the one-minute load under 1.0 before every run, and three
+runs of each row. In optimized mode the bundles have the same bytes as the baseline's, with no edit
+and after `nl-e1`.
+
+Scripts and every log: `local-dev/incremental-retake-2026-12-27/` (`drive.sh`, `measure.sh`,
+`summ.py`).
+
+### The whole run, optimized mode
+
+Seconds; lowest to highest of three runs.
+
+| | Cold, before | after | Nothing changed, before | after | Small edit, before | after |
+|---|---|---|---|---|---|---|
+| Front end, source to bundle | 100.0 to 102.1 | 92.8 to 94.5 | 23.4 to 23.7 | 18.8 to 19.0 | 28.3 to 29.0 | 19.1 to 19.7 |
+| `eco-run`, start to `main` | 7.5 to 8.0 | 7.4 to 7.9 | 1.31 to 1.36 | 1.29 to 1.40 | 3.19 to 3.22 | 3.10 to 3.18 |
+| `eco-run`, `main` to exit | 0.55 to 0.58 | 0.51 to 0.56 | 0.55 to 0.57 | 0.54 to 0.63 | 0.16 to 0.17 | 0.16 to 0.17 |
+| **Edit to `main`** | 107.8 to 109.6 | 100.1 to 102.4 | 24.7 to 25.1 | 20.1 to 20.4 | 31.5 to 32.2 | 22.2 to 22.8 |
+| **Whole run** | 108.3 to 110.2 | 100.6 to 102.9 | 25.2 to 25.7 | 20.7 to 20.9 | 31.7 to 32.4 | 22.4 to 23.0 |
+| Front end's share of the whole run | 92 % | 92 % | 93 % | 91 % | 89 to 90 % | 85 to 86 % |
+| Peak memory, front end | 10.0 to 11.0 GB | 6.0 to 7.1 GB | 6.6 GB | 2.3 GB | 7.8 to 8.0 GB | 2.4 GB |
+| Peak memory, `eco-run` | 3.6 GB | 3.5 to 3.6 GB | 1.5 GB | 1.5 GB | 1.6 GB | 1.5 to 1.6 GB |
+
+By the middle of each range the whole run is 7 % shorter cold, 18 % shorter with nothing changed and
+29 % shorter after the small edit. `eco-run` is unchanged, as expected: the series does not touch it.
+
+### Front end by phase, optimized mode
+
+| Phase | Cold, before | after | Nothing changed, before | after | Small edit, before | after | Part |
+|---|---|---|---|---|---|---|---|
+| Dependency check | 0.42 to 0.43 | 0.27 to 0.35 | 0.20 to 0.23 | 0.15 to 0.26 | 0.23 to 0.24 | 0.14 to 0.24 | 07 |
+| Parse, check, build | 25.5 to 26.7 | 26.5 to 27.4 | 0.09 to 0.10 | 0.12 to 0.14 | 2.2 (5 modules) | 0.15 to 0.16 (1 module) | 01, 02, 06, 07 |
+| Typed graph load | 3.9 to 4.6 | 3.5 to 3.6 | 1.2 | 0.73 to 0.76 | 1.6 | 0.67 to 0.79 | 08, 03 |
+| Id assignment | 4.0 to 4.6 | 0.42 | 3.8 to 4.1 | 0.40 to 0.41 | 3.7 to 4.0 | 0.39 to 0.41 | 03 |
+| Pre-mono passes | 0.46 to 0.63 | 0.34 to 0.38 | 0.49 | 0.38 to 0.42 | 0.45 to 0.46 | 0.39 to 0.41 | |
+| **Monomorphization** | 46.1 to 47.4 | 43.7 to 44.1 | 7.4 to 7.5 | 7.7 | 9.8 to 10.1 | 7.8 to 8.1 | |
+| - state file: load | none | none | 1.9 to 2.0 | 2.3 | 1.8 to 1.9 | 2.3 to 2.4 | 04 |
+| - work loop | 27.9 to 28.7 | 27.0 to 27.3 | 1.3 | 1.2 | 1.3 | 1.2 to 1.3 | |
+| - state file: write | 5.1 to 5.3 | 4.7 to 4.8 | 0.01 | 0.00 | 2.4 to 2.5 | 0.14 | 04 |
+| Representation | 2.0 to 2.1 | 2.0 | 2.0 | 2.0 | 2.0 to 2.1 | 2.0 | |
+| Inline and simplify | 0.79 to 0.84 | 0.79 to 0.80 | 0.77 to 0.78 | 0.80 to 0.82 | 0.78 to 0.79 | 0.80 to 0.81 | |
+| Global optimization | 2.8 | 2.7 to 2.8 | 2.6 | 2.8 | 2.6 to 2.9 | 2.7 to 2.8 | |
+| **MLIR code generation** | 12.0 to 12.3 | 12.0 to 12.2 | 4.3 | 3.4 to 3.5 | 4.2 to 4.5 | 3.5 to 3.6 | |
+| - slices | 2.2 | 2.2 | 2.1 to 2.2 | 2.0 to 2.1 | 2.1 to 2.2 | 2.0 to 2.1 | 05 |
+| - cache lookup | 0.13 | 0.14 to 0.15 | 0.54 to 0.60 | 0.40 to 0.41 | 0.53 to 0.58 | 0.38 to 0.42 | 09 |
+| - cache replay | 0 | 0 | 0.35 to 0.38 | 0.31 to 0.33 | 0.34 to 0.38 | 0.32 to 0.35 | |
+| - encoding | 5.5 to 5.6 | 5.5 | 0.46 | 0.00 | 0.47 to 0.51 | 0.02 | 09 |
+| Units from the cache | 0 of 554 | 0 of 586 | 554 | 586 | 552 | 584 | |
+| State records taken, of 57,127 | none | none | 57,127 | 57,127 | 57,125 | 57,125 | |
+
+(From part 09 the 32 units of the descriptor pool are counted with the others, so 586 where the
+baseline has 554.) Typed graph load with nothing changed falls by about 0.45 s; part 08 expected
+about 0.55 s of it from the hash of the executable. Loading the state file is 0.4 s slower, as part
+04 expected. The cold build gains only in id assignment and memory: the series aims at incremental
+builds.
+
+### `eco-run` by phase, optimized mode
+
+| | Cold, before | after | Nothing changed, before | after | Small edit, before | after |
+|---|---|---|---|---|---|---|
+| Whole process | 8.1 to 8.6 | 7.9 to 8.5 | 1.88 to 1.91 | 1.87 to 1.95 | 3.35 to 3.38 | 3.27 to 3.34 |
+| Start to `main` | 7.5 to 8.0 | 7.4 to 7.9 | 1.31 to 1.36 | 1.29 to 1.40 | 3.19 to 3.22 | 3.10 to 3.18 |
+| Fragments from the cache, of 587 | 0 | 0 | 587 | 587 | 585 | 585 |
+| Lowering in parts, sum of its steps | 4.5 | 4.3 to 4.6 | 1.5 | 1.5 to 1.6 | 1.5 to 1.6 | 1.5 |
+| Data unit | 2.3 to 2.6 | 2.3 to 2.4 | 0.99 to 1.03 | 0.97 to 1.09 | 1.22 to 1.24 | 1.22 to 1.24 |
+| Engine creation | 0.09 to 0.10 | 0.09 to 0.10 | 0.04 | 0.04 | 0.08 | 0.08 |
+| Units compiled or linked after `main` | 0.43 to 0.51 | 0.43 to 0.47 | 0.49 to 0.51 | 0.48 to 0.57 | 0.06 to 0.07 | 0.07 to 0.08 |
+
+### Dev mode against optimized mode, after the series
+
+The same `eco` and `eco-run` (themselves the optimized build), the same source and rows, but the
+workload is built and run as plain `eco run` does: `eco make` and `eco-run` without `--optimize`,
+with the caches under `eco-stuff/0.3.0/dev`. No dev-mode run was taken before the series, so this
+compares the two modes of the finished tree. The dev bundle is 20.5 MB against 23.7 MB, with 541
+units and 47,766 state records against 586 and 57,127.
+
+| | Cold, optimized | dev | Nothing changed, optimized | dev | Small edit, optimized | dev |
+|---|---|---|---|---|---|---|
+| Front end, source to bundle | 92.8 to 94.5 | 68.0 to 69.2 | 18.8 to 19.0 | 13.9 to 14.1 | 19.1 to 19.7 | 14.2 to 14.3 |
+| `eco-run`, start to `main` | 7.4 to 7.9 | 6.8 to 6.9 | 1.29 to 1.40 | 1.26 to 1.31 | 3.10 to 3.18 | 3.03 to 3.06 |
+| `eco-run`, `main` to exit | 0.51 to 0.56 | 0.51 to 0.52 | 0.54 to 0.63 | 0.50 to 0.52 | 0.16 to 0.17 | 0.17 |
+| **Edit to `main`** | 100.1 to 102.4 | 74.8 to 76.0 | 20.1 to 20.4 | 15.2 to 15.4 | 22.2 to 22.8 | 17.3 to 17.4 |
+| **Whole run** | 100.6 to 102.9 | 75.3 to 76.6 | 20.7 to 20.9 | 15.7 to 15.9 | 22.4 to 23.0 | 17.4 to 17.5 |
+| Peak memory, front end | 6.0 to 7.1 GB | 5.8 GB | 2.3 GB | 2.2 GB | 2.4 GB | 2.2 GB |
+| Peak memory, `eco-run` | 3.5 to 3.6 GB | 3.2 GB | 1.5 GB | 1.4 GB | 1.5 to 1.6 GB | 1.4 GB |
+
+By the middle of each range dev mode's whole run is 25 % shorter cold, 24 % shorter with nothing
+changed and 23 % shorter after the small edit. Front-end phases, in seconds:
+
+| Phase | Cold, optimized | dev | Nothing changed, optimized | dev | Small edit, optimized | dev |
+|---|---|---|---|---|---|---|
+| Parse, check, build | 26.5 to 27.4 | 26.2 to 26.8 | 0.12 to 0.14 | 0.12 to 0.13 | 0.15 to 0.16 | 0.15 |
+| Typed graph load | 3.5 to 3.6 | 3.5 | 0.73 to 0.76 | 0.72 to 0.77 | 0.67 to 0.79 | 0.72 to 0.77 |
+| Id assignment | 0.42 | 0.40 to 0.41 | 0.40 to 0.41 | 0.38 to 0.39 | 0.39 to 0.41 | 0.37 to 0.39 |
+| Pre-mono passes | 0.34 to 0.38 | 0.21 to 0.22 | 0.38 to 0.42 | 0.23 to 0.26 | 0.39 to 0.41 | 0.24 |
+| **Monomorphization** | 43.7 to 44.1 | 22.6 to 23.0 | 7.7 | 4.8 | 7.8 to 8.1 | 5.0 |
+| - state file: load | none | none | 2.3 | 1.4 to 1.5 | 2.3 to 2.4 | 1.4 to 1.5 |
+| - work loop | 27.0 to 27.3 | 11.9 to 12.1 | 1.2 | 1.1 | 1.2 to 1.3 | 1.1 |
+| - state file: write | 4.7 to 4.8 | 3.6 to 3.7 | 0.00 | 0.00 | 0.14 | 0.06 to 0.07 |
+| Representation | 2.0 | 1.9 to 2.0 | 2.0 | 2.0 | 2.0 | 2.0 |
+| Inline and simplify | 0.79 to 0.80 | 0.68 to 0.69 | 0.80 to 0.82 | 0.68 to 0.69 | 0.80 to 0.81 | 0.68 to 0.70 |
+| Global optimization | 2.7 to 2.8 | 1.6 to 1.7 | 2.8 | 1.7 | 2.7 to 2.8 | 1.6 to 1.7 |
+| **MLIR code generation** | 12.0 to 12.2 | 10.0 to 10.1 | 3.4 to 3.5 | 2.9 | 3.5 to 3.6 | 2.8 to 2.9 |
+| - slices | 2.2 | 1.7 | 2.0 to 2.1 | 1.6 | 2.0 to 2.1 | 1.6 to 1.7 |
+| - encoding | 5.5 | 4.7 | 0.00 | 0.00 | 0.02 | 0.00 |
+
+Dev mode's gain is nearly all in the front end and nearly all after type checking: monomorphization
+(half the time cold, 2.9 s less warm), global optimization (1.1 s less) and MLIR code generation
+(0.6 s less warm, 2 s cold). Parsing, checking and loading are the same in both modes. `eco-run`
+reaches `main` 0.6 to 1.0 s sooner cold, because it lowers 542 fragments in place of 587, and within
+0.1 s of optimized mode when the fragments come from the cache.

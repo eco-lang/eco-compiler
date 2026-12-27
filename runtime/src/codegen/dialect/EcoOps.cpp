@@ -2287,13 +2287,23 @@ LogicalResult ListFilterMapOp::verify() {
 // An `eco.type_desc` describes one Elm type of the program. It refers to other types by the symbols of their
 // descriptors.
 
+/// Returns whether `op` is in a module that holds one fragment of a program (`kProgramFragmentAttrName`).
+static bool inProgramFragment(Operation *op) {
+    Operation *table = SymbolTable::getNearestSymbolTable(op);
+    return table && table->hasAttr(eco::kProgramFragmentAttrName);
+}
+
 /// Checks that `sym` names an `eco.type_desc`. If it does not, reports an error on `op` in which `what` names the
-/// reference. A null `sym` passes.
+/// reference. A null `sym` passes. So does a symbol that the module does not define when the module is one fragment
+/// of a program, because another fragment may define it.
 static LogicalResult verifyTypeDescRef(Operation *op, FlatSymbolRefAttr sym, SymbolTableCollection &symbolTable,
                                        StringRef what) {
     if (!sym) return success();
     Operation *target = symbolTable.lookupNearestSymbolFrom(op, sym.getAttr());
-    if (!target) return op->emitOpError(what) << " names undefined type descriptor '" << sym.getValue() << "'";
+    if (!target) {
+        if (inProgramFragment(op)) return success();
+        return op->emitOpError(what) << " names undefined type descriptor '" << sym.getValue() << "'";
+    }
     if (!isa<TypeDescOp>(target))
         return op->emitOpError(what) << " '" << sym.getValue() << "' is not an eco.type_desc";
     return success();

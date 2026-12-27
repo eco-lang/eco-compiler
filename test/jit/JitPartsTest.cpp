@@ -15,6 +15,9 @@
 // - `testNoChange`: nothing is parsed or lowered again when nothing has changed.
 // - `testBadEntries`: entries that are cut off, or replaced by others, give the right program all the same.
 //
+// - `testTypeDescsOfOtherFragments`: a fragment may name a type descriptor that another fragment defines, also when the
+//   module is verified between its passes, as a build with `ECO_HEAP_VALIDATE` does.
+//
 // The tests need no Elm code and run nothing. The tool `eco-native-lower-check` makes the same comparison on a program
 // given to it, with `--split-check` and `--split-warm`.
 //
@@ -34,6 +37,7 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Parser/Parser.h"
 
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <string>
@@ -98,6 +102,29 @@ std::string listProgram(const std::string &mainAttributes, const std::string &ot
     %five = arith.constant 5 : i64
     %v = "eco.call"(%five) <{callee = @other}> : (i64) -> !eco.value
     eco.dbg %v : !eco.value
+    %z = arith.constant 0 : i64
+    return %z : i64
+  }
+}
+)";
+}
+
+/// Returns a program with four type descriptors, of which two name others, and a `main` that names three of them. As
+/// every top-level op is a fragment, each of those names is of a descriptor in another fragment.
+std::string typeDescProgram() {
+    return R"(module {
+  eco.type_desc @__eco_type_0000000000005_0000000000001 <{key = array<i64: 5, 1>, shape = 105 : i64, kind = 4 : i32, type_name = "Main.Tree",
+      ctors = [[0, "Leaf", 0, []], [1, "Node", 0, [["field0", @__eco_type_0000000000005_0000000000001], ["field1", @__eco_type_0000000000001_0000000000001]]]]}>
+  eco.type_desc @__eco_type_0000000000001_0000000000001 <{key = array<i64: 1, 1>, shape = 101 : i64, kind = 0 : i32, prim = 0 : i32}>
+  eco.type_desc @__eco_type_0000000000003_0000000000001 <{key = array<i64: 3, 1>, shape = 103 : i64, kind = 0 : i32, prim = 4 : i32}>
+  eco.type_desc @__eco_type_0000000000008_0000000000001 <{key = array<i64: 8, 1>, shape = 108 : i64, kind = 3 : i32,
+      fields = [["x", @__eco_type_0000000000001_0000000000001], ["a", @__eco_type_0000000000003_0000000000001]], name_order = array<i32: 1, 0>}>
+  func.func @main() -> i64 {
+    %t = eco.type_id @__eco_type_0000000000005_0000000000001 : i64
+    eco.dbg %t : i64
+    %l = eco.string_literal "n" : !eco.value
+    %n = arith.constant 7 : i64
+    "eco.dbg"(%l, %n) {arg_types = [@__eco_type_0000000000003_0000000000001, @__eco_type_0000000000001_0000000000001]} : (!eco.value, i64) -> ()
     %z = arith.constant 0 : i64
     return %z : i64
   }
@@ -272,10 +299,43 @@ void testBadEntries() {
     }
 }
 
+/// Sets `ECO_VERIFY_AFTER_PAPSIMPLIFY`, which makes the pipeline verify the module after `EcoPAPSimplify` as a build
+/// with `ECO_HEAP_VALIDATE` always does, and puts back what was there when it goes.
+struct VerifyAfterPAPSimplify {
+    std::string before;
+    bool was = false;
+    VerifyAfterPAPSimplify() {
+        if (const char *e = std::getenv("ECO_VERIFY_AFTER_PAPSIMPLIFY")) {
+            was = true;
+            before = e;
+        }
+        setenv("ECO_VERIFY_AFTER_PAPSIMPLIFY", "1", 1);
+    }
+    ~VerifyAfterPAPSimplify() {
+        if (was)
+            setenv("ECO_VERIFY_AFTER_PAPSIMPLIFY", before.c_str(), 1);
+        else
+            unsetenv("ECO_VERIFY_AFTER_PAPSIMPLIFY");
+    }
+};
+
+void testTypeDescsOfOtherFragments() {
+    const std::string program = typeDescProgram();
+    {
+        MemoryStore store;
+        const eco::PartsStats s = lower(program, store, true, "type descriptors");
+        TEST_ASSERT(s.parts == 5);
+    }
+    VerifyAfterPAPSimplify verify;
+    MemoryStore store;
+    lower(program, store, true, "type descriptors, verified after EcoPAPSimplify");
+}
+
 } // namespace
 
 void registerJitPartsTests(Testing::TestSuite &suite) {
     suite.add(Testing::TestCase("JitParts: a fact about an unchanged fragment changes", testChangedFacts));
     suite.add(Testing::TestCase("JitParts: nothing changes", testNoChange));
     suite.add(Testing::TestCase("JitParts: bad entries", testBadEntries));
+    suite.add(Testing::TestCase("JitParts: type descriptors of other fragments", testTypeDescsOfOtherFragments));
 }

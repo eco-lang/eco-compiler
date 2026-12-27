@@ -457,6 +457,10 @@ llvm::Expected<OwningOpRef<ModuleOp>> lowerProgramInParts(StringRef bytes, MLIRC
         ++parsed;
         if (!p.module)
             p.error = "it cannot be read";
+        else
+            // Until the late passes have run: a verification between passes then accepts the type descriptors of
+            // other fragments. Step 1 refuses a name that no fragment defines, before any pass runs.
+            (*p.module)->setAttr(kProgramFragmentAttrName, UnitAttr::get(&context));
         return static_cast<bool>(p.module);
     };
 
@@ -645,6 +649,7 @@ llvm::Expected<OwningOpRef<ModuleOp>> lowerProgramInParts(StringRef bytes, MLIRC
         }
         if (!p.symbols.moduleListChunks)
             (*p.module)->removeAttr(kListChunks);
+        (*p.module)->removeAttr(kProgramFragmentAttrName);
         p.scan = symscan::scanProgram(*p.module, /*serial=*/true);
         if (store)
             if (std::string entry = encodeLowered(p); !entry.empty())

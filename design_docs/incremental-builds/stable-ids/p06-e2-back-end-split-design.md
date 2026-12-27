@@ -691,9 +691,12 @@ part 06 too:
 
 - `LiveHttpUpgradeGoneTest` hangs at times (tier-all, tier-rtdyld, both tiny-nursery legs). It also hung on an older `eco-run`.
 - **Tiny nursery (tier-gc, tier-gc-caf0): `FlateNativeTest`, `HashedViewTest` and `HashTypedTest` print wrong results.** So do
-  native executables from the compiler of before part 06, with `test/support/heap-tiny-nursery.json`. A bug in the runtime, open.
-- Four `WebSocketHttp2*` tests have `CHECK-NOT: failed`, and a GC statistics line that only these legs print has
-  `(failed 0)` in it. The tests or the line should change.
+  native executables from the compiler of before part 06, with `test/support/heap-tiny-nursery.json`. Mended on 2026-12-27:
+  not the runtime but the lowering, where a String fold kept its old position across the nursery check that capacity
+  hoisting puts before a covered callback (SPAN_009; `plans/incremental-build-costs-00-master.md`, "The tiny-nursery
+  failures").
+- Four `WebSocketHttp2*` tests have `CHECK-NOT: failed`, and a GC statistics line that only these legs print had
+  `(failed 0)` in it. The line was reworded on 2026-12-27.
 
 **Compiler, `.mlir` to start / whole run, idle machine:**
 

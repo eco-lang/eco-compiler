@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-27
-remaining: "All nine parts are built (part 09 as FP1 to FP4) and pass their own gates and the corpus gate. Owed: the user's decision on the pack (part 09, FP5 to FP9); on the user's go full, the bootstrap, heap-validate and the eco-run gates; part 08's timing with a compiler that has a build id, and its static musl build."
+remaining: "All nine parts are built (part 09 as FP1 to FP4). full, the bootstrap, run-jit-run-e2e and full-jvm pass; the failures of run-jit-run-e2e-tier and heap-validate, which were not the series', are mended (Outcome, The tiny-nursery failures) and those two gates, full and the bootstrap are to be run again. Owed: the user's decision on the pack (part 09, FP5 to FP9); part 08's static musl build."
 ---
 
 # Incremental build costs: master plan
@@ -213,8 +213,136 @@ finished compiler's bundle of the frozen source has the bytes of the bundle that
 the compiler of before the series made (`local-dev/incremental-dev/self.sh`). Stage 1 builds from
 the finished tree with stock `elm make`.
 
-Not yet run, and owed on the user's go: `full`, the bootstrap, heap-validate, the `eco-run` gates.
+**The full gates (2026-12-27, on the user's go).** Each was run once on the finished tree.
+
+| Gate | Result |
+|---|---|
+| `full` | Passes. JIT E2E 4,096 of 4,096; `eco-run` quick leg 158 of 158; JS E2E 399 of 399 (28 skipped); eco-test compat 18 of 18 native and 18 of 18 JS; Node addon, driver CLI, `eco-run` host tests and MAX smoke pass. |
+| `bootstrap` | Passes. The fixed points of Stages 4b and 8c hold, Stage 9b builds `eco-2`, the incremental-build check passes with a build id, `eco-run-cli` 25 cases, 0 failed. |
+| `run-jit-run-e2e` | Passes: 1,725 of 1,725, no start-up failure. |
+| `full-jvm` | Passes. JVM E2E 2,024 of 2,024 (16 skipped), stress 115 of 115, the `.jar` tests 9 of 9, eco-test compat 18 of 18. |
+| `run-jit-run-e2e-tier` | Fails. Five legs pass with 1,724 of 1,724 (`tier-all`, `tier-half`, `tier-drain`, `tier-default`, `tier-rtdyld`). The two legs under the tiny nursery, `tier-gc` and `tier-gc-caf0`, each fail the same 8 programs. |
+| heap-validate (`build-validate`) | One unit test aborted the first run; with the test mended the whole test binary runs to its end, 4,096 of 4,097 (the failure is `eco-system/HashedViewTest`). Stress 114 of 115. No `[heap-validate]` line but those of the negative controls. |
+
+`full` stopped the first time in its static checks: `check-filesystem-nothrow.sh` did not recognise
+the error-code overload in `Hash.cpp` (`fileHashHex`, the branch that Linux does not compile). The
+variable is now named `ec`. The bootstrap's first run was killed in Stage 5 when the machine ran
+short of memory; Stage 5 costs what it did before the series (775 s before, 751 s and 818 s after,
+peak 11.3 GiB).
+
+**The failures are not the series'.** For each program that fails, the compiler of before the series
+and the finished compiler write the same bytes of MLIR, and the program fails the same way with
+either. The series' C++ changes are the build id stamp of part 08; they touch no collector, hash
+slot or `Flate` code.
+
+- `tier-gc`, `tier-gc-caf0`: `eco-system/HashedViewTest` (`lists`, one `False`),
+  `eco-system/HashTypedTest` (`tuples`, one `False`) and `eco-system/FlateNativeTest` (`raw: failed`)
+  give wrong results under the tiny nursery. They need no tiering:
+  `ECO_HEAP_CONFIG=test/support/heap-tiny-nursery.json eco-run -O0 --tier=off <program>.mlir` shows
+  each, every time.
+- The four `eco-system/WebSocketHttp2*Test` programs have `CHECK-NOT: failed`. Under the tiny
+  nursery the collector walks stacks, and the statistics then print
+  `public unwinder lookups: 0 (failed 0)` (`GCStats::printStackWalkBlock`). The programs' own
+  output is right.
+- `elm-explorations/BenchmarkSampleShapeTest` compares two timings (`grows`), and under the tiny
+  nursery with forced tiering the comparison is `False`.
+- heap-validate: the unit test `JitStub: an 18-argument call through stub, lazy entry and resolver`
+  aborted (`stack walk check at eco_jit_resolve (HEAP_101)`). This was a fault of the test, now
+  mended ("The JitStub abort" below); `HashedViewTest` prints
+  `afterGc: [False,True,True]`; lowering in parts prints "names undefined type descriptor"
+  errors that lowering whole does not ("Part lowering in the validate tree" below); the stress program `EcoSystemWebSocket` failed once and
+  passes alone. The validate tree had last run on 2026-12-17 and linked with GNU `ld`; it is now
+  configured for `lld`, as the main tree is.
+
+**The JitStub abort (2026-12-27).** The test makes JIT code with `EcoJIT` and a `StubBlock` and no
+lazy engine, and it did not tell the stack walker where that code is, which `StackUnwind::JitCode`
+requires of whoever makes JIT code and which `LazyEngine` start does (HEAP_101). In check mode
+`eco_jit_resolve` walks the stack both ways on a thread that has a heap. The Fast cursor stepped the
+resolver's frame with the private libunwind, arrived in `f`'s body, did not know it for JIT code and
+ended with "no unwind information", while the unwinder cursor went on to the outermost frame. It
+needs check mode (`ECO_GC_WALK_CHECK=1`, or the validate build) and the whole test binary, since
+only an earlier test gives the main thread its heap: the test passed alone, and in `full`, where
+check mode is off. No product code is at fault and none changed. `test/jit/JitStubTest.cpp` now
+walks with a Fast cursor too, which fails without the ranges in any build, and registers the slab,
+the stubs and the resolver as the engine does. After that the whole test binary passes 4,096 of
+4,096 in the main tree with `ECO_GC_WALK_CHECK=1`, and in the validate tree fails only
+`HashedViewTest`.
+
+**The tiny-nursery failures (2026-12-27).** All eight are dealt with, and so is the validate tree's
+`HashedViewTest`. None is a fault of the collector or of the hash code.
+
+- `HashedViewTest`, `HashTypedTest` and `FlateNativeTest`, and `HashedViewTest` in the validate tree,
+  had one cause, in the lowering. `String.toList`, and any String fold whose callback allocates a
+  bounded number of bytes, such as `String.foldl (::) []`, read the String's old copy after a
+  collection that ran inside the loop. The tests' own helper reads a hash out of a `Debug.toString`
+  text with `String.toList`, so the hashes were right and the helper's parse was wrong. The loop
+  holds a raw position in the String, which SpanToLLVM rebuilds from the String after each call
+  that may collect (BFOPS_039). `expandStringDataMarkers` in `EcoBackend.cpp` then folded the
+  rebuilt position back to the old one wherever the callee is gc-leaf. A function that capacity
+  hoisting covers (CGEN_074) is gc-leaf, but its caller reserves its room before the call, and the
+  slow path of that check, `eco_ensure_nursery_slow`, collects. The fold now stops at every call
+  where a collection can run once the later steps have run (`callMayReachCollection`): a covered
+  callee, and the gc-leaf markers `__eco_alloc_inline`, `__eco_value_eq`, `__eco_sat_begin` and
+  `__eco_sat_end`. SPAN_009 records the rule. Native executables had the fault too. Under the
+  default heap it does not show, because the String's old copy is seldom overwritten before the
+  loop ends.
+- `test/eco-mlir/src/StringFoldConsGcTest.elm` is the test for it: five lines, all `False` before
+  the change under `test/support/heap-tiny-nursery.json` and all `True` after, at `-O0` and `-O2`.
+- The cost, on this machine (Xeon 6521P): a native loop that only calls `String.toList` on a
+  6,000-unit String, 180 million Chars, takes 0.61 s where it took 0.51 s. Such a loop now reads
+  the String's data pointer again after each callback. Doing that only on the slow path of the
+  check would win it back; not done.
+- The four `WebSocketHttp2*Test` programs: the statistics line now reads
+  `public unwinder lookups: N (M without unwind information)`, so `CHECK-NOT: failed` no longer
+  matches it.
+- `BenchmarkSampleShapeTest` is removed (the user's ruling): it compared two measured times.
+- Checked with the gate's own runner on only these tests, both legs (`tier-gc`, `tier-gc-caf0`):
+  the 21 `Hash*` tests, `FlateNativeTest`, the four `WebSocketHttp2*Test`, `StringFoldConsGcTest`,
+  `StringTemplateGcTest` and `InlineAllocConsTest` all pass. `HashedViewTest` passes alone in the
+  validate tree. The whole legs, `full`, the bootstrap and the validate tree have not been run again
+  since the change.
+
+**Part lowering in the validate tree (2026-12-27).** The "names undefined type descriptor" errors
+were 34 for one program and 6,578 over the validate tree's E2E run. A build with
+`ECO_HEAP_VALIDATE` verifies the module after `EcoPAPSimplify`
+(`VerifyAfterPAPSimplifyPass`), and the verifier requires every type descriptor that an op names to
+be in the module. A fragment of a program names descriptors of other fragments, so each such
+fragment failed its early passes, and the loader then lowered the program whole, which is right but
+is not what the tree was meant to test: `eco-run --verbose` said
+`not lowered in parts: fragment ...: the early passes failed`. The main tree does not run that
+pass, and shows the same with `ECO_VERIFY_AFTER_PAPSIMPLIFY=1`. This is part lowering
+(`plans/incremental-front-end-06-back-end-chain.md`) meeting a check that only validate builds run,
+not this series. Now `lowerProgramInParts` marks a fragment's module with `eco.program_fragment`
+until its late passes have run, and in such a module the verifier accepts a descriptor symbol that
+the module does not define (CGEN_114). The test is
+`JitParts: type descriptors of other fragments` (`test/jit/JitPartsTest.cpp`), which failed with
+"fragment 0: the early passes failed" before the change. After it the validate tree's `eco-run`
+lowers `HashedViewTest` in 55 parts with no error, `ECO_RUN_LINK=verify` finds its 222 units the
+same as lowered whole, and in the validate tree the `JitParts` tests (4), the tests with `Hash` in
+their names (45) and `eco-mlir` (55) pass with no such line. The whole validate binary has not been
+run again, and it now lowers in parts where it lowered whole before.
+
+**The stress failure in the validate tree (2026-12-27).** `EcoSystemWebSocket` was not a flake of
+timing. It was the String fold fault above. The WebSocket handshake reads a header with
+`String.toList` (`WebSocket/Internal/Handshake.elm`); when a collection ran inside that loop the
+server read a wrong header, answered 400, and the program printed `False`
+(`HandshakeRefused 400` at the client, `HandshakeFailed` at the server). A validate build shows a
+stale read at once, where the default heap seldom does. In the validate tree the program failed
+alone 4 runs of 9 with the old `stress-test`; with the rebuilt one it passed 28 of 28; with only the
+String fold change taken out again it failed 5 of 10, at the same connections each time (wave 3
+near connection 360, wave 8 near 489, wave 13 near 97). No heartbeat timed out in any run. The test
+needs no change. The validate tree's `stress-test` had not been rebuilt since the morning: every
+target of that tree is to be rebuilt before its gates are run again.
+
 Not verified at all: macOS, Windows, and the static musl release build (part 08).
+
+**The baseline retaken (2026-12-27).** The measurement of "Recorded baseline (M)" was taken again
+with `eco` and `eco-run` built by CMake from the finished tree, three runs of each row. The whole
+run of `--version` under the JIT is 100.6 to 102.9 s cold (was 108.3 to 110.2), 20.7 to 20.9 s with
+nothing changed (was 25.2 to 25.7) and 22.4 to 23.0 s after `nl-e1` (was 31.7 to 32.4). The front
+end's peak memory is 2.3 to 2.4 GB warm (was 6.6 to 8.0 GB). `eco-run` is unchanged. In dev mode
+the same three rows take 75.3 to 76.6 s, 15.7 to 15.9 s and 17.4 to 17.5 s. Tables:
+`benchmarks/incremental-build-baseline.md`, "Retake after the series".
 
 Open: the pack of part 09. With FP1 to FP4 in, what a pack could still save is about 0.25 s of a
 build of about 19 s, so the recommendation is not to build it.

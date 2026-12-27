@@ -187,7 +187,8 @@ In `test/elm-explorations` (all five runners: JIT, AOT, JVM, JS, stock Elm), rec
    for an op that does real work (`List.foldl (+) 0 (List.range 1 100)`), chained with
    `Task.andThen`, then logs: `zero: True` (`t0 >= 0`), `positive: True` (`t100000 > 0`),
    `grows: True` (`t100000 >= t1000`). Only these Booleans are printed (D4: timings are checked
-   for their shape only).
+   for their shape only). Removed on 2026-12-27 (the user's ruling): `grows` compares two measured
+   times, and it failed under a tiny nursery with forced tiering.
 3. **`BenchmarkRunToCompletionTest.elm`.** Builds
    `Benchmark.describe "suite" [ Benchmark.benchmark "sum" (\_ -> List.sum (List.range 1 10)),
    Benchmark.compare "cmp" "a" (\_ -> 1 + 1) "b" (\_ -> 2 * 1) ]`, loops `Benchmark.step` until
@@ -289,8 +290,8 @@ dependencies compile under eco; the real test-3 runtime; native behaviour on dee
   `Inspects [Operation]`, `sample` `Inspects [Operation, elm/core:Platform.Task]`.
 - `design_docs/elm_kernel_functions.csv` (both rows), `design_docs/elm-divergence.md` (4.12 and a summary
   row), `LIBRARY_DEPENDENCIES.md` (the Benchmark row).
-- Tests: `test/elm-explorations/src/BenchmarkSampleCountTest.elm`, `BenchmarkSampleShapeTest.elm`,
-  `BenchmarkRunToCompletionTest.elm` (CHECK lines recorded from stock Elm with `--record`), and
+- Tests: `test/elm-explorations/src/BenchmarkSampleCountTest.elm`, `BenchmarkSampleShapeTest.elm`
+  (removed on 2026-12-27), `BenchmarkRunToCompletionTest.elm` (CHECK lines recorded from stock Elm with `--record`), and
   `test/eco-divergence/src/BenchmarkCrashInThunkTest.elm`.
 
 **Deviations.**
