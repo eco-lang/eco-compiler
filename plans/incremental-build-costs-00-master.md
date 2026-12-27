@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-27
-remaining: "All nine parts are built (part 09 as FP1 to FP4). full, the bootstrap, run-jit-run-e2e and full-jvm pass; the failures of run-jit-run-e2e-tier and heap-validate, which were not the series', are mended (Outcome, The tiny-nursery failures) and those two gates, full and the bootstrap are to be run again. Owed: the user's decision on the pack (part 09, FP5 to FP9); part 08's static musl build."
+remaining: "All nine parts are built (part 09 as FP1 to FP4). Every gate passes with the fixes in (Outcome, The gates run again): heap-validate check and stress, full, the bootstrap, run-jit-run-e2e, run-jit-run-e2e-tier and full-jvm. Owed: the user's decision on the pack (part 09, FP5 to FP9); part 08's static musl build."
 ---
 
 # Incremental build costs: master plan
@@ -333,6 +333,21 @@ String fold change taken out again it failed 5 of 10, at the same connections ea
 near connection 360, wave 8 near 489, wave 13 near 97). No heartbeat timed out in any run. The test
 needs no change. The validate tree's `stress-test` had not been rebuilt since the morning: every
 target of that tree is to be rebuilt before its gates are run again.
+
+**The gates run again (2026-12-27, evening).** With the fixes above in, and every target of the
+validate tree rebuilt, each gate was run once, one after another:
+
+- heap-validate tree (`build-validate`): `check` 4,098 passed, 0 failed (the whole binary, the
+  JitStub test included); `stress` 115 of 115; no "undefined type descriptor" line.
+- `full`: 4,097 and 158 passed, 0 failed; JS E2E 398 of 398; `eco-test` compat 18 of 18 natively
+  and on JS.
+- `bootstrap`: the JS and native fixed points hold, the incremental-build checks are as expected,
+  `eco run` command line 25 of 25. Stage 5 holds 12.3 GiB under node: on this machine (15 GB) the
+  harness stopped the first attempt for want of memory, 12 minutes into that stage, and the second
+  passed.
+- `run-jit-run-e2e`: 1,725 of 1,725. `run-jit-run-e2e-tier`: seven legs, 1,724 of 1,724 each, the
+  two tiny-nursery legs included.
+- `full-jvm`: E2E 2,024 of 2,024 (16 skipped), stress 115 of 115, `eco-test` compat 18 of 18.
 
 Not verified at all: macOS, Windows, and the static musl release build (part 08).
 
