@@ -284,5 +284,6 @@ macOS and Windows. Other programs than the compiler were run for their output, n
 - **Bootstrap.** Stage 5 runs the solver engine without lambda sets, no longer the substitution engine. That one loses types, so its programs keep the ordinary forms, and native code refuses them.
 - **Limits.** A local function that calls itself at ever larger types is a compile error; stock Elm accepts it. `repr.nullableMaybe` off is for the JVM only.
 - **Price in the compiler itself.** 27,482 of 27,942 fast lambda calls are left (-1.6 %), and there are 1.9 % more functions.
+- **Speed: hardly measured.** Clean compiles of the same source by the compiler from before the follow-up and by the final one, in turn, stopped after two rounds: 90.2 and 89.5 s before, 89.7 and 89.1 s after. That shows no large loss and no more. The speed of other programs (`examples/benchmarks`) was not measured, neither for the follow-up nor for R45.
 
 Found on the way: `Random.generate` did nothing at all, natively and on the JVM, and gave no message. It works now, and a program that uses an effect manager without native support stops with an error.

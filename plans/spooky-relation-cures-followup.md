@@ -1,13 +1,12 @@
 ---
-status: partial
+status: done
 updated: 2026-12-28
-remaining: "parts A to G are in the tree since 2026-12-28; the big gates (full, full-jvm, bootstrap) and part H are left"
 ---
 
 # Spooky relations, part 2: the rest of the cures
 
 **Follows** `spooky-relation-cures.md` (done). The R numbers are those of `design_docs/incremental-builds/14-relations-between-units.md`.
-**State:** reviewed against the code on 2026-12-28 with a prototype of every compiler change in parts A and C to G. Part B is designed from the code and not prototyped. Nothing here is in `/work` yet.
+**State:** reviewed against the code on 2026-12-28 with a prototype of every compiler change in parts A and C to G. Built on the same day. All gates pass: `full`, `full-jvm`, `bootstrap`, the front-end tests, `relations` and `same-symbol`. What was built and what differs: `design_docs/incremental-builds/15-curing-spooky-relations.md`, section 12.
 
 ## What this achieves
 
@@ -219,6 +218,8 @@ The message says what to add. Eco's own four packages are read from the reposito
 **Left on purpose:** a version made only for a new *type*, such as `List.map` at `Shape`, stays with `List`. Its neighbours are made again, at most 0.15 s in 17 of 18 edits measured. Smaller units would cost every build about 0.3 s (estimate).
 
 ## Part H. Close the rest
+
+**The two speed measurements below were dropped by the user on 2026-12-28.** The benchmarks were not run. Two of the five compile rounds had finished; section 12 of document 15 has them.
 
 - **R60, grouping by `eco make` and the JVM: dropped.** Neither reuses machine code, so nothing is lost. `eco-make-reuses-machine-code.md` takes it up, by output unit and not by module.
 - **R45:** its 0.6 s was noise. Build `examples/benchmarks` with the compiler from before the first plan and with the final one, two runs each in turn, on a quiet machine. Look closer only at a program more than 3 % slower and beyond twice its own noise.
