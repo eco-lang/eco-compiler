@@ -4,12 +4,11 @@ module LocalMutualRecursionWrongFunctionTest exposing (main)
 on, gives a wrong answer in native code, with no error.
 
 In `v14`, `ev2` passes `dec` to `od3`, which returns it. The CHECK line expects 70, the sum of 35
-for each of two list elements, and the test is marked as an expected failure. The names carry no
-meaning, and some helpers are not used.
+for each of two list elements. Native code prints 0, so the test fails there until the fault is
+fixed. The names carry no meaning, and some helpers are not used.
 
 -}
 
--- XFAIL-NATIVE: a lambda set in a local mutual recursion is wrong, prints 0
 -- SKIP-JVM: the same front-end fault
 -- CHECK: v14a: 70
 

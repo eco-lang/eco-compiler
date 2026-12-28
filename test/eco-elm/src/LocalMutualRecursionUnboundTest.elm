@@ -4,17 +4,15 @@ module LocalMutualRecursionUnboundTest exposing (main)
 mutually recursive local group, does not compile.
 
 The loop is `go1` in `v20`, which uses the parameter `pg`, and the group is `ev15` and `od16`. The
-compiler stops because `pg` is unbound in the function it makes from the loop. A test that is
-meant to run cannot expect a failed compile, so this one is a compile-error test, and its CHECK
-line expects the compiler's message.
-
-The program is correct Elm. Once it compiles, make this a run test that expects `v20a: 4`. The
+compiler stops with "lookupVar: unbound variable pg", because `pg` is unbound in the function it
+makes from the loop. The program is correct Elm, so the test fails until the fault is fixed. The
 names carry no meaning, and some helpers are not used.
+
+The expected value is recorded from Elm on node.
 
 -}
 
--- COMPILE-ERROR: a known fault: the compiler stops on an unbound variable in the lifted loop
--- CHECK: lookupVar: unbound variable pg
+-- CHECK: v20a: 4
 
 import Html exposing (text)
 

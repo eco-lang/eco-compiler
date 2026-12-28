@@ -14,11 +14,11 @@ both throw a `ClassCastException`.
 and looks at the kind of the message (`TestHtmlEventPrimitiveMsgTest`). A fix would have
 `mapHandler` use the same kernel mapping.
 
+It is entry B4 of `design_docs/elm-divergence.md`, and F5 of
+`plans/eco-0.3.0-elm-exp-issue-fixes.md`. Compiled readers use the static layout only (`HEAP_046`,
+`MONO_029`). The test fails natively and on the JVM until this is fixed.
+
 -}
-
--- XFAIL-NATIVE: B4, a native and JVM divergence (design_docs/elm-divergence.md): Test.Html.Internal.Inert.mapHandler maps a tuple or record handler at its erased message type (Tuple.mapFirst at tuple2:v:v, the Custom record lambda at record:3:v:v:v), and compiled readers use the static layout only (HEAP_046, MONO_029), so the Int message stored unboxed is read as a pointer (SIGSEGV; the record case alone asserts in spliceArgsForSaturatedCall). JS passes. plans/eco-0.3.0-elm-exp-issue-fixes.md F5
-
--- SKIP-JVM: B4, as natively (design_docs/elm-divergence.md): Inert.mapHandler's Tuple.mapFirst at the erased message type casts the handler's tuple, built at (Int, Bool) as a Tuple2JO, to Tuple2OO, and the record lambda a RecordJO2 to RecordO3 (ClassCastException); the JVM runner has no XFAIL directive. plans/eco-0.3.0-elm-exp-issue-fixes.md F5
 
 -- CHECK: map primitive handler / Html.map over a stopPropagationOn tuple: ["pass"]
 -- CHECK: map primitive handler / Html.map over a custom record: ["pass"]
