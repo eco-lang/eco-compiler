@@ -73,6 +73,10 @@ two. `rootEnv` and `arrowRootEnv` map a pair of home
 module and solver root index to the MVarId or `ArrowId` given to that root, and
 are empty in the state `assignIds` returns.
 
+`closedAliases` holds the one copy with ids of each alias without arguments (see
+`rewriteClosedAlias`), or `Nothing` for one that can't be shared, and is empty in
+the state `assignIds` returns too.
+
 The census, kept only when `stampCensusOn` is set, classifies each type the walk
 starts on (not each subtree) by the number of new `ArrowId`s it drew from the
 supply: all of them stamped (`typesAll`), none (`typesNone`, with
@@ -89,6 +93,7 @@ type alias GlobalMVarState =
     , nextLam : TypeIds.SrcLambdaId
     , nextArrow : TypeIds.ArrowId
     , arrowRootEnv : Dict ( String, Int ) TypeIds.ArrowId
+    , closedAliases : Dict ( String, String ) (Maybe (Can.Type TypeIds.MVarId))
 
     -- The census
     , stampCensusOn : Bool
@@ -244,6 +249,7 @@ assignIds useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations all
             , nextLam = TypeIds.firstSrcLambdaId
             , nextArrow = TypeIds.firstArrowId
             , arrowRootEnv = Dict.empty
+            , closedAliases = Dict.empty
             , stampCensusOn = censusOn
             , arrowsStamped = 0
             , typesAll = 0
@@ -260,7 +266,7 @@ assignIds useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations all
             rewriteNodes useSolverRoots allSchemeRoots nodes state1
     in
     ( TOpt.GlobalGraph newNodes fields newAnnotations DMap.empty
-    , { state2 | rootEnv = Dict.empty, arrowRootEnv = Dict.empty }
+    , { state2 | rootEnv = Dict.empty, arrowRootEnv = Dict.empty, closedAliases = Dict.empty }
     )
 
 
@@ -1326,6 +1332,9 @@ rewriteCanType ctx canType =
             in
             ( Can.TTuple newA newB newRest, ctx3 )
 
+        Can.TAlias canonical name [] aliasType ->
+            rewriteClosedAlias canonical name canType aliasType ctx
+
         Can.TAlias canonical name args aliasType ->
             let
                 ( newArgs, ctx1 ) =
@@ -1401,3 +1410,79 @@ rewriteAliasType ctx aliasType =
                     rewriteCanType ctx t
             in
             ( Can.Filled newT, ctx1 )
+
+
+{-| Returns an alias without arguments with ids assigned. Such an alias names the same type
+everywhere, and unless that type holds an arrow, whose id is its occurrence's own, one rewritten copy
+serves every occurrence of the alias in the program. Every expression carries its type, so without
+the sharing an expression whose type is a large record alias would cost a copy of the whole record.
+-}
+rewriteClosedAlias : ModuleName.Canonical -> Name -> Can.Type Name -> Can.AliasType Name -> Ctx -> ( Can.Type TypeIds.MVarId, Ctx )
+rewriteClosedAlias canonical name canType aliasType ctx =
+    let
+        key =
+            ( ModuleName.toComparableCanonical canonical, name )
+
+        rewrite c =
+            rewriteAliasType c aliasType
+                |> Tuple.mapFirst (Can.TAlias canonical name [])
+    in
+    case Dict.get key ctx.state.closedAliases of
+        Just (Just shared) ->
+            ( shared, ctx )
+
+        Just Nothing ->
+            rewrite ctx
+
+        Nothing ->
+            let
+                ( rewritten, ctx1 ) =
+                    rewrite ctx
+
+                st =
+                    ctx1.state
+
+                shared =
+                    if isGround canType then
+                        Just rewritten
+
+                    else
+                        Nothing
+            in
+            ( rewritten
+            , { ctx1 | state = { st | closedAliases = Dict.insert key shared st.closedAliases } }
+            )
+
+
+{-| Whether a type holds no type variable and no arrow.
+-}
+isGround : Can.Type Name -> Bool
+isGround canType =
+    case canType of
+        Can.TVar _ ->
+            False
+
+        Can.TLambda _ _ _ ->
+            False
+
+        Can.TType _ _ args ->
+            List.all isGround args
+
+        Can.TRecord fields maybeExt ->
+            maybeExt == Nothing && Dict.foldl (\_ (Can.FieldType _ t) ok -> ok && isGround t) True fields
+
+        Can.TUnit ->
+            True
+
+        Can.TTuple a b rest ->
+            isGround a && isGround b && Maybe.withDefault True (Maybe.map isGround rest)
+
+        Can.TAlias _ _ args aliasType ->
+            List.all (\( _, t ) -> isGround t) args
+                && (case aliasType of
+                        Can.Holey t ->
+                            isGround t
+
+                        Can.Filled t ->
+                            isGround t
+                   )
