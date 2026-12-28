@@ -1,0 +1,21 @@
+warm old rc 0 wall 18.19 busy-before 0.09 own-cpu 27.3 foreign-cpu-s 3.1 rssGB 2.46 contrib 1.0 s globalopt 2.7 s prune 644 ms 64fc28ca7cfbea49
+warm new rc 0 wall 16.28 busy-before 0.04 own-cpu 24.5 foreign-cpu-s 2.1 rssGB 2.40 contrib 572 ms globalopt 1.4 s prune 607 ms 64fc28ca7cfbea49
+none0 old rc 0 wall 18.19 busy-before 0.01 own-cpu 26.8 foreign-cpu-s 3.1 rssGB 2.45 contrib 1.0 s globalopt 2.6 s prune 652 ms 64fc28ca7cfbea49
+none0 new rc 0 wall 16.48 busy-before 0.03 own-cpu 24.5 foreign-cpu-s 2.2 rssGB 2.40 contrib 590 ms globalopt 1.5 s prune 619 ms 64fc28ca7cfbea49
+none1 new rc 0 wall 16.43 busy-before 0.05 own-cpu 24.5 foreign-cpu-s 1.5 rssGB 2.40 contrib 592 ms globalopt 1.5 s prune 621 ms 64fc28ca7cfbea49
+none1 old rc 0 wall 18.09 busy-before 0.01 own-cpu 26.8 foreign-cpu-s 2.9 rssGB 2.45 contrib 997 ms globalopt 2.6 s prune 637 ms 64fc28ca7cfbea49
+none2 old rc 0 wall 17.98 busy-before 0.02 own-cpu 26.5 foreign-cpu-s 1.5 rssGB 2.45 contrib 992 ms globalopt 2.5 s prune 634 ms 64fc28ca7cfbea49
+none2 new rc 0 wall 16.48 busy-before 0.02 own-cpu 24.6 foreign-cpu-s 2.0 rssGB 2.40 contrib 591 ms globalopt 1.5 s prune 632 ms 64fc28ca7cfbea49
+none3 new rc 0 wall 16.58 busy-before 0.04 own-cpu 24.7 foreign-cpu-s 8.7 rssGB 2.40 contrib 577 ms globalopt 1.5 s prune 613 ms 64fc28ca7cfbea49
+none3 old rc 0 wall 17.93 busy-before 0.02 own-cpu 26.5 foreign-cpu-s 5.2 rssGB 2.45 contrib 982 ms globalopt 2.5 s prune 620 ms 64fc28ca7cfbea49
+none4 old rc 0 wall 17.93 busy-before 0.03 own-cpu 26.5 foreign-cpu-s 3.5 rssGB 2.44 contrib 1.0 s globalopt 2.5 s prune 631 ms 64fc28ca7cfbea49
+none4 new rc 0 wall 16.48 busy-before 0.03 own-cpu 24.6 foreign-cpu-s 2.0 rssGB 2.40 contrib 601 ms globalopt 1.4 s prune 622 ms 64fc28ca7cfbea49
+e1-fwd0 old rc 0 wall 18.34 busy-before 0.66 own-cpu 26.8 foreign-cpu-s 4.1 rssGB 2.53 contrib 1.0 s globalopt 2.6 s prune 642 ms 031bf1043629f48f
+e1-fwd0 new rc 0 wall 16.58 busy-before 0.05 own-cpu 24.5 foreign-cpu-s 2.1 rssGB 2.45 contrib 573 ms globalopt 1.4 s prune 616 ms 031bf1043629f48f
+e1-rev1 new rc 0 wall 16.40 busy-before 0.04 own-cpu 24.4 foreign-cpu-s 2.1 rssGB 2.44 contrib 574 ms globalopt 1.4 s prune 607 ms 64fc28ca7cfbea49
+e1-rev1 old rc 0 wall 18.19 busy-before 0.02 own-cpu 26.7 foreign-cpu-s 1.8 rssGB 2.47 contrib 1.0 s globalopt 2.5 s prune 636 ms 64fc28ca7cfbea49
+e1-fwd2 old rc 0 wall 18.64 busy-before 0.02 own-cpu 27.2 foreign-cpu-s 9.4 rssGB 2.53 contrib 1.0 s globalopt 2.5 s prune 636 ms 031bf1043629f48f
+e1-fwd2 new rc 0 wall 16.58 busy-before 0.03 own-cpu 24.7 foreign-cpu-s 2.7 rssGB 2.45 contrib 581 ms globalopt 1.4 s prune 622 ms 031bf1043629f48f
+e1-rev3 new rc 0 wall 16.68 busy-before 0.03 own-cpu 24.7 foreign-cpu-s 2.8 rssGB 2.45 contrib 580 ms globalopt 1.5 s prune 607 ms 64fc28ca7cfbea49
+e1-rev3 old rc 0 wall 18.09 busy-before 0.84 own-cpu 26.6 foreign-cpu-s 1.3 rssGB 2.47 contrib 999 ms globalopt 2.5 s prune 625 ms 64fc28ca7cfbea49
+ref 64fc28ca7cfbea49 031bf1043629f48f

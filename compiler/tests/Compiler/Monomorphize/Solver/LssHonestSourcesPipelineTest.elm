@@ -32,7 +32,8 @@ The tests read annotations off _stored demand types_: the `MonoType` recorded in
 the registry's `reverseMapping` for each specialization.
 
 The fixtures are three modules, each run with `Config.defaultLimits` and
-`Config.defaultLss`, with the report switched on for test 3:
+`Config.defaultLss` without its limit on the size of a set, with the report switched on
+for test 3:
 
   - `mixedSigModule` defines `incr x = x + 1`,
     `pickG c f = if c then f else incr`, `d f = pickG True f`, and a
@@ -234,7 +235,7 @@ runReport srcModule =
 
 
 {-| The LSS settings these tests run with: `Config.defaultLss` with `enabled`
-set, which it already is.
+set, which it already is, and no limit on the size of a set.
 -}
 lssConfig : Config.LssConfig
 lssConfig =
@@ -242,7 +243,7 @@ lssConfig =
         defaults =
             Config.defaultLss
     in
-    { defaults | enabled = True }
+    { defaults | enabled = True, maxSetSize = 0 }
 
 
 {-| Returns the first line of `report` that starts with `prefix`, or the text

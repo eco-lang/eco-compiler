@@ -1077,44 +1077,36 @@ optimizeTailExpr kernelEnv annotations exprTypes exprVars home cycle rootName ar
 it: the function type from its argument types to its body type, or the body
 type alone when it has no arguments.
 
-An annotated definition takes these from its annotation; an unannotated one from
-the types of its argument patterns and body in `exprTypes`, crashing if one is
-missing.
+The types are those of its argument patterns and body in `exprTypes`; it crashes if one
+is missing. An annotated definition does not take them from its annotation: the type
+checker can have renamed a variable of it, and a name must mean one variable in a whole
+top-level definition (`Compiler.PreMono.AssignMVarIds`).
 
 -}
 getDefNameAndType : ExprTypes -> Can.Def -> ( Name, Can.Type Name )
 getDefNameAndType exprTypes def =
+    let
+        typeOfNode what id =
+            case Array.get id exprTypes |> Maybe.andThen identity of
+                Just t ->
+                    t
+
+                Nothing ->
+                    System.Crash.crash ("Expression.getDefNameAndType: " ++ what ++ " type")
+
+        fromNodes name args (A.At _ bodyInfo) =
+            ( name
+            , buildFunctionType
+                (List.map (\(A.At _ patInfo) -> typeOfNode "arg" patInfo.id) args)
+                (typeOfNode "body" bodyInfo.id)
+            )
+    in
     case def of
-        Can.Def (A.At _ name) args (A.At _ bodyInfo) ->
-            let
-                argTypes =
-                    List.map
-                        (\(A.At _ patInfo) ->
-                            case Array.get patInfo.id exprTypes |> Maybe.andThen identity of
-                                Just t ->
-                                    t
+        Can.Def (A.At _ name) args body ->
+            fromNodes name args body
 
-                                Nothing ->
-                                    System.Crash.crash "Expression.extractDefNameAndType: arg type"
-                        )
-                        args
-
-                bodyType =
-                    case Array.get bodyInfo.id exprTypes |> Maybe.andThen identity of
-                        Just t ->
-                            t
-
-                        Nothing ->
-                            System.Crash.crash "Expression.extractDefNameAndType: body type"
-            in
-            ( name, buildFunctionType argTypes bodyType )
-
-        Can.TypedDef (A.At _ name) _ typedArgs _ resultType ->
-            let
-                argTypes =
-                    List.map Tuple.second typedArgs
-            in
-            ( name, buildFunctionType argTypes resultType )
+        Can.TypedDef (A.At _ name) _ typedArgs body _ ->
+            fromNodes name (List.map Tuple.first typedArgs) body
 
 
 {-| Returns the already lowered `body` inside a `Let` binding the lowered

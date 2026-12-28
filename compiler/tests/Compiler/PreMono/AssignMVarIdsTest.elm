@@ -19,6 +19,10 @@ The tests establish:
     solver root 0, get different `ArrowId`s for it, since a root index has a
     meaning only within its module. Within one module the arrow has one id.
   - The returned state keeps none of the rewritten types.
+  - A type variable of a definition has one id in the definition and in its `let`s.
+  - A function of a recursive group has the type variables of its own annotation, found
+    by its scheme roots, and one of the same name in another function of the group
+    gets another id.
 
 -}
 
@@ -26,6 +30,7 @@ import Array
 import Bytes exposing (Bytes)
 import Bytes.Decode as BD
 import Bytes.Encode as BE
+import Compiler.Core.Annotation as A
 import Compiler.Core.Name exposing (Name)
 import Compiler.Core.StringTable as StringTable
 import Compiler.Core.TypeIds as TypeIds
@@ -35,6 +40,7 @@ import Compiler.IR.Source as Src
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.SharedType as SharedType
 import Compiler.IR.Typed.TypeTable as TypeTable
+import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.PreMono.AssignMVarIds as AssignMVarIds
 import Compiler.PreMono.AssignMVarIdsHelpers as Helpers
 import Data.Map as DMap
@@ -53,6 +59,7 @@ suite =
     Test.describe "AssignMVarIds with shared types (ECOT_004)"
         [ StandardTestSuites.expectSuite expectSameIds "gets the same ids with and without shared types"
         , twoModules
+        , typeVariables
         ]
 
 
@@ -232,4 +239,76 @@ twoModules =
                     ()
         , Test.test "the returned state keeps no rewritten type" <|
             \_ -> Expect.equal ( "", Dict.empty ) ( state.sharedModule, state.sharedTypes )
+        ]
+
+
+{-| The tests of the ids of type variables in the parts of a definition.
+-}
+typeVariables : Test
+typeVariables =
+    let
+        global name =
+            TOpt.Global (ModuleName.Canonical ( "author", "project" ) "A") name
+
+        meta name =
+            { tipe = Can.TVar name, tvar = Nothing }
+
+        def name typeVar =
+            TOpt.Def A.zero name (TOpt.VarLocal "r" (meta typeVar)) (Can.TVar typeVar)
+
+        assign nodes annotations schemeRoots =
+            TOpt.GlobalGraph
+                (toMap nodes)
+                Dict.empty
+                (toMap annotations)
+                (toMap schemeRoots)
+                |> Helpers.decodedGraph
+                |> AssignMVarIds.assignIds True False
+                |> Tuple.first
+
+        toMap entries =
+            List.foldl (\( name, x ) -> DMap.insert TOpt.toComparableGlobal (global name) x) DMap.empty entries
+    in
+    Test.describe "the ids of type variables"
+        [ Test.test "a let keeps the ids of the definition it is in" <|
+            \_ ->
+                let
+                    (TOpt.GlobalGraph nodes _ _ _) =
+                        assign [ ( "f", TOpt.Define (TOpt.Let (def "x" "t") (TOpt.VarLocal "r" (meta "t")) (meta "t")) EverySet.empty (meta "t") ) ] [] []
+                in
+                case DMap.get TOpt.toComparableGlobal (global "f") nodes of
+                    Just (TOpt.Define (TOpt.Let (TOpt.Def _ _ (TOpt.VarLocal _ value) defType) (TOpt.VarLocal _ body) _) _ whole) ->
+                        [ value.tipe, defType, body.tipe ] |> Expect.equal [ whole.tipe, whole.tipe, whole.tipe ]
+
+                    _ ->
+                        Expect.fail "the definition has another form"
+        , Test.test "each function of a group has the ids of its own annotation" <|
+            \_ ->
+                let
+                    roots n =
+                        Dict.singleton "t" { var = Vars.Pt n, super = Nothing }
+
+                    annotation =
+                        Can.Forall (Dict.singleton "t" ()) (Can.TVar "t")
+
+                    (TOpt.GlobalGraph nodes _ annotations _) =
+                        assign
+                            [ ( "$group", TOpt.Cycle [ "f", "g" ] [] [ def "f" "t", def "g" "t" ] EverySet.empty ) ]
+                            [ ( "f", annotation ), ( "g", annotation ) ]
+                            [ ( "f", roots 1 ), ( "g", roots 2 ) ]
+
+                    annotated name =
+                        DMap.get TOpt.toComparableGlobal (global name) annotations
+                            |> Maybe.map (\(Can.Forall _ t) -> t)
+                in
+                case DMap.get TOpt.toComparableGlobal (global "$group") nodes of
+                    Just (TOpt.Cycle _ _ [ TOpt.Def _ _ _ f, TOpt.Def _ _ _ g ] _) ->
+                        Expect.all
+                            [ \_ -> Expect.equal [ annotated "f", annotated "g" ] [ Just f, Just g ]
+                            , \_ -> Expect.notEqual f g
+                            ]
+                            ()
+
+                    _ ->
+                        Expect.fail "the group has another form"
         ]

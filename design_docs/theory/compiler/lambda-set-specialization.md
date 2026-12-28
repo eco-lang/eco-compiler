@@ -215,7 +215,7 @@ Code:
 - `compiler/src/Compiler/Monomorphize/Solver/Store.elm`: `loadTypeC` (set slots, the per-arrow memo `arrowMemo`), `zonkSetSlot`, `resolveSlotMembers`.
 - `compiler/src/Compiler/Monomorphize/Solver/Engine.elm`: `ArrowFact`, `LssSignature`, member interning, `withScratchStore`, `enqueueSpecKeyed`. `LssSignature.residual` is computed and read nowhere; it is what remains of the inclusion-constraint path.
 - `compiler/src/Compiler/Monomorphize/Solver/Translate.elm`: `translateGlobalCallSlow`, `instantiateLss`, `instantiateWithSignature`, `demandUnifyRoot`, `devirtDirectTarget`, `poisonKernelArrowsThen`, `specializeCycle`.
-- `compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm`: `drain`, the dirty rounds (`maxJoinRounds`) and the settle passes (`settleVarCtorRows`, `settleCtorRows`, `settleVarSuccessors`, `settleVarLambda`).
+- `compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm`: `drain`, the dirty rounds (`maxJoinRounds`) and the settle passes (`widenCtorRows`, `settleVarSuccessors`, `settleVarLambda`).
 - `compiler/src/Compiler/Type/Unify.elm` (the `FunL` and `LambdaSet1` arms) and `compiler/src/Compiler/IR/Typed/TypeVars.elm` (`FlatType`, `LambdaSet`).
 - `compiler/src/Compiler/IR/Mono.elm`: `LambdaSetAnno` (`LTop`, `LVar`, `LSet`, `LPartial`) and `unionAnno`.
 - `compiler/src/Compiler/Config.elm`: `LssConfig` (`enabled`, `maxSetSize`, `maxSpecsPerGlobal`, `stamp.maxInstances`, and the report switches `report`, `qCensus`, `arrowCensus`, `stamp.census`); `ECO_MONO_LSS*` environment overrides.

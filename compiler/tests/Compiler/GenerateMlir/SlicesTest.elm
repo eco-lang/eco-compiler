@@ -149,6 +149,6 @@ changes =
     [ ( "the constructors", contextWith (shapesOfT Mono.MString) repr )
     , ( "the constructors before erasure", with { repr | printShapes = forT (shapesOfT Mono.MString) } )
     , ( "erased", with { repr | erasedKeys = forT () } )
-    , ( "nullable", with { repr | nullable = forT { nullCtor = "B", valueCtor = "A", nullWord = Mono.emptyNullWord } } )
+    , ( "nullable", with { repr | nullable = forT { nullCtor = "B", valueCtor = "A", nullWord = Mono.emptyNullWord, nullFirst = False } } )
     , ( "tagged", with { repr | tagged = forT [ ( "A", Mono.TagBoxed ), ( "B", Mono.TagNullary ) ] } )
     ]

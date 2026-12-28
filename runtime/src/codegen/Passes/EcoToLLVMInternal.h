@@ -57,6 +57,7 @@
 #include "EcoSymbolScan.h"
 #include "EcoSlotCastBarriers.h"
 #include "../Passes.h"  // PartProducts
+#include "EcoCapHoistCore.h"  // kernelGcLeafEnabled
 #include "../dialect/EcoOps.h"  // eco::isEcoCharType / kEcoCharBits (Char = i32)
 
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
@@ -80,6 +81,8 @@
 
 namespace eco {
 namespace detail {
+
+using eco::kernelGcLeafEnabled;
 
 //===----------------------------------------------------------------------===//
 // Type Converter
@@ -675,27 +678,17 @@ inline uint64_t packClosureWord(uint32_t nValues, uint32_t maxValues,
 // The runtime-function cache and the conversion's shared state
 //===----------------------------------------------------------------------===//
 
-/// The signature a call site presents to a saturated-call entry.
+/// The most new arguments a call site may have for a saturated-call entry.
 ///
 /// The backend guards a call of `sat[n]` on a closure with stage arity P by
 /// checking, in the closure's packed word, that P minus `n_values` is `n`,
-/// that P is at most `SAT_MAX_ARITY`, that the result kind is `rc` and that
-/// the kinds of the last `n` parameters are `kc`, and then that the entry is
-/// not null. So `sat[n]` of a target can only be reached from a site whose
-/// `kc` equals the target's kinds for its last `n` parameters and whose `rc`
-/// equals its result kind, and an entry is needed only for such a signature.
-/// If the set of recorded signatures and the sites disagree, a missing entry is
-/// null and its guard fails, so the site takes the array path; a spare entry is
-/// unused.
-struct SatSiteSig {
-    unsigned n;  ///< The number of new arguments.
-    uint64_t kc; ///< Their slot kinds, 2 bits each, argument 0 in the lowest bits.
-    uint8_t rc;  ///< The slot kind of the result.
-    /// Returns whether all three fields are equal.
-    bool operator==(const SatSiteSig &o) const {
-        return n == o.n && kc == o.kc && rc == o.rc;
-    }
-};
+/// that P is at most `SAT_MAX_ARITY`, that the result kind and the kinds of the
+/// last `n` parameters are those of the site, and then that the entry is not
+/// null. A function gets an entry for each `n` from 1 to this, whether or not
+/// a site of that shape exists: if that were asked, the first such site in one
+/// module would add an entry to the closures of others. A missing entry is null
+/// and its guard fails, so the site takes the array path; a spare one is unused.
+inline constexpr unsigned kMaxSatArgs = 8;
 
 /// State that one module conversion shares among its patterns: a cache of the
 /// module's top-level symbols, the declarations of the runtime functions
@@ -733,14 +726,11 @@ struct EcoRuntime {
     /// entry replaced with `cacheSymbol`.
     mutable llvm::DenseMap<mlir::StringAttr, mlir::Operation*> symCache;
 
-    /// The distinct signatures of the module's closure call sites with 1 to 8 new
-    /// arguments. `preMaterializeClosureArtifacts` clears and refills it, serially;
-    /// afterwards it is only read, including by patterns on several threads.
-    mutable llvm::SmallVector<SatSiteSig, 16> satSigs;
-
-    /// For each target named by an `eco.papCreate` or `eco.papCreateGroup` (by its
-    /// `fast_evaluators` entry), the smallest number of captures any of them
-    /// gives it.
+    /// For each lambda (`isLambdaSymbol`) named by an `eco.papCreate` or
+    /// `eco.papCreateGroup` (by its `fast_evaluators` entry), the smallest number of
+    /// captures any of them gives it. That is a fact of the function the lambda is
+    /// written in. How many arguments a global has been given at least is a fact of
+    /// the whole program, and is not recorded.
     ///
     /// A closure's `n_values` starts there and `eco.papExtend` only adds to it, so
     /// no call can reach `sat[N]` for an N above the stage arity minus this. Filled
@@ -1360,18 +1350,6 @@ inline bool inlineAllocEnabled() {
     return enabled;
 }
 
-/// Returns whether a kernel function declaration that the compiler marked
-/// `eco.gc_leaf` is declared gc-leaf, and `Elm_Kernel_Utils_equal` likewise. True
-/// unless `ECO_KERNEL_GCLEAF` is exactly `0`; when false, the `eco.gc_leaf` mark
-/// is ignored.
-inline bool kernelGcLeafEnabled() {
-    static const bool enabled = [] {
-        const char *e = ::getenv("ECO_KERNEL_GCLEAF");
-        return !(e && e[0] == '0' && e[1] == '\0');
-    }();
-    return enabled;
-}
-
 /// Marks `fn` gc-leaf by adding `"gc-leaf-function"` to its `passthrough`
 /// attributes, keeping the others. Does nothing if it is already there.
 ///
@@ -1889,7 +1867,7 @@ void preMaterializeStringCases(
 /// eval-layout global that the closure operations in `demand` will need.
 ///
 /// If `runtime.part` is not null, no saturated-call entry is created. The
-/// descriptors, call-site signatures and capture counts that `linkProgramParts`
+/// descriptors and capture counts that `linkProgramParts`
 /// needs to create them are recorded there.
 void preMaterializeClosureArtifacts(
     mlir::OpBuilder &builder, const EcoRuntime &runtime,
@@ -1994,7 +1972,7 @@ mlir::LogicalResult lowerTypeDescs(mlir::ModuleOp module, eco::PartProducts *par
 void createTypeRoots(mlir::OpBuilder &builder, mlir::Location loc, llvm::ArrayRef<std::string> names);
 
 /// Replaces the evaluator descriptors `descriptors` of `runtime.module`, which must exist and be named once each, by ones
-/// with their saturated-call entries, and creates those entries. `runtime.satSigs` and `runtime.minCaptured` must be those
+/// with their saturated-call entries, and creates those entries. `runtime.minCaptured` must be that
 /// of the whole program.
 void remakeEvalDescs(mlir::OpBuilder &builder, const EcoRuntime &runtime,
                      llvm::ArrayRef<const eco::PartProducts::Descriptor *> descriptors);

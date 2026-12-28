@@ -144,12 +144,17 @@ type is closed, and `ctorShapes` is kept as it is, so it can hold entries for ty
 that no remaining node uses. The result's `callEdges` holds only the edges that
 `restrictToSccEdges` keeps.
 
+`alsoNeeds` gives, for a spec, those that a later pass will make it refer to although it
+does not yet: the homes of the lambdas it calls (`Compiler.MonoOpt.AbiCloning.calledHomes`).
+
 -}
-pruneAfterInline : Mono.MonoGraph -> Mono.MonoGraph
-pruneAfterInline ((Mono.MonoGraph record) as graph) =
+pruneAfterInline : (Mono.SpecId -> List Mono.SpecId) -> Mono.MonoGraph -> Mono.MonoGraph
+pruneAfterInline alsoNeeds ((Mono.MonoGraph record) as graph) =
     case
         pruneUnreachableWith
-            (Traverse.collectSpecEdges record.nodes)
+            (Traverse.collectSpecEdges record.nodes
+                |> Array.indexedMap (\specId edges -> Maybe.map (\es -> alsoNeeds specId ++ es) edges)
+            )
             { node = identity
             , tipe = identity
             , hasResidual = always False
@@ -438,5 +443,6 @@ rebuild live edges closer (Mono.MonoGraph record) =
         , lssMemberHashes = record.lssMemberHashes
         , nameCensus = record.nameCensus
         , listCallbacks = record.listCallbacks
+        , memberHomes = record.memberHomes
         , repr = record.repr
         }

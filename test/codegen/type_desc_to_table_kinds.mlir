@@ -8,14 +8,15 @@
 // the front end's layout of the same types in key order (Compiler.GenerateMlir.TypeTable): per type, its fields,
 // constructors (each constructor's fields after its name) and function arguments are appended; strings are
 // deduplicated in first-use order, a type's own names before its type_name; a bare constructor's field count has
-// bit 31 (2147483649 = 1 field, bare); a Nullable's null_word 6 is spare word 3 (null-cons 0, index 3).
+// bit 31 (2147483649 = 1 field, bare); a Nullable's null_word 2054 is spare word 3 (null-cons 0, index 3) of a
+// constructor declared first (2048).
 //
 //   rank 0 Int, 1 Float, 2 String, 3 List Int, 4 Tree = Leaf | Node Tree Int Tree, 5 Maybe Int (Nullable),
 //   6 Shape = Circle Float (bare) | Square Float Float (Tagged), 7 { a : String, x : Float } (heap order x, a),
 //   8 Int -> String -> Int, 9 ( Int, String ), 10 a type variable, 11 Id Int (Wrapper), 12 Box Int (opaque).
 //
 // ECO-NOT: eco.type_desc
-// ECO: eco.type_table <types = [[0, 0, 0], [1, 0, 1], [2, 0, 4], [3, 1, 0], [4, 4, 0, 2], [5, 8, 0, 6, 7, 0, 3], [6, 9, 2, 2], [7, 3, 6, 2], [8, 5, 0, 2, 0], [9, 2, 2, 8, 2], [10, 6, 1], [11, 7, 4, 1], [12, 4, 5, 1]]
+// ECO: eco.type_table <types = [[0, 0, 0], [1, 0, 1], [2, 0, 4], [3, 1, 0], [4, 4, 0, 2], [5, 8, 0, 6, 7, 0, 3, 1], [6, 9, 2, 2], [7, 3, 6, 2], [8, 5, 0, 2, 0], [9, 2, 2, 8, 2], [10, 6, 1], [11, 7, 4, 1], [12, 4, 5, 1]]
 // ECO-SAME: fields = [[2, 4], [3, 0], [4, 4], [2, 1], [2, 1], [3, 1], [12, 1], [13, 2], [0, 0], [0, 2], [2, 0], [2, 0]]
 // ECO-SAME: ctors = [[0, 0, 0, 0], [1, 1, 0, 3], [0, 9, 3, 2147483649], [1, 10, 4, 2], [0, 14, 10, 1], [0, 16, 11, 1]]
 // ECO-SAME: func_args = [0, 2]
@@ -49,7 +50,7 @@ module {
   eco.type_desc @__eco_type_0000000000003_0000000000001 <{key = array<i64: 3, 1>, shape = 103 : i64, kind = 0 : i32, prim = 4 : i32}>
   eco.type_desc @__eco_type_0000000000004_0000000000001 <{key = array<i64: 4, 1>, shape = 104 : i64, kind = 1 : i32, elem = @__eco_type_0000000000001_0000000000001}>
   eco.type_desc @__eco_type_0000000000006_0000000000001 <{key = array<i64: 6, 1>, shape = 106 : i64, kind = 8 : i32, type_name = "Maybe.Maybe", builtin = 1 : i32,
-      type_args = [@__eco_type_0000000000001_0000000000001], field = @__eco_type_0000000000001_0000000000001, null_name = "Nothing", value_name = "Just", null_word = 6 : i32}>
+      type_args = [@__eco_type_0000000000001_0000000000001], field = @__eco_type_0000000000001_0000000000001, null_name = "Nothing", value_name = "Just", null_word = 2054 : i32}>
   eco.type_desc @__eco_type_0000000000007_0000000000001 <{key = array<i64: 7, 1>, shape = 107 : i64, kind = 9 : i32, type_name = "Main.Shape",
       ctors = [[0, "Circle", 1, [["field0", @__eco_type_0000000000002_0000000000001]]], [1, "Square", 0, [["field0", @__eco_type_0000000000002_0000000000001], ["field1", @__eco_type_0000000000002_0000000000001]]]]}>
   eco.type_desc @__eco_type_0000000000009_0000000000001 <{key = array<i64: 9, 1>, shape = 109 : i64, kind = 5 : i32,

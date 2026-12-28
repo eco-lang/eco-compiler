@@ -79,11 +79,20 @@ unsigned capHoistMaxBytes();
 // first call only.
 bool capHoistFoldOwnMarkers();
 
-// Returns whether `Elm_Kernel_Utils_equal` is treated as gc-leaf even when the
-// module carries no gc-leaf declaration of it. It is true only when
-// `ECO_VALUE_EQ_GCLEAF` is exactly `"1"`. The variable is read on the first
-// call only.
-bool valueEqGcLeafEnv();
+// Returns whether a kernel function declaration that the compiler marked
+// `eco.gc_leaf` is declared gc-leaf. True unless `ECO_KERNEL_GCLEAF` is exactly
+// `"0"`; when false, the mark is ignored. The variable is read on the first call
+// only.
+bool kernelGcLeafEnabled();
+
+// Returns whether `Elm_Kernel_Utils_equal`, which compares two values and never
+// collects, is treated as gc-leaf. That is so when `kernelGcLeafEnabled()`, and
+// `ECO_VALUE_EQ_GCLEAF` exactly `"1"` makes it so in any case.
+//
+// The answer must not depend on the program. It is recorded in both plans, so if
+// it did, the first comparison of a new kind in one module would change the
+// output of all others. The variables are read on the first call only.
+bool valueEqGcLeaf();
 
 // Returns whether the MLIR pass, rather than the LLVM fixpoint, stamps GC-free
 // functions. It is false only when `ECO_GCFREE_MLIR` is exactly `"0"`. The

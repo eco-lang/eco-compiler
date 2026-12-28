@@ -81,7 +81,7 @@ suite =
         , test "record: round trip" <|
             \_ ->
                 UnitRecord.decode (UnitRecord.encode (record (nthVar 7) Mono.topLegacy))
-                    |> Expect.equal (Just (record TypeIds.firstMVarId Mono.topLegacy))
+                    |> Expect.equal (Just (record TypeIds.boxedMVarId Mono.topLegacy))
         , test "record: same bytes" <|
             \_ ->
                 bytesOf (UnitRecord.encode (record (nthVar 7) (Mono.LSet [])))

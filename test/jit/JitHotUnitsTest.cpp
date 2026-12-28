@@ -11,8 +11,8 @@
 //
 // Two groups of programs serve as input (`forEachProgram`):
 //
-// - S is `JitTestSupport::syntheticProgram(60)`, once with the default cap on the size of a unit,
-//   and once with cap 0, which gives each function a unit of its own. Its `step$cap` is small and
+// - S is `JitTestSupport::syntheticProgram(60)`, once with units of up to 1024 ops,
+//   and once with cap 0, the default, which gives each function a unit of its own. Its `step$cap` is small and
 //   called from other functions, so above level 0, with default settings, a unit that calls it
 //   without owning it gets an import copy: an `available_externally` copy, there to be inlined.
 // - R is six `.mlir` files of the codegen and eco-run suites, read from the source tree.
@@ -147,7 +147,7 @@ struct Program {
     /// Builds the split facts that a run at optimization level `level` uses.
     std::unique_ptr<eco::SplitFacts> factsFor(unsigned level) {
         eco::SplitFactsParams fp = eco::splitFactsParamsForLevel(level);
-        auto f = eco::buildSplitFacts(*module, fp.imports, fp.leafMaxOps, fp.soloThreshold);
+        auto f = eco::buildSplitFacts(*module, fp.imports, fp.leafMaxOps);
         if (!f) fail("buildSplitFacts: " + llvm::toString(f.takeError()));
         return std::move(*f);
     }
@@ -182,13 +182,13 @@ const char *const kRealPrograms[] = {
 /// Calls `body` on each program of S and, if `real`, on each of R. A program lives only for its call.
 /// The labels of the S programs begin with "S ", which tells them from those of R.
 void forEachProgram(bool real, const std::function<void(Program &)> &body) {
-    for (unsigned cap : {eco::kDefaultUnitMaxOps, 0u}) {
+    for (unsigned cap : {1024u, 0u}) {
         Program p("S cap " + std::to_string(cap), JitTestSupport::syntheticProgram(60), false, cap);
         body(p);
     }
     if (!real) return;
     for (const char *path : kRealPrograms) {
-        Program p(path, path, true, eco::kDefaultUnitMaxOps);
+        Program p(path, path, true, 1024u);
         body(p);
     }
 }
@@ -219,28 +219,6 @@ bool isGcLeaf(mlir::Operation *op) {
             if (auto s = llvm::dyn_cast<mlir::StringAttr>(a); s && s.getValue() == "gc-leaf-function")
                 return true;
     return false;
-}
-
-/// Removes the solo stamp from `op`, and the whole `passthrough` attribute if nothing else is in it.
-///
-/// The solo stamp is the entry `function-inline-threshold`, which the split facts of a level above 0
-/// can add to a function. It is all that extraction adds to its clone of an owned function.
-void stripSoloStamp(mlir::Operation *op) {
-    auto pt = op->getAttrOfType<mlir::ArrayAttr>("passthrough");
-    if (!pt) return;
-    std::vector<mlir::Attribute> kept;
-    for (mlir::Attribute a : pt) {
-        if (auto pair = llvm::dyn_cast<mlir::ArrayAttr>(a))
-            if (pair.size() == 2)
-                if (auto key = llvm::dyn_cast<mlir::StringAttr>(pair[0]);
-                    key && key.getValue() == "function-inline-threshold")
-                    continue;
-        kept.push_back(a);
-    }
-    if (kept.empty())
-        op->removeAttr("passthrough");
-    else
-        op->setAttr("passthrough", mlir::ArrayAttr::get(op->getContext(), kept));
 }
 
 /// Returns the text of each function that `unit` owns, by name.
@@ -336,7 +314,7 @@ void testRequestNames() {
 /// Checks the modules extracted for the two tiers, for each unit of S and R.
 ///
 /// - Both define exactly the unit's members, apart from import copies.
-/// - Without the solo stamp, each member's definition has the same text in both. So the two
+/// - Each member's definition has the same text in both. So the two
 ///   lowerings of a function start from the same calling interface.
 /// - A second set of tier-1 facts, built separately, gives the same tier-1 module.
 /// - No tier-0 module has an import copy. At least one tier-1 module of S at cap 0 has one; for
@@ -361,13 +339,11 @@ void testTierFactsImportCopies() {
                     p.fail(un + ": the tier module does not own exactly the unit's members");
                 baseCopies += importCopies(*baseModule).size();
                 tierCopies += importCopies(*tierModule).size();
-                for (mlir::ModuleOp m : {*baseModule, *tierModule})
-                    for (auto f : m.getOps<mlir::LLVM::LLVMFuncOp>()) stripSoloStamp(f.getOperation());
                 const auto baseOwned = ownedPrinted(*baseModule), tierOwned = ownedPrinted(*tierModule);
                 for (const auto &[name, text] : baseOwned) {
                     auto it = tierOwned.find(name);
                     if (it != tierOwned.end() && it->second != text)
-                        p.fail(un + ": an owned definition differs between the tiers beyond the solo stamp: " +
+                        p.fail(un + ": an owned definition differs between the tiers: " +
                                name + "\n--- tier 0:\n" + text + "\n--- tier 1:\n" + it->second);
                 }
                 if (baseOwned.size() != tierOwned.size())
@@ -580,7 +556,7 @@ void testRefusedRequests() {
     inChild([] {
         // The backend reads this once per process, so it must be set before the first lowering.
         setenv("ECO_CALL_CENSUS", "1", 1);
-        Program p("S", JitTestSupport::syntheticProgram(60), false, eco::kDefaultUnitMaxOps);
+        Program p("S", JitTestSupport::syntheticProgram(60), false, 1024u);
         eco::ObjectLoweringOptions lo;
         lo.optLevel = 0;
         auto expectError = [&](mlir::ModuleOp m, const eco::UnitRequest &request, const std::string &want) {
@@ -643,7 +619,7 @@ define i64 @e_align(i32 zeroext %a, ptr addrspace(1) align 8 %p) gc "eco" { ret 
 define noundef i64 @e_ret(i32 zeroext %a, ptr addrspace(1) %p) gc "eco" { ret i64 0 }
 define i64 @e_inline(i32 zeroext %a, ptr addrspace(1) %p) alwaysinline gc "eco" { ret i64 0 }
 define i64 @e_fp(i32 zeroext %a, ptr addrspace(1) %p) "frame-pointer"="all" gc "eco" { ret i64 0 }
-define i64 @e_solo(i32 zeroext %a, ptr addrspace(1) %p) "function-inline-threshold"="15225" gc "eco" { ret i64 0 }
+define i64 @e_attr(i32 zeroext %a, ptr addrspace(1) %p) "function-inline-threshold"="15225" gc "eco" { ret i64 0 }
 define i64 @e_leaf(i32 zeroext %a, ptr addrspace(1) %p) "gc-leaf-function" gc "eco" { ret i64 0 }
 
 define void @m_plain(ptr %s) { ret void }
@@ -670,7 +646,7 @@ define void @m_byval_other(ptr byval(i32) align 8 %s) { ret void }
         if (sig(n) == base) TEST_FAIL(std::string(n) + " has the base's signature");
     if (sig("d_plain") == sig("d_noext")) TEST_FAIL("noext is not part of the signature");
     if (sig("d_inreg") == sig("d_inreg_second")) TEST_FAIL("the signature does not say which parameter an attribute is on");
-    for (const char *n : {"e_noundef", "e_nonnull", "e_deref", "e_align", "e_ret", "e_inline", "e_fp", "e_solo",
+    for (const char *n : {"e_noundef", "e_nonnull", "e_deref", "e_align", "e_ret", "e_inline", "e_fp", "e_attr",
                           "e_leaf"})
         if (sig(n) != base) TEST_FAIL(std::string(n) + " differs from the base: " + sig(n) + " / " + base);
     if (sig("m_plain") == sig("m_sret")) TEST_FAIL("sret is not part of the signature");

@@ -242,4 +242,5 @@ shuffleGraph seed ((Mono.MonoGraph g) as graph) =
                 , specValueUsed = moveBits g.specValueUsed
                 , flagsDecoder = Maybe.map sp g.flagsDecoder
                 , listCallbacks = listCallbacks
+                , memberHomes = Dict.map (\_ homes -> List.map sp homes) g.memberHomes
             }

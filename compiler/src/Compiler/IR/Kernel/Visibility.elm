@@ -309,8 +309,7 @@ signature. Among those left out on purpose:
     eco/system's effect managers work under JavaScript;
   - `Debugger.unsafeCoerce`, which gives a value a second type without changing
     its word, so both types have to keep their representation;
-  - `Bytes.write_*`, whose C++ takes other arguments than elm/bytes passes;
-  - `Platform.leaf`, which the code of a port calls.
+  - `Bytes.write_*`, whose C++ takes other arguments than elm/bytes passes.
 
 -}
 kernelUse : Dict ( String, String ) KernelUse
@@ -380,6 +379,10 @@ transparentKernels =
       ( "MVar", [ "drop", "new", "put", "read", "take" ] )
     , -- NativeDriver: eco-kernel/src/eco-kernel/NativeDriverExports.cpp
       ( "NativeDriver", [ "lowerAndLink", "lowerToJar", "processId", "runJit", "runSupported" ] )
+    , -- Platform: elm-kernel/src/core/PlatformExports.cpp
+      -- `leaf`, which only the code of a port calls, keeps the payload as it is. The runtime and the host
+      -- read and build payloads by the description of their type, in whatever form the type has.
+      ( "Platform", [ "leaf" ] )
     , -- Parser: elm-kernel/src/parser/ParserExports.cpp
       ( "Parser", [ "chompBase10", "consumeBase", "consumeBase16", "findSubString", "isAsciiCode", "isSubChar", "isSubString" ] )
     , -- Regex: elm-kernel/src/regex/RegexExports.cpp

@@ -444,9 +444,9 @@ type alias Facts =
 
 
 {-| The facts of the spiral fixture monomorphized by the solver engine with
-the default lambda-set settings and the report on, or the pipeline's error.
-The default limits apply, and the default allows any number of specs per
-global.
+the default lambda-set settings, but no limit on the size of a set, and the report
+on, or the pipeline's error. The default limits apply, and the default allows any
+number of specs per global.
 -}
 runSpiral : Result String Facts
 runSpiral =
@@ -456,7 +456,7 @@ runSpiral =
     in
     Pipeline.runSolverMonoWithReport
         Config.defaultLimits
-        { defaults | enabled = True }
+        { defaults | enabled = True, maxSetSize = 0 }
         spiralModule
         |> Result.map
             (\( graph, maybeReport ) ->

@@ -1,5 +1,5 @@
 module Compiler.Core.TypeIds exposing
-    ( MVarPh, MVarId, firstMVarId, paramMVarId, LamPh, SrcLambdaId, firstSrcLambdaId
+    ( MVarPh, MVarId, firstMVarId, boxedMVarId, paramMVarId, LamPh, SrcLambdaId, firstSrcLambdaId
     , ArrowPh, ArrowId, firstArrowId, ArrowSlot(..)
     )
 
@@ -31,7 +31,7 @@ The module also defines `ArrowSlot`, the identity field carried by every
 `Can.TLambda`, because what identity an arrow has depends on how far the
 compiler has got.
 
-@docs MVarPh, MVarId, firstMVarId, paramMVarId, LamPh, SrcLambdaId, firstSrcLambdaId
+@docs MVarPh, MVarId, firstMVarId, boxedMVarId, paramMVarId, LamPh, SrcLambdaId, firstSrcLambdaId
 @docs ArrowPh, ArrowId, firstArrowId, ArrowSlot
 
 -}
@@ -60,6 +60,15 @@ type alias MVarId =
 firstMVarId : MVarId
 firstMVarId =
     Id.first
+
+
+{-| The id that stands for any boxed type variable in keys and in stored types,
+where the variable's own id says nothing. No supply reaches it, so no variable
+of the program has it and no table of the program's variables has an entry for it.
+-}
+boxedMVarId : MVarId
+boxedMVarId =
+    Id.fromComparable -1
 
 
 {-| The first of a range of ids below `firstMVarId`, which a supply starting at

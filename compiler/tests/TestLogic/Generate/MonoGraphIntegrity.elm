@@ -163,7 +163,8 @@ expectMonoGraphClosed srcModule =
 
 {-| Runs `srcModule` through monomorphization and checks that the graph's
 nodes and its specialization registry agree, as
-`collectRegistryChecks` lists.
+`collectRegistryChecks` lists, and that no specialization has two SpecIds in the
+registry that the engine gave (`collectDuplicateKeyChecks`).
 
 The graph is the one `runToMono` returns, after the mono-time prune. That
 prune nulls a dead SpecId's node and its `reverseMapping` entry together, so
@@ -179,10 +180,10 @@ expectSpecRegistryComplete srcModule =
         Err msg ->
             Expect.fail msg
 
-        Ok { monoGraph } ->
+        Ok { specialized, monoGraph } ->
             let
                 checks =
-                    collectRegistryChecks monoGraph
+                    collectRegistryChecks monoGraph ++ collectDuplicateKeyChecks specialized
             in
             case checks of
                 -- `Expect.all` fails when it is given no checks.
@@ -989,8 +990,6 @@ specialization registry disagree, in this order:
 
   - each SpecId with an entry in `reverseMapping` and no node;
   - each SpecId with a node and no entry in `reverseMapping` (an orphan node);
-  - each SpecId whose `reverseMapping` entry has the same key as an earlier
-    SpecId's entry, so that one specialization has two SpecIds;
   - each disagreement between `mapping` and `reverseMapping`, when `mapping`
     is not empty, as `collectMappingChecks` describes.
 
@@ -1029,7 +1028,6 @@ collectRegistryChecks (Mono.MonoGraph data) =
         ++ List.map
             (\specId -> \() -> Expect.fail ("Node at SpecId " ++ String.fromInt specId ++ " has no entry in the registry's reverseMapping (" ++ describeNode (Array.get specId data.nodes |> Maybe.andThen identity) ++ ")"))
             orphanNodeSpecIds
-        ++ collectDuplicateKeyChecks data.registry
         ++ collectMappingChecks data.registry
 
 
@@ -1090,6 +1088,10 @@ the same specialization as a lower SpecId's entry: the same global, and types
 `Mono.eqKeySpec` counts as one spec key (the equality the registry's
 `SpecKeyMap` files entries under). Such a pair is one specialization recorded
 under two SpecIds.
+
+The registry must be the one that monomorphization gives. Erasing wrapper types can
+make two types equal: `Box` at `Int` and at `Box Int` are then both `Int -> Int`.
+
 -}
 collectDuplicateKeyChecks : Mono.SpecializationRegistry -> List (() -> Expect.Expectation)
 collectDuplicateKeyChecks registry =

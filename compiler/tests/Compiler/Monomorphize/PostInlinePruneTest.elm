@@ -381,7 +381,7 @@ withGraphs srcModule check =
                 inlined =
                     Tuple.first (MonoInlineSimplify.optimize pruneConfig artifacts.monoGraph)
             in
-            check inlined (Prune.pruneAfterInline inlined)
+            check inlined (Prune.pruneAfterInline (always []) inlined)
 
 
 {-| The inline configuration the tests run the inliner with: the default, with

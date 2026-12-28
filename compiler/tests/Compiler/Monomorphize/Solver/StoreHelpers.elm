@@ -36,6 +36,7 @@ loadCtx lssOn sharedArrowMemo store =
     , arrowOfSlot = Dict.empty
     , groundLoads = Kv.empty
     , aliasMemo = Kv.empty
+    , extVars = Dict.empty
     }
 
 

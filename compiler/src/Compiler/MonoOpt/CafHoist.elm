@@ -1,6 +1,6 @@
 module Compiler.MonoOpt.CafHoist exposing
     ( run, Stats, emptyStats, renderStats
-    , zeroRegions, kindTagOf, typeTouchesBytes
+    , hoistPrefix, zeroRegions, kindTagOf, typeTouchesBytes
     )
 
 {-| A function body that evaluates the same closed expression on every call
@@ -62,7 +62,14 @@ then gives equal ones one spec. So what is hoisted from a node depends on
 the node, and on which of the specs it refers to are constructors, functions of
 `elm/bytes` or free of `Debug`.
 
-Candidates that contain no closure are shared across the whole graph: one
+A hoisted spec belongs to the module of the spec that it was found in, which for
+code that inlining has copied is the module it was copied to. One that has a
+content key (`dataContentKey`), as all constant data has, is shared within that
+module: its symbol is made from the module and the key alone, and one symbol is
+one spec. So which constants another module has changes neither its name nor its
+place, and two modules with the same constant have one each.
+
+Other candidates that contain no closure are shared across the whole graph: one
 whose body, with every source region set to `A.zero`, equals that of a spec
 already minted at the same type reuses that spec instead of minting another.
 Only regions are erased, so two copies that differ only in the names of their
@@ -84,18 +91,20 @@ a CAF would then save nothing. Nothing inside the arguments of a call of an
 (`Compiler.GenerateMlir.BytesFusion.Reify`) recognises some of those arguments
 by their form, such as the literal initial state of `Bytes.Decode.loop`.
 
-Once `maxHoists` specs have been minted, a candidate that would need a new
-spec is left where it is and counted in `skippedBudget`; which candidates those
-are depends on SpecId order, so the pipeline treats any such count as an error
-(`Compiler.Pipeline.Steps.hoist`). Minted specs are appended after the existing
-nodes, registered as `hoist_0`, `hoist_1`, ... in the module `CafHoist` of the
-package `eco/hoisted`, in the order they were minted. When the registry has
-stable symbols, a minted spec's symbol is not made from that number but from a
-hash of its body, which in data-only mode it always is, or from the stable symbol
-of a spec that refers to it, if that has one.
+In full hoisting, once `maxHoists` specs have been minted, a candidate that would
+need a new spec is left where it is and counted in `skippedBudget`; which
+candidates those are depends on SpecId order, so the pipeline treats any such
+count as an error (`Compiler.Pipeline.Steps.hoist`). Data-only mode has no limit:
+the data that it moves is in the program in any case.
+
+Minted specs are appended after the existing nodes in the order they were minted,
+and registered in their modules as `hoist$0`, `hoist$1`, ... (`hoistPrefix`). When
+the registry has stable symbols, a minted spec's symbol is not made from that
+number but from its content key, or, without one, from the stable symbol of a
+spec that refers to it, if that has one.
 
 @docs run, Stats, emptyStats, renderStats
-@docs zeroRegions, kindTagOf, typeTouchesBytes
+@docs hoistPrefix, zeroRegions, kindTagOf, typeTouchesBytes
 
 -}
 
@@ -104,6 +113,7 @@ import Compiler.Core.Annotation as A
 import Compiler.Core.StableHash as StableHash
 import Compiler.Core.Name as Name
 import Compiler.Elm.ModuleName as ModuleName
+import Compiler.Elm.Package as Pkg
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as MonoTraverse
@@ -326,6 +336,15 @@ runAligned cfg (Mono.MonoGraph g) =
                     BitSet.empty
             }
 
+        -- What constant data is moved is in the program in any case, so it needs no limit.
+        maxHoists : Maybe Int
+        maxHoists =
+            if cfg.dataOnly then
+                Nothing
+
+            else
+                Just cfg.maxHoists
+
         -- Every node is hoisted alone, and numbers its own hoists from `nextId`.
         merged : Merge
         merged =
@@ -333,7 +352,7 @@ runAligned cfg (Mono.MonoGraph g) =
                 (\maybeNode acc ->
                     case maybeNode of
                         Just node ->
-                            mergeNode cfg.maxHoists g.registry.nextId (hoistNode cfg.minNodes ctx0 node) acc
+                            mergeNode maxHoists g.registry (homeOf g.registry (Array.length acc.nodes)) (hoistNode cfg.minNodes ctx0 node) acc
 
                         Nothing ->
                             { acc | nodes = Array.push Nothing acc.nodes }
@@ -342,6 +361,7 @@ runAligned cfg (Mono.MonoGraph g) =
                 , nextId = g.registry.nextId
                 , minted = []
                 , dedupe = Dict.empty
+                , bySymbol = Dict.empty
                 , stats = emptyStats
                 }
                 g.nodes
@@ -354,22 +374,14 @@ runAligned cfg (Mono.MonoGraph g) =
 
         nodesWithHoists =
             List.foldl
-                (\( expr, ty ) acc -> Array.push (Just (Mono.MonoDefine expr ty)) acc)
+                (\h acc -> Array.push (Just (Mono.MonoDefine h.expr h.tipe)) acc)
                 newNodes
                 mintedInOrder
 
         ( reverseMappingWithHoists, _ ) =
             List.foldl
-                (\( _, ty ) ( acc, ordinal ) ->
-                    ( Array.push
-                        (Just
-                            ( Mono.Global
-                                (ModuleName.Canonical ( "eco", "hoisted" ) "CafHoist")
-                                ("hoist_" ++ String.fromInt ordinal)
-                            , ty
-                            )
-                        )
-                        acc
+                (\h ( acc, ordinal ) ->
+                    ( Array.push (Just ( Mono.Global h.home (hoistPrefix ++ String.fromInt ordinal), h.tipe )) acc
                     , ordinal + 1
                     )
                 )
@@ -402,25 +414,108 @@ runAligned cfg (Mono.MonoGraph g) =
 
 {-| The state of `runAligned`: the nodes so far, the specs minted for the whole graph,
 the most recent first, the SpecId of the next one, where to find one for an equal
-body, and the counts.
+body, and the counts. `bySymbol` has the SpecIds and content keys of those that
+have a content key, and `dedupe` is for the others.
 -}
 type alias Merge =
     { nodes : Array.Array (Maybe Mono.MonoNode)
     , nextId : Int
-    , minted : List ( Mono.MonoExpr, Mono.MonoType )
+    , minted : List Hoist
     , dedupe : Dedupe
+    , bySymbol : Dict String ( Int, String )
     , stats : Stats
     }
 
 
-{-| Adds a node hoisted alone (`hoistNode`), whose own hoists are numbered from
-`firstHoist`. Each of them becomes the graph's spec for an equal body if there is
-one, and a new spec otherwise. Once `maxHoists` specs have been minted, a body
-that would need a new one is put back where it stood.
+{-| A hoisted body with its type and the module it belongs to. `content` is its
+symbol and its content key, if it has one (`contentOf`).
 -}
-mergeNode : Int -> Int -> ( Mono.MonoNode, Ctx ) -> Merge -> Merge
-mergeNode maxHoists firstHoist ( node, alone ) acc =
+type alias Hoist =
+    { home : ModuleName.Canonical
+    , expr : Mono.MonoExpr
+    , tipe : Mono.MonoType
+    , content : Maybe ( String, String )
+    }
+
+
+{-| The start of the name of every hoisted spec in the registry. No name in Elm
+source has a `$`.
+-}
+hoistPrefix : String
+hoistPrefix =
+    "hoist$"
+
+
+{-| Returns the module of a spec. A spec without one, such as a record accessor,
+counts as one of `elm/kernel`, as in `Compiler.GenerateMlir.Units`.
+-}
+homeOf : Mono.SpecializationRegistry -> Int -> ModuleName.Canonical
+homeOf registry specId =
+    case Array.get specId registry.reverseMapping of
+        Just (Just ( Mono.Global home _, _ )) ->
+            home
+
+        _ ->
+            ModuleName.Canonical Pkg.kernel "CafHoist"
+
+
+{-| Returns the symbol and the content key of a body hoisted in the module `home`,
+or `Nothing` when it has no content key (`dataContentKey`). The key returned
+starts with the module's package, which the symbol does not show.
+-}
+contentOf : Mono.SpecializationRegistry -> ModuleName.Canonical -> Mono.MonoExpr -> Mono.MonoType -> Maybe ( String, String )
+contentOf registry ((ModuleName.Canonical pkg _) as home) body ty =
+    dataContentKey registry body ty
+        |> Maybe.map
+            (\content ->
+                let
+                    key : String
+                    key =
+                        Pkg.toChars pkg ++ "=" ++ content
+                in
+                ( StableNames.specSymbol (Mono.Global home "hoist") (StableHash.finish (StableHash.string key StableHash.init)), key )
+            )
+
+
+{-| Returns the spec minted for the body with this symbol and content key. Crashes
+when another key has the symbol.
+-}
+findContent : Dict String ( Int, String ) -> ( String, String ) -> Maybe Int
+findContent bySymbol ( symbol, key ) =
+    case Dict.get symbol bySymbol of
+        Just ( sid, key2 ) ->
+            if key2 == key then
+                Just sid
+
+            else
+                crash ("CafHoist: hash clash on hoist symbol " ++ symbol ++ " (NAME_001)")
+
+        Nothing ->
+            Nothing
+
+
+{-| Adds a node hoisted alone (`hoistNode`), whose own hoists are numbered from
+the registry's `nextId`. `home` is the module of the node. Each hoist becomes the
+spec that `run` shares it with, if there is one, and a new spec otherwise. Once
+`maxHoists` specs have been minted, a body that would need a new one is put back
+where it stood.
+-}
+mergeNode : Maybe Int -> Mono.SpecializationRegistry -> ModuleName.Canonical -> ( Mono.MonoNode, Ctx ) -> Merge -> Merge
+mergeNode maxHoists registry home ( node, alone ) acc =
     let
+        firstHoist : Int
+        firstHoist =
+            registry.nextId
+
+        isFull : Merge -> Bool
+        isFull m =
+            case maxHoists of
+                Just most ->
+                    m.nextId - firstHoist >= most
+
+                Nothing ->
+                    False
+
         summed : Merge
         summed =
             { acc | stats = addStats alone.stats acc.stats }
@@ -434,9 +529,13 @@ mergeNode maxHoists firstHoist ( node, alone ) acc =
             place : Minted -> ( Int, Dict Int (Mono.MonoType -> Mono.MonoExpr), Merge ) -> ( Int, Dict Int (Mono.MonoType -> Mono.MonoExpr), Merge )
             place hoist ( own, places, m ) =
                 let
+                    content : Maybe ( String, String )
+                    content =
+                        contentOf registry home hoist.expr hoist.tipe
+
                     key : Maybe ( String, Mono.MonoExpr )
                     key =
-                        if hoist.shared then
+                        if hoist.shared && content == Nothing then
                             Just ( kindTagOf hoist.expr, zeroRegions hoist.expr )
 
                         else
@@ -445,13 +544,22 @@ mergeNode maxHoists firstHoist ( node, alone ) acc =
                     refTo : Int -> Mono.MonoType -> Mono.MonoExpr
                     refTo =
                         Mono.MonoVarGlobal A.zero
+
+                    found : Maybe Int
+                    found =
+                        case content of
+                            Just c ->
+                                findContent m.bySymbol c
+
+                            Nothing ->
+                                Maybe.andThen (\k -> findMinted k hoist.tipe m.dedupe) key
                 in
-                case Maybe.andThen (\k -> findMinted k hoist.tipe m.dedupe) key of
+                case found of
                     Just sid ->
                         ( own + 1, Dict.insert own (refTo sid) places, m )
 
                     Nothing ->
-                        if m.nextId - firstHoist >= maxHoists then
+                        if isFull m then
                             ( own + 1, Dict.insert own (\_ -> hoist.expr) places, { m | stats = skip (countRefs own node) hoist.size m.stats } )
 
                         else
@@ -459,7 +567,14 @@ mergeNode maxHoists firstHoist ( node, alone ) acc =
                             , Dict.insert own (refTo m.nextId) places
                             , { m
                                 | nextId = m.nextId + 1
-                                , minted = ( hoist.expr, hoist.tipe ) :: m.minted
+                                , minted = { home = home, expr = hoist.expr, tipe = hoist.tipe, content = content } :: m.minted
+                                , bySymbol =
+                                    case content of
+                                        Just ( symbol, contentKey ) ->
+                                            Dict.insert symbol ( m.nextId, contentKey ) m.bySymbol
+
+                                        Nothing ->
+                                            m.bySymbol
                                 , dedupe = recordMinted key hoist.tipe m.nextId m.dedupe
                               }
                             )
@@ -601,11 +716,9 @@ hoisted specs are those from `firstHoist` up to but not including `endHoist`.
 `nodes` are the graph's nodes after hoisting, without the hoisted ones, and
 `minted` the hoisted bodies with their types in SpecId order.
 
-A hoisted body that has a content key (`dataContentKey`), as every one minted in
-data-only mode has, is named by its content: `CafHoist_hoist_$_<H>`, where `H` is
-the `StableHash` of the key. Hoists that share a key get `_<k>` appended,
-numbered in the order of the names they would have by owner.
-Two different keys with one hash crash.
+A hoisted body that has a content key, as every one minted in data-only mode has,
+is named by its module and content (`contentOf`): `<Module>_hoist_$_<H>`, where `H`
+is the `StableHash` of the key.
 
 Any other body is named by its _owner_: the spec, among those referring to it,
 with the least symbol (`StableNames.symbolOf`). Its symbol is
@@ -615,71 +728,38 @@ body; when the owner has no stable symbol, it has none either. Those named by
 content are counted too, so the numbers can have gaps.
 
 A hoisted body never refers to another hoisted spec, since nothing is replaced
-inside a candidate. A hoisted spec that no spec in `nodes` refers to crashes.
+inside a candidate. When some hoist has no content key, a hoisted spec that no spec
+in `nodes` refers to crashes.
 
 -}
-hoistSymbols : Int -> Int -> Array.Array (Maybe Mono.MonoNode) -> List ( Mono.MonoExpr, Mono.MonoType ) -> Mono.SpecializationRegistry -> Array.Array String
+hoistSymbols : Int -> Int -> Array.Array (Maybe Mono.MonoNode) -> List Hoist -> Mono.SpecializationRegistry -> Array.Array String
 hoistSymbols firstHoist endHoist nodes minted registry =
     let
+        byOwner : Array.Array String
         byOwner =
-            hoistSymbolsByOwnerAll firstHoist endHoist nodes registry
+            if List.all (\h -> h.content /= Nothing) minted then
+                registry.symbols
 
-        ownerName h =
-            Maybe.withDefault "" (Array.get h byOwner)
+            else
+                hoistSymbolsByOwnerAll firstHoist endHoist nodes registry
 
-        -- ( hoist, content key ) of each constant-data hoist
-        contentKeys : List ( Int, String )
-        contentKeys =
-            List.indexedMap Tuple.pair minted
-                |> List.filterMap (\( k, ( body, ty ) ) -> Maybe.map (\key -> ( firstHoist + k, key )) (dataContentKey registry body ty))
+        withContent : Hoist -> ( Int, Array.Array String ) -> ( Int, Array.Array String )
+        withContent h ( specId, symbols ) =
+            ( specId + 1
+            , case h.content of
+                Just ( symbol, _ ) ->
+                    StableNames.setSymbol specId symbol symbols
 
-        -- content name -> [ ( content key, hoist ) ]
-        groups : Dict String (List ( String, Int ))
-        groups =
-            List.foldl
-                (\( h, key ) acc ->
-                    let
-                        name =
-                            StableNames.specSymbol hoistGlobal (StableHash.finish (StableHash.string key StableHash.init))
-                    in
-                    Dict.update name (\v -> Just (( key, h ) :: Maybe.withDefault [] v)) acc
-                )
-                Dict.empty
-                contentKeys
-    in
-    Dict.foldl
-        (\name members symbols ->
-            case members of
-                [ ( _, h ) ] ->
-                    StableNames.setSymbol h name symbols
-
-                ( key, _ ) :: _ ->
-                    if List.all (\( k2, _ ) -> k2 == key) members then
-                        List.sortBy (\( _, h ) -> ownerName h) members
-                            |> List.indexedMap (\i ( _, h ) -> ( i, h ))
-                            |> List.foldl (\( i, h ) acc -> StableNames.setSymbol h (name ++ "_" ++ String.fromInt i) acc) symbols
-
-                    else
-                        crash ("CafHoist: hash clash on hoist symbol " ++ name ++ " (NAME_001)")
-
-                [] ->
+                Nothing ->
                     symbols
-        )
-        byOwner
-        groups
+            )
+    in
+    Tuple.second (List.foldl withContent ( firstHoist, byOwner ) minted)
 
 
-{-| The global whose `StableNames.specSymbol` is the symbol of a hoist named by
-its content. It names no spec.
--}
-hoistGlobal : Mono.Global
-hoistGlobal =
-    Mono.Global (ModuleName.Canonical ( "eco", "hoisted" ) "CafHoist") "hoist"
-
-
-{-| Returns the content key of a hoisted body: the layout key of its type
-(`Mono.toComparableLayoutType`) and the body as `renderData` writes it. Returns
-`Nothing` when `renderData` does.
+{-| Returns the content key of a hoisted body: the name of its type's descriptor,
+which only types of one layout share, and the body as `renderData` writes it.
+Returns `Nothing` when `renderData` does.
 
 Constant data has a key, but having one is no proof of constant data: in full
 hoisting a call of an ordinary function on such arguments has one as well.
@@ -688,7 +768,7 @@ hoisting a call of an ordinary function on such arguments has one as well.
 dataContentKey : Mono.SpecializationRegistry -> Mono.MonoExpr -> Mono.MonoType -> Maybe String
 dataContentKey registry body ty =
     renderData registry body []
-        |> Maybe.map (\frags -> String.concat (Mono.toComparableLayoutType ty :: "=" :: List.reverse frags))
+        |> Maybe.map (\frags -> String.concat (StableNames.typeDescSymbol (StableNames.typeKeyPair ty) :: "=" :: List.reverse frags))
 
 
 {-| Returns `acc`, a list of text fragments with the last one first, with the

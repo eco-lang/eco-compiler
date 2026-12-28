@@ -484,13 +484,13 @@ hasPartial monoType =
 
 {-| Returns whether a type holds something `Mono.specKeyType` replaces: an
 `MVar _ CNumber`, an `MVar _ CEcoValue` with an id other than
-`TypeIds.firstMVarId`, an `LTop` other than `Mono.topWiden`, or an `LPartial`.
+`TypeIds.boxedMVarId`, an `LTop` other than `Mono.topWiden`, or an `LPartial`.
 -}
 needsSpecKeyMerge : MonoType -> Bool
 needsSpecKeyMerge monoType =
     case monoType of
         MVar id CEcoValue ->
-            id /= TypeIds.firstMVarId
+            id /= TypeIds.boxedMVarId
 
         MVar _ CNumber ->
             True

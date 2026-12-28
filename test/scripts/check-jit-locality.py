@@ -22,7 +22,7 @@ about 2 minutes and 3 GB each for the compiler) function by function:
   str#         a member differs only in counter-numbered string globals `__eco_str_N`,
                `__eco_str_case_<id>_<i>` (the order dependence B7 removes; fails the gate)
   unexplained  none of the above: same members, same bodies, same callees. Module order inside the
-               unit, a declaration's type (B8b, B8c), or a fact the script cannot see (solo stamp)
+               unit, a declaration's type (B8b, B8c), or a fact the script cannot see
                (fails the gate)
 
 Function texts are compared with module-wide alias numbers (`#alias_scope12`, `#loc3`) written as

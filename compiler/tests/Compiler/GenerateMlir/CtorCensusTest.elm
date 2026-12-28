@@ -8,8 +8,8 @@ program computes, only make the counts misleading.
     two fields, level 2; `Maybe`, level 3; and a constructor of two fields beside one
     of none, level 4.
   - "payload classes": the field of a level 1 constructor is `unboxed` for a Float and
-    `boxed` for a String. The field of `Just` is `adm` for a record, `inadm` for an Int,
-    and `spare` for a String, since `""` is the word that `Nothing` would take first.
+    `boxed` for a String. The field of `Just` is `adm` for a record and a String, and
+    `inadm` for an Int.
   - "off gives no ids": with the census off, looking up a `Just` of a record gives
     `Nothing`.
   - "on: ids by shape, unknown shape is 0, one row per class": for a program with a `Maybe`
@@ -76,16 +76,16 @@ suite =
         , test "payload classes" <|
             \_ ->
                 let
-                    cls t s =
-                        CtorCensus.payloadClass (\_ -> Nothing) t s (List.head s |> Maybe.withDefault (shape "" 0 []))
+                    cls s =
+                        CtorCensus.payloadClass s (List.head s |> Maybe.withDefault (shape "" 0 []))
                 in
-                [ CtorCensus.payloadClass (\_ -> Nothing) Mono.MUnit [ shape "W" 0 [ Mono.MFloat ] ] (shape "W" 0 [ Mono.MFloat ])
-                , CtorCensus.payloadClass (\_ -> Nothing) Mono.MUnit [ shape "W" 0 [ Mono.MString ] ] (shape "W" 0 [ Mono.MString ])
-                , cls (maybeOf rec) (maybeShapes rec)
-                , cls (maybeOf Mono.MInt) (maybeShapes Mono.MInt)
-                , cls (maybeOf Mono.MString) (maybeShapes Mono.MString)
+                [ CtorCensus.payloadClass [ shape "W" 0 [ Mono.MFloat ] ] (shape "W" 0 [ Mono.MFloat ])
+                , CtorCensus.payloadClass [ shape "W" 0 [ Mono.MString ] ] (shape "W" 0 [ Mono.MString ])
+                , cls (maybeShapes rec)
+                , cls (maybeShapes Mono.MInt)
+                , cls (maybeShapes Mono.MString)
                 ]
-                    |> Expect.equal [ "unboxed", "boxed", "adm", "inadm", "spare" ]
+                    |> Expect.equal [ "unboxed", "boxed", "adm", "inadm", "adm" ]
         , test "off gives no ids" <|
             \_ ->
                 CtorCensus.idForShape (CtorCensus.build False [] Mono.layoutMapEmpty Mono.layoutMapEmpty) "Just" [ rec ]

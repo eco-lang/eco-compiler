@@ -15,8 +15,8 @@ The type is `T`, a custom type with a constructor `A Int`.
     not for one whose branches are variables, nor for an `if` of type `Int`.
   - `promote` gives a worker to a function whose result is hashed and that builds a
     constructor. A function whose result is hashed but is only a variable is counted in
-    `demanded` and gets no worker. The builder gets none when `excluded` holds for it, and
-    nothing is promoted or counted while `hashedSpine` is off.
+    `demanded` and gets no worker. Nothing is promoted or counted while `hashedSpine` is
+    off.
 
 Among what is not tested: `push` through a `let` or a destructuring, promotion through
 a chain of calls, and `census`; nor the generated MLIR and the values, which
@@ -77,21 +77,16 @@ suite =
                     |> Expect.equal [ True, False, False ]
         , Test.test "promote: a builder gets a worker, a pass-through is demanded but not kept" <|
             \_ ->
-                HashedSpine.promote Config.default (facts Config.default) ctorBySpec (\_ -> False)
+                HashedSpine.promote Config.default (facts Config.default) ctorBySpec
                     |> (\p -> ( keys p.promoted, p.demanded ))
                     |> Expect.equal ( [ builderSpec ], 2 )
-        , Test.test "promote: an excluded spec gets no worker" <|
-            \_ ->
-                HashedSpine.promote Config.default (facts Config.default) ctorBySpec (\specId -> specId == builderSpec)
-                    |> (\p -> keys p.promoted)
-                    |> Expect.equal []
         , Test.test "promote: nothing while hashedSpine is off" <|
             \_ ->
                 let
                     default =
                         Config.default
                 in
-                HashedSpine.promote { default | hashedSpine = False } (facts default) ctorBySpec (\_ -> False)
+                HashedSpine.promote { default | hashedSpine = False } (facts default) ctorBySpec
                     |> (\p -> ( keys p.promoted, p.demanded ))
                     |> Expect.equal ( [], 0 )
         ]

@@ -12,7 +12,7 @@ The bytes must not depend on which build wrote them, so that the record found
 under a key can be compared with one just made. So a type is written without two
 parts that can differ between builds. The lambda set of a function type is read
 back as `Mono.topLegacy`, and the id of a type variable as
-`TypeIds.firstMVarId`. `Compiler.GenerateMlir.Context.typeInfosResolved` says why
+`TypeIds.boxedMVarId`. `Compiler.GenerateMlir.Context.typeInfosResolved` says why
 the readers of a registered type do not need them.
 
 @docs UnitRecord, encode, decode
@@ -375,10 +375,10 @@ typeD strings table =
                         BD.succeed Mono.MUnit
 
                     6 ->
-                        BD.succeed (Mono.MVar TypeIds.firstMVarId Mono.CEcoValue)
+                        BD.succeed (Mono.MVar TypeIds.boxedMVarId Mono.CEcoValue)
 
                     7 ->
-                        BD.succeed (Mono.MVar TypeIds.firstMVarId Mono.CNumber)
+                        BD.succeed (Mono.MVar TypeIds.boxedMVarId Mono.CNumber)
 
                     8 ->
                         BD.map Mono.mList ref

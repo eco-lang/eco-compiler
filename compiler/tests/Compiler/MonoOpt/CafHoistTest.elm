@@ -55,10 +55,14 @@ The tests establish:
     `Word "a"` alone (it holds no list, tuple or record), and a list holding a
     call are left where they are.
   - In data-only mode with stable symbols in the registry, the hoisted list's
-    symbol starts with `CafHoist_hoist_$_`. It is the same when a fourth spec,
-    whose symbol sorts first, contains the list too, so it is not taken from
-    the least symbol among the specs that share the list. It differs for a list
-    of the same two items in the other order.
+    symbol starts with the module's name and `_hoist_$_`. It is the same when a
+    fourth spec of the module, whose symbol sorts first, contains the list too, so
+    it is not taken from the least symbol among the specs that share the list. It
+    differs for a list of the same two items in the other order.
+  - When the fourth spec is of another module, each module gets the list, with its
+    own name, and the name in the first module is what it is without the other.
+  - In data-only mode the number of hoists has no limit: with room for none the list
+    is hoisted all the same.
 
 Among what is not tested: candidates that contain a closure, which are minted
 once per site rather than shared; the exclusions for function-typed and
@@ -354,6 +358,7 @@ testGraph =
         , lssMemberHashes = Dict.empty
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
+        , memberHomes = Dict.empty
         , repr = Mono.emptyReprInfo
         }
 
@@ -557,6 +562,9 @@ contentNameTests =
             withSymbols [ "T_Word_$_1", "T_Gap_$_2", "T_f_$_3" ] (dataGraph closed)
 
         withSharer closed =
+            withSharerOf home "A_a_$_0" closed
+
+        withSharerOf sharerHome sharerSymbol closed =
             let
                 (Mono.MonoGraph g) =
                     dataGraph closed
@@ -564,17 +572,25 @@ contentNameTests =
                 reg =
                     g.registry
             in
-            withSymbols [ "T_Word_$_1", "T_Gap_$_2", "T_f_$_3", "A_a_$_0" ]
+            withSymbols [ "T_Word_$_1", "T_Gap_$_2", "T_f_$_3", sharerSymbol ]
                 (Mono.MonoGraph
                     { g
                         | nodes = Array.push (Just (funcNode 3 "y" closed)) g.nodes
                         , registry =
                             { reg
                                 | nextId = 4
-                                , reverseMapping = Array.push (Just ( Mono.Global home "a", fnTy )) reg.reverseMapping
+                                , reverseMapping = Array.push (Just ( Mono.Global sharerHome "a", fnTy )) reg.reverseMapping
                             }
                     }
                 )
+
+        hoistSymbols specs graph =
+            case CafHoist.run { minNodes = 3, maxHoists = 100, dataOnly = True } graph of
+                ( Mono.MonoGraph g1, _ ) ->
+                    List.drop specs (Array.toList g1.registry.symbols)
+
+        otherHome =
+            ModuleName.Canonical ( "author", "proj" ) "Aaa"
 
         otherList =
             Mono.MonoList A.zero [ Mono.MonoVarGlobal A.zero 1 tokenTy, wordA ] (Mono.mList tokenTy)
@@ -584,7 +600,7 @@ contentNameTests =
             \_ ->
                 case hoistSymbol (named wordGapList) of
                     Just sym ->
-                        Expect.equal True (String.startsWith "CafHoist_hoist_$_" sym)
+                        Expect.equal True (String.startsWith (moduleNameOf home ++ "_hoist_$_") sym)
 
                     Nothing ->
                         Expect.fail "no symbol for the hoisted spec"
@@ -592,7 +608,28 @@ contentNameTests =
             \_ -> Expect.equal (hoistSymbol (named wordGapList)) (hoistSymbol (withSharer wordGapList))
         , Test.test "different data, different name" <|
             \_ -> Expect.notEqual (hoistSymbol (named wordGapList)) (hoistSymbol (named otherList))
+        , Test.test "another module with the same data has its own, and renames nothing" <|
+            \_ ->
+                case ( hoistSymbols 3 (named wordGapList), hoistSymbols 4 (withSharerOf otherHome "Aaa_a_$_0" wordGapList) ) of
+                    ( [ alone ], [ first, second ] ) ->
+                        Expect.equal ( alone, True ) ( first, String.startsWith "Aaa_hoist_$_" second )
+
+                    other ->
+                        Expect.fail ("not one hoist and two: " ++ Debug.toString other)
+        , Test.test "constant data is hoisted without a limit" <|
+            \_ ->
+                CafHoist.run { minNodes = 3, maxHoists = 0, dataOnly = True } (dataGraph wordGapList)
+                    |> Tuple.second
+                    |> (\stats -> ( stats.hoisted, stats.skippedBudget ))
+                    |> Expect.equal ( 1, 0 )
         ]
+
+
+{-| Returns the name of a module without its package.
+-}
+moduleNameOf : ModuleName.Canonical -> String
+moduleNameOf (ModuleName.Canonical _ name) =
+    name
 
 
 {-| Returns the graph with `syms` as its registry's symbols.

@@ -226,14 +226,7 @@ void EcoCapHoistPlanPass::runOnOperation() {
     }
     auto lookup = [&](StringAttr s) { return sg.lookup(s); };
 
-    // `__eco_value_eq` counts as leaf when the environment says so, or when
-    // the module itself marks `Elm_Kernel_Utils_equal` gc-leaf.
-    bool valueEqLeaf = valueEqGcLeafEnv();
-    {
-        int ue = lookup(StringAttr::get(ctx, "Elm_Kernel_Utils_equal"));
-        if (ue >= 0 && isGcLeaf(nodes[ue].op))
-            valueEqLeaf = true;
-    }
+    const bool valueEqLeaf = valueEqGcLeaf();
     std::vector<std::vector<int>> nonSymRefs(1), nonSymTakes(1);
     for (uint32_t r : sg.extraRoots)
         nonSymRefs[0].push_back((int)r);

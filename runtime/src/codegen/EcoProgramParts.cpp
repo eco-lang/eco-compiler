@@ -63,10 +63,8 @@ struct Part {
     bool early = false;          ///< Whether `module` has been through step 2, and not only been parsed.
     PartKey digest{};            ///< Of the fragment's bytes and their number.
     PartSymbols symbols;
-    UnwindExchange exchange;     ///< The facts from step 2.
     llvm::StringSet<> pureCafs;  ///< The constants defined here that `isPureCafBody` accepts after step 2.
     PartInterface interface;
-    bool touched = false;        ///< Whether a function that it defines or names was chosen for the unwind rewrite.
     PartProducts products;
     symscan::ProgramScan scan;   ///< Of the symbols of `module` after step 4.
     std::string error;           ///< Why a step failed on it, or empty.
@@ -173,9 +171,8 @@ void forEachPart(MLIRContext &context, size_t n, llvm::function_ref<void(size_t)
 /// Loads every dialect that the passes on a part depend on, which cannot be done once several threads run passes.
 void loadPassDialects(MLIRContext &context, const EcoPipelineOptions &options) {
     PassManager pm(&context, ModuleOp::getOperationName());
-    UnwindExchange unwind;
     PartProducts products;
-    buildPartEarlyPipeline(pm, options, &unwind);
+    buildPartEarlyPipeline(pm, options, /*part=*/true, /*listChunks=*/false);
     buildPartLatePipeline(pm, &products);
     DialectRegistry registry;
     pm.getDependentDialects(registry);
@@ -184,7 +181,7 @@ void loadPassDialects(MLIRContext &context, const EcoPipelineOptions &options) {
 }
 
 /// The version of the entries' formats and of what their keys cover. A change to either needs another one.
-constexpr uint32_t kEntryVersion = 2;
+constexpr uint32_t kEntryVersion = 4;
 
 /// Returns the digest of the bytes that `w` has been given.
 PartKey digestOf(bytes::Writer &w) {
@@ -265,13 +262,6 @@ bool decodeSymbols(StringRef bytes, PartSymbols &s) {
 /// Encodes what step 2 found out about `p`.
 std::string encodeFacts(const Part &p) {
     bytes::Writer w;
-    w.u32(static_cast<uint32_t>(p.exchange.candidates.size()));
-    for (StringRef name : sortedKeys(p.exchange.candidates)) {
-        w.str(name);
-        w.u64(static_cast<uint64_t>(p.exchange.candidates.find(name)->second));
-    }
-    writeSet(w, p.exchange.barred);
-    writeSet(w, p.exchange.called);
     writeSet(w, p.pureCafs);
     return w.take();
 }
@@ -279,12 +269,6 @@ std::string encodeFacts(const Part &p) {
 /// Reads what `encodeFacts` wrote into `p`, and returns whether that worked.
 bool decodeFacts(StringRef bytes, Part &p) {
     bytes::Reader r(bytes);
-    for (uint32_t n = r.count(12); n && r.ok(); --n) {
-        const std::string name = r.str();
-        p.exchange.candidates[name] = static_cast<int64_t>(r.u64());
-    }
-    readSet(r, p.exchange.barred);
-    readSet(r, p.exchange.called);
     readSet(r, p.pureCafs);
     return r.atEnd();
 }
@@ -301,12 +285,6 @@ std::string encodeLowered(const Part &p) {
         w.u64(static_cast<uint64_t>(d.arity));
         w.u64(d.kinds);
         w.u8(d.resultKind);
-    }
-    w.u32(static_cast<uint32_t>(x.signatures.size()));
-    for (const PartProducts::Signature &g : x.signatures) {
-        w.u32(g.count);
-        w.u64(g.kinds);
-        w.u8(g.resultKind);
     }
     w.u32(static_cast<uint32_t>(x.leastCaptured.size()));
     for (StringRef name : sortedKeys(x.leastCaptured)) {
@@ -358,13 +336,6 @@ bool decodeLowered(std::unique_ptr<llvm::MemoryBuffer> entry, MLIRContext *conte
         d.resultKind = r.u8();
         x.descriptors.push_back(std::move(d));
     }
-    for (uint32_t n = r.count(13); n && r.ok(); --n) {
-        PartProducts::Signature g;
-        g.count = r.u32();
-        g.kinds = r.u64();
-        g.resultKind = r.u8();
-        x.signatures.push_back(g);
-    }
     for (uint32_t n = r.count(8); n && r.ok(); --n) {
         const std::string target = r.str();
         x.leastCaptured[target] = r.u32();
@@ -402,7 +373,6 @@ std::string PartInterface::encode() const {
         w.str(s.type);
         w.u8(s.cafMemo);
         w.u8(s.cafPure);
-        w.u64(static_cast<uint64_t>(s.unwindKind));
     }
     return w.take();
 }
@@ -532,7 +502,6 @@ llvm::Expected<OwningOpRef<ModuleOp>> lowerProgramInParts(StringRef bytes, MLIRC
                 ++factHits;
                 return;
             }
-            p.exchange = UnwindExchange();
             p.pureCafs.clear();
         }
         if (!p.module && !parse(i))
@@ -541,8 +510,7 @@ llvm::Expected<OwningOpRef<ModuleOp>> lowerProgramInParts(StringRef bytes, MLIRC
             p.error = "the type of an outside function cannot be read";
             return;
         }
-        p.exchange.listChunks = listChunks;
-        if (!runPasses(*p.module, [&](PassManager &pm) { buildPartEarlyPipeline(pm, options, &p.exchange); })) {
+        if (!runPasses(*p.module, [&](PassManager &pm) { buildPartEarlyPipeline(pm, options, /*part=*/true, listChunks); })) {
             p.error = "the early passes failed";
             return;
         }
@@ -558,43 +526,14 @@ llvm::Expected<OwningOpRef<ModuleOp>> lowerProgramInParts(StringRef bytes, MLIRC
     lap(st.early);
 
     // Step 3.
-    llvm::StringMap<int64_t> candidates, chosen;
-    llvm::StringSet<> barred, called, pureCafs;
-    for (Part &p : parts) {
-        for (auto &c : p.exchange.candidates)
-            candidates[c.getKey()] = c.getValue();
-        for (auto &s : p.exchange.barred)
-            barred.insert(s.getKey());
-        for (auto &s : p.exchange.called)
-            called.insert(s.getKey());
+    llvm::StringSet<> pureCafs;
+    for (Part &p : parts)
         for (auto &s : p.pureCafs)
             pureCafs.insert(s.getKey());
-    }
-    for (auto &c : candidates)
-        if (called.contains(c.getKey()) && !barred.contains(c.getKey()))
-            chosen[c.getKey()] = c.getValue();
     for (Part &p : parts) {
-        for (PartInterface::Symbol &s : p.interface.symbols) {
-            if (s.cls != PartInterface::Symbol::Function)
-                continue;
+        for (PartInterface::Symbol &s : p.interface.symbols)
             s.cafPure = s.cafMemo && pureCafs.contains(s.name);
-            if (auto it = chosen.find(s.name); it != chosen.end()) {
-                s.unwindKind = it->second;
-                p.touched = true;
-            }
-        }
-        for (auto &c : p.exchange.candidates)
-            if (auto it = chosen.find(c.getKey()); it != chosen.end()) {
-                PartInterface::Symbol s;
-                s.name = c.getKey().str();
-                s.cls = PartInterface::Symbol::Own;
-                s.unwindKind = it->second;
-                p.interface.symbols.push_back(std::move(s));
-                p.touched = true;
-            }
-        llvm::sort(p.interface.symbols, [](const auto &a, const auto &b) { return a.name < b.name; });
         st.interfaceBytes += p.interface.encode().size();
-        st.rerun += p.touched;
     }
     lap(st.exchange);
 
@@ -614,21 +553,15 @@ llvm::Expected<OwningOpRef<ModuleOp>> lowerProgramInParts(StringRef bytes, MLIRC
             p.scan = {};
             p.early = false;
         }
-        if (p.touched || !p.early) {
+        if (!p.early) {
             // A module that step 1 parsed and step 2 did not need can be used.
-            if ((!p.module || p.early) && !parse(i))
+            if (!p.module && !parse(i))
                 return;
             if (!declareOutside(*p.module, p.interface)) {
                 p.error = "the type of an outside function cannot be read";
                 return;
             }
-            UnwindExchange unwind;
-            unwind.listChunks = listChunks;
-            unwind.apply = true;
-            for (const PartInterface::Symbol &s : p.interface.symbols)
-                if (s.unwindKind >= 0)
-                    unwind.chosen[s.name] = s.unwindKind;
-            if (!runPasses(*p.module, [&](PassManager &pm) { buildPartEarlyPipeline(pm, options, &unwind); })) {
+            if (!runPasses(*p.module, [&](PassManager &pm) { buildPartEarlyPipeline(pm, options, /*part=*/true, listChunks); })) {
                 p.error = "the early passes failed";
                 return;
             }

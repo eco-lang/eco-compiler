@@ -2348,7 +2348,7 @@ static LogicalResult verifyNamedFields(Operation *op, Attribute list, StringRef 
 ///
 /// The contents of some of these attributes are checked too:
 ///
-/// - `prim` is at most 5, `constraint` at most 1 and `null_word` at most 2047;
+/// - `prim` is at most 5, `constraint` at most 1 and `null_word` at most 4095;
 /// - `elems` has at least two entries, and `args` at least one;
 /// - `fields` is an array of `[name, @type]` pairs, and `name_order` is a permutation of its indices;
 /// - each entry of `ctors` is `[tag, name, bare, fields]`, with `fields` as above. The tags are 32-bit values in
@@ -2452,8 +2452,9 @@ LogicalResult TypeDescOp::verify() {
         if (getArgsAttr().empty()) return emitOpError("a function type needs at least one argument");
         break;
     case 8:
-        if (*getNullWord() > 2047)
-            return emitOpError("null_word must be bit 0 null-cons and bits 1-10 the index (HEAP_085)");
+        if (*getNullWord() > 4095)
+            return emitOpError("null_word must be bit 0 null-cons, bits 1-10 the index and bit 11 the declaration "
+                               "order (HEAP_085)");
         break;
     default:
         break;

@@ -6,9 +6,9 @@ whole program, so an edit in one place can change them elsewhere. If two lambdas
 shared a name, or a name moved with an unrelated edit, the symbols the compiler
 builds from these names could clash or change.
 
-A name is `<author>/<project>/<Module>.<holder>#<path>:<k>`: the global that
-holds the lambda, the `let` definitions around it, and its position among the
-lambdas with that path. The fixtures are small modules named `Test`, given their
+A name is `<author>/<project>/<Module>.<holder>#<path>:<place><k>`: the global that
+holds the lambda, the `let` definitions around it, which argument of which function
+it is, if it is one, and its position among the lambdas with that path and place. The fixtures are small modules named `Test`, given their
 ids by `TestPipeline.runToAssigned`. The first is
 
     f = \x -> \y -> [ x, y ]
@@ -29,6 +29,9 @@ What the tests establish:
     `fc:0`.
   - Replacing the lambda of `fb` by the one of `fc` keeps the names.
   - In `g = [ \a -> a, \a -> a ]` the lambdas are `:0` and `:1`.
+  - In `g = [ h (\a -> \b -> b) (\a -> a), \a -> a ]` the arguments of `h` are
+    `:Test.h@0~0` and `:Test.h@1~0`, the lambda in the first is `/Test.h@0~0:0`, and
+    the last one is `:0`. So the last keeps its name when the call is taken away.
 
 Among what is not tested: nested `let` definitions, recursive groups, and names
 that start with `_`.
@@ -128,6 +131,39 @@ suite =
 
                     Err msg ->
                         Expect.fail ("Compilation failed: " ++ msg)
+        , test "a lambda that is an argument has its place in its name, and does not count for the others" <|
+            \_ ->
+                case ( Pipeline.runToAssigned withCall, Pipeline.runToAssigned (siblings [ idLam ]) ) of
+                    ( Ok a, Ok b ) ->
+                        Expect.all
+                            [ \_ -> Expect.equal [ "/Test.h@0~0:0", ":0", ":Test.h@0~0", ":Test.h@1~0" ] (Set.toList (gPaths (holdersOf a)))
+                            , \_ -> Expect.equal [ ":0" ] (Set.toList (gPaths (holdersOf b)))
+                            ]
+                            ()
+
+                    ( Err msg, _ ) ->
+                        Expect.fail ("Compilation of the module with the call failed: " ++ msg)
+
+                    ( _, Err msg ) ->
+                        Expect.fail ("Compilation of the module without it failed: " ++ msg)
+        ]
+
+
+{-| The lambda `\a -> a`.
+-}
+idLam : Src.Expr
+idLam =
+    lambdaExpr [ pVar "a" ] (varExpr "a")
+
+
+{-| The module with the call that the module docstring shows, and `h p q = q`.
+-}
+withCall : Src.Module
+withCall =
+    makeModuleWithDefs "Test"
+        [ ( "h", [ pVar "p", pVar "q" ], varExpr "q" )
+        , ( "g", [], listExpr [ callExpr (varExpr "h") [ lambdaExpr [ pVar "a" ] (lambdaExpr [ pVar "b" ] (varExpr "b")), idLam ], idLam ] )
+        , ( "testValue", [], varExpr "g" )
         ]
 
 

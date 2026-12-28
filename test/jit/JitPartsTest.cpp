@@ -11,7 +11,8 @@
 // whole, by `comparePrograms`.
 //
 // - `testChangedFacts`: every ordered pair of versions of each family. The program is right, and of the fragments with
-//   unchanged bytes at least one was lowered again, so the change was seen.
+//   unchanged bytes at least one was lowered again, so the change was seen. In a family whose versions differ in nothing
+//   that the other fragments may depend on, none was.
 // - `testNoChange`: nothing is parsed or lowered again when nothing has changed.
 // - `testBadEntries`: entries that are cut off, or replaced by others, give the right program all the same.
 //
@@ -45,10 +46,12 @@
 
 namespace {
 
-/// The versions of one program, as MLIR text.
+/// The versions of one program, as MLIR text. `unrelated` says that the versions differ in nothing that the fragments with
+/// the same bytes in each may depend on.
 struct Family {
     std::string name;
     std::vector<std::string> versions;
+    bool unrelated = false;
 };
 
 /// Returns a program that makes a closure of a function with the parameters `a` and `b`, which returns the first. The op
@@ -76,8 +79,7 @@ std::string constantProgram(const std::string &attributes, const std::string &ex
 }
 
 /// Returns a program with a function that builds a list by consing onto a call to itself. The function is rewritten only
-/// if `mainAttributes` has `eco.list_chunks`, something else calls it, and `other`, the body of a further function, does
-/// not use it as a value.
+/// if `mainAttributes` has `eco.list_chunks`. `other` is the body of a further function, which uses it.
 std::string listProgram(const std::string &mainAttributes, const std::string &other) {
     return R"(module {
   func.func private @build(%n: i64) -> !eco.value attributes {eco.logical_param_types = ["i64"], eco.logical_result_types = ["cons:i:v"]} {
@@ -144,7 +146,9 @@ std::vector<Family> families() {
          {closureProgram("i64", "i64"), closureProgram("i64", "!eco.value"), closureProgram("f64", "f64")}},
         {"constant",
          {constantProgram(memo, ""), constantProgram(memo, "    eco.dbg %c : i64\n"), constantProgram("", "")}},
-        {"use of a list function", {listProgram(chunks, calls), listProgram(chunks, uses)}},
+        // Whether `@build` pushes its elements on the scratch stack follows from its body alone (HEAP_040), also when
+        // another fragment uses it as a value.
+        {"use of a list function", {listProgram(chunks, calls), listProgram(chunks, uses)}, true},
         {"list chunks", {listProgram(chunks, calls), listProgram("", calls)}},
     };
 }
@@ -223,7 +227,7 @@ eco::PartsStats lower(const std::string &text, MemoryStore &store, bool check, c
         TEST_FAIL(what + ": differs from the program lowered whole:" + text2);
     // Facts that are stored bind to the module, with functions still unread, and are the same as before.
     const auto params = eco::splitFactsParamsForLevel(2);
-    auto facts = eco::buildSplitFacts(**parts, params.imports, params.leafMaxOps, params.soloThreshold, nullptr, false, scan.get());
+    auto facts = eco::buildSplitFacts(**parts, params.imports, params.leafMaxOps, nullptr, false, scan.get());
     if (!facts)
         TEST_FAIL(what + ": " + llvm::toString(facts.takeError()));
     auto readBack = eco::decodeSplitFacts(**parts, eco::encodeSplitFacts(**facts), scan.get());
@@ -263,8 +267,10 @@ void testChangedFacts() {
                 // `symbolHits` counts the fragments whose bytes have not changed.
                 if (s.symbolHits == 0 || s.symbolHits == s.parts)
                     TEST_FAIL(what + ": the versions do not share some fragments, so nothing was tested");
-                if (s.loweredHits >= s.symbolHits)
+                if (!family.unrelated && s.loweredHits >= s.symbolHits)
                     TEST_FAIL(what + ": no unchanged fragment was lowered again");
+                if (family.unrelated && s.loweredHits != s.symbolHits)
+                    TEST_FAIL(what + ": an unchanged fragment was lowered again");
             }
 }
 

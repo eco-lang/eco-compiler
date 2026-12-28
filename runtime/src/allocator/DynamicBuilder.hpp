@@ -278,15 +278,15 @@ public:
     /// Begins the constructor named `ctorName` of a custom type. Its arguments follow in order, and then `end`. A
     /// constructor without arguments is complete at once and must have no `end`.
     ///
-    /// The constructor of a type that the compiler erased, other than a Set, can be begun only with that type as
-    /// `typeId`. `tg::kNoType` stands for the type inside, so the argument is then given alone. A Set must be begun
-    /// with `beginSet`: by its constructor, the value is wrong if the compiler erased the type.
+    /// If the expected type is one that the compiler erased, other than a Set, `tg::kNoType` stands for that type when
+    /// `ctorName` is its constructor, and otherwise for the type inside, so the argument may also be given alone. A Set
+    /// must be begun with `beginSet`: by its constructor, the value is wrong if the compiler erased the type.
     bool beginCtor(uint32_t typeId, std::string_view ctorName);
     /// Begins a constructor as `beginCtor` does, by its position among the constructors that the type graph lists for
-    /// the type.
+    /// the type. `tg::kNoType` stands for the expected type, also if the compiler erased that one.
     ///
-    /// A type of kind `Nullable` has no such list. For one, the constructor without arguments is 0 and the other 1 if
-    /// the word of the first is the null-cons word of index 0. Otherwise, as for `Maybe`, it is the other way round.
+    /// A type of kind `Nullable` has no such list. For one, the position is that of the declaration
+    /// (`nullableNullFirst`).
     bool beginCtorIndex(uint32_t typeId, uint32_t index);
     /// Begins a `Just`, whose value and then `end` follow, or, if `just` is false, puts `Nothing`, which has no `end`.
     bool beginMaybe(uint32_t typeId, bool just);

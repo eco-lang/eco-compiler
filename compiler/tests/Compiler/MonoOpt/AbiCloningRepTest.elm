@@ -151,6 +151,7 @@ graph =
         , lssMemberHashes = Dict.singleton m 4111222333444
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
+        , memberHomes = Dict.empty
         , repr = Mono.emptyReprInfo
         }
 

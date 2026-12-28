@@ -20,15 +20,16 @@ In it `Rec` is the record `{ n : Int }`.
     `excluded-no-bare`. So is `type Tree = Leaf | Node Tree`, whose only field is of
     the type itself.
   - `type P = P1 String | P2 Rec` is the payload of the nullable type
-    `type Opt = None | Some P`, and is `excluded-nullable-payload`.
+    `type Opt = None | Some P`, and has two `bare` constructors, as it would have without `Opt`.
+  - A type of 768 constructors is tagged, and one of 769 is `excluded-too-many-ctors`. The
+    numbers above belong to the null words of nullable types.
   - The first constructor of `Dict`, a kernel-owned type, is
     `excluded-kernel-owned`.
   - The table `CtorCensus.render` writes has one row for the constructor `A`, and
     its last column, `tagged`, holds `bare`.
 
-Among what is not tested: types excluded because of a meet, because kernel code sees
-into them, or because they have too many constructors; `Maybe`; and `taggedForms`,
-which gives the choice to code generation.
+Among what is not tested: types excluded because of a meet or because kernel code sees
+into them; `Maybe`; and `taggedForms`, which gives the choice to code generation.
 
 -}
 
@@ -89,16 +90,26 @@ shapes =
     , ( custom "Tree", [ ctor "Leaf" 0 [], ctor "Node" 1 [ custom "Tree" ] ] )
     , ( custom "P", [ ctor "P1" 0 [ Mono.MString ], ctor "P2" 1 [ rec ] ] )
     , ( custom "Opt", [ ctor "None" 0 [], ctor "Some" 1 [ custom "P" ] ] )
+    , ( custom "Most", manyCtors 768 )
+    , ( custom "TooMany", manyCtors 769 )
     , ( dict, [ ctor "RBNode_elm_builtin" 0 [ Mono.MInt, Mono.MInt ], ctor "RBEmpty_elm_builtin" 1 [] ] )
     ]
         |> List.foldl (\( k, s ) acc -> Mono.layoutMapInsert k s acc) Mono.layoutMapEmpty
+
+
+{-| Returns `n` constructors, of which the first, `Held`, has a field that allows it to be bare
+and the others have none.
+-}
+manyCtors : Int -> List Mono.CtorShape
+manyCtors n =
+    ctor "Held" 0 [ rec ] :: List.map (\i -> ctor ("N" ++ String.fromInt i) i []) (List.range 1 (n - 1))
 
 
 {-| The nullable types of the fixture: `Opt`, whose `None` is a null word.
 -}
 nullable : Mono.LayoutMap Mono.NullableInfo
 nullable =
-    Mono.layoutMapInsert (custom "Opt") { nullCtor = "None", valueCtor = "Some", nullWord = { nullCons = True, index = 0 } } Mono.layoutMapEmpty
+    Mono.layoutMapInsert (custom "Opt") { nullCtor = "None", valueCtor = "Some", nullWord = { nullCons = False, index = Mono.nullWordMaxIndex }, nullFirst = True } Mono.layoutMapEmpty
 
 
 {-| The census labels of the types in `shapes`, from the choice made on them.
@@ -135,10 +146,13 @@ suite =
                         [ Just [ ( "W1", "excluded-no-bare" ), ( "W2", "excluded-no-bare" ) ]
                         , Just [ ( "Leaf", "excluded-no-bare" ), ( "Node", "excluded-no-bare" ) ]
                         ]
-        , test "a nullable type's payload is excluded" <|
+        , test "a nullable type's payload is tagged like any other type" <|
+            \_ -> labelsOf "P" |> Expect.equal (Just [ ( "P1", "bare" ), ( "P2", "bare" ) ])
+        , test "a tagged type leaves the numbers of the null words free" <|
             \_ ->
-                labelsOf "P"
-                    |> Expect.equal (Just [ ( "P1", "excluded-nullable-payload" ), ( "P2", "excluded-nullable-payload" ) ])
+                [ labelsOf "Most", labelsOf "TooMany" ]
+                    |> List.map (Maybe.andThen List.head)
+                    |> Expect.equal [ Just ( "Held", "bare" ), Just ( "Held", "excluded-too-many-ctors" ) ]
         , test "a kernel-owned type is excluded" <|
             \_ ->
                 Mono.layoutMapGet dict labels

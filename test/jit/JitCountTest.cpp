@@ -223,7 +223,7 @@ module {
 }
 )mlir";
 
-/// A program that is one unit of three functions under the default unit size: `main` calls `a` three times, and `a`
+/// A program that is one unit of three functions when units may hold 1024 ops: `main` calls `a` three times, and `a`
 /// calls `b`. The unit is entered 1 + 3 + 3 times, and `main` returns 3.
 const char *kPairFixture = R"mlir(
 module {
@@ -474,7 +474,7 @@ void testObjectHasCounter() {
     });
     inChild([] {
         LoadOptions o = countOptions(TierDetect::Count, kNever);
-        unsetenv("ECO_JIT_UNIT_MAX_OPS");
+        setenv("ECO_JIT_UNIT_MAX_OPS", "1024", 1);
         LOAD_OR_FAIL(p, kPairFixture, o);
         LazyEngine &e = *p->engine;
         const uint32_t u = unitOf(e, "eco_main");
@@ -551,8 +551,8 @@ void testGcReportUnchanged() {
         inChild([file] {
             LoadOptions o = countOptions(TierDetect::Sample, 0);
             o.tier = TierPolicy::Off;
-            if (!file.empty())   // the modules from files use the default unit size
-                unsetenv("ECO_JIT_UNIT_MAX_OPS");
+            if (!file.empty())   // the modules from files use units of several functions
+                setenv("ECO_JIT_UNIT_MAX_OPS", "1024", 1);
             const std::string text = file.empty() ? std::string(kFixture) : readFile(std::string(REPO_ROOT) + "/" + file);
             CHILD_CHECK(!text.empty());
             LOAD_OR_FAIL(p, text, o);
@@ -1045,7 +1045,7 @@ void testDrainTakesFinalCount() {
     for (const uint64_t threshold : {uint64_t(1), kNever}) {
         inChild([threshold] {
             LoadOptions o = countOptions(TierDetect::Count, threshold);
-            unsetenv("ECO_JIT_UNIT_MAX_OPS");
+            setenv("ECO_JIT_UNIT_MAX_OPS", "1024", 1);
             o.tierCountScanNs = 60ull * 1000 * 1000 * 1000;
             o.tierDrainLimit = 120s;
             LOAD_OR_FAIL(p, kPairFixture, o);
@@ -1377,7 +1377,7 @@ void testEngineBoth() {
 void testBothSamplerCannotStart() {
     inChild([] {
         LoadOptions o = countOptions(TierDetect::Both, 1);
-        unsetenv("ECO_JIT_UNIT_MAX_OPS");
+        setenv("ECO_JIT_UNIT_MAX_OPS", "1024", 1);
         o.tierHotNs = kNeverNs;
         o.tierCountScanNs = 60ull * 1000 * 1000 * 1000;
         o.tierDrainLimit = 120s;
@@ -1426,7 +1426,7 @@ void testBothDrainTakesFinalCount() {
     for (const uint64_t threshold : {uint64_t(1), kNever}) {
         inChild([threshold] {
             LoadOptions o = countOptions(TierDetect::Both, threshold);
-            unsetenv("ECO_JIT_UNIT_MAX_OPS");
+            setenv("ECO_JIT_UNIT_MAX_OPS", "1024", 1);
             o.tierHotNs = kNeverNs;
             o.tierCountScanNs = 60ull * 1000 * 1000 * 1000;
             o.tierDrainLimit = 120s;

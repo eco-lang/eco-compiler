@@ -1,0 +1,1193 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/IR/Kernel/Visibility.elm src/Compiler/IR/Kernel/Visibility.elm
+--- /tmp/ic/tree/compiler/src/Compiler/IR/Kernel/Visibility.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/IR/Kernel/Visibility.elm	2026-12-27 19:03:24.274547551 +0000
+@@ -309,8 +309,7 @@
+     eco/system's effect managers work under JavaScript;
+   - `Debugger.unsafeCoerce`, which gives a value a second type without changing
+     its word, so both types have to keep their representation;
+-  - `Bytes.write_*`, whose C++ takes other arguments than elm/bytes passes;
+-  - `Platform.leaf`, which the code of a port calls.
++  - `Bytes.write_*`, whose C++ takes other arguments than elm/bytes passes.
+ 
+ -}
+ kernelUse : Dict ( String, String ) KernelUse
+@@ -380,6 +379,11 @@
+       ( "MVar", [ "drop", "new", "put", "read", "take" ] )
+     , -- NativeDriver: eco-kernel/src/eco-kernel/NativeDriverExports.cpp
+       ( "NativeDriver", [ "lowerAndLink", "lowerToJar", "processId", "runJit", "runSupported" ] )
++    , -- Platform: elm-kernel/src/core/PlatformExports.cpp
++      -- `leaf`, which only the code of a port calls, keeps the payload as it is. PortRuntime.cpp and
++      -- embed/EcoValue.cpp read and build payloads by the type descriptor, in whatever
++      -- representation the type has.
++      ( "Platform", [ "leaf" ] )
+     , -- Parser: elm-kernel/src/parser/ParserExports.cpp
+       ( "Parser", [ "chompBase10", "consumeBase", "consumeBase16", "findSubString", "isAsciiCode", "isSubChar", "isSubString" ] )
+     , -- Regex: elm-kernel/src/regex/RegexExports.cpp
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/RepresentationMeets.elm src/Compiler/Monomorphize/RepresentationMeets.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/RepresentationMeets.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/Monomorphize/RepresentationMeets.elm	2026-12-27 19:03:24.274547551 +0000
+@@ -28,9 +28,7 @@
+ `collect` finds the meets of a graph, `components` groups the types that they
+ connect, and `validate` checks the meets of a finished graph.
+ 
+-Not every meet is found. Among those left out are the arguments of tail calls,
+-the new values in a record update, the result of a tail-recursive function's
+-body, and the arguments and result of a direct kernel call.
++The arguments and result of a direct kernel call are left out.
+ `Compiler.MonoOpt.KernelVisible` finds the types that kernels build or read.
+ 
+ @docs Meet, Via, collect, collectWithMoveOnly, translate, Components, components, componentOf
+@@ -304,8 +302,8 @@
+         Mono.MonoDefine expr t ->
+             splitAt "define" (Mono.typeOf expr) t True (exprMeets Dict.empty expr acc)
+ 
+-        Mono.MonoTailFunc params expr _ ->
+-            exprMeets (Dict.fromList params) expr acc
++        Mono.MonoTailFunc params expr t ->
++            splitAt "tailFunc" (Mono.mFunction Mono.topSynth (List.map Tuple.second params) (Mono.typeOf expr)) t True (exprMeets (Dict.fromList params) expr acc)
+ 
+         Mono.MonoPortIncoming expr _ ->
+             exprMeets Dict.empty expr acc
+@@ -448,8 +446,7 @@
+ 
+ {-| Adds to `acc` the meets in `expr` and the expressions inside it. `env` holds the
+ types of the local variables in scope; a use of a variable that is not in it adds
+-no meet, and neither does a use of a global (`ofFacts` adds those). The definition of
+-a local tail-recursive function does not add its name.
++no meet, and neither does a use of a global (`ofFacts` adds those).
+ -}
+ exprMeets : Env -> Mono.MonoExpr -> List Meet -> List Meet
+ exprMeets env expr acc =
+@@ -515,8 +512,8 @@
+                         Mono.MonoDef name e ->
+                             ( Dict.insert name (Mono.typeOf e) env, exprMeets (Dict.insert name (Mono.typeOf e) env) e acc )
+ 
+-                        Mono.MonoTailDef _ params e ->
+-                            ( env, exprMeets (List.foldl (\( n, pt ) d -> Dict.insert n pt d) env params) e acc )
++                        Mono.MonoTailDef name params e ->
++                            ( Dict.insert name (Mono.mFunction Mono.topSynth (List.map Tuple.second params) (Mono.typeOf e)) env, exprMeets (List.foldl (\( n, pt ) d -> Dict.insert n pt d) env params) e acc )
+             in
+             splitAt "letBody" (Mono.typeOf body) t True (exprMeets env1 body acc1)
+ 
+@@ -585,6 +582,42 @@
+                         )
+ 
+                 _ ->
++                    children acc
++
++        Mono.MonoTailCall _ args _ ->
++            -- A tail call names each argument after the parameter it becomes.
++            children
++                (List.foldl
++                    (\( name, e ) ac ->
++                        case Dict.get name env of
++                            Just param ->
++                                splitAt "tailArg" (Mono.typeOf e) param True ac
++
++                            Nothing ->
++                                ac
++                    )
++                    acc
++                    args
++                )
++
++        Mono.MonoRecordUpdate record updates t ->
++            case t of
++                Mono.MRecord fts ->
++                    children
++                        (List.foldl
++                            (\( name, e ) ac ->
++                                case Dict.get name fts of
++                                    Just ft ->
++                                        splitAt "update" (Mono.typeOf e) (Hash.value ft) True ac
++
++                                    Nothing ->
++                                        ac
++                            )
++                            (splitAt "updated" (Mono.typeOf record) t True acc)
++                            updates
++                        )
++
++                _ ->
+                     children acc
+ 
+         Mono.MonoRecordAccess inner name t ->
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Translate.elm src/Compiler/Monomorphize/Solver/Translate.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Translate.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/Monomorphize/Solver/Translate.elm	2026-12-27 19:29:20.204944062 +0000
+@@ -5189,6 +5189,22 @@
+                                 ( monoDefBody, s2 ) ->
+                                     case classifyAs Mono.tkClassLet defCanType s2 of
+                                         ( defMonoType0, s3 ) ->
++                                          let
++                                            -- The value can have a type variable that its definition does not decide, as in
++                                            -- `let r = { a = Nothing } in f r`. Its uses decide it, as they do for a
++                                            -- function. The translation made here is then dropped.
++                                            byUses =
++                                                if Mono.containsAnyMVar defMonoType0 && Mono.containsAnyMVar (Mono.typeOf monoDefBody) && KernelAbiFacts.hasAnyFreeVar defCanType then
++                                                    translateOpenLet name (Mono.typeOf monoDefBody) defBody body letCanType s1
++
++                                                else
++                                                    Nothing
++                                          in
++                                          case byUses of
++                                           Just done ->
++                                            done
++
++                                           Nothing ->
+                                             let
+                                                 bodyType =
+                                                     Mono.typeOf monoDefBody
+@@ -6660,6 +6676,87 @@
+                                     )
+ 
+ 
++{-| Does what `translateLocalMultiLet` does for a `let`-bound value whose own type `openType` has
++a type variable. Returns `Nothing` when a use has a type that `openType` cannot be closed to
++(`closes`), such as a record with fewer fields.
++-}
++translateOpenLet : Name -> Mono.MonoType -> TOpt.Expr TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Engine.S -> Maybe ( Mono.MonoExpr, Engine.S )
++translateOpenLet name openType defBody body letCanType s0 =
++    let
++        sA =
++            { s0 | localCanTypes = Dict.insert name (TOpt.typeOf defBody) s0.localCanTypes }
++    in
++    case
++        Engine.withLocalMulti (rhsLamOf defBody)
++            (rhsPapOf defBody sA)
++            name
++            (\sB ->
++                case classifyAs Mono.tkClassLet (TOpt.typeOf defBody) sB of
++                    ( declType, s1 ) ->
++                        -- Bound for readers other than a variable use, such as a destructor's root.
++                        Engine.scoped (\sx -> translate body (Engine.insertVar name declType sx)) s1
++            )
++            sA
++    of
++        ( ( monoBody, entry ), s3 ) ->
++          if not (List.all (\i -> closes openType i.monoType) (Mono.specMapValues entry.instances)) then
++            Nothing
++
++          else
++            Just <|
++             case buildLocalDefs name defBody entry s3 of
++                 ( instanceDefs, s4 ) ->
++                     case flushLocalMultiEnrich name entry instanceDefs monoBody s4 of
++                         ( monoBody1, s5 ) ->
++                             case classifyAs Mono.tkClassLet letCanType s5 of
++                                 ( letType0, s6 ) ->
++                                     let
++                                         letType =
++                                             if
++                                                 Mono.containsAnyMVar letType0
++                                                     || (not (monoTypeMentionsEco (Mono.typeOf monoBody)) && numericLeafOnlyDiff letType0 (Mono.typeOf monoBody))
++                                             then
++                                                 Mono.typeOf monoBody
++
++                                             else
++                                                 letType0
++                                     in
++                                     ( List.foldl (\d acc -> Mono.MonoLet d acc (Mono.typeOf acc)) monoBody1 (List.reverse instanceDefs)
++                                         |> retypeLet letType
++                                     , s6
++                                     )
++
++{-| Tells whether `b` is `a` with types in place of its type variables.
++-}
++closes : Mono.MonoType -> Mono.MonoType -> Bool
++closes a b =
++    let
++        all xs ys =
++            List.length xs == List.length ys && List.all identity (List.map2 (\x y -> closes (Hash.value x) (Hash.value y)) xs ys)
++    in
++    case ( a, b ) of
++        ( Mono.MVar _ _, _ ) ->
++            True
++
++        ( Mono.MList x, Mono.MList y ) ->
++            closes (Hash.value x) (Hash.value y)
++
++        ( Mono.MTuple xs, Mono.MTuple ys ) ->
++            all (Mono.tupleToList xs) (Mono.tupleToList ys)
++
++        ( Mono.MRecord xs, Mono.MRecord ys ) ->
++            Dict.keys xs == Dict.keys ys && all (Dict.values xs) (Dict.values ys)
++
++        ( Mono.MCustom h1 n1 xs, Mono.MCustom h2 n2 ys ) ->
++            h1 == h2 && n1 == n2 && all xs ys
++
++        ( Mono.MFunction _ ps r, Mono.MFunction _ qs t ) ->
++            all (r :: ps) (t :: qs)
++
++        _ ->
++            Mono.eqKeyLayout a b
++
++
+ {-| Returns the expression with the type of its outermost `MonoLet` replaced
+ by `letType`; any other expression is returned unchanged.
+ -}
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/EraseWrappers.elm src/Compiler/MonoOpt/EraseWrappers.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/EraseWrappers.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/EraseWrappers.elm	2026-12-27 19:03:24.274547551 +0000
+@@ -12,25 +12,24 @@
+ _payload_. An _instantiation_ is a type constructor at particular type
+ arguments, such as `Box String`.
+ 
+-**Choosing.** `plan` decides what to erase. A type constructor is left alone if
++**Choosing.** `plan` decides what to erase, for each instantiation by itself. So `Box String`
++stays erased whatever is done with `Box Int`, or with a `Box` of a recursive type. An
++instantiation is left alone if
+ 
+-  - one of its instantiations in the graph's `ctorShapes` is not a wrapper;
+-  - kernel code may depend on its layout (`Compiler.MonoOpt.KernelVisible`,
+-    `Compiler.IR.Kernel.Visibility.isKernelOwned`);
++  - it is not a wrapper, or is kernel-owned (`Compiler.IR.Kernel.Visibility.isKernelOwned`);
++  - kernel code may depend on its layout (`Compiler.MonoOpt.KernelVisible.isVisibleInstance`);
+   - the given meets (`Compiler.Monomorphize.RepresentationMeets`) pair a type
+     variable with a type that mentions it. Code that sees the value under the type
+     variable does not know the wrapper, so `Debug.toString` used as a function value
+     would print the bare payload;
+-  - one of its instantiations contains itself through wrappers that no rule above
+-    leaves alone, as in `type T = T (List T)`, where erasing would make the type
+-    infinite.
+-
+-What remains can still have an Int, Float or Char as its payload, which is held
+-raw where the wrapper was a boxed value. Without `allowUnboxed`, a type
+-constructor with an instantiation that erases to one of these is left alone as a
+-whole. With it, instantiations are judged one by one: `meetsOk` is given the
+-erasure of everything that remains, and returns the part of it to keep, as
+-`consistentWith` does.
++  - it contains itself through wrappers, as in `type T = T (List T)`, where erasing would make
++    the type infinite. This is a fact of its declaration alone (`cyclic`);
++  - a meet pairs it with an instantiation of the same wrapper that is left alone, or it is an
++    Int, Float or Char where another view of the value expects a boxed one
++    (`consistentWith`).
++
++An Int, Float or Char payload is held raw where the wrapper was a boxed value. Without
++`allowUnboxed`, an instantiation that erases to one of these is left alone.
+ 
+ **Rewriting.** `rewriteNodes` changes the nodes, and `finish` makes the new graph
+ from them. A call of an erased constructor with its argument becomes the argument,
+@@ -505,8 +504,8 @@
+ which must have been taken on the graph before erasure. Instantiations are
+ taken out of the erasure until no meet conflicts. A meet conflicts when
+ 
+-  - its sides are two instantiations of one wrapper, both in `tentative`, of which
+-    one is still erased and the other is not. One view would expect a heap object
++  - its sides are two instantiations of one wrapper, both in `candidates`, which are all the
++    wrappers of the program, of which one is still erased and the other is not. One view would expect a heap object
+     where the other has the bare payload; or
+   - it is an interior meet, and the erasure gives its sides different slot kinds
+     where they had the same one. An example is a `Quantity Float` that becomes a
+@@ -515,12 +514,9 @@
+     does not conflict in this way.
+ 
+ -}
+-consistentWith : List RepresentationMeets.Meet -> Erasable -> Erasable
+-consistentWith meets tentative =
++consistentWith : List RepresentationMeets.Meet -> Erasable -> Erasable -> Erasable
++consistentWith meets candidates tentative =
+     let
+-        candidates =
+-            tentative
+-
+         round e =
+             let
+                 isCandidate t =
+@@ -709,13 +705,12 @@
+     Dict.filter (\ck _ -> not (Set.member ck notWrappers)) groups
+ 
+ 
+-{-| Returns the type constructors of `groups` with an instantiation that leads back to
+-itself, through the wrappers that occur in its payload, in theirs, and so on. Such
++{-| Returns the instantiations in `groups` that lead back to themselves, through the wrappers that occur in its payload, in theirs, and so on. Such
+ are `type T = T (List T)`, and two wrappers that hold each other. Instantiations are
+ compared, not type constructors: `Box (Box String)` holds `Box String`, which is
+ no cycle.
+ -}
+-cyclic : Dict CtorKey (List ( Mono.MonoType, Mono.MonoType )) -> Set CtorKey
++cyclic : Dict CtorKey (List ( Mono.MonoType, Mono.MonoType )) -> Mono.LayoutSet
+ cyclic groups =
+     let
+         insts : Mono.LayoutMap ( CtorKey, Mono.MonoType )
+@@ -780,14 +775,14 @@
+             go (successors target) Mono.layoutSetEmpty
+     in
+     Mono.layoutMapFoldl
+-        (\k ( ck, _ ) acc ->
++        (\k _ acc ->
+             if reaches k then
+-                Set.insert ck acc
++                Mono.layoutSetInsert k acc
+ 
+             else
+                 acc
+         )
+-        Set.empty
++        Mono.layoutSetEmpty
+         insts
+ 
+ 
+@@ -806,7 +801,7 @@
+ used for the rule about type variables, with or without it.
+ -}
+ choose :
+-    { allowUnboxed : Bool, meetsOk : Erasable -> Erasable, meets : List RepresentationMeets.Meet }
++    { allowUnboxed : Bool, meetsOk : Erasable -> Erasable -> Erasable, meets : List RepresentationMeets.Meet }
+     -> KernelVisible.KvSet
+     -> Mono.LayoutMap (List Mono.CtorShape)
+     -> Choice
+@@ -832,24 +827,25 @@
+                 Mono.layoutSetEmpty
+                 opts.meets
+ 
++        keepInstances : (Mono.MonoType -> Bool) -> Dict CtorKey (List ( Mono.MonoType, Mono.MonoType )) -> Dict CtorKey (List ( Mono.MonoType, Mono.MonoType ))
++        keepInstances keep groups =
++            Dict.map (\_ insts -> List.filter (\( key, _ ) -> keep key) insts) groups
++                |> Dict.filter (\_ insts -> not (List.isEmpty insts))
++
+         notKvOnly =
+-            Dict.filter
+-                (\( home, name ) insts ->
+-                    not (Visibility.isKernelOwned home name)
+-                        && not (List.any (\( key, _ ) -> KernelVisible.isVisible kv key) insts)
+-                )
+-                groups0
++            Dict.filter (\( home, name ) _ -> not (Visibility.isKernelOwned home name)) groups0
++                |> keepInstances (\key -> not (KernelVisible.isVisibleInstance kv key))
+ 
+         notKv =
+-            Dict.filter
+-                (\_ insts -> not (List.any (\( key, _ ) -> Mono.layoutSetMember key meetsVar) insts))
+-                notKvOnly
++            keepInstances (\key -> not (Mono.layoutSetMember key meetsVar)) notKvOnly
+ 
++        -- Of all the wrappers, so that whether a type is on a cycle does not depend on which of
++        -- the others is left alone.
+         cyc =
+-            cyclic notKv
++            cyclic groups0
+ 
+         acyclic =
+-            Dict.filter (\ck _ -> not (Set.member ck cyc)) notKv
++            keepInstances (\key -> not (Mono.layoutSetMember key cyc)) notKv
+ 
+         dropUnboxed groups =
+             let
+@@ -857,23 +853,27 @@
+                     toErasable groups
+ 
+                 kept =
+-                    Dict.filter (\_ insts -> List.all (\( _, payload ) -> not (isPrimitive (eraseType e payload))) insts) groups
++                    Dict.map (\_ insts -> List.filter (\( _, payload ) -> not (isPrimitive (eraseType e payload))) insts) groups
+             in
+-            if Dict.size kept == Dict.size groups then
++            if countOf kept == countOf groups then
+                 groups
+ 
+             else
+                 dropUnboxed kept
+ 
+-        boxedOnly =
+-            dropUnboxed acyclic
++        countOf groups =
++            Dict.foldl (\_ insts n -> n + List.length insts) 0 groups
+ 
+         erasable =
+-            if opts.allowUnboxed then
+-                opts.meetsOk (toErasable acyclic)
++            opts.meetsOk (toErasable groups0)
++                (toErasable
++                    (if opts.allowUnboxed then
++                        acyclic
+ 
+-            else
+-                toErasable boxedOnly
++                     else
++                        dropUnboxed acyclic
++                    )
++                )
+ 
+         erasedCtors =
+             Dict.keys acyclic
+@@ -887,10 +887,10 @@
+     in
+     { erasable = erasable
+     , ctors = erasedCtors
+-    , excludedKv = Dict.size groups0 - Dict.size notKvOnly
+-    , excludedMeetsVar = Dict.size notKvOnly - Dict.size notKv
+-    , excludedCycle = Set.size cyc
+-    , excludedUnboxed = Dict.size acyclic - Set.size erasedCtors
++    , excludedKv = countOf groups0 - countOf notKvOnly
++    , excludedMeetsVar = countOf notKvOnly - countOf notKv
++    , excludedCycle = countOf notKv - countOf acyclic
++    , excludedUnboxed = countOf acyclic - erasableSize erasable
+     }
+ 
+ 
+@@ -903,7 +903,7 @@
+ options' meets must have been taken from `graph`.
+ -}
+ erase :
+-    { allowUnboxed : Bool, meetsOk : Erasable -> Erasable, meets : List RepresentationMeets.Meet }
++    { allowUnboxed : Bool, meetsOk : Erasable -> Erasable -> Erasable, meets : List RepresentationMeets.Meet }
+     -> KernelVisible.KvSet
+     -> Mono.MonoGraph
+     -> ( Mono.MonoGraph, EraseStats )
+@@ -919,7 +919,7 @@
+ old graph can be carried over to the new one (`eraseType`).
+ -}
+ eraseKeeping :
+-    { allowUnboxed : Bool, meetsOk : Erasable -> Erasable, meets : List RepresentationMeets.Meet }
++    { allowUnboxed : Bool, meetsOk : Erasable -> Erasable -> Erasable, meets : List RepresentationMeets.Meet }
+     -> KernelVisible.KvSet
+     -> Mono.MonoGraph
+     -> ( Mono.MonoGraph, EraseStats, Erasable )
+@@ -958,7 +958,7 @@
+ changing it. The arguments are those of `erase`.
+ -}
+ plan :
+-    { allowUnboxed : Bool, meetsOk : Erasable -> Erasable, meets : List RepresentationMeets.Meet }
++    { allowUnboxed : Bool, meetsOk : Erasable -> Erasable -> Erasable, meets : List RepresentationMeets.Meet }
+     -> KernelVisible.KvSet
+     -> Mono.MonoGraph
+     -> Plan
+@@ -988,7 +988,7 @@
+ constructors among its nodes, by SpecId.
+ -}
+ planFrom :
+-    { allowUnboxed : Bool, meetsOk : Erasable -> Erasable, meets : List RepresentationMeets.Meet }
++    { allowUnboxed : Bool, meetsOk : Erasable -> Erasable -> Erasable, meets : List RepresentationMeets.Meet }
+     -> KernelVisible.KvSet
+     -> Mono.LayoutMap (List Mono.CtorShape)
+     -> Array (Maybe CtorSpec)
+@@ -1272,7 +1272,7 @@
+                     { repr
+                         | printShapes =
+                             if Mono.layoutMapValues repr.printShapes |> List.isEmpty then
+-                                g.ctorShapes
++                                changedShapes p.ctorShapes g.ctorShapes
+ 
+                             else
+                                 repr.printShapes
+@@ -1288,6 +1288,39 @@
+         )
+ 
+ 
++{-| Returns the entries of `before` that `after`, the table once wrapper types are erased,
++does not have in the same form: the erased types, and those that mention one. A type the
++erasure does not concern has no entry, so that whether the program has an erased wrapper at
++all shows only in the types that mention one.
++-}
++changedShapes : Mono.LayoutMap (List Mono.CtorShape) -> Mono.LayoutMap (List Mono.CtorShape) -> Mono.LayoutMap (List Mono.CtorShape)
++changedShapes after before =
++    let
++        sameShape : Mono.CtorShape -> Mono.CtorShape -> Bool
++        sameShape a b =
++            a.name == b.name && a.tag == b.tag && sameList Mono.eqKeyLayout a.fieldTypes b.fieldTypes
++
++        sameList : (a -> a -> Bool) -> List a -> List a -> Bool
++        sameList same xs ys =
++            List.length xs == List.length ys && List.all identity (List.map2 same xs ys)
++    in
++    Mono.layoutMapFoldl
++        (\key shapes acc ->
++            case Mono.layoutMapGet key after of
++                Just shapes1 ->
++                    if sameList sameShape shapes shapes1 then
++                        acc
++
++                    else
++                        Mono.layoutMapInsert key shapes acc
++
++                Nothing ->
++                    Mono.layoutMapInsert key shapes acc
++        )
++        Mono.layoutMapEmpty
++        before
++
++
+ {-| Returns a definition of the identity function on `payload`, whose closure has the
+ lambda id of `home` and `lambdaIndex`.
+ -}
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/KernelVisible.elm src/Compiler/MonoOpt/KernelVisible.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/KernelVisible.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/KernelVisible.elm	2026-12-27 19:03:24.274547551 +0000
+@@ -40,8 +40,9 @@
+     own type can have variables where the use has types.
+   - The type of an effect manager's leaf: declared with the types that
+     `Visibility.managerUses` lists for the manager, and deny-all if it lists none.
+-  - The types of ports, of the flags a host gives the program, and of the function
+-    that makes the flags: deny-all.
++  - The type of the function that makes the flags of an eco/system program: deny-all. The
++    types of ports and of the flags a host gives are no roots: the runtime reads and builds
++    those values by their type descriptors, in whatever representation the types have.
+   - Each kernel-owned type (`Visibility.kernelOwned`) in the graph's table of
+     constructor shapes: declared, with itself as the listed type.
+ 
+@@ -283,8 +284,7 @@
+         flagsRoots : List Root
+         flagsRoots =
+             List.filterMap (Maybe.map (Tuple.pair DenyAll))
+-                [ program.flagsType
+-                , program.flagsDecoder |> Maybe.andThen nodeTypeAt |> Maybe.map Tuple.first
++                [ program.flagsDecoder |> Maybe.andThen nodeTypeAt |> Maybe.map Tuple.first
+                 ]
+ 
+     in
+@@ -382,11 +382,11 @@
+         Mono.MonoTailFunc _ expr _ ->
+             exprRoots expr []
+ 
+-        Mono.MonoPortIncoming expr t ->
+-            ( DenyAll, t ) :: exprRoots expr []
++        Mono.MonoPortIncoming expr _ ->
++            exprRoots expr []
+ 
+-        Mono.MonoPortOutgoing expr t ->
+-            ( DenyAll, t ) :: exprRoots expr []
++        Mono.MonoPortOutgoing expr _ ->
++            exprRoots expr []
+ 
+         Mono.MonoManagerLeaf home t ->
+             case Dict.get (ModuleName.toComparableCanonical home) Visibility.managerUses of
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/NullableMaybe.elm src/Compiler/MonoOpt/NullableMaybe.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/NullableMaybe.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/NullableMaybe.elm	2026-12-27 19:03:24.278547814 +0000
+@@ -81,13 +81,6 @@
+     { empty = False, nullCons = False, maxSpare = 0 }
+ 
+ 
+-{-| Returns the words a value can be when it can be any of those in `a` or in `b`.
+--}
+-unionWords : Words -> Words -> Words
+-unionWords a b =
+-    { empty = a.empty || b.empty, nullCons = a.nullCons || b.nullCons, maxSpare = max a.maxSpare b.maxSpare }
+-
+-
+ {-| Returns the words a value of `t` can be, for a `t` that `admissiblePayload`
+ accepts and that is not nullable itself. A custom type that `shapesOf` does not
+ know may be Empty or a null-cons word.
+@@ -158,109 +151,112 @@
+ 
+ 
+ {-| Returns a null word for each of the types `cands` that can have one, and the
+-types dropped because they cannot. `chooseNull` gives the word, which differs
+-from the words the payload can be, those of nullable payloads inside it included.
++types dropped because they cannot.
+ 
+-A type is dropped for one of two reasons. Its payload, followed through nullable
+-payloads, may come back to the type itself: in `type L = N | C L`, `C N` would be
+-the same word as `N` whatever that word is. Or its spare word would need a level
+-above `Mono.nullWordMaxIndex`.
+-
+-A dropped type is represented in the ordinary way, which changes the words of the
+-types that hold it, so the whole assignment starts again without it. Which
+-member of a cycle is dropped depends on where the walk enters the cycle. The
+-candidates are therefore walked in the order of their layout keys
+-(`Mono.toComparableLayoutType`), whatever their order in `cands`.
+-
+--}
+-assignNullWords :
+-    (Mono.MonoType -> Maybe (List Mono.CtorShape))
+-    -> List ( Mono.MonoType, { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } )
+-    -> ( Mono.LayoutMap Mono.NullWord, List Mono.MonoType )
+-assignNullWords shapesOf cands =
++The _depth_ of a candidate is 0 when its payload is not a candidate, and otherwise one more
++than that of its payload. Its null word is the spare word of level `Mono.nullWordMaxIndex`
++less the depth. No value of the payload can be that word: a nullable payload uses the levels
++above it, and any other value is at most Empty, a null-cons word, or a word of a tagged union
++with the index of one of its at most `Mono.nullWordMaxIndex - maxDepth` constructors. So the word
++depends on how deep the type is nested, and not on the payload's constructors.
++
++A type is dropped, and represented in the ordinary way, for one of two reasons. Its payload,
++followed through nullable payloads, may come back to the type itself: in `type L = N | C L`,
++`C N` would be the same word as `N` whatever that word is. Or its depth would be above
++`maxDepth`. The types that hold it then have another depth, so the assignment starts again
++without it.
++
++A candidate has one payload, so it is on at most one cycle, and the cycle does not depend on
++where the walk enters it. The member dropped is the one of the cycle with the least layout key
++(`Mono.toComparableLayoutType`). So whether a type is nullable depends only on the types its
++payload leads to, whatever else is in `cands`.
++
++-}
++assignNullWords : List ( Mono.MonoType, { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } ) -> ( Mono.LayoutMap Mono.NullWord, List Mono.MonoType )
++assignNullWords cands =
+     let
+         attempt live dropped =
+             let
+                 candMap =
+                     List.foldl (\( k, c ) acc -> Mono.layoutMapInsert k c acc) Mono.layoutMapEmpty live
+ 
+-                -- `memo` holds the null words found so far; `Err` names a candidate to drop.
+-                wordsOf visiting memo t =
+-                    case Mono.layoutMapGet t candMap of
+-                        Nothing ->
+-                            Ok ( plainWords shapesOf t, memo )
+-
+-                        Just c ->
+-                            case Mono.layoutMapGet t memo of
+-                                Just nw ->
+-                                    wordsOf visiting memo c.payload
+-                                        |> Result.map (\( w, m ) -> ( unionWords (wordOfNull nw) w, m ))
+-
+-                                Nothing ->
+-                                    if Mono.layoutSetMember t visiting then
+-                                        Err t
+-
+-                                    else
+-                                        wordsOf (Mono.layoutSetInsert t visiting) memo c.payload
+-                                            |> Result.andThen
+-                                                (\( w, m ) ->
+-                                                    let
+-                                                        nw =
+-                                                            chooseNull c w
+-                                                    in
+-                                                    if nw.index > Mono.nullWordMaxIndex then
+-                                                        Err t
+-
+-                                                    else
+-                                                        Ok ( unionWords (wordOfNull nw) w, Mono.layoutMapInsert t nw m )
+-                                                )
++                -- `memo` holds the depths found so far; `Err` names a candidate to drop. A type that is no
++                -- candidate has depth -1.
++                depthOf visiting memo t =
++                    case ( Mono.layoutMapGet t candMap, Mono.layoutMapGet t memo ) of
++                        ( Nothing, _ ) ->
++                            Ok ( -1, memo )
++
++                        ( _, Just d ) ->
++                            Ok ( d, memo )
++
++                        ( Just c, Nothing ) ->
++                            if Mono.layoutSetMember t visiting then
++                                Err (leastOfCycle candMap t)
++
++                            else
++                                depthOf (Mono.layoutSetInsert t visiting) memo c.payload
++                                    |> Result.andThen
++                                        (\( d, m ) ->
++                                            if d >= maxDepth then
++                                                Err t
++
++                                            else
++                                                Ok ( d + 1, Mono.layoutMapInsert t (d + 1) m )
++                                        )
+ 
+                 result =
+                     List.foldl
+-                        (\( k, _ ) acc -> Result.andThen (\memo -> Result.map Tuple.second (wordsOf Mono.layoutSetEmpty memo k)) acc)
++                        (\( k, _ ) acc -> Result.andThen (\memo -> Result.map Tuple.second (depthOf Mono.layoutSetEmpty memo k)) acc)
+                         (Ok Mono.layoutMapEmpty)
+                         live
+             in
+             case result of
+                 Ok memo ->
+-                    ( memo, dropped )
++                    ( Mono.layoutMapMap (\_ d -> { nullCons = False, index = Mono.nullWordMaxIndex - d }) memo, dropped )
+ 
+                 Err bad ->
+                     attempt (List.filter (\( k, _ ) -> not (Mono.eqKeyLayout k bad)) live) (bad :: dropped)
+     in
+-    attempt (List.sortBy (\( k, _ ) -> Mono.toComparableLayoutType k) cands) []
+-
+-
+-{-| Returns the null word of the candidate `c`, given the words `w` its payload can
+-be. `Maybe` takes the Empty constant if the payload cannot be Empty, and a user
+-type the null-cons word of its own nullary constructor if the payload cannot be a
+-null-cons word. Otherwise it is a spare word one level above the payload's
+-highest.
+--}
+-chooseNull : { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } -> Words -> Mono.NullWord
+-chooseNull c w =
+-    if c.isMaybe && not w.empty then
+-        Mono.emptyNullWord
++    attempt cands []
+ 
+-    else if not c.isMaybe && not w.nullCons then
+-        { nullCons = True, index = c.nullIndex }
+ 
+-    else
+-        { nullCons = False, index = w.maxSpare + 1 }
++{-| The largest depth of a nullable type (`assignNullWords`).
++-}
++maxDepth : Int
++maxDepth =
++    255
+ 
+ 
+-{-| Returns the null word `nw` as a set of words with that one in it.
++{-| Returns the member with the least layout key of the cycle that `start` is on, which its
++payloads lead round through the candidates `candMap`.
+ -}
+-wordOfNull : Mono.NullWord -> Words
+-wordOfNull nw =
+-    if nw.nullCons then
+-        { noWords | nullCons = True }
++leastOfCycle : Mono.LayoutMap { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } -> Mono.MonoType -> Mono.MonoType
++leastOfCycle candMap start =
++    let
++        go : Mono.MonoType -> Mono.MonoType -> String -> Mono.MonoType
++        go t least leastKey =
++            case Mono.layoutMapGet t candMap of
++                Just c ->
++                    if Mono.eqKeyLayout c.payload start then
++                        least
++
++                    else
++                        let
++                            key : String
++                            key =
++                                Mono.toComparableLayoutType c.payload
++                        in
++                        if key < leastKey then
++                            go c.payload c.payload key
+ 
+-    else if nw.index == 0 then
+-        { noWords | empty = True }
++                        else
++                            go c.payload least leastKey
+ 
+-    else
+-        { noWords | maxSpare = nw.index }
++                Nothing ->
++                    least
++    in
++    go start start (Mono.toComparableLayoutType start)
+ 
+ 
+ {-| Returns a label for the payload type `t` of a Maybe-shaped type, which is
+@@ -464,9 +460,6 @@
+ choose : { userTypes : Bool } -> KernelVisible.KvSet -> List RepresentationMeets.Meet -> Mono.LayoutMap (List Mono.CtorShape) -> Choice
+ choose opts kv meets ctorShapes =
+     let
+-        shapesOf t =
+-            Mono.layoutMapGet t ctorShapes
+-
+         admissibleCands : List ( Mono.MonoType, ( Info, { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } ) )
+         admissibleCands =
+             Mono.layoutMapFoldl
+@@ -550,7 +543,7 @@
+             List.filter (\( key, _ ) -> not (Mono.layoutSetMember key excluded)) notKv
+ 
+         ( nullWords, recursive ) =
+-            assignNullWords shapesOf (List.map (\( key, ( _, c ) ) -> ( key, c )) unexcluded)
++            assignNullWords (List.map (\( key, ( _, c ) ) -> ( key, c )) unexcluded)
+ 
+         chosen =
+             List.filterMap
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/RepresentationChoice.elm src/Compiler/MonoOpt/RepresentationChoice.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/RepresentationChoice.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/RepresentationChoice.elm	2026-12-27 19:03:24.278547814 +0000
+@@ -181,12 +181,7 @@
+             if config.repr.eraseWrappers then
+                 EraseWrappers.planFrom
+                     { allowUnboxed = config.repr.eraseUnboxed
+-                    , meetsOk =
+-                        if config.repr.eraseUnboxed then
+-                            EraseWrappers.consistentWith meets
+-
+-                        else
+-                            identity
++                    , meetsOk = EraseWrappers.consistentWith meets
+                     , meets = meets
+                     }
+                     kernelVisible
+@@ -209,6 +204,8 @@
+             else
+                 ( kernelVisible, meets )
+ 
++        -- A type depends on the types in it, and never on a type that holds it: which are nullable is decided
++        -- first, then the tagged unions, which leave those out.
+         nullable : Maybe NullableMaybe.Choice
+         nullable =
+             if config.repr.nullableMaybe then
+@@ -217,6 +214,19 @@
+             else
+                 Nothing
+ 
++        tagged : Maybe TaggedUnions.TagChoice
++        tagged =
++            if tagNeeded then
++                Just
++                    (TaggedUnions.choose kernelVisibleFinal
++                        meetsErased
++                        (Maybe.map NullableMaybe.chosenInfos nullable |> Maybe.withDefault Mono.layoutMapEmpty)
++                        plan.ctorShapes
++                    )
++
++            else
++                Nothing
++
+         tagNeeded : Bool
+         tagNeeded =
+             config.repr.taggedUnions || config.repr.census /= Nothing
+@@ -231,17 +241,7 @@
+     in
+     { plan = plan
+     , nullable = nullable
+-    , tagged =
+-        if tagNeeded then
+-            Just
+-                (TaggedUnions.choose kernelVisibleFinal
+-                    meetsErased
+-                    (Maybe.map NullableMaybe.chosenInfos nullable |> Maybe.withDefault Mono.layoutMapEmpty)
+-                    plan.ctorShapes
+-                )
+-
+-        else
+-            Nothing
++    , tagged = tagged
+     , kernelVisible = kernelVisible
+     , kernelVisibleErased = kernelVisibleErased
+     , kernelVisibleFinal = kernelVisibleFinal
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/TaggedUnions.elm src/Compiler/MonoOpt/TaggedUnions.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/TaggedUnions.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/TaggedUnions.elm	2026-12-27 19:03:24.278547814 +0000
+@@ -26,10 +26,9 @@
+     as owned by the kernel.
+   - `maybe`: it is `Maybe`.
+   - `kernel-visible`: kernel code can see into this instantiation of it.
+-  - `too-many-ctors`: it has more constructors than the bits can number, which is
+-    1,024.
++  - `too-many-ctors`: it has more constructors than 768. The bits can number 1,024, and
++    the rest are for the null words of nullable types (`NullableMaybe.assignNullWords`).
+   - `nullable`: `Compiler.MonoOpt.NullableMaybe` chose it already.
+-  - `nullable-payload`: it is the field of a nullable type.
+   - `meets`: one of the given meets pairs it with a type of another layout. A
+     _meet_ is a place where one value is seen at two types
+     (`Compiler.Monomorphize.RepresentationMeets`).
+@@ -104,30 +103,6 @@
+     -> TagChoice
+ choose kv meets nullable ctorShapes =
+     let
+-        nullablePayloads : Mono.LayoutSet
+-        nullablePayloads =
+-            Mono.layoutMapFoldl
+-                (\key _ acc ->
+-                    case Mono.layoutMapGet key ctorShapes of
+-                        Just shapes ->
+-                            List.foldl
+-                                (\s a ->
+-                                    case s.fieldTypes of
+-                                        [ f ] ->
+-                                            Mono.layoutSetInsert f a
+-
+-                                        _ ->
+-                                            a
+-                                )
+-                                acc
+-                                shapes
+-
+-                        Nothing ->
+-                            acc
+-                )
+-                Mono.layoutSetEmpty
+-                nullable
+-
+         meetsOther : Mono.LayoutSet
+         meetsOther =
+             List.foldl
+@@ -154,15 +129,12 @@
+                     else if KernelVisible.isVisibleInstance kv key then
+                         Just "kernel-visible"
+ 
+-                    else if List.length shapes > Mono.nullWordMaxIndex + 1 then
++                    else if List.length shapes > Mono.nullWordMaxIndex - 255 then
+                         Just "too-many-ctors"
+ 
+                     else if Mono.layoutMapMember key nullable then
+                         Just "nullable"
+ 
+-                    else if Mono.layoutSetMember key nullablePayloads then
+-                        Just "nullable-payload"
+-
+                     else if Mono.layoutSetMember key meetsOther then
+                         Just "meets"
+ 
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Pipeline/Steps.elm src/Compiler/Pipeline/Steps.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Pipeline/Steps.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/Pipeline/Steps.elm	2026-12-27 19:03:24.282548077 +0000
+@@ -730,7 +730,19 @@
+                             Nothing ->
+                                 ( nulled, [] )
+                 in
+-                Ok ( final, eraseReport ++ nullReport ++ tagReport ++ baselineReport )
++                Ok
++                    ( final
++                    , eraseReport
++                        ++ nullReport
++                        ++ tagReport
++                        ++ baselineReport
++                        ++ (if ecoConfig.inline.report then
++                                representationDump program inputs facts choices
++
++                            else
++                                []
++                           )
++                    )
+ 
+             _ ->
+                 Err
+@@ -742,6 +754,164 @@
+ 
+ 
+ 
++{-| Returns rows of what the decisions were made from and what they are.
++-}
++representationDump : RepresentationChoice.Program -> RepresentationChoice.Inputs -> Array.Array (Maybe RepresentationChoice.Facts) -> RepresentationChoice.Choices -> List String
++representationDump program inputs facts choices =
++    let
++        t2s : Mono.MonoType -> String
++        t2s =
++            Mono.toComparableLayoutType
++
++        b2s : Bool -> String
++        b2s b =
++            if b then
++                "1"
++
++            else
++                "0"
++
++        row : List String -> String
++        row cells =
++            String.join "\t" cells
++
++        shapesOf : List Mono.CtorShape -> String
++        shapesOf shapes =
++            String.join "|" (List.map (\s -> s.name ++ "(" ++ String.join ";" (List.map t2s s.fieldTypes) ++ ")") shapes)
++
++        before : List String
++        before =
++            Mono.layoutMapFoldl
++                (\t shapes acc ->
++                    row
++                        [ "DUMP.PRE"
++                        , t2s t
++                        , Mono.monoTypeToDebugString t
++                        , b2s (KernelVisible.isVisibleInstance choices.kernelVisible t)
++                        , b2s (KernelVisible.isVisible choices.kernelVisible t)
++                        , b2s (EraseWrappers.isErasable choices.plan.erasable t)
++                        , t2s (EraseWrappers.eraseType choices.plan.erasable t)
++                        , shapesOf shapes
++                        ]
++                        :: acc
++                )
++                []
++                program.ctorShapes
++
++        nullable : Mono.LayoutMap Mono.NullableInfo
++        nullable =
++            Maybe.map NullableMaybe.chosenInfos choices.nullable |> Maybe.withDefault Mono.layoutMapEmpty
++
++        after : List String
++        after =
++            Mono.layoutMapFoldl
++                (\t shapes acc ->
++                    row
++                        [ "DUMP.POST"
++                        , t2s t
++                        , Mono.monoTypeToDebugString t
++                        , b2s (KernelVisible.isVisibleInstance choices.kernelVisibleErased t)
++                        , b2s (KernelVisible.isVisibleInstance choices.kernelVisibleFinal t)
++                        , case Mono.layoutMapGet t nullable of
++                            Just i ->
++                                "null" ++ b2s i.nullWord.nullCons ++ ":" ++ String.fromInt i.nullWord.index
++
++                            Nothing ->
++                                "-"
++                        , case Maybe.andThen (Mono.layoutMapGet t) choices.tagged of
++                            Just (Ok forms) ->
++                                "tagged:"
++                                    ++ String.join ","
++                                        (List.map
++                                            (\( _, form ) ->
++                                                case form of
++                                                    TaggedUnions.Nullary ->
++                                                        "nullary"
++
++                                                    TaggedUnions.Bare ->
++                                                        "bare"
++
++                                                    TaggedUnions.Boxed why ->
++                                                        why
++                                            )
++                                            forms
++                                        )
++
++                            Just (Err why) ->
++                                "no:" ++ why
++
++                            Nothing ->
++                                "-"
++                        , shapesOf shapes
++                        ]
++                        :: acc
++                )
++                []
++                choices.plan.ctorShapes
++
++        meetRow : String -> RepresentationMeets.Meet -> String
++        meetRow label m =
++            row
++                [ label
++                , t2s m.a
++                , t2s m.b
++                , b2s m.root
++                , case m.via of
++                    RepresentationMeets.ViaKernelAlias home name ->
++                        home ++ "." ++ name
++
++                    RepresentationMeets.ViaOther ->
++                        "-"
++                , Maybe.withDefault "" (List.head (String.split "->" m.site))
++                , String.fromInt m.spec
++                ]
++
++        tally : List String -> List String
++        tally rows =
++            List.foldl (\r -> Dict.update r (\n -> Just (1 + Maybe.withDefault 0 n))) Dict.empty rows
++                |> Dict.toList
++                |> List.map (\( r, n ) -> r ++ "\t" ++ String.fromInt n)
++
++        ctorAt : Int -> Maybe EraseWrappers.CtorSpec
++        ctorAt i =
++            Array.get i facts |> Maybe.andThen identity |> Maybe.andThen .ctor
++
++        uses : List String
++        uses =
++            Array.foldl
++                (\maybeFacts acc ->
++                    case maybeFacts of
++                        Just f ->
++                            List.foldl
++                                (\( i, _ ) a ->
++                                    case ctorAt i of
++                                        Just ( _, shape, t ) ->
++                                            row [ "DUMP.USE", t2s t, shape.name ] :: a
++
++                                        Nothing ->
++                                            a
++                                )
++                                acc
++                                f.meets.uses
++
++                        Nothing ->
++                            acc
++                )
++                []
++                facts
++
++        roots : List String
++        roots =
++            List.map (\r -> row [ "DUMP.ROOT", KernelVisible.rootKey r ]) inputs.roots
++    in
++    before
++        ++ after
++        ++ tally (List.map (meetRow "DUMP.MEET") choices.meets)
++        ++ tally (List.map (meetRow "DUMP.MEETE") choices.meetsErased)
++        ++ tally uses
++        ++ tally roots
++
++
+ {-| Records the tagged unions in the graph, if they are used, and what the census of the
+ constructors needs, if there is one. The strings are report lines.
+ -}
+diff -ru /tmp/ic/tree/compiler/src/Compiler/PreMono/AssignMVarIds.elm src/Compiler/PreMono/AssignMVarIds.elm
+--- /tmp/ic/tree/compiler/src/Compiler/PreMono/AssignMVarIds.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/PreMono/AssignMVarIds.elm	2026-12-27 19:03:24.282548077 +0000
+@@ -511,8 +511,14 @@
+                     , useSolverRoots = useSolverRoots
+                     }
+ 
++                rootsOfMember name =
++                    case global of
++                        TOpt.Global home _ ->
++                            DMap.getProjected (TOpt.toComparableGlobal (TOpt.Global home name)) allSchemeRoots
++                                |> Maybe.withDefault Dict.empty
++
+                 ( newNode, ctx1 ) =
+-                    rewriteNode ctx node
++                    rewriteNode rootsOfMember ctx node
+             in
+             ( newNode, ctx1.state )
+         )
+@@ -522,9 +528,15 @@
+ 
+ {-| Returns `node` with ids assigned. `Link` and `Manager` nodes carry no types
+ and are returned unchanged.
++
++The global of a `Cycle` stands for a group of definitions and has no scheme roots, so each
++function of the group is walked with those that `rootsOfMember` gives for its name. Without
++them a `let` in the function, which starts a new scope, would give the function's type
++variable another id.
++
+ -}
+-rewriteNode : Ctx -> TOpt.Node SharedType.Var -> ( TOpt.Node TypeIds.MVarId, Ctx )
+-rewriteNode ctx node =
++rewriteNode : (Name -> SolverRoots.SchemeRootsForDef) -> Ctx -> TOpt.Node SharedType.Var -> ( TOpt.Node TypeIds.MVarId, Ctx )
++rewriteNode rootsOfMember ctx node =
+     case node of
+         TOpt.Define expr deps meta ->
+             let
+@@ -573,10 +585,20 @@
+         TOpt.Cycle names valueDefs funcDefs deps ->
+             let
+                 ( newValueDefs, ctx1 ) =
+-                    rewriteValueDefs ctx valueDefs
++                    rewriteValueDefs rootsOfMember ctx valueDefs
+ 
+                 ( newFuncDefs, ctx2 ) =
+-                    rewriteDefs ctx1 funcDefs
++                    List.foldl
++                        (\d ( acc, c ) ->
++                            let
++                                ( newD, c1 ) =
++                                    rewriteDef { c | schemeRootsForDef = rootsOfMember (defName d) } d
++                            in
++                            ( newD :: acc, c1 )
++                        )
++                        ( [], ctx1 )
++                        funcDefs
++                        |> Tuple.mapFirst List.reverse
+             in
+             ( TOpt.Cycle names newValueDefs newFuncDefs deps, ctx2 )
+ 
+@@ -1045,13 +1067,13 @@
+ 
+ {-| Returns a `Cycle`'s value definitions with ids assigned, each in a new scope.
+ -}
+-rewriteValueDefs : Ctx -> List ( Name, TOpt.Expr SharedType.Var ) -> ( List ( Name, TOpt.Expr TypeIds.MVarId ), Ctx )
+-rewriteValueDefs ctx defs =
++rewriteValueDefs : (Name -> SolverRoots.SchemeRootsForDef) -> Ctx -> List ( Name, TOpt.Expr SharedType.Var ) -> ( List ( Name, TOpt.Expr TypeIds.MVarId ), Ctx )
++rewriteValueDefs rootsOfMember ctx defs =
+     List.foldl
+         (\( name, expr ) ( acc, outerCtx ) ->
+             let
+                 ( newExpr, outerCtx1 ) =
+-                    withFreshBinding outerCtx (\bindingCtx -> rewriteExpr bindingCtx expr)
++                    withFreshBinding outerCtx (\bindingCtx -> rewriteExpr { bindingCtx | schemeRootsForDef = rootsOfMember name } expr)
+             in
+             ( ( name, newExpr ) :: acc, outerCtx1 )
+         )
+@@ -1077,6 +1099,18 @@
+         |> Tuple.mapFirst List.reverse
+ 
+ 
++{-| Returns the name a definition binds.
++-}
++defName : TOpt.Def a -> Name
++defName def =
++    case def of
++        TOpt.Def _ name _ _ ->
++            name
++
++        TOpt.TailDef _ name _ _ _ _ ->
++            name
++
++
+ {-| Returns the definition with ids assigned in a new scope: its type
+ first, then any arguments, then its body. A `TailDef`'s `tvar` is kept.
+ -}

@@ -1,0 +1,341 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/NullableMaybe.elm src/Compiler/MonoOpt/NullableMaybe.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/NullableMaybe.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/NullableMaybe.elm	2026-12-27 18:29:39.477357621 +0000
+@@ -81,13 +81,6 @@
+     { empty = False, nullCons = False, maxSpare = 0 }
+ 
+ 
+-{-| Returns the words a value can be when it can be any of those in `a` or in `b`.
+--}
+-unionWords : Words -> Words -> Words
+-unionWords a b =
+-    { empty = a.empty || b.empty, nullCons = a.nullCons || b.nullCons, maxSpare = max a.maxSpare b.maxSpare }
+-
+-
+ {-| Returns the words a value of `t` can be, for a `t` that `admissiblePayload`
+ accepts and that is not nullable itself. A custom type that `shapesOf` does not
+ know may be Empty or a null-cons word.
+@@ -158,109 +151,112 @@
+ 
+ 
+ {-| Returns a null word for each of the types `cands` that can have one, and the
+-types dropped because they cannot. `chooseNull` gives the word, which differs
+-from the words the payload can be, those of nullable payloads inside it included.
++types dropped because they cannot.
+ 
+-A type is dropped for one of two reasons. Its payload, followed through nullable
+-payloads, may come back to the type itself: in `type L = N | C L`, `C N` would be
+-the same word as `N` whatever that word is. Or its spare word would need a level
+-above `Mono.nullWordMaxIndex`.
+-
+-A dropped type is represented in the ordinary way, which changes the words of the
+-types that hold it, so the whole assignment starts again without it. Which
+-member of a cycle is dropped depends on where the walk enters the cycle. The
+-candidates are therefore walked in the order of their layout keys
+-(`Mono.toComparableLayoutType`), whatever their order in `cands`.
+-
+--}
+-assignNullWords :
+-    (Mono.MonoType -> Maybe (List Mono.CtorShape))
+-    -> List ( Mono.MonoType, { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } )
+-    -> ( Mono.LayoutMap Mono.NullWord, List Mono.MonoType )
+-assignNullWords shapesOf cands =
++The _depth_ of a candidate is 0 when its payload is not a candidate, and otherwise one more
++than that of its payload. Its null word is the spare word of level `Mono.nullWordMaxIndex`
++less the depth. No value of the payload can be that word: a nullable payload uses the levels
++above it, and any other value is at most Empty, a null-cons word, or a word of a tagged union
++with the index of one of its at most `Mono.nullWordMaxIndex - maxDepth` constructors. So the word
++depends on how deep the type is nested, and not on the payload's constructors.
++
++A type is dropped, and represented in the ordinary way, for one of two reasons. Its payload,
++followed through nullable payloads, may come back to the type itself: in `type L = N | C L`,
++`C N` would be the same word as `N` whatever that word is. Or its depth would be above
++`maxDepth`. The types that hold it then have another depth, so the assignment starts again
++without it.
++
++A candidate has one payload, so it is on at most one cycle, and the cycle does not depend on
++where the walk enters it. The member dropped is the one of the cycle with the least layout key
++(`Mono.toComparableLayoutType`). So whether a type is nullable depends only on the types its
++payload leads to, whatever else is in `cands`.
++
++-}
++assignNullWords : List ( Mono.MonoType, { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } ) -> ( Mono.LayoutMap Mono.NullWord, List Mono.MonoType )
++assignNullWords cands =
+     let
+         attempt live dropped =
+             let
+                 candMap =
+                     List.foldl (\( k, c ) acc -> Mono.layoutMapInsert k c acc) Mono.layoutMapEmpty live
+ 
+-                -- `memo` holds the null words found so far; `Err` names a candidate to drop.
+-                wordsOf visiting memo t =
+-                    case Mono.layoutMapGet t candMap of
+-                        Nothing ->
+-                            Ok ( plainWords shapesOf t, memo )
+-
+-                        Just c ->
+-                            case Mono.layoutMapGet t memo of
+-                                Just nw ->
+-                                    wordsOf visiting memo c.payload
+-                                        |> Result.map (\( w, m ) -> ( unionWords (wordOfNull nw) w, m ))
+-
+-                                Nothing ->
+-                                    if Mono.layoutSetMember t visiting then
+-                                        Err t
+-
+-                                    else
+-                                        wordsOf (Mono.layoutSetInsert t visiting) memo c.payload
+-                                            |> Result.andThen
+-                                                (\( w, m ) ->
+-                                                    let
+-                                                        nw =
+-                                                            chooseNull c w
+-                                                    in
+-                                                    if nw.index > Mono.nullWordMaxIndex then
+-                                                        Err t
+-
+-                                                    else
+-                                                        Ok ( unionWords (wordOfNull nw) w, Mono.layoutMapInsert t nw m )
+-                                                )
++                -- `memo` holds the depths found so far; `Err` names a candidate to drop. A type that is no
++                -- candidate has depth -1.
++                depthOf visiting memo t =
++                    case ( Mono.layoutMapGet t candMap, Mono.layoutMapGet t memo ) of
++                        ( Nothing, _ ) ->
++                            Ok ( -1, memo )
++
++                        ( _, Just d ) ->
++                            Ok ( d, memo )
++
++                        ( Just c, Nothing ) ->
++                            if Mono.layoutSetMember t visiting then
++                                Err (leastOfCycle candMap t)
++
++                            else
++                                depthOf (Mono.layoutSetInsert t visiting) memo c.payload
++                                    |> Result.andThen
++                                        (\( d, m ) ->
++                                            if d >= maxDepth then
++                                                Err t
++
++                                            else
++                                                Ok ( d + 1, Mono.layoutMapInsert t (d + 1) m )
++                                        )
+ 
+                 result =
+                     List.foldl
+-                        (\( k, _ ) acc -> Result.andThen (\memo -> Result.map Tuple.second (wordsOf Mono.layoutSetEmpty memo k)) acc)
++                        (\( k, _ ) acc -> Result.andThen (\memo -> Result.map Tuple.second (depthOf Mono.layoutSetEmpty memo k)) acc)
+                         (Ok Mono.layoutMapEmpty)
+                         live
+             in
+             case result of
+                 Ok memo ->
+-                    ( memo, dropped )
++                    ( Mono.layoutMapMap (\_ d -> { nullCons = False, index = Mono.nullWordMaxIndex - d }) memo, dropped )
+ 
+                 Err bad ->
+                     attempt (List.filter (\( k, _ ) -> not (Mono.eqKeyLayout k bad)) live) (bad :: dropped)
+     in
+-    attempt (List.sortBy (\( k, _ ) -> Mono.toComparableLayoutType k) cands) []
+-
+-
+-{-| Returns the null word of the candidate `c`, given the words `w` its payload can
+-be. `Maybe` takes the Empty constant if the payload cannot be Empty, and a user
+-type the null-cons word of its own nullary constructor if the payload cannot be a
+-null-cons word. Otherwise it is a spare word one level above the payload's
+-highest.
+--}
+-chooseNull : { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } -> Words -> Mono.NullWord
+-chooseNull c w =
+-    if c.isMaybe && not w.empty then
+-        Mono.emptyNullWord
++    attempt cands []
+ 
+-    else if not c.isMaybe && not w.nullCons then
+-        { nullCons = True, index = c.nullIndex }
+ 
+-    else
+-        { nullCons = False, index = w.maxSpare + 1 }
++{-| The largest depth of a nullable type (`assignNullWords`).
++-}
++maxDepth : Int
++maxDepth =
++    255
+ 
+ 
+-{-| Returns the null word `nw` as a set of words with that one in it.
++{-| Returns the member with the least layout key of the cycle that `start` is on, which its
++payloads lead round through the candidates `candMap`.
+ -}
+-wordOfNull : Mono.NullWord -> Words
+-wordOfNull nw =
+-    if nw.nullCons then
+-        { noWords | nullCons = True }
++leastOfCycle : Mono.LayoutMap { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } -> Mono.MonoType -> Mono.MonoType
++leastOfCycle candMap start =
++    let
++        go : Mono.MonoType -> Mono.MonoType -> String -> Mono.MonoType
++        go t least leastKey =
++            case Mono.layoutMapGet t candMap of
++                Just c ->
++                    if Mono.eqKeyLayout c.payload start then
++                        least
++
++                    else
++                        let
++                            key : String
++                            key =
++                                Mono.toComparableLayoutType c.payload
++                        in
++                        if key < leastKey then
++                            go c.payload c.payload key
+ 
+-    else if nw.index == 0 then
+-        { noWords | empty = True }
++                        else
++                            go c.payload least leastKey
+ 
+-    else
+-        { noWords | maxSpare = nw.index }
++                Nothing ->
++                    least
++    in
++    go start start (Mono.toComparableLayoutType start)
+ 
+ 
+ {-| Returns a label for the payload type `t` of a Maybe-shaped type, which is
+@@ -464,9 +460,6 @@
+ choose : { userTypes : Bool } -> KernelVisible.KvSet -> List RepresentationMeets.Meet -> Mono.LayoutMap (List Mono.CtorShape) -> Choice
+ choose opts kv meets ctorShapes =
+     let
+-        shapesOf t =
+-            Mono.layoutMapGet t ctorShapes
+-
+         admissibleCands : List ( Mono.MonoType, ( Info, { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } ) )
+         admissibleCands =
+             Mono.layoutMapFoldl
+@@ -550,7 +543,7 @@
+             List.filter (\( key, _ ) -> not (Mono.layoutSetMember key excluded)) notKv
+ 
+         ( nullWords, recursive ) =
+-            assignNullWords shapesOf (List.map (\( key, ( _, c ) ) -> ( key, c )) unexcluded)
++            assignNullWords (List.map (\( key, ( _, c ) ) -> ( key, c )) unexcluded)
+ 
+         chosen =
+             List.filterMap
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/RepresentationChoice.elm src/Compiler/MonoOpt/RepresentationChoice.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/RepresentationChoice.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/RepresentationChoice.elm	2026-12-27 17:22:41.101627277 +0000
+@@ -209,6 +209,8 @@
+             else
+                 ( kernelVisible, meets )
+ 
++        -- A type depends on the types in it, and never on a type that holds it: which are nullable is decided
++        -- first, then the tagged unions, which leave those out.
+         nullable : Maybe NullableMaybe.Choice
+         nullable =
+             if config.repr.nullableMaybe then
+@@ -217,6 +219,19 @@
+             else
+                 Nothing
+ 
++        tagged : Maybe TaggedUnions.TagChoice
++        tagged =
++            if tagNeeded then
++                Just
++                    (TaggedUnions.choose kernelVisibleFinal
++                        meetsErased
++                        (Maybe.map NullableMaybe.chosenInfos nullable |> Maybe.withDefault Mono.layoutMapEmpty)
++                        plan.ctorShapes
++                    )
++
++            else
++                Nothing
++
+         tagNeeded : Bool
+         tagNeeded =
+             config.repr.taggedUnions || config.repr.census /= Nothing
+@@ -231,17 +246,7 @@
+     in
+     { plan = plan
+     , nullable = nullable
+-    , tagged =
+-        if tagNeeded then
+-            Just
+-                (TaggedUnions.choose kernelVisibleFinal
+-                    meetsErased
+-                    (Maybe.map NullableMaybe.chosenInfos nullable |> Maybe.withDefault Mono.layoutMapEmpty)
+-                    plan.ctorShapes
+-                )
+-
+-        else
+-            Nothing
++    , tagged = tagged
+     , kernelVisible = kernelVisible
+     , kernelVisibleErased = kernelVisibleErased
+     , kernelVisibleFinal = kernelVisibleFinal
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/TaggedUnions.elm src/Compiler/MonoOpt/TaggedUnions.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/TaggedUnions.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/TaggedUnions.elm	2026-12-27 17:22:41.101627277 +0000
+@@ -26,10 +26,9 @@
+     as owned by the kernel.
+   - `maybe`: it is `Maybe`.
+   - `kernel-visible`: kernel code can see into this instantiation of it.
+-  - `too-many-ctors`: it has more constructors than the bits can number, which is
+-    1,024.
++  - `too-many-ctors`: it has more constructors than 768. The bits can number 1,024, and
++    the rest are for the null words of nullable types (`NullableMaybe.assignNullWords`).
+   - `nullable`: `Compiler.MonoOpt.NullableMaybe` chose it already.
+-  - `nullable-payload`: it is the field of a nullable type.
+   - `meets`: one of the given meets pairs it with a type of another layout. A
+     _meet_ is a place where one value is seen at two types
+     (`Compiler.Monomorphize.RepresentationMeets`).
+@@ -104,30 +103,6 @@
+     -> TagChoice
+ choose kv meets nullable ctorShapes =
+     let
+-        nullablePayloads : Mono.LayoutSet
+-        nullablePayloads =
+-            Mono.layoutMapFoldl
+-                (\key _ acc ->
+-                    case Mono.layoutMapGet key ctorShapes of
+-                        Just shapes ->
+-                            List.foldl
+-                                (\s a ->
+-                                    case s.fieldTypes of
+-                                        [ f ] ->
+-                                            Mono.layoutSetInsert f a
+-
+-                                        _ ->
+-                                            a
+-                                )
+-                                acc
+-                                shapes
+-
+-                        Nothing ->
+-                            acc
+-                )
+-                Mono.layoutSetEmpty
+-                nullable
+-
+         meetsOther : Mono.LayoutSet
+         meetsOther =
+             List.foldl
+@@ -154,15 +129,12 @@
+                     else if KernelVisible.isVisibleInstance kv key then
+                         Just "kernel-visible"
+ 
+-                    else if List.length shapes > Mono.nullWordMaxIndex + 1 then
++                    else if List.length shapes > Mono.nullWordMaxIndex - 255 then
+                         Just "too-many-ctors"
+ 
+                     else if Mono.layoutMapMember key nullable then
+                         Just "nullable"
+ 
+-                    else if Mono.layoutSetMember key nullablePayloads then
+-                        Just "nullable-payload"
+-
+                     else if Mono.layoutSetMember key meetsOther then
+                         Just "meets"
+ 

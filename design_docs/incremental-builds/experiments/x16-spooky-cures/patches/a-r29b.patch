@@ -1,0 +1,96 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/PreMono/AssignMVarIds.elm src/Compiler/PreMono/AssignMVarIds.elm
+--- /tmp/ic/tree/compiler/src/Compiler/PreMono/AssignMVarIds.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/PreMono/AssignMVarIds.elm	2026-12-27 17:39:22.942853390 +0000
+@@ -511,8 +511,14 @@
+                     , useSolverRoots = useSolverRoots
+                     }
+ 
++                rootsOfMember name =
++                    case global of
++                        TOpt.Global home _ ->
++                            DMap.getProjected (TOpt.toComparableGlobal (TOpt.Global home name)) allSchemeRoots
++                                |> Maybe.withDefault Dict.empty
++
+                 ( newNode, ctx1 ) =
+-                    rewriteNode ctx node
++                    rewriteNode rootsOfMember ctx node
+             in
+             ( newNode, ctx1.state )
+         )
+@@ -522,9 +528,15 @@
+ 
+ {-| Returns `node` with ids assigned. `Link` and `Manager` nodes carry no types
+ and are returned unchanged.
++
++The global of a `Cycle` stands for a group of definitions and has no scheme roots, so each
++function of the group is walked with those that `rootsOfMember` gives for its name. Without
++them a `let` in the function, which starts a new scope, would give the function's type
++variable another id.
++
+ -}
+-rewriteNode : Ctx -> TOpt.Node SharedType.Var -> ( TOpt.Node TypeIds.MVarId, Ctx )
+-rewriteNode ctx node =
++rewriteNode : (Name -> SolverRoots.SchemeRootsForDef) -> Ctx -> TOpt.Node SharedType.Var -> ( TOpt.Node TypeIds.MVarId, Ctx )
++rewriteNode rootsOfMember ctx node =
+     case node of
+         TOpt.Define expr deps meta ->
+             let
+@@ -573,10 +585,20 @@
+         TOpt.Cycle names valueDefs funcDefs deps ->
+             let
+                 ( newValueDefs, ctx1 ) =
+-                    rewriteValueDefs ctx valueDefs
++                    rewriteValueDefs rootsOfMember ctx valueDefs
+ 
+                 ( newFuncDefs, ctx2 ) =
+-                    rewriteDefs ctx1 funcDefs
++                    List.foldl
++                        (\d ( acc, c ) ->
++                            let
++                                ( newD, c1 ) =
++                                    rewriteDef { c | schemeRootsForDef = rootsOfMember (defName d) } d
++                            in
++                            ( newD :: acc, c1 )
++                        )
++                        ( [], ctx1 )
++                        funcDefs
++                        |> Tuple.mapFirst List.reverse
+             in
+             ( TOpt.Cycle names newValueDefs newFuncDefs deps, ctx2 )
+ 
+@@ -1045,13 +1067,13 @@
+ 
+ {-| Returns a `Cycle`'s value definitions with ids assigned, each in a new scope.
+ -}
+-rewriteValueDefs : Ctx -> List ( Name, TOpt.Expr SharedType.Var ) -> ( List ( Name, TOpt.Expr TypeIds.MVarId ), Ctx )
+-rewriteValueDefs ctx defs =
++rewriteValueDefs : (Name -> SolverRoots.SchemeRootsForDef) -> Ctx -> List ( Name, TOpt.Expr SharedType.Var ) -> ( List ( Name, TOpt.Expr TypeIds.MVarId ), Ctx )
++rewriteValueDefs rootsOfMember ctx defs =
+     List.foldl
+         (\( name, expr ) ( acc, outerCtx ) ->
+             let
+                 ( newExpr, outerCtx1 ) =
+-                    withFreshBinding outerCtx (\bindingCtx -> rewriteExpr bindingCtx expr)
++                    withFreshBinding outerCtx (\bindingCtx -> rewriteExpr { bindingCtx | schemeRootsForDef = rootsOfMember name } expr)
+             in
+             ( ( name, newExpr ) :: acc, outerCtx1 )
+         )
+@@ -1077,6 +1099,18 @@
+         |> Tuple.mapFirst List.reverse
+ 
+ 
++{-| Returns the name a definition binds.
++-}
++defName : TOpt.Def a -> Name
++defName def =
++    case def of
++        TOpt.Def _ name _ _ ->
++            name
++
++        TOpt.TailDef _ name _ _ _ _ ->
++            name
++
++
+ {-| Returns the definition with ids assigned in a new scope: its type
+ first, then any arguments, then its body. A `TailDef`'s `tvar` is kept.
+ -}

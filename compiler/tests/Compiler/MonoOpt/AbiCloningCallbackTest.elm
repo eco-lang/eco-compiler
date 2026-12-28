@@ -285,6 +285,7 @@ run exprs =
             , lssMemberHashes = Dict.empty
             , nameCensus = Dict.empty
             , listCallbacks = Dict.empty
+            , memberHomes = Dict.empty
             , repr = Mono.emptyReprInfo
             }
         )

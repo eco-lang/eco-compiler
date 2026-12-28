@@ -155,14 +155,14 @@ void buildEcoToLLVMPipeline(mlir::PassManager &pm,
                             const EcoPipelineOptions &opts = {});
 
 struct PartProducts;
-struct UnwindExchange;
 
 /// The three stretches of `buildEcoToLLVMPipeline`, for lowering the parts of a program one by one. The first two are run on
 /// each part and the third once on the program, after the lowered parts have been spliced and linked (`linkProgramParts`).
 ///
-/// This is the first stretch: Stage 1 and Stage 2, up to and including `EcoSpanTemplate`. `unwind` goes to `EcoListTemplate`
-/// and must outlive `pm`. If it is null the module is a whole program, and `EcoEarlyGcFreeCensus` is added too.
-void buildPartEarlyPipeline(mlir::PassManager &pm, const EcoPipelineOptions &opts, UnwindExchange *unwind);
+/// This is the first stretch: Stage 1 and Stage 2, up to and including `EcoSpanTemplate`. `part` says
+/// whether the module is one part of a program, and `listChunks`, for such a part, whether a function of the program carries
+/// `eco.list_chunks`. For a whole program `EcoEarlyGcFreeCensus` is added too.
+void buildPartEarlyPipeline(mlir::PassManager &pm, const EcoPipelineOptions &opts, bool part, bool listChunks);
 
 /// Adds the second stretch: the M4 slot, Stage 2.5, and Stage 3 up to and including `EcoTailConversions`. `part` goes to
 /// `EcoToLLVM` and must outlive `pm`. It is null for a whole program.

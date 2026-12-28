@@ -58,15 +58,6 @@
 //   also keeps a `$cap` copy with that stamp for the inliner under `Cgu`, unless
 //   `ECO_SPLIT_KEEP_LEAF_CAP_COPIES` is `0`.
 //
-// A *solo callee* is a defined function stamped `gc-leaf-function`, other than `main`, to which the
-// symbol graph (`EcoSymbolGraph.h`) has references of the kind `Call` only, all from one other
-// function, where exactly one `llvm.call` names it as its callee. LLVM inlines a local function at
-// almost any size where the call is its last use. A piece often has to export a solo callee, which
-// loses that bonus. So its definitions and copies carry the attribute `function-inline-threshold`,
-// with the value of `ECO_SPLIT_SOLO_INLINE_THRESHOLD`: 15225 by default, which is 225 plus 15000,
-// meant as LLVM's default threshold plus that bonus. At 0 there is no attribute. In partitions this
-// too is done only above `None` and under `Cgu`.
-//
 // The backend's hoisting of capacity checks reads the `eco-cap-*` attributes of a callee, which say
 // how much nursery space it needs and whether it relies on its caller to have checked for it. They
 // are unrelated to `$cap`. A declaration or copy that lost one of them, such as `eco-cap-covered`,
@@ -147,8 +138,7 @@ llvm::Error lowerMlirSplit(mlir::ModuleOp module, const EcoBackendJob &base,
                            unsigned numPartitions, EcoBackendResult *result);
 
 /// The facts about a whole module that splitting it needs: its symbol graph, the cost of each
-/// function, the solo callees, and which functions may be imported, all as the file comment
-/// describes.
+/// function, and which functions may be imported, all as the file comment describes.
 ///
 /// `buildSplitFacts` computes them, and `encodeSplitFacts` and `decodeSplitFacts` store and restore
 /// them. Facts are *bound* when they refer to a module. Bound facts point to the module's
@@ -175,18 +165,16 @@ template <> struct std::default_delete<eco::SplitFacts> {
 
 namespace eco {
 
-/// The settings that `buildSplitFacts` takes, which decide what a piece imports and stamps.
+/// The settings that `buildSplitFacts` takes, which decide what a piece imports.
 struct SplitFactsParams {
     bool imports = false; ///< Whether `$cap` functions get import copies.
     unsigned leafMaxOps = 0; ///< The highest cost of a leaf import copy; 0 for none.
-    unsigned soloThreshold = 0; ///< The inline threshold stamped on solo callees; 0 for no stamp.
 };
 
 /// Returns the settings that `lowerMlirSplit` uses at optimization level `optLevel` (0 to 3) under
-/// `ParallelOpt::Cgu`. At 0 nothing is imported or stamped. Above it, the settings are those of the
-/// environment variables `ECO_CAP_INLINE_MAX_INSTS` (0 turns `imports` off),
-/// `ECO_SPLIT_IMPORT_LEAF_MAX_OPS` and `ECO_SPLIT_SOLO_INLINE_THRESHOLD`, or their defaults. The
-/// last two are read once per process.
+/// `ParallelOpt::Cgu`. At 0 nothing is imported. Above it, the settings are those of the
+/// environment variables `ECO_CAP_INLINE_MAX_INSTS` (0 turns `imports` off) and
+/// `ECO_SPLIT_IMPORT_LEAF_MAX_OPS`, or their defaults. The latter is read once per process.
 SplitFactsParams splitFactsParamsForLevel(unsigned optLevel);
 
 /// Prepares `module` as the source of units: registers the LLVM translations on its context, as
@@ -256,9 +244,8 @@ void forEachSplitFactsGlobal(const SplitFacts &facts, llvm::function_ref<void(ll
 /// difference; otherwise it is left alone.
 bool splitFactsEqual(const SplitFacts &a, const SplitFacts &b, std::string &why);
 
-/// Computes the facts of `module`, which is read and not changed. The settings `imports`,
-/// `leafMaxOps` and `soloThreshold` mean what the members of `SplitFactsParams` with those names
-/// do.
+/// Computes the facts of `module`, which is read and not changed. The settings `imports`
+/// and `leafMaxOps` mean what the members of `SplitFactsParams` with those names do.
 ///
 /// `cancel` may be null. Otherwise it is read from time to time during the work, and if it is found
 /// set, the call returns `LoweringCancelled` and no facts. That is the only error. A flag set near
@@ -271,8 +258,7 @@ bool splitFactsEqual(const SplitFacts &a, const SplitFacts &b, std::string &why)
 /// `scan` is the scan of the module, or null to have the module scanned here.
 llvm::Expected<std::unique_ptr<SplitFacts>> buildSplitFacts(
     mlir::ModuleOp module, bool imports, unsigned leafMaxOps,
-    unsigned soloThreshold, const std::atomic<bool> *cancel = nullptr,
-    bool serial = false, const symscan::ProgramScan *scan = nullptr);
+    const std::atomic<bool> *cancel = nullptr, bool serial = false, const symscan::ProgramScan *scan = nullptr);
 
 /// Returns the node index of each name in `names`, in the same order, or `UINT32_MAX` for a name
 /// that is not a top-level symbol of the facts' module. The facts may be unbound.

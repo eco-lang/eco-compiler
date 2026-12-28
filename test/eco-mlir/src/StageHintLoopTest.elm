@@ -1,28 +1,29 @@
 module StageHintLoopTest exposing (main)
 
 {-| A loop applies a callback to its state and then applies the result to the input, the shape of
-`loopHelp` in elm/parser's `Parser.Advanced`. The callback is `stepA` or `stepB`, chosen per round,
-so the call cannot be compiled for one known function. The CHECK lines give the result of each round
-and their total.
+`loopHelp` in elm/parser's `Parser.Advanced`. The callback is `step` applied to a value that
+is a String in one half of the rounds and an Int in the other. The CHECK lines give the result of
+each round and their total.
 
 ## eco
 
 `P` only wraps a function and is erased, so `callback s` and `f input` are two generic applies in a
 row. Fused into one apply of two arguments they would over-apply a closure that takes one, which the
-guarded fast path for a saturated call cannot take. Both possible callbacks take one argument, so
-the front end can write `_stage_hint = 1` on the first apply, and the pass EcoPAPSimplify does not
-fuse past a hint. The CHECK-MLIR line checks that the front end writes such a hint. What the pass
+guarded fast path for a saturated call cannot take. The callback is always `step`, but its type
+`Int -> P` does not say which type the bound argument has, so which version of `step` it is stays
+unknown and the call is generic. Every version takes one more argument, so the front end can write
+`_stage_hint = 1` on the first apply, and the pass EcoPAPSimplify does not fuse past a hint. The CHECK-MLIR line checks that the front end writes such a hint. What the pass
 does with it is tested by `test/codegen/pap_extend_stage_hint_fusion.mlir`.
 
 -}
 
 -- CHECK-MODE: optimized
 -- CHECK-MLIR: _stage_hint = 1
--- CHECK: round0: 13
--- CHECK-NEXT: round1: 22
--- CHECK-NEXT: round2: 49
--- CHECK-NEXT: round3: 62
--- CHECK-NEXT: total: 146
+-- CHECK: round0: 10
+-- CHECK-NEXT: round1: 12
+-- CHECK-NEXT: round2: 28
+-- CHECK-NEXT: round3: 30
+-- CHECK-NEXT: total: 80
 
 import Html exposing (text)
 
@@ -40,39 +41,21 @@ type Step
     | Done Int
 
 
-{-| The callback of the even rounds. `k` is computed before the inner function is made.
+{-| The callback, once it has `x`. `c` is computed before the inner function is made.
 -}
-stepA : Int -> P
-stepA s =
+step : a -> Int -> P
+step x s =
     let
-        k =
-            s * 3 + 1
+        c =
+            List.length [ x, x ] + s
     in
     P
         (\i ->
             if i <= 0 then
-                Done (k + s)
+                Done (c * 2)
 
             else
                 Loop (s + i)
-        )
-
-
-{-| The callback of the odd rounds. `k` is computed before the inner function is made.
--}
-stepB : Int -> P
-stepB s =
-    let
-        k =
-            s - 2
-    in
-    P
-        (\i ->
-            if i <= 0 then
-                Done (k * 2)
-
-            else
-                Loop (s + 2 * i)
         )
 
 
@@ -101,15 +84,11 @@ rounds i acc =
         let
             r =
                 Debug.log ("round" ++ String.fromInt i)
-                    (loop
-                        (if modBy 2 i == 0 then
-                            stepA
+                    (if modBy 2 i == 0 then
+                        loop (step "even") i (i + 2)
 
-                         else
-                            stepB
-                        )
-                        i
-                        (i + 2)
+                     else
+                        loop (step i) i (i + 1)
                     )
         in
         rounds (i + 1) (acc + r)

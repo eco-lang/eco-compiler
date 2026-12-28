@@ -1527,6 +1527,8 @@ std::string redirectWhileRunning(bool counted = false) {
     static std::thread driver;
     static std::vector<uint32_t> *orderPtr = nullptr;
     orderPtr = &order;
+    static bool waitForCount = false;
+    waitForCount = counted;
     static std::vector<uint32_t> *fUnitsPtr = nullptr, *hUnitsPtr = nullptr;
     fUnitsPtr = &fUnits;
     hUnitsPtr = &hUnits;
@@ -1557,12 +1559,14 @@ std::string redirectWhileRunning(bool counted = false) {
                 const int64_t need = std::atoi(name.c_str() + 1) + 1;
                 if (enabled.load() < need) enabled.store(need);
             }
-            // `publishHot` refuses a unit that is not published at tier 0.
+            // `publishHot` refuses a unit that is not published at tier 0. With the counting detector, the unit must
+            // have counted an entry too: the program's thread can be held up between publishing a unit and entering it,
+            // and would then enter the tier-1 body first, which counts nothing.
             if (!waitFor(
                     [&] {
                         for (uint32_t m : members)
                             if (e.stubs()->slotValue(m) == e.stubs()->lazyEntryAddress(m)) return false;
-                        return true;
+                        return !waitForCount || e.counterPage()->read(u) != 0;
                     },
                     "a unit's first call"))
                 break;

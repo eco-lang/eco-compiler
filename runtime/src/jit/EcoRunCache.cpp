@@ -1124,6 +1124,25 @@ void touchStamp(WriterState &s) {
     ::utimensat(s.dirFd, stamp.c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
 }
 
+/// Gives the temporary file `tmp` the name `rel`, after creating the missing ones of the directories `dirs`, which are
+/// `rel`'s own and the ones above it, outermost first. All are relative to the open directory `dfd`. Returns whether that
+/// worked; if not, the reason is in `errno`.
+///
+/// Another process that evicts entries deletes a directory that it finds empty, also between the creation here and the
+/// renaming. Then both are done again, a few times at most.
+bool renameInto(int dfd, const std::string &tmp, const std::string &rel, llvm::ArrayRef<const std::string *> dirs) {
+    constexpr int kAttempts = 5;
+    for (int attempt = 1;; ++attempt) {
+        for (const std::string *d : dirs)
+            if (::mkdirat(dfd, d->c_str(), 0700) == 0)
+                ::fchmodat(dfd, d->c_str(), 0700, 0);
+        if (::renameat(dfd, tmp.c_str(), dfd, rel.c_str()) == 0)
+            return true;
+        if (errno != ENOENT || attempt == kAttempts)
+            return false;
+    }
+}
+
 /// Writes the entry, program item or part of `job`, a `Store` job, and counts and reports it or the failure. The file is
 /// written under a temporary name and then renamed, replacing a file that has the name already.
 void storeEntry(WriterState &s, Job &job) {
@@ -1168,18 +1187,13 @@ void storeEntry(WriterState &s, Job &job) {
         return fail(tmp, "close", errno);
     if (item) {
         const bool part = isPartKind(job.ck);
-        for (const std::string *d : {part ? &s.partDir : &s.progDir, &job.setDir})
-            if (::mkdirat(s.dirFd, d->c_str(), 0700) == 0)
-                ::fchmodat(s.dirFd, d->c_str(), 0700, 0);
-        if (::renameat(s.dirFd, tmp.c_str(), s.dirFd, job.rel.c_str()) != 0)
+        if (!renameInto(s.dirFd, tmp, job.rel, {part ? &s.partDir : &s.progDir, &job.setDir}))
             return fail(tmp, "rename", errno);
         (part ? s.partStored : s.programStored).fetch_add(1);
         (part ? s.partStoredThisRun : s.programStoredThisRun).store(true);
     } else {
         const std::string shard = s.buildDir + "/" + hex.substr(0, 2);
-        if (::mkdirat(s.dirFd, shard.c_str(), 0700) == 0)
-            ::fchmodat(s.dirFd, shard.c_str(), 0700, 0);
-        if (::renameat(s.dirFd, tmp.c_str(), s.dirFd, s.entryRel(job.key).c_str()) != 0)
+        if (!renameInto(s.dirFd, tmp, s.entryRel(job.key), {&shard}))
             return fail(tmp, "rename", errno);
         s.markUsed(job.key, 0, 0);
         s.stored.fetch_add(1);
@@ -1334,10 +1348,7 @@ void runJob(WriterState &s, Job &job) {
         ::utimensat(s.dirFd, (job.rel.empty() ? s.entryRel(job.key) : job.rel).c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
         break;
     case Job::Publish: {
-        for (const std::string *d : {&s.progDir, &job.setDir})
-            if (::mkdirat(s.dirFd, d->c_str(), 0700) == 0)
-                ::fchmodat(s.dirFd, d->c_str(), 0700, 0);
-        if (::renameat(s.dirFd, job.tmp.c_str(), s.dirFd, job.rel.c_str()) != 0) {
+        if (!renameInto(s.dirFd, job.tmp, job.rel, {&s.progDir, &job.setDir})) {
             const int err = errno;
             ::unlinkat(s.dirFd, job.tmp.c_str(), 0);
             s.storeFailed.fetch_add(1);

@@ -1,0 +1,1119 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Backend.elm src/Compiler/GenerateMlir/Backend.elm
+--- /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Backend.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/GenerateMlir/Backend.elm	2026-12-27 17:25:02.118791581 +0000
+@@ -182,7 +182,7 @@
+ -}
+ psplitPromotedOf : SpecFacts.CtorTables -> Kv Int Ctx.SretInfo -> Array (Maybe SpecFacts.Facts) -> Dict.Dict Int Ctx.PsplitInfo
+ psplitPromotedOf ctors sretPromoted facts =
+-    ParamSplit.promoted ctors.ctorBySpec sretPromoted (Array.map (Maybe.map .paramSplit) facts)
++    ParamSplit.promoted (Array.map (Maybe.map .paramSplit) facts)
+ 
+ 
+ {-| Returns the constant thunks.
+@@ -2322,7 +2322,7 @@
+     HashedSpine.promote ecoConfig
+         facts
+         ctorBySpec
+-        (\specId -> Kv.member specId sretPromoted || Dict.member specId psplitPromoted)
++        (\_ -> False)
+ 
+ 
+ {-| Returns the census of the program's `Hash.hashed` call sites and `$hashed` workers
+diff -ru /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Expr.elm src/Compiler/GenerateMlir/Expr.elm
+--- /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Expr.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/GenerateMlir/Expr.elm	2026-12-27 17:25:02.102790541 +0000
+@@ -3729,20 +3729,32 @@
+                 case Dict.get specId ctx.psplitPromoted of
+                     Just info ->
+                         if List.length args == List.length info.paramPlans then
+-                            List.foldr
+-                                (\( mPlan, arg ) acc ->
+-                                    case mPlan of
+-                                        Just plan ->
+-                                            Maybe.map2 (\parg rest -> PsplitPromoted plan parg :: rest)
+-                                                (psplitArg ctx plan arg)
+-                                                acc
++                            let
++                                -- One argument in pieces is enough: the others are read from their objects,
++                                -- as the callee would do.
++                                ( callArgs, inPieces ) =
++                                    List.foldr
++                                        (\( mPlan, arg ) ( rest, some ) ->
++                                            case mPlan of
++                                                Just plan ->
++                                                    case psplitArg ctx plan arg of
++                                                        Just parg ->
++                                                            ( PsplitPromoted plan parg :: rest, True )
++
++                                                        Nothing ->
++                                                            ( PsplitPromoted plan (PsplitBoxed arg) :: rest, some )
++
++                                                Nothing ->
++                                                    ( PsplitPlain arg :: rest, some )
++                                        )
++                                        ( [], False )
++                                        (List.map2 Tuple.pair info.paramPlans args)
++                            in
++                            if inPieces then
++                                Just (emitPsplitCall ctx specId callArgs)
+ 
+-                                        Nothing ->
+-                                            Maybe.map ((::) (PsplitPlain arg)) acc
+-                                )
+-                                (Just [])
+-                                (List.map2 Tuple.pair info.paramPlans args)
+-                                |> Maybe.map (emitPsplitCall ctx specId)
++                            else
++                                Nothing
+ 
+                         else
+                             Nothing
+@@ -3774,6 +3786,7 @@
+     | PsplitSretCall Int (List Mono.MonoExpr) Ctx.SretInfo
+     | PsplitSlots (List ( String, MlirType ))
+     | PsplitAggVar Name.Name
++    | PsplitBoxed Mono.MonoExpr
+ 
+ 
+ {-| Returns how `arg` can supply the slots of `plan` without a heap read, or
+@@ -3961,6 +3974,43 @@
+         PsplitSlots slots ->
+             ( [], slots, ctx )
+ 
++        PsplitBoxed arg ->
++            let
++                r =
++                    generateExpr ctx arg
++
++                ( co, boxedVar, ctxB ) =
++                    coerceResultToType r.ctx r.resultVar r.resultType Types.ecoValue
++
++                kinds =
++                    Ops.projectionLayout ctx (\_ -> List.map Types.mlirTypeToKind plan.slotTypes)
++
++                ( opsRev, pairsRev, ctxOut ) =
++                    List.foldl
++                        (\( idx, slotTy ) ( oa, pa, ca ) ->
++                            let
++                                ( pv, ca1 ) =
++                                    Ctx.freshVar ca
++
++                                ( ca2, projOp ) =
++                                    case plan.spec of
++                                        Ctx.SplitTuple layout ->
++                                            if Mono.tupleArity layout.elements == 2 then
++                                                Ops.ecoProjectTuple2 ca1 pv idx kinds slotTy boxedVar
++
++                                            else
++                                                Ops.ecoProjectTuple3 ca1 pv idx kinds slotTy boxedVar
++
++                                        Ctx.SplitCtor _ ->
++                                            Ops.ecoProjectCustom ca1 pv idx kinds slotTy boxedVar
++                            in
++                            ( projOp :: oa, ( pv, slotTy ) :: pa, ca2 )
++                        )
++                        ( [], [], ctxB )
++                        (List.indexedMap Tuple.pair plan.slotTypes)
++            in
++            ( r.ops ++ co ++ List.reverse opsRev, List.reverse pairsRev, ctxOut )
++
+         PsplitAggVar v ->
+             let
+                 ( varName, varTy ) =
+diff -ru /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Functions.elm src/Compiler/GenerateMlir/Functions.elm
+--- /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Functions.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/GenerateMlir/Functions.elm	2026-12-27 17:25:02.106790801 +0000
+@@ -931,9 +931,26 @@
+         ( Nothing, Nothing ) ->
+             ( [ funcOpWithLogical ], ctx2 )
+ 
+-        ( Just sretInfo, _ ) ->
++        ( Just sretInfo, Nothing ) ->
+             generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sretInfo
+ 
++        ( Just sretInfo, Just psplitInfo ) ->
++            -- Both workers, each with the whole body, and one function in front of the `$sret` one.
++            let
++                ( sretOps, sretCtx ) =
++                    generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sretInfo
++
++                ( psplitOps, psplitCtx ) =
++                    generatePsplitWorkerAndShim
++                        { sretCtx | varMappings = ctx.varMappings, sretTailLayout = Nothing, sretTailCtor = Nothing, splitAggParams = Dict.empty }
++                        funcName
++                        closureInfo
++                        body
++                        extractedReturnType
++                        psplitInfo
++            in
++            ( sretOps ++ List.take 1 psplitOps, psplitCtx )
++
+ 
+ {-| Returns the list template of `specId`, if it has one. The result is `Nothing`
+ for a function promoted to a `$sret` or `$psplit` form, whose callers expect the
+diff -ru /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/ParamSplit.elm src/Compiler/GenerateMlir/ParamSplit.elm
+--- /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/ParamSplit.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/GenerateMlir/ParamSplit.elm	2026-12-27 17:25:02.106790801 +0000
+@@ -432,15 +432,6 @@
+ -- ====== THE DECISION ======
+ 
+ 
+-{-| What `promoted` looks up besides the facts: the constructor of each constructor
+-spec, and the specs that return their result in pieces (`$sret` workers).
+--}
+-type alias Env =
+-    { ctorBySpec : Kv Int Mono.CtorShape
+-    , sretPromoted : Kv Int Ctx.SretInfo
+-    }
+-
+-
+ {-| Returns the promoted specs by SpecId, each with the plans of the parameters it
+ splits, from the facts of the nodes, by SpecId.
+ 
+@@ -459,8 +450,8 @@
+ The table is computed by `fixpoint`.
+ 
+ -}
+-promoted : Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Array (Maybe Facts) -> Dict Int Ctx.PsplitInfo
+-promoted ctorBySpec sretPromoted facts =
++promoted : Array (Maybe Facts) -> Dict Int Ctx.PsplitInfo
++promoted facts =
+     let
+         listed : List ( Int, Facts )
+         listed =
+@@ -487,9 +478,8 @@
+         maxPasses =
+             List.foldl (\( _, f ) n -> n + List.length f.params) 1 listed
+     in
+-    fixpoint { ctorBySpec = ctorBySpec, sretPromoted = sretPromoted }
+-        (List.filter (\( specId, f ) -> not (List.isEmpty f.params) && not (Kv.member specId sretPromoted)) listed)
+-        (List.filter (\( _, f ) -> not (List.isEmpty f.sites)) listed)
++    fixpoint
++        (List.filter (\( _, f ) -> not (List.isEmpty f.params)) listed)
+         maxPasses
+         0
+         Dict.empty
+@@ -512,18 +502,16 @@
+ 
+ -}
+ fixpoint :
+-    Env
+-    -> List ( Int, Facts )
+-    -> List ( Int, Facts )
++    List ( Int, Facts )
+     -> Int
+     -> Int
+     -> Dict Int Ctx.PsplitInfo
+     -> Dict Int Ctx.PsplitInfo
+-fixpoint env candidates callers maxPasses iter prev =
++fixpoint candidates maxPasses iter prev =
+     let
+         next : Dict Int Ctx.PsplitInfo
+         next =
+-            onePass env candidates callers prev
++            onePass candidates prev
+     in
+     if next == prev then
+         next
+@@ -532,14 +520,14 @@
+         crash "psplit: the parameter-promotion table did not settle (non-monotone pass; plans/incremental-front-end-03-order-free-output.md B5)"
+ 
+     else
+-        fixpoint env candidates callers maxPasses (iter + 1) next
++        fixpoint candidates maxPasses (iter + 1) next
+ 
+ 
+ {-| Returns the members chosen by one pass, judged against `prev`, the table from the
+ pass before. `candidates` have a parameter that could be split, and `callers` have sites.
+ -}
+-onePass : Env -> List ( Int, Facts ) -> List ( Int, Facts ) -> Dict Int Ctx.PsplitInfo -> Dict Int Ctx.PsplitInfo
+-onePass env candidates callers prev =
++onePass : List ( Int, Facts ) -> Dict Int Ctx.PsplitInfo -> Dict Int Ctx.PsplitInfo
++onePass candidates prev =
+     let
+         planOf : Param -> Maybe Ctx.SlotPlan
+         planOf param =
+@@ -566,116 +554,5 @@
+                 )
+                 Dict.empty
+                 candidates
+-
+-        justified : Set Int
+-        justified =
+-            List.foldl
+-                (\( specId, f ) acc ->
+-                    let
+-                        own : List (Maybe Ctx.SlotPlan)
+-                        own =
+-                            Dict.get specId prev |> Maybe.map .paramPlans |> Maybe.withDefault []
+-                    in
+-                    List.foldl
+-                        (\site acc1 ->
+-                            case Dict.get site.callee admitted of
+-                                Just info ->
+-                                    if siteHits env own info site then
+-                                        Set.insert site.callee acc1
+-
+-                                    else
+-                                        acc1
+-
+-                                Nothing ->
+-                                    acc1
+-                        )
+-                        acc
+-                        f.sites
+-                )
+-                Set.empty
+-                callers
+-    in
+-    Dict.filter (\specId _ -> Set.member specId justified) admitted
+-
+-
+-{-| Tells whether a site passes, at a position that `info` splits, a value in pieces of
+-the shape the plan splits. `own` are the plans of the calling node's own parameters.
+--}
+-siteHits : Env -> List (Maybe Ctx.SlotPlan) -> Ctx.PsplitInfo -> Site -> Bool
+-siteHits env own info site =
+-    let
+-        planAt : Int -> List (Maybe Ctx.SlotPlan) -> Maybe Ctx.SlotPlan
+-        planAt i plans =
+-            List.head (List.drop i plans) |> Maybe.andThen identity
+-
+-        shapeOf : Pieces -> Maybe Shape
+-        shapeOf pieces =
+-            case pieces of
+-                Built shape ->
+-                    Just shape
+-
+-                Returned callee argCount ->
+-                    case ctorCallShape env.ctorBySpec callee argCount of
+-                        Just shape ->
+-                            Just shape
+-
+-                        Nothing ->
+-                            Kv.get callee env.sretPromoted
+-                                |> Maybe.map (\sret -> ( "t", Mono.tupleArity sret.layout.elements ))
+-
+-                OwnParam i ->
+-                    Maybe.map planShape (planAt i own)
+-
+-        firstShape : List Pieces -> Maybe Shape
+-        firstShape candidates =
+-            case candidates of
+-                [] ->
+-                    Nothing
+-
+-                pieces :: rest ->
+-                    case shapeOf pieces of
+-                        Just shape ->
+-                            Just shape
+-
+-                        Nothing ->
+-                            firstShape rest
+     in
+-    List.any
+-        (\( i, candidates ) ->
+-            case planAt i info.paramPlans of
+-                Just plan ->
+-                    firstShape candidates == Just (planShape plan)
+-
+-                Nothing ->
+-                    False
+-        )
+-        site.args
+-
+-
+-{-| Returns the shape a call of `callee` with `argCount` arguments builds, when it is a
+-constructor in `ctorBySpec` given all its fields.
+--}
+-ctorCallShape : Kv Int Mono.CtorShape -> Int -> Int -> Maybe Shape
+-ctorCallShape ctorBySpec callee argCount =
+-    case Kv.get callee ctorBySpec of
+-        Just shape ->
+-            if argCount == List.length shape.fieldTypes then
+-                Just ( "c:" ++ shape.name, argCount )
+-
+-            else
+-                Nothing
+-
+-        Nothing ->
+-            Nothing
+-
+-
+-{-| Returns the shape of the value a plan splits.
+--}
+-planShape : Ctx.SlotPlan -> Shape
+-planShape plan =
+-    case plan.spec of
+-        Ctx.SplitTuple layout ->
+-            ( "t", Mono.tupleArity layout.elements )
+-
+-        Ctx.SplitCtor layout ->
+-            ( "c:" ++ layout.name, List.length layout.fields )
++    admitted
+diff -ru /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/StructReturn.elm src/Compiler/GenerateMlir/StructReturn.elm
+--- /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/StructReturn.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/GenerateMlir/StructReturn.elm	2026-12-27 17:25:02.106790801 +0000
+@@ -331,31 +331,14 @@
+ promoted : Config.EcoConfig -> Kv Int Mono.CtorShape -> Array (Maybe Facts) -> Kv Int Ctx.SretInfo
+ promoted config ctorBySpec facts =
+     let
+-        letCalled : Set Int
+-        letCalled =
+-            Array.foldl
+-                (\maybeFacts acc ->
+-                    case maybeFacts of
+-                        Just f ->
+-                            List.foldl Set.insert acc f.letCalls
+-
+-                        Nothing ->
+-                            acc
+-                )
+-                Set.empty
+-                facts
+-
+         candidates : List ( Int, Candidate )
+         candidates =
+             Array.foldl
+                 (\maybeFacts ( specId, acc ) ->
+                     case Maybe.andThen .candidate maybeFacts of
+                         Just c ->
+-                            if Set.member specId letCalled then
+-                                ( specId + 1, ( specId, c ) :: acc )
+-
+-                            else
+-                                ( specId + 1, acc )
++                            -- Whoever calls it: the choice is the function's own.
++                            ( specId + 1, ( specId, c ) :: acc )
+ 
+                         Nothing ->
+                             ( specId + 1, acc )
+diff -ru /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Units.elm src/Compiler/GenerateMlir/Units.elm
+--- /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Units.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/GenerateMlir/Units.elm	2026-12-27 17:25:02.146793401 +0000
+@@ -208,6 +208,18 @@
+             SyntheticHome
+ 
+ 
++{-| Tells whether a spec is a constant that `Compiler.MonoOpt.CafHoist` moved out of its module's code.
++-}
++isHoist : Mono.SpecializationRegistry -> Int -> Bool
++isHoist registry specId =
++    case Array.get specId registry.reverseMapping of
++        Just (Just ( Mono.Global _ name, _ )) ->
++            String.startsWith "hoist$" name
++
++        _ ->
++            False
++
++
+ {-| Returns the symbol of the definition whose expression became the definition
+ `sym`: `X_$_H` for `X_caf_$_H`, and `Nothing` for a symbol without `_caf_$_`. Only
+ the text is looked at, so the program need not have a spec of that name.
+@@ -296,7 +308,12 @@
+                 (\( i, sym ) acc ->
+                     case ( attachedTo sym, homeOf registry i ) of
+                         ( Nothing, ModuleHome m ) ->
+-                            Dict.update m (\c -> Just (1 + Maybe.withDefault 0 c)) acc
++                            if isHoist registry i then
++                                -- A constant moved out of the module's code must not divide the module.
++                                acc
++
++                            else
++                                Dict.update m (\c -> Just (1 + Maybe.withDefault 0 c)) acc
+ 
+                         _ ->
+                             acc
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/AbiCloning.elm src/Compiler/MonoOpt/AbiCloning.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/AbiCloning.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/AbiCloning.elm	2026-12-27 17:25:02.146793401 +0000
+@@ -89,9 +89,10 @@
+ -}
+ 
+ import Array
+-import Compiler.Core.Annotation exposing (Region)
++import Compiler.Core.Annotation as A exposing (Region)
+ import Compiler.Core.Id as Id
+ import Compiler.Core.Name exposing (Name)
++import Compiler.Core.StableHash as StableHash
+ import Compiler.Elm.Package as Pkg
+ import Compiler.Elm.ModuleName as ModuleName
+ import Compiler.IR.DecisionTree.Test as DT
+@@ -864,7 +865,9 @@
+     , srcIndex : Dict Int (List (Maybe Int)) -- empty off census; see collectSrcIndex
+     , census : Bool
+     , report : Bool -- fill the six report tallies of `AbiCloningStats`
+-    , forwarders : Dict ( Name, Name, Name ) (List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType )) -- see kernelForwarders
++    , forwarders : Dict String Mono.SpecId -- the forwarders made so far, by `forwarderKey`; see ensureForwarder
++    , made : List MadeForwarder -- the same, the most recent first
++    , nextLambda : Int
+     , charOk : Bool -- a partial application may hold a Char: True for template callbacks
+     }
+ 
+@@ -990,7 +993,9 @@
+                       , functions = Array.map (Maybe.andThen signatureOf) record.nodes
+                       , specGlobals = record.registry.reverseMapping
+                       , memberKinds = record.lssMemberKinds
+-                      , forwarders = kernelForwarders reverseWalk record.registry record.nodes
++                      , forwarders = Dict.empty
++                      , made = []
++                      , nextLambda = record.nextLambdaIndex
+                       , charOk = False
+                       , srcIndex =
+                             if census then
+@@ -1003,13 +1008,35 @@
+                     record.nodes
+         in
+         let
+-            ( listStamps, listOutcomes ) =
++            ( ( listStamps, listOutcomes ), endCtx ) =
+                 listCallbackStamps index finalCtx graph
+ 
+             finalStats =
+                 finalCtx.stats
++
++            registry =
++                record.registry
++
++            made =
++                List.reverse endCtx.made
+         in
+-        ( Mono.MonoGraph { record | nodes = nodes1, listCallbacks = listStamps }
++        ( Mono.MonoGraph
++            { record
++                | nodes = List.foldl (\m acc -> Array.push (Just m.node) acc) nodes1 made
++                , listCallbacks = listStamps
++                , nextLambdaIndex = endCtx.nextLambda
++                , registry =
++                    { registry
++                        | nextId = registry.nextId + List.length made
++                        , reverseMapping = List.foldl (\m acc -> Array.push (Just ( m.global, m.tipe )) acc) registry.reverseMapping made
++                        , symbols =
++                            if Array.isEmpty registry.symbols then
++                                registry.symbols
++
++                            else
++                                List.foldl (\m acc -> StableNames.setSymbol m.specId m.symbol acc) registry.symbols made
++                    }
++            }
+         , { finalStats | templateCallbacks = Dict.foldl (\k n acc -> Dict.update k (\v -> Just (Maybe.withDefault 0 v + n)) acc) finalStats.templateCallbacks listOutcomes }
+         )
+ 
+@@ -1028,8 +1055,8 @@
+ (`callbackOutcome`).
+ 
+ -}
+-listCallbackStamps : Dict Int MemberInfo -> StampCtx -> Mono.MonoGraph -> ( Dict Int Mono.CallbackStamp, Dict String Int )
+-listCallbackStamps index ctx (Mono.MonoGraph record) =
++listCallbackStamps : Dict Int MemberInfo -> StampCtx -> Mono.MonoGraph -> ( ( Dict Int Mono.CallbackStamp, Dict String Int ), StampCtx )
++listCallbackStamps index ctx0 (Mono.MonoGraph record) =
+     let
+         label comb =
+             "List."
+@@ -1095,8 +1122,8 @@
+                     Nothing
+     in
+     Dict.foldl
+-        (\specId comb ( acc, counts ) ->
+-            case ( appArity comb, specFunctionRow specId ctx ) of
++        (\specId comb ( ( acc, counts ), ctxIn ) ->
++            case ( appArity comb, specFunctionRow specId ctxIn ) of
+                 ( Just arity, Just ( params, _ ) ) ->
+                     case params of
+                         fType :: _ ->
+@@ -1104,23 +1131,26 @@
+                                 callback =
+                                     Mono.MonoVarLocal "callback" fType
+ 
++                                ctx =
++                                    ensureForwarder index callback arity ctxIn
++
+                                 outcome =
+                                     callbackOutcome index ctx callback arity
+                             in
+                             case callbackStampFor index ctx callback arity of
+                                 Just stamp ->
+-                                    ( Dict.insert specId stamp acc, tally (label comb ++ "|" ++ outcome) counts )
++                                    ( ( Dict.insert specId stamp acc, tally (label comb ++ "|" ++ outcome) counts ), ctx )
+ 
+                                 Nothing ->
+-                                    ( acc, tally (label comb ++ "|" ++ outcome) counts )
++                                    ( ( acc, tally (label comb ++ "|" ++ outcome) counts ), ctx )
+ 
+                         [] ->
+-                            ( acc, counts )
++                            ( ( acc, counts ), ctxIn )
+ 
+                 _ ->
+-                    ( acc, counts )
++                    ( ( acc, counts ), ctxIn )
+         )
+-        ( Dict.empty, Dict.empty )
++        ( ( Dict.empty, Dict.empty ), ctx0 )
+         (ListCombinators.recognize record.registry)
+ 
+ 
+@@ -1151,49 +1181,121 @@
+             Nothing
+ 
+ 
+-{-| Returns the specializations whose node is a forwarder (`forwarderOf`), each with
+-its parameter and return types, by the kernel they call.
++{-| A forwarder made for a kernel function used as the callback of a template: a new
++specialization that only calls the kernel. Its symbol is made from the kernel's name and
++the layout alone, so no other specialization has a say in which function a template calls.
++-}
++type alias MadeForwarder =
++    { specId : Mono.SpecId
++    , global : Mono.Global
++    , tipe : Mono.MonoType
++    , node : Mono.MonoNode
++    , symbol : String
++    }
++
++
++{-| Returns the key of the forwarder of a kernel function at a layout.
++-}
++forwarderKey : ( Name, Name, Name ) -> List Mono.MonoType -> Mono.MonoType -> String
++forwarderKey ( prefix, home, name ) params ret =
++    String.join " " (prefix :: home :: name :: List.map layoutString (ret :: params))
+ 
+-Each list is in ascending order of spec symbol (`ownerSymbol`), and then of
+-layout. `reverseWalk` walks the nodes backwards, as in `collectInstances`.
+ 
++{-| Makes the forwarder that `callbackStampFor` needs for `callback`, applied to `appArity`
++arguments, if that is a kernel function and there is none at its layout yet.
+ -}
+-kernelForwarders : Bool -> Mono.SpecializationRegistry -> Array.Array (Maybe Mono.MonoNode) -> Dict ( Name, Name, Name ) (List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType ))
+-kernelForwarders reverseWalk registry nodes =
++ensureForwarder : Dict Int MemberInfo -> Mono.MonoExpr -> Int -> StampCtx -> StampCtx
++ensureForwarder index callback appArity ctx =
+     let
+-        found =
+-            Tuple.second
+-                ((if reverseWalk then
+-                    Array.foldr
+-
+-                  else
+-                    Array.foldl
+-                 )
+-                    (\( specId, maybeNode ) ( _, acc ) ->
+-                        ( specId + 1
+-                        , case Maybe.andThen forwarderOf maybeNode of
+-                            Just forwarder ->
+-                                Dict.update forwarder.kernel
+-                                    (\v -> Just (( specId, forwarder.params, forwarder.return ) :: Maybe.withDefault [] v))
+-                                    acc
++        need : ( Name, Name, Name ) -> Int -> Mono.MonoType -> StampCtx
++        need (( prefix, home, name ) as key) arity t =
++            case peelKernel arity t of
++                Just ( params, ret ) ->
++                    let
++                        text =
++                            forwarderKey key params ret
++                    in
++                    if Dict.member text ctx.forwarders then
++                        ctx
+ 
+-                            Nothing ->
+-                                acc
+-                        )
+-                    )
+-                    ( 0, Dict.empty )
+-                    (Array.indexedMap Tuple.pair nodes)
+-                )
++                    else
++                        let
++                            specId =
++                                Array.length ctx.functions
++
++                            global =
++                                Mono.Global (ModuleName.Canonical Pkg.kernel (prefix ++ ".Kernel." ++ home)) name
++
++                            tipe =
++                                Mono.mFunction Mono.topWiden params ret
++
++                            named =
++                                List.indexedMap (\i p -> ( "a" ++ String.fromInt i, p )) params
++
++                            body =
++                                Mono.MonoCall A.zero
++                                    (Mono.MonoVarKernel A.zero prefix home name tipe)
++                                    (List.map (\( n, p ) -> Mono.MonoVarLocal n p) named)
++                                    ret
++                                    Mono.defaultCallInfo
++
++                            info =
++                                { lambdaId = Mono.AnonymousLambda (ModuleName.Canonical Pkg.kernel home) ctx.nextLambda
++                                , srcLambda = Nothing
++                                , lssMember = Nothing
++                                , captures = []
++                                , params = named
++                                , closureKind = Nothing
++                                , captureAbi = Nothing
++                                }
++                        in
++                        { ctx
++                            | forwarders = Dict.insert text specId ctx.forwarders
++                            , functions = Array.push (Just ( params, ret )) ctx.functions
++                            , nextLambda = ctx.nextLambda + 1
++                            , made =
++                                { specId = specId
++                                , global = global
++                                , tipe = tipe
++                                , node = Mono.MonoDefine (Mono.MonoClosure info body tipe) tipe
++                                , symbol = StableNames.specSymbol global (StableHash.finish (StableHash.string text StableHash.init))
++                                }
++                                    :: ctx.made
++                        }
++
++                Nothing ->
++                    ctx
+     in
+-    Dict.map
+-        (\_ fs ->
+-            List.sortBy
+-                (\( specId, params, ret ) ->
+-                    ( ownerSymbol registry specId, List.map layoutString (ret :: params) )
+-                )
+-                fs
+-        )
+-        found
++    case callback of
++        Mono.MonoVarKernel _ prefix home name t ->
++            need ( prefix, home, name ) appArity t
++
++        Mono.MonoCall _ (Mono.MonoVarKernel _ prefix home name t) bound _ _ ->
++            need ( prefix, home, name ) (List.length bound + appArity) t
++
++        Mono.MonoVarLocal _ ((Mono.MFunction (Mono.LSet [ m ]) _ _) as t) ->
++            case ( Dict.member m index, Dict.get m ctx.origins ) of
++                ( False, Just (Mono.OriginKernel prefix home name) ) ->
++                    need ( prefix, home, name ) appArity t
++
++                _ ->
++                    ctx
++
++        _ ->
++            ctx
++
++
++{-| Flattens a kernel function's type to `arity` parameters (`peelStages`), if what is left
++is not a function: a kernel called with fewer arguments than it takes is no forwarder.
++-}
++peelKernel : Int -> Mono.MonoType -> Maybe ( List Mono.MonoType, Mono.MonoType )
++peelKernel arity t =
++    case peelStages arity t of
++        Just ( _, Mono.MFunction _ _ _ ) ->
++            Nothing
++
++        peeled ->
++            peeled
+ 
+ 
+ {-| Returns the comparable key of the global that SpecId `specId` specializes, or
+@@ -1881,18 +1983,21 @@
+ Any other expression is returned as it was.
+ -}
+ stampCallbackArg : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
+-stampCallbackArg index ctx expr =
++stampCallbackArg index ctxIn expr =
+     case expr of
+         Mono.MonoCall region func args resultType callInfo ->
+-            case templateKernel ctx func of
++            case templateKernel ctxIn func of
+                 Just k ->
+                     if List.length args /= k.kernelArity then
+-                        ( expr, ctx )
++                        ( expr, ctxIn )
+ 
+                     else
+                         case List.drop k.callbackIndex args |> List.head of
+                             Just callback ->
+                                 let
++                                    ctx =
++                                        ensureForwarder index callback k.appArity ctxIn
++
+                                     stamp =
+                                         callbackStampFor index ctx callback k.appArity
+ 
+@@ -1921,13 +2026,13 @@
+                                 )
+ 
+                             Nothing ->
+-                                ( expr, ctx )
++                                ( expr, ctxIn )
+ 
+                 Nothing ->
+-                    ( expr, ctx )
++                    ( expr, ctxIn )
+ 
+         _ ->
+-            ( expr, ctx )
++            ( expr, ctxIn )
+ 
+ 
+ {-| Returns the stamp for `callback`, a function that is applied to `appArity`
+@@ -1995,16 +2100,8 @@
+ -}
+ forwarderAt : StampCtx -> ( Name, Name, Name ) -> Int -> Mono.MonoType -> Maybe Mono.SpecId
+ forwarderAt ctx key arity t =
+-    case peelStages arity t of
+-        Just ( fargs, fret ) ->
+-            Dict.get key ctx.forwarders
+-                |> Maybe.withDefault []
+-                |> List.filter (\( _, params, ret ) -> eqLayoutLists params fargs && Mono.eqLayout ret fret)
+-                |> List.head
+-                |> Maybe.map (\( specId, _, _ ) -> specId)
+-
+-        Nothing ->
+-            Nothing
++    peelKernel arity t
++        |> Maybe.andThen (\( params, ret ) -> Dict.get (forwarderKey key params ret) ctx.forwarders)
+ 
+ 
+ {-| Returns the stamp of a callback from the lambda set of its type, or `Nothing`
+@@ -2049,6 +2146,9 @@
+                             else
+                                 Nothing
+ 
++                        PsKernel key _ _ ->
++                            Maybe.map Mono.CallbackSpec (forwarderAt ctx key appArity calleeType)
++
+                         PsStampPap target ->
+                             papStamp ctx target.specId target.captureTypes appArity
+ 
+@@ -2150,6 +2250,9 @@
+                             else
+                                 "spec:arity"
+ 
++                        PsKernel _ _ _ ->
++                            "spec"
++
+                         PsStampPap target ->
+                             if papStamp ctx target.specId target.captureTypes appArity == Nothing then
+                                 "pap:arity"
+@@ -2417,6 +2520,23 @@
+                     , { ctx | stats = stats2 }
+                     )
+ 
++                PsKernel ( prefix, home, name ) params ret ->
++                    -- The kernel function itself, as in the body of a function that only forwards to it.
++                    let
++                        stats1 =
++                            ctx.stats
++
++                        dp1 =
++                            stats1.devirtPost
++                    in
++                    ( Mono.MonoCall region
++                        (Mono.MonoVarKernel region prefix home name (Mono.mFunction Mono.topWiden params ret))
++                        args
++                        resultType
++                        callInfo
++                    , { ctx | stats = { stats1 | devirtPost = { dp1 | fn = dp1.fn + 1 } } }
++                    )
++
+                 PsNoSpec ->
+                     let
+                         statsN =
+@@ -3384,6 +3504,7 @@
+ -}
+ type PostSettleOutcome
+     = PsStamp Mono.SpecId Bool
++    | PsKernel ( Name, Name, Name ) (List Mono.MonoType) Mono.MonoType
+     | PsNoSpec
+     | PsAmbiguous Int
+     | PsNotCandidate String
+@@ -3467,20 +3588,9 @@
+ postSettleKernel key func argCount ctx =
+     case func of
+         Mono.MonoVarLocal _ calleeType ->
+-            case peelStages argCount calleeType of
++            case peelKernel argCount calleeType of
+                 Just ( fargs, fret ) ->
+-                    case
+-                        Dict.get key ctx.forwarders
+-                            |> Maybe.withDefault []
+-                            |> List.filter (\( _, params, ret ) -> eqLayoutLists params fargs && Mono.eqLayout ret fret)
+-                            |> List.head
+-                            |> Maybe.map (\( specId, _, _ ) -> specId)
+-                    of
+-                        Just specId ->
+-                            PsStamp specId False
+-
+-                        Nothing ->
+-                            PsNotCandidate "g1kernelNoFwd"
++                    PsKernel key fargs fret
+ 
+                 Nothing ->
+                     PsNotCandidate "g1kernelUnpeelable"
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/CafHoist.elm src/Compiler/MonoOpt/CafHoist.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/CafHoist.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/CafHoist.elm	2026-12-27 17:25:02.146793401 +0000
+@@ -333,7 +333,7 @@
+                 (\maybeNode acc ->
+                     case maybeNode of
+                         Just node ->
+-                            mergeNode cfg.maxHoists g.registry.nextId (hoistNode cfg.minNodes ctx0 node) acc
++                            mergeNode cfg.maxHoists g.registry (homeOf g.registry (Array.length acc.nodes)) (hoistNode cfg.minNodes ctx0 node) acc
+ 
+                         Nothing ->
+                             { acc | nodes = Array.push Nothing acc.nodes }
+@@ -342,6 +342,7 @@
+                 , nextId = g.registry.nextId
+                 , minted = []
+                 , dedupe = Dict.empty
++                , byContent = Dict.empty
+                 , stats = emptyStats
+                 }
+                 g.nodes
+@@ -354,19 +355,17 @@
+ 
+         nodesWithHoists =
+             List.foldl
+-                (\( expr, ty ) acc -> Array.push (Just (Mono.MonoDefine expr ty)) acc)
++                (\h acc -> Array.push (Just (Mono.MonoDefine h.expr h.tipe)) acc)
+                 newNodes
+                 mintedInOrder
+ 
+         ( reverseMappingWithHoists, _ ) =
+             List.foldl
+-                (\( _, ty ) ( acc, ordinal ) ->
++                (\h ( acc, ordinal ) ->
+                     ( Array.push
+                         (Just
+-                            ( Mono.Global
+-                                (ModuleName.Canonical ( "eco", "hoisted" ) "CafHoist")
+-                                ("hoist_" ++ String.fromInt ordinal)
+-                            , ty
++                            ( Mono.Global h.home (hoistPrefix ++ String.fromInt ordinal)
++                            , h.tipe
+                             )
+                         )
+                         acc
+@@ -407,20 +406,71 @@
+ type alias Merge =
+     { nodes : Array.Array (Maybe Mono.MonoNode)
+     , nextId : Int
+-    , minted : List ( Mono.MonoExpr, Mono.MonoType )
++    , minted : List Hoist
+     , dedupe : Dedupe
++    , byContent : Dict String ( Int, String ) -- the specs of constant data, by symbol
+     , stats : Stats
+     }
+ 
+ 
++{-| A hoisted body: the module it belongs to, which is that of the spec it was found in, its
++type, and its symbol and content key if it is constant data (`dataContentKey`).
++-}
++type alias Hoist =
++    { home : ModuleName.Canonical
++    , expr : Mono.MonoExpr
++    , tipe : Mono.MonoType
++    , content : Maybe ( String, String )
++    }
++
++
++{-| The start of the name that a hoisted body has in the registry. No Elm name has a `$`.
++-}
++hoistPrefix : String
++hoistPrefix =
++    "hoist$"
++
++
++{-| Returns the module of a spec, and the pool's for one that has none.
++-}
++homeOf : Mono.SpecializationRegistry -> Int -> ModuleName.Canonical
++homeOf registry specId =
++    case Array.get specId registry.reverseMapping of
++        Just (Just ( Mono.Global home _, _ )) ->
++            home
++
++        _ ->
++            ModuleName.Canonical ( "eco", "hoisted" ) "CafHoist"
++
++
++{-| Returns the symbol and the content key of a hoisted body of the module `home`, if it is
++constant data. The symbol is made from the module and the content alone.
++-}
++contentOf : Mono.SpecializationRegistry -> ModuleName.Canonical -> Mono.MonoExpr -> Mono.MonoType -> Maybe ( String, String )
++contentOf registry ((ModuleName.Canonical ( author, project ) _) as home) body ty =
++    dataContentKey registry body ty
++        |> Maybe.map
++            (\content ->
++                let
++                    key =
++                        String.join "/" [ author, project, content ]
++                in
++                ( StableNames.specSymbol (Mono.Global home "hoist") (StableHash.finish (StableHash.string key StableHash.init)), key )
++            )
++
++
+ {-| Adds a node hoisted alone (`hoistNode`), whose own hoists are numbered from
+ `firstHoist`. Each of them becomes the graph's spec for an equal body if there is
+ one, and a new spec otherwise. Once `maxHoists` specs have been minted, a body
+ that would need a new one is put back where it stood.
+ -}
+-mergeNode : Int -> Int -> ( Mono.MonoNode, Ctx ) -> Merge -> Merge
+-mergeNode maxHoists firstHoist ( node, alone ) acc =
++mergeNode : Int -> Mono.SpecializationRegistry -> ModuleName.Canonical -> ( Mono.MonoNode, Ctx ) -> Merge -> Merge
++mergeNode maxHoists registry home ( node, alone ) acc =
+     let
++        firstHoist : Int
++        firstHoist =
++            registry.nextId
++
+         summed : Merge
+         summed =
+             { acc | stats = addStats alone.stats acc.stats }
+@@ -434,9 +484,13 @@
+             place : Minted -> ( Int, Dict Int (Mono.MonoType -> Mono.MonoExpr), Merge ) -> ( Int, Dict Int (Mono.MonoType -> Mono.MonoExpr), Merge )
+             place hoist ( own, places, m ) =
+                 let
++                    content : Maybe ( String, String )
++                    content =
++                        contentOf registry home hoist.expr hoist.tipe
++
+                     key : Maybe ( String, Mono.MonoExpr )
+                     key =
+-                        if hoist.shared then
++                        if hoist.shared && content == Nothing then
+                             Just ( kindTagOf hoist.expr, zeroRegions hoist.expr )
+ 
+                         else
+@@ -446,12 +500,27 @@
+                     refTo =
+                         Mono.MonoVarGlobal A.zero
+                 in
+-                case Maybe.andThen (\k -> findMinted k hoist.tipe m.dedupe) key of
++                case
++                    case content of
++                        Just ( symbol, text ) ->
++                            Dict.get symbol m.byContent
++                                |> Maybe.map
++                                    (\( sid, text2 ) ->
++                                        if text2 == text then
++                                            sid
++
++                                        else
++                                            crash ("CafHoist: hash clash on hoist symbol " ++ symbol ++ " (NAME_001)")
++                                    )
++
++                        Nothing ->
++                            Maybe.andThen (\k -> findMinted k hoist.tipe m.dedupe) key
++                of
+                     Just sid ->
+                         ( own + 1, Dict.insert own (refTo sid) places, m )
+ 
+                     Nothing ->
+-                        if m.nextId - firstHoist >= maxHoists then
++                        if content == Nothing && m.nextId - firstHoist >= maxHoists then
+                             ( own + 1, Dict.insert own (\_ -> hoist.expr) places, { m | stats = skip (countRefs own node) hoist.size m.stats } )
+ 
+                         else
+@@ -459,7 +528,14 @@
+                             , Dict.insert own (refTo m.nextId) places
+                             , { m
+                                 | nextId = m.nextId + 1
+-                                , minted = ( hoist.expr, hoist.tipe ) :: m.minted
++                                , minted = { home = home, expr = hoist.expr, tipe = hoist.tipe, content = content } :: m.minted
++                                , byContent =
++                                    case content of
++                                        Just ( symbol, text ) ->
++                                            Dict.insert symbol ( m.nextId, text ) m.byContent
++
++                                        Nothing ->
++                                            m.byContent
+                                 , dedupe = recordMinted key hoist.tipe m.nextId m.dedupe
+                               }
+                             )
+@@ -618,63 +694,30 @@
+ inside a candidate. A hoisted spec that no spec in `nodes` refers to crashes.
+ 
+ -}
+-hoistSymbols : Int -> Int -> Array.Array (Maybe Mono.MonoNode) -> List ( Mono.MonoExpr, Mono.MonoType ) -> Mono.SpecializationRegistry -> Array.Array String
++hoistSymbols : Int -> Int -> Array.Array (Maybe Mono.MonoNode) -> List Hoist -> Mono.SpecializationRegistry -> Array.Array String
+ hoistSymbols firstHoist endHoist nodes minted registry =
+     let
+         byOwner =
+-            hoistSymbolsByOwnerAll firstHoist endHoist nodes registry
+-
+-        ownerName h =
+-            Maybe.withDefault "" (Array.get h byOwner)
++            if List.all (\h -> h.content /= Nothing) minted then
++                registry.symbols
+ 
+-        -- ( hoist, content key ) of each constant-data hoist
+-        contentKeys : List ( Int, String )
+-        contentKeys =
+-            List.indexedMap Tuple.pair minted
+-                |> List.filterMap (\( k, ( body, ty ) ) -> Maybe.map (\key -> ( firstHoist + k, key )) (dataContentKey registry body ty))
+-
+-        -- content name -> [ ( content key, hoist ) ]
+-        groups : Dict String (List ( String, Int ))
+-        groups =
+-            List.foldl
+-                (\( h, key ) acc ->
+-                    let
+-                        name =
+-                            StableNames.specSymbol hoistGlobal (StableHash.finish (StableHash.string key StableHash.init))
+-                    in
+-                    Dict.update name (\v -> Just (( key, h ) :: Maybe.withDefault [] v)) acc
+-                )
+-                Dict.empty
+-                contentKeys
++            else
++                hoistSymbolsByOwnerAll firstHoist endHoist nodes registry
+     in
+-    Dict.foldl
+-        (\name members symbols ->
+-            case members of
+-                [ ( _, h ) ] ->
+-                    StableNames.setSymbol h name symbols
+-
+-                ( key, _ ) :: _ ->
+-                    if List.all (\( k2, _ ) -> k2 == key) members then
+-                        List.sortBy (\( _, h ) -> ownerName h) members
+-                            |> List.indexedMap (\i ( _, h ) -> ( i, h ))
+-                            |> List.foldl (\( i, h ) acc -> StableNames.setSymbol h (name ++ "_" ++ String.fromInt i) acc) symbols
+-
+-                    else
+-                        crash ("CafHoist: hash clash on hoist symbol " ++ name ++ " (NAME_001)")
++    List.foldl
++        (\h ( k, symbols ) ->
++            ( k + 1
++            , case h.content of
++                Just ( symbol, _ ) ->
++                    StableNames.setSymbol k symbol symbols
+ 
+-                [] ->
++                Nothing ->
+                     symbols
++            )
+         )
+-        byOwner
+-        groups
+-
+-
+-{-| The global whose `StableNames.specSymbol` is the symbol of a hoist named by
+-its content. It names no spec.
+--}
+-hoistGlobal : Mono.Global
+-hoistGlobal =
+-    Mono.Global (ModuleName.Canonical ( "eco", "hoisted" ) "CafHoist") "hoist"
++        ( firstHoist, byOwner )
++        minted
++        |> Tuple.second
+ 
+ 
+ {-| Returns the content key of a hoisted body: the layout key of its type
+@@ -688,7 +731,7 @@
+ dataContentKey : Mono.SpecializationRegistry -> Mono.MonoExpr -> Mono.MonoType -> Maybe String
+ dataContentKey registry body ty =
+     renderData registry body []
+-        |> Maybe.map (\frags -> String.concat (Mono.toComparableLayoutType ty :: "=" :: List.reverse frags))
++        |> Maybe.map (\frags -> String.concat (StableNames.typeDescSymbol (StableNames.typeKeyPair ty) :: "=" :: List.reverse frags))
+ 
+ 
+ {-| Returns `acc`, a list of text fragments with the last one first, with the

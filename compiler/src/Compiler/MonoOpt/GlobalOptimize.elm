@@ -718,6 +718,37 @@ annotateNodeCalls callees env node =
             node
 
 
+{-| Returns whether code generation emits this call as a plain direct call and does not
+read its fast-dispatch stamp (`Compiler.GenerateMlir.Expr.generateCallByKind`): a
+`CallDirectFlat`, or a global or kernel given exactly the arguments of its one stage.
+
+Whether AbiCloning can stamp such a call depends on the callers of the callee, so
+the stamp must not stay in the `CallInfo`, which is part of the unit's key.
+
+-}
+isPlainDirectCall : Mono.MonoExpr -> Mono.CallInfo -> Bool
+isPlainDirectCall func info =
+    case info.callKind of
+        Mono.CallDirectFlat ->
+            True
+
+        Mono.CallDirectKnownSegmentation ->
+            info.isSingleStageSaturated
+                && (case func of
+                        Mono.MonoVarGlobal _ _ _ ->
+                            True
+
+                        Mono.MonoVarKernel _ _ _ _ _ ->
+                            True
+
+                        _ ->
+                            False
+                   )
+
+        _ ->
+            False
+
+
 {-| Returns `expr` with each `MonoCall` in it annotated, as `annotateCallStaging`
 describes, given what `env` knows of the names in scope. A `let` definition
 extends the environment for its body, and a closure's captures with a known
@@ -752,15 +783,22 @@ annotateExprCalls callees env expr =
                     computeCallInfo callees env newFunc newArgs resultType
 
                 callInfo =
-                    { derived
-                        | closureKind = existingCallInfo.closureKind
-                        , captureAbi = existingCallInfo.captureAbi
-                        , fastEvaluator = existingCallInfo.fastEvaluator
-                        , fastEvaluatorSpec = existingCallInfo.fastEvaluatorSpec
-                        , fastPapPrefix = existingCallInfo.fastPapPrefix
-                        , printType = existingCallInfo.printType
-                        , callbackStamp = existingCallInfo.callbackStamp
-                    }
+                    if isPlainDirectCall newFunc derived then
+                        { derived
+                            | printType = existingCallInfo.printType
+                            , callbackStamp = existingCallInfo.callbackStamp
+                        }
+
+                    else
+                        { derived
+                            | closureKind = existingCallInfo.closureKind
+                            , captureAbi = existingCallInfo.captureAbi
+                            , fastEvaluator = existingCallInfo.fastEvaluator
+                            , fastEvaluatorSpec = existingCallInfo.fastEvaluatorSpec
+                            , fastPapPrefix = existingCallInfo.fastPapPrefix
+                            , printType = existingCallInfo.printType
+                            , callbackStamp = existingCallInfo.callbackStamp
+                        }
             in
             Mono.MonoCall region newFunc newArgs resultType callInfo
 

@@ -25,8 +25,11 @@ of these as a prefix, carries that constraint (`Compiler.Core.Name`).
 
 Names are resolved within a _scope_, in which one name means one MVarId. Each
 global's annotation and each global's node starts a new scope, and so does each
-`TOpt.Def` and each value of a `Cycle`; a scope's names are dropped when it
-ends, while the supplies carry on. A name that the global's scheme roots
+definition of a `Cycle`; a scope's names are dropped when it ends, while the
+supplies carry on. A `let` does not start one: the type checker names all variables
+of a top-level definition apart, and a type variable of the definition must keep its
+id in its `let`s, because the id is how the solver engine finds the variable's type.
+A name that the global's scheme roots
 (`SolverRoots.SchemeRootsForDef`) map to a solver root is resolved through that
 root instead. Names mapped to one root of one module get one MVarId, whatever
 scope they are met in, and its super-type is the one the scheme roots give with
@@ -511,8 +514,14 @@ rewriteNodes useSolverRoots allSchemeRoots nodes state =
                     , useSolverRoots = useSolverRoots
                     }
 
+                rootsOfMember name =
+                    case global of
+                        TOpt.Global home _ ->
+                            DMap.getProjected (TOpt.toComparableGlobal (TOpt.Global home name)) allSchemeRoots
+                                |> Maybe.withDefault Dict.empty
+
                 ( newNode, ctx1 ) =
-                    rewriteNode ctx node
+                    rewriteNode rootsOfMember ctx node
             in
             ( newNode, ctx1.state )
         )
@@ -522,9 +531,15 @@ rewriteNodes useSolverRoots allSchemeRoots nodes state =
 
 {-| Returns `node` with ids assigned. `Link` and `Manager` nodes carry no types
 and are returned unchanged.
+
+The global of a `Cycle` stands for a group of definitions and has no scheme roots,
+so each definition of the group is walked with those that `rootsOfMember` gives for
+its name. Without them the definition's node and its annotation would give one type
+variable two ids.
+
 -}
-rewriteNode : Ctx -> TOpt.Node SharedType.Var -> ( TOpt.Node TypeIds.MVarId, Ctx )
-rewriteNode ctx node =
+rewriteNode : (Name -> SolverRoots.SchemeRootsForDef) -> Ctx -> TOpt.Node SharedType.Var -> ( TOpt.Node TypeIds.MVarId, Ctx )
+rewriteNode rootsOfMember ctx node =
     case node of
         TOpt.Define expr deps meta ->
             let
@@ -573,10 +588,10 @@ rewriteNode ctx node =
         TOpt.Cycle names valueDefs funcDefs deps ->
             let
                 ( newValueDefs, ctx1 ) =
-                    rewriteValueDefs ctx valueDefs
+                    rewriteValueDefs rootsOfMember ctx valueDefs
 
                 ( newFuncDefs, ctx2 ) =
-                    rewriteDefs ctx1 funcDefs
+                    rewriteFuncDefs rootsOfMember ctx1 funcDefs
             in
             ( TOpt.Cycle names newValueDefs newFuncDefs deps, ctx2 )
 
@@ -1045,13 +1060,13 @@ rewriteDataMapExprs ctx dmap =
 
 {-| Returns a `Cycle`'s value definitions with ids assigned, each in a new scope.
 -}
-rewriteValueDefs : Ctx -> List ( Name, TOpt.Expr SharedType.Var ) -> ( List ( Name, TOpt.Expr TypeIds.MVarId ), Ctx )
-rewriteValueDefs ctx defs =
+rewriteValueDefs : (Name -> SolverRoots.SchemeRootsForDef) -> Ctx -> List ( Name, TOpt.Expr SharedType.Var ) -> ( List ( Name, TOpt.Expr TypeIds.MVarId ), Ctx )
+rewriteValueDefs rootsOfMember ctx defs =
     List.foldl
         (\( name, expr ) ( acc, outerCtx ) ->
             let
                 ( newExpr, outerCtx1 ) =
-                    withFreshBinding outerCtx (\bindingCtx -> rewriteExpr bindingCtx expr)
+                    withFreshBinding outerCtx (\bindingCtx -> rewriteExpr { bindingCtx | schemeRootsForDef = rootsOfMember name } expr)
             in
             ( ( name, newExpr ) :: acc, outerCtx1 )
         )
@@ -1060,15 +1075,15 @@ rewriteValueDefs ctx defs =
         |> Tuple.mapFirst List.reverse
 
 
-{-| Returns the definitions with ids assigned, in order.
+{-| Returns a `Cycle`'s function definitions with ids assigned, each in a new scope.
 -}
-rewriteDefs : Ctx -> List (TOpt.Def SharedType.Var) -> ( List (TOpt.Def TypeIds.MVarId), Ctx )
-rewriteDefs ctx defs =
+rewriteFuncDefs : (Name -> SolverRoots.SchemeRootsForDef) -> Ctx -> List (TOpt.Def SharedType.Var) -> ( List (TOpt.Def TypeIds.MVarId), Ctx )
+rewriteFuncDefs rootsOfMember ctx defs =
     List.foldl
         (\d ( acc, c ) ->
             let
                 ( newD, c1 ) =
-                    rewriteDef c d
+                    withFreshBinding c (\bindingCtx -> rewriteDef { bindingCtx | schemeRootsForDef = rootsOfMember (defName d) } d)
             in
             ( newD :: acc, c1 )
         )
@@ -1077,40 +1092,46 @@ rewriteDefs ctx defs =
         |> Tuple.mapFirst List.reverse
 
 
-{-| Returns the definition with ids assigned in a new scope: its type
+{-| Returns the name a definition binds.
+-}
+defName : TOpt.Def a -> Name
+defName def =
+    case def of
+        TOpt.Def _ name _ _ ->
+            name
+
+        TOpt.TailDef _ name _ _ _ _ ->
+            name
+
+
+{-| Returns the definition with ids assigned in the current scope: its type
 first, then any arguments, then its body. A `TailDef`'s `tvar` is kept.
 -}
 rewriteDef : Ctx -> TOpt.Def SharedType.Var -> ( TOpt.Def TypeIds.MVarId, Ctx )
-rewriteDef outerCtx def =
+rewriteDef ctx def =
     case def of
         TOpt.Def region name body canType ->
-            withFreshBinding outerCtx
-                (\bindingCtx ->
-                    let
-                        ( newType, bindingCtx1 ) =
-                            rewriteCanTypeTop bindingCtx canType
+            let
+                ( newType, ctx1 ) =
+                    rewriteCanTypeTop ctx canType
 
-                        ( newBody, bindingCtx2 ) =
-                            rewriteExpr bindingCtx1 body
-                    in
-                    ( TOpt.Def region name newBody newType, bindingCtx2 )
-                )
+                ( newBody, ctx2 ) =
+                    rewriteExpr ctx1 body
+            in
+            ( TOpt.Def region name newBody newType, ctx2 )
 
         TOpt.TailDef region name args body canType maybeTvar ->
-            withFreshBinding outerCtx
-                (\bindingCtx ->
-                    let
-                        ( newType, bindingCtx1 ) =
-                            rewriteCanTypeTop bindingCtx canType
+            let
+                ( newType, ctx1 ) =
+                    rewriteCanTypeTop ctx canType
 
-                        ( newArgs, bindingCtx2 ) =
-                            rewriteTrackedArgs bindingCtx1 args
+                ( newArgs, ctx2 ) =
+                    rewriteTrackedArgs ctx1 args
 
-                        ( newBody, bindingCtx3 ) =
-                            rewriteExpr bindingCtx2 body
-                    in
-                    ( TOpt.TailDef region name newArgs newBody newType maybeTvar, bindingCtx3 )
-                )
+                ( newBody, ctx3 ) =
+                    rewriteExpr ctx2 body
+            in
+            ( TOpt.TailDef region name newArgs newBody newType maybeTvar, ctx3 )
 
 
 {-| Returns the destructor with ids assigned in its type.

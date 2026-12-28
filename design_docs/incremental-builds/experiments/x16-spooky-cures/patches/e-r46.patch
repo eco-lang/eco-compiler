@@ -1,0 +1,12 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Backend.elm src/Compiler/GenerateMlir/Backend.elm
+--- /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Backend.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/GenerateMlir/Backend.elm	2026-12-27 17:01:21.822947801 +0000
+@@ -2322,7 +2322,7 @@
+     HashedSpine.promote ecoConfig
+         facts
+         ctorBySpec
+-        (\specId -> Kv.member specId sretPromoted || Dict.member specId psplitPromoted)
++        (\_ -> False)
+ 
+ 
+ {-| Returns the census of the program's `Hash.hashed` call sites and `$hashed` workers

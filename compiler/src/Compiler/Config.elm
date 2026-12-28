@@ -216,7 +216,7 @@ are therefore off while `inject` is set.
   - `permutePicks` is a bitmask of representative picks made the other way
     round: 1 the last template to reach a `$hashed` worker, 2 the last type
     seen of a type-table class, 4 AbiCloning's instances walked in reverse
-    SpecId order.
+    SpecId order, 8 the spec that is kept of those that have become the same.
   - `itemTimes`, with `--stats`, times every work item of the solver's loop and
     prints a summary of the times. Signature inference is timed on its own by
     inferring every signature again.
@@ -623,9 +623,12 @@ functions that can reach it, so that a call through that position can be
 specialized for the set.
 
 `enabled` switches LSS as a whole. `maxSetSize` is the largest set kept as a
-set: a larger one widens to "unknown". `maxSpecsPerGlobal` is a budget for the
-specializations of one global; past it, a new demand is keyed by its type with
-its sets widened. For both, zero or less means no limit, which is the default.
+set: a larger one widens to "unknown". The default is 1: code can call a function
+directly only when it is the one member of its set, while the names in a larger
+set would make the names of the specializations it reaches depend on who else is
+in it. `maxSpecsPerGlobal` is a budget for the specializations of one global;
+past it, a new demand is keyed by its type with its sets widened. For both, zero
+or less means no limit, which is the default of the second.
 These three are artifact-affecting: `enabled` has the token `lss=1` when on, and
 each limit a token when it differs from `defaultLss`.
 
@@ -669,14 +672,14 @@ type alias LssStampConfig =
     }
 
 
-{-| The LSS settings of `default`: LSS on, no limit on set size or on
+{-| The LSS settings of `default`: LSS on, sets of one function only, no limit on
 specializations per global, instance qualification capped at 8, and every census
 off.
 -}
 defaultLss : LssConfig
 defaultLss =
     { enabled = True
-    , maxSetSize = 0
+    , maxSetSize = 1
     , maxSpecsPerGlobal = 0
     , report = False
     , qCensus = False
@@ -829,8 +832,8 @@ type alias CafMemoConfig =
 closed expressions out of function bodies into new nullary specializations.
 
 `minNodes` is the size, in nodes, below which an expression is not hoisted.
-`maxHoists` bounds the specializations hoisting creates; a program that needs
-more fails to compile, with a message that says to raise it.
+`maxHoists` bounds the specializations that hoisting creates when `enabled` is on;
+a program that needs more fails to compile, with a message that says to raise it.
 
 `enabled` is off by default. When it is off, `constData` hoists only closed
 constant data that contains a non-empty list, a tuple or a record. That moves no

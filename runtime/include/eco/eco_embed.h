@@ -652,8 +652,8 @@ int eco_field_n(eco_builder* b, const char* name, size_t n);
 /// arguments is refused: `eco_put_ctor` puts one.
 ///
 /// A type with one constructor of one argument may be stored by the program as that argument alone, which the type
-/// functions do not show. Its constructor cannot then be begun: leave it out, and put the argument where the value is
-/// expected.
+/// functions do not show. Its constructor can be begun like any other. If the program stores the type so, the argument
+/// can also be put without it, but whether it does can change from one build to the next.
 int eco_begin_ctor(eco_builder* b, const char* name);
 /// Does the same as `eco_begin_ctor`, with the name given as the `n` bytes at `name`.
 int eco_begin_ctor_n(eco_builder* b, const char* name, size_t n);

@@ -126,10 +126,10 @@ comparePrograms(ModuleOp a, ModuleOp b, uint64_t unitMaxOps, llvm::ArrayRef<Spli
     std::unique_ptr<SplitFacts> firstA, firstB;   // Of the first level, for the data slices.
     for (size_t l = 0; l < levels.size(); ++l) {
         const SplitFactsParams &p = levels[l];
-        auto factsA = buildSplitFacts(a, p.imports, p.leafMaxOps, p.soloThreshold);
+        auto factsA = buildSplitFacts(a, p.imports, p.leafMaxOps);
         if (!factsA)
             return factsA.takeError();
-        auto factsB = buildSplitFacts(b, p.imports, p.leafMaxOps, p.soloThreshold, nullptr, false, scanB);
+        auto factsB = buildSplitFacts(b, p.imports, p.leafMaxOps, nullptr, false, scanB);
         if (!factsB)
             return factsB.takeError();
         if (!out.differences)

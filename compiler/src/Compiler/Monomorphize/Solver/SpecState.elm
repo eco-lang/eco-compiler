@@ -22,9 +22,6 @@ from the roots. A record holds:
     of the run, in the form of `Compiler.Monomorphize.Solver.SpecCodec`;
   - the specs its node references.
 
-The file also lists, with no record, the constructor specs that are named only
-by a write.
-
 A record _holds_ in a program when the facts its translation read have the
 values they had, and the types, lambda-set members and specs it names can be
 read into the run. The rest of this module rests on a rule of the solver: a
@@ -86,14 +83,12 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.Traverse as Traverse
-import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Monomorphize.Solver.DefFacts as DefFacts
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (S)
 import Compiler.Monomorphize.Solver.MonoKeys as MonoKeys
 import Compiler.Monomorphize.Solver.ReadSet as ReadSet
 import Compiler.Monomorphize.Solver.SpecCodec as Codec exposing (Row(..), Val(..))
 import Compiler.Monomorphize.Solver.Translate as Translate
-import Data.BitSet as BitSet exposing (BitSet)
 import Dict exposing (Dict)
 import Eco.Hash
 import Utils.Bytes.Encode as UE
@@ -280,7 +275,6 @@ type alias Body =
     , rows : List Int
     , strings : List Int
     , specs : List Int
-    , edges : Int
     , lambdas : Int
     , blob : Bytes
     }
@@ -291,7 +285,7 @@ type alias Body =
 -}
 formatVersion : Int
 formatVersion =
-    2
+    4
 
 
 {-| Writes the two parts of a hash as floats. Each part is below 2^52, so a
@@ -431,7 +425,6 @@ encodeSection section =
                             , Codec.listE UE.uintV body.rows
                             , Codec.listE UE.uintV body.strings
                             , Codec.listE UE.uintV body.specs
-                            , UE.uintV body.edges
                             , UE.uintV body.lambdas
                             , UE.uintV (Bytes.width body.blob)
                             , BE.bytes body.blob
@@ -476,14 +469,14 @@ parseSection bytes =
             BD.map2 Tuple.pair (when (not sameStatic) static hashD) (Codec.listD Codec.tok)
                 |> BD.andThen
                     (\( static1, reads ) ->
-                        BD.map2 (\f ( edges, lambdas, blob ) -> f edges lambdas blob)
+                        BD.map2 (\f ( lambdas, blob ) -> f lambdas blob)
                             (BD.map4 (Body static1 reads)
                                 (when (not (List.isEmpty reads)) ( 0, 0 ) hashD)
                                 (Codec.listD Codec.tok)
                                 (Codec.listD Codec.tok)
                                 (Codec.listD Codec.tok)
                             )
-                            (BD.map3 (\a b c -> ( a, b, c )) Codec.tok Codec.tok (Codec.tok |> BD.andThen BD.bytes))
+                            (BD.map2 Tuple.pair Codec.tok (Codec.tok |> BD.andThen BD.bytes))
                     )
 
         specD : List Int -> ( Int, Int ) -> BD.Decoder Stored
@@ -524,19 +517,11 @@ parseSection bytes =
 
 
 {-| Returns the text that a file must have as its `entry` to be used. It names the
-entry module, and says whether the program's type variable 0 is a `number`: that
-variable also stands for the boxed variables of filing types
-(`SpecCodec.varRow`), which then have that class too.
+entry module.
 -}
 entryOf : S -> String
 entryOf s =
     MonoKeys.monoGlobalName (Mono.Global s.env.currentModule "")
-        ++ (if Dict.get 0 s.env.superStatic == Just Vars.Number then
-                "number"
-
-            else
-                ""
-           )
 
 
 {-| Returns the global with these names (`Stored`), or `Nothing` when they are
@@ -585,8 +570,7 @@ type alias Warm =
 `vals` and `specOf` say what each row and each spec of the section is here, with
 -1 for a spec that cannot be read or found. `specOf` has the section's own specs
 and then its `outside` ones, so that it covers every index in a record's
-`specs`. `bodies` is the number of records, and `bodyless` has the ids of the
-specs without one.
+`specs`. `bodies` is the number of records.
 
 -}
 type alias WarmSection =
@@ -599,7 +583,6 @@ type alias WarmSection =
     , specs : Array Stored
     , specOf : Array Int
     , bodies : Int
-    , bodyless : List Int
     }
 
 
@@ -751,7 +734,6 @@ fileSection rawOf home bytes section acc =
                   , specs = Array.fromList section.specs
                   , specOf = Array.empty
                   , bodies = 0
-                  , bodyless = []
                   }
                 , { acc | s = s1 }
                 )
@@ -810,12 +792,6 @@ fileSpec rawOf spec ( section, acc ) =
 
             else
                 section.bodies
-        , bodyless =
-            if hasBody then
-                section.bodyless
-
-            else
-                specId :: section.bodyless
       }
     , { acc
         | filed =
@@ -997,7 +973,7 @@ install warm specId s0 =
 
                         s3 : S
                         s3 =
-                            Engine.scheduleReferenced (List.take body.edges specs) s2
+                            Engine.scheduleReferenced specs s2
 
                         aux3 : Engine.ItemAux
                         aux3 =
@@ -1013,9 +989,6 @@ applyWrite w s =
     case w of
         Engine.WroteMuTied mid ->
             Engine.recordMuTied mid s
-
-        Engine.WroteFlexCtor sid ->
-            Engine.markFlexCtorSpec sid s
 
         Engine.WrotePort reg ->
             Translate.recordPort reg s
@@ -1127,22 +1100,6 @@ writesOf s specId =
     Maybe.withDefault [] (Dict.get specId s.staleLog.writes)
 
 
-{-| Returns the specs that the writes of a spec's translation name.
--}
-namedByWrites : S -> Int -> List Int
-namedByWrites s specId =
-    List.filterMap
-        (\w ->
-            case w of
-                Engine.WroteFlexCtor sid ->
-                    Just sid
-
-                _ ->
-                    Nothing
-        )
-        (writesOf s specId)
-
-
 {-| Returns the name of the section that a global belongs to (`File`).
 -}
 homeOf : Mono.Global -> String
@@ -1156,45 +1113,28 @@ homeOf global =
 
 
 {-| What to do for a section of the new file: copy the old section with this
-index, or make it. A section to make has the live specs of the home and the
-specs that are only named (`Members`).
+index, or make it from these live specs of the home.
 -}
 type Plan
     = Copy Int
-    | Make Members
+    | Make (List Int)
 
 
-{-| The specs of one home: those that are `live`, and those that are not but that
-a write of a live spec, maybe one of another home, names. The latter get no
-record.
--}
-type alias Members =
-    { live : List Int
-    , bodyless : List Int
-    }
-
-
-{-| Returns the plan for each home that has a spec. `named` gives the specs that
-the writes of a live spec name.
+{-| Returns the plan for each home that has a spec.
 
 An old section is copied when these all hold:
 
   - every live spec of the home has a record in it that holds;
-  - they are as many as its records;
-  - its specs without a record are exactly the ones that are only named.
+  - they are as many as its specs.
 
-The set of records and the set of specs are then the same, and a record that
-holds is what the translation gives and names the same specs. So making the
+The set of specs is then the same, and a record that holds is what the
+translation gives and names the same specs. So making the
 section again would give the same bytes.
 
 -}
-plansOf : (Int -> List Int) -> Maybe Warm -> List Mono.SpecId -> S -> Dict String Plan
-plansOf named maybeWarm live s =
+plansOf : Maybe Warm -> List Mono.SpecId -> S -> Dict String Plan
+plansOf maybeWarm live s =
     let
-        liveSet : BitSet
-        liveSet =
-            List.foldl BitSet.insertGrowing BitSet.empty live
-
         -- The index and the home of the section that has a record of the spec that holds.
         placeOf : Int -> Maybe ( Int, String )
         placeOf sid =
@@ -1221,34 +1161,16 @@ plansOf named maybeWarm live s =
 
         step : Int -> Grouped -> Grouped
         step sid acc =
-            let
-                bodyless : Dict Int ()
-                bodyless =
-                    List.foldl
-                        (\x names ->
-                            if BitSet.member x liveSet then
-                                names
-
-                            else
-                                Dict.insert x () names
-                        )
-                        acc.bodyless
-                        (named sid)
-            in
             case placeOf sid of
                 Just ( i, _ ) ->
-                    { acc | taken = addTo i sid acc.taken, bodyless = bodyless }
+                    { acc | taken = addTo i sid acc.taken }
 
                 Nothing ->
-                    { acc | fresh = addByHome sid acc.fresh, bodyless = bodyless }
+                    { acc | fresh = addByHome sid acc.fresh }
 
         grouped : Grouped
         grouped =
-            List.foldl step { taken = Dict.empty, fresh = Dict.empty, bodyless = Dict.empty } live
-
-        bodylessOf : Dict String (List Int)
-        bodylessOf =
-            Dict.foldl (\sid _ acc -> addByHome sid acc) Dict.empty grouped.bodyless
+            List.foldl step { taken = Dict.empty, fresh = Dict.empty } live
 
         takenOf : Dict String ( Int, List Int )
         takenOf =
@@ -1268,7 +1190,6 @@ plansOf named maybeWarm live s =
         homes =
             Dict.map (\_ _ -> ()) takenOf
                 |> Dict.union (Dict.map (\_ _ -> ()) grouped.fresh)
-                |> Dict.union (Dict.map (\_ _ -> ()) bodylessOf)
 
         plan : String -> () -> Plan
         plan home _ =
@@ -1281,15 +1202,10 @@ plansOf named maybeWarm live s =
                 fresh =
                     Maybe.withDefault [] (Dict.get home grouped.fresh)
 
-                bodyless : List Int
-                bodyless =
-                    Maybe.withDefault [] (Dict.get home bodylessOf)
-
                 same : WarmSection -> Bool
                 same old =
                     List.isEmpty fresh
-                        && (List.length taken == old.bodies)
-                        && (List.sort bodyless == List.sort old.bodyless)
+                        && (List.length taken == Array.length old.specs)
             in
             case oldSection maybeWarm home of
                 Just ( i, old ) ->
@@ -1297,22 +1213,20 @@ plansOf named maybeWarm live s =
                         Copy i
 
                     else
-                        Make { live = taken ++ fresh, bodyless = bodyless }
+                        Make (taken ++ fresh)
 
                 Nothing ->
-                    Make { live = taken ++ fresh, bodyless = bodyless }
+                    Make (taken ++ fresh)
     in
     Dict.map plan homes
 
 
 {-| The live specs in the course of `plansOf`: those with a record that holds, by
-the index of its section, and the others, by home. `bodyless` has the specs that
-are only named.
+the index of its section, and the others, by home.
 -}
 type alias Grouped =
     { taken : Dict Int (List Int)
     , fresh : Dict String (List Int)
-    , bodyless : Dict Int ()
     }
 
 
@@ -1350,15 +1264,6 @@ write facts maybeWarm live s =
             maybeWarm
                 |> Maybe.andThen (\warm -> Dict.get specId warm.usable |> Maybe.andThen (recordAt warm))
 
-        named : Int -> List Int
-        named specId =
-            case takenBody specId of
-                Just ( old, body ) ->
-                    List.filterMap (\i -> Array.get i old.specOf) (List.drop body.edges body.specs)
-
-                Nothing ->
-                    namedByWrites s specId
-
         copied : Int -> Passed -> Maybe ( Part, Passed )
         copied i passed =
             maybeWarm
@@ -1387,13 +1292,13 @@ write facts maybeWarm live s =
                         Nothing ->
                             ( acc, passed )
 
-                Make members ->
-                    case writeSection reader takenBody (Maybe.map Tuple.second (oldSection maybeWarm home)) home members s passed of
+                Make sids ->
+                    case writeSection reader takenBody (Maybe.map Tuple.second (oldSection maybeWarm home)) home sids s passed of
                         ( part, passed1 ) ->
                             ( part :: acc, passed1 )
 
         ( partsRev, done ) =
-            Dict.foldl step ( [], { keys = s.monoKeys, table = table0, encoded = Dict.empty, taken = 0 } ) (plansOf named maybeWarm live s)
+            Dict.foldl step ( [], { keys = s.monoKeys, table = table0, encoded = Dict.empty, taken = 0 } ) (plansOf maybeWarm live s)
 
         parts : List Part
         parts =
@@ -1420,25 +1325,25 @@ type alias Passed =
 {-| Makes the section of a home from its specs. `takenBody` gives the record of a
 spec that was installed, which is in `old`, the section of the old file.
 -}
-writeSection : ReadSet.Reader -> (Int -> Maybe ( WarmSection, Body )) -> Maybe WarmSection -> String -> Members -> S -> Passed -> ( Part, Passed )
-writeSection reader takenBody old home members s passed =
+writeSection : ReadSet.Reader -> (Int -> Maybe ( WarmSection, Body )) -> Maybe WarmSection -> String -> List Int -> S -> Passed -> ( Part, Passed )
+writeSection reader takenBody old home sids s passed =
     let
-        keyed : Bool -> Int -> ( List ( String, ( Int, Int ), ( Int, Bool ) ), Engine.MonoKeys ) -> ( List ( String, ( Int, Int ), ( Int, Bool ) ), Engine.MonoKeys )
-        keyed isLive sid ( acc, keys ) =
+        keyed : Int -> ( List ( String, ( Int, Int ), Int ), Engine.MonoKeys ) -> ( List ( String, ( Int, Int ), Int ), Engine.MonoKeys )
+        keyed sid ( acc, keys ) =
             case ( Registry.lookupSpecKey sid s.registry, MonoKeys.specKey s.registry sid keys ) of
                 ( Just ( global, _ ), ( key, keysNext ) ) ->
-                    ( ( MonoKeys.monoGlobalName global, key, ( sid, isLive ) ) :: acc, keysNext )
+                    ( ( MonoKeys.monoGlobalName global, key, sid ) :: acc, keysNext )
 
                 ( Nothing, _ ) ->
                     ( acc, keys )
 
         ( unordered, keys1 ) =
-            List.foldl (keyed False) (List.foldl (keyed True) ( [], passed.keys ) members.live) members.bodyless
+            List.foldl keyed ( [], passed.keys ) sids
 
-        ordered : List ( Int, ( Int, Int ), Bool )
+        ordered : List ( Int, ( Int, Int ) )
         ordered =
-            List.sortBy (\( name, key, ( sid, _ ) ) -> ( name, key, sid )) unordered
-                |> List.map (\( _, key, ( sid, isLive ) ) -> ( sid, key, isLive ))
+            List.sort unordered
+                |> List.map (\( _, key, sid ) -> ( sid, key ))
 
         ctx : Codec.Ctx
         ctx =
@@ -1456,28 +1361,24 @@ writeSection reader takenBody old home members s passed =
             , table = passed.table
             , rowMap = rowMap
             , stringMap = stringMap
-            , indexOf = List.foldl (\( sid, _, _ ) ( i, acc ) -> ( i + 1, Dict.insert sid i acc )) ( 0, Dict.empty ) ordered |> Tuple.second
+            , indexOf = List.foldl (\( sid, _ ) ( i, acc ) -> ( i + 1, Dict.insert sid i acc )) ( 0, Dict.empty ) ordered |> Tuple.second
             , outside = []
             , encoded = passed.encoded
             , taken = passed.taken
             }
 
-        body_ : ( Int, Bool, Stored ) -> ( List Stored, Filling ) -> ( List Stored, Filling )
-        body_ ( sid, isLive, head ) ( acc, f ) =
-            if not isLive then
-                ( head :: acc, f )
+        body_ : ( Int, Stored ) -> ( List Stored, Filling ) -> ( List Stored, Filling )
+        body_ ( sid, head ) ( acc, f ) =
+            case takenBody sid of
+                Just ( from, body ) ->
+                    case copyBody from s.registry body f of
+                        ( copied, f1 ) ->
+                            ( { head | body = Just copied } :: acc, { f1 | taken = f1.taken + 1 } )
 
-            else
-                case takenBody sid of
-                    Just ( from, body ) ->
-                        case copyBody from s.registry body f of
-                            ( copied, f1 ) ->
-                                ( { head | body = Just copied } :: acc, { f1 | taken = f1.taken + 1 } )
-
-                    Nothing ->
-                        case newBody ctx reader s sid f of
-                            ( made, f1 ) ->
-                                ( { head | body = made } :: acc, f1 )
+                Nothing ->
+                    case newBody ctx reader s sid f of
+                        ( made, f1 ) ->
+                            ( { head | body = made } :: acc, f1 )
 
         ( specsRev, filled ) =
             List.foldl body_ ( [], filling0 ) (List.reverse headsRev)
@@ -1503,7 +1404,7 @@ writeSection reader takenBody old home members s passed =
             Just
                 { section = section
                 , tables = filled.t
-                , specIds = Array.fromList (List.map (\( sid, _, _ ) -> sid) ordered ++ List.map Tuple.first outside)
+                , specIds = Array.fromList (List.map Tuple.first ordered ++ List.map Tuple.first outside)
                 }
       }
     , { keys = filled.t.keys, table = filled.table, encoded = filled.encoded, taken = filled.taken }
@@ -1512,8 +1413,8 @@ writeSection reader takenBody old home members s passed =
 
 {-| Adds a spec, without its record, to the list.
 -}
-headOf : Codec.Ctx -> S -> ( Int, ( Int, Int ), Bool ) -> ( List ( Int, Bool, Stored ), Codec.Tables ) -> ( List ( Int, Bool, Stored ), Codec.Tables )
-headOf ctx s ( sid, key, isLive ) ( acc, t ) =
+headOf : Codec.Ctx -> S -> ( Int, ( Int, Int ) ) -> ( List ( Int, Stored ), Codec.Tables ) -> ( List ( Int, Stored ), Codec.Tables )
+headOf ctx s ( sid, key ) ( acc, t ) =
     case ( Registry.lookupSpecKey sid s.registry, Array.get sid s.monoKeys.filing ) of
         ( Just ( global, _ ), Just (Just filing) ) ->
             let
@@ -1541,13 +1442,13 @@ headOf ctx s ( sid, key, isLive ) ( acc, t ) =
                         )
                         t1
             in
-            ( ( sid, isLive, { names = is, filing = row, key = key, body = Nothing } ) :: acc, t2 )
+            ( ( sid, { names = is, filing = row, key = key, body = Nothing } ) :: acc, t2 )
 
         _ ->
             -- Every spec has a filing type while facts are kept.
             case Codec.addRow Codec.badRow t of
                 ( row, t1 ) ->
-                    ( ( sid, isLive, { names = [], filing = row, key = key, body = Nothing } ) :: acc, t1 )
+                    ( ( sid, { names = [], filing = row, key = key, body = Nothing } ) :: acc, t1 )
 
 
 {-| Returns the indexes of the strings, adding those that are new to the tables.
@@ -1635,7 +1536,6 @@ newBody ctx reader s sid f =
                 , rows = item.rows
                 , strings = item.strings
                 , specs = specs
-                , edges = item.edges
                 , lambdas = item.lambdas
                 , blob = item.blob
                 }
@@ -1807,7 +1707,7 @@ verify warm s live written =
 
         plans : Dict String Plan
         plans =
-            plansOf (namedByWrites s) (Just warm) live s
+            plansOf (Just warm) live s
 
         copyOf : String -> Maybe WarmSection
         copyOf home =
@@ -1945,7 +1845,7 @@ differences a b =
         , ( "logged facts", a.reads == b.reads && a.logged == b.logged )
         , ( "types and members", a.rows == b.rows )
         , ( "strings", a.strings == b.strings )
-        , ( "specs", a.specs == b.specs && a.edges == b.edges )
+        , ( "specs", a.specs == b.specs )
         , ( "closures", a.lambdas == b.lambdas )
         , ( "node", Eco.Hash.bytes128 a.blob == Eco.Hash.bytes128 b.blob )
         ]
@@ -2097,7 +1997,6 @@ readBackSection rawOf encoded made section s0 r0 =
                                             (again.rows == body.rows)
                                                 && (again.strings == body.strings)
                                                 && (again.specs == specs)
-                                                && (again.edges == body.edges)
                                                 && (Eco.Hash.bytes128 again.blob == Eco.Hash.bytes128 body.blob)
 
                                         sameNode : Bool

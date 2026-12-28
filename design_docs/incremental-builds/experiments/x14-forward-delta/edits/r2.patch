@@ -1,0 +1,65 @@
+diff -ru a2/Compiler/IR/Kernel/Visibility.elm b2/Compiler/IR/Kernel/Visibility.elm
+--- a2/Compiler/IR/Kernel/Visibility.elm	2026-12-27 10:07:45.155732136 +0000
++++ b2/Compiler/IR/Kernel/Visibility.elm	2026-12-27 10:07:45.155732136 +0000
+@@ -64,6 +64,7 @@
+ type KernelUse
+     = Transparent
+     | Inspects (List TypeRef)
++    | Unknown
+ 
+ 
+ {-| The types whose values must not be taken apart by following the type's
+diff -ru a2/Compiler/MonoOpt/KernelVisible.elm b2/Compiler/MonoOpt/KernelVisible.elm
+--- a2/Compiler/MonoOpt/KernelVisible.elm	2026-12-27 10:07:45.155732136 +0000
++++ b2/Compiler/MonoOpt/KernelVisible.elm	2026-12-27 10:07:45.155732136 +0000
+@@ -422,6 +422,9 @@
+                         Just Visibility.Transparent ->
+                             acc
+ 
++                        Just Visibility.Unknown ->
++                            acc
++
+                         Just (Visibility.Inspects refs) ->
+                             List.map (\t -> ( Declared (Set.fromList refs), t )) types ++ acc
+ 
+@@ -446,6 +449,9 @@
+         Just Visibility.Transparent ->
+             acc
+ 
++        Just Visibility.Unknown ->
++            acc
++
+         Just (Visibility.Inspects refs) ->
+             ( Declared (Set.fromList refs), t ) :: acc
+ 
+diff -ru a2/Compiler/Reporting/Render/Type/Localizer.elm b2/Compiler/Reporting/Render/Type/Localizer.elm
+--- a2/Compiler/Reporting/Render/Type/Localizer.elm	2026-12-27 10:07:45.155732136 +0000
++++ b2/Compiler/Reporting/Render/Type/Localizer.elm	2026-12-27 10:07:45.155732136 +0000
+@@ -99,6 +99,7 @@
+ type Exposing
+     = All
+     | Only (EverySet String Name)
++    | Hidden
+ 
+ 
+ {-| The localizer with no entries, under which every type is printed with its
+@@ -152,6 +153,9 @@
+                 All ->
+                     name
+ 
++                Hidden ->
++                    name
++
+                 Only set ->
+                     if EverySet.member identity name set then
+                         name
+@@ -289,6 +293,9 @@
+         All ->
+             Bytes.Encode.unsignedInt8 0
+ 
++        Hidden ->
++            Bytes.Encode.unsignedInt8 0
++
+         Only set ->
+             Bytes.Encode.sequence
+                 [ Bytes.Encode.unsignedInt8 1

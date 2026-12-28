@@ -111,8 +111,7 @@ collect config (Mono.MonoGraph { nodes, ctorShapes }) =
 
 {-| Returns a row `workers <spec> <counts>` with how much there is of each kind of fact for the
 choice of workers, thunks and list ops: 1 for a function that could return its result in pieces,
-the calls it makes in `let`s, the parameters that could be split and the calls that could use
-that, the calls that make a `$hashed` worker and 1 for a function that could get one, 1 for a
+the parameters that could be split, the calls that make a `$hashed` worker and 1 for a function that could get one, 1 for a
 constant body, and 1 for a function that could be a list op.
 -}
 countsRow : Config.EcoConfig -> Mono.LayoutMap (List Mono.CtorShape) -> Int -> Mono.MonoNode -> String
@@ -134,10 +133,8 @@ countsRow config ctorShapes specId node =
         ("workers"
             :: String.fromInt specId
             :: List.map String.fromInt
-                [ one facts.structReturn.candidate
-                , List.length facts.structReturn.letCalls
-                , List.length (List.filterMap identity facts.paramSplit.params)
-                , List.length facts.paramSplit.sites
+                [ one facts.structReturn
+                , List.length (List.filterMap identity facts.paramSplit)
                 , List.length facts.hashed.seeds
                 , one facts.hashed.eligible
                 , one facts.thunk

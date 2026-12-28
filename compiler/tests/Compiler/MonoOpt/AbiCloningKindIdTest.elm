@@ -212,5 +212,6 @@ graph hashes nodes =
         , lssMemberHashes = hashes
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
+        , memberHomes = Dict.empty
         , repr = Mono.emptyReprInfo
         }

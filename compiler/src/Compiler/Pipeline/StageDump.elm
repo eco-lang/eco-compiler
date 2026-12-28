@@ -426,7 +426,7 @@ types ecoConfig typeEnv (Mono.MonoGraph before) after mentioned =
     let
         program : RepresentationChoice.Program
         program =
-            { ctorShapes = before.ctorShapes, flagsType = before.flagsType, flagsDecoder = before.flagsDecoder }
+            { ctorShapes = before.ctorShapes, flagsDecoder = before.flagsDecoder }
 
         facts : Array (Maybe RepresentationChoice.Facts)
         facts =
@@ -623,10 +623,6 @@ results ((Mono.MonoGraph g) as graph) =
                         Err why ->
                             why
 
-                forwards : Maybe AbiCloning.Forwarder
-                forwards =
-                    AbiCloning.forwarderOf node
-
                 own : String
                 own =
                     digest
@@ -634,7 +630,6 @@ results ((Mono.MonoGraph g) as graph) =
                         , signatureText
                         , GlobalOptimize.calleeText (GlobalOptimize.calleeOf node)
                         , arity
-                        , Maybe.withDefault "-" (Maybe.map (\f -> kernelText f.kernel) forwards)
                         ]
 
                 seen : Origin
@@ -661,7 +656,6 @@ results ((Mono.MonoGraph g) as graph) =
                     Nothing ->
                         acc.origins
                 )
-                    |> (\origins -> Maybe.withDefault origins (Maybe.map (\f -> add (kernelText f.kernel) seen origins) forwards))
             , memo = memo2
             }
 
@@ -683,7 +677,7 @@ results ((Mono.MonoGraph g) as graph) =
                 Just (Mono.OriginCtor home name) ->
                     ( "ctor", 0, globalText home name )
 
-                Just (Mono.OriginPap home name n) ->
+                Just (Mono.OriginPap home name n _) ->
                     ( "pap", n, globalText home name )
 
                 Just (Mono.OriginKernel prefix home name) ->

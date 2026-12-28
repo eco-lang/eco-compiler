@@ -606,9 +606,6 @@ stableWrite s w =
         Engine.WroteMuTied mid ->
             "tied " ++ MonoKeys.showKey (Tuple.first (MonoKeys.memberKey s.registry mid s.monoKeys))
 
-        Engine.WroteFlexCtor sid ->
-            "flex " ++ MonoKeys.showKey (Tuple.first (MonoKeys.specKey s.registry sid s.monoKeys))
-
         Engine.WrotePort reg ->
             portText s reg
 
@@ -1018,22 +1015,12 @@ the ids in it are those of the run. Its first part says what it is:
 
   - `m|<member>`: a member that its node or stored type names;
   - `u|<member>`: a member it added to `muTied`;
-  - `f|<spec>`: a constructor spec it demanded with an unresolved arrow;
   - `p|<port>`: a port it registered, as `portText` writes it;
   - `ha|<member>|<count>`: the parameter count of the closures with that member
     that `SettleInputs.ofParts` finds in it, or `?` when they disagree;
   - `ht|<member>|<path>`, `hv|<member>|<path>`, `hs|<member>|<path>|<member>`:
     what an arrow of such a closure's body type holds, which is ⊤, an `LVar` or
-    `LPartial`, or a set;
-  - `r|<constructor>|<spec>`: that it is a row of a constructor
-    (`SettleInputs.ctorRowGlobal`);
-  - `c|<name>|<path>`: that the type of that row has an arrow there;
-  - `ct|<name>|<path>`, `cp|<name>|<path>`, `cs|<name>|<path>|<member>`,
-    `cl|<name>|<path>|<spec>`: what that arrow holds, which is ⊤, an `LPartial`,
-    a set, or an `LVar`.
-
-A `cl` fact names the row, because whether its `LVar` counts depends on the `f`
-fact of another spec.
+    `LPartial`, or a set.
 
 -}
 factsOf : S -> S -> Int -> Mono.MonoNode -> List String
@@ -1059,9 +1046,6 @@ factsOf sDrained sLive sid node =
                                 Engine.WroteMuTied m ->
                                     "u|" ++ id m
 
-                                Engine.WroteFlexCtor c ->
-                                    "f|" ++ id c
-
                                 Engine.WrotePort reg ->
                                     "p|" ++ portText sDrained reg
                             )
@@ -1074,23 +1058,8 @@ factsOf sDrained sLive sid node =
         homes : List String
         homes =
             homeFacts (SettleInputs.ofParts (Contribution.ofNodes (Array.fromList [ Just node ])))
-
-        rows : List String
-        rows =
-            case Registry.lookupSpecKey sid sLive.registry of
-                Just ( global, t ) ->
-                    case SettleInputs.ctorRowGlobal sLive global of
-                        Just ( home, name ) ->
-                            ("r|" ++ Mono.toComparableGlobal (Mono.Global home name) ++ "|" ++ id sid)
-                                :: rowFacts name sid t
-
-                        Nothing ->
-                            []
-
-                Nothing ->
-                    []
     in
-    members ++ writes ++ homes ++ rows
+    members ++ writes ++ homes
 
 
 {-| Returns the `ha`, `ht`, `hv` and `hs` facts of closures (`factsOf`).
@@ -1159,32 +1128,6 @@ setFacts at sets acc =
             acc
 
 
-{-| Returns the facts about the arrows of a constructor row (`factsOf`). The
-cells are computed twice, with the `LVar`s counted and not, to find where they
-are.
--}
-rowFacts : String -> Int -> Mono.MonoType -> List String
-rowFacts name sid t =
-    let
-        plain : Dict String SettleInputs.CtorCell
-        plain =
-            SettleInputs.ctorCellsOf False name t Dict.empty
-
-        marked : Dict String SettleInputs.CtorCell
-        marked =
-            SettleInputs.ctorCellsOf True name t Dict.empty
-    in
-    Dict.foldl
-        (\at cell acc ->
-            factIf cell.top ("ct|" ++ at) (("c|" ++ at) :: acc)
-                |> factIf cell.flexVar ("cp|" ++ at)
-                |> factIf (not cell.flexVar && Maybe.withDefault False (Maybe.map .flexVar (Dict.get at marked))) ("cl|" ++ at ++ "|" ++ String.fromInt sid)
-                |> setFacts ("cs|" ++ at) cell.sets
-        )
-        []
-        plain
-
-
 {-| Returns what the run's own tables say, in the form in which `summary`
 rebuilds them from facts. `sLive` is `sDrained` after the specs that no root
 reaches are dropped.
@@ -1203,33 +1146,9 @@ tableSummary live sDrained sLive =
     Dict.fromList
         [ ( "Members", set (List.map String.fromInt (Dict.keys liveMembers)) )
         , ( "MuTied", set (List.map String.fromInt (List.filter (\m -> Dict.member m liveMembers) (Dict.keys sDrained.lssMemberTable.muTied))) )
-        , ( "FlexCtors", set (List.map String.fromInt (List.filter (\c -> BitSet.member c live) (Dict.keys sDrained.lssStats.flexCtorSpecs))) )
         , ( "Ports", set (List.map (portText sDrained) sDrained.ports) )
         , ( "Homes", set (homeFacts (SettleInputs.ofParts (Contribution.ofNodes sLive.nodes))) )
-        , ( "CtorRows", set (rowTexts (SettleInputs.ctorRows sLive)) )
-        , ( "CtorCells", set (cellTexts (SettleInputs.ctorCells sLive)) )
         ]
-
-
-{-| Returns a line of text for each constructor row.
--}
-rowTexts : Dict String (List ( Mono.SpecId, Mono.MonoType )) -> List String
-rowTexts rows =
-    Dict.foldl (\c ids acc -> List.foldl (\( i, _ ) a -> (c ++ "|" ++ String.fromInt i) :: a) acc ids) [] rows
-
-
-{-| Returns lines of text for what each constructor cell holds.
--}
-cellTexts : Dict String SettleInputs.CtorCell -> List String
-cellTexts cells =
-    Dict.foldl
-        (\at cell acc ->
-            factIf cell.top ("top " ++ at) (at :: acc)
-                |> factIf cell.flexVar ("flex " ++ at)
-                |> setFacts ("set " ++ at) cell.sets
-        )
-        []
-        cells
 
 
 {-| Rebuilds the tables of `tableSummary` from a store of facts, the live specs,
@@ -1263,10 +1182,6 @@ summary live sDrained facts =
         members =
             StaleCheck.closeMembers sDrained (ints (withTag "m|"))
 
-        flex : Dict Int ()
-        flex =
-            Dict.filter (\c _ -> BitSet.member c live) (ints (withTag "f|"))
-
         -- Two different counts for one member are no count.
         arities : Dict String ()
         arities =
@@ -1298,33 +1213,12 @@ summary live sDrained facts =
         homes : Dict String ()
         homes =
             tagged "ht|" "ht|" arities |> tagged "hv|" "hv|" |> tagged "hs|" "hs|"
-
-        cells : Dict String ()
-        cells =
-            Dict.foldl
-                (\k _ acc ->
-                    case List.reverse (String.indexes "|" k) of
-                        i :: _ ->
-                            if Dict.member (Maybe.withDefault -1 (String.toInt (String.dropLeft (i + 1) k))) flex then
-                                Dict.insert ("flex " ++ String.left i k) () acc
-
-                            else
-                                acc
-
-                        [] ->
-                            Dict.insert ("bad " ++ k) () acc
-                )
-                (tagged "c|" "" Dict.empty |> tagged "ct|" "top " |> tagged "cp|" "flex " |> tagged "cs|" "set ")
-                (withTag "cl|")
     in
     Dict.fromList
         [ ( "Members", texts members )
         , ( "MuTied", texts (Dict.filter (\m _ -> Dict.member m members) (ints (withTag "u|"))) )
-        , ( "FlexCtors", texts flex )
         , ( "Ports", withTag "p|" )
         , ( "Homes", homes )
-        , ( "CtorRows", withTag "r|" )
-        , ( "CtorCells", cells )
         ]
 
 

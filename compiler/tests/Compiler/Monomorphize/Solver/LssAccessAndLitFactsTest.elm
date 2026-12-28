@@ -230,8 +230,8 @@ listShape =
 
 
 {-| Monomorphizes `srcModule` with the solver engine, the default specialization
-limits and the default lambda-set configuration with `enabled` set, returning
-the graph or the pipeline's error message.
+limits and the default lambda-set configuration with `enabled` set and no limit on
+the size of a set, returning the graph or the pipeline's error message.
 -}
 runWith : Src.Module -> Result String Mono.MonoGraph
 runWith srcModule =
@@ -240,7 +240,7 @@ runWith srcModule =
             Config.defaultLss
     in
     Pipeline.runSolverMonoWithLimits Config.defaultLimits
-        { defaults | enabled = True }
+        { defaults | enabled = True, maxSetSize = 0 }
         srcModule
 
 

@@ -26,10 +26,10 @@ holds. The first that does is the one reported.
     as owned by the kernel.
   - `maybe`: it is `Maybe`.
   - `kernel-visible`: kernel code can see into this instantiation of it.
-  - `too-many-ctors`: it has more constructors than the bits can number, which is
-    1,024.
+  - `too-many-ctors`: it has more than 768 constructors. The bits can number 1,024,
+    and the highest 256 numbers are for the null words of nullable types
+    (`Compiler.MonoOpt.NullableMaybe`), so that a tagged union can be the field of one.
   - `nullable`: `Compiler.MonoOpt.NullableMaybe` chose it already.
-  - `nullable-payload`: it is the field of a nullable type.
   - `meets`: one of the given meets pairs it with a type of another layout. A
     _meet_ is a place where one value is seen at two types
     (`Compiler.Monomorphize.RepresentationMeets`).
@@ -104,30 +104,6 @@ choose :
     -> TagChoice
 choose kv meets nullable ctorShapes =
     let
-        nullablePayloads : Mono.LayoutSet
-        nullablePayloads =
-            Mono.layoutMapFoldl
-                (\key _ acc ->
-                    case Mono.layoutMapGet key ctorShapes of
-                        Just shapes ->
-                            List.foldl
-                                (\s a ->
-                                    case s.fieldTypes of
-                                        [ f ] ->
-                                            Mono.layoutSetInsert f a
-
-                                        _ ->
-                                            a
-                                )
-                                acc
-                                shapes
-
-                        Nothing ->
-                            acc
-                )
-                Mono.layoutSetEmpty
-                nullable
-
         meetsOther : Mono.LayoutSet
         meetsOther =
             List.foldl
@@ -154,14 +130,11 @@ choose kv meets nullable ctorShapes =
                     else if KernelVisible.isVisibleInstance kv key then
                         Just "kernel-visible"
 
-                    else if List.length shapes > Mono.nullWordMaxIndex + 1 then
+                    else if List.length shapes > Mono.nullWordMaxIndex - Mono.nullMaxDepth then
                         Just "too-many-ctors"
 
                     else if Mono.layoutMapMember key nullable then
                         Just "nullable"
-
-                    else if Mono.layoutSetMember key nullablePayloads then
-                        Just "nullable-payload"
 
                     else if Mono.layoutSetMember key meetsOther then
                         Just "meets"

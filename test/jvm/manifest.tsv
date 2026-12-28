@@ -915,6 +915,7 @@ elm	DebugValueContextTest	G1	e2e	run
 elm	DecisionTreeAdvancedDeepNestingWithFallbackTest	G1	e2e	run		
 elm	DeepNestStressTest	G1	e2e	run		
 elm	DestructCaptureTest	G1	e2e	run		
+elm	DestructuredOpenFunctionTest		e2e	run		
 elm	DictDiffFoldlStringKeysTest	G1	e2e	run		
 elm	DictMapStagedCaptureTest	G1	e2e	run		
 elm	DictTupleListKeyTest	G1	e2e	run		
@@ -1024,6 +1025,7 @@ elm	HoleyAliasTwoParamsTest	G1	e2e	run
 elm	ImportResolutionQualifiedImportedFunctionTest	G1	e2e	run		
 elm	IndirectCallFloatTest	G1	e2e	run		
 elm	InlineDupLetNamesTest	G1	e2e	run		
+elm	InnerFunctionOpenRecordTest		e2e	run		
 elm	IntAbsTest	G1	e2e	run		
 elm	IntAddTest	G1	e2e	run		
 elm	IntCompareTest	G1	e2e	run		
@@ -1118,6 +1120,7 @@ elm	LetRecClosureTest	G1	e2e	run
 elm	LetRecMultiArgTest	G1	e2e	run		
 elm	LetSeparatedStagingTest	G1	e2e	run		
 elm	LetValueSpecializedAtTwoTypesTest	G1	e2e	run		
+elm	LetValueWithOpenTypeTest		e2e	run		
 elm	ListAnyBoolTest	G1	e2e	run		
 elm	ListAppendConsTailTest		e2e	run		
 elm	ListCompoundElementsTest	G1	e2e	run		
@@ -1260,6 +1263,7 @@ elm	PortEchoTest		e2e	run
 elm	PortEchoTuple2Test		e2e	run		
 elm	PortEchoTuple3Test		e2e	run		
 elm	PortEchoUnitTest		e2e	run		
+elm	PortEchoUnusedNumberFunctionTest		e2e	run		
 elm	PortEncodingDecodeFloatTest	G1	e2e	run		
 elm	PortEncodingDecodeListIntTest	G1	e2e	run		
 elm	PortEncodingDecodeMaybeIntTest	G1	e2e	run		
@@ -1295,6 +1299,7 @@ elm	RecursiveFactorialTest	G1	e2e	run
 elm	RecursiveFibonacciTest	G1	e2e	run		
 elm	RecursiveListLengthTest	G1	e2e	run		
 elm	RecursiveMutualTypeTest	G1	e2e	run		
+elm	RecursivePolymorphicLetTest		e2e	run		
 elm	RecursiveTopLevelLambdaTest	G1	e2e	run		
 elm	RecursiveTreeTest	G1	e2e	run		
 elm	RecursiveTypeInRecordTest	G1	e2e	run		
@@ -1355,6 +1360,8 @@ elm	TaggedUnionConstantPayloadTest	G1	e2e	run
 elm	TaggedUnionDerefExtTest	G1	e2e	run		
 elm	TaggedUnionTest	G1	e2e	run		
 elm	TailCallFunctionArgLambdaSetTest		e2e	run		
+elm	TailCallMaybeRepresentationTest		e2e	run		
+elm	TailCallWrapperRepresentationTest		e2e	run		
 elm	TailLoopMutualRecMutualRecursionInsideATailLoopTest	G1	e2e	run		
 elm	TailRecBoolCarryTest	G1	e2e	run		
 elm	TailRecCaseDestructTest	G1	e2e	run		
@@ -1624,6 +1631,7 @@ elm-bytes	IntegrationListEncodingTest		e2e	run
 elm-bytes	IntegrationMultipleStringsTest		e2e	run		
 elm-bytes	IntegrationNestedStructureTest		e2e	run		
 elm-bytes	IntegrationRecordEncodingTest		e2e	run		
+elm-bytes	ListBuilderAroundFailedDecodeTest		e2e	run		
 elm-bytes	RoundtripFloat32Test		e2e	run		
 elm-bytes	RoundtripFloat64Test		e2e	run		
 elm-bytes	RoundtripMixedTypesTest		e2e	run		
@@ -1951,6 +1959,7 @@ elm-core	DebugToStringTest	G1	e2e	run
 elm-core	DictFromListToListRoundtripTest	G1	e2e	run		
 elm-core	DictRemoveMinimalTest	G1	e2e	run		
 elm-core	DictUnionDiffIterTest	G1	e2e	run		
+elm-core	FixedNullWordTest		e2e	run		
 elm-core	FromArrayCharListCompareSortTest	G1	e2e	run		
 elm-core	FromArrayCharListEqualityTest	G1	e2e	run		
 elm-core	FromArrayCharListMapTest	G1	e2e	run		
@@ -1973,6 +1982,8 @@ elm-core	JsArrayUnsafeSetCharElementTest	G1	e2e	run
 elm-core	JsArrayUnsafeSetFloatElementTest	G1	e2e	run		
 elm-core	JsArrayUnsafeSetIntElementTest	G1	e2e	run		
 elm-core	ListAppendTest	G1	e2e	run		
+elm-core	ListBuildOutsideBranchTest		e2e	run		
+elm-core	ListBuilderAsValueTest		e2e	run		
 elm-core	ListConcatMapTest	G1	e2e	run		
 elm-core	ListConsCharTest	G1	e2e	run		
 elm-core	ListConsFloatTest	G1	e2e	run		

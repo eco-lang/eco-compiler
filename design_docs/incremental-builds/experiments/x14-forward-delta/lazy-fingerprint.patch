@@ -1,0 +1,103 @@
+diff -ru /tmp/ic/base/project/src/Compiler/IR/Mono.elm ./Compiler/IR/Mono.elm
+--- /tmp/ic/base/project/src/Compiler/IR/Mono.elm	2026-12-27 09:02:56.931229524 +0000
++++ ./Compiler/IR/Mono.elm	2026-12-27 09:18:31.006573337 +0000
+@@ -1071,7 +1071,7 @@
+ -}
+ layoutMapMember : MonoType -> LayoutMap v -> Bool
+ layoutMapMember key (LayoutMap m) =
+-    tableMember (layoutKeyOf key) m
++    tableMember (hashChild key) m || tableMember (layoutKeyOf key) m
+ 
+ 
+ {-| Returns the map with `value` stored under the layout key of `key`, replacing
+diff -ru /tmp/ic/base/project/src/Compiler/MonoOpt/AbiCloning.elm ./Compiler/MonoOpt/AbiCloning.elm
+--- /tmp/ic/base/project/src/Compiler/MonoOpt/AbiCloning.elm	2026-12-27 09:02:56.935229777 +0000
++++ ./Compiler/MonoOpt/AbiCloning.elm	2026-12-27 09:18:31.006573337 +0000
+@@ -285,6 +285,7 @@
+     , charFree : Bool
+     , multi : Bool -- statistics only
+     , fpUnanimous : Bool
++    , groupPrint : Maybe Fingerprint -- the print every instance has, once one was needed
+     , count : Int -- statistics only
+     }
+ 
+@@ -307,7 +308,7 @@
+     , captureTypes : List Mono.MonoType
+     , paramTypes : List Mono.MonoType
+     , returnType : Mono.MonoType
+-    , print : Fingerprint
++    , print : () -> Fingerprint
+     , topLevelSpec : Maybe Mono.SpecId
+     , owner : ( String, Int )
+     }
+@@ -657,7 +658,7 @@
+                         , captureTypes = List.map (\( _, e, _ ) -> Mono.typeOf e) closureInfo.captures
+                         , paramTypes = List.map Tuple.second closureInfo.params
+                         , returnType = Mono.typeOf body
+-                        , print = fingerprintWith acc.names closureInfo body
++                        , print = \() -> fingerprintWith acc.names closureInfo body
+                         , topLevelSpec =
+                             if List.isEmpty closureInfo.captures then
+                                 topLevelSpec
+@@ -739,6 +740,7 @@
+               , charFree = not (List.any ((==) Mono.MChar) inst.captureTypes)
+               , multi = False
+               , fpUnanimous = True
++              , groupPrint = Nothing
+               , count = 1
+               }
+             ]
+@@ -749,11 +751,31 @@
+                     uni1 =
+                         g.unanimous && sameCaptureLayout g.rep inst
+ 
++                    print : Maybe Fingerprint
++                    print =
++                        if uni1 && g.fpUnanimous then
++                            case g.groupPrint of
++                                Nothing ->
++                                    Just (g.rep.print ())
++
++                                _ ->
++                                    g.groupPrint
++
++                        else
++                            Nothing
++
+                     joined =
+                         { g
+                             | unanimous = uni1
+                             , multi = True
+-                            , fpUnanimous = g.fpUnanimous && (not uni1 || inst.print == g.rep.print)
++                            , groupPrint = print
++                            , fpUnanimous =
++                                case print of
++                                    Just known ->
++                                        inst.print () == known
++
++                                    Nothing ->
++                                        g.fpUnanimous
+                             , count = g.count + 1
+                         }
+                 in
+diff -ru /tmp/ic/base/project/src/Compiler/Pipeline/StageDump.elm ./Compiler/Pipeline/StageDump.elm
+--- /tmp/ic/base/project/src/Compiler/Pipeline/StageDump.elm	2026-12-27 09:02:56.935229777 +0000
++++ ./Compiler/Pipeline/StageDump.elm	2026-12-27 09:18:31.006573337 +0000
+@@ -573,7 +573,7 @@
+                     typesText (r.instance.returnType :: r.instance.paramTypes) memo1
+ 
+                 ( printed, memo3 ) =
+-                    typesText (List.map Hash.value r.instance.print.types) memo2
++                    typesText (List.map Hash.value (r.instance.print ()).types) memo2
+             in
+             ( digest
+                 [ Tuple.first r.instance.owner
+@@ -585,7 +585,7 @@
+                     "own"
+                 , captures
+                 , params
+-                , r.instance.print.text
++                , (r.instance.print ()).text
+                 , printed
+                 ]
+             , memo3

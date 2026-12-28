@@ -1,7 +1,8 @@
-// RUN: %ecoc %s -emit=unit-plan 2>&1 | %FileCheck %s
+// RUN: env ECO_JIT_UNIT_MAX_OPS=1024 %ecoc %s -emit=unit-plan 2>&1 | %FileCheck %s
 // RUN: env ECO_JIT_UNIT_MAX_OPS=24 %ecoc %s -emit=unit-plan 2>&1 | %FileCheck %s --check-prefix=CAP
 //
-// Sole-caller trees (plans/incremental-front-end-03-order-free-output.md B8d, CGEN_106): a function
+// Sole-caller trees (plans/incremental-front-end-03-order-free-output.md B8d, CGEN_106), with
+// larger units allowed: a function
 // joins the unit of its only direct caller when the call is certain to run and nothing else names it;
 // otherwise it heads a unit of its own. The members after the head are in name order.
 // - @leafA and @leafB have one caller each (@mid, @main) and join; @mid joins main, and takes @leafA

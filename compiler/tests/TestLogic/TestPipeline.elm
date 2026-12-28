@@ -265,7 +265,8 @@ the mock interfaces, and the monomorphized graph.
 graph plus an annotation for every mock-interface value, operator and
 constructor and a node for each kernel alias in `aliasedKernels`. `monoGraph`
 comes from the engine of the runner's configuration, and is the graph after the
-representation passes (`Compiler.Pipeline.Steps.representation`).
+representation passes (`Compiler.Pipeline.Steps.representation`). `specialized` is the
+registry as the engine gave it, before those passes changed its types.
 
 -}
 type alias MonoArtifacts =
@@ -276,6 +277,7 @@ type alias MonoArtifacts =
     , localGraph : TOpt.LocalGraph Name
     , globalGraph : TOpt.GlobalGraph Name
     , globalTypeEnv : TypeEnv.GlobalTypeEnv
+    , specialized : Mono.SpecializationRegistry
     , monoGraph : Mono.MonoGraph
     }
 
@@ -635,6 +637,13 @@ monoWith ecoConfig passes srcModule =
             )
 
 
+{-| Returns a graph's specialization registry.
+-}
+registryOf : Mono.MonoGraph -> Mono.SpecializationRegistry
+registryOf (Mono.MonoGraph g) =
+    g.registry
+
+
 {-| Runs the steps of `monoWith` after typed optimization, giving a failed step's
 message as the step returned it.
 -}
@@ -667,10 +676,10 @@ monoStepsFrom ecoConfig passes { canonical, annotations, nodeTypes, kernelEnv, l
                     |> Result.andThen Steps.checkPortTypes
                     |> Result.andThen (Steps.checkLayout ecoConfig)
                     |> Result.andThen (Steps.representation ecoConfig globalTypeEnv >> Result.map Tuple.first)
-                    |> Result.map (\g1 -> ( g1, report ))
+                    |> Result.map (\g1 -> ( ( registryOf g, g1 ), report ))
             )
         |> Result.map
-            (\( monoGraph, report ) ->
+            (\( ( specialized, monoGraph ), report ) ->
                 ( { canonical = canonical
                   , annotations = annotations
                   , nodeTypes = nodeTypes
@@ -678,6 +687,7 @@ monoStepsFrom ecoConfig passes { canonical, annotations, nodeTypes, kernelEnv, l
                   , localGraph = localGraph
                   , globalGraph = globalGraph
                   , globalTypeEnv = globalTypeEnv
+                  , specialized = specialized
                   , monoGraph = monoGraph
                   }
                 , report
@@ -687,7 +697,8 @@ monoStepsFrom ecoConfig passes { canonical, annotations, nodeTypes, kernelEnv, l
 
 {-| Runs `monoWith`, then the build's post-monomorphization steps
 (`Steps.inline`, `Steps.knownCtorCase`, `Steps.prune`, `Steps.checkPruned`,
-`globalOpt`, `Steps.checkStageArity`, `Steps.checkClosureStaging`).
+`globalOpt`, `Steps.checkStageArity`, `Steps.checkClosureStaging`,
+`Steps.checkForms`).
 -}
 globalOptWith : Config.EcoConfig -> PreMonoPasses -> Src.Module -> Result String GlobalOptArtifacts
 globalOptWith ecoConfig passes srcModule =
@@ -718,6 +729,7 @@ globalOptStepsFrom ecoConfig a =
     Steps.checkPruned ecoConfig simplified
         |> Result.andThen (\_ -> Steps.checkStageArity (Tuple.first (globalOpt ecoConfig simplified)))
         |> Result.andThen (Steps.checkClosureStaging ecoConfig)
+        |> Result.andThen (Steps.checkForms ecoConfig)
         |> Result.map
             (\optimizedMonoGraph ->
                 { canonical = a.canonical

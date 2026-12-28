@@ -617,7 +617,8 @@ def Eco_TypeDescOp : Eco_Op<"type_desc", [
       - Function (5): `args` (at least one) and `ret`.
       - Polymorphic (6): `constraint`, an `EcoConstraintKind`.
       - Nullable (8): `field`, `null_name`, `value_name` and `null_word` (bit 0 null-cons, bits
-        1-10 the word's index, HEAP_085).
+        1-10 the word's index, HEAP_085; bit 11 set when the constructor `null_name` is declared
+        before `value_name`).
 
     `type_name` and `type_args` belong to the custom-family kinds (Custom, Wrapper, Nullable,
     Tagged) only.

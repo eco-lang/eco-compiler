@@ -29,7 +29,7 @@ are used below:
 Each fixture is a module `Test` of annotated definitions and a `testValue : Int`
 that calls the definition under test. It is monomorphized on the solver engine
 through `TestLogic.TestPipeline`, with `Config.defaultLss` (lambda-set
-specialization enabled) and `Config.defaultLimits` except where a test below
+specialization enabled) without its limit on the size of a set, and `Config.defaultLimits` except where a test below
 says otherwise, and the tests read the _demand types_ of that definition: the
 `MonoType` of each of its specializations in the output registry's
 `reverseMapping`. A demand type's _result arrow_ is the last function type on
@@ -358,8 +358,8 @@ suite =
 -- ====== HARNESS ======
 
 
-{-| Monomorphizes `srcModule` on the solver engine with `Config.defaultLss` and
-the default limits, giving the output graph or the pipeline's error message.
+{-| Monomorphizes `srcModule` on the solver engine with `Config.defaultLss`, no
+limit on the size of a set, and the default limits otherwise, giving the output graph or the pipeline's error message.
 -}
 run : Src.Module -> Result String Mono.MonoGraph
 run srcModule =
@@ -373,7 +373,7 @@ run srcModule =
     Pipeline.runSolverMonoWithLimitsNoPreMono
         Config.defaultLimits
         -- `enabled` is already True in `defaultLss`.
-        { defaults | enabled = True }
+        { defaults | enabled = True, maxSetSize = 0 }
         srcModule
 
 
@@ -382,10 +382,14 @@ the output graph and the report text, empty when the solver returned none.
 -}
 runWithReport : Src.Module -> Result String ( Mono.MonoGraph, String )
 runWithReport srcModule =
+    let
+        defaults =
+            Config.defaultLss
+    in
     -- The pre-monomorphization passes are skipped, because alias forwarding and
     -- eta-expansion can rewrite the hand-written shape that the rule under test
     -- is checked on before the solver sees it.
-    Pipeline.runSolverMonoWithReportNoPreMono Config.defaultLimits Config.defaultLss srcModule
+    Pipeline.runSolverMonoWithReportNoPreMono Config.defaultLimits { defaults | maxSetSize = 0 } srcModule
         |> Result.map (Tuple.mapSecond (Maybe.withDefault ""))
 
 

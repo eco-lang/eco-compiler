@@ -242,7 +242,7 @@ struct ObjectLoweringOptions {
     /// The size, in operations, up to which functions are grouped into one unit.
     /// A function above it has a unit to itself, and 0 gives every function its
     /// own unit. `buildUnitPlan` takes it as `maxOps`.
-    unsigned unitMaxOps = 1024;
+    unsigned unitMaxOps = 0;
     /// Whether the load was asked for progress messages. It does not affect an
     /// object.
     bool verbose = false;

@@ -12,10 +12,12 @@ generated code. A _template_ here is an op such as `eco.list.map`, whose `callee
 the function it calls for each element.
 
   - `List.any isNaN`, `Array.map sqrt`, `Array.foldl (+)`, `String.map Char.toUpper` and
-    `List.map2 (+)` pass a kernel function of elm/core, and the template names the Elm function
-    that wraps the kernel.
-  - `Array.toList` and `String.toList` are right folds with `(::)`, and their templates name
-    `List.cons`.
+    `List.map2 (+)` pass a kernel function of elm/core. In the first three the template is in the
+    called function, which gets the callback as a parameter, and it names a wrapper that is named
+    after the kernel function. The other two calls are inlined into `main`, where the callback is
+    in sight, and their templates name the Elm function.
+  - `Array.toList` and `String.toList` are right folds with `(::)`. Their templates name the
+    kernel's wrapper and `List.cons`, for the same reason.
   - `List.map .name` and `Array.map .name` pass an accessor, and the templates name the accessor's
     function.
   - `Array.filter isInfinite` calls its callback from a lambda inside elm/core, not from a template.
@@ -35,12 +37,12 @@ the function it calls for each element.
 -- CHECK: names: [1,2]
 -- CHECK: arrayNames: [3,4]
 -- CHECK-MODE: optimized
--- CHECK-MLIR: "eco.list.any"({{[^)]*}}) <{callee = @Basics_isNaN_$_{{[0-9]+}}
+-- CHECK-MLIR: "eco.list.any"({{[^)]*}}) <{callee = @Elm_Kernel_Basics_isNaN_$_{{[0-9]+}}
 -- CHECK-MLIR-NOT: "generic_apply"
 -- CHECK-MLIR-NOT: "segmentation_unknown"
--- CHECK-MLIR: "eco.array.map"({{[^)]*}}) <{callee = @Basics_sqrt_$_{{[0-9]+}}
--- CHECK-MLIR: "eco.array.foldl"({{[^)]*}}) <{callee = @Basics_add_$_{{[0-9]+}}
--- CHECK-MLIR: "eco.array.foldr"({{[^)]*}}) <{callee = @List_cons_$_{{[0-9]+}}
+-- CHECK-MLIR: "eco.array.map"({{[^)]*}}) <{callee = @Elm_Kernel_Basics_sqrt_$_{{[0-9]+}}
+-- CHECK-MLIR: "eco.array.foldl"({{[^)]*}}) <{callee = @Elm_Kernel_Basics_add_$_{{[0-9]+}}
+-- CHECK-MLIR: "eco.array.foldr"({{[^)]*}}) <{callee = @Elm_Kernel_List_cons_$_{{[0-9]+}}
 -- CHECK-MLIR: "eco.string.map"({{[^)]*}}) <{callee = @Char_toUpper_$_{{[0-9]+}}
 -- CHECK-MLIR: "eco.string.foldr"({{[^)]*}}) <{callee = @List_cons_$_{{[0-9]+}}
 -- CHECK-MLIR: "eco.list.map2"({{[^)]*}}) <{callee = @Basics_add_$_{{[0-9]+}}

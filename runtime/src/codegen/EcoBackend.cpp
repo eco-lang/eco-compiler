@@ -2837,12 +2837,6 @@ static bool valueEqInlineEnabled() {
     return on;
 }
 
-/// Returns whether `ECO_VALUE_EQ_GCLEAF` asks for `Elm_Kernel_Utils_equal` to be stamped gc-leaf,
-/// as `valueEqGcLeafEnv` in `Passes/EcoCapHoistCore.h` decides.
-static bool valueEqGcLeafEnabled() {
-    return valueEqGcLeafEnv();
-}
-
 /// Replaces each `__eco_value_eq(a, b) -> i1` marker call in `m` with the tests below, or with a
 /// plain call to `Elm_Kernel_Utils_equal` when `valueEqInlineEnabled` is false:
 ///
@@ -2861,7 +2855,7 @@ static bool valueEqGcLeafEnabled() {
 /// The integers in `test` are used only in that block, so none lives across a collection.
 ///
 /// Whether or not there are markers, the module's `Elm_Kernel_Utils_equal` declaration is stamped
-/// gc-leaf when `valueEqGcLeafEnabled` or `planVeq` is true. `planVeq` is what the MLIR plan
+/// gc-leaf when `valueEqGcLeaf` or `planVeq` is true. `planVeq` is what the MLIR plan
 /// assumed about that function, so the module agrees with its plan.
 ///
 /// Must run before RS4GC, and before the GC-free stamps are made, so that they see a call to the
@@ -2884,7 +2878,7 @@ static void expandValueEqFastPath(Module &m, bool planVeq) {
     // This stands above the early return because a module can call `Elm_Kernel_Utils_equal` without
     // holding a marker. It adds no declaration to a module that has none.
     if (Function *eqFn = m.getFunction("Elm_Kernel_Utils_equal"))
-        if (valueEqGcLeafEnabled() || planVeq)
+        if (valueEqGcLeaf() || planVeq)
             eqFn->addFnAttr("gc-leaf-function");  // not memory(none) or speculatable: it reads the heap
 
     if (!marker) return;

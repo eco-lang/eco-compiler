@@ -545,7 +545,8 @@ two passes.
 The first finds the candidates. A spec is one if it is called directly, with all
 the arguments, by a leaf of a hashable argument of `Hash.hashed` or by a leaf of
 another candidate's body. It must also be a closure or a `MonoTailFunc` with a
-hashable result, and `excluded` must not hold for it.
+hashable result. Whether it has a `$sret` or `$psplit` worker too does not matter: each
+worker is a function of its own, and whether the others exist depends on other callers.
 
 The second keeps a candidate if a leaf of its body is a constructor call with
 fields or calls a candidate that is kept, until no more are added. Two candidates
@@ -554,8 +555,8 @@ that only call each other are therefore not kept.
 Nothing is promoted while `hashIntrinsic` or `hashedSpine` is off.
 
 -}
-promote : Config.EcoConfig -> Array (Maybe Facts) -> Kv Int Mono.CtorShape -> (Int -> Bool) -> Promotion
-promote config facts ctorBySpec excluded =
+promote : Config.EcoConfig -> Array (Maybe Facts) -> Kv Int Mono.CtorShape -> Promotion
+promote config facts ctorBySpec =
     if not (config.hashIntrinsic && config.hashedSpine) then
         { promoted = Kv.empty, demanded = 0, conflicts = ( 0, 0 ) }
 
@@ -577,11 +578,7 @@ promote config facts ctorBySpec excluded =
 
             eligible : Mono.SpecId -> Maybe Eligible
             eligible specId =
-                if excluded specId then
-                    Nothing
-
-                else
-                    Array.get specId facts |> Maybe.andThen identity |> Maybe.andThen .eligible
+                Array.get specId facts |> Maybe.andThen identity |> Maybe.andThen .eligible
 
             -- A spec keeps the first template that reaches it. The choice should not show in
             -- the output, since `retarget` gives either template the spec's own result type.

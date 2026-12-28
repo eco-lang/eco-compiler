@@ -76,11 +76,10 @@ once whenever a program is switched between `ECO_RUN_TIER=off` and the default.
 ## Lazy lowering and `--eager`
 
 Before the program's `main` runs, `eco-run` parses and optimises the whole module and compiles
-only what `main` needs first: the global initialisers, and `main` with the functions certain to run
-with it. Every other function is compiled the first time it is called, together with the functions
-certain to run with it that nothing else calls or names. Such a group is a **unit**. Which unit a
-function is in depends only on it and its one caller, never on the order of the program, so an
-edit elsewhere does not move it and its cached object stays usable. The program waits while its unit is compiled.
+only what `main` needs first: the global initialisers and `main` itself. Every other function is
+compiled the first time it is called. What is compiled at once is called a **unit**, and each
+function is a unit of its own, so an edit elsewhere does not change what a unit holds and its
+cached object stays usable. The program waits while its unit is compiled.
 This wait is a **pause**, and the lowering report counts pauses. Later calls of the function cost
 one extra jump. A short run therefore compiles only the part of the program it uses.
 
@@ -89,9 +88,11 @@ where pauses must not happen; the program behaves the same. `--jit-threads=<n>` 
 many threads compile units; 0, the default, means as many as the machine has CPUs available, at
 most 8.
 
-`ECO_JIT_UNIT_MAX_OPS=<n>` caps the size of a unit, in MLIR operations (default 1024). It is a
-tuning and testing knob: `0` makes every function a unit of its own. It changes the machine code,
-so cached objects are keyed by it.
+`ECO_JIT_UNIT_MAX_OPS=<n>` lets a unit of up to `n` MLIR operations also hold the functions that
+are certain to run with its first one and that nothing else calls or names. It is a measuring and
+testing knob. The default, `0`, puts no two functions together: whether nothing else calls a
+function is a question about the whole program, so with units of several functions an edit in one
+module can change the code of another. It changes the machine code, so cached objects are keyed by it.
 
 Most of the start before `main` runs on several threads: the program's data is compiled in
 parallel parts, the check that every runtime name the program calls exists runs beside it (a
@@ -604,7 +605,7 @@ too. Besides the time of each phase, summed over all units, it has 23 rows start
 These rows are totals, not phases: they show `-` instead of a percentage and are not part of the
 percentage base. `--eager` (every unit before `main`: the pause rows are 0), `--jit-threads`,
 `--speculate`/`ECO_RUN_SPECULATE` (with `off` the speculation rows are 0) and
-`ECO_JIT_UNIT_MAX_OPS` (more, smaller units: more pauses) change what they show.
+`ECO_JIT_UNIT_MAX_OPS` (fewer, larger units: fewer pauses) change what they show.
 `ECO_RUN_UNIT_LOG` gives the same quantities per unit.
 
 ## Platform support

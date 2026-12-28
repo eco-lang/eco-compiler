@@ -203,10 +203,11 @@ struct EcoTypeInfo {
         // For `Nullable`.
         struct {
             uint32_t field_type_id;  ///< The type of the one field.
-            /// Two things packed together. Bits 0-19 are the index in `strings` of the name of the constructor without
+            /// Three things packed together. Bits 0-19 are the index in `strings` of the name of the constructor without
             /// fields. Bits 20-30 are the null word, which is that constructor's value: bit 20 is set for a null-cons
             /// word and clear for Empty or a spare word, and bits 21-30 are its index. `nullableNullWord` in `Heap.hpp`
-            /// decodes the word.
+            /// decodes the word. Bit 31 is set when that constructor is declared before the one with the field
+            /// (`nullableNullFirst`).
             uint32_t null_name;
             uint32_t value_name;     ///< Index in `strings` of the name of the constructor with the field.
         } nullable;
@@ -227,6 +228,12 @@ struct EcoTypeInfo {
     } data;
 };
 static_assert(sizeof(EcoTypeInfo) == 20, "EcoTypeInfo must be 20 bytes");
+
+/// Returns whether the constructor without fields of a `Nullable` type is declared before the one with the field, and
+/// so has the index 0. `packedNullName` is the type's `null_name`.
+inline bool nullableNullFirst(uint32_t packedNullName) {
+    return (packedNullName >> 31) != 0;
+}
 
 /// The root of a type graph: its seven arrays, each with its number of entries.
 ///

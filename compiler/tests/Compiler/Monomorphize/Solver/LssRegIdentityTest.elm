@@ -490,7 +490,7 @@ arguments.
 isPapNamed : String -> Int -> Mono.MemberOrigin -> Bool
 isPapNamed name supplied origin =
     case origin of
-        Mono.OriginPap _ n k ->
+        Mono.OriginPap _ n k _ ->
             n == name && k == supplied
 
         _ ->

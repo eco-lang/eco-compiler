@@ -116,7 +116,7 @@ struct Prepared {
     /// if that fails.
     std::unique_ptr<eco::SplitFacts> factsFor(unsigned level) {
         eco::SplitFactsParams fp = eco::splitFactsParamsForLevel(level);
-        auto f = eco::buildSplitFacts(*module, fp.imports, fp.leafMaxOps, fp.soloThreshold);
+        auto f = eco::buildSplitFacts(*module, fp.imports, fp.leafMaxOps);
         if (!f) TEST_FAIL("buildSplitFacts: " + llvm::toString(f.takeError()));
         return std::move(*f);
     }
@@ -200,10 +200,10 @@ struct Prepared {
     }
 };
 
-/// Checks that extracting the data unit and then every unit of `syntheticProgram(60)`, with the default cap, passes the
+/// Checks that extracting the data unit and then every unit of `syntheticProgram(60)`, with units of up to 1024 ops, passes the
 /// checks of `Prepared::extract` and leaves the printed source as it was.
 void testExtractionLeavesSourceUnchanged() {
-    Prepared p(60, eco::kDefaultUnitMaxOps);
+    Prepared p(60, 1024u);
     const std::string before = printed(p.module->getOperation());
     p.extract(-1);
     for (uint32_t u = 0; u < p.plan.units.size(); ++u) p.extract((int)u);
@@ -409,7 +409,7 @@ void testDataSlicesByHash() {
 /// the same digest for each unit. In the first, the members after the head must be in name order. As a control, some
 /// unit must have several members.
 void testUnitModuleOrderFree() {
-    Prepared fwd(syntheticProgram(60), eco::kDefaultUnitMaxOps, 2), rev(syntheticProgram(60), eco::kDefaultUnitMaxOps, 2, true);
+    Prepared fwd(syntheticProgram(60), 1024u, 2), rev(syntheticProgram(60), 1024u, 2, true);
     if (fwd.unitMembers() != rev.unitMembers()) TEST_FAIL("module order changed the unit plan");
     for (const auto &[head, members] : fwd.unitMembers())
         if (!std::is_sorted(members.begin() + 1, members.end()))

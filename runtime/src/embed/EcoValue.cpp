@@ -1005,19 +1005,6 @@ struct Ctors {
     uint32_t count = 0;
 };
 
-/// Sets `nullFirst` to whether the constructor without fields of the Nullable type `ti` is numbered 0, before the one
-/// with a field. Always returns true.
-///
-/// The graph does not list the constructors of such a type in order, and only its null word can tell which is first. A
-/// null-cons word (bit 20 of `null_name`) holds the constructor's index in bits 21-30, so the order is known. Any other
-/// null word says nothing about it, and the order is then taken to be that of Maybe: `Just`, `Nothing`.
-bool nullableOrder(const EcoTypeInfo& ti, bool& nullFirst) {
-    const uint32_t nn = ti.data.nullable.null_name;
-    nullFirst = false;
-    if (nn & (1u << 20)) nullFirst = ((nn >> 21) & 0x3FF) == 0;
-    return true;
-}
-
 }  // namespace
 
 uint32_t typeCtorCount(uint32_t t) {
@@ -1036,8 +1023,7 @@ const char* typeCtorName(uint32_t t, uint32_t c) {
     if (c >= typeCtorCount(t)) return nullptr;
     const EcoTypeInfo& ti = tg::info(t);
     if (ti.kind == EcoTypeKind::Nullable) {
-        bool nullFirst;
-        nullableOrder(ti, nullFirst);
+        const bool nullFirst = nullableNullFirst(ti.data.nullable.null_name);
         const bool isNull = (c == 0) == nullFirst;
         return isNull ? tg::string(ti.data.nullable.null_name & 0xFFFFFu) : tg::string(ti.data.nullable.value_name);
     }
@@ -1048,8 +1034,7 @@ uint32_t typeCtorArity(uint32_t t, uint32_t c) {
     if (c >= typeCtorCount(t)) return 0;
     const EcoTypeInfo& ti = tg::info(t);
     if (ti.kind == EcoTypeKind::Nullable) {
-        bool nullFirst;
-        nullableOrder(ti, nullFirst);
+        const bool nullFirst = nullableNullFirst(ti.data.nullable.null_name);
         return ((c == 0) == nullFirst) ? 0 : 1;
     }
     return tg::ctorFieldCount(tg::ctorAt(ti, c));

@@ -2052,6 +2052,21 @@ endif()
 # run-eco-run-tests: the eco-run host's own checks (test/eco-run/run-eco-run-tests.sh,
 # plans/eco-run-jit-07-host-binary.md). `full` runs it after the driver CLI checks.
 set(_full_eco_run)
+# The gate of the relations between modules (test/scripts/check-relations.py; plans/spooky-relation-cures.md): each program of
+# test/relations edited with a warm unit cache; no unit may be generated again that the edit has nothing to do with. The cases
+# about the back end compare the keys of the objects that eco-run makes. About half a minute; local only. Needs RELATIONS_ECO (a
+# native eco).
+if(NOT WIN32 AND TARGET eco-run)
+    add_custom_target(relations
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-relations.py --eco $$RELATIONS_ECO
+            --eco-run $<TARGET_FILE:eco-run> --out ${CMAKE_BINARY_DIR}/test/relations
+        DEPENDS eco-run
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the relations gate (an edit must not reach unrelated modules)"
+    )
+endif()
+
 if(NOT WIN32 AND TARGET eco-run AND TARGET eco-boot-native)
     if(ECO_GC_STATS)
         set(_eco_run_stats 1)

@@ -80,7 +80,7 @@ for s in $SEEDS; do
     VARIANTS="$VARIANTS s$s"
 done
 if [ "${SHUFFLE_PROBES:-1}" != 0 ]; then
-    echo "{ $CACHES_OFF, "'"test": { "staleCheck": true, "pruneDead": true, "freshVars": true, "permutePicks": 7 } }' > "$OUT/cfg/probes.json"
+    echo "{ $CACHES_OFF, "'"test": { "staleCheck": true, "pruneDead": true, "freshVars": true, "permutePicks": 15 } }' > "$OUT/cfg/probes.json"
     VARIANTS="$VARIANTS probes"
 fi
 

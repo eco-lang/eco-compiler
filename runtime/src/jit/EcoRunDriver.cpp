@@ -969,7 +969,8 @@ std::string usageText() {
     s += "                              the common ones directly in tier-1 code (default on)\n";
     s += "  ECO_RUN_TIER_HOT_MS=<n>     0 makes every unit hot from its first call (for tests);\n";
     s += "                              any other value is ignored\n";
-    s += "  ECO_JIT_UNIT_MAX_OPS=<n>    unit size cap in ops; 0 = one function per unit\n";
+    s += "  ECO_JIT_UNIT_MAX_OPS=<n>    put functions together in units of up to n ops;\n";
+    s += "                              0, the default, is one function per unit\n";
     s += "  ECO_JIT_LINKER=<l>          jitlink|rtdyld (JITLink is the Linux x86-64 default)\n";
     s += "  ECO_JIT_TLS=0               JIT units call for the TLS words instead of inlining\n";
     s += "  ECO_RUN_CODE_SLAB_MB=<n>    size of the JIT code slab, default 1536, at most 2048\n";

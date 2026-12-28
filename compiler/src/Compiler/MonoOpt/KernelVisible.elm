@@ -40,10 +40,13 @@ The roots are these.
     own type can have variables where the use has types.
   - The type of an effect manager's leaf: declared with the types that
     `Visibility.managerUses` lists for the manager, and deny-all if it lists none.
-  - The types of ports, of the flags a host gives the program, and of the function
-    that makes the flags: deny-all.
+  - The type of the function that makes the flags of an eco/system program: deny-all.
   - Each kernel-owned type (`Visibility.kernelOwned`) in the graph's table of
     constructor shapes: declared, with itself as the listed type.
+
+The types of ports and of the flags that a host gives are no roots. The runtime reads and
+builds those values by the descriptions of their types (`Compiler.GenerateMlir.TypeTable`), which
+say what form each type has.
 
 @docs KvSet, compute, empty
 @docs isVisible, isVisibleCtor, isVisibleInstance
@@ -197,7 +200,7 @@ of the custom types.
 compute : TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> KvSet
 compute typeEnv (Mono.MonoGraph g) =
     ofFacts typeEnv
-        { ctorShapes = g.ctorShapes, flagsType = g.flagsType, flagsDecoder = g.flagsDecoder }
+        { ctorShapes = g.ctorShapes, flagsDecoder = g.flagsDecoder }
         (Array.map (Maybe.map factsOfNode) g.nodes)
 
 
@@ -252,7 +255,7 @@ rootKey ( mode, t ) =
 -}
 ofFacts :
     TypeEnv.GlobalTypeEnv
-    -> { ctorShapes : Mono.LayoutMap (List Mono.CtorShape), flagsType : Maybe Mono.MonoType, flagsDecoder : Maybe Mono.SpecId }
+    -> { ctorShapes : Mono.LayoutMap (List Mono.CtorShape), flagsDecoder : Maybe Mono.SpecId }
     -> Array.Array (Maybe NodeFacts)
     -> KvSet
 ofFacts typeEnv program facts =
@@ -260,9 +263,9 @@ ofFacts typeEnv program facts =
 
 
 {-| Returns the types that kernels see in the program whose nodes have the facts `facts`, by
-`SpecId`: those of the nodes, and those of the flags the program gets.
+`SpecId`: those of the nodes, and that of the function that makes the program's flags.
 -}
-rootsOf : { a | flagsType : Maybe Mono.MonoType, flagsDecoder : Maybe Mono.SpecId } -> Array.Array (Maybe NodeFacts) -> List Root
+rootsOf : { a | flagsDecoder : Maybe Mono.SpecId } -> Array.Array (Maybe NodeFacts) -> List Root
 rootsOf program facts =
     let
         nodeTypeAt : Mono.SpecId -> Maybe ( Mono.MonoType, RepresentationMeets.Via )
@@ -279,14 +282,14 @@ rootsOf program facts =
                 _ ->
                     acc
 
-        -- The type of the flags a host gives the program and that of the flags init, closed deny-all.
         flagsRoots : List Root
         flagsRoots =
-            List.filterMap (Maybe.map (Tuple.pair DenyAll))
-                [ program.flagsType
-                , program.flagsDecoder |> Maybe.andThen nodeTypeAt |> Maybe.map Tuple.first
-                ]
+            case program.flagsDecoder |> Maybe.andThen nodeTypeAt of
+                Just ( t, _ ) ->
+                    [ ( DenyAll, t ) ]
 
+                Nothing ->
+                    []
     in
     Array.foldl
         (\maybeFacts acc ->
@@ -382,11 +385,11 @@ nodeRoots node =
         Mono.MonoTailFunc _ expr _ ->
             exprRoots expr []
 
-        Mono.MonoPortIncoming expr t ->
-            ( DenyAll, t ) :: exprRoots expr []
+        Mono.MonoPortIncoming expr _ ->
+            exprRoots expr []
 
-        Mono.MonoPortOutgoing expr t ->
-            ( DenyAll, t ) :: exprRoots expr []
+        Mono.MonoPortOutgoing expr _ ->
+            exprRoots expr []
 
         Mono.MonoManagerLeaf home t ->
             case Dict.get (ModuleName.toComparableCanonical home) Visibility.managerUses of

@@ -4,7 +4,7 @@ module Compiler.GenerateMlir.UnitsTest exposing (suite)
 the same way. These tests check the division that `Compiler.GenerateMlir.Units` makes.
 
 The fixture is `entries`: 300 specs of module `A` and one constant split off one of them, 3 specs of
-module `B`, a record accessor and a hoisted constant. A _spec_ is one global at one type.
+module `B`, a record accessor and a constant hoisted from `B`. A _spec_ is one global at one type.
 
 What the tests establish:
 
@@ -12,11 +12,13 @@ What the tests establish:
     512 and 1024.
   - "plan: units by home module, bucket and pools": `A` gets two buckets and `B` one, and each
     spec of `A` is in bucket 0 or 1. The accessor is in the synthetic pool and the hoisted constant
-    in the hoist pool. `A_a7_caf_$_7` is in the unit of `A_a7_$_7`. The units are in `UnitId`
+    in `B`'s unit. `A_a7_caf_$_7` is in the unit of `A_a7_$_7`. The units are in `UnitId`
     order, the specs of a unit in the order of their symbols, and the units hold as many specs as
     there are entries.
   - "plan: independent of SpecId order": the same specs registered in reverse order give the same
     units, with the same symbols in the same order.
+  - "plan: hoisted constants do not divide their module": 400 more constants hoisted from `B` leave
+    it with one bucket.
   - "sortOps": three ops come back in the order of their `sym_name`s.
 
 Among what is not tested: that a constant split off a spec is not counted among its module's specs
@@ -29,6 +31,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.GenerateMlir.Units as Units
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
+import Compiler.MonoOpt.CafHoist as CafHoist
 import Dict
 import Expect
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp)
@@ -57,7 +60,7 @@ suite =
                 Expect.all
                     [ \_ -> Expect.equal [ ( "author/proj:A", 2 ), ( "author/proj:B", 1 ) ] (Dict.toList p.buckets)
                     , \_ -> Expect.equal (Maybe.map (\( k, n, _ ) -> ( k, n )) (Dict.get "accessor_x_$_1" unitsOf)) (Just ( 1, "synthetic" ))
-                    , \_ -> Expect.equal (Maybe.map (\( k, n, _ ) -> ( k, n )) (Dict.get "CafHoist_hoist_$_9" unitsOf)) (Just ( 2, "hoisted" ))
+                    , \_ -> Expect.equal (Dict.get "B_hoist_$_9" unitsOf) (Just ( 0, "author/proj:B", 0 ))
                     , \_ -> Expect.equal (Dict.get "A_a7_$_7" unitsOf) (Dict.get "A_a7_caf_$_7" unitsOf)
                     , \_ -> Expect.equal True (List.all (\( k, n, b ) -> k /= 0 || n /= "author/proj:A" || (b == 0 || b == 1)) (Dict.values unitsOf))
                     , \_ ->
@@ -85,6 +88,14 @@ suite =
                             |> List.map (\( u, specs ) -> ( u, List.map (symbolOfSpec es) specs ))
                 in
                 Expect.equal (flat entries) (flat reversed)
+        , test "plan: hoisted constants do not divide their module" <|
+            \_ ->
+                let
+                    hoists =
+                        List.map (\i -> ( Mono.Global (modu "B") (CafHoist.hoistPrefix ++ String.fromInt i), "B_hoist_$_" ++ String.fromInt i )) (List.range 100 499)
+                in
+                Dict.get "author/proj:B" (planOf (entries ++ hoists)).buckets
+                    |> Expect.equal (Just 1)
         , test "sortOps" <|
             \_ ->
                 [ op "b", op "a", op "c" ]
@@ -103,7 +114,7 @@ entries =
         ++ [ ( Mono.Global (modu "A") "a7_caf", "A_a7_caf_$_7" ) ]
         ++ List.map (\i -> ( Mono.Global (modu "B") ("b" ++ String.fromInt i), "B_b" ++ String.fromInt i ++ "_$_" ++ String.fromInt i )) (List.range 0 2)
         ++ [ ( Mono.Accessor "x", "accessor_x_$_1" )
-           , ( Mono.Global (ModuleName.Canonical ( "eco", "hoisted" ) "CafHoist") "hoist", "CafHoist_hoist_$_9" )
+           , ( Mono.Global (modu "B") (CafHoist.hoistPrefix ++ "0"), "B_hoist_$_9" )
            ]
 
 

@@ -857,7 +857,7 @@ void testArmImportCopies() {
             auto mod = e.sourceModule();
             CHILD_CHECK(!!mod);
             const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
-            auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, tp.soloThreshold);
+            auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps);
             CHILD_CHECK(!!facts);
             auto resolved = eco::resolveFeedbackArms(**facts, fb);
             CHILD_CHECK(resolved && resolved->digest == fb->digest && resolved->functions.size() == 1 &&
@@ -913,7 +913,7 @@ void testArmDeclFromExtraction() {
         auto mod = e.sourceModule();
         CHILD_CHECK(!!mod);
         const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
-        auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, tp.soloThreshold);
+        auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps);
         CHILD_CHECK(!!facts);
         const uint32_t u = unitOf(e, "apply1");
         auto m = eco::buildUnitModuleFor(*mod, **facts, e.plan(), u, {"T4", "T0", descOf("T4")});
@@ -946,7 +946,7 @@ void testArmsAddNoInstruction() {
             auto mod = e.sourceModule();
             CHILD_CHECK(!!mod);
             const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
-            auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, tp.soloThreshold);
+            auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps);
             CHILD_CHECK(!!facts);
             auto resolved = eco::resolveFeedbackArms(**facts, e.profileFeedback(u));
             CHILD_CHECK(resolved != nullptr);
@@ -1117,13 +1117,13 @@ void testNoCallNoSafepoint() {
 void testHashesEqualAcrossTiers() {
     inChild([] {
         LoadOptions o = profileOptions(UnitProfiling::Targets);
-        unsetenv("ECO_JIT_UNIT_MAX_OPS");   // the default size, so a unit can have several members
+        setenv("ECO_JIT_UNIT_MAX_OPS", "1024", 1);   // so a unit can have several members
         LOAD_OR_FAIL(p, siteFixture(), o);
         LazyEngine &e = *p->engine;
         auto mod = e.sourceModule();
         CHILD_CHECK(!!mod);
         const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
-        auto tierFacts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, tp.soloThreshold);
+        auto tierFacts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps);
         CHILD_CHECK(!!tierFacts);
         uint32_t compared = 0;
         for (uint32_t u = 0; u < e.plan().units.size(); ++u) {
@@ -1448,7 +1448,7 @@ void testHashMismatchNoArms() {
         auto mod = e.sourceModule();
         CHILD_CHECK(!!mod);
         const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
-        auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, tp.soloThreshold);
+        auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps);
         CHILD_CHECK(!!facts);
         auto good = eco::resolveFeedbackArms(**facts, e.profileFeedback(u));
         CHILD_CHECK(good != nullptr && good->functions.size() == 1);

@@ -524,7 +524,7 @@ module {
                                    "owned=x\x1fy\n"
                                    "lowering.optLevel=2\n"
                                    "lowering.flavour=Jit\n"
-                                   "lowering.unitMaxOps=1024\n"
+                                   "lowering.unitMaxOps=0\n"
                                    "lowering.functionSections=1\n"
                                    "lowering.dataSliceGlobals=0\n"
                                    "lowering.jitInlineTls=0\n";

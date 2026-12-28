@@ -2185,7 +2185,7 @@ struct EcoSpanTemplatePass
             int64_t k = *a.getKind();
             FlatSymbolRefAttr &sym = helpers[k];
             if (!sym) {
-                std::string name = "__eco_list_append_k" + std::to_string(k);
+                std::string name = kListAppendHelper + std::to_string(k);
                 if (!m.lookupSymbol<func::FuncOp>(name)) {
                     OpBuilder fb(ctx);
                     fb.setInsertionPointToEnd(m.getBody());

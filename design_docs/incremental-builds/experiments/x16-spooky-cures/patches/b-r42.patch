@@ -1,0 +1,493 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/IR/Mono.elm src/Compiler/IR/Mono.elm
+--- /tmp/ic/tree/compiler/src/Compiler/IR/Mono.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/IR/Mono.elm	2026-12-27 17:08:10.325304026 +0000
+@@ -3529,6 +3529,7 @@
+         , lssMemberHashes : Dict Int Int
+         , nameCensus : Dict String Int
+         , listCallbacks : Dict Int CallbackStamp
++        , memberHomes : Dict Int (List SpecId) -- the specs whose own source holds the closures of a member
+         , repr : ReprInfo -- what the representation passes changed
+         }
+ 
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Prune.elm src/Compiler/Monomorphize/Prune.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Prune.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/Monomorphize/Prune.elm	2026-12-27 17:09:08.149034764 +0000
+@@ -1,4 +1,4 @@
+-module Compiler.Monomorphize.Prune exposing (pruneUnreachableSpecs, pruneAfterInline, restrictToSccEdges)
++module Compiler.Monomorphize.Prune exposing (pruneUnreachableSpecs, pruneAfterInline, restrictToSccEdges, soleHome, withMemberHomes)
+ 
+ {-| Some specializations in a monomorphized graph are reached by no code: ones that
+ monomorphization made without a use for them in the end, and ones whose uses inlining
+@@ -23,11 +23,12 @@
+ and leaves the graph's `callEdges` holding only the edges inside a strongly
+ connected component (`restrictToSccEdges`).
+ 
+-@docs pruneUnreachableSpecs, pruneAfterInline, restrictToSccEdges
++@docs pruneUnreachableSpecs, pruneAfterInline, restrictToSccEdges, soleHome, withMemberHomes
+ 
+ -}
+ 
+ import Array exposing (Array)
++import Compiler.Elm.ModuleName as ModuleName
+ import Compiler.IR.Mono as Mono
+ import Compiler.IR.Mono.Traverse as Traverse
+ import Compiler.IR.Typed.TypeEnv as TypeEnv
+@@ -36,6 +37,8 @@
+ import Compiler.Monomorphize.State as State
+ import Data.BitSet as BitSet exposing (BitSet)
+ import Data.Graph as Graph
++import Dict exposing (Dict)
++import Hash
+ import Kv
+ 
+ 
+@@ -147,9 +150,14 @@
+ -}
+ pruneAfterInline : Mono.MonoGraph -> Mono.MonoGraph
+ pruneAfterInline ((Mono.MonoGraph record) as graph) =
++    let
++        edges =
++            Traverse.collectSpecEdges record.nodes
++                |> Array.indexedMap (\specId entry -> Maybe.map (\es -> es ++ calledHomes graph specId) entry)
++    in
+     case
+         pruneUnreachableWith
+-            (Traverse.collectSpecEdges record.nodes)
++            edges
+             { node = identity
+             , tipe = identity
+             , hasResidual = always False
+@@ -161,6 +169,173 @@
+             Mono.MonoGraph { pruned | callEdges = restrictToSccEdges pruned.callEdges }
+ 
+ 
++{-| Returns the home specs (`soleHome`) of the members that the node of `specId` can call
++directly: the one member of a callee's or a callback's type. `AbiCloning` makes such a call
++go to the closure in the home spec, so that spec must stay, also when inlining has
++copied its body everywhere.
++-}
++calledHomes : Mono.MonoGraph -> Mono.SpecId -> List Mono.SpecId
++calledHomes ((Mono.MonoGraph record) as graph) specId =
++    let
++        note e acc =
++            case Mono.singletonHeadMember (Mono.typeOf e) |> Maybe.andThen (soleHome graph) of
++                Just h ->
++                    if h == specId || List.member h acc then
++                        acc
++
++                    else
++                        h :: acc
++
++                Nothing ->
++                    acc
++
++        takesCallback f =
++            case f of
++                Mono.MonoVarKernel _ _ _ _ _ ->
++                    True
++
++                Mono.MonoVarGlobal _ callee _ ->
++                    case Array.get callee record.registry.reverseMapping |> Maybe.andThen identity of
++                        Just ( Mono.Global (ModuleName.Canonical _ m) _, _ ) ->
++                            m == "List" || m == "Elm.JsArray" || m == "String"
++
++                        _ ->
++                            False
++
++                _ ->
++                    False
++
++        step acc expr =
++            case expr of
++                Mono.MonoCall _ func args _ _ ->
++                    if takesCallback func then
++                        List.foldl note acc args
++
++                    else
++                        case func of
++                            Mono.MonoVarGlobal _ _ _ ->
++                                acc
++
++                            _ ->
++                                note func acc
++
++                _ ->
++                    acc
++
++        ofExpr e =
++            Traverse.foldExprAccFirst step [] e
++    in
++    case Array.get specId record.nodes |> Maybe.andThen identity of
++        Just (Mono.MonoDefine e _) ->
++            ofExpr e
++
++        Just (Mono.MonoTailFunc _ e _) ->
++            ofExpr e
++
++        Just (Mono.MonoPortIncoming e _) ->
++            ofExpr e
++
++        Just (Mono.MonoPortOutgoing e _) ->
++            ofExpr e
++
++        _ ->
++            []
++
++
++{-| Returns the one spec that every closure of member `m` is a copy from, when the type of
++that spec proves that there can be no other: no parameter and no result has an arrow in it.
++Specs of one global that differ only in lambda sets share their members, and a type
++without such arrows has no lambda sets to differ in.
++-}
++soleHome : Mono.MonoGraph -> Int -> Maybe Mono.SpecId
++soleHome (Mono.MonoGraph record) m =
++    case Dict.get m record.memberHomes of
++        Just [ h ] ->
++            case Array.get h record.registry.reverseMapping |> Maybe.andThen identity of
++                Just ( _, t ) ->
++                    if arrowFreeSpine t then
++                        Just h
++
++                    else
++                        Nothing
++
++                Nothing ->
++                    Nothing
++
++        _ ->
++            Nothing
++
++
++{-| Returns whether no parameter and no final result of `t` has an arrow in it.
++-}
++arrowFreeSpine : Mono.MonoType -> Bool
++arrowFreeSpine t =
++    case t of
++        Mono.MFunction _ params ret ->
++            List.all (\p -> List.isEmpty (Mono.arrowAnnosInOrder (Hash.value p))) params && arrowFreeSpine (Hash.value ret)
++
++        _ ->
++            List.isEmpty (Mono.arrowAnnosInOrder t)
++
++
++{-| Returns the graph with `memberHomes` filled in from its closures. It is for the graph
++before inlining, when a closure is still only in the spec whose source holds it.
++-}
++withMemberHomes : Mono.MonoGraph -> Mono.MonoGraph
++withMemberHomes (Mono.MonoGraph record) =
++    let
++        ofNode specId node acc =
++            let
++                step a expr =
++                    case expr of
++                        Mono.MonoClosure info _ _ ->
++                            case info.lssMember of
++                                Just m ->
++                                    Dict.update m
++                                        (\v ->
++                                            case v of
++                                                Just ((h :: _) as hs) ->
++                                                    if h == specId then
++                                                        v
++
++                                                    else
++                                                        Just (specId :: hs)
++
++                                                _ ->
++                                                    Just [ specId ]
++                                        )
++                                        a
++
++                                Nothing ->
++                                    a
++
++                        _ ->
++                            a
++            in
++            case node of
++                Just (Mono.MonoDefine e _) ->
++                    Traverse.foldExprAccFirst step acc e
++
++                Just (Mono.MonoTailFunc _ e _) ->
++                    Traverse.foldExprAccFirst step acc e
++
++                Just (Mono.MonoPortIncoming e _) ->
++                    Traverse.foldExprAccFirst step acc e
++
++                Just (Mono.MonoPortOutgoing e _) ->
++                    Traverse.foldExprAccFirst step acc e
++
++                _ ->
++                    acc
++    in
++    Mono.MonoGraph
++        { record
++            | memberHomes =
++                Array.foldl (\node ( i, acc ) -> ( i + 1, ofNode i node acc )) ( 0, Dict.empty ) record.nodes
++                    |> Tuple.second
++        }
++
++
+ {-| Returns `edges` with only the edges whose two ends lie in the same strongly
+ connected component, self-loops included. Each row keeps its order and its
+ `Nothing` or `Just`, and a target outside the array's range is dropped.
+@@ -438,5 +613,6 @@
+         , lssMemberHashes = record.lssMemberHashes
+         , nameCensus = record.nameCensus
+         , listCallbacks = record.listCallbacks
++        , memberHomes = record.memberHomes
+         , repr = record.repr
+         }
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm src/Compiler/Monomorphize/Solver/Monomorphize.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-27 17:08:10.329304284 +0000
+@@ -5985,6 +5985,7 @@
+         , lssMemberHashes = Dict.empty
+         , nameCensus = Dict.empty
+         , listCallbacks = Dict.empty
++        , memberHomes = Dict.empty
+         , repr = Mono.emptyReprInfo
+         }
+ 
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Subst/Monomorphize.elm src/Compiler/Monomorphize/Subst/Monomorphize.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Subst/Monomorphize.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/Monomorphize/Subst/Monomorphize.elm	2026-12-27 17:08:10.325304026 +0000
+@@ -311,6 +311,7 @@
+         , lssMemberHashes = Dict.empty
+         , nameCensus = Dict.empty
+         , listCallbacks = Dict.empty
++        , memberHomes = Dict.empty
+         , repr = Mono.emptyReprInfo
+         }
+ 
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/AbiCloning.elm src/Compiler/MonoOpt/AbiCloning.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/AbiCloning.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/AbiCloning.elm	2026-12-27 17:09:08.149034764 +0000
+@@ -99,6 +99,7 @@
+ import Compiler.IR.Mono.StableNames as StableNames
+ import Compiler.IR.Mono.Traverse as MonoTraverse
+ import Compiler.MonoOpt.ListCombinators as ListCombinators
++import Compiler.Monomorphize.Prune as Prune
+ import Data.NonEmptyList as NE
+ import Dict exposing (Dict)
+ import Hash exposing (Hashed)
+@@ -322,6 +323,7 @@
+     { member : Int
+     , adopted : Bool
+     , instance : Instance
++    , spec : Mono.SpecId
+     }
+ 
+ 
+@@ -366,14 +368,49 @@
+                         Maybe.map (rowsOfNode names (ownerSymbol record.registry specId) specId) maybeNode
+                     )
+     in
+-    List.foldl (\ofNode acc -> List.foldl fileRow acc ofNode)
+-        Dict.empty
+-        (if reverseWalk then
+-            List.reverse rows
++    let
++        mode =
++            Maybe.withDefault 0 (Dict.get "abiMode" record.nameCensus)
+ 
+-         else
+-            rows
+-        )
++        ordered =
++            if reverseWalk then
++                List.reverse rows
++
++            else
++                rows
++
++        -- Rows of the sole homes first, then the check of the other copies against them.
++        ( filed, others ) =
++            List.foldl
++                (\ofNode st ->
++                    List.foldl
++                        (\row ( acc, rest ) ->
++                            if row.adopted || mode == 2 then
++                                ( fileRow row acc, rest )
++
++                            else
++                                case Prune.soleHome graph row.member of
++                                    Just h ->
++                                        if h == row.spec then
++                                            ( fileRow row acc, rest )
++
++                                        else
++                                            ( acc, row :: rest )
++
++                                    Nothing ->
++                                        if mode == 1 then
++                                            ( fileRow row acc, rest )
++
++                                        else
++                                            ( Dict.insert row.member { blocked = True, blockedBy = Nothing, buckets = Dict.empty } acc, rest )
++                        )
++                        st
++                        ofNode
++                )
++                ( Dict.empty, [] )
++                ordered
++    in
++    List.foldl checkCopy filed others
+         |> Dict.map (\_ mi -> { mi | buckets = Dict.map (\_ gs -> sortGroups gs) mi.buckets })
+ 
+ 
+@@ -383,7 +420,29 @@
+ -}
+ rowsOfNode : PrintNames -> String -> Mono.SpecId -> Mono.MonoNode -> List Row
+ rowsOfNode names symbol specId node =
+-    List.reverse (collectNode specId node { rows = [], names = names, owner = symbol, ordinal = 0 }).rows
++    List.reverse (collectNode specId node { rows = [], names = names, owner = symbol, ordinal = 0, spec = specId }).rows
++
++
++{-| Checks a copy of a closure, made by inlining, against the instance in the closure's home
++spec, which is the one a stamp names. Inlining keeps a closure's captures, so the two
++must agree on them. Where they do not, the group is not used.
++-}
++checkCopy : Row -> Dict Int MemberInfo -> Dict Int MemberInfo
++checkCopy row index =
++    let
++        inst =
++            row.instance
++
++        check g =
++            if sameSignatureLayout g.rep inst && not (sameCaptureLayout g.rep inst) then
++                { g | unanimous = False }
++
++            else
++                g
++    in
++    Dict.update row.member
++        (Maybe.map (\mi -> { mi | buckets = Dict.map (\_ gs -> List.map check gs) mi.buckets }))
++        index
+ 
+ 
+ {-| Files a row in the index. An adopted identity replaces its member's entry with
+@@ -495,6 +554,7 @@
+     , names : PrintNames
+     , owner : String
+     , ordinal : Int
++    , spec : Mono.SpecId
+     }
+ 
+ 
+@@ -652,6 +712,7 @@
+                 Just ( m, isAdopted ) ->
+                     { member = m
+                     , adopted = isAdopted
++                    , spec = acc.spec
+                     , instance =
+                         { lambdaId = closureInfo.lambdaId
+                         , captureTypes = List.map (\( _, e, _ ) -> Mono.typeOf e) closureInfo.captures
+@@ -865,6 +926,7 @@
+     , census : Bool
+     , report : Bool -- fill the six report tallies of `AbiCloningStats`
+     , forwarders : Dict ( Name, Name, Name ) (List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType )) -- see kernelForwarders
++    , mode : Int -- prototype switch
+     , charOk : Bool -- a partial application may hold a Char: True for template callbacks
+     }
+ 
+@@ -992,6 +1054,7 @@
+                       , memberKinds = record.lssMemberKinds
+                       , forwarders = kernelForwarders reverseWalk record.registry record.nodes
+                       , charOk = False
++                      , mode = Maybe.withDefault 0 (Dict.get "abiMode" record.nameCensus)
+                       , srcIndex =
+                             if census then
+                                 collectSrcIndex record.nodes
+@@ -1736,7 +1799,13 @@
+ stampCall index ctx region func args resultType callInfo =
+     case Mono.typeOf func of
+         Mono.MFunction (Mono.LSet [ m ]) fargs fret ->
+-            stampSingletonCall index ctx region func args resultType callInfo m (List.map Hash.value fargs) (Hash.value fret)
++            case ( func, ctx.mode == 2 ) of
++                ( Mono.MonoVarGlobal _ specId _, False ) ->
++                    -- The callee is known, so no index is needed.
++                    ( Mono.MonoCall region func args resultType (stampOwnFirstStage ctx specId (List.length args) callInfo), ctx )
++
++                _ ->
++                    stampSingletonCall index ctx region func args resultType callInfo m (List.map Hash.value fargs) (Hash.value fret)
+ 
+         calleeType ->
+             stampUnresolvedCall index ctx region func args resultType callInfo (Mono.headAnno calleeType)
+@@ -2236,6 +2305,28 @@
+         ++ byCount stats.siteDeclines
+ 
+ 
++{-| Stamps a call of a global that supplies more arguments than its function takes: the
++first stage is that function. A call that supplies just its arguments is a direct call, which
++reads no stamp, so it gets none.
++-}
++stampOwnFirstStage : StampCtx -> Mono.SpecId -> Int -> Mono.CallInfo -> Mono.CallInfo
++stampOwnFirstStage ctx specId argCount callInfo =
++    case ( specFunctionRow specId ctx, Array.get specId ctx.specGlobals |> Maybe.andThen identity ) of
++        ( Just ( params, ret ), Just ( Mono.Global home _, _ ) ) ->
++            if argCount > List.length params && not (List.isEmpty params) then
++                { callInfo
++                    | captureAbi = Just { captureTypes = [], paramTypes = params, returnType = ret }
++                    , fastEvaluator = Just (Mono.AnonymousLambda home (negate specId - 1))
++                    , fastEvaluatorSpec = Just specId
++                }
++
++            else
++                callInfo
++
++        _ ->
++            callInfo
++
++
+ {-| Decides a call whose callee type's outermost arrow, from `fargs` to `fret`,
+ is annotated with the singleton set of member `m`, as `stampCall` describes.
+ -}
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/InlineSimplify.elm src/Compiler/MonoOpt/InlineSimplify.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/InlineSimplify.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/InlineSimplify.elm	2026-12-27 17:08:32.982765866 +0000
+@@ -1329,6 +1329,7 @@
+         , lssMemberHashes = lssMemberHashes
+         , nameCensus = nameCensus
+         , listCallbacks = Dict.empty
++        , memberHomes = Dict.empty
+         , repr = repr
+         }
+     , metrics
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Pipeline/Steps.elm src/Compiler/Pipeline/Steps.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Pipeline/Steps.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/Pipeline/Steps.elm	2026-12-27 17:08:32.986766125 +0000
+@@ -799,6 +799,19 @@
+ -}
+ inline : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoInlineSimplify.Metrics )
+ inline ecoConfig monoGraph0 =
++    inlineBodies ecoConfig monoGraph0
++        |> Tuple.mapFirst
++            (\(Mono.MonoGraph after) ->
++                case Prune.withMemberHomes monoGraph0 of
++                    Mono.MonoGraph before ->
++                        Mono.MonoGraph { after | memberHomes = before.memberHomes }
++            )
++
++
++{-| What `inline` does to the bodies.
++-}
++inlineBodies : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoInlineSimplify.Metrics )
++inlineBodies ecoConfig monoGraph0 =
+     let
+         effectiveInlineConfig =
+             case ListTemplate.blacklist ecoConfig of
+@@ -987,7 +1000,12 @@
+ on their order.
+ -}
+ globalOptCore : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoGlobalOptimize.GlobalOptStats )
+-globalOptCore ecoConfig simplifiedGraph =
++globalOptCore ecoConfig (Mono.MonoGraph given) =
++    let
++        -- Prototype switch: 8 keeps the old rule for the members without a sole home, 16 the old rule for all.
++        simplifiedGraph =
++            Mono.MonoGraph { given | nameCensus = Dict.insert "abiMode" (ecoConfig.test.permutePicks // 8) given.nameCensus }
++    in
+     MonoGlobalOptimize.globalOptimizeWithStats
+         (Bitwise.and ecoConfig.test.permutePicks 4 /= 0)
+         ecoConfig.mono.lss.stamp.census

@@ -104,28 +104,6 @@ unsigned importLeafMaxOps() {
     return k;
 }
 
-/// Returns the inline threshold to stamp on solo callees, from `ECO_SPLIT_SOLO_INLINE_THRESHOLD`,
-/// or 15225 by default; 0 turns the stamp off. The variable is read once.
-unsigned soloInlineThreshold() {
-    static const unsigned t = [] {
-        if (const char *e = ::getenv("ECO_SPLIT_SOLO_INLINE_THRESHOLD"))
-            return (unsigned)strtoul(e, nullptr, 10);
-        return 15225u;
-    }();
-    return t;
-}
-
-/// Appends the entry `[key, value]` to `op`'s `passthrough` attribute, creating it if there is
-/// none.
-void addPassthroughValue(Operation *op, StringRef key, StringRef value) {
-    Builder b(op->getContext());
-    SmallVector<Attribute> pt;
-    if (auto a = op->getAttrOfType<ArrayAttr>("passthrough"))
-        pt.append(a.begin(), a.end());
-    pt.push_back(b.getArrayAttr({b.getStringAttr(key), b.getStringAttr(value)}));
-    op->setAttr("passthrough", b.getArrayAttr(pt));
-}
-
 /// Returns whether `op`'s `passthrough` attribute has the valueless entry `gc-leaf-function`.
 bool isGcLeafOp(Operation *op) {
     if (auto pt = op->getAttrOfType<ArrayAttr>("passthrough"))
@@ -357,10 +335,10 @@ struct SplitFacts {
     std::vector<uint64_t> cost;
     /// The settings, as in `SplitFactsParams`.
     bool imports = false;
-    unsigned leafMaxOps = 0, soloThreshold = 0;
-    /// Per node, whether it is a solo callee, whether it is a `$cap` function judged too big to
-    /// import, and whether its address is taken.
-    std::vector<char> solo, capTooBig, addressTaken;
+    unsigned leafMaxOps = 0;
+    /// Per node, whether it is a `$cap` function judged too big to import, and whether its address
+    /// is taken.
+    std::vector<char> capTooBig, addressTaken;
     /// Whether any symbol refers to `eco_enable_list_chunks`, which says that the program may build
     /// chunked lists. Each piece then gets the module flag `eco-list-chunks`, since it may not hold
     /// that reference itself.
@@ -399,7 +377,6 @@ namespace {
 /// was found set.
 std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
                                               unsigned leafMaxOps,
-                                              unsigned soloThreshold,
                                               const std::atomic<bool> *cancel = nullptr,
                                               bool serial = false,
                                               const symscan::ProgramScan *scan = nullptr) {
@@ -412,7 +389,6 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
     F->ctx = src.getContext();
     F->imports = imports;
     F->leafMaxOps = leafMaxOps;
-    F->soloThreshold = soloThreshold;
     MLIRContext *ctx = src.getContext();
     symscan::ProgramScan own;
     if (!scan) {
@@ -438,37 +414,6 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
     for (uint32_t i : defFns) {
         scanOf[i] = scan->find(g.nodes[i].name);
         cost[i] = scanOf[i]->ops;
-    }
-
-    // Solo callees. `bad` marks a node that is referred to in any way but by `Call` edges from one
-    // other defined function.
-    std::vector<char> &solo = F->solo;
-    solo.assign(n, 0);
-    if (soloThreshold > 0) {
-        std::vector<int> caller(n, -1);
-        std::vector<char> bad(n, 0);
-        for (uint32_t t : g.extraRoots)
-            bad[t] = 1;
-        for (uint32_t i = 0; i < n; ++i)
-            for (uint32_t e = g.outBegin[i]; e < g.outBegin[i + 1]; ++e) {
-                uint32_t t = g.outTarget[e];
-                if (symgraph::takesAddress(g.outKind[e]) || t == i ||
-                    caller[t] >= 0 || !g.nodes[i].isFunc ||
-                    !g.nodes[i].isDef)
-                    bad[t] = 1;
-                else
-                    caller[t] = (int)i;
-            }
-        // That one function may still call it from several places.
-        for (uint32_t t = 0; t < n; ++t) {
-            if (bad[t] || caller[t] < 0 || !g.nodes[t].isFunc || !g.nodes[t].isDef || !isGcLeafOp(g.nodes[t].op) ||
-                g.nodes[t].name.getValue() == "main")
-                continue;
-            const symscan::SymbolScan &by = *scanOf[caller[t]];
-            solo[t] = llvm::count_if(by.calls, [&](const symscan::Call &c) {
-                return (c.bits & symscan::CallHasCallee) && by.names[c.name] == g.nodes[t].name;
-            }) == 1;
-        }
     }
 
     // `$cap` bodies estimated to have more instructions than the backend's prepass inlines. They
@@ -509,7 +454,7 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
 /// What `buildModuleFromRoles` does with the symbols that a module owns.
 enum class OwnedOps {
     Move, ///< Leaves them out and lists them in `BuiltModule::moves`.
-    Clone, ///< Clones them, solo stamp included.
+    Clone, ///< Clones them.
 };
 
 /// A module made by `buildModuleFromRoles`, with what its caller must still do.
@@ -558,7 +503,6 @@ void buildModuleFromRoles(const SplitFacts &F,
         return faultCovered &&
                (StringRef(faultCovered) == "*" || name == faultCovered);
     };
-    const unsigned soloThreshold = F.soloThreshold;
 
     OpBuilder b(ctx);
     ModuleOp m = ModuleOp::create(src.getLoc());
@@ -576,18 +520,11 @@ void buildModuleFromRoles(const SplitFacts &F,
             if (owned == OwnedOps::Move) {
                 out.moves.push_back({i, last});
             } else {
-                Operation *c = b.clone(*op);
-                if (F.solo[i])
-                    addPassthroughValue(c, "function-inline-threshold",
-                                        std::to_string(soloThreshold));
-                last = c;
+                last = b.clone(*op);
             }
             break;
         case 2: {
             Operation *c = b.clone(*op);
-            if (F.solo[i])
-                addPassthroughValue(c, "function-inline-threshold",
-                                    std::to_string(soloThreshold));
             cast<LLVM::LLVMFuncOp>(c).setLinkage(
                 LLVM::Linkage::AvailableExternally);
             // The backend may turn the copy back into a declaration, which must then be known as a
@@ -869,9 +806,6 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
                 op->moveAfter(after);
             else
                 op->moveBefore(body, body->begin());
-            if (F.solo[i])
-                addPassthroughValue(op, "function-inline-threshold",
-                                    std::to_string(F.soloThreshold));
             prevAnchor = anchor;
             prevMoved = op;
             first = false;
@@ -927,9 +861,7 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
         llvm::errs() << "[mlir-split] N=" << N << " defined=" << defFns.size()
                      << " imports(min/avg/max)=" << imin << "/" << isum / N
                      << "/" << imax << " leafImports(avg/max)=" << lsum / N
-                     << "/" << lmax0 << " solo="
-                     << std::count(F.solo.begin(), F.solo.end(), 1)
-                     << " exports=" << exps
+                     << "/" << lmax0 << " exports=" << exps
                      << " decls=" << decls << " ops(min/max)=" << lmin << "/"
                      << lmax << " chunks=" << F.listChunks
                      << " build=" << secs(F.started) << "s\n";
@@ -953,7 +885,6 @@ SplitFactsParams splitFactsParamsForLevel(unsigned optLevel) {
     SplitFactsParams p;
     p.imports = optLevel > 0 && capInlineMaxInsts() != 0;
     p.leafMaxOps = optLevel > 0 ? importLeafMaxOps() : 0;
-    p.soloThreshold = optLevel > 0 ? soloInlineThreshold() : 0;
     return p;
 }
 
@@ -976,7 +907,7 @@ namespace {
 
 /// The first bytes of encoded facts: the name of the format and its version. Bytes with another
 /// version are refused, so the number must change whenever the format does.
-constexpr llvm::StringLiteral kFactsMagic("eco-split-facts=2\n");
+constexpr llvm::StringLiteral kFactsMagic("eco-split-facts=3\n");
 /// The flags of a `symgraph::Node`, as bits combined with `|`. They are stored in encoded facts, so
 /// changing one changes the format.
 enum NodeBits : uint8_t { kFunc = 1, kGlobal = 2, kDef = 4, kInterposable = 8, kLocalGlobal = 16 };
@@ -1034,7 +965,6 @@ std::string encodeSplitFacts(const SplitFacts &F) {
     w.raw(kFactsMagic);
     w.u8(F.imports ? 1 : 0);
     w.u32(F.leafMaxOps);
-    w.u32(F.soloThreshold);
     w.u8(F.listChunks ? 1 : 0);
     w.u32((uint32_t)F.n);
     for (const symgraph::Node &n : F.g.nodes) {
@@ -1048,7 +978,6 @@ std::string encodeSplitFacts(const SplitFacts &F) {
     w.u32s(F.g.extraTakes);
     w.u32s(F.defFns);
     w.u64s(F.cost);
-    w.u8s(F.solo);
     w.u8s(F.capTooBig);
     w.u8s(F.addressTaken);
     w.u32((uint32_t)F.nonSymbol.size());
@@ -1067,7 +996,6 @@ llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFactsUnbound(MLIRContext 
     F->ctx = ctx;
     F->imports = r.flag();
     F->leafMaxOps = r.u32();
-    F->soloThreshold = r.u32();
     F->listChunks = r.flag();
     const uint32_t n = r.count(5);
     std::vector<std::string> names(n);
@@ -1084,7 +1012,7 @@ llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFactsUnbound(MLIRContext 
     g.extraTakes = r.u32s();
     F->defFns = r.u32s();
     F->cost = r.u64s();
-    std::vector<uint8_t> solo = r.u8s(), capTooBig = r.u8s(), addressTaken = r.u8s();
+    std::vector<uint8_t> capTooBig = r.u8s(), addressTaken = r.u8s();
     const uint32_t nonSymbol = r.u32();
     if (!r.atEnd())
         return bad("truncated, malformed or trailing bytes");
@@ -1102,9 +1030,9 @@ llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFactsUnbound(MLIRContext 
         for (uint32_t x : *v)
             if (x >= n)
                 return bad("node index out of range");
-    if (F->cost.size() != n || solo.size() != n || capTooBig.size() != n || addressTaken.size() != n)
+    if (F->cost.size() != n || capTooBig.size() != n || addressTaken.size() != n)
         return bad("per-node arrays of the wrong size");
-    for (const std::vector<uint8_t> *v : {&solo, &capTooBig, &addressTaken})
+    for (const std::vector<uint8_t> *v : {&capTooBig, &addressTaken})
         for (uint8_t x : *v)
             if (x > 1)
                 return bad("a flag is not 0 or 1");
@@ -1126,7 +1054,6 @@ llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFactsUnbound(MLIRContext 
             return bad("the defined functions do not match the nodes");
     }
     F->n = n;
-    F->solo.assign(solo.begin(), solo.end());
     F->capTooBig.assign(capTooBig.begin(), capTooBig.end());
     F->addressTaken.assign(addressTaken.begin(), addressTaken.end());
     F->unboundNonSymbol = nonSymbol;
@@ -1184,7 +1111,7 @@ bool splitFactsEqual(const SplitFacts &a, const SplitFacts &b, std::string &why)
         why = what;
         return false;
     };
-    if (a.imports != b.imports || a.leafMaxOps != b.leafMaxOps || a.soloThreshold != b.soloThreshold)
+    if (a.imports != b.imports || a.leafMaxOps != b.leafMaxOps)
         return differ("parameters");
     if (a.listChunks != b.listChunks)
         return differ("listChunks");
@@ -1206,8 +1133,6 @@ bool splitFactsEqual(const SplitFacts &a, const SplitFacts &b, std::string &why)
         return differ("defFns");
     if (a.cost != b.cost)
         return differ("cost");
-    if (a.solo != b.solo)
-        return differ("solo");
     if (a.capTooBig != b.capTooBig)
         return differ("capTooBig");
     if (a.addressTaken != b.addressTaken)
@@ -1219,10 +1144,9 @@ bool splitFactsEqual(const SplitFacts &a, const SplitFacts &b, std::string &why)
 
 llvm::Expected<std::unique_ptr<SplitFacts>>
 buildSplitFacts(ModuleOp module, bool imports, unsigned leafMaxOps,
-                unsigned soloThreshold, const std::atomic<bool> *cancel,
-                bool serial, const symscan::ProgramScan *scan) {
+                const std::atomic<bool> *cancel, bool serial, const symscan::ProgramScan *scan) {
     std::unique_ptr<SplitFacts> facts = computeSplitFacts(
-        module, imports, leafMaxOps, soloThreshold, cancel, serial, scan);
+        module, imports, leafMaxOps, cancel, serial, scan);
     if (!facts)
         return llvm::make_error<LoweringCancelled>();
     return std::move(facts);
@@ -1646,8 +1570,7 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
                             base.parallelOpt == ParallelOpt::Cgu;
         std::unique_ptr<SplitFacts> facts = computeSplitFacts(
             module, imports,
-            cguOpt ? importLeafMaxOps() : 0,
-            cguOpt ? soloInlineThreshold() : 0);
+            cguOpt ? importLeafMaxOps() : 0);
         auto planOr = buildPartitions(*facts, N);
         if (!planOr)
             return planOr.takeError();

@@ -622,7 +622,7 @@ descsToTable mlirModule =
                             in
                             { a2
                                 | types =
-                                    [ id, 8, sym "field" op |> Maybe.map rankOf |> Maybe.withDefault -1, nullIdx, valueIdx, modBy 2 word, word // 2 ]
+                                    [ id, 8, sym "field" op |> Maybe.map rankOf |> Maybe.withDefault -1, nullIdx, valueIdx, modBy 2 word, modBy 1024 (word // 2), word // 2048 ]
                                         :: a2.types
                             }
 

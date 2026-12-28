@@ -895,7 +895,7 @@ void buildGraph(const std::vector<const EcoTypeDesc*>& canon, DescGraph& out) {
             uint32_t valueName = strs.str(names ? names[1] : nullptr);
             if (nullName >= (1u << 20)) descFatal(d, "a nullable type's constructor name index does not fit 20 bits");
             t.data.nullable.field_type_id = idOf(d->a);
-            t.data.nullable.null_name = nullName | ((d->n & 0x7FFu) << 20);
+            t.data.nullable.null_name = nullName | ((d->n & 0xFFFu) << 20);
             t.data.nullable.value_name = valueName;
             break;
         }

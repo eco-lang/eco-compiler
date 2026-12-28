@@ -328,12 +328,17 @@ mlir::OwningOpRef<mlir::ModuleOp> prepareInParts(llvm::StringRef bytes, mlir::ML
             llvm::errs() << options.fatalPrefix << "not lowered in parts: " << why << "\n";
         return nullptr;
     }
-    if (options.verbose)
-        llvm::errs() << options.fatalPrefix << "lowered in parts: " << st.parts << ", " << st.loweredHits
-                     << " of them from the cache; seconds: "
-                     << llvm::format("parse %.2f, early %.2f, exchange %.2f, late %.2f, splice %.2f, link %.2f, "
-                                     "program %.2f\n",
-                                     st.parse, st.early, st.exchange, st.late, st.splice, st.link, st.program);
+    if (options.verbose) {
+        // Written at once, because another thread may be writing a line of its own.
+        std::string line;
+        llvm::raw_string_ostream(line)
+            << options.fatalPrefix << "lowered in parts: " << st.parts << ", " << st.loweredHits
+            << " of them from the cache; seconds: "
+            << llvm::format("parse %.2f, early %.2f, exchange %.2f, late %.2f, splice %.2f, link %.2f, "
+                            "program %.2f\n",
+                            st.parse, st.early, st.exchange, st.late, st.splice, st.link, st.program);
+        llvm::errs() << line;
+    }
     eco::prepareSplitSource(**parts, options.scan.get());
     if (options.recipe)
         *options.recipe = (kRecipeMagic + llvm::toHex(st.loweredKeys, /*LowerCase=*/true) + "\n").str();
@@ -937,7 +942,7 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
                 if (!missed.empty())
                     line += "; missed:" + missed + " (stored after start)";
             }
-            llvm::errs() << line << "\n";
+            llvm::errs() << line + "\n";
         }
     }
     return std::move(linked);

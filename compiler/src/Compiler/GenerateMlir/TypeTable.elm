@@ -73,7 +73,8 @@ refers to a type holds the symbol of its descriptor:
     `[[tag, name, bare, [[field name, @type], ...]], ...]`, where `bare` is 1 for a
     bare constructor of a tagged union (`Mono.TagBare`) and 0 otherwise;
   - a nullable type's `field`, `null_name`, `value_name` and `null_word`, which is
-    1 or 0 for `Mono.NullWord.nullCons` plus twice its `index`;
+    1 or 0 for `Mono.NullWord.nullCons`, plus twice its `index`, plus 2,048 when
+    the constructor without fields is declared first (`Mono.NullableInfo.nullFirst`);
   - a function's `args` and `ret`.
 
 An Elm custom type, whatever its kind, also has `type_name`, its qualified name,
@@ -131,7 +132,8 @@ itself.
 (`Mono.NullableInfo`): a value is either the null word, which stands for the
 nullary constructor, or the other constructor's field itself. Its entry in the type
 table is `[id, kind, field_type_id, null_name_index, value_name_index, null_cons,
-index]`, where `null_cons` (1 or 0) and `index` are the parts of the null word.
+index, null_first]`, where `null_cons` (1 or 0) and `index` are the parts of the null
+word, and `null_first` is 1 when the nullary constructor is declared first and 0 when not.
 
 `TKTagged` is a tagged union (`Mono.TagForm`). It is described like a `TKCustom`,
 with its bare constructors marked: in the type table their field count has bit 31
@@ -853,6 +855,13 @@ addNullableType typeIds typeId monoType info accum =
                         0
                     )
                 , IntAttr Nothing info.nullWord.index
+                , IntAttr Nothing
+                    (if info.nullFirst then
+                        1
+
+                     else
+                        0
+                    )
                 ]
     in
     { accum2 | typeAttrs = typeAttr :: accum2.typeAttrs }
@@ -1211,6 +1220,12 @@ typeDescContent registry ref monoType =
                              )
                                 + 2
                                 * info.nullWord.index
+                                + (if info.nullFirst then
+                                    2048
+
+                                   else
+                                    0
+                                  )
                             )
                         )
                       ]

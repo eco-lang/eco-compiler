@@ -455,8 +455,8 @@ int field(eco_builder* b, const char* name, size_t n);
 /// Begins the constructor named by the `n` bytes at `name` (`eco_begin_ctor_n`). One of the expected type that takes no
 /// arguments is refused.
 ///
-/// If the expected type is erased to its one field, a constructor of the type inside is taken instead, and one without
-/// arguments is then put whole, with nothing to `end`.
+/// If the expected type is erased to its one field, its own constructor is looked for first and then those of the type
+/// inside. Of the latter, one without arguments is put whole, with nothing to `end`.
 int beginCtor(eco_builder* b, const char* name, size_t n);
 /// Begins constructor `index`, as `typeCtorName` numbers them (`eco_begin_ctor_index`). It is otherwise as `beginCtor`.
 int beginCtorIndex(eco_builder* b, uint32_t index);

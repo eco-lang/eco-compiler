@@ -4,7 +4,12 @@
 // each piece when one of its functions is first called, if it was not lowered sooner. This component decides what the
 // pieces are.
 //
-// A piece is a *unit*: one or more functions that are lowered together. Its first function is its *head*. The other
+// A piece is a *unit*: one or more functions that are lowered together. By default each function is a unit of its own.
+// Then an edit changes only the units of the functions it changes: whether a function shares a unit with its caller
+// can depend on whether any other module calls it too. `ECO_JIT_UNIT_MAX_OPS` allows larger units, for measurements
+// and tests, and the rest of this comment is about those.
+//
+// The first function of a unit is its *head*. The other
 // members are callees that are expected to run whenever the head runs, so that one first call lowers what the call
 // will need anyway, and direct calls inside the unit can go straight to the bodies instead of through stubs. A stub
 // is code at the fixed address of a function. It jumps to the function's current body or, while there is none, to
@@ -107,9 +112,10 @@ struct UnitPlan {
     unsigned maxOps = 0;       ///< The cap that the units were built with.
 };
 
-/// The cap on a unit's operation count when `ECO_JIT_UNIT_MAX_OPS` is unset. A higher cap lets one first call lower
-/// more code, and a lower one leaves more calls that go from one unit to another.
-constexpr unsigned kDefaultUnitMaxOps = 1024;
+/// The cap on a unit's operation count when `ECO_JIT_UNIT_MAX_OPS` is unset: one function per unit. A higher cap lets
+/// one first call lower more code and leaves fewer calls that go from one unit to another, but an edit can then move a
+/// function of a module that has nothing to do with it from one unit to another.
+constexpr unsigned kDefaultUnitMaxOps = 0;
 
 /// Returns the cap that the environment variable `ECO_JIT_UNIT_MAX_OPS` sets, or `kDefaultUnitMaxOps` when it is unset.
 ///

@@ -1022,7 +1022,7 @@ if have "$HELLO"; then
     result hello-one-thread "$(hello_ok hello-one-thread && echo 1 || echo 0)" "status $(st hello-one-thread)"
     run hs1 "$R" $LV --speculate=plan --jit-threads=4 "$HELLO"
     run hs2 "$R" $LV --speculate=off --jit-threads=4 "$HELLO"
-    run hs3 env ECO_JIT_UNIT_MAX_OPS=0 "$R" $LV --speculate=plan --jit-threads=4 "$HELLO"
+    run hs3 env ECO_JIT_UNIT_MAX_OPS=1024 "$R" $LV --speculate=plan --jit-threads=4 "$HELLO"
     result hello-speculate "$(hello_ok hs1 && hello_ok hs2 && hello_ok hs3 && echo 1 || echo 0)" \
         "statuses $(st hs1) $(st hs2) $(st hs3)"
 else

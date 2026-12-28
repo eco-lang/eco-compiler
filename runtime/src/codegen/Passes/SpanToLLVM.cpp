@@ -2990,7 +2990,7 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
         DenseMap<Operation *, LLVM::AliasScopeAttr> preAllocScopes;
         for (Operation *top : spanTops) {
             auto name = top->getAttrOfType<StringAttr>(mlir::SymbolTable::getSymbolAttrName());
-            const bool copied = name && name.getValue().starts_with("__eco_list_append_k");
+            const bool copied = name && name.getValue().starts_with(eco::kListAppendHelper);
             unsigned count = 0;
             top->walk([&](eco::SpanAllocOp a) {
                 if (!isIndexCursor(cast<eco::SpanCursorType>(a.getCursor().getType())))

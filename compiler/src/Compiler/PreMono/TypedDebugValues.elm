@@ -39,7 +39,7 @@ expression keeps its form.
 A lambda is typed from the reference's type at the use. `Fresh.freshenArrows`
 gives that type new arrow ids and leaves its type variables those of the
 enclosing definition, and `Fresh.mintNewNode` gives the lambda its own ids.
-The number in a `_dbgN` name counts up through the whole graph.
+The number in a `_dbgN` name counts up from 0 in each top-level definition.
 
 @docs Metrics, emptyMetrics
 @docs run
@@ -116,7 +116,7 @@ run state graph =
             AliasForward.aliasMap graph
 
         ( newNodes, ctx1 ) =
-            Dict.mapAccumL (\_ _ node c -> rewriteNode c node)
+            Dict.mapAccumL (\_ _ node c -> rewriteNode { c | fresh = 0 } node)
                 { state = state, fresh = 0, metrics = emptyMetrics, aliases = aliases }
                 nodes
     in
@@ -145,10 +145,10 @@ rewriteNode ctx node =
         TOpt.Cycle names values funcDefs deps ->
             let
                 ( newValues, ctxV ) =
-                    mapList ctx values (\c ( n, e ) -> Tuple.mapFirst (Tuple.pair n) (rewriteExpr c e))
+                    mapList ctx values (\c ( n, e ) -> Tuple.mapFirst (Tuple.pair n) (rewriteExpr { c | fresh = 0 } e))
 
                 ( newFuncs, ctxF ) =
-                    mapList ctxV funcDefs rewriteDef
+                    mapList ctxV funcDefs (\c def -> rewriteDef { c | fresh = 0 } def)
             in
             ( TOpt.Cycle names newValues newFuncs deps, ctxF )
 

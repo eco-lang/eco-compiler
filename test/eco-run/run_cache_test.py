@@ -669,12 +669,12 @@ def program_key_components():
     base = prog_line(c.run(m, cache=cache, flags=["--verbose"]))[0]
     again = prog_line(c.run(m, cache=cache, flags=["--verbose"]))[0]
     fold = prog_line(c.run(m, cache=cache, flags=["--verbose"], env={"ECO_MLIR_FOLD": "0"}))[0]
-    cap = prog_line(c.run(m, cache=cache, flags=["--verbose"], env={"ECO_JIT_UNIT_MAX_OPS": "0"}))[0]
+    cap = prog_line(c.run(m, cache=cache, flags=["--verbose"], env={"ECO_JIT_UNIT_MAX_OPS": "1024"}))[0]
     log = prog_line(c.run(m, cache=cache, flags=["--verbose"], env={"ECO_RUN_UNIT_LOG": c.path("ul")}))[0]
     lvl = prog_line(c.run(m, cache=cache, flags=["--verbose", "-O0"]))[0]
     c.check(base and base == again == log, f"keys {base} {again} {log}")
     c.check(fold and fold != base, f"ECO_MLIR_FOLD=0 kept the key {fold}")
-    c.check(cap and cap != base, f"ECO_JIT_UNIT_MAX_OPS=0 kept the key {cap}")
+    c.check(cap and cap != base, f"ECO_JIT_UNIT_MAX_OPS=1024 kept the key {cap}")
     c.check(lvl and lvl != base, f"-O0 kept the key {lvl}")
     c.finish()
 

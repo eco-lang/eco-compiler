@@ -24,7 +24,7 @@ The meets given to the pass here are written by hand. The tests establish:
   - Without `userTypes`, a type with `Just` is nullable and `Opt` is not. The decision trees tested
     `Just` before the pass; afterwards they test `Nothing` and not `Just`, also where one `case`
     tests both parts of a pair.
-  - With `userTypes`, `Opt` is nullable too, with a null-cons word as its null word, and no test for
+  - With `userTypes`, `Opt` is nullable too, with a spare word as its null word, and no test for
     `Some` is left.
   - A meet of `Maybe Rec` with a `Maybe` of a type variable leaves no type nullable and the tested
     constructors as they were. The same meet through an alias of the kernel `List.append` also
@@ -343,7 +343,7 @@ suite =
                         ]
                         ()
                 )
-        , test "with userTypes the Maybe-shaped Opt is nullable with a null-cons null word" <|
+        , test "with userTypes the Maybe-shaped Opt is nullable with a spare null word" <|
             run { userTypes = True }
                 []
                 (\_ (Mono.MonoGraph g) ->
@@ -352,7 +352,7 @@ suite =
                             Mono.layoutMapValues g.repr.nullable |> List.filter (\i -> i.valueCtor == "Some")
                     in
                     Expect.all
-                        [ \_ -> Expect.equal (List.map (.nullWord >> .nullCons) opts) [ True ]
+                        [ \_ -> Expect.equal (List.map .nullWord opts) [ { nullCons = False, index = Mono.nullWordMaxIndex } ]
                         , \_ -> Expect.equal (List.member "Some" (testedCtors (Mono.MonoGraph g))) False
                         ]
                         ()

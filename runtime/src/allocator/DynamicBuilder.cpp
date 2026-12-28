@@ -34,13 +34,17 @@ Unboxable boxedU(HPointer p) {
     return u;
 }
 
+/// Returns whether the values of type `t` are stored as the one field of its one constructor. A Set is not counted,
+/// though its type may be erased.
+bool isErased(uint32_t t) {
+    return tg::valid(t) && tg::info(t).kind == EcoTypeKind::Wrapper && tg::builtinOf(t) != EcoBuiltin::Set;
+}
+
 /// Returns the type that the values of type `t` are stored as: `t` itself, or, if it is erased
 /// (`EcoTypeKind::Wrapper`), the type of its one field, looked at in the same way. A Set is returned as it is, though
 /// its type may be erased. At most 64 erased types are removed.
 uint32_t peel(uint32_t t) {
-    for (int depth = 0; depth < 64 && tg::valid(t) && tg::info(t).kind == EcoTypeKind::Wrapper &&
-                        tg::builtinOf(t) != EcoBuiltin::Set;
-         ++depth) {
+    for (int depth = 0; depth < 64 && isErased(t); ++depth) {
         const EcoCtorInfo* c = tg::ctorAt(tg::info(t), 0);
         if (!c || tg::ctorFieldCount(c) != 1) return t;
         t = tg::ctorFieldType(c, 0);
@@ -624,6 +628,12 @@ bool BasicBuilder<Store>::selectSlot(uint32_t slot) {
 
 template <class Store>
 bool BasicBuilder<Store>::beginCtor(uint32_t typeId, std::string_view ctorName) {
+    // Whether the compiler erased a type must not show here, so the constructor of an erased type is looked for before
+    // those of the type inside it.
+    if (typeId == tg::kNoType && isErased(expectedType())) {
+        const char* n = tg::ctorName(tg::ctorAt(tg::info(expectedType()), 0));
+        if (n && ctorName == n) typeId = expectedType();
+    }
     if (!expectType(&typeId, "a constructor")) return false;
     if (!customKindOk(typeId, "beginCtor")) return false;
     const EcoTypeInfo& t = tg::info(typeId);
@@ -685,15 +695,15 @@ bool BasicBuilder<Store>::beginCtor(uint32_t typeId, std::string_view ctorName) 
 
 template <class Store>
 bool BasicBuilder<Store>::beginCtorIndex(uint32_t typeId, uint32_t index) {
+    // The index counts the constructors of the expected type itself, also if that is erased.
+    if (typeId == tg::kNoType && isErased(expectedType())) typeId = expectedType();
     if (!expectType(&typeId, "a constructor")) return false;
     if (!customKindOk(typeId, "beginCtor")) return false;
     const EcoTypeInfo& t = tg::info(typeId);
     const char* name = nullptr;
     if (t.kind == EcoTypeKind::Nullable) {
-        // Bit 20 says that the null word is a null-cons word, and bits 21-30 are its index. The type and value API in
-        // `embed/EcoValue.cpp` numbers the constructors in the same way, and the two must agree.
         const uint32_t nn = t.data.nullable.null_name;
-        const bool nullFirst = (nn & (1u << 20)) && ((nn >> 21) & 0x3FF) == 0;
+        const bool nullFirst = nullableNullFirst(nn);
         if (index > 1) return fail(typeText(typeId) + " has no constructor " + std::to_string(index));
         name = ((index == 0) == nullFirst) ? tg::string(nn & 0xFFFFFu) : tg::string(t.data.nullable.value_name);
     } else {

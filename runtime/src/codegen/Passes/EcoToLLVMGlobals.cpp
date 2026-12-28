@@ -435,7 +435,8 @@ struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
                 case 8: // Nullable (the field constructor's value is its field): field_type_id (u32) @0,
                         // null_name (u32) @4 holding the name's string index in bits
                         // 0-19, the null word's null-cons flag in bit 20 and its index
-                        // in bits 21-30, value_name (u32) @8
+                        // in bits 21-30, and in bit 31 whether the nullary constructor is
+                        // declared first; value_name (u32) @8
                     if (typeArr.size() >= 7) {
                         int64_t nameIdx = intAt(typeArr, 3);
                         int64_t wordIdx = intAt(typeArr, 6);
@@ -448,7 +449,8 @@ struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
                         putU32(0, intAt(typeArr, 2));
                         putU32(4, static_cast<uint32_t>(nameIdx)
                                       | (intAt(typeArr, 5) ? (1u << 20) : 0u)
-                                      | (static_cast<uint32_t>(wordIdx) << 21));
+                                      | (static_cast<uint32_t>(wordIdx) << 21)
+                                      | (typeArr.size() >= 8 && intAt(typeArr, 7) ? (1u << 31) : 0u));
                         putU32(8, intAt(typeArr, 4));
                     }
                     break;

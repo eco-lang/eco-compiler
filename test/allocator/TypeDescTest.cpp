@@ -161,10 +161,11 @@ struct Program {
         EcoTypeDesc* tRose = s.make(EcoTypeKind::Custom, 7);    // Rose = Rose Int Forest
         s.setCtors(tForest, "Main.Forest", {s.ctor(0, "Nil", {}), s.ctor(1, "Cons", {tRose, tForest})});
         s.setCtors(tRose, "Main.Rose", {s.ctor(0, "Rose", {tInt, tForest})});
-        EcoTypeDesc* tNullable = s.make(EcoTypeKind::Nullable, 8);  // like Maybe Int; the null word is spare word 3
+        // Like Maybe Int, but with `Nothing` declared first; the null word is spare word 3.
+        EcoTypeDesc* tNullable = s.make(EcoTypeKind::Nullable, 8);
         tNullable->a = tInt;
         tNullable->b = s.names("Nothing", "Just");
-        tNullable->n = 3u << 1;
+        tNullable->n = (3u << 1) | (1u << 11);
         EcoTypeDesc* tShape = s.make(EcoTypeKind::Tagged, 9);  // Shape = Circle Float (bare) | Square Float Float
         s.setCtors(tShape, "Main.Shape",
                    {s.ctor(0, "Circle", {tFloat}, /*bare=*/true), s.ctor(1, "Square", {tFloat, tFloat})});
@@ -200,7 +201,7 @@ struct Program {
         fx.customAt(tree, "Main.Tree", {CtorSpec{"Leaf", 0, {}}, CtorSpec{"Node", 1, {tree, i, tree}}});
         fx.customAt(forest, "Main.Forest", {CtorSpec{"Nil", 0, {}}, CtorSpec{"Cons", 1, {rose, forest}}});
         fx.customAt(rose, "Main.Rose", {CtorSpec{"Rose", 0, {i, forest}}});
-        fx.nullable(i, "Nothing", "Just", /*nullCons=*/false, /*wordIndex=*/3);
+        fx.nullable(i, "Nothing", "Just", /*nullCons=*/false, /*wordIndex=*/3, /*nullFirst=*/true);
         fx.custom("Main.Shape", {CtorSpec{"Circle", 0, {f}, true}, CtorSpec{"Square", 1, {f, f}}},
                   EcoTypeKind::Tagged);
         fx.record({{"x", f}, {"a", str}});

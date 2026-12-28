@@ -442,9 +442,9 @@ inline u64 nullConsWordFor(u32 idx) {
 ///
 /// It serves nullable types. A nullable type is a custom type of one constructor without fields and one with a single
 /// field for which the compiler makes a value of the second the field's own word. The first constructor then needs a
-/// null word that no field value can be. For `Maybe` that is Empty, or a spare word when the field's type can be
-/// Empty. For any other nullable type it is the constructor's null-cons word, or a spare word when the field's type
-/// can be a null-cons word. Levels keep nested nullable types apart.
+/// null word that no field value can be. The compiler gives it the spare word of level `NULL_CONS_MAX`, and one level
+/// less for each nullable type among its fields' own, one inside the other. Levels thus keep nested nullable types
+/// apart, and none is as low as the index of a tagged word (`WORD_TAG_MASK`) (plans/spooky-relation-cures.md).
 ///
 /// Code that looks only at `ptr_ind` and `constant` takes a spare word for Empty, so a test for Empty itself must use
 /// `isExactEmptyBits`. `level` must be 1 to `NULL_CONS_MAX`; nothing here checks it.

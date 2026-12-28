@@ -880,8 +880,7 @@ void testFactsCancel() {
         std::atomic<bool> cancel{true};
         const eco::SplitFactsParams base = eco::splitFactsParamsForLevel(0);
         const eco::SplitFactsParams tier = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
-        const bool same = base.imports == tier.imports && base.leafMaxOps == tier.leafMaxOps &&
-                          base.soloThreshold == tier.soloThreshold;
+        const bool same = base.imports == tier.imports && base.leafMaxOps == tier.leafMaxOps;
         CHILD_CHECK(!same);   // else `prepareTier` would have nothing to build
         CHILD_CHECK(!e.prepareTier(cancel));
         cancel = false;

@@ -138,7 +138,7 @@ buildContext ecoConfig monoGraph0 =
             sretPromotedOf ecoConfig ctors facts
 
         psplitPromoted =
-            psplitPromotedOf ctors sretPromoted facts
+            psplitPromotedOf facts
     in
     assembleContext ecoConfig
         monoGraph0
@@ -148,7 +148,7 @@ buildContext ecoConfig monoGraph0 =
         , sretPromoted = sretPromoted
         , psplitPromoted = psplitPromoted
         , thunks = thunksOf ecoConfig registry main signatures ctors facts
-        , hashedPromoted = (hashedPromotion ecoConfig ctors.ctorBySpec sretPromoted psplitPromoted (Array.map (Maybe.map .hashed) facts)).promoted
+        , hashedPromoted = (HashedSpine.promote ecoConfig (Array.map (Maybe.map .hashed) facts) ctors.ctorBySpec).promoted
         , inlineBodies = MonoInlineSimplify.copyableBodies (Array.map (Maybe.map .copyable) facts) monoGraph0
         , lambdaNaming = lambdaNamingOf ecoConfig registry facts
         , listTemplates = ListTemplate.deriveFrom ecoConfig registry listCallbacks (Array.map (Maybe.andThen .listTemplate) facts)
@@ -180,9 +180,9 @@ sretPromotedOf ecoConfig ctors facts =
 
 {-| Returns the specs with a `$psplit` worker.
 -}
-psplitPromotedOf : SpecFacts.CtorTables -> Kv Int Ctx.SretInfo -> Array (Maybe SpecFacts.Facts) -> Dict.Dict Int Ctx.PsplitInfo
-psplitPromotedOf ctors sretPromoted facts =
-    ParamSplit.promoted ctors.ctorBySpec sretPromoted (Array.map (Maybe.map .paramSplit) facts)
+psplitPromotedOf : Array (Maybe SpecFacts.Facts) -> Dict.Dict Int Ctx.PsplitInfo
+psplitPromotedOf facts =
+    ParamSplit.promoted (Array.map (Maybe.map .paramSplit) facts)
 
 
 {-| Returns the constant thunks.
@@ -321,7 +321,7 @@ buildContextTimed ecoConfig monoGraph0 =
                                         timeStep t3 "tables: struct-return" (\() -> sretPromotedOf ecoConfig ctors facts)
                                             |> Task.andThen
                                                 (\( sret, t4 ) ->
-                                                    timeStep t4 "tables: parameter-split" (\() -> psplitPromotedOf ctors sret facts)
+                                                    timeStep t4 "tables: parameter-split" (\() -> psplitPromotedOf facts)
                                                         |> Task.andThen
                                                             (\( psplit, t5 ) ->
                                                                 let
@@ -366,7 +366,7 @@ buildContextTimedRest ecoConfig monoGraph0 facts made t6 =
         (Mono.MonoGraph { nodes, registry, listCallbacks }) =
             monoGraph0
     in
-    timeStep t6 "tables: hashed workers" (\() -> (hashedPromotion ecoConfig made.ctors.ctorBySpec made.sret made.psplit (Array.map (Maybe.map .hashed) facts)).promoted)
+    timeStep t6 "tables: hashed workers" (\() -> (HashedSpine.promote ecoConfig (Array.map (Maybe.map .hashed) facts) made.ctors.ctorBySpec).promoted)
         |> Task.andThen
             (\( hashed, t7 ) ->
                 timeStep t7 "tables: inline bodies" (\() -> MonoInlineSimplify.copyableBodies (Array.map (Maybe.map .copyable) facts) monoGraph0)
@@ -2313,18 +2313,6 @@ ctorCensusText ecoConfig monoGraph =
     CtorCensus.render (ctorCensusTable ecoConfig monoGraph)
 
 
-{-| Returns the `$hashed` worker promotion of the program
-(`Compiler.GenerateMlir.HashedSpine.promote`) from the facts of its nodes, leaving out the
-specs that have a `$sret` or `$psplit` worker.
--}
-hashedPromotion : Config.EcoConfig -> Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Dict.Dict Int Ctx.PsplitInfo -> Array (Maybe HashedSpine.Facts) -> HashedSpine.Promotion
-hashedPromotion ecoConfig ctorBySpec sretPromoted psplitPromoted facts =
-    HashedSpine.promote ecoConfig
-        facts
-        ctorBySpec
-        (\specId -> Kv.member specId sretPromoted || Dict.member specId psplitPromoted)
-
-
 {-| Returns the census of the program's `Hash.hashed` call sites and `$hashed` workers
 (`Compiler.GenerateMlir.HashedSpine.census`), for the `hashedCensus` report.
 -}
@@ -2336,13 +2324,7 @@ hashedCensusReport ecoConfig ((Mono.MonoGraph { nodes }) as monoGraph) =
 
         ctors =
             ctorTablesOf monoGraph facts
-
-        sretPromoted =
-            sretPromotedOf ecoConfig ctors facts
-
-        psplitPromoted =
-            psplitPromotedOf ctors sretPromoted facts
     in
     HashedSpine.census nodes
         ctors.ctorBySpec
-        (hashedPromotion ecoConfig ctors.ctorBySpec sretPromoted psplitPromoted (Array.map (Maybe.map .hashed) facts))
+        (HashedSpine.promote ecoConfig (Array.map (Maybe.map .hashed) facts) ctors.ctorBySpec)

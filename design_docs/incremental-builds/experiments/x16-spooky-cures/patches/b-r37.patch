@@ -1,0 +1,318 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/IR/Mono.elm src/Compiler/IR/Mono.elm
+--- /tmp/ic/tree/compiler/src/Compiler/IR/Mono.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/IR/Mono.elm	2026-12-27 17:09:53.267945800 +0000
+@@ -3686,7 +3686,9 @@
+ with the number of arguments already supplied. A call through one must not be
+ turned into a direct call of the global's specialization with the call's own
+ arguments, which would lose those already supplied: they have to be read back out
+-of the closure.
++of the closure. The flag tells whether the global's declared type fixes the
++types of the supplied arguments, as `Compiler.Monomorphize.Solver.Monomorphize.prefixIsFixed`
++says.
+ 
+ -}
+ type MemberOrigin
+@@ -3694,7 +3696,7 @@
+     | OriginKernel Name Name Name
+     | OriginCtor ModuleName.Canonical Name
+     | OriginAccessor Name
+-    | OriginPap ModuleName.Canonical Name Int
++    | OriginPap ModuleName.Canonical Name Int Bool
+ 
+ 
+ {-| A port the program uses, found during monomorphization.
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm src/Compiler/Monomorphize/Solver/Monomorphize.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-27 17:10:02.716555416 +0000
+@@ -6031,7 +6031,7 @@
+                 Engine.KeyPap _ _ ->
+                     case Kv.get mid table.sources of
+                         Just (Engine.SourcePap (TOpt.Global home name) supplied) ->
+-                            Dict.insert mid (Mono.OriginPap home name supplied) acc
++                            Dict.insert mid (Mono.OriginPap home name supplied (prefixIsFixed env (TOpt.Global home name) supplied)) acc
+ 
+                         _ ->
+                             acc
+@@ -6043,6 +6043,136 @@
+         table.byKey
+ 
+ 
++{-| Tells whether the declared type of `g` fixes the types of its first `k` arguments once
++the types of the others and of the result are known: each type variable in the first
++`k` is also in the rest, and no arrow is in the first `k`, since the same function type can
++have different lambda sets in two specs.
++
++    add : Int -> Int -> Int           k = 1: True
++    put : v -> Dict k v -> Dict k v   k = 1: True
++    showBoth : a -> b -> String       k = 1: False, nothing tells what `a` was
++    map : (a -> b) -> List a -> ...   k = 1: False
++
++-}
++prefixIsFixed : Engine.Env -> TOpt.Global -> Int -> Bool
++prefixIsFixed env g k =
++    case Engine.annotationOf g env of
++        Nothing ->
++            False
++
++        Just (Can.Forall _ tipe) ->
++            let
++                go n t vars =
++                    if n == 0 then
++                        List.all (\v -> List.member v (Tuple.second (varsAndArrows t ( False, [] )))) vars
++
++                    else
++                        case expandAlias t of
++                            Can.TLambda _ a b ->
++                                case varsAndArrows a ( False, vars ) of
++                                    ( False, vars1 ) ->
++                                        go (n - 1) b vars1
++
++                                    ( True, _ ) ->
++                                        False
++
++                            _ ->
++                                False
++            in
++            go k tipe []
++
++
++{-| Expands the aliases at the head of a type.
++-}
++expandAlias : Can.Type TypeIds.MVarId -> Can.Type TypeIds.MVarId
++expandAlias tipe =
++    case tipe of
++        Can.TAlias _ _ _ (Can.Filled t) ->
++            expandAlias t
++
++        Can.TAlias _ _ args (Can.Holey t) ->
++            expandAlias (substArgs args t)
++
++        _ ->
++            tipe
++
++
++{-| Replaces the type variables that `args` pairs with a type.
++-}
++substArgs : List ( TypeIds.MVarId, Can.Type TypeIds.MVarId ) -> Can.Type TypeIds.MVarId -> Can.Type TypeIds.MVarId
++substArgs args tipe =
++    let
++        go t =
++            case t of
++                Can.TVar v ->
++                    List.filter (\( w, _ ) -> w == v) args |> List.head |> Maybe.map Tuple.second |> Maybe.withDefault t
++
++                Can.TLambda slot a b ->
++                    Can.TLambda slot (go a) (go b)
++
++                Can.TType home name ts ->
++                    Can.TType home name (List.map go ts)
++
++                Can.TRecord fields ext ->
++                    Can.TRecord (Dict.map (\_ (Can.FieldType i f) -> Can.FieldType i (go f)) fields) ext
++
++                Can.TUnit ->
++                    t
++
++                Can.TTuple a b mc ->
++                    Can.TTuple (go a) (go b) (Maybe.map go mc)
++
++                Can.TAlias home name inner body ->
++                    Can.TAlias home name
++                        (List.map (Tuple.mapSecond go) inner)
++                        (case body of
++                            Can.Filled f ->
++                                Can.Filled (go f)
++
++                            Can.Holey _ ->
++                                body
++                        )
++    in
++    go tipe
++
++
++{-| Adds the type variables of a type to a list, and notes whether it has an arrow.
++-}
++varsAndArrows : Can.Type TypeIds.MVarId -> ( Bool, List TypeIds.MVarId ) -> ( Bool, List TypeIds.MVarId )
++varsAndArrows tipe acc =
++    case expandAlias tipe of
++        Can.TLambda _ a b ->
++            varsAndArrows b (varsAndArrows a ( True, Tuple.second acc ))
++
++        Can.TVar v ->
++            Tuple.mapSecond ((::) v) acc
++
++        Can.TType _ _ args ->
++            List.foldl varsAndArrows acc args
++
++        Can.TRecord fields ext ->
++            let
++                acc1 =
++                    Dict.foldl (\_ (Can.FieldType _ t) a -> varsAndArrows t a) acc fields
++            in
++            case ext of
++                Just v ->
++                    Tuple.mapSecond ((::) v) acc1
++
++                Nothing ->
++                    acc1
++
++        Can.TUnit ->
++            acc
++
++        Can.TTuple a b mc ->
++            List.foldl varsAndArrows acc (a :: b :: List.filterMap identity [ mc ])
++
++        Can.TAlias _ _ _ _ ->
++            -- `expandAlias` leaves none.
++            ( True, Tuple.second acc )
++
++
+ {-| Adds the origin of member `mid`, a `g|` member, when its recorded source is
+ a global: `globalOrigin` of that global.
+ -}
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/AbiCloning.elm src/Compiler/MonoOpt/AbiCloning.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/AbiCloning.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/AbiCloning.elm	2026-12-27 17:09:53.271946058 +0000
+@@ -3429,8 +3429,8 @@
+         Nothing ->
+             PsNotCandidate ("g1absent" ++ Maybe.withDefault "?" (Maybe.map (String.left 1) (Dict.get m ctx.memberKinds)))
+ 
+-        Just (Mono.OriginPap home name k) ->
+-            case papResolve home name k func firstStage argCount ctx of
++        Just (Mono.OriginPap home name k fixed) ->
++            case papResolve home name k fixed func firstStage argCount ctx of
+                 Ok target ->
+                     PsStampPap target
+ 
+@@ -3523,8 +3523,8 @@
+ `g1absentp|papCallee-<form>`.
+ 
+ -}
+-papResolve : ModuleName.Canonical -> Name -> Int -> Mono.MonoExpr -> Int -> Int -> StampCtx -> Result String PapTarget
+-papResolve home name k func firstStage argCount ctx =
++papResolve : ModuleName.Canonical -> Name -> Int -> Bool -> Mono.MonoExpr -> Int -> Int -> StampCtx -> Result String PapTarget
++papResolve home name k fixed func firstStage argCount ctx =
+     let
+         no reason =
+             Err ("g1absentp|" ++ reason ++ "|k=" ++ String.fromInt k ++ "|site=" ++ String.fromInt firstStage ++ "->" ++ String.fromInt argCount)
+@@ -3564,7 +3564,13 @@
+                     in
+                     case matches of
+                         [ ( specId, params, ret ) ] ->
+-                            if not ctx.charOk && List.any ((==) Mono.MChar) (List.take k params) then
++                            if not fixed then
++                                no "papNotFixed"
++
++                            else if not (List.all arrowFree (ret :: params)) then
++                                no "papHasArrows"
++
++                            else if not ctx.charOk && List.any ((==) Mono.MChar) (List.take k params) then
+                                 no "papChar"
+ 
+                             else
+@@ -3588,7 +3594,11 @@
+                                 no "papShapeMiss"
+ 
+                         _ ->
+-                            no "papAmbiguous"
++                            if fixed && List.all arrowFree (fret :: fargs) then
++                                no "papAmbiguousStill"
++
++                            else
++                                no "papAmbiguous"
+ 
+         _ ->
+             Err ("g1absentp|papCallee-" ++ calleeShape func)
+@@ -3663,6 +3673,25 @@
+         PsNotCandidate ("g3under|" ++ String.fromInt firstStage ++ "->" ++ String.fromInt argCount)
+ 
+ 
++{-| Tells whether a type has no arrow in it.
++-}
++arrowFree : Mono.MonoType -> Bool
++arrowFree t =
++    List.isEmpty (Mono.arrowAnnosInOrder t)
++
++
++{-| Tells whether no parameter and no final result of a type has an arrow in it.
++-}
++arrowFreeSpine : Mono.MonoType -> Bool
++arrowFreeSpine t =
++    case t of
++        Mono.MFunction _ params ret ->
++            List.all (\p -> arrowFree (Hash.value p)) params && arrowFreeSpine (Hash.value ret)
++
++        _ ->
++            arrowFree t
++
++
+ {-| Picks the specialization of `target` to call: the only one whose type equals
+ `calleeType`, or failing that the only one equal to it apart from arrow
+ annotations.
+@@ -3696,7 +3725,7 @@
+                     |> Maybe.withDefault []
+                 )
+     in
+-    case ( exactMatches, layoutMatches ) of
++    case ( if arrowFreeSpine calleeType then exactMatches else [], if arrowFreeSpine calleeType then layoutMatches else [] ) of
+         ( [ ( specId, _ ) ], _ ) ->
+             PsStamp specId isCtor
+ 
+@@ -3704,7 +3733,20 @@
+             PsStamp specId isCtor
+ 
+         ( [], [] ) ->
+-            PsNoSpec
++            if arrowFreeSpine calleeType then
++                PsNoSpec
++
++            else
++                PsNotCandidate
++                    (if List.length exactMatches == 1 then
++                        "fnHasArrows|exact"
++
++                     else if List.length layoutMatches == 1 then
++                        "fnHasArrows|layout"
++
++                     else
++                        "fnHasArrows|wasNone"
++                    )
+ 
+         ( _, many ) ->
+             PsAmbiguous (List.length many)
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/Borrow/LssFacts.elm src/Compiler/MonoOpt/Borrow/LssFacts.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/Borrow/LssFacts.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/Borrow/LssFacts.elm	2026-12-27 17:09:53.267945800 +0000
+@@ -382,7 +382,7 @@
+                 Mono.OriginAccessor _ ->
+                     Routed (accessorSig calleeType)
+ 
+-                Mono.OriginPap _ _ _ ->
++                Mono.OriginPap _ _ _ _ ->
+                     -- Its signature would be the global's minus the supplied
+                     -- arguments; that is not derived, so the call stays poisoned.
+                     Poison PUnresolved
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/MemberArity.elm src/Compiler/MonoOpt/MemberArity.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/MemberArity.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/MemberArity.elm	2026-12-27 17:09:53.267945800 +0000
+@@ -279,7 +279,7 @@
+                 Mono.OriginAccessor _ ->
+                     Known (Set.singleton 1)
+ 
+-                Mono.OriginPap home name k ->
++                Mono.OriginPap home name k _ ->
+                     fromResult (globalArity home name |> Result.map (Set.map (\a -> a - k)))
+     in
+     Dict.foldl
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Pipeline/StageDump.elm src/Compiler/Pipeline/StageDump.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Pipeline/StageDump.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/Pipeline/StageDump.elm	2026-12-27 17:09:53.267945800 +0000
+@@ -683,7 +683,7 @@
+                 Just (Mono.OriginCtor home name) ->
+                     ( "ctor", 0, globalText home name )
+ 
+-                Just (Mono.OriginPap home name n) ->
++                Just (Mono.OriginPap home name n _) ->
+                     ( "pap", n, globalText home name )
+ 
+                 Just (Mono.OriginKernel prefix home name) ->

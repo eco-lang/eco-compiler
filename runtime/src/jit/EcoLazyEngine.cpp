@@ -433,7 +433,7 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
     } else {
         auto factsScope = startScope(e->options_.stats, "  start: split facts (base)");
         SplitFactsParams fp = splitFactsParamsForLevel(lowering.optLevel);
-        auto facts = buildSplitFacts(*e->module_, fp.imports, fp.leafMaxOps, fp.soloThreshold, nullptr, false,
+        auto facts = buildSplitFacts(*e->module_, fp.imports, fp.leafMaxOps, nullptr, false,
                                      e->options_.scan.get());
         factsScope.reset();
         if (!facts)
@@ -3151,7 +3151,7 @@ void LazyEngine::noteTierAbandoned(uint32_t unit, const std::string &reason) {
 namespace {
 /// Returns whether two levels have the same split facts, because their parameters are equal.
 bool sameFactsParams(const SplitFactsParams &a, const SplitFactsParams &b) {
-    return a.imports == b.imports && a.leafMaxOps == b.leafMaxOps && a.soloThreshold == b.soloThreshold;
+    return a.imports == b.imports && a.leafMaxOps == b.leafMaxOps;
 }
 } // namespace
 
@@ -3224,7 +3224,7 @@ bool LazyEngine::prepareTier(const std::atomic<bool> &cancel) {
             if (cancel.load(std::memory_order_relaxed))
                 return false;
         }
-        auto facts = buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, tp.soloThreshold, &cancel,
+        auto facts = buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, &cancel,
                                      /*serial=*/true, scan);
         if (facts) {
             tierFacts_ = std::move(*facts);

@@ -216,7 +216,7 @@ suite =
                             RepresentationMeets.collect monoGraph
 
                         ( erased, stats, e ) =
-                            EraseWrappers.eraseKeeping { allowUnboxed = False, meetsOk = identity, meets = meets } kv monoGraph
+                            EraseWrappers.eraseKeeping { allowUnboxed = False, meets = meets } kv monoGraph
 
                         decide k m =
                             NullableMaybe.run { userTypes = False } k m erased
@@ -248,7 +248,7 @@ suite =
                 Ok { globalTypeEnv, monoGraph } ->
                     let
                         ( erased, stats ) =
-                            EraseWrappers.erase { allowUnboxed = False, meetsOk = identity, meets = [] }
+                            EraseWrappers.erase { allowUnboxed = False, meets = [] }
                                 (KernelVisible.compute globalTypeEnv monoGraph)
                                 monoGraph
 

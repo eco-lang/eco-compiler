@@ -145,13 +145,14 @@ public:
     /// `nullCons` and `wordIndex` choose the constant word that stands for `nullName`. If `nullCons` is true, it is the
     /// null-cons word with the index `wordIndex`. Otherwise it is Empty if `wordIndex` is 0, and the spare word of that
     /// index if not. `Heap.hpp` defines these words, at `nullConsWordFor` and `spareWordFor`. `wordIndex` must be less
-    /// than 1024; nothing checks it.
+    /// than 1024; nothing checks it. `nullFirst` says that `nullName` is declared before `valueName`.
     uint32_t nullable(uint32_t fieldType, const std::string& nullName, const std::string& valueName,
-                      bool nullCons, uint32_t wordIndex) {
+                      bool nullCons, uint32_t wordIndex, bool nullFirst = false) {
         Elm::EcoTypeInfo t{};
         t.kind = Elm::EcoTypeKind::Nullable;
         t.data.nullable.field_type_id = fieldType;
-        t.data.nullable.null_name = str(nullName) | (nullCons ? (1u << 20) : 0u) | (wordIndex << 21);
+        t.data.nullable.null_name = str(nullName) | (nullCons ? (1u << 20) : 0u) | (wordIndex << 21) |
+                                    (nullFirst ? (1u << 31) : 0u);
         t.data.nullable.value_name = str(valueName);
         return add(t);
     }

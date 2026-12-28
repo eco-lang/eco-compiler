@@ -11,5 +11,5 @@
 // RUN: cat %t/desc.payload | %FileCheck %s
 //
 // (The payload's newlines print as \0A.)
-// CHECK: ecotypetable 1\0Atypes 13\0A0 0 0\0A1 0 1\0A2 0 4\0A3 1 0\0A4 4 0 2\0A5 8 0 6 7 0 3\0A
+// CHECK: ecotypetable 1\0Atypes 13\0A0 0 0\0A1 0 1\0A2 0 4\0A3 1 0\0A4 4 0 2\0A5 8 0 6 7 0 3 0\0A
 // CHECK-SAME: strings 18\0ALeaf\0ANode\0Afield0\0Afield1\0Afield2\0AMain.Tree\0ANothing\0AJust\0AMaybe.Maybe\0A

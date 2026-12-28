@@ -382,7 +382,7 @@ resolveMember facts calleeType m =
                 Mono.OriginAccessor _ ->
                     Routed (accessorSig calleeType)
 
-                Mono.OriginPap _ _ _ ->
+                Mono.OriginPap _ _ _ _ ->
                     -- Its signature would be the global's minus the supplied
                     -- arguments; that is not derived, so the call stays poisoned.
                     Poison PUnresolved

@@ -16,6 +16,8 @@
 //   - A list of a million Ints has that count, and the Int in every node of a tree 10,000 deep reads back.
 //   - A Dict is in key order and keeps the last value of a repeated key. A Just and a Dynamic read back. A JSON object
 //     has its keys in JavaScript's order, and a repeated key has its last value.
+//   - A type that the compiler stores as its one field is built by its constructor's name, by that constructor's index,
+//     or by the field alone, also one inside another. All three give the same value.
 //   - Several mistakes are refused with the right code: a part of the wrong type, a missing record field, a constructor
 //     of a type that has none, beginning a constructor that takes no arguments, and a JSON part for an Int.
 //   - Bytes written by a host function may be shorter than the capacity. Cancelling, and claiming more than the
@@ -75,7 +77,7 @@ std::string utf8(const eco_value* v) {
 struct Types {
     FixtureGraph fg;
     uint32_t tInt, tString, tBool, tFloat, tUnit, tListInt, tRecord, tMaybeInt, tTree, tColour, tDictIntInt, tValue,
-        tBytes, tDyn, tNever, tPair, tRecBytes;
+        tBytes, tDyn, tNever, tPair, tRecBytes, tAge, tOuter, tHeld;
     /// Describes the types to `fg`. The graph is not complete until `fg.finish()`.
     Types() {
         tInt = fg.prim(EcoPrimKind::Int);
@@ -101,6 +103,9 @@ struct Types {
         tNever = fg.custom("Basics.Never", {});
         tPair = fg.tuple({tRecord, tRecord});
         tRecBytes = fg.record({{"data", tBytes}, {"name", tString}});
+        tAge = fg.custom("Main.Age", {{"Age", 0, {tInt}}}, EcoTypeKind::Wrapper);
+        tOuter = fg.custom("Main.Outer", {{"Outer", 0, {tAge}}}, EcoTypeKind::Wrapper);
+        tHeld = fg.record({{"age", tOuter}, {"name", tString}});
     }
 };
 
@@ -255,6 +260,38 @@ void test_dicts_maybe_dynamic_json() {
     eco_value_unref(o);
 }
 
+/// Builds `{ age = Outer (Age 7), name = "n" }`, where `Outer` and `Age` are stored as their one field, in three ways:
+/// with the names of the constructors, with their indexes, and with the Int alone. Checks that each gives the same
+/// value. A constructor that neither type has is refused, and so is a second one by index.
+void test_erased_constructors() {
+    initAllocator();
+    Types t;
+    ScopedGraph scope(t.fg.finish());
+    for (int way = 0; way < 3; ++way) {
+        eco_builder* b = eco_builder_new(t.tHeld);
+        TEST_ASSERT(eco_begin_record(b) == 0 && eco_field(b, "age") == 0);
+        if (way == 0) TEST_ASSERT(eco_begin_ctor(b, "Outer") == 0 && eco_begin_ctor(b, "Age") == 0);
+        if (way == 1) TEST_ASSERT(eco_begin_ctor_index(b, 0) == 0 && eco_begin_ctor_index(b, 0) == 0);
+        TEST_ASSERT(eco_put_int(b, 7) == 0);
+        if (way < 2) TEST_ASSERT(eco_end(b) == 0 && eco_end(b) == 0);
+        TEST_ASSERT(eco_field(b, "name") == 0 && eco_put_string_utf8(b, "n", 1) == 0 && eco_end(b) == 0);
+        eco_owned_value* o = eco_builder_finish(b);
+        TEST_ASSERT(o != nullptr);
+        eco_value root, outer, age, n;
+        eco_value_root(o, &root);
+        TEST_ASSERT(eco_value_field(&root, "age", &outer) == 0 && std::string(eco_value_ctor_name(&outer)) == "Outer");
+        TEST_ASSERT(eco_value_at(&outer, 0, &age) == 0 && std::string(eco_value_ctor_name(&age)) == "Age");
+        TEST_ASSERT(eco_value_at(&age, 0, &n) == 0 && eco_value_int(&n) == 7);
+        eco_value_unref(o);
+    }
+    eco_builder* b = eco_builder_new(t.tAge);
+    TEST_ASSERT(eco_begin_ctor(b, "Years") == ECO_BUILD_TYPE);
+    eco_builder_free(b);
+    b = eco_builder_new(t.tAge);
+    TEST_ASSERT(eco_begin_ctor_index(b, 1) == ECO_BUILD_TYPE);
+    eco_builder_free(b);
+}
+
 /// Makes five mistakes, each with a builder of its own, and checks the code that each gets.
 ///
 /// A String for the Int field `age` gives `ECO_BUILD_TYPE`, and the error text names the place, `_.age`. That builder
@@ -404,6 +441,8 @@ void registerEcoBuilderTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("EcoBuilder: a million-element list and a ten-thousand-deep tree", test_long_and_deep));
     suite.add(Testing::TestCase("EcoBuilder: Dict order and last-wins, Maybe, Dynamic, JSON objects",
                                 test_dicts_maybe_dynamic_json));
+    suite.add(Testing::TestCase("EcoBuilder: the constructor of an erased type, by name, by index and left out",
+                                test_erased_constructors));
     suite.add(Testing::TestCase("EcoBuilder: refusals carry a path and spend the builder", test_refusals));
     suite.add(Testing::TestCase("EcoBuilder: Bytes fills, short, cancelled, overrun and large", test_bytes));
     suite.add(Testing::TestCase("EcoBuilder: built on another thread; put_value shares", test_other_thread_and_sharing));

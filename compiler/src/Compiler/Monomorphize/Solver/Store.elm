@@ -116,6 +116,7 @@ type alias LoadCtx =
     , arrowOfSlot : Dict.Dict Int Int -- set slot Point key -> arrow key, for the census
     , groundLoads : Kv Engine.AliasKey Vars.FlatType -- ground alias instantiation -> root content of its first load in this store
     , aliasMemo : Kv Engine.AliasKey Engine.AliasVerdict -- the run's alias verdicts; read only here
+    , extVars : Dict.Dict Int TypeIds.MVarId -- the variables loaded as a record's extension
     }
 
 
@@ -136,11 +137,13 @@ sharedLoadCtx s =
     , arrowOfSlot = s.itemAux.arrowOfSlot
     , groundLoads = s.itemAux.groundLoads
     , aliasMemo = s.monoMemo.aliasMemo
+    , extVars = s.itemAux.extVars
     }
 
 
 {-| Builds the context for an isolated load, a fresh instantiation: the variable
-memo and the arrow memo start empty.
+memo and the arrow memo start empty, and so do the extension variables, which are
+another definition's.
 
 The arrow memo must start empty because two call sites of an annotated function
 load the same annotation, with the same arrow ids; sharing the item's arrow memo
@@ -162,12 +165,13 @@ isolatedLoadCtx s =
     , arrowOfSlot = s.itemAux.arrowOfSlot
     , groundLoads = s.itemAux.groundLoads
     , aliasMemo = s.monoMemo.aliasMemo
+    , extVars = Dict.empty
     }
 
 
 {-| Writes a shared load's context back into `S`: the store, both memos, the
-arrow memo, the ground-alias memo and the census map, and adds the slots it
-minted to `lssStats.slotsMinted`.
+arrow memo, the ground-alias memo, the census map and the extension variables, and
+adds the slots it minted to `lssStats.slotsMinted`.
 -}
 writeBackShared : LoadCtx -> Engine.S -> Engine.S
 writeBackShared c s =
@@ -187,7 +191,7 @@ writeBackShared c s =
         aux =
             s1.itemAux
     in
-    { s1 | itemAux = { aux | arrowMemo = c.arrowMemo, groundLoads = c.groundLoads, arrowOfSlot = c.arrowOfSlot } }
+    { s1 | itemAux = { aux | arrowMemo = c.arrowMemo, groundLoads = c.groundLoads, arrowOfSlot = c.arrowOfSlot, extVars = c.extVars } }
 
 
 {-| Writes an isolated load's context back into `S`: the store, the reverse memo
@@ -616,13 +620,13 @@ loadListC superStatic types c0 =
 
 
 {-| Loads a record's extension: the extension variable's Point, or a fresh empty
-record for a closed record.
+record for a closed record. The variable is noted in `extVars`.
 -}
 loadRecordExtC : Dict.Dict Int Vars.SuperType -> Maybe TypeIds.MVarId -> LoadCtx -> ( Vars.Variable, LoadCtx )
 loadRecordExtC superStatic maybeExtension c =
     case maybeExtension of
         Just extMvarId ->
-            loadVarC superStatic extMvarId c
+            loadVarC superStatic extMvarId { c | extVars = Dict.insert (Engine.mvarIdKey extMvarId) extMvarId c.extVars }
 
         Nothing ->
             structC Vars.EmptyRecord1 c

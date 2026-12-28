@@ -1,0 +1,87 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm src/Compiler/Monomorphize/Solver/Monomorphize.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-27 17:03:43.556092303 +0000
+@@ -1136,10 +1136,8 @@
+ 
+ {-| The settle passes.
+ 
+-`SettleVarCtorRows` is `settleVarCtorRows`, which fills set variables in constructor
+-rows.
+-
+-`SettleCtorRows` is `settleCtorRows`, which fills ⊤ annotations in constructor rows.
++`WidenCtorRows` is `widenCtorRows`, which gives every constructor row its type without
++lambda sets.
+ 
+ `SettleVarSuccessors` is `settleVarSuccessors`, which fills the results of partially
+ applied members.
+@@ -1148,8 +1146,7 @@
+ 
+ -}
+ type SettlePass
+-    = SettleVarCtorRows
+-    | SettleCtorRows
++    = WidenCtorRows
+     | SettleVarSuccessors
+     | SettleVarLambda
+ 
+@@ -1158,8 +1155,7 @@
+ -}
+ settlePasses : List ( String, SettlePass )
+ settlePasses =
+-    [ ( "settle: set variables in constructor rows", SettleVarCtorRows )
+-    , ( "settle: constructor rows", SettleCtorRows )
++    [ ( "settle: constructor rows", WidenCtorRows )
+     , ( "settle: successors, first", SettleVarSuccessors )
+     , ( "settle: closure results", SettleVarLambda )
+     , ( "settle: successors, second", SettleVarSuccessors )
+@@ -1184,11 +1180,8 @@
+ runSettle : Array (Maybe Contribution.Part) -> Dict.Dict Int String -> SettlePass -> S -> S
+ runSettle parts holders pass s =
+     case pass of
+-        SettleVarCtorRows ->
+-            settleVarCtorRows s
+-
+-        SettleCtorRows ->
+-            settleCtorRows holders s
++        WidenCtorRows ->
++            widenCtorRows s
+ 
+         SettleVarSuccessors ->
+             settleVarSuccessors s
+@@ -1860,6 +1853,36 @@
+             anno
+ 
+ 
++{-| Returns the state with every constructor row of the registry at its type with all
++lambda sets ⊤.
++
++A constructor's code stores its arguments and does not call them, so it is the same
++whatever functions they are. The specs of one constructor that differ only in lambda
++sets then have equal types and are merged, and the symbol of the one that is left says
++nothing about who stores what.
++-}
++widenCtorRows : S -> S
++widenCtorRows s =
++    if not s.env.lss.enabled then
++        s
++
++    else
++        { s
++            | registry =
++                Registry.foldlLive
++                    (\idx key monoType reg ->
++                        case SettleInputs.ctorRowGlobal s key of
++                            Just _ ->
++                                Registry.updateRegistryType idx (Mono.widenSets monoType) reg
++
++                            Nothing ->
++                                reg
++                    )
++                    s.registry
++                    s.registry
++        }
++
++
+ {-| Returns the state with every constructor row of the registry that carries a
+ ⊤ enriched from the other rows of the same constructor. Does nothing with LSS
+ off.

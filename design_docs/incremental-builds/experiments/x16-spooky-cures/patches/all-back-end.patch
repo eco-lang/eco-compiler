@@ -1,0 +1,390 @@
+diff -ruN a/runtime/src/codegen/EcoSplit.cpp b/runtime/src/codegen/EcoSplit.cpp
+--- a/runtime/src/codegen/EcoSplit.cpp	2026-12-26 11:08:25.000000000 +0000
++++ b/runtime/src/codegen/EcoSplit.cpp	2026-12-27 16:58:51.997164376 +0000
+@@ -27,6 +27,7 @@
+ #include "Passes/EcoSymbolGraph.h"
+ #include "Passes/EcoSymbolScan.h"
+ #include "Passes/EcoDeferredBodies.h"
++#include "Passes/EcoCures.h"
+ #include "Passes/EcoParallel.h"
+ 
+ #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+@@ -465,7 +466,7 @@
+                 g.nodes[t].name.getValue() == "main")
+                 continue;
+             const symscan::SymbolScan &by = *scanOf[caller[t]];
+-            solo[t] = llvm::count_if(by.calls, [&](const symscan::Call &c) {
++            solo[t] = !cureOn("49s") && llvm::count_if(by.calls, [&](const symscan::Call &c) {
+                 return (c.bits & symscan::CallHasCallee) && by.names[c.name] == g.nodes[t].name;
+             }) == 1;
+         }
+@@ -559,6 +560,12 @@
+                (StringRef(faultCovered) == "*" || name == faultCovered);
+     };
+     const unsigned soloThreshold = F.soloThreshold;
++    // With this cure the stamp depends on the callee alone.
++    const char *bySize = cureOn("49t") ? ::getenv("ECO_CURE49_T") : nullptr;
++    auto stampBySize = [&](uint32_t i, Operation *c) {
++        if (bySize && soloThreshold > 0 && F.g.nodes[i].isFunc && F.isSmallLeaf(i))
++            addPassthroughValue(c, "function-inline-threshold", bySize);
++    };
+ 
+     OpBuilder b(ctx);
+     ModuleOp m = ModuleOp::create(src.getLoc());
+@@ -580,6 +587,7 @@
+                 if (F.solo[i])
+                     addPassthroughValue(c, "function-inline-threshold",
+                                         std::to_string(soloThreshold));
++                stampBySize(i, c);
+                 last = c;
+             }
+             break;
+@@ -588,6 +596,7 @@
+             if (F.solo[i])
+                 addPassthroughValue(c, "function-inline-threshold",
+                                     std::to_string(soloThreshold));
++            stampBySize(i, c);
+             cast<LLVM::LLVMFuncOp>(c).setLinkage(
+                 LLVM::Linkage::AvailableExternally);
+             // The backend may turn the copy back into a declaration, which must then be known as a
+diff -ruN a/runtime/src/codegen/EcoUnitPlan.cpp b/runtime/src/codegen/EcoUnitPlan.cpp
+--- a/runtime/src/codegen/EcoUnitPlan.cpp	2026-12-26 10:55:01.000000000 +0000
++++ b/runtime/src/codegen/EcoUnitPlan.cpp	2026-12-27 17:00:08.290187738 +0000
+@@ -9,6 +9,7 @@
+ #include "EcoByteCodec.h"
+ #include "Passes.h"
+ 
++#include "Passes/EcoCures.h"
+ #include "Passes/EcoParallel.h"
+ #include "Passes/EcoSymbolScan.h"
+ 
+@@ -126,9 +127,34 @@
+         for (uint32_t t : refs)
+             taken[t] = 1;
+     }
++    // "49m": only functions of the callee's own Elm module count as callers. "49f": a function joins only the one that it
++    // was lifted out of, which its name tells.
++    const bool sameModule = cureOn("49m"), family = cureOn("49f");
++    if (sameModule || family)
++        std::fill(taken.begin(), taken.end(), 0);
++    auto moduleOf = [&](uint32_t i) {
++        llvm::StringRef s = index.functions[i].name;
++        size_t at = 0;
++        while (at < s.size() && std::isupper((unsigned char)s[at])) {
++            size_t next = s.find('_', at);
++            if (next == llvm::StringRef::npos)
++                break;
++            at = next + 1;
++        }
++        return s.take_front(at);
++    };
++    auto mayJoin = [&](uint32_t f, uint32_t g) {
++        if (family) {
++            llvm::StringRef rest = index.functions[g].name;
++            return rest.consume_front(index.functions[f].name) &&
++                   (rest.starts_with("_lambda_") || rest.starts_with("$"));
++        }
++        return !sameModule || (!moduleOf(f).empty() && moduleOf(f) == moduleOf(g));
++    };
+     std::vector<int64_t> soleCaller(n, -1);   // -1 for none, -2 for two or more.
+     for (uint32_t f = 0; f < n; ++f)
+         for (uint32_t g : allCallees[f])
++            if (mayJoin(f, g))
+             soleCaller[g] = soleCaller[g] == -1 ? (int64_t)f : -2;
+     int64_t initIdx = -1, mainIdx = -1;
+     if (auto it = index.byName.find("__eco_init_globals"); it != index.byName.end())
+@@ -137,6 +163,10 @@
+         mainIdx = it->second;
+     std::vector<std::vector<uint32_t>> children(n);
+     std::vector<char> hasParent(n, 0);
++    const bool noHelpers = cureOn("56"), oneEach = cureOn("49u");
++    for (uint32_t i = 0; i < n; ++i)
++        if (oneEach || (noHelpers && llvm::StringRef(index.functions[i].name).starts_with("__eco_list_append_k")))
++            taken[i] = 1;
+     for (uint32_t f = 0; f < n; ++f)
+         for (uint32_t g : certain[f])
+             if (soleCaller[g] == (int64_t)f && g != f && !taken[g] && (int64_t)g != initIdx &&
+diff -ruN a/runtime/src/codegen/Passes/EcoCapHoistPlan.cpp b/runtime/src/codegen/Passes/EcoCapHoistPlan.cpp
+--- a/runtime/src/codegen/Passes/EcoCapHoistPlan.cpp	2026-12-26 10:55:01.000000000 +0000
++++ b/runtime/src/codegen/Passes/EcoCapHoistPlan.cpp	2026-12-27 17:12:59.407955400 +0000
+@@ -53,7 +53,9 @@
+ //===----------------------------------------------------------------------===//
+ #include "../Passes.h"
+ #include "EcoCapHoistCore.h"
++#include "EcoCures.h"
+ #include "EcoMarkerFacts.h"
++#include "EcoToLLVMInternal.h"
+ #include "EcoSymbolGraph.h"
+ #include "EcoSymbolScan.h"
+ #include "EcoParallel.h"
+@@ -228,7 +230,7 @@
+ 
+     // `__eco_value_eq` counts as leaf when the environment says so, or when
+     // the module itself marks `Elm_Kernel_Utils_equal` gc-leaf.
+-    bool valueEqLeaf = valueEqGcLeafEnv();
++    bool valueEqLeaf = valueEqGcLeafEnv() || (cureOn("55") && eco::detail::kernelGcLeafEnabled());
+     {
+         int ue = lookup(StringAttr::get(ctx, "Elm_Kernel_Utils_equal"));
+         if (ue >= 0 && isGcLeaf(nodes[ue].op))
+@@ -410,6 +412,21 @@
+                                       ArrayAttr::get(ctx, {flag}));
+     }
+ 
++    if (envOn("ECO_CAPHOIST_PLAN_STATS")) {
++        unsigned onlyMismatch = 0, address = 0, mismatchEdges = 0;
++        std::vector<uint8_t> kinds(nodes.size(), 0);
++        for (size_t e = 0; e < sg.outTarget.size(); ++e) {
++            kinds[sg.outTarget[e]] |= sg.outKind[e];
++            mismatchEdges += (sg.outKind[e] & symgraph::CallMismatch) != 0;
++        }
++        for (int d : defs) {
++            address += (kinds[d] & symgraph::Address) != 0;
++            onlyMismatch += (kinds[d] & symgraph::CallMismatch) && !(kinds[d] & symgraph::Address);
++        }
++        llvm::errs() << "[caphoist-plan] functions whose address is taken=" << address
++                     << ", only called with another type=" << onlyMismatch << ", such calls (caller-callee pairs)="
++                     << mismatchEdges << "\n";
++    }
+     if (envOn("ECO_CAPHOIST_PLAN_STATS"))
+         llvm::errs() << "[caphoist-plan] defined=" << defs.size()
+                      << " covered=" << nCovered << " top=" << nTop
+diff -ruN a/runtime/src/codegen/Passes/EcoCures.h b/runtime/src/codegen/Passes/EcoCures.h
+--- a/runtime/src/codegen/Passes/EcoCures.h	1970-01-01 00:00:00.000000000 +0000
++++ b/runtime/src/codegen/Passes/EcoCures.h	2026-12-27 16:58:51.917159109 +0000
+@@ -0,0 +1,21 @@
++//===- EcoCures.h - Switches for the relation cures (prototype) -----------===//
++#ifndef ECO_CURES_H
++#define ECO_CURES_H
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/StringRef.h"
++#include <cstdlib>
++namespace eco {
++/// Returns whether the comma-separated list in `ECO_CURES` holds `id`. Read on every call.
++inline bool cureOn(llvm::StringRef id) {
++    const char *e = ::getenv("ECO_CURES");
++    if (!e)
++        return false;
++    llvm::SmallVector<llvm::StringRef, 8> parts;
++    llvm::StringRef(e).split(parts, ',');
++    for (llvm::StringRef p : parts)
++        if (p == id)
++            return true;
++    return false;
++}
++} // namespace eco
++#endif
+diff -ruN a/runtime/src/codegen/Passes/EcoGcFreePropagation.cpp b/runtime/src/codegen/Passes/EcoGcFreePropagation.cpp
+--- a/runtime/src/codegen/Passes/EcoGcFreePropagation.cpp	2026-12-26 10:55:01.000000000 +0000
++++ b/runtime/src/codegen/Passes/EcoGcFreePropagation.cpp	2026-12-27 17:19:27.557049365 +0000
+@@ -32,7 +32,9 @@
+ #include "EcoGcFreeFixpoint.h"
+ #include "../Passes.h"
+ #include "EcoCapHoistCore.h"
++#include "EcoCures.h"
+ #include "EcoMarkerFacts.h"
++#include "EcoToLLVMInternal.h"
+ #include "EcoParallel.h"
+ #include "EcoSymbolScan.h"
+ 
+@@ -218,7 +220,7 @@
+ 
+     // Whether `__eco_value_eq` counts as leaf. `EcoCapHoistPlan` decides this in the same way, and the two answers must
+     // agree.
+-    bool veq = valueEqGcLeafEnv();
++    bool veq = valueEqGcLeafEnv() || (cureOn("55") && eco::detail::kernelGcLeafEnabled());
+     {
+         int ue = lookup(StringAttr::get(ctx, "Elm_Kernel_Utils_equal"));
+         if (ue >= 0 && isGcLeaf(nodes[ue].op))
+@@ -230,6 +232,8 @@
+             module.emitError("malformed capacity-hoisting plan stamp");
+             return signalPassFailure();
+         }
++        if (cureOn("55"))
++            veq = capStamp->valueEqLeaf; // One question, one answer.
+         if (capStamp->valueEqLeaf != veq) {
+             module.emitError("value-eq leafness disagrees with the "
+                              "capacity-hoisting plan stamp");
+diff -ruN a/runtime/src/codegen/Passes/EcoListTemplate.cpp b/runtime/src/codegen/Passes/EcoListTemplate.cpp
+--- a/runtime/src/codegen/Passes/EcoListTemplate.cpp	2026-12-26 09:26:28.000000000 +0000
++++ b/runtime/src/codegen/Passes/EcoListTemplate.cpp	2026-12-27 17:26:35.260844619 +0000
+@@ -72,6 +72,7 @@
+ #include "../dialect/EcoDialect.h"
+ #include "../dialect/EcoOps.h"
+ #include "../Passes.h"
++#include "EcoCures.h"
+ #include "EcoParallel.h"
+ #include "EcoSymbolGraph.h"
+ 
+@@ -235,7 +236,9 @@
+         consKind = kernelConsKind(def);
+     }
+     if (consKind >= 0) {
+-        if (!def->getResult(0).hasOneUse()) {
++        // One made outside the region that yields it is made whichever region is taken.
++        if (!def->getResult(0).hasOneUse() ||
++            (eco::cureOn("47b") && def->getBlock() != slot.getOwner()->getBlock())) {
+             if (ch.bs) ch.bs->wcConsUses++;
+             ch.ok = false;
+             return;
+@@ -256,7 +259,8 @@
+         return;
+     }
+     if (isa<scf::IfOp, scf::IndexSwitchOp, eco::CaseOp>(def)) {
+-        if (!v.hasOneUse()) {
++        if (!v.hasOneUse() ||
++            (eco::cureOn("47b") && def->getBlock() != slot.getOwner()->getBlock())) {
+             if (ch.bs) ch.bs->wcMultiUse++;
+             ch.ok = false;
+             return;
+@@ -467,6 +471,8 @@
+         // the second is decided elsewhere: what a body allows, what the uses in
+         // the whole program allow, and the rewrite.
+         std::vector<UnwindCandidate> chosen;
++        // With this cure the body alone decides, and no caller is changed.
++        const bool ownFacts = cureOn("47");
+         for (auto f : fns) {
+             bool isFh =
+                 f.getSymName().contains("List_foldrHelper_$_");
+@@ -476,7 +482,9 @@
+             c.f = f;
+             if (!analyseUnwindBody(c, all, fh))
+                 continue;
+-            if (!exchange) {
++            if (ownFacts) {
++                chosen.push_back(std::move(c));
++            } else if (!exchange) {
+                 if (decideUnwind(m, c, all, fh))
+                     chosen.push_back(std::move(c));
+             } else if (!exchange->apply) {
+@@ -485,7 +493,7 @@
+                 chosen.push_back(std::move(c));
+             }
+         }
+-        if (exchange && !exchange->apply)
++        if (exchange && !exchange->apply && !ownFacts)
+             noteUnwindUses(fns);
+         // The calls, with their kinds. All bodies are rewritten before any call
+         // is wrapped, so that the result does not depend on the order of the
+@@ -508,6 +516,8 @@
+             declareUnwindFunctions(m, declsMade);
+         for (UnwindCandidate &c : chosen) {
+             rewriteUnwindBody(c);
++            if (ownFacts)
++                splitUnwind(c);
+             unwindRewritten++;
+         }
+         for (auto &[call, kind] : sites)
+@@ -911,12 +921,14 @@
+     ///   can have its elements in the wrong order. Examples are `let rest = f t
+     ///   in h :: (if c then rest else [])` and `let r = k :: ys in h :: (if c
+     ///   then r else f t)`, when the `let` value is computed before the `if`.
+-    void walkUnwind(Value v, StringRef selfName, UnwindPlan &plan) {
++    void walkUnwind(Value v, StringRef selfName, UnwindPlan &plan, Block *level) {
+         SmallVector<Operation *, 8> run;  // The prepends of this level, outermost first.
+         while (plan.ok) {
+             Operation *def = v.getDefiningOp();
+             if (!def)
+                 break;  // A block argument is the rest.
++            if (eco::cureOn("47b") && def->getBlock() != level)
++                break;  // Made before this region was chosen: the rest, or a self-call that `selfEscape` rejects.
+             int64_t ck = -1;
+             if (auto c = dyn_cast<eco::ListConstructOp>(def)) {
+                 ck = c.getHeadKind();
+@@ -974,7 +986,7 @@
+                         plan.ok = false;
+                         return;
+                     }
+-                    walkUnwind(term->getOperand(idx), selfName, plan);
++                    walkUnwind(term->getOperand(idx), selfName, plan, term->getBlock());
+                     if (!plan.ok)
+                         return;
+                 }
+@@ -1037,7 +1049,7 @@
+         }
+         StringRef name = f.getSymName();
+ 
+-        walkUnwind(term->getOperand(0), name, plan);
++        walkUnwind(term->getOperand(0), name, plan, term->getBlock());
+         if (!plan.ok) {
+             bump(&UnwindBailStats::walkFail);
+             return false;
+@@ -1262,6 +1274,28 @@
+ 
+     }
+ 
++    /// Gives the rewritten body of `c.f` the name of the function with `$push` added, and makes a new function of the old
++    /// name that marks the scratch stack, calls it, and builds the list. Every use of the old name keeps its meaning.
++    void splitUnwind(UnwindCandidate &c) {
++        MLIRContext *ctx = c.f.getContext();
++        const std::string name = c.f.getSymName().str(), push = name + "$push";
++        auto outer = cast<func::FuncOp>(c.f->cloneWithoutRegions());
++        c.f->getBlock()->getOperations().insert(c.f->getIterator(), outer);
++        c.f.setSymName(push);
++        c.f.setPrivate();
++        c.f.walk([&](eco::CallOp call) {
++            if (auto callee = call.getCalleeAttr(); callee && callee.getValue() == name)
++                call.setCalleeAttr(FlatSymbolRefAttr::get(ctx, push));
++        });
++        Block *entry = outer.addEntryBlock();
++        OpBuilder b = OpBuilder::atBlockBegin(entry);
++        Location loc = c.f.getLoc();
++        auto call = eco::CallOp::create(b, loc, TypeRange{eco::ValueType::get(ctx)}, entry->getArguments(),
++                                        FlatSymbolRefAttr::get(ctx, push), nullptr, nullptr);
++        eco::ReturnOp::create(b, loc, call->getResults());
++        wrapUnwindCall(call, c.kind);
++    }
++
+     /// Puts `call`, a call from outside of a function that `rewriteUnwindBody`
+     /// changed, between a mark of the scratch stack and the building of the list
+     /// from what the call left above it. `kind` is the element kind.
+diff -ruN a/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp b/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp
+--- a/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp	2026-12-26 10:59:29.000000000 +0000
++++ b/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp	2026-12-27 16:58:51.997164376 +0000
+@@ -76,6 +76,7 @@
+ #include "../dialect/EcoDialect.h"
+ #include "../dialect/EcoOps.h"
+ #include "../Passes.h"
++#include "EcoCures.h"
+ #include "EcoToLLVMInternal.h"
+ 
+ #include "../../allocator/Heap.hpp"
+@@ -1250,6 +1251,9 @@
+ 
+         auto typeAttr = mlir::dyn_cast<TypeAttr>(captureAbiTypes[i]);
+         Type captureType = typeAttr ? typeAttr.getValue() : i64Ty;
++        const bool trueTypes = cureOn("48");
++        if (trueTypes && isa<eco::ValueType>(captureType))
++            captureType = getHPtrLLVMType(*ctx);
+ 
+         // An LLVM pointer type is loaded as it is, so that RS4GC tracks the
+         // value (see ProjectClosureOpLowering). A heap value loaded as i64
+@@ -1263,6 +1267,10 @@
+             Value loadedValue = LLVM::LoadOp::create(rewriter, loc, i64Ty, valuePtr);
+             captureVal = LLVM::BitcastOp::create(rewriter, loc, f64Ty, loadedValue);
+             paramTypes.push_back(f64Ty);
++        } else if (trueTypes && eco::isEcoCharType(captureType)) {
++            Value loadedValue = LLVM::LoadOp::create(rewriter, loc, i64Ty, valuePtr);
++            captureVal = LLVM::TruncOp::create(rewriter, loc, captureType, loadedValue);
++            paramTypes.push_back(captureType);
+         } else {
+             captureVal = LLVM::LoadOp::create(rewriter, loc, i64Ty, valuePtr);
+             paramTypes.push_back(i64Ty);
+@@ -1391,6 +1399,8 @@
+ /// search is linear.
+ static bool satSigPresent(const EcoRuntime &runtime, unsigned n, uint64_t kc,
+                           uint8_t rc) {
++    if (cureOn("50") || cureOn("50l"))
++        return n <= 8;
+     for (const SatSiteSig &s : runtime.satSigs)
+         if (s.n == n && s.kc == kc && s.rc == rc)
+             return true;
+@@ -1698,6 +1708,9 @@
+         if (auto it = runtime.minCaptured.find(targetSymbol);
+             it != runtime.minCaptured.end())
+             minC0 = it->second;
++        // Only the captures of a lambda are a fact of its own module.
++        if (cureOn("50") || (cureOn("50l") && !targetSymbol.contains("_lambda_")))
++            minC0 = 0;
+         const unsigned maxReachableN =
+             static_cast<unsigned>(stageArity) > minC0
+                 ? static_cast<unsigned>(stageArity) - minC0

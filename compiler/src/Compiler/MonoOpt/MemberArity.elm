@@ -279,7 +279,7 @@ ofFacts registry origins facts =
                 Mono.OriginAccessor _ ->
                     Known (Set.singleton 1)
 
-                Mono.OriginPap home name k ->
+                Mono.OriginPap home name k _ ->
                     fromResult (globalArity home name |> Result.map (Set.map (\a -> a - k)))
     in
     Dict.foldl

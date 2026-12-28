@@ -216,7 +216,7 @@ isPapSingleton name supplied (Mono.MonoGraph g) a =
     case a of
         Mono.LSet [ m ] ->
             case Dict.get m g.lssMemberOrigins of
-                Just (Mono.OriginPap _ n k) ->
+                Just (Mono.OriginPap _ n k _) ->
                     n == name && k == supplied
 
                 _ ->

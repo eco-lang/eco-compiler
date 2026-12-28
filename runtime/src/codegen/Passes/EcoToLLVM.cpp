@@ -905,11 +905,6 @@ LogicalResult eco::linkProgramParts(ModuleOp module, ArrayRef<PartProducts> part
     EcoRuntime runtime(module);
     runtime.scan = &scan;
     for (const PartProducts &p : parts) {
-        for (const PartProducts::Signature &s : p.signatures) {
-            SatSiteSig sig{s.count, s.kinds, s.resultKind};
-            if (!llvm::is_contained(runtime.satSigs, sig))
-                runtime.satSigs.push_back(sig);
-        }
         for (const auto &c : p.leastCaptured) {
             auto [it, inserted] = runtime.minCaptured.try_emplace(c.getKey(), c.getValue());
             if (!inserted)

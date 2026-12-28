@@ -110,8 +110,8 @@ levelOf shapes =
                 4
 
 
-{-| Returns the payload class of one constructor of `customType`, whose
-constructors are `shapes`. `shapesOf` looks up the constructors of any type.
+{-| Returns the payload class of one constructor of a custom type, whose
+constructors are `shapes`.
 
 For a level 1 constructor with a field, the class is `unboxed` when the field is
 an `Int`, `Float` or `Char`, and `boxed` otherwise.
@@ -119,17 +119,15 @@ an `Int`, `Float` or `Char`, and `boxed` otherwise.
 For the constructor with a field of `Maybe`, or of another type with exactly one
 constructor without fields and one with a single field, the class says whether
 the type could be _nullable_, which is to store the field itself in place of an
-object holding it. It is `inadm` when the field's type does not allow that,
-`spare` when the values of the field's type are taken to clash with the word
-tried first for the other constructor, so that another word is needed, and `adm`
-otherwise. The answer looks at this field alone, so it can differ from what
+object holding it. It is `adm` when the field's type allows that and `inadm` when
+not. The answer looks at this field alone, so it can differ from what
 `Compiler.MonoOpt.NullableMaybe` chooses for the program.
 
 For any other constructor the class is `-`.
 
 -}
-payloadClass : (Mono.MonoType -> Maybe (List Mono.CtorShape)) -> Mono.MonoType -> List Mono.CtorShape -> Mono.CtorShape -> String
-payloadClass shapesOf customType shapes shape =
+payloadClass : List Mono.CtorShape -> Mono.CtorShape -> String
+payloadClass shapes shape =
     case ( levelOf shapes, shape.fieldTypes ) of
         ( 1, [ field ] ) ->
             case field of
@@ -146,11 +144,8 @@ payloadClass shapesOf customType shapes shape =
                     "boxed"
 
         ( 3, [ field ] ) ->
-            if NullableMaybe.isMaybeType customType then
-                NullableMaybe.censusClass shapesOf True field
-
-            else if maybeShaped shapes then
-                NullableMaybe.censusClass shapesOf False field
+            if maybeShaped shapes then
+                NullableMaybe.censusClass field
 
             else
                 "-"
@@ -202,9 +197,6 @@ build on kernelVisible tagCensus ctorShapes =
 
     else
         let
-            shapesOf t =
-                Mono.layoutMapGet t ctorShapes
-
             kv =
                 Set.fromList kernelVisible
 
@@ -228,7 +220,7 @@ build on kernelVisible tagCensus ctorShapes =
                                                     , typeName
                                                     , shape.name
                                                     , String.fromInt (List.length shape.fieldTypes)
-                                                    , payloadClass shapesOf key shapes shape
+                                                    , payloadClass shapes shape
                                                         ++ (if Set.member ( ModuleName.toComparableCanonical home, typeName ) kv then
                                                                 "+kv"
 

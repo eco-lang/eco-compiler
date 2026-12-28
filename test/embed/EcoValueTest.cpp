@@ -73,7 +73,7 @@ std::string utf8(const eco_value* v) {
 struct Types {
     FixtureGraph fg;
     uint32_t tInt, tFloat, tChar, tBool, tString, tUnit, tListInt, tRecord, tMaybeInt, tShape, tTupleIS, tValue,
-        tBytes, tDyn, tDictIntInt, tColour, tSetInt, tArrayInt, tNullable;
+        tBytes, tDyn, tDictIntInt, tColour, tSetInt, tArrayInt, tNullable, tNullFirst;
     /// Adds the types to `fg`, without finishing it.
     Types() {
         tInt = fg.prim(EcoPrimKind::Int);
@@ -112,7 +112,8 @@ struct Types {
         fg.customAt(tNode, "Array.Node", {{"SubTree", 0, {tJsArrayNode}}, {"Leaf", 1, {tJsArrayInt}}});
         tArrayInt = fg.custom("Array.Array", {{"Array_elm_builtin", 0, {tInt, tInt, tJsArrayNode, tJsArrayInt}}},
                               EcoTypeKind::Custom, EcoBuiltin::Array, 0, {tInt});
-        tNullable = fg.nullable(tString, "Nothing", "Just", false, 0);
+        tNullable = fg.nullable(tString, "Nothing", "Just", false, NULL_CONS_MAX);
+        tNullFirst = fg.nullable(tString, "None", "Some", false, NULL_CONS_MAX, true);
     }
 };
 
@@ -207,6 +208,13 @@ void test_custom_maybe_dynamic() {
         TEST_ASSERT(std::string(eco_value_ctor_name(v)) == "Just");
         eco_value a;
         TEST_ASSERT(eco_value_at(v, 0, &a) == 0 && utf8(&a) == "t");
+    });
+    bothWays(str("t"), t.tNullFirst, [&](const eco_value* v) {
+        TEST_ASSERT(std::string(eco_value_ctor_name(v)) == "Some" && eco_value_ctor_index(v) == 1);
+    });
+    bothWays(hpFromBits(spareWordFor(NULL_CONS_MAX)), t.tNullFirst, [&](const eco_value* v) {
+        TEST_ASSERT(std::string(eco_value_ctor_name(v)) == "None" && eco_value_ctor_index(v) == 0);
+        TEST_ASSERT(eco_value_count(v) == 0);
     });
     // This payload is a Float in a heap object of its own. Compiled code puts the bits of a Float in the Dynamic
     // instead, and that form is not tested here.
@@ -402,9 +410,9 @@ void test_types() {
     TEST_ASSERT(eco_type_kind(t.tValue) == ECO_JSON && eco_type_kind(t.tBytes) == ECO_BYTES);
     TEST_ASSERT(eco_type_arg_count(t.tListInt) == 1 && eco_type_arg(t.tListInt, 0) == t.tInt);
     TEST_ASSERT(std::string(eco_type_name(t.tShape)) == "Main.Shape" && eco_type_name(t.tRecord) == nullptr);
-    // The graph does not list the constructors of a nullable type. When its null word, the value of the constructor
-    // without fields, is not a null-cons word, as here, the constructor with a field is numbered 0.
+    // The graph does not list the constructors of a nullable type, but says which of the two is declared first.
     TEST_ASSERT(eco_type_ctor_count(t.tNullable) == 2 && std::string(eco_type_ctor_name(t.tNullable, 0)) == "Just");
+    TEST_ASSERT(std::string(eco_type_ctor_name(t.tNullFirst, 0)) == "None" && eco_type_ctor_arity(t.tNullFirst, 1) == 1);
 }
 
 }  // namespace

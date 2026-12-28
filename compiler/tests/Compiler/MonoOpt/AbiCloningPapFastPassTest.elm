@@ -7,7 +7,8 @@ lose them; these tests drive the whole pass on hand-built graphs to catch both.
 
 A partial application (PAP) of a global `g` with `k` bound arguments is a heap
 object holding those `k` arguments. As a lambda-set member it is `p|g|k`, which
-the graph's `lssMemberOrigins` maps to `OriginPap home name k`. The function
+the graph's `lssMemberOrigins` maps to `OriginPap home name k fixed`, where `fixed`
+tells whether the declared type of `g` fixes the types of the bound arguments. The function
 type left after the bound arguments is the PAP's _residual_. Calling `g` in place of the
 callee would drop the bound arguments, so for such a member the pass leaves
 the callee as it is.
@@ -23,7 +24,8 @@ The fixture, built by `run`, is a graph whose node 0 defines a list holding the
 call sites and whose nodes 1 onwards are specs of one global, each at the index
 of its registry entry. A site applies integer literals to a local variable
 whose type is the residual, with the singleton set holding the member `pap` as
-its head annotation, and `origins` maps `pap` to `OriginPap home name k`. No spec
+its head annotation, and `origins` maps `pap` to `OriginPap home name k fixed`, with `fixed`
+set in every test but 2b. No spec
 node is a closure instance of `pap`, so the pass looks the global's specs up in
 the registry. The pass runs with its census switch on. Spec 1 is the only spec
 in every test but test 2.
@@ -39,6 +41,10 @@ What the tests establish:
     the residual `Int -> Int`, while their bound slot holds an `Int` in one and
     a `Float` in the other. It asserts no stamp, one `declinedNoInstance`, and
     no `fastPapPrefix`.
+  - Test 2b: one spec fits, but the declared type leaves the bound argument
+    open. It asserts no stamp and one `declinedNoInstance`: a second spec could
+    come from any module.
+  - Test 2c: one spec fits, and the site passes a function. It asserts the same.
   - Test 3: the global's one spec is a constant, not a function. It asserts no
     stamp and one `declinedNoInstance`.
   - Test 4: the bound parameter is a `Char`. It asserts no stamp.
@@ -61,7 +67,8 @@ What the tests establish:
     and the pass sets no limit on the width. It asserts one stamp and no
     `declinedNoInstance`.
 
-The decline reasons in the test names (`papAmbiguous`, `papNonFn`, `papChar`,
+The decline reasons in the test names (`papAmbiguous`, `papNotFixed`,
+`papHasArrow`, `papNonFn`, `papChar`,
 `papShapeMiss`) are not asserted; the tests read the counters, the stamped
 `CallInfo` and, in tests 1 and 8, the callee expression.
 
@@ -85,7 +92,7 @@ import Kv
 import Test exposing (Test)
 
 
-{-| The nine tests of the fast PAP stamp, described in the module docstring.
+{-| The tests of the fast PAP stamp, described in the module docstring.
 -}
 suite : Test
 suite =
@@ -105,7 +112,7 @@ suite =
                         papSite 1 (fn1 [ Mono.MInt ] Mono.MInt)
 
                     ( onGraph, onStats ) =
-                        run (origins [ ( pap, Mono.OriginPap home "add" 1 ) ]) reg nodes [ site ]
+                        run (origins [ ( pap, Mono.OriginPap home "add" 1 True ) ]) reg nodes [ site ]
                 in
                 Expect.all
                     [ \_ -> Expect.equal 1 onStats.stampedPapGlobal
@@ -150,12 +157,60 @@ suite =
                         papSite 1 (fn1 [ Mono.MInt ] Mono.MInt)
 
                     ( g, st ) =
-                        run (origins [ ( pap, Mono.OriginPap home "add" 1 ) ]) reg nodes [ site ]
+                        run (origins [ ( pap, Mono.OriginPap home "add" 1 True ) ]) reg nodes [ site ]
                 in
                 Expect.all
                     [ \_ -> Expect.equal 0 st.stampedPapGlobal
                     , \_ -> Expect.equal 1 st.declinedNoInstance
                     , \_ -> Expect.equal Nothing (Maybe.andThen (\ci -> ci.fastPapPrefix) (firstCallInfo g))
+                    ]
+                    ()
+        , Test.test "2b. a DECLARED TYPE that leaves the bound argument open DECLINES (papNotFixed), with one spec too" <|
+            \() ->
+                -- The declaration is `add : a -> Int -> Int`. One spec exists
+                -- now, but another module can use `add` with a Float.
+                let
+                    reg =
+                        registryOf [ Nothing, Just ( addGlobal, fn [ Mono.MInt, Mono.MInt ] Mono.MInt ) ]
+
+                    nodes =
+                        [ specClosure [ Mono.MInt, Mono.MInt ] Mono.MInt ]
+
+                    site =
+                        papSite 1 (fn1 [ Mono.MInt ] Mono.MInt)
+
+                    ( g, st ) =
+                        run (origins [ ( pap, Mono.OriginPap home "add" 1 False ) ]) reg nodes [ site ]
+                in
+                Expect.all
+                    [ \_ -> Expect.equal 0 st.stampedPapGlobal
+                    , \_ -> Expect.equal 1 st.declinedNoInstance
+                    , \_ -> Expect.equal Nothing (Maybe.andThen (\ci -> ci.fastPapPrefix) (firstCallInfo g))
+                    ]
+                    ()
+        , Test.test "2c. a site that PASSES A FUNCTION DECLINES (papHasArrow), with one spec too" <|
+            \() ->
+                -- Two specs of `add : Int -> (Int -> Int) -> Int` can differ in
+                -- the lambda set of the second argument alone.
+                let
+                    callback =
+                        fn [ Mono.MInt ] Mono.MInt
+
+                    reg =
+                        registryOf [ Nothing, Just ( addGlobal, fn [ Mono.MInt, callback ] Mono.MInt ) ]
+
+                    nodes =
+                        [ specClosure [ Mono.MInt, callback ] Mono.MInt ]
+
+                    site =
+                        papSite 1 (fn1 [ callback ] Mono.MInt)
+
+                    ( _, st ) =
+                        run (origins [ ( pap, Mono.OriginPap home "add" 1 True ) ]) reg nodes [ site ]
+                in
+                Expect.all
+                    [ \_ -> Expect.equal 0 st.stampedPapGlobal
+                    , \_ -> Expect.equal 1 st.declinedNoInstance
                     ]
                     ()
         , Test.test "3. P3 FUNCTION TARGET: a non-function spec node (CAF) DECLINES (papNonFn)" <|
@@ -173,7 +228,7 @@ suite =
                         papSite 1 (fn1 [ Mono.MInt ] Mono.MInt)
 
                     ( _, st ) =
-                        run (origins [ ( pap, Mono.OriginPap home "add" 1 ) ]) reg nodes [ site ]
+                        run (origins [ ( pap, Mono.OriginPap home "add" 1 True ) ]) reg nodes [ site ]
                 in
                 Expect.all
                     [ \_ -> Expect.equal 0 st.stampedPapGlobal
@@ -193,7 +248,7 @@ suite =
                         papSite 1 (fn1 [ Mono.MInt ] Mono.MInt)
 
                     ( _, st ) =
-                        run (origins [ ( pap, Mono.OriginPap home "add" 1 ) ]) reg nodes [ site ]
+                        run (origins [ ( pap, Mono.OriginPap home "add" 1 True ) ]) reg nodes [ site ]
                 in
                 Expect.equal 0 st.stampedPapGlobal
         , Test.test "5. P2 RESIDUAL PEEL: a curried residual applied flat is peeled and stamps with k=1, |params|=2" <|
@@ -215,7 +270,7 @@ suite =
                         papSite 2 curriedResidual
 
                     ( g, st ) =
-                        run (origins [ ( pap, Mono.OriginPap home "add" 1 ) ]) reg nodes [ site ]
+                        run (origins [ ( pap, Mono.OriginPap home "add" 1 True ) ]) reg nodes [ site ]
                 in
                 Expect.all
                     [ \_ -> Expect.equal 1 st.stampedPapGlobal
@@ -239,7 +294,7 @@ suite =
                         papSite 1 (fn1 [ Mono.MInt ] Mono.MInt)
 
                     ( _, st ) =
-                        run (origins [ ( pap, Mono.OriginPap home "add" 1 ) ]) reg nodes [ site ]
+                        run (origins [ ( pap, Mono.OriginPap home "add" 1 True ) ]) reg nodes [ site ]
                 in
                 Expect.equal 0 st.stampedPapGlobal
         , Test.test "7. k=2: two bound arguments split the row at 2" <|
@@ -257,7 +312,7 @@ suite =
                         papSite 1 (fn1 [ Mono.MInt ] Mono.MInt)
 
                     ( g, st ) =
-                        run (origins [ ( pap, Mono.OriginPap home "add" 2 ) ]) reg nodes [ site ]
+                        run (origins [ ( pap, Mono.OriginPap home "add" 2 True ) ]) reg nodes [ site ]
                 in
                 Expect.all
                     [ \_ -> Expect.equal 1 st.stampedPapGlobal
@@ -284,7 +339,7 @@ suite =
                         papSite 1 (fn1 [ Mono.MFloat ] shapeTy)
 
                     ( g, st ) =
-                        run (origins [ ( pap, Mono.OriginPap home "Rect" 1 ) ]) reg nodes [ site ]
+                        run (origins [ ( pap, Mono.OriginPap home "Rect" 1 True ) ]) reg nodes [ site ]
                 in
                 Expect.all
                     [ \_ -> Expect.equal 1 st.stampedPapGlobal
@@ -313,7 +368,7 @@ suite =
                         papSite 24 (fn1 (List.repeat 24 Mono.MInt) shapeTy)
 
                     ( _, st ) =
-                        run (origins [ ( pap, Mono.OriginPap home "Rect" 1 ) ]) reg nodes [ site ]
+                        run (origins [ ( pap, Mono.OriginPap home "Rect" 1 True ) ]) reg nodes [ site ]
                 in
                 Expect.all
                     [ \_ -> Expect.equal 1 st.stampedPapGlobal
@@ -554,6 +609,7 @@ run memberOrigins registry specNodes exprs =
             , lssMemberHashes = Dict.empty
             , nameCensus = Dict.empty
             , listCallbacks = Dict.empty
+            , memberHomes = Dict.empty
             , repr = Mono.emptyReprInfo
             }
         )

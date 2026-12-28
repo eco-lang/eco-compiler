@@ -1,0 +1,87 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/LoopCheck.elm src/Compiler/Monomorphize/Solver/LoopCheck.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/LoopCheck.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/Monomorphize/Solver/LoopCheck.elm	2026-12-27 16:56:52.437292198 +0000
+@@ -1082,7 +1082,7 @@
+                     case SettleInputs.ctorRowGlobal sLive global of
+                         Just ( home, name ) ->
+                             ("r|" ++ Mono.toComparableGlobal (Mono.Global home name) ++ "|" ++ id sid)
+-                                :: rowFacts name sid t
++                                :: rowFacts (SettleInputs.ctorCellKey home name) sid t
+ 
+                         Nothing ->
+                             []
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm src/Compiler/Monomorphize/Solver/Monomorphize.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-27 16:56:40.088479115 +0000
+@@ -1962,8 +1962,7 @@
+ arrow. An `LVar` in an unmarked row contaminates nothing. An `LVar` is replaced
+ by its cell's union only when the cell is not contaminated and has seen a set.
+ 
+-Cells are keyed by the constructor's name and the path, without the module, so
+-constructors of the same name in different modules share cells.
++Cells are keyed by the constructor's package, module and name, and the path.
+ 
+ The numbers of writes and of each kind of skip go to the census, and the writes
+ also by module.
+@@ -2084,10 +2083,10 @@
+                 Registry.foldlLive
+                     (\idx key monoType ( reg, tAcc ) ->
+                         case SettleInputs.ctorRowGlobal s key of
+-                            Just ( ModuleName.Canonical _ moduleName, name ) ->
++                            Just ( (ModuleName.Canonical _ moduleName) as home, name ) ->
+                                 let
+                                     ( rewritten, stEnd ) =
+-                                        rewriteWalk name
++                                        rewriteWalk (SettleInputs.ctorCellKey home name)
+                                             ""
+                                             monoType
+                                             { wrote = 0, skipTop = 0, skipFlexVar = 0, skipNoInfo = 0 }
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/SettleInputs.elm src/Compiler/Monomorphize/Solver/SettleInputs.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/SettleInputs.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/Monomorphize/Solver/SettleInputs.elm	2026-12-27 16:56:40.084478851 +0000
+@@ -1,6 +1,6 @@
+ module Compiler.Monomorphize.Solver.SettleInputs exposing
+     ( Homes, Home, VarCell, ofParts, mergeCells
+-    , CtorCell, emptyCtorCell, ctorRowGlobal, ctorRows, ctorCells, ctorCellsOf
++    , CtorCell, emptyCtorCell, ctorCellKey, ctorRowGlobal, ctorRows, ctorCells, ctorCellsOf
+     )
+ 
+ {-| Gathers, over all specs, facts about lambda sets that some settle passes of
+@@ -27,7 +27,7 @@
+ 
+ # Constructor rows
+ 
+-@docs CtorCell, emptyCtorCell, ctorRowGlobal, ctorRows, ctorCells, ctorCellsOf
++@docs CtorCell, emptyCtorCell, ctorCellKey, ctorRowGlobal, ctorRows, ctorCells, ctorCellsOf
+ 
+ -}
+ 
+@@ -279,17 +279,23 @@
+     { top = False, flexVar = False, sets = Nothing }
+ 
+ 
+-{-| Returns the cells of all constructor rows. A key is the constructor's name, a
+-`|` and the position path. The module is not in it, so constructors of the same
+-name share cells.
++{-| The name a constructor's cells are kept under: its package, module and name.
++-}
++ctorCellKey : ModuleName.Canonical -> Name -> String
++ctorCellKey home name =
++    Mono.toComparableGlobal (Mono.Global home name)
++
++
++{-| Returns the cells of all constructor rows. A key is the constructor's
++`ctorCellKey`, a `|` and the position path.
+ -}
+ ctorCells : S -> Dict String CtorCell
+ ctorCells s =
+     Registry.foldlLive
+         (\idx key monoType acc ->
+             case ctorRowGlobal s key of
+-                Just ( _, name ) ->
+-                    ctorCellsOf (Dict.member idx s.lssStats.flexCtorSpecs) name monoType acc
++                Just ( home, name ) ->
++                    ctorCellsOf (Dict.member idx s.lssStats.flexCtorSpecs) (ctorCellKey home name) monoType acc
+ 
+                 Nothing ->
+                     acc

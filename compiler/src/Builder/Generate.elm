@@ -1156,7 +1156,7 @@ monoPipelineFrom ecoConfig stats cacheRoot globalTypeEnv source assigned =
             )
         |> Task.andThen
             (\result ->
-                case Steps.checkClosureStaging ecoConfig result.monoGraph of
+                case Steps.checkClosureStaging ecoConfig result.monoGraph |> Result.andThen (Steps.checkForms ecoConfig) of
                     Ok _ ->
                         Task.succeed result
 

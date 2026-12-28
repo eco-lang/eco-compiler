@@ -42,8 +42,8 @@
 // The descriptor's `sat[N]` entries are saturated-call entries
 // (`getOrCreateSatEntry`): each takes the closure base and the last N arguments
 // directly, loads the other arguments from the closure, and calls the target.
-// One is made only for an (N, argument kinds, result kind) signature that some
-// call site in the module presents (`SatSiteSig`).
+// They are made for each N from 1 to 8 that a closure of the target can still
+// lack (`kMaxSatArgs`).
 //
 // Applying a closure takes one of two shapes:
 // - A saturated `eco.papExtend` with `_fast_evaluator` and `_capture_abi` loads
@@ -1248,13 +1248,16 @@ static Value emitFastClosureCall(ConversionPatternRewriter &rewriter, Location l
         auto offsetConst = LLVM::ConstantOp::create(rewriter, loc, i64Ty, rewriter.getI64IntegerAttr(valueOffset));
         auto valuePtr = LLVM::GEPOp::create(rewriter, loc, fcGepTy, i8Ty, closurePtr, ValueRange{offsetConst});
 
+        // Each capture gets the type that the evaluator's parameter has. A call
+        // of another type is one that EcoSymbolGraph cannot read, and it keeps
+        // the evaluator out of the capacity-hoisting plan for all its callers.
         auto typeAttr = mlir::dyn_cast<TypeAttr>(captureAbiTypes[i]);
         Type captureType = typeAttr ? typeAttr.getValue() : i64Ty;
+        if (isa<eco::ValueType>(captureType))
+            captureType = getHPtrLLVMType(*ctx);
 
-        // An LLVM pointer type is loaded as it is, so that RS4GC tracks the
-        // value (see ProjectClosureOpLowering). A heap value loaded as i64
-        // is not tracked, so nothing that can collect may come between its
-        // load and the call.
+        // A pointer is loaded as it is, so that RS4GC tracks the value (see
+        // ProjectClosureOpLowering).
         Value captureVal;
         if (isa<LLVM::LLVMPointerType>(captureType)) {
             captureVal = LLVM::LoadOp::create(rewriter, loc, captureType, valuePtr);
@@ -1263,6 +1266,10 @@ static Value emitFastClosureCall(ConversionPatternRewriter &rewriter, Location l
             Value loadedValue = LLVM::LoadOp::create(rewriter, loc, i64Ty, valuePtr);
             captureVal = LLVM::BitcastOp::create(rewriter, loc, f64Ty, loadedValue);
             paramTypes.push_back(f64Ty);
+        } else if (eco::isEcoCharType(captureType)) {
+            Value loadedValue = LLVM::LoadOp::create(rewriter, loc, i64Ty, valuePtr);
+            captureVal = LLVM::TruncOp::create(rewriter, loc, captureType, loadedValue);
+            paramTypes.push_back(captureType);
         } else {
             captureVal = LLVM::LoadOp::create(rewriter, loc, i64Ty, valuePtr);
             paramTypes.push_back(i64Ty);
@@ -1387,24 +1394,21 @@ static void emitClosureExtStores(ConversionPatternRewriter &rewriter, Location l
 // Evaluator descriptors and saturated-call entries
 //===----------------------------------------------------------------------===//
 
-/// Returns whether `runtime.satSigs` holds the signature (`n`, `kc`, `rc`). The
-/// search is linear.
-static bool satSigPresent(const EcoRuntime &runtime, unsigned n, uint64_t kc,
-                          uint8_t rc) {
-    for (const SatSiteSig &s : runtime.satSigs)
-        if (s.n == n && s.kc == kc && s.rc == rc)
-            return true;
-    return false;
+/// Returns whether `symbol` is the code of a lambda, which the compiler names after
+/// the function it is written in. Such a function's name could itself contain the
+/// word; that costs only entries.
+static bool isLambdaSymbol(StringRef symbol) {
+    return symbol.contains("_lambda_");
 }
 
 /// Counts of the (descriptor, N) pairs `getOrCreateEvalDesc` considered for a
 /// saturated-call entry: all of them, those it made, and those it rejected,
-/// because N is above the reachable bound, because no site has the
-/// signature, or because the entry could not be made. Updated with relaxed
+/// because N is above the reachable bound or because the entry could not be
+/// made. Updated with relaxed
 /// atomics, and printed only by `ecoDumpPapHistogram`.
 namespace satFilter {
-static std::atomic<uint64_t> considered{0}, byArity{0}, bySignature{0},
-    byShape{0}, generated{0};
+static std::atomic<uint64_t> considered{0}, byArity{0}, byShape{0},
+    generated{0};
 }
 
 /// Returns whether saturated-call entries and their call-site markers are
@@ -1442,8 +1446,7 @@ static void bump(std::atomic<uint64_t> *bucket, unsigned n) {
 }
 }  // namespace papHisto
 
-/// Prints the `papHisto` and `satFilter` counters and the recorded call-site
-/// signatures to standard error, when `ECO_PAP_HISTO` is set. Nothing calls it.
+/// Prints the `papHisto` and `satFilter` counters to standard error, when `ECO_PAP_HISTO` is set. Nothing calls it.
 void ecoDumpPapHistogram() {
     if (!papHisto::enabled()) return;
     llvm::errs() << "[pap-histo] fast=" << papHisto::fastN
@@ -1467,7 +1470,6 @@ void ecoDumpPapHistogram() {
     llvm::errs() << "[sat-filter] considered=" << satFilter::considered
                  << " generated=" << satFilter::generated
                  << " rejected: arity=" << satFilter::byArity
-                 << " signature=" << satFilter::bySignature
                  << " shape=" << satFilter::byShape << "\n";
 }
 
@@ -1648,13 +1650,12 @@ static bool getOrCreateSatEntry(OpBuilder &builder, ModuleOp module,
 /// `stageArity` is at most `SAT_MAX_ARITY`, and none otherwise. `sat[N]` is
 /// the saturated-call entry of `targetSymbol` for N when entries are enabled
 /// (`satFastEnabled`), `targetSymbol` is not empty, `stageArity` is at most
-/// 16, N is not above the reachable bound (`EcoRuntime::minCaptured`), some
-/// call site presents the matching signature (`SatSiteSig`), and the entry can
-/// be made (`getOrCreateSatEntry`); every other `sat[N]` is null.
+/// 16, N is neither above `kMaxSatArgs` nor above the reachable bound, the stage
+/// arity less what a lambda always holds (`EcoRuntime::minCaptured`), and the
+/// entry can be made (`getOrCreateSatEntry`); every other `sat[N]` is null.
 ///
 /// It creates module-level symbols, so it must be called only from the
-/// serial pre-pass, after `EcoRuntime::satSigs` and `EcoRuntime::minCaptured`
-/// are filled.
+/// serial pre-pass, after `EcoRuntime::minCaptured` is filled.
 static void getOrCreateEvalDesc(OpBuilder &builder, ModuleOp module,
                                 const EcoRuntime &runtime,
                                 StringRef wrapperSym, StringRef targetSymbol,
@@ -1688,20 +1689,20 @@ static void getOrCreateEvalDesc(OpBuilder &builder, ModuleOp module,
     const bool mayHaveEntries = satFastEnabled() && !targetSymbol.empty() &&
                                 satCount > 0 && stageArity <= 16;
     if (mayHaveEntries && runtime.part) {
-        // Which entries exist depends on the call sites of the whole program.
+        // The target may be in another part.
         runtime.part->descriptors.push_back(
             {name.str(), wrapperSym.str(), targetSymbol.str(), stageArity,
              kindsBitmap, resultKind});
     } else if (mayHaveEntries) {
-        // A target absent from `EcoRuntime::minCaptured` has a bound of the full arity.
+        // A target absent from `EcoRuntime::minCaptured`, as any global is, has a bound of the full arity.
         unsigned minC0 = 0;
         if (auto it = runtime.minCaptured.find(targetSymbol);
             it != runtime.minCaptured.end())
             minC0 = it->second;
-        const unsigned maxReachableN =
-            static_cast<unsigned>(stageArity) > minC0
-                ? static_cast<unsigned>(stageArity) - minC0
-                : 0;
+        const unsigned maxReachableN = std::min(
+            kMaxSatArgs, static_cast<unsigned>(stageArity) > minC0
+                             ? static_cast<unsigned>(stageArity) - minC0
+                             : 0);
 
         for (unsigned n = 1; n < satCount; ++n) {
             satFilter::considered.fetch_add(1, std::memory_order_relaxed);
@@ -1712,15 +1713,6 @@ static void getOrCreateEvalDesc(OpBuilder &builder, ModuleOp module,
             // Never true here, given the test above.
             if (stageArity > 16) {
                 satFilter::byShape.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            // The kinds of the target's last n parameters (see SatSiteSig).
-            const unsigned shift = 2u * (static_cast<unsigned>(stageArity) - n);
-            const uint64_t mask =
-                n >= 32 ? ~uint64_t{0} : ((uint64_t{1} << (2 * n)) - 1);
-            const uint64_t requiredKc = (kindsBitmap >> shift) & mask;
-            if (!satSigPresent(runtime, n, requiredKc, resultKind)) {
-                satFilter::bySignature.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
             if (getOrCreateSatEntry(builder, module, runtime, targetSymbol, n,
@@ -1798,15 +1790,15 @@ static inline MLIRContext *ctx0(OpBuilder &b) { return b.getContext(); }
 /// with `newArgs`, to be placed before the call's argument-array sequence, and
 /// returns its token, or a null value when the site is not eligible. The
 /// sequence is closed with `emitSatEnd`. The backend's `expandSatMarkers` may
-/// turn the bracket into a guarded direct call of `sat[N]` (see `SatSiteSig`)
+/// turn the bracket into a guarded direct call of `sat[N]` (see `kMaxSatArgs`)
 /// with the bracketed sequence as the fallback.
 ///
 /// `kinds` are the slot kinds of the N new arguments as the site knows them
 /// statically, and `resultKind` and `resultType` the result's. The site is
-/// eligible when entries are enabled, N is 1 to 8, `kinds` has N entries, the
-/// result type is `paramKindToLLVMType(resultKind)`, each new argument already
-/// has the type `paramKindToLLVMType` gives its kind, the pre-pass recorded
-/// the signature, and inline dereferencing is enabled. The marker takes the
+/// eligible when entries are enabled, N is 1 to `kMaxSatArgs`, `kinds` has N
+/// entries, the result type is `paramKindToLLVMType(resultKind)`, each new argument
+/// already has the type `paramKindToLLVMType` gives its kind, and inline
+/// dereferencing is enabled. The marker takes the
 /// resolved closure base, N, the packed kinds, the result kind, the offset of
 /// `sat[N]` in a descriptor, and the new arguments.
 static Value emitSatBegin(ConversionPatternRewriter &rewriter, Location loc,
@@ -1816,7 +1808,7 @@ static Value emitSatBegin(ConversionPatternRewriter &rewriter, Location loc,
     if (!satFastEnabled())
         return Value();
     const size_t n = newArgs.size();
-    if (n == 0 || n > 8 || kinds.size() != n)
+    if (n == 0 || n > kMaxSatArgs || kinds.size() != n)
         return Value();
     if (!resultType || isa<LLVM::LLVMVoidType>(resultType))
         return Value();
@@ -1835,20 +1827,6 @@ static Value emitSatBegin(ConversionPatternRewriter &rewriter, Location loc,
         if (newArgs[i].getType() != want)
             return Value();
         kc |= (static_cast<uint64_t>(kinds[i]) & 0x3) << (2 * i);
-    }
-    // No entry exists for a signature the pre-pass did not record, so a
-    // marker would only add a guard that always fails. The pre-pass computes
-    // the same signature from the same site, so a miss means the two
-    // disagree; the first 25 are reported when `ECO_PAP_HISTO` is set.
-    if (!satSigPresent(runtime, static_cast<unsigned>(n), kc, resultKind & 0x3)) {
-        if (papHisto::enabled()) {
-            static std::atomic<unsigned> shown{0};
-            if (shown.fetch_add(1, std::memory_order_relaxed) < 25)
-                llvm::errs() << "[sat-miss] site sig (n=" << n << ",kc=" << kc
-                             << ",rc=" << unsigned(resultKind & 3)
-                             << ") not recorded by the pre-pass\n";
-        }
-        return Value();
     }
 
     // A closure is never an embedded constant (see ProjectClosureOpLowering).
@@ -2919,94 +2897,41 @@ void eco::detail::preMaterializeClosureArtifacts(
     const TypeConverter *typeConverter,
     llvm::ArrayRef<PreMatDemand> demand) {
     // Two walks over the closure operations in `demand`, whose operands still have their eco types here. The first
-    // records the signature of each closure call site with 1 to 8 new arguments (`EcoRuntime::satSigs`) and the smallest
-    // capture count of each target of an `eco.papCreate` or `eco.papCreateGroup` (`EcoRuntime::minCaptured`), which the
-    // descriptors made by the second walk need complete. The second makes the wrappers, descriptors and eval layouts
-    // that the patterns refer to in Stage 2, under names built by the same functions.
+    // records the smallest capture count of each lambda that is the target of an `eco.papCreate` or
+    // `eco.papCreateGroup` (`EcoRuntime::minCaptured`), which the descriptors made by the second walk need complete. The
+    // second makes the wrappers, descriptors and eval layouts that the patterns refer to in Stage 2, under names built by
+    // the same functions.
     ModuleOp module = runtime.module;
 
-    runtime.satSigs.clear();
     runtime.minCaptured.clear();
     {
-        // The signature must be computed as `emitSatBegin` computes it. A
-        // mismatch is safe either way (see SatSiteSig) but wasted.
-        unsigned seenPe = 0, seenCall = 0;
-        unsigned nHist[20] = {};
-        auto note = [&](ValueRange newargs, Type resultTy) {
-            size_t n = newargs.size();
-            nHist[n < 20 ? n : 19]++;
-            if (n == 0 || n > 8) return;
-            uint64_t kc = 0;
-            for (size_t i = 0; i < n; ++i)
-                kc |= (static_cast<uint64_t>(
-                           mlirTypeToParamKind(newargs[i].getType())) &
-                       0x3)
-                      << (2 * i);
-            uint8_t rc = resultTy ? mlirTypeToParamKind(resultTy) : 0;
-            SatSiteSig sig{static_cast<unsigned>(n), kc,
-                           static_cast<uint8_t>(rc & 0x3)};
-            if (!llvm::is_contained(runtime.satSigs, sig))
-                runtime.satSigs.push_back(sig);
-        };
         auto noteCaptures = [&](StringRef sym, unsigned captured) {
-            auto it = runtime.minCaptured.find(sym);
-            if (it == runtime.minCaptured.end())
-                runtime.minCaptured[sym] = captured;
-            else if (captured < it->second)
-                it->second = captured;
-        };
-
-        auto noteSite = [&](Operation *op) {
-            if (auto pe = dyn_cast<PapExtendOp>(op)) {
-                ++seenPe;
-                note(pe.getNewargs(),
-                     typeConverter->convertType(pe.getResult().getType()));
-            } else if (auto call = dyn_cast<CallOp>(op)) {
-                if (call.getCallee()) return;
-                ++seenCall;
-                auto operands = call.getOperands();
-                if (operands.empty()) return;
-                Type rty = call.getNumResults() > 0
-                               ? typeConverter->convertType(
-                                     call.getResult(0).getType())
-                               : Type();
-                note(operands.drop_front(1), rty);
-            } else if (auto pc = dyn_cast<PapCreateOp>(op)) {
-                noteCaptures(pc.getFunction(),
-                             static_cast<unsigned>(pc.getNumCaptured()));
-            } else if (auto pg = dyn_cast<PapCreateGroupOp>(op)) {
-                auto fes = pg.getFastEvaluators();
-                auto ncs = pg.getNumCaptured();
-                for (unsigned i = 0; i < fes.size(); ++i) {
-                    unsigned nc = 0;
-                    if (i < ncs.size())
-                        nc = static_cast<unsigned>(
-                            cast<IntegerAttr>(ncs[i]).getInt());
-                    noteCaptures(cast<FlatSymbolRefAttr>(fes[i]).getValue(),
-                                 nc);
-                }
-            }
+            if (!isLambdaSymbol(sym))
+                return;
+            auto [it, inserted] = runtime.minCaptured.try_emplace(sym, captured);
+            if (!inserted)
+                it->second = std::min(it->second, captured);
         };
         for (const PreMatDemand &d : demand)
-            for (Operation *op : d.closure)
-                noteSite(op);
-        if (runtime.part) {
-            for (const SatSiteSig &s : runtime.satSigs)
-                runtime.part->signatures.push_back({s.n, s.kc, s.rc});
+            for (Operation *op : d.closure) {
+                if (auto pc = dyn_cast<PapCreateOp>(op)) {
+                    noteCaptures(pc.getFunction(),
+                                 static_cast<unsigned>(pc.getNumCaptured()));
+                } else if (auto pg = dyn_cast<PapCreateGroupOp>(op)) {
+                    auto fes = pg.getFastEvaluators();
+                    auto ncs = pg.getNumCaptured();
+                    for (unsigned i = 0; i < fes.size(); ++i) {
+                        unsigned nc = 0;
+                        if (i < ncs.size())
+                            nc = static_cast<unsigned>(
+                                cast<IntegerAttr>(ncs[i]).getInt());
+                        noteCaptures(cast<FlatSymbolRefAttr>(fes[i]).getValue(),
+                                     nc);
+                    }
+                }
+            }
+        if (runtime.part)
             runtime.part->leastCaptured = runtime.minCaptured;
-        }
-        if (papHisto::enabled()) {
-            llvm::errs() << "[sat-walk] papExtend=" << seenPe
-                         << " indirectCall=" << seenCall << " nHist:";
-            for (unsigned i = 0; i < 12; ++i)
-                llvm::errs() << " " << i << "=" << nHist[i];
-            llvm::errs() << "\n";
-            llvm::errs() << "[sat-sigs] recorded";
-            for (const SatSiteSig &g : runtime.satSigs)
-                llvm::errs() << " (" << g.n << "," << g.kc << "," << unsigned(g.rc)
-                             << ")";
-            llvm::errs() << "\n";
-        }
     }
 
     // Makes a wrapper, its descriptor and the descriptor's saturated-call

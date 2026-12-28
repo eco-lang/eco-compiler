@@ -1,0 +1,12 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm src/Compiler/Monomorphize/Solver/Monomorphize.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-27 16:59:40.932386418 +0000
+@@ -1649,7 +1649,7 @@
+                         List.foldl (\idx ( rs, c ) -> rank idx c |> Tuple.mapFirst (\r -> r :: rs)) ( [], canon ) ids
+ 
+                     ( kept, tie ) =
+-                        case List.sort ranked of
++                        case List.reverse (List.sort ranked) of
+                             ( first, idx ) :: ( second, _ ) :: _ ->
+                                 ( idx
+                                 , if first == second then

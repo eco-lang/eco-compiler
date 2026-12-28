@@ -147,7 +147,7 @@ struct Source {
             TEST_FAIL("the closed-world pipeline failed");
         eco::prepareSplitSource(*module);
         eco::SplitFactsParams fp = eco::splitFactsParamsForLevel(level);
-        auto f = eco::buildSplitFacts(*module, fp.imports, fp.leafMaxOps, fp.soloThreshold);
+        auto f = eco::buildSplitFacts(*module, fp.imports, fp.leafMaxOps);
         if (!f) TEST_FAIL("buildSplitFacts: " + llvm::toString(f.takeError()));
         facts = std::move(*f);
     }
@@ -278,7 +278,7 @@ void testProgramItemsRoundTrip() {
     if (!plan) TEST_FAIL(llvm::toString(plan.takeError()));
     TEST_ASSERT(plan->units.size() > 3);
     const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(2);
-    auto tier = eco::buildSplitFacts(*s.module, tp.imports, tp.leafMaxOps, tp.soloThreshold);
+    auto tier = eco::buildSplitFacts(*s.module, tp.imports, tp.leafMaxOps);
     if (!tier) TEST_FAIL(llvm::toString(tier.takeError()));
     const std::vector<std::string> externs = eco::externalDeclarationNames(*s.module);
 
@@ -392,20 +392,19 @@ void testProgramItemsHostile() {
     // because it is complete only in EcoSplit.cpp. Each node is a name and a byte of flags.
     struct Mirror {
         uint8_t imports = 0, listChunks = 0;
-        uint32_t leafMaxOps = 0, soloThreshold = 0, nonSymbol = 0;
+        uint32_t leafMaxOps = 0, nonSymbol = 0;
         std::vector<std::pair<std::string, uint8_t>> nodes;
         std::vector<uint32_t> outBegin, outTarget, extraRoots, extraTakes, defFns;
-        std::vector<uint8_t> outKind, solo, capTooBig, addressTaken;
+        std::vector<uint8_t> outKind, capTooBig, addressTaken;
         std::vector<uint64_t> cost;
     };
-    const std::string magic = "eco-split-facts=2\n";
+    const std::string magic = "eco-split-facts=3\n";
     auto read = [&](const std::string &b) {
         eco::bytes::Reader r(b);
         r.expect(magic);
         Mirror f;
         f.imports = r.u8();
         f.leafMaxOps = r.u32();
-        f.soloThreshold = r.u32();
         f.listChunks = r.u8();
         const uint32_t n = r.u32();
         for (uint32_t i = 0; i < n; ++i) {
@@ -419,7 +418,6 @@ void testProgramItemsHostile() {
         f.extraTakes = r.u32s();
         f.defFns = r.u32s();
         f.cost = r.u64s();
-        f.solo = r.u8s();
         f.capTooBig = r.u8s();
         f.addressTaken = r.u8s();
         f.nonSymbol = r.u32();
@@ -431,7 +429,6 @@ void testProgramItemsHostile() {
         w.raw(magic);
         w.u8(f.imports);
         w.u32(f.leafMaxOps);
-        w.u32(f.soloThreshold);
         w.u8(f.listChunks);
         w.u32((uint32_t)f.nodes.size());
         for (const auto &[name, bits] : f.nodes) {
@@ -445,7 +442,6 @@ void testProgramItemsHostile() {
         w.u32s(f.extraTakes);
         w.u32s(f.defFns);
         w.u64s(f.cost);
-        w.u8s(f.solo);
         w.u8s(f.capTooBig);
         w.u8s(f.addressTaken);
         w.u32(f.nonSymbol);
@@ -472,7 +468,7 @@ void testProgramItemsHostile() {
     expectFactsFails("a short cost array", [](Mirror &f) { f.cost.pop_back(); }, m);
     expectFactsFails("a defined function out of range", [&](Mirror &f) { f.defFns.push_back(n); }, m);
     expectFactsFails("an extra root out of range", [&](Mirror &f) { f.extraRoots.push_back(n); }, m);
-    expectFactsFails("a flag of 2", [](Mirror &f) { f.solo[0] = 2; }, m);
+    expectFactsFails("a flag of 2", [](Mirror &f) { f.capTooBig[0] = 2; }, m);
     // The flag with value 4 says that the symbol is defined.
     expectFactsFails("a node of another kind", [](Mirror &f) { f.nodes[0].second ^= 4; }, m);
     expectFactsFails("a renamed node", [](Mirror &f) { f.nodes[0].first += "x"; }, m);

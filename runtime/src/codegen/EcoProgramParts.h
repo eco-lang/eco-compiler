@@ -9,10 +9,9 @@
 //
 //   1. Parse the fragments, and note what each defines and which outside symbols it names.
 //   2. Declare the outside functions in each fragment and run the early passes (`buildPartEarlyPipeline`) on it. This
-//      also shows which of its functions could build their lists on the scratch stack (`UnwindExchange`), which uses
-//      forbid that, and which of its constants are pure.
-//   3. Decide from all fragments together, and make each fragment's interface.
-//   4. Lower each fragment against its interface. A fragment that the decisions do not touch goes on from step 2.
+//      also shows which of its constants are pure.
+//   3. Add that to the interfaces of the fragments that name such a constant.
+//   4. Lower each fragment against its interface, going on from step 2.
 //   5. Splice the lowered fragments into one module, keeping one of several equal copies of a symbol.
 //   6. Make what belongs to the program as a whole (`linkProgramParts`) and run the passes that must see all of it
 //      (`buildProgramPipeline`).
@@ -45,11 +44,10 @@ namespace eco {
 
 /// What the lowering of one fragment is told of the rest of the program.
 struct PartInterface {
-    /// A symbol that the fragment names or defines, with the facts that were decided or read elsewhere.
+    /// A symbol that the fragment names and does not define, with the facts that were read elsewhere.
     struct Symbol {
         /// Where the symbol is defined.
         enum Class : uint8_t {
-            Own = 0,      ///< In the fragment. Listed only when `unwindKind` says something.
             Function = 1, ///< A function of another fragment.
             Other = 2,    ///< Something else of another fragment, such as a global.
         };
@@ -58,8 +56,6 @@ struct PartInterface {
         std::string type;        ///< The type of a `Function`, as MLIR prints it, and empty otherwise.
         bool cafMemo = false;    ///< Whether a `Function` carries `eco.caf_memo`.
         bool cafPure = false;    ///< Whether a `Function` with `cafMemo` has a body that `isPureCafBody` accepts.
-        /// The element kind if the function builds its list on the scratch stack (`UnwindExchange::chosen`), or -1.
-        int64_t unwindKind = -1;
     };
     bool listChunks = false;     ///< Whether a function of the program carries `eco.list_chunks`.
     std::vector<Symbol> symbols; ///< In byte-wise name order, each name once.
@@ -71,7 +67,7 @@ struct PartInterface {
 /// What a `PartStore` keeps for a fragment, by the step of `lowerProgramInParts` that makes it.
 enum class PartEntry : uint8_t {
     Symbols = 1, ///< Step 1: what the fragment defines and names.
-    Facts = 2,   ///< Step 2: its share of what the exchange decides from.
+    Facts = 2,   ///< Step 2: which of its constants are pure.
     Lowered = 3, ///< Step 4: its lowered module, and what is left to `linkProgramParts`.
 };
 
@@ -95,7 +91,6 @@ public:
 /// The times of the steps of `lowerProgramInParts`, in seconds, and some counts.
 struct PartsStats {
     unsigned parts = 0;        ///< The fragments of the program.
-    unsigned rerun = 0;        ///< Those lowered again from the start in step 4.
     unsigned duplicates = 0;   ///< The equal copies dropped in step 5.
     uint64_t interfaceBytes = 0;
     /// The fragments whose entry of each kind was found in the store, and those that had to be parsed.

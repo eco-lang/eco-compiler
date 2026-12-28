@@ -1,7 +1,7 @@
 module Compiler.GenerateMlir.Units exposing
     ( UnitId, unitLabel, sharedUnit, linkUnit, typeDescUnit
     , Plan, plan, unitOfSymbol
-    , bucketSpecs, syntheticPoolUnits, hoistPoolUnits, typeDescPoolUnits, bucketCount
+    , bucketSpecs, syntheticPoolUnits, typeDescPoolUnits, bucketCount
     , opSymbol, sortOps
     , Census, emptyCensus, addUnitCensus, renderSizes
     )
@@ -21,8 +21,8 @@ specialization (a _spec_) follows from its home module, its symbol
     `k`. When `k` doubles, bucket `b` divides into the new buckets `b` and `b + k`.
   - A record accessor, or a spec of a module of `elm/kernel`, goes to the
     _synthetic pool_, a fixed number of units, by the hash of its symbol.
-  - A constant hoisted by `Compiler.MonoOpt.CafHoist` goes to the _hoist pool_ in
-    the same way.
+  - A constant hoisted by `Compiler.MonoOpt.CafHoist` goes to a bucket of the module
+    whose code it was in, but is not counted among the module's specs.
   - Global optimization can move the expression of a definition `X_$_H` into a new
     one without arguments, `X_caf_$_H` (`StableNames.insertCafTag`). If the program
     has the old spec too, the new one goes to its unit and is not counted among the
@@ -42,7 +42,7 @@ Units are ordered by `UnitId`, which puts the link unit last.
 
 @docs UnitId, unitLabel, sharedUnit, linkUnit, typeDescUnit
 @docs Plan, plan, unitOfSymbol
-@docs bucketSpecs, syntheticPoolUnits, hoistPoolUnits, typeDescPoolUnits, bucketCount
+@docs bucketSpecs, syntheticPoolUnits, typeDescPoolUnits, bucketCount
 @docs opSymbol, sortOps
 @docs Census, emptyCensus, addUnitCensus, renderSizes
 
@@ -54,6 +54,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.StableNames as StableNames
+import Compiler.MonoOpt.CafHoist as CafHoist
 import Dict exposing (Dict)
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp)
 import Set
@@ -66,8 +67,8 @@ import Set
 {-| The identity of a unit: its kind, its name and its bucket. Units are emitted in
 the order of this tuple.
 
-The kind is 0 for a module's bucket, 1 for the synthetic pool, 2 for the hoist
-pool, 3 for the shared unit or the type descriptor pool, and 4 for the link unit.
+The kind is 0 for a module's bucket, 1 for the synthetic pool, 3 for the shared
+unit or the type descriptor pool, and 4 for the link unit. No unit has 2.
 The name of a module's bucket is the module, as `<author>/<project>:<Module>`.
 
 -}
@@ -100,7 +101,7 @@ typeDescUnit symbol =
 
 
 {-| Returns the unit's name as text: `<home>#<bucket>`, `synthetic#<bucket>`,
-`hoisted#<bucket>`, `typedesc#<bucket>`, `shared` or `link`.
+`typedesc#<bucket>`, `shared` or `link`.
 -}
 unitLabel : UnitId -> String
 unitLabel ( kind, name, bucket ) =
@@ -139,14 +140,6 @@ typeDescPoolUnits =
     32
 
 
-{-| The number of units of the hoist pool. Changing it moves constants between
-units.
--}
-hoistPoolUnits : Int
-hoistPoolUnits =
-    4
-
-
 {-| Returns the number of buckets of a module with `n` specs: the least power of
 two `k`, from 1 up, with `k * bucketSpecs >= n`.
 -}
@@ -178,13 +171,10 @@ symbolHash sym =
 
 `SyntheticHome` is the synthetic pool.
 
-`HoistHome` is the hoist pool.
-
 -}
 type Home
     = ModuleHome String
     | SyntheticHome
-    | HoistHome
 
 
 {-| Returns the group of units that the spec `specId` belongs to by its global. A
@@ -195,10 +185,7 @@ homeOf : Mono.SpecializationRegistry -> Int -> Home
 homeOf registry specId =
     case Array.get specId registry.reverseMapping of
         Just (Just ( Mono.Global (ModuleName.Canonical pkg moduleName) _, _ )) ->
-            if pkg == ( "eco", "hoisted" ) then
-                HoistHome
-
-            else if pkg == Pkg.kernel then
+            if pkg == Pkg.kernel then
                 SyntheticHome
 
             else
@@ -206,6 +193,19 @@ homeOf registry specId =
 
         _ ->
             SyntheticHome
+
+
+{-| Tells whether a spec is a constant that `Compiler.MonoOpt.CafHoist` moved out of
+the code of its module.
+-}
+isHoist : Mono.SpecializationRegistry -> Int -> Bool
+isHoist registry specId =
+    case Array.get specId registry.reverseMapping of
+        Just (Just ( Mono.Global _ name, _ )) ->
+            String.startsWith CafHoist.hoistPrefix name
+
+        _ ->
+            False
 
 
 {-| Returns the symbol of the definition whose expression became the definition
@@ -296,7 +296,11 @@ plan registry present =
                 (\( i, sym ) acc ->
                     case ( attachedTo sym, homeOf registry i ) of
                         ( Nothing, ModuleHome m ) ->
-                            Dict.update m (\c -> Just (1 + Maybe.withDefault 0 c)) acc
+                            if isHoist registry i then
+                                acc
+
+                            else
+                                Dict.update m (\c -> Just (1 + Maybe.withDefault 0 c)) acc
 
                         _ ->
                             acc
@@ -314,9 +318,6 @@ plan registry present =
 
                 SyntheticHome ->
                     ( 1, "synthetic", modBy syntheticPoolUnits (symbolHash sym) )
-
-                HoistHome ->
-                    ( 2, "hoisted", modBy hoistPoolUnits (symbolHash sym) )
 
         primary : Dict String UnitId
         primary =

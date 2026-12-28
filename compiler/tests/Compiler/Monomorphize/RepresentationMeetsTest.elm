@@ -9,6 +9,11 @@ in a form that another does not expect.
     `String` and a type variable the boxed kind.
   - Two meets that share a type put their three types in one component, and a
     type in no meet is a component by itself.
+  - In a tail-recursive function, a value of type `Maybe a` passed to a parameter of type
+    `Maybe String` in a tail call is a meet, in a definition of the program and in one of
+    a `let`. So is such a value put into a field of that type by a record update, and
+    the type of the function itself where it is recorded with `Maybe a`. With equal
+    types there is none.
   - `movesOnly` holds for a meet between a use of a kernel alias, `JsArray.push` or
     `List.append`, and a type variable in the alias's node. It does not hold for a
     `Debug` kernel, a kernel that `Visibility.kernelUse` does not list, a meet
@@ -23,7 +28,8 @@ it: the program has no meet with a type variable here. The dependencies of a tes
 program are mocks, of which only `List.cons` and `List.map2` are kernel aliases. The
 program `test/elm/src/EraseWrapperMoveOnlyTest.elm` covers that effect.
 
-Among what is not tested: which meets `collect` finds in a graph, and `translate`.
+Among what is not tested: the other meets that `collect` finds in a graph, and
+`translate`.
 
 -}
 
@@ -41,9 +47,11 @@ import Compiler.AST.SourceBuilder
         )
 import Compiler.Config as Config
 import Compiler.Core.TypeIds as TypeIds
+import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Compiler.Monomorphize.RepresentationMeets as RM
+import Dict
 import Expect
 import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
@@ -77,6 +85,67 @@ suite =
                 RM.componentOf comps (Mono.mList Mono.MInt)
                     |> List.length
                     |> Expect.equal 3
+        , test "a tail call's argument, a record update's value and the function's own type are meets" <|
+            \_ ->
+                let
+                    maybeOf t =
+                        Mono.mCustom ModuleName.maybe "Maybe" [ t ]
+
+                    local name t =
+                        Mono.MonoVarLocal name t
+
+                    loop argument =
+                        Mono.MonoTailCall "loop" [ ( "m", local "x" argument ) ] Mono.MString
+
+                    function parameter argument =
+                        Mono.MonoTailFunc [ ( "m", maybeOf Mono.MString ), ( "x", argument ) ]
+                            (loop argument)
+                            (Mono.mFunction Mono.topLegacy [ parameter, argument ] Mono.MString)
+
+                    inLet argument =
+                        Mono.MonoDefine
+                            (Mono.MonoLet (Mono.MonoTailDef "loop" [ ( "m", maybeOf Mono.MString ), ( "x", argument ) ] (loop argument)) (Mono.MonoUnit) Mono.MUnit)
+                            Mono.MUnit
+
+                    recordType =
+                        Mono.mRecord (Dict.singleton "f" (maybeOf Mono.MString))
+
+                    update argument =
+                        Mono.MonoTailFunc [ ( "r", recordType ), ( "x", argument ) ]
+                            (Mono.MonoRecordUpdate (local "r" recordType) [ ( "f", local "x" argument ) ] recordType)
+                            (Mono.mFunction Mono.topLegacy [ recordType, argument ] recordType)
+
+                    wholeMeets node =
+                        (RM.factsOfNode node).meets
+                            |> List.filter .root
+                            |> List.map (\m -> ( m.a, m.b ))
+                in
+                List.map wholeMeets
+                    [ function (maybeOf Mono.MString) (maybeOf var)
+                    , inLet (maybeOf var)
+                    , update (maybeOf var)
+                    , function (maybeOf Mono.MString) (maybeOf Mono.MString)
+                    , inLet (maybeOf Mono.MString)
+                    , update (maybeOf Mono.MString)
+                    ]
+                    |> Expect.equal
+                        [ [ ( maybeOf var, maybeOf Mono.MString ) ]
+                        , [ ( maybeOf var, maybeOf Mono.MString ) ]
+                        , [ ( maybeOf var, maybeOf Mono.MString ) ]
+                        , []
+                        , []
+                        , []
+                        ]
+        , test "a tail-recursive function recorded with another type is a meet" <|
+            \_ ->
+                (RM.factsOfNode
+                    (Mono.MonoTailFunc [ ( "m", Mono.mList Mono.MString ) ]
+                        (Mono.MonoVarLocal "m" (Mono.mList Mono.MString))
+                        (Mono.mFunction Mono.topLegacy [ Mono.mList var ] (Mono.mList Mono.MString))
+                    )
+                ).meets
+                    |> List.isEmpty
+                    |> Expect.equal False
         , test "movesOnly: a type variable on the node side of a listed kernel alias" <|
             \_ ->
                 let

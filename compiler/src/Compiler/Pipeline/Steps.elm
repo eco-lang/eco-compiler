@@ -4,7 +4,7 @@ module Compiler.Pipeline.Steps exposing
     , monomorphize, monomorphizeEntry, monomorphizeWithDump, monomorphizeStaged, monomorphizeWithState, checkStageArity, checkDynamic, checkPortTypes, checkLayout
     , representation
     , inline, knownCtorCase, prune, checkPruned
-    , GlobalOptResult, globalOptCore, cse, dedupe, hoist, checkClosureStaging
+    , GlobalOptResult, globalOptCore, cse, dedupe, hoist, checkClosureStaging, checkForms
     )
 
 {-| The compiler's middle end as plain functions, so that anything that
@@ -34,7 +34,7 @@ The `check*` functions return `Err` with a message when they
 find a violation. `checkStageArity`, `checkDynamic` and `checkPortTypes` check
 whatever the configuration, and `checkDynamic` also records types in the graph that
 code generation needs. The others look for mistakes of the compiler's own, and check
-only under `mono.validate`.
+only under `mono.validate`, `checkForms` also under `repr.validate`.
 
 
 # Preparation
@@ -64,7 +64,7 @@ only under `mono.validate`.
 
 # Global optimization
 
-@docs GlobalOptResult, globalOptCore, cse, dedupe, hoist, checkClosureStaging
+@docs GlobalOptResult, globalOptCore, cse, dedupe, hoist, checkClosureStaging, checkForms
 
 -}
 
@@ -79,6 +79,7 @@ import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.SharedType as SharedType
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.MonoOpt.ListTemplate as ListTemplate
+import Compiler.MonoOpt.AbiCloning as AbiCloning
 import Compiler.MonoOpt.CafCensus as CafCensus
 import Compiler.MonoOpt.CafDedupe as CafDedupe
 import Compiler.MonoOpt.CafHoist as CafHoist
@@ -90,6 +91,8 @@ import Compiler.MonoOpt.GlobalOptimize as MonoGlobalOptimize
 import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
 import Compiler.MonoOpt.KernelVisible as KernelVisible
 import Compiler.MonoOpt.KnownCtorCase as KnownCtorCase
+import Compiler.MonoOpt.LambdaHome as LambdaHome
+import Compiler.MonoOpt.LetGroup as LetGroup
 import Compiler.MonoOpt.NullableMaybe as NullableMaybe
 import Compiler.MonoOpt.TaggedUnions as TaggedUnions
 import Compiler.MonoOpt.Representation as Representation
@@ -102,6 +105,7 @@ import Compiler.Monomorphize.Shuffle as Shuffle
 import Compiler.Monomorphize.Solver.Monomorphize as MonoSolver
 import Compiler.Monomorphize.Solver.SpecState as SpecState
 import Compiler.Monomorphize.Subst.Monomorphize as Monomorphize
+import Compiler.Monomorphize.ValidateForms as ValidateForms
 import Compiler.Monomorphize.ValidateLayout as ValidateLayout
 import Compiler.Monomorphize.DynamicTypes as DynamicTypes
 import Compiler.Monomorphize.PortTypes as PortTypes
@@ -499,7 +503,8 @@ represented differently in a way the module rules out. Under `mono.validate` or
 the result is `Err` for a fault that is reported after the passes and not before them.
 It is also `Err` when `EraseWrappers.check` finds a fault, or when the meets of the erased
 graph, or a choice made from them, are not what the passes worked with. When both are
-off, the faults found are a report line.
+off, the faults found are a report line. Last, `Compiler.Monomorphize.ValidateForms` checks,
+without the meets, that every value has one form, where `checksForms` says so.
 
 With all these settings off, the graph is returned unchanged.
 
@@ -526,7 +531,7 @@ representation ecoConfig typeEnv graph =
 
             program : RepresentationChoice.Program
             program =
-                { ctorShapes = given.ctorShapes, flagsType = given.flagsType, flagsDecoder = given.flagsDecoder }
+                { ctorShapes = given.ctorShapes, flagsDecoder = given.flagsDecoder }
 
             facts : Array.Array (Maybe RepresentationChoice.Facts)
             facts =
@@ -730,7 +735,13 @@ representation ecoConfig typeEnv graph =
                             Nothing ->
                                 ( nulled, [] )
                 in
-                Ok ( final, eraseReport ++ nullReport ++ tagReport ++ baselineReport )
+                (if checksForms ecoConfig then
+                    ValidateForms.check "after the choice of the forms" final
+
+                 else
+                    Ok final
+                )
+                    |> Result.map (\checked -> ( checked, eraseReport ++ nullReport ++ tagReport ++ baselineReport ))
 
             _ ->
                 Err
@@ -796,9 +807,25 @@ replaces the bodies of their specializations, and a copy already inlined into a
 caller would escape that. The blacklist goes by name, so it covers every
 specialization of a function on it.
 
+Before anything is copied, `LetGroup.orderGroupCaptures` puts the captures of each closure in
+the order they will be stored in, so that every copy holds them in that order (invariant
+LSS_047), and `LambdaHome.recordFrom` notes which specialization each closure was written in.
+
 -}
 inline : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoInlineSimplify.Metrics )
-inline ecoConfig monoGraph0 =
+inline ecoConfig given =
+    let
+        ordered =
+            LetGroup.orderGroupCaptures given
+    in
+    inlineBodies ecoConfig ordered
+        |> Tuple.mapFirst (LambdaHome.recordFrom ordered)
+
+
+{-| Does what `inline` says, but for the notes about closures.
+-}
+inlineBodies : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoInlineSimplify.Metrics )
+inlineBodies ecoConfig monoGraph0 =
     let
         effectiveInlineConfig =
             case ListTemplate.blacklist ecoConfig of
@@ -874,7 +901,7 @@ Reachability is computed from the references in the current bodies.
 prune : Config.EcoConfig -> Mono.MonoGraph -> Mono.MonoGraph
 prune ecoConfig inlinedGraph =
     if ecoConfig.inline.pruneDead then
-        Prune.pruneAfterInline inlinedGraph
+        Prune.pruneAfterInline (AbiCloning.calledHomes inlinedGraph) inlinedGraph
 
     else
         inlinedGraph
@@ -1132,6 +1159,30 @@ checkClosureStaging ecoConfig g =
 
     else
         Ok g
+
+
+{-| Under `mono.validate` or `repr.validate`, returns the graph that code is generated from
+unchanged, or `Err` with the faults that `Compiler.Monomorphize.ValidateForms.validate`
+finds: a value that two places hold in different forms. `representation` makes the same
+check, before the passes that follow it. Returns the graph unchanged when `checksForms` is
+`False`.
+-}
+checkForms : Config.EcoConfig -> Mono.MonoGraph -> Result String Mono.MonoGraph
+checkForms ecoConfig g =
+    if checksForms ecoConfig then
+        ValidateForms.check "before code generation" g
+
+    else
+        Ok g
+
+
+{-| Tells whether `ValidateForms` runs: under `mono.validate` or `repr.validate`, for the
+graphs of the solver engine. The substitution engine gives some values two types, such as
+`Int` and `Float` for one number in a record, whatever forms are chosen.
+-}
+checksForms : Config.EcoConfig -> Bool
+checksForms ecoConfig =
+    (ecoConfig.mono.validate || ecoConfig.repr.validate) && ecoConfig.mono.engine == Config.EngineSolver
 
 
 {-| Renders a census of the meets with a type variable on either side, which can stop

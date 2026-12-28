@@ -28,9 +28,7 @@ built.
 `collect` finds the meets of a graph, `components` groups the types that they
 connect, and `validate` checks the meets of a finished graph.
 
-Not every meet is found. Among those left out are the arguments of tail calls,
-the new values in a record update, the result of a tail-recursive function's
-body, and the arguments and result of a direct kernel call.
+The arguments and result of a direct kernel call are left out.
 `Compiler.MonoOpt.KernelVisible` finds the types that kernels build or read.
 
 @docs Meet, Via, collect, collectWithMoveOnly, translate, Components, components, componentOf
@@ -294,9 +292,9 @@ usesOf node =
             []
 
 
-{-| Adds to `acc` the meets of one node, without those of its uses of globals. A
-`MonoDefine`'s expression is also compared with the node's type; the other nodes'
-expressions are not.
+{-| Adds to `acc` the meets of one node, without those of its uses of globals. The
+expression of a `MonoDefine`, and the parameters and body of a `MonoTailFunc`, are also
+compared with the node's type; the expression of a port is not.
 -}
 nodeMeets : Mono.MonoNode -> List Meet -> List Meet
 nodeMeets node acc =
@@ -304,8 +302,8 @@ nodeMeets node acc =
         Mono.MonoDefine expr t ->
             splitAt "define" (Mono.typeOf expr) t True (exprMeets Dict.empty expr acc)
 
-        Mono.MonoTailFunc params expr _ ->
-            exprMeets (Dict.fromList params) expr acc
+        Mono.MonoTailFunc params expr t ->
+            splitAt "tailFunc" (tailFuncType params expr) t True (exprMeets (Dict.fromList params) expr acc)
 
         Mono.MonoPortIncoming expr _ ->
             exprMeets Dict.empty expr acc
@@ -315,6 +313,13 @@ nodeMeets node acc =
 
         _ ->
             acc
+
+
+{-| Returns the type of a tail-recursive function from its parameters and body.
+-}
+tailFuncType : List ( String, Mono.MonoType ) -> Mono.MonoExpr -> Mono.MonoType
+tailFuncType params body =
+    Mono.mFunction Mono.topSynth (List.map Tuple.second params) (Mono.typeOf body)
 
 
 {-| Returns `meets` with both types of each rewritten by `f` and compared again:
@@ -448,8 +453,7 @@ applied n t =
 
 {-| Adds to `acc` the meets in `expr` and the expressions inside it. `env` holds the
 types of the local variables in scope; a use of a variable that is not in it adds
-no meet, and neither does a use of a global (`ofFacts` adds those). The definition of
-a local tail-recursive function does not add its name.
+no meet, and neither does a use of a global (`ofFacts` adds those).
 -}
 exprMeets : Env -> Mono.MonoExpr -> List Meet -> List Meet
 exprMeets env expr acc =
@@ -515,8 +519,12 @@ exprMeets env expr acc =
                         Mono.MonoDef name e ->
                             ( Dict.insert name (Mono.typeOf e) env, exprMeets (Dict.insert name (Mono.typeOf e) env) e acc )
 
-                        Mono.MonoTailDef _ params e ->
-                            ( env, exprMeets (List.foldl (\( n, pt ) d -> Dict.insert n pt d) env params) e acc )
+                        Mono.MonoTailDef name params e ->
+                            let
+                                withName =
+                                    Dict.insert name (tailFuncType params e) env
+                            in
+                            ( withName, exprMeets (List.foldl (\( n, pt ) d -> Dict.insert n pt d) withName params) e acc )
             in
             splitAt "letBody" (Mono.typeOf body) t True (exprMeets env1 body acc1)
 
@@ -582,6 +590,42 @@ exprMeets env expr acc =
                             )
                             acc
                             fields
+                        )
+
+                _ ->
+                    children acc
+
+        Mono.MonoTailCall _ args _ ->
+            -- A tail call names each argument after the parameter it becomes.
+            children
+                (List.foldl
+                    (\( name, e ) ac ->
+                        case Dict.get name env of
+                            Just param ->
+                                splitAt "tailArg" (Mono.typeOf e) param True ac
+
+                            Nothing ->
+                                ac
+                    )
+                    acc
+                    args
+                )
+
+        Mono.MonoRecordUpdate record updates t ->
+            case t of
+                Mono.MRecord fts ->
+                    children
+                        (List.foldl
+                            (\( name, e ) ac ->
+                                case Dict.get name fts of
+                                    Just ft ->
+                                        splitAt "update" (Mono.typeOf e) (Hash.value ft) True ac
+
+                                    Nothing ->
+                                        ac
+                            )
+                            (splitAt "updated" (Mono.typeOf record) t True acc)
+                            updates
                         )
 
                 _ ->

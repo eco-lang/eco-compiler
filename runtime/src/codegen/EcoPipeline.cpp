@@ -153,7 +153,7 @@ static bool ecoMlirCseEnabled() { return envSwitch("ECO_MLIR_CSE", false); }
 /// Returns whether to run `EcoFoldProject`: yes, unless `ECO_MLIR_FOLD` is exactly `0`.
 static bool ecoFoldProjectEnabled() { return envSwitch("ECO_MLIR_FOLD", true); }
 
-void buildPartEarlyPipeline(PassManager &pm, const EcoPipelineOptions &opts, UnwindExchange *unwind) {
+void buildPartEarlyPipeline(PassManager &pm, const EcoPipelineOptions &opts, bool part, bool listChunks) {
     buildEcoToEcoPipeline(pm, opts);
 
     // Stage 2. The control flow it creates is scf. No pass creates cf ops before Stage 3.
@@ -161,10 +161,10 @@ void buildPartEarlyPipeline(PassManager &pm, const EcoPipelineOptions &opts, Unw
     pm.addPass(eco::createEcoControlFlowToSCFPass());
     // After the conversion to scf, because it matches scf.while loops, and before EcoMarkGCLeafCalls and EcoGCPrepare,
     // which must see the runtime calls it inserts.
-    pm.addPass(eco::createEcoListTemplatePass(unwind));
+    pm.addPass(eco::createEcoListTemplatePass(listChunks));
     // Measures how well GC freedom could be decided before the span templates expand, so it runs just before them. It
     // looks at the calls of the whole program, so a part is not measured.
-    if (!unwind)
+    if (!part)
         pm.addPass(eco::createEcoEarlyGcFreeCensusPass());
     // Before EcoMarkGCLeafCalls, EcoGCPrepare and SpanToLLVM, which process the calls and span ops it emits.
     pm.addPass(eco::createEcoSpanTemplatePass());
@@ -182,7 +182,7 @@ static void addFoldPasses(PassManager &pm) {
 }
 
 void buildEcoToOptPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
-    buildPartEarlyPipeline(pm, opts, nullptr);
+    buildPartEarlyPipeline(pm, opts, /*part=*/false, /*listChunks=*/false);
     addFoldPasses(pm);
 }
 
@@ -234,7 +234,7 @@ void buildProgramPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
 }
 
 void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
-    buildPartEarlyPipeline(pm, opts, nullptr);
+    buildPartEarlyPipeline(pm, opts, /*part=*/false, /*listChunks=*/false);
     buildPartLatePipeline(pm, nullptr);
     buildProgramPipeline(pm, opts);
 }

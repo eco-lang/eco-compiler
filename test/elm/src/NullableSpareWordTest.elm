@@ -12,10 +12,9 @@ top-level constant, and some from `List.map (always Nothing)`.
 ## eco
 
 These types can be nullable: `Just x` is `x` itself, and `Nothing` is a constant word that `x`
-cannot be. When the payload can be the constant that `Nothing` would otherwise be, `Nothing` is a
-_spare word_ (`Mono.NullWord`) one level above those the payload can be. So in
-`Maybe (Maybe String)`, `Nothing`, `Just Nothing` and `Just (Just "")` are three different words.
-`Opt Bool` and `Opt String` need no spare word and are here beside `Opt Color`, which does.
+cannot be. The word is a _spare word_ (`Mono.NullWord`), whatever the payload is, and its level
+depends only on how deep the type is nested in types of its kind. So in `Maybe (Maybe String)`,
+`Nothing`, `Just Nothing` and `Just (Just "")` are three different words.
 
 -}
 

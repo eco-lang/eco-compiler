@@ -174,7 +174,6 @@ std::unique_ptr<mlir::Pass> createJoinpointNormalizationPass();
 /// verified module. Ops that are not eligible are left as they are.
 std::unique_ptr<mlir::Pass> createEcoControlFlowToSCFPass();
 
-struct UnwindExchange;
 struct PartProducts;
 
 /// Creates a pass that rewrites code that builds a list one cons at a time. The rewritten code pushes each element on
@@ -185,30 +184,11 @@ struct PartProducts;
 /// to themselves. It finds the first only in scf form, so it must run after the pass from
 /// `createEcoControlFlowToSCFPass`. It does nothing unless a `func.func` of the module carries `eco.list_chunks`.
 ///
-/// The second form is decided from the uses of the function in the whole program. `unwind`, if it is not null, splits that
-/// for a program whose parts are lowered alone; it must outlive the pass.
-std::unique_ptr<mlir::Pass> createEcoListTemplatePass(UnwindExchange *unwind = nullptr);
-
-/// What the pass from `createEcoListTemplatePass` tells and is told about functions that cons onto a call to themselves,
-/// when its module is one part of a program. Names are symbols, and a kind is the element kind of `eco.list_chunks`.
+/// Each function is decided from its own body. One of the second form is split in two: a function that pushes the elements, and
+/// one of the old name that calls it and builds the list, so nothing that uses the function changes.
 ///
-/// Each part is first run with `apply` false, which rewrites the loops and fills the three fields named "out". A function
-/// may be rewritten when its own part has it in `candidates`, no part has it in `barred`, and a part has it in `called`.
-/// Each part is then run again from its original form with `apply` true and those functions in `chosen`.
-struct UnwindExchange {
-    /// In: whether a function of the program carries `eco.list_chunks`. Without it the pass does nothing.
-    bool listChunks = false;
-    /// In: whether to rewrite what `chosen` names instead of filling the fields below it.
-    bool apply = false;
-    /// In: the functions of the program to rewrite, with their kinds.
-    llvm::StringMap<int64_t> chosen;
-    /// Out: the functions defined here whose bodies allow the rewrite, with their kinds.
-    llvm::StringMap<int64_t> candidates;
-    /// Out: the symbols used here in a way that forbids the rewrite, such as by a closure.
-    llvm::StringSet<> barred;
-    /// Out: the symbols that a function here other than the one named calls in a way that allows it.
-    llvm::StringSet<> called;
-};
+/// `listChunks` says that a `func.func` of the program carries the attribute, for a module that is one part of a program.
+std::unique_ptr<mlir::Pass> createEcoListTemplatePass(bool listChunks = false);
 
 /// Returns whether an unused call of the constant `f`, which must have a body, can be erased. The pass from
 /// `createEcoFoldProjectPass` asks this of functions marked `eco.caf_memo`; it takes the answer from `eco.caf_pure` for a
@@ -224,6 +204,10 @@ bool isPureCafBody(mlir::func::FuncOp f);
 /// The expansion contains span ops and `eco.call` ops, so the pass must run before the passes from
 /// `createEcoMarkGCLeafCallsPass`, `createEcoGCPreparePass` and `createSpanToLLVMPass`.
 std::unique_ptr<mlir::Pass> createEcoSpanTemplatePass();
+
+/// The name of the private function that holds the expansion of `eco.list.append` for an element kind, without the kind, which
+/// ends it. The program has at most one for each kind.
+inline constexpr const char kListAppendHelper[] = "__eco_list_append_k";
 
 /// Creates the first of two passes that measure how well GC freedom could be decided early, on Eco ops. It records on
 /// the module which functions it finds unable to reach a collection, for the pass from
@@ -329,21 +313,13 @@ struct PartProducts {
                    resultKind == o.resultKind;
         }
     };
-    /// The signature of a call site of a closure: the number of new arguments, their kinds, 2 bits each, and the kind of
-    /// the result.
-    struct Signature {
-        unsigned count = 0;
-        uint64_t kinds = 0;
-        uint8_t resultKind = 0;
-    };
     /// A type descriptor of the part, with the key that orders the program's table of them.
     struct TypeDesc {
         std::pair<uint64_t, uint64_t> key;
         std::string name;
     };
     std::vector<Descriptor> descriptors;
-    std::vector<Signature> signatures;      ///< Those of the part's call sites, each once.
-    llvm::StringMap<unsigned> leastCaptured; ///< For each closure target, the fewest captures that the part gives it.
+    llvm::StringMap<unsigned> leastCaptured; ///< For each lambda, the fewest captures that the part gives it.
     std::vector<TypeDesc> typeDescs;
     bool hasMain = false;                   ///< Whether the part defines or declares `main`.
     uint32_t flagsType = 0xFFFFFFFFu;       ///< The type id in `eco.flags_type` of `main`, or this value for none.

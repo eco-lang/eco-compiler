@@ -1,23 +1,22 @@
 module Compiler.Monomorphize.Solver.SettleInputs exposing
     ( Homes, Home, VarCell, ofParts, mergeCells
-    , CtorCell, emptyCtorCell, ctorRowGlobal, ctorRows, ctorCells, ctorCellsOf
+    , isCtorRow
     )
 
 {-| Gathers, over all specs, facts about lambda sets that some settle passes of
 `Compiler.Monomorphize.Solver.Monomorphize` use to fill in arrows whose set is
 not known.
 
-There are two kinds of fact: what the types of closure bodies hold, by the
-closure's lambda-set member, and what the types of constructors hold. Both are
-gathered spec by spec and then joined, so the part one spec adds can also be
-computed alone (`Compiler.Monomorphize.Solver.LoopCheck.contributions`).
+The facts say what the types of closure bodies hold, by the closure's lambda-set
+member. They are gathered spec by spec and then joined, so the part one spec adds
+can also be computed alone (`Compiler.Monomorphize.Solver.LoopCheck.contributions`).
 
 A _position path_ names an arrow inside a type by the steps that lead to it:
 `/aN` is argument N of a function, `/r` its result, `/l` the element of a list,
 `/tN` an element of a tuple, `/f:name` a record field and `/cN` an argument of a
 custom type. Numbers start at 0. A _cell_ is what several types hold at one
 position path. A _constructor row_ is the registry entry, at one type, of a
-constructor that `ctorRowGlobal` accepts.
+constructor that `isCtorRow` accepts.
 
 
 # Closures
@@ -27,15 +26,12 @@ constructor that `ctorRowGlobal` accepts.
 
 # Constructor rows
 
-@docs CtorCell, emptyCtorCell, ctorRowGlobal, ctorRows, ctorCells, ctorCellsOf
+@docs isCtorRow
 
 -}
 
 import Array exposing (Array)
-import Compiler.Core.Name exposing (Name)
-import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
-import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.Monomorphize.Contribution as Contribution
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (S)
@@ -218,161 +214,17 @@ walkCells path t acc =
 
 
 
-{-| Returns the module and name of a global that is a constructor, or `Nothing`
-for any other. Only a constructor with a `Ctor` or `Box` node counts, not one
-with an `Enum` node.
+{-| Tells whether the rows of a global are constructor rows. Only a constructor with
+a `Ctor` or `Box` node counts, not one with an `Enum` node.
 -}
-ctorRowGlobal : S -> Mono.Global -> Maybe ( ModuleName.Canonical, Name )
-ctorRowGlobal s key =
-    case key of
-        Mono.Global home name ->
-            case Engine.nodeOfMono key s.env of
-                Just (TOpt.Ctor _ _ _) ->
-                    Just ( home, name )
+isCtorRow : S -> Mono.Global -> Bool
+isCtorRow s key =
+    case Engine.nodeOfMono key s.env of
+        Just (TOpt.Ctor _ _ _) ->
+            True
 
-                Just (TOpt.Box _) ->
-                    Just ( home, name )
-
-                _ ->
-                    Nothing
+        Just (TOpt.Box _) ->
+            True
 
         _ ->
-            Nothing
-
-
-{-| Returns the rows of each constructor, keyed by `Mono.toComparableGlobal`. The
-row with the highest SpecId comes first.
--}
-ctorRows : S -> Dict String (List ( Mono.SpecId, Mono.MonoType ))
-ctorRows s =
-    Registry.foldlLive
-        (\idx key monoType acc ->
-            case ctorRowGlobal s key of
-                Just ( home, name ) ->
-                    Dict.update (Mono.toComparableGlobal (Mono.Global home name))
-                        (\v -> Just (( idx, monoType ) :: Maybe.withDefault [] v))
-                        acc
-
-                Nothing ->
-                    acc
-        )
-        Dict.empty
-        s.registry
-
-
-{-| What the arrows at one position path hold, gathered over constructor rows.
-
-`top` is whether any carries ⊤, and `sets` is the union of the members of every
-`LSet` there, `Nothing` when there is none. `flexVar` is whether some arrow is an
-`LPartial`, or is an `LVar` in a row marked as `ctorCellsOf` describes. An `LVar`
-in a row without the mark sets none of the three.
-
--}
-type alias CtorCell =
-    { top : Bool, flexVar : Bool, sets : Maybe (List Int) }
-
-
-{-| The cell of a position at which nothing has been seen.
--}
-emptyCtorCell : CtorCell
-emptyCtorCell =
-    { top = False, flexVar = False, sets = Nothing }
-
-
-{-| Returns the cells of all constructor rows. A key is the constructor's name, a
-`|` and the position path. The module is not in it, so constructors of the same
-name share cells.
--}
-ctorCells : S -> Dict String CtorCell
-ctorCells s =
-    Registry.foldlLive
-        (\idx key monoType acc ->
-            case ctorRowGlobal s key of
-                Just ( _, name ) ->
-                    ctorCellsOf (Dict.member idx s.lssStats.flexCtorSpecs) name monoType acc
-
-                Nothing ->
-                    acc
-        )
-        Dict.empty
-        s.registry
-
-
-{-| Returns the cells with those of one more row added, for the constructor named
-`gname`.
-
-`marked` is whether an `LVar` in the row sets `flexVar`. It is meant for a row
-whose spec is in `LssStats.flexCtorSpecs`, which holds the constructor specs that
-were applied to an argument with an unresolved arrow. An `LVar` in such a row may
-stand for functions that no set lists.
-
--}
-ctorCellsOf : Bool -> String -> Mono.MonoType -> Dict String CtorCell -> Dict String CtorCell
-ctorCellsOf marked gname t acc =
-    ctorCellsWalk marked gname "" t acc
-
-
-{-| Does the work of `ctorCellsOf` for the part of a row's type at `path`.
--}
-ctorCellsWalk : Bool -> String -> String -> Mono.MonoType -> Dict String CtorCell -> Dict String CtorCell
-ctorCellsWalk marked gname path t acc =
-    case t of
-        Mono.MFunction anno args result ->
-            let
-                acc1 =
-                    Dict.update (gname ++ "|" ++ path)
-                        (\v -> Just (addToCtorCell marked anno (Maybe.withDefault emptyCtorCell v)))
-                        acc
-
-                accR =
-                    ctorCellsWalk marked gname (path ++ "/r") (Hash.value result) acc1
-            in
-            List.foldl
-                (\( i, a ) accA -> ctorCellsWalk marked gname (path ++ "/a" ++ String.fromInt i) (Hash.value a) accA)
-                accR
-                (List.indexedMap Tuple.pair args)
-
-        Mono.MList inner ->
-            ctorCellsWalk marked gname (path ++ "/l") (Hash.value inner) acc
-
-        Mono.MTuple elems ->
-            List.foldl
-                (\( i, e ) accE -> ctorCellsWalk marked gname (path ++ "/t" ++ String.fromInt i) (Hash.value e) accE)
-                acc
-                (List.indexedMap Tuple.pair (Mono.tupleToList elems))
-
-        Mono.MRecord fields ->
-            Dict.foldl (\fname ft a -> ctorCellsWalk marked gname (path ++ "/f:" ++ fname) (Hash.value ft) a) acc fields
-
-        Mono.MCustom _ _ args ->
-            List.foldl
-                (\( i, a ) accA -> ctorCellsWalk marked gname (path ++ "/c" ++ String.fromInt i) (Hash.value a) accA)
-                acc
-                (List.indexedMap Tuple.pair args)
-
-        _ ->
-            acc
-
-
-{-| Returns the cell with one more arrow's annotation added, as `CtorCell`
-describes.
--}
-addToCtorCell : Bool -> Mono.LambdaSetAnno -> CtorCell -> CtorCell
-addToCtorCell marked anno cell =
-    case anno of
-        Mono.LTop _ ->
-            { cell | top = True }
-
-        Mono.LSet ms ->
-            { cell | sets = Just (Mono.unionSortedInts ms (Maybe.withDefault [] cell.sets)) }
-
-        -- A lower bound: the value may hold members it does not list.
-        Mono.LPartial _ ->
-            { cell | flexVar = True }
-
-        Mono.LVar _ ->
-            if marked then
-                { cell | flexVar = True }
-
-            else
-                cell
+            False

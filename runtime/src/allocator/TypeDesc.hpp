@@ -36,8 +36,9 @@
 //   Polymorphic  an EcoConstraintKind -                                -                       -
 //
 // The null word of a Nullable type is the value of its constructor without fields. Bits 0-10 of `n` describe it, and
-// registration copies them to bits 20-30 of `null_name` in the type's `EcoTypeInfo`, which `nullableNullWord` in
-// `Heap.hpp` decodes. The two names are those of the constructor without fields and of the constructor with the field,
+// bit 11 is set when that constructor is declared before the other. Registration copies the twelve bits to bits 20-31
+// of `null_name` in the type's `EcoTypeInfo`, which `nullableNullWord` in `Heap.hpp` and `nullableNullFirst` in
+// `TypeInfo.hpp` decode. The two names are those of the constructor without fields and of the constructor with the field,
 // in that order.
 
 #ifndef ECO_TYPE_DESC_H

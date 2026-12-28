@@ -64,7 +64,6 @@ factsOfNode node =
 -}
 type alias Program =
     { ctorShapes : Mono.LayoutMap (List Mono.CtorShape)
-    , flagsType : Maybe Mono.MonoType
     , flagsDecoder : Maybe Mono.SpecId
     }
 
@@ -181,12 +180,6 @@ choose config typeEnv program inputs ctors =
             if config.repr.eraseWrappers then
                 EraseWrappers.planFrom
                     { allowUnboxed = config.repr.eraseUnboxed
-                    , meetsOk =
-                        if config.repr.eraseUnboxed then
-                            EraseWrappers.consistentWith meets
-
-                        else
-                            identity
                     , meets = meets
                     }
                     kernelVisible
@@ -209,6 +202,8 @@ choose config typeEnv program inputs ctors =
             else
                 ( kernelVisible, meets )
 
+        -- The form of a type depends on the types in it, and never on a type that holds it. So the
+        -- nullable types are chosen first, and the tagged unions among the rest.
         nullable : Maybe NullableMaybe.Choice
         nullable =
             if config.repr.nullableMaybe then

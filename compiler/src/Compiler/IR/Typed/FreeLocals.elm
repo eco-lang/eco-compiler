@@ -111,16 +111,23 @@ lambda that no such definition encloses, the holder's own lambda included. A
 name that starts with `_` adds no step to the path. No name in Elm source does;
 `_v3`, which the compiler makes, is one that does.
 
-`k` is the lambda's position, from 0, among the holder's lambdas with an id and
-the same path, a lambda coming before those inside it and the parts of an
-expression in the order of `children`. So if a holder has one definition
-`let go x = ...`, inside no other `let` definition and a `Def`, its function is
-`#go:0`, and a lambda in its body that no inner definition encloses is `#go:1`
-or higher. A `TailDef` is not a lambda and takes no position.
+A lambda that is an argument of a call has a _place_: the name of the function
+that is called, `@`, the index of the argument and `~`. Its name has the place
+before `k`, as in `#go:List.map@0~0`. A lambda that is not an argument has none.
+What is inside a lambda with a place has that place and `k` as a step of its path.
+
+`k` is the lambda's position, from 0, among the holder's lambdas with an id, the
+same path and the same place, a lambda coming before those inside it and the
+parts of an expression in the order of `children`. So if a holder has one
+definition `let go x = ...`, inside no other `let` definition and a `Def`, its
+function is `#go:0`, and a lambda in its body that no inner definition encloses
+and that is no argument is `#go:1` or higher. A `TailDef` is not a lambda and
+takes no position.
 
 A lambda's name is thus unaffected by an edit of its own body, by a lambda added
-after it, or by one added on another path. A lambda added before it on the same
-path changes it, and so does renaming the holder or a definition on the path.
+after it, or by one added on another path or at another place. A lambda added
+before it on the same path and at the same place changes it, and so does renaming
+the holder or a definition on the path.
 
 Within a holder no two lambdas get the same name: two definitions of one name in
 different branches share a path, but their lambdas share its count too. If an id
@@ -171,31 +178,81 @@ holderPrefix (ModuleName.Canonical ( author, project ) moduleName) name =
 -}
 holdersOf : String -> List (TOpt.Expr TypeIds.MVarId) -> CoreDict.Dict Int String -> CoreDict.Dict Int String
 holdersOf prefix exprs acc =
-    Tuple.second (List.foldl (holderExpr prefix "") ( CoreDict.empty, acc ) exprs)
+    Tuple.second (List.foldl (holderExpr prefix "" "") ( CoreDict.empty, acc ) exprs)
 
 
-{-| Returns the count of lambdas with an id met so far per path, and `acc` with
-those in `expr`, `expr` included, named in pre-order, `path` being the path of
-`expr`'s position.
+{-| Returns the place of argument `i` of a call of `func`, as `lambdaHolders`
+describes it. A function that is not a name, such as the result of another
+call, is written as `?`.
 -}
-holderExpr : String -> String -> TOpt.Expr TypeIds.MVarId -> ( CoreDict.Dict String Int, CoreDict.Dict Int String ) -> ( CoreDict.Dict String Int, CoreDict.Dict Int String )
-holderExpr prefix path expr ( counts, acc ) =
+placeOf : TOpt.Expr TypeIds.MVarId -> Int -> String
+placeOf func i =
     let
+        ofGlobal : TOpt.Global -> String
+        ofGlobal (TOpt.Global (ModuleName.Canonical _ moduleName) name) =
+            moduleName ++ "." ++ name
+
+        callee : String
+        callee =
+            case func of
+                TOpt.VarGlobal _ global _ ->
+                    ofGlobal global
+
+                TOpt.VarBox _ global _ ->
+                    ofGlobal global
+
+                TOpt.VarCycle _ home name _ ->
+                    ofGlobal (TOpt.Global home name)
+
+                TOpt.VarKernel _ _ home name _ ->
+                    home ++ "." ++ name
+
+                TOpt.VarLocal name _ ->
+                    name
+
+                TOpt.TrackedVarLocal _ name _ ->
+                    name
+
+                _ ->
+                    "?"
+    in
+    callee ++ "@" ++ String.fromInt i ++ "~"
+
+
+{-| Returns the count of lambdas with an id met so far per path and place, and
+`acc` with those in `expr`, `expr` included, named in pre-order. `path` and
+`place` are those of `expr`'s position; `place` is empty where `expr` is not an
+argument.
+-}
+holderExpr : String -> String -> String -> TOpt.Expr TypeIds.MVarId -> ( CoreDict.Dict String Int, CoreDict.Dict Int String ) -> ( CoreDict.Dict String Int, CoreDict.Dict Int String )
+holderExpr prefix path place expr ( counts, acc ) =
+    let
+        slot =
+            path ++ ":" ++ place
+
+        k =
+            Maybe.withDefault 0 (CoreDict.get slot counts)
+
         named lam =
             let
                 raw =
                     Id.toComparable lam
-
-                k =
-                    Maybe.withDefault 0 (CoreDict.get path counts)
             in
-            ( CoreDict.insert path (k + 1) counts
+            ( CoreDict.insert slot (k + 1) counts
             , if CoreDict.member raw acc then
                 acc
 
               else
-                CoreDict.insert raw (prefix ++ path ++ ":" ++ String.fromInt k) acc
+                CoreDict.insert raw (prefix ++ slot ++ String.fromInt k) acc
             )
+
+        -- The path of what is inside `expr` when it is a lambda.
+        within =
+            if String.isEmpty place then
+                path
+
+            else
+                path ++ "/" ++ place ++ String.fromInt k
 
         next =
             case expr of
@@ -224,15 +281,27 @@ holderExpr prefix path expr ( counts, acc ) =
                 afterDef =
                     case def of
                         TOpt.Def _ n bound _ ->
-                            holderExpr prefix (inner n) bound next
+                            holderExpr prefix (inner n) "" bound next
 
                         TOpt.TailDef _ n _ loopBody _ _ ->
-                            holderExpr prefix (inner n) loopBody next
+                            holderExpr prefix (inner n) "" loopBody next
             in
-            holderExpr prefix path body afterDef
+            holderExpr prefix path "" body afterDef
+
+        TOpt.Function (Just _) _ body _ ->
+            holderExpr prefix within "" body next
+
+        TOpt.TrackedFunction (Just _) _ body _ ->
+            holderExpr prefix within "" body next
+
+        TOpt.Call _ func args _ ->
+            List.foldl
+                (\( i, arg ) st -> holderExpr prefix path (placeOf func i) arg st)
+                (holderExpr prefix path "" func next)
+                (List.indexedMap Tuple.pair args)
 
         _ ->
-            List.foldl (holderExpr prefix path) next (children expr)
+            List.foldl (holderExpr prefix path "") next (children expr)
 
 
 

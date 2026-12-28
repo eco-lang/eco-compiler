@@ -67,14 +67,13 @@ with the joined type. Each loop has a cap, past which it fails with an `Err`.
 
 With lambda-set specialization (LSS) on, function types carry lambda sets (see
 `Compiler.Monomorphize.Solver.Engine`). After the drain, the _settle passes_ rewrite
-registry types, filling set variables (`LVar`) and ⊤ annotations. They run after the drain
-because a union over the specs of a program is complete only when they have all
-been translated; a union taken earlier could leave out a construction not yet
-translated.
+registry types. `widenCtorRows` takes the sets out of the types of constructors. The
+others fill set variables (`LVar`). They run after the drain because a union over the
+specs of a program is complete only when they have all been translated; a union taken
+earlier could leave out a function not yet translated.
 
-Their order matters. `settleVarCtorRows` reads the ⊤ annotations that
-`settleCtorRows` then fills, and `settleVarSuccessors` runs a second time to extend
-the sets that `settleVarLambda` writes. With LSS off every settle pass returns its
+Their order matters: `settleVarSuccessors` runs a second time to extend the sets that
+`settleVarLambda` writes. With LSS off every settle pass returns its
 input. `Compiler.Monomorphize.Solver.SettleInputs` gathers facts that some of the passes
 read, and defines the _position paths_ and _cells_ that their descriptions and the census
 use.
@@ -109,6 +108,7 @@ import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Monomorphize.Contribution as Contribution
+import Compiler.Monomorphize.FixedPrefix as FixedPrefix
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.ResolveAccessorValues as ResolveAccessorValues
 import Compiler.Monomorphize.Shuffle as Shuffle
@@ -1077,7 +1077,7 @@ stageHidden ctx live sDrained sLive =
 
                     settled : (Mono.SpecId -> Bool) -> S
                     settled kept =
-                        List.foldl (\( _, pass ) s -> runSettle ctx.parts sDrained.env.lambdaHolders pass s) (counting (only kept)) settlePasses
+                        List.foldl (\( _, pass ) s -> runSettle ctx.parts pass s) (counting (only kept)) settlePasses
 
                     third : Int -> Mono.SpecId -> Bool
                     third n sid =
@@ -1136,10 +1136,8 @@ stageSettle ctx live sDrained sLive =
 
 {-| The settle passes.
 
-`SettleVarCtorRows` is `settleVarCtorRows`, which fills set variables in constructor
-rows.
-
-`SettleCtorRows` is `settleCtorRows`, which fills ⊤ annotations in constructor rows.
+`WidenCtorRows` is `widenCtorRows`, which gives every constructor row its type without
+lambda sets.
 
 `SettleVarSuccessors` is `settleVarSuccessors`, which fills the results of partially
 applied members.
@@ -1148,8 +1146,7 @@ applied members.
 
 -}
 type SettlePass
-    = SettleVarCtorRows
-    | SettleCtorRows
+    = WidenCtorRows
     | SettleVarSuccessors
     | SettleVarLambda
 
@@ -1158,8 +1155,7 @@ type SettlePass
 -}
 settlePasses : List ( String, SettlePass )
 settlePasses =
-    [ ( "settle: set variables in constructor rows", SettleVarCtorRows )
-    , ( "settle: constructor rows", SettleCtorRows )
+    [ ( "settle: constructor rows", WidenCtorRows )
     , ( "settle: successors, first", SettleVarSuccessors )
     , ( "settle: closure results", SettleVarLambda )
     , ( "settle: successors, second", SettleVarSuccessors )
@@ -1175,20 +1171,16 @@ stageSettleGo ctx live sDrained passes s =
             stageMerge ctx live sDrained s
 
         ( label, pass ) :: rest ->
-            Stage label (\() -> stageSettleGo ctx live sDrained rest (runSettle ctx.parts sDrained.env.lambdaHolders pass s))
+            Stage label (\() -> stageSettleGo ctx live sDrained rest (runSettle ctx.parts pass s))
 
 
-{-| Returns the state after one settle pass. `parts` are the parts of the live specs
-and `holders` the names of the source lambdas (`FreeLocals.lambdaHolders`).
+{-| Returns the state after one settle pass. `parts` are the parts of the live specs.
 -}
-runSettle : Array (Maybe Contribution.Part) -> Dict.Dict Int String -> SettlePass -> S -> S
-runSettle parts holders pass s =
+runSettle : Array (Maybe Contribution.Part) -> SettlePass -> S -> S
+runSettle parts pass s =
     case pass of
-        SettleVarCtorRows ->
-            settleVarCtorRows s
-
-        SettleCtorRows ->
-            settleCtorRows holders s
+        WidenCtorRows ->
+            widenCtorRows s
 
         SettleVarSuccessors ->
             settleVarSuccessors s
@@ -1585,6 +1577,10 @@ SpecIds or member ids, so the choice does not depend on the order in which specs
 made. Two renders of one class can be equal, for example when two different members
 have the same token. SpecIds then decide, and the class is counted.
 
+Which spec has the least key depends on what else the program demands of the
+function. The bit of value 8 in `test.permutePicks` keeps the one with the greatest,
+to show that this does not matter for the output.
+
 -}
 canonicalMergeRemap : Dict.Dict Int String -> S -> ( Dict.Dict Int Int, Int )
 canonicalMergeRemap holders s =
@@ -1648,8 +1644,15 @@ canonicalMergeRemap holders s =
                     ( ranked, canon1 ) =
                         List.foldl (\idx ( rs, c ) -> rank idx c |> Tuple.mapFirst (\r -> r :: rs)) ( [], canon ) ids
 
+                    ordered =
+                        if Bitwise.and s.env.test.permutePicks 8 == 0 then
+                            List.sort ranked
+
+                        else
+                            List.reverse (List.sort ranked)
+
                     ( kept, tie ) =
-                        case List.sort ranked of
+                        case ordered of
                             ( first, idx ) :: ( second, _ ) :: _ ->
                                 ( idx
                                 , if first == second then
@@ -1860,276 +1863,37 @@ canonTop anno =
             anno
 
 
-{-| Returns the state with every constructor row of the registry that carries a
-⊤ enriched from the other rows of the same constructor. Does nothing with LSS
-off.
+{-| Returns the state with every constructor row of the registry at its type with all
+lambda sets ⊤. Does nothing with LSS off.
 
-A constructor row is a registry entry whose global is a `Ctor` or `Box` node.
-For each constructor, all of its rows are first folded into one type with
-`Mono.enrichAnnotations`, so where the rows have the same shape the sets at one
-position are united and a ⊤ or set variable gives way to a set another row has
-there. Each row carrying a ⊤
-anywhere is then enriched from that union with `Mono.enrichAnnotationsTopOnly`,
-which replaces a ⊤ with the union's set where the union has one, adds the
-union's members to `LPartial` and set annotations, a set becoming an `LPartial`
-where the union is one, and leaves every `LVar` alone; set variables are
-`settleVarCtorRows`'s concern. One sweep is enough, because every union is computed
-before any row is rewritten.
-
-The fold is not commutative, so each constructor's rows are folded in the order
-of their `MemberNames.canonType` renders, and only rows that render alike in the order
-of their SpecIds.
+A constructor row is a registry entry whose global is a `Ctor` or `Box` node. The code
+of a constructor stores its arguments and does not call them, so it is the same
+whatever functions they are. Specs of one constructor that differ only in lambda sets
+then have equal types and are merged, and the symbol of the one that is left does not
+say who stores what: a function that is stored in one module does not change the code of
+another that uses the constructor. The types of the values that a constructor makes
+keep their sets.
 
 -}
-settleCtorRows : Dict.Dict Int String -> S -> S
-settleCtorRows holders s =
+widenCtorRows : S -> S
+widenCtorRows s =
     if not s.env.lss.enabled then
         s
 
     else
-        let
-            -- The annotation is needed: without it the row id generalizes to `comparable`, and the subst
-            -- engine (bootstrap Stage 5) compiles the one generic copy reading an unboxed Int as a pointer.
-            canonSort : Dict.Dict String (List ( Mono.SpecId, Mono.MonoType )) -> Dict.Dict String (List ( Mono.SpecId, Mono.MonoType ))
-            canonSort rowsDict =
-                Dict.foldl
-                    (\k rows ( acc, c ) ->
-                        let
-                            ( keyed, c1 ) =
-                                List.foldl
-                                    (\( idx, t ) ( ks, cc ) ->
-                                        MemberNames.canonType t cc |> Tuple.mapFirst (\str -> ( ( str, idx ), ( idx, t ) ) :: ks)
-                                    )
-                                    ( [], c )
-                                    rows
-                        in
-                        ( Dict.insert k (List.map Tuple.second (List.sortBy Tuple.first keyed)) acc, c1 )
-                    )
-                    ( Dict.empty, MemberNames.canonInit holders s.lssMemberTable s.registry )
-                    rowsDict
-                    |> Tuple.first
-
-            -- Each constructor's rows, in canonical order, keyed by its comparable global.
-            rowsByCtor : Dict.Dict String (List ( Mono.SpecId, Mono.MonoType ))
-            rowsByCtor =
-                SettleInputs.ctorRows s
-                    |> canonSort
-
-            enrichRows rows reg =
-                case rows of
-                    [] ->
-                        reg
-
-                    ( _, first ) :: rest ->
-                        let
-                            union =
-                                List.foldl (\( _, monoType ) u -> Mono.enrichAnnotations u monoType) first rest
-                        in
-                        List.foldl
-                            (\( idx, monoType ) r ->
-                                if Mono.hasTopAnno monoType then
-                                    let
-                                        enriched =
-                                            Mono.enrichAnnotationsTopOnly monoType union
-                                    in
-                                    if enriched == monoType then
-                                        r
-
-                                    else
-                                        Registry.updateRegistryType idx enriched r
-
-                                else
-                                    r
-                            )
-                            reg
-                            rows
-        in
-        { s | registry = Dict.foldl (\_ rows reg -> enrichRows rows reg) s.registry rowsByCtor }
-
-
-{-| Returns the state with set variables in the constructor rows of the
-registry replaced by the union of the sets the constructor's rows hold at the
-same position, where those rows show the union is complete. Does nothing with
-LSS off.
-
-A constructor row is a registry entry whose global is a `Ctor` or `Box` node.
-For each constructor, a cell is gathered at every position path over all of its
-rows. Rows of one constructor can differ in shape, so cells are keyed by path
-rather than by walking two types in step, and a ⊤ in a row of another shape
-still reaches the cell. A cell is contaminated by a ⊤, by an `LPartial` (a
-lower bound, so other members may exist), or by an `LVar` in a row whose spec
-is in `flexCtorSpecs`, the constructions whose argument carried an unresolved
-arrow. An `LVar` in an unmarked row contaminates nothing. An `LVar` is replaced
-by its cell's union only when the cell is not contaminated and has seen a set.
-
-Cells are keyed by the constructor's name and the path, without the module, so
-constructors of the same name in different modules share cells.
-
-The numbers of writes and of each kind of skip go to the census, and the writes
-also by module.
-
--}
-settleVarCtorRows : S -> S
-settleVarCtorRows s =
-    if not s.env.lss.enabled then
-        s
-
-    else
-        let
-            cells : Dict.Dict String SettleInputs.CtorCell
-            cells =
-                SettleInputs.ctorCells s
-
-            rewriteWalk gname path t st =
-                case t of
-                    Mono.MFunction anno args result ->
-                        let
-                            ( args1, st1 ) =
-                                List.foldr
-                                    (\( i, a ) ( accL, accSt ) ->
-                                        let
-                                            ( a1, accSt1 ) =
-                                                rewriteWalk gname (path ++ "/a" ++ String.fromInt i) (Hash.value a) accSt
-                                        in
-                                        ( a1 :: accL, accSt1 )
-                                    )
-                                    ( [], st )
-                                    (List.indexedMap Tuple.pair args)
-
-                            ( result1, st2 ) =
-                                rewriteWalk gname (path ++ "/r") (Hash.value result) st1
-
-                            ( anno1, st3 ) =
-                                case anno of
-                                    Mono.LVar _ ->
-                                        let
-                                            -- `SettleInputs.ctorCells` made a cell at every arrow of these rows, so the get always hits.
-                                            cell =
-                                                Maybe.withDefault SettleInputs.emptyCtorCell (Dict.get (gname ++ "|" ++ path) cells)
-                                        in
-                                        if cell.top then
-                                            ( anno, { st2 | skipTop = st2.skipTop + 1 } )
-
-                                        else if cell.flexVar then
-                                            ( anno, { st2 | skipFlexVar = st2.skipFlexVar + 1 } )
-
-                                        else
-                                            case cell.sets of
-                                                Just union ->
-                                                    ( Mono.LSet union, { st2 | wrote = st2.wrote + 1 } )
-
-                                                Nothing ->
-                                                    ( anno, { st2 | skipNoInfo = st2.skipNoInfo + 1 } )
-
-                                    _ ->
-                                        ( anno, st2 )
-                        in
-                        ( Mono.mFunction anno1 args1 result1, st3 )
-
-                    Mono.MList inner ->
-                        let
-                            ( inner1, st1 ) =
-                                rewriteWalk gname (path ++ "/l") (Hash.value inner) st
-                        in
-                        ( Mono.mList inner1, st1 )
-
-                    Mono.MTuple elems ->
-                        let
-                            ( elems1, st1 ) =
-                                Mono.tupleMapAccumR
-                                    (\( i, e ) accSt ->
-                                        rewriteWalk gname (path ++ "/t" ++ String.fromInt i) (Hash.value e) accSt
-                                    )
-                                    st
-                                    (Mono.tupleIndexedMap Tuple.pair elems)
-                        in
-                        ( Mono.mTuple elems1, st1 )
-
-                    Mono.MRecord fields ->
-                        let
-                            ( fields1, st1 ) =
-                                Dict.foldl
-                                    (\fname ft ( accD, accSt ) ->
-                                        let
-                                            ( ft1, accSt1 ) =
-                                                rewriteWalk gname (path ++ "/f:" ++ fname) (Hash.value ft) accSt
-                                        in
-                                        ( Dict.insert fname ft1 accD, accSt1 )
-                                    )
-                                    ( Dict.empty, st )
-                                    fields
-                        in
-                        ( Mono.mRecord fields1, st1 )
-
-                    Mono.MCustom vcHome vcName args ->
-                        let
-                            ( args1, st1 ) =
-                                List.foldr
-                                    (\( i, a ) ( accL, accSt ) ->
-                                        let
-                                            ( a1, accSt1 ) =
-                                                rewriteWalk gname (path ++ "/c" ++ String.fromInt i) (Hash.value a) accSt
-                                        in
-                                        ( a1 :: accL, accSt1 )
-                                    )
-                                    ( [], st )
-                                    (List.indexedMap Tuple.pair args)
-                        in
-                        ( Mono.mCustom vcHome vcName args1, st1 )
-
-                    _ ->
-                        ( t, st )
-
-            ( registry1, totals ) =
+        { s
+            | registry =
                 Registry.foldlLive
-                    (\idx key monoType ( reg, tAcc ) ->
-                        case SettleInputs.ctorRowGlobal s key of
-                            Just ( ModuleName.Canonical _ moduleName, name ) ->
-                                let
-                                    ( rewritten, stEnd ) =
-                                        rewriteWalk name
-                                            ""
-                                            monoType
-                                            { wrote = 0, skipTop = 0, skipFlexVar = 0, skipNoInfo = 0 }
+                    (\idx key monoType reg ->
+                        if SettleInputs.isCtorRow s key then
+                            Registry.updateRegistryType idx (Mono.widenSets monoType) reg
 
-                                    tAcc1 =
-                                        { wrote = tAcc.wrote + stEnd.wrote
-                                        , skipTop = tAcc.skipTop + stEnd.skipTop
-                                        , skipFlexVar = tAcc.skipFlexVar + stEnd.skipFlexVar
-                                        , skipNoInfo = tAcc.skipNoInfo + stEnd.skipNoInfo
-                                        , byModule =
-                                            if stEnd.wrote > 0 then
-                                                Dict.update moduleName
-                                                    (\c -> Just (stEnd.wrote + Maybe.withDefault 0 c))
-                                                    tAcc.byModule
-
-                                            else
-                                                tAcc.byModule
-                                        }
-                                in
-                                if stEnd.wrote > 0 then
-                                    ( Registry.updateRegistryType idx rewritten reg, tAcc1 )
-
-                                else
-                                    ( reg, tAcc1 )
-
-                            Nothing ->
-                                ( reg, tAcc )
+                        else
+                            reg
                     )
-                    ( s.registry, { wrote = 0, skipTop = 0, skipFlexVar = 0, skipNoInfo = 0, byModule = Dict.empty } )
                     s.registry
-
-            bumpN key n acc =
-                List.foldl (\_ a -> Engine.bumpArgFlowCensus key a) acc (List.repeat n ())
-
-            s1 =
-                { s | registry = registry1 }
-                    |> bumpN "varctor|wrote" totals.wrote
-                    |> bumpN "varctor|skipTop" totals.skipTop
-                    |> bumpN "varctor|skipFlexVar" totals.skipFlexVar
-                    |> bumpN "varctor|skipNoInfo" totals.skipNoInfo
-        in
-        Dict.foldl (\m n acc -> bumpN ("varctor|mod|" ++ m) n acc) s1 totals.byModule
+                    s.registry
+        }
 
 
 {-| Returns the state with set variables in registry types filled from the
@@ -5985,6 +5749,7 @@ assembleRawGraph parts s mainSpecId flagsDecoderSpecId flagsType =
         , lssMemberHashes = Dict.empty
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
+        , memberHomes = Dict.empty
         , repr = Mono.emptyReprInfo
         }
 
@@ -6031,7 +5796,7 @@ buildMemberOrigins env table =
                 Engine.KeyPap _ _ ->
                     case Kv.get mid table.sources of
                         Just (Engine.SourcePap (TOpt.Global home name) supplied) ->
-                            Dict.insert mid (Mono.OriginPap home name supplied) acc
+                            Dict.insert mid (Mono.OriginPap home name supplied (prefixIsFixed env (TOpt.Global home name) supplied)) acc
 
                         _ ->
                             acc
@@ -6041,6 +5806,19 @@ buildMemberOrigins env table =
         )
         Dict.empty
         table.byKey
+
+
+{-| Tells whether the declared type of `g` fixes the types of its first `supplied` arguments
+(`FixedPrefix.isFixed`). A global without a declared type gives `False`.
+-}
+prefixIsFixed : Engine.Env -> TOpt.Global -> Int -> Bool
+prefixIsFixed env g supplied =
+    case Engine.annotationOf g env of
+        Just (Can.Forall _ tipe) ->
+            FixedPrefix.isFixed supplied tipe
+
+        Nothing ->
+            False
 
 
 {-| Adds the origin of member `mid`, a `g|` member, when its recorded source is

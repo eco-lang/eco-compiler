@@ -8,11 +8,14 @@ takes it apart at once. Such a function can get a second entry point, its `$sret
 which returns the fields as separate results. The function is then _promoted_. This
 module decides which functions are.
 
-Whether a function is promoted depends on its own body, on its callers and, with
-`sretFresh`, on the functions it calls. So the decision is made in two parts. `factsOf`
-says what one node adds to it, from that node alone, and `promoted` decides from the
-facts of all the nodes, without seeing one. The facts of a node can therefore be kept
-from an earlier build.
+Whether a function is promoted depends on its own body and, with `sretFresh`, on the
+functions it calls. It does not depend on its callers: if it did, a new use of a function
+in one module would change the code of the function and of its callers in others. A worker
+that nobody calls costs one more call, from the function to its worker.
+
+The decision is made in two parts. `factsOf` says what one node adds to it, from that
+node alone, and `promoted` decides from the facts of all the nodes, without seeing one.
+The facts of a node can therefore be kept from an earlier build.
 
 @docs Facts, noFacts, factsOf
 @docs promoted
@@ -25,30 +28,22 @@ import Compiler.Core.Name as Name
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
-import Compiler.IR.Mono.Traverse as MonoTraverse
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Hash
 import Kv exposing (Kv)
 import Mlir.Mlir exposing (MlirType)
-import Set exposing (Set)
 
 
 
 -- ====== FACTS ======
 
 
-{-| What a node adds to the decision.
-
-`candidate` is `Nothing` unless the node is a function with at least one parameter whose
-result has a type that can be promoted. `letCalls` are the specs whose result a `let`
-of the node binds, each once.
-
+{-| What a node adds to the decision: `Nothing` unless the node is a function with at
+least one parameter whose result has a type that can be promoted.
 -}
 type alias Facts =
-    { candidate : Maybe Candidate
-    , letCalls : List Int
-    }
+    Maybe Candidate
 
 
 {-| A function that could be promoted: whether it is a tail-recursive one, the layout and
@@ -84,7 +79,7 @@ type alias LeafCall =
 -}
 noFacts : Facts
 noFacts =
-    { candidate = Nothing, letCalls = [] }
+    Nothing
 
 
 {-| Returns the facts of a node. `ctorShapes` gives the constructors of the result's type,
@@ -98,30 +93,19 @@ factsOf config ctorShapes node =
 
     else
         case node of
-            Mono.MonoDefine expr monoType ->
-                { candidate =
-                    case expr of
-                        Mono.MonoClosure closureInfo body _ ->
-                            if List.isEmpty closureInfo.params then
-                                Nothing
+            Mono.MonoDefine (Mono.MonoClosure closureInfo body _) monoType ->
+                if List.isEmpty closureInfo.params then
+                    noFacts
 
-                            else
-                                candidateOf config ctorShapes False (Ctx.closureResultType monoType) body
-
-                        _ ->
-                            Nothing
-                , letCalls = letCallsOf expr
-                }
+                else
+                    candidateOf config ctorShapes False (Ctx.closureResultType monoType) body
 
             Mono.MonoTailFunc params body monoType ->
-                { candidate =
-                    if config.sretTailFuncs then
-                        candidateOf config ctorShapes True (Ctx.residualResultType (List.length params) monoType) body
+                if config.sretTailFuncs then
+                    candidateOf config ctorShapes True (Ctx.residualResultType (List.length params) monoType) body
 
-                    else
-                        Nothing
-                , letCalls = letCallsOf body
-                }
+                else
+                    noFacts
 
             _ ->
                 noFacts
@@ -294,22 +278,6 @@ tupleSlots monoType =
             Nothing
 
 
-{-| Returns the specs that a direct call in `expr` calls whose result a `let` binds.
--}
-letCallsOf : Mono.MonoExpr -> List Int
-letCallsOf expr =
-    let
-        collect : Mono.MonoExpr -> Set Int -> Set Int
-        collect e acc =
-            case e of
-                Mono.MonoLet (Mono.MonoDef _ (Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) _ _ _)) _ _ ->
-                    Set.insert specId acc
-
-                _ ->
-                    acc
-    in
-    Set.toList (MonoTraverse.foldExpr collect Set.empty expr)
-
 
 
 -- ====== THE DECISION ======
@@ -319,10 +287,9 @@ letCallsOf expr =
 result, from the facts of the nodes, by SpecId. `ctorBySpec` gives the constructor of
 each constructor spec.
 
-A spec is a base member when it is a candidate, some `let` binds the result of a direct
-call to it, and every leaf of its result spine fits: it is a tuple literal, or for a
-custom type a saturated call of the constructor, with the slot types of the result.
-Without such a `let` the worker would only add a hop.
+A spec is a base member when it is a candidate and every leaf of its result spine fits:
+it is a tuple literal, or for a custom type a saturated call of the constructor, with the
+slot types of the result.
 
 When `sretFresh` is on, a leaf of a definition may also be a direct call to a member
 (itself included) with the same result (`greatest`).
@@ -331,31 +298,13 @@ When `sretFresh` is on, a leaf of a definition may also be a direct call to a me
 promoted : Config.EcoConfig -> Kv Int Mono.CtorShape -> Array (Maybe Facts) -> Kv Int Ctx.SretInfo
 promoted config ctorBySpec facts =
     let
-        letCalled : Set Int
-        letCalled =
-            Array.foldl
-                (\maybeFacts acc ->
-                    case maybeFacts of
-                        Just f ->
-                            List.foldl Set.insert acc f.letCalls
-
-                        Nothing ->
-                            acc
-                )
-                Set.empty
-                facts
-
         candidates : List ( Int, Candidate )
         candidates =
             Array.foldl
                 (\maybeFacts ( specId, acc ) ->
-                    case Maybe.andThen .candidate maybeFacts of
+                    case Maybe.andThen identity maybeFacts of
                         Just c ->
-                            if Set.member specId letCalled then
-                                ( specId + 1, ( specId, c ) :: acc )
-
-                            else
-                                ( specId + 1, acc )
+                            ( specId + 1, ( specId, c ) :: acc )
 
                         Nothing ->
                             ( specId + 1, acc )

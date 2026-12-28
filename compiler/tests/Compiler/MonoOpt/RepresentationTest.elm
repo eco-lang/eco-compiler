@@ -73,7 +73,7 @@ suite =
                                 RepresentationMeets.collect monoGraph
 
                             opts =
-                                { allowUnboxed = False, meetsOk = identity, meets = meets }
+                                { allowUnboxed = False, meets = meets }
 
                             nullOpts =
                                 { userTypes = False }
@@ -128,7 +128,7 @@ suite =
                                 RepresentationMeets.collect monoGraph
 
                             plan =
-                                EraseWrappers.plan { allowUnboxed = False, meetsOk = identity, meets = meets } kv monoGraph
+                                EraseWrappers.plan { allowUnboxed = False, meets = meets } kv monoGraph
 
                             rewritten =
                                 EraseWrappers.rewriteNodes plan (\_ -> False) (\x _ -> ( Nothing, x )) () monoGraph

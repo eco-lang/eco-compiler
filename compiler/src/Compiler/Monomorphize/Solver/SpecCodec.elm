@@ -371,7 +371,7 @@ varRow ctx raw constraint sc =
         done ground ( ( i, t ), sc1 ) =
             ( i, ground, { sc1 | t = t } )
     in
-    if raw == 0 && c == 0 then
+    if raw == Id.toComparable TypeIds.boxedMVarId && c == 0 then
         done True ( addRow (Row 6 [ 0, 2, 0 ] [] []) sc.t, sc )
 
     else
@@ -756,17 +756,14 @@ unzigzag z =
 {-| A finished work item, encoded. `rows`, `strings` and `specs` lead from the
 numbers in `blob` to the tables and to the run's `SpecId`s.
 
-The first `edges` of the specs are those the node references; the others are
-named only by a write (`Engine.WroteFlexCtor`). `lambdas` is how many closures
-the item numbers and `uids` has the run's numbers of them in that order. `vars`
-is how many type variables it numbers.
+`lambdas` is how many closures the item numbers and `uids` has the run's numbers
+of them in that order. `vars` is how many type variables it numbers.
 
 -}
 type alias Item =
     { rows : List Int
     , strings : List Int
     , specs : List Int
-    , edges : Int
     , lambdas : Int
     , uids : List Int
     , vars : Int
@@ -835,10 +832,6 @@ encodeItem ctx node completed writes t0 =
         (Acc out1 w1) =
             nodeE ctx node (Acc [] { sc = { t = t0, vars = Dict.empty, varCount = 0 }, rows = noLinks, strings = Dict.empty, stringsRev = [], stringCount = 0, specs = noLinks, lambdas = noLinks })
 
-        edges : Int
-        edges =
-            w1.specs.count
-
         (Acc out2 w2) =
             typeE ctx completed (Acc out1 w1)
 
@@ -862,7 +855,6 @@ encodeItem ctx node completed writes t0 =
     ( { rows = List.reverse w.rows.rev
       , strings = strings
       , specs = List.reverse w.specs.rev
-      , edges = edges
       , lambdas = w.lambdas.count
       , uids = List.reverse w.lambdas.rev
       , vars = w.sc.varCount
@@ -873,7 +865,7 @@ encodeItem ctx node completed writes t0 =
 
 
 {-| Returns the writes without repeats: tied members in the order of their stable
-keys, then constructor specs in the order of theirs, then ports by key.
+keys, then ports by key.
 -}
 canonicalWrites : Ctx -> List Engine.LoopWrite -> MonoKeys -> ( List Engine.LoopWrite, MonoKeys )
 canonicalWrites ctx writes keys0 =
@@ -886,13 +878,8 @@ canonicalWrites ctx writes keys0 =
                         ( k, keys1 ) ->
                             ( Dict.insert ( 1, "", k ) w acc, keys1 )
 
-                Engine.WroteFlexCtor sid ->
-                    case MonoKeys.specKey ctx.reg sid keys of
-                        ( k, keys1 ) ->
-                            ( Dict.insert ( 2, "", k ) w acc, keys1 )
-
                 Engine.WrotePort reg ->
-                    ( Dict.insert ( 3, reg.key, ( 0, 0 ) ) w acc, keys )
+                    ( Dict.insert ( 2, reg.key, ( 0, 0 ) ) w acc, keys )
     in
     case writes of
         [] ->
@@ -1059,11 +1046,8 @@ writeE ctx w acc =
         Engine.WroteMuTied mid ->
             acc |> n_ 1 |> memberE ctx mid
 
-        Engine.WroteFlexCtor sid ->
-            acc |> n_ 2 |> specE sid
-
         Engine.WrotePort reg ->
-            acc |> n_ 3 |> str reg.name |> str reg.key |> bool reg.incoming |> typeE ctx reg.payloadType
+            acc |> n_ 2 |> str reg.name |> str reg.key |> bool reg.incoming |> typeE ctx reg.payloadType
 
 
 {-| Adds a node to the blob.
@@ -1642,7 +1626,7 @@ importClosed rawOf strings vals (Row tag nums ss kids) s =
             ( VType Mono.MUnit, s )
 
         ( 6, _, _ ) ->
-            ( VType (Mono.MVar TypeIds.firstMVarId Mono.CEcoValue), s )
+            ( VType (Mono.MVar TypeIds.boxedMVarId Mono.CEcoValue), s )
 
         ( 7, _, _ ) ->
             composed (types kids |> Maybe.andThen (\ts -> Maybe.map Mono.mList (List.head ts)))
@@ -2234,9 +2218,6 @@ writeD env =
                         BD.map Engine.WroteMuTied (memberD env)
 
                     2 ->
-                        BD.map Engine.WroteFlexCtor (specD env)
-
-                    3 ->
                         BD.map4 (\name key incoming t -> Engine.WrotePort { name = name, key = key, incoming = incoming, payloadType = t }) (strD env) (strD env) boolD (typeD env)
 
                     _ ->

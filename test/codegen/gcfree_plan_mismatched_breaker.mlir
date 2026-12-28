@@ -13,7 +13,7 @@
 // CHECK-NOT: @eco_ensure_nursery_slow{{.*}}i64 40
 
 module {
-  llvm.module_flags [#llvm.mlir.module_flag<warning, "eco-cap-plan", "v1;K=512;m2=1;cw=0;veq=0">]
+  llvm.module_flags [#llvm.mlir.module_flag<warning, "eco-cap-plan", "v1;K=512;m2=1;cw=0;veq=1">]
   llvm.func @__eco_alloc_inline(i64) -> !llvm.ptr<1> attributes {passthrough = ["gc-leaf-function"]}
   llvm.func internal @h(%x: i64) attributes {passthrough = ["eco-cap-top"]} {
     llvm.return

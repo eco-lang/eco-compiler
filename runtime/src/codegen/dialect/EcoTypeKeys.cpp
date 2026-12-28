@@ -243,7 +243,7 @@ LogicalResult eco::lowerTypeDescsToTable(ModuleOp module) {
             int64_t valueName = str(d.getValueName().value_or(""));
             int64_t word = d.getNullWord().value_or(0);
             types.push_back(row({id, 8, rankOf(at, d.getFieldAttr(), "field"), nullName, valueName, word & 1,
-                                 (word >> 1) & 0x3FF}));
+                                 (word >> 1) & 0x3FF, (word >> 11) & 1}));
             break;
         }
         case 5: { // Function

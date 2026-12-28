@@ -216,14 +216,8 @@ void EcoGcFreePropagationPass::runOnOperation() {
         return it == index.end() ? -1 : it->second;
     };
 
-    // Whether `__eco_value_eq` counts as leaf. `EcoCapHoistPlan` decides this in the same way, and the two answers must
-    // agree.
-    bool veq = valueEqGcLeafEnv();
-    {
-        int ue = lookup(StringAttr::get(ctx, "Elm_Kernel_Utils_equal"));
-        if (ue >= 0 && isGcLeaf(nodes[ue].op))
-            veq = true;
-    }
+    // Whether `__eco_value_eq` counts as leaf. The capacity-hoisting plan must have been made with the same answer.
+    const bool veq = valueEqGcLeaf();
     if (cov) {
         auto capStamp = caphoist::parsePlanStamp(*capFlag);
         if (!capStamp) {

@@ -93,9 +93,10 @@ type alias Known =
     { ctor : String, args : List MonoExpr }
 
 
-{-| Counts the sites in the graph, and with `fold` folds those it can. Without `fold`, or when
-nothing was folded, the graph is returned unchanged. When something was folded, its `callEdges` are
-computed again from the new nodes.
+{-| Counts the sites in the graph, and with `fold` folds those it can. Without `fold` the graph
+is returned unchanged. With it, `callEdges` are computed again from the new nodes. The nodes are
+kept even when nothing was folded: the walk can have rewritten one in another way, and whether some
+other definition had a site must not decide about that.
 
 The bodies of ports are not looked at. The counts with and without `fold` can differ, because a site
 inside a branch that a fold discards is not met.
@@ -139,7 +140,7 @@ run opts (Mono.MonoGraph g) =
                 ( Array.empty, emptyStats )
                 g.nodes
     in
-    if opts.fold && stats.folded > 0 then
+    if opts.fold then
         ( Mono.MonoGraph { g | nodes = nodes1, callEdges = Traverse.collectSpecEdges nodes1 }, stats )
 
     else

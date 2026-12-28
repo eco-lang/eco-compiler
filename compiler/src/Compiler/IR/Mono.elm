@@ -6,11 +6,11 @@ module Compiler.IR.Mono exposing
     , MonoExpr(..), MonoGraph(..), MonoNode(..), MonoPath(..), MonoType(..), PortRegistration
     , TupleShape(..), tupleArity, tupleContainerKind, tupleIndexedMap, tupleMap, tupleMap2, tupleMapAccum, tupleMapAccumR, tupleOf, tupleToList
     , SpecId, SpecKey(..), SpecKeyMap, SpecMap, SpecializationRegistry
-    , ReprInfo, NullableInfo, NullWord, emptyNullWord, nullWordMaxIndex, TagForm(..), emptyReprInfo
+    , ReprInfo, NullableInfo, NullWord, emptyNullWord, nullWordMaxIndex, nullMaxDepth, TagForm(..), emptyReprInfo
     , annoCoverage, annoCovers, arrowAnnosInOrder, clearLssTables, collectAnnoMembers
     , containsAnyMVar, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
-    , enrichAnnotations, enrichAnnotationsTopOnly, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel, layoutKeyOf
-    , getMonoPathType, hasTopAnno, hasVarAnno, headAnno, isFunctionType, isTopAnno
+    , enrichAnnotations, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel, layoutKeyOf
+    , getMonoPathType, hasTopAnno, headAnno, isFunctionType, isTopAnno
     , portPayloadType, portLeafValueType, programFlagsType
     , joinAnnotationsChanged, joinNumbersChanged, joinCollisionCells, layoutMapEmpty, layoutMapFoldl, layoutMapGet
     , layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
@@ -93,15 +93,15 @@ made.
 @docs MonoExpr, MonoGraph, MonoNode, MonoPath, MonoType, PortRegistration
 @docs TupleShape, tupleArity, tupleContainerKind, tupleIndexedMap, tupleMap, tupleMap2, tupleMapAccum, tupleMapAccumR, tupleOf, tupleToList
 @docs SpecId, SpecKey, SpecKeyMap, SpecMap, SpecializationRegistry
-@docs ReprInfo, NullableInfo, NullWord, emptyNullWord, nullWordMaxIndex, TagForm, emptyReprInfo
+@docs ReprInfo, NullableInfo, NullWord, emptyNullWord, nullWordMaxIndex, nullMaxDepth, TagForm, emptyReprInfo
 
 
 # Functions
 
 @docs annoCoverage, annoCovers, arrowAnnosInOrder, clearLssTables, collectAnnoMembers
 @docs containsAnyMVar, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
-@docs enrichAnnotations, enrichAnnotationsTopOnly, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel, layoutKeyOf
-@docs getMonoPathType, hasTopAnno, hasVarAnno, headAnno, isFunctionType, isTopAnno
+@docs enrichAnnotations, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel, layoutKeyOf
+@docs getMonoPathType, hasTopAnno, headAnno, isFunctionType, isTopAnno
 @docs portPayloadType, portLeafValueType, programFlagsType
 @docs joinAnnotationsChanged, joinNumbersChanged, joinCollisionCells, layoutMapEmpty, layoutMapFoldl, layoutMapGet
 @docs layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
@@ -838,7 +838,7 @@ keyTop =
 
 {-| Returns the layout key of a type, as a `Hashed` value: the type with
 every arrow annotation replaced by `keyTop`, every `MVar _ CNumber` by `MInt`
-and every `MVar _ CEcoValue` given the id `firstMVarId`, rebuilt with the smart
+and every `MVar _ CEcoValue` given the id `boxedMVarId`, rebuilt with the smart
 constructors. Two types have `==` layout keys exactly when `eqKeyLayout` holds
 between them. A type that is already its own key is not rebuilt.
 -}
@@ -854,7 +854,7 @@ layoutKeyOf t =
 
 {-| Returns the spec key of a type, as a `Hashed` value: the type with every
 ⊤ given the provenance code of `keyTop`, every `MVar _ CNumber` replaced by
-`MInt` and every `MVar _ CEcoValue` given the id `firstMVarId`, rebuilt with
+`MInt` and every `MVar _ CEcoValue` given the id `boxedMVarId`, rebuilt with
 the smart constructors; `LVar` and `LSet` annotations are kept.
 
 A type with an `LPartial` arrow anywhere is its own key, unnormalized, because
@@ -886,11 +886,11 @@ normKey annoSensitive t =
                     KeyChanged MInt
 
                 CEcoValue ->
-                    if id == TypeIds.firstMVarId then
+                    if id == TypeIds.boxedMVarId then
                         KeySame
 
                     else
-                        KeyChanged (MVar TypeIds.firstMVarId CEcoValue)
+                        KeyChanged (MVar TypeIds.boxedMVarId CEcoValue)
 
         MList x ->
             case normKey annoSensitive (Hash.value x) of
@@ -1969,49 +1969,22 @@ become an `LPartial` by meeting a set variable.
 
 -}
 enrichAnnotations : MonoType -> MonoType -> MonoType
-enrichAnnotations =
-    enrichAnnotationsWith enrichAnno
-
-
-{-| Returns what `enrichAnnotations` returns, except that an `LVar` in `structural`
-is kept whatever `annoSource` holds there. Members are therefore written only
-onto an arrow that already had a set, an `LPartial` or ⊤, never onto an `LVar`.
--}
-enrichAnnotationsTopOnly : MonoType -> MonoType -> MonoType
-enrichAnnotationsTopOnly =
-    enrichAnnotationsWith
-        (\a b ->
-            case a of
-                LVar _ ->
-                    a
-
-                _ ->
-                    enrichAnno a b
-        )
-
-
-{-| Returns `structural` with each arrow's annotation replaced by `merge` of it and
-the annotation at the same position in `annoSource`, walking the two types
-together. Where their shapes differ, that part of `structural` is kept as it
-is.
--}
-enrichAnnotationsWith : (LambdaSetAnno -> LambdaSetAnno -> LambdaSetAnno) -> MonoType -> MonoType -> MonoType
-enrichAnnotationsWith merge structural annoSource =
+enrichAnnotations structural annoSource =
     case ( structural, annoSource ) of
         ( MFunction annoA argsA retA, MFunction annoB argsB retB ) ->
             if List.length argsA == List.length argsB then
-                mFunction (merge annoA annoB)
-                    (List.map2 (\a b -> enrichAnnotationsWith merge (Hash.value a) (Hash.value b)) argsA argsB)
-                    (enrichAnnotationsWith merge (Hash.value retA) (Hash.value retB))
+                mFunction (enrichAnno annoA annoB)
+                    (List.map2 (\a b -> enrichAnnotations (Hash.value a) (Hash.value b)) argsA argsB)
+                    (enrichAnnotations (Hash.value retA) (Hash.value retB))
 
             else
                 structural
 
         ( MList xa, MList xb ) ->
-            mList (enrichAnnotationsWith merge (Hash.value xa) (Hash.value xb))
+            mList (enrichAnnotations (Hash.value xa) (Hash.value xb))
 
         ( MTuple xsa, MTuple xsb ) ->
-            case tupleMap2 (\a b -> enrichAnnotationsWith merge (Hash.value a) (Hash.value b)) xsa xsb of
+            case tupleMap2 (\a b -> enrichAnnotations (Hash.value a) (Hash.value b)) xsa xsb of
                 Just xs ->
                     mTuple xs
 
@@ -2020,14 +1993,14 @@ enrichAnnotationsWith merge structural annoSource =
 
         ( MRecord fieldsA, MRecord fieldsB ) ->
             if sameFieldKeys fieldsA fieldsB then
-                mRecord (Dict.map (\k ta -> enrichAnnotationsWith merge (Hash.value ta) (Hash.value (Maybe.withDefault ta (Dict.get k fieldsB)))) fieldsA)
+                mRecord (Dict.map (\k ta -> enrichAnnotations (Hash.value ta) (Hash.value (Maybe.withDefault ta (Dict.get k fieldsB)))) fieldsA)
 
             else
                 structural
 
         ( MCustom homeA nameA argsA, MCustom homeB nameB argsB ) ->
             if homeA == homeB && nameA == nameB && List.length argsA == List.length argsB then
-                mCustom homeA nameA (List.map2 (\a b -> enrichAnnotationsWith merge (Hash.value a) (Hash.value b)) argsA argsB)
+                mCustom homeA nameA (List.map2 (\a b -> enrichAnnotations (Hash.value a) (Hash.value b)) argsA argsB)
 
             else
                 structural
@@ -2074,42 +2047,6 @@ enrichAnno a b =
 
         _ ->
             a
-
-
-{-| Returns whether any arrow in the type carries an `LVar` or an `LPartial`: an
-annotation that leaves room for functions not yet recorded.
--}
-hasVarAnno : MonoType -> Bool
-hasVarAnno monoType =
-    case monoType of
-        MFunction anno args result ->
-            (case anno of
-                LVar _ ->
-                    True
-
-                LPartial _ ->
-                    True
-
-                _ ->
-                    False
-            )
-                || hasVarAnno (Hash.value result)
-                || List.any (\t -> hasVarAnno (Hash.value t)) args
-
-        MList inner ->
-            hasVarAnno (Hash.value inner)
-
-        MTuple elems ->
-            List.any (\t -> hasVarAnno (Hash.value t)) (tupleToList elems)
-
-        MRecord fields ->
-            Dict.foldl (\_ t a -> a || hasVarAnno (Hash.value t)) False fields
-
-        MCustom _ _ args ->
-            List.any (\t -> hasVarAnno (Hash.value t)) args
-
-        _ ->
-            False
 
 
 {-| Returns whether any arrow in the type carries ⊤.
@@ -3505,7 +3442,9 @@ substitution engine leaves the first three empty. `lssMemberHashes` holds a
 hash of each member's stable key, filled only with `names.stable` on.
 `listCallbacks` is keyed by the SpecId of a `List` function that code generation
 compiles to a template op, and names the code its function parameter can only
-be; ABI cloning fills it in.
+be; ABI cloning fills it in. `memberHomes` gives, for each member that is a
+closure, the specializations whose own source holds it; the inlining step fills it in,
+before it copies anything (see `Compiler.MonoOpt.LambdaHome`).
 
 `nameCensus` holds counters for the `--stats` report.
 
@@ -3529,6 +3468,7 @@ type MonoGraph
         , lssMemberHashes : Dict Int Int
         , nameCensus : Dict String Int
         , listCallbacks : Dict Int CallbackStamp
+        , memberHomes : Dict Int (List SpecId)
         , repr : ReprInfo -- what the representation passes changed
         }
 
@@ -3539,8 +3479,9 @@ representation. A pass that is off leaves its own tables empty.
 
 `Compiler.MonoOpt.EraseWrappers` replaces a type that only wraps another by the
 type it wraps. `erasedKeys` holds each type it erased, as it was before erasure,
-and `printShapes` the graph's `ctorShapes` from before erasure, so that the type
-table can still describe the wrappers and `Debug.toString` print them.
+and `printShapes` the entries of the graph's `ctorShapes` that erasure changed, as they
+were before it, so that the type table can still describe the wrappers and
+`Debug.toString` print them. A type it does not have is described from `ctorShapes`.
 
 `nullable` holds each type `Compiler.MonoOpt.NullableMaybe` represents as its
 payload or a null word, and `tagged` each type
@@ -3588,11 +3529,14 @@ type TagForm
 with one, is represented: `nullCtor` is the constant word `nullWord`, and
 `valueCtor` is its field itself. A value is the null constructor exactly when it
 is that word, so `nullWord` is one that no value of the field's type can be.
+`nullFirst` says that `nullCtor` is declared before `valueCtor`, which the word
+does not tell.
 -}
 type alias NullableInfo =
     { nullCtor : Name
     , valueCtor : Name
     , nullWord : NullWord
+    , nullFirst : Bool
     }
 
 
@@ -3602,8 +3546,8 @@ Its bits are `(index << 43) | 4 | constant`.
 With `nullCons` set, `constant` is 3 and the word is the null-cons word of the
 nullary constructor, whose tag is `index`. Otherwise `constant` is 2. The word is
 then the Empty constant when `index` is 0, and a _spare word_ of level `index`
-when it is higher. A spare word means nothing outside nullable types, and serves
-a type whose field can already be the word it would otherwise take.
+when it is higher. A spare word means nothing outside nullable types.
+`Compiler.MonoOpt.NullableMaybe` chooses only spare words of the highest levels.
 
 -}
 type alias NullWord =
@@ -3612,8 +3556,7 @@ type alias NullWord =
     }
 
 
-{-| The Empty constant as a null word. It stands for `Maybe`'s `Nothing` when the
-payload can never be Empty.
+{-| The Empty constant as a null word.
 -}
 emptyNullWord : NullWord
 emptyNullWord =
@@ -3625,6 +3568,16 @@ emptyNullWord =
 nullWordMaxIndex : Int
 nullWordMaxIndex =
     1023
+
+
+{-| How many nullable types, less one, can be nested in one another, each the
+field of the next. The null words take the levels from
+`nullWordMaxIndex - nullMaxDepth` up, and a tagged union can number its
+constructors with the indices below that.
+-}
+nullMaxDepth : Int
+nullMaxDepth =
+    255
 
 
 {-| A `ReprInfo` with nothing in it.
@@ -3686,7 +3639,8 @@ name. `OriginAccessor` is the accessor function for the named record field.
 with the number of arguments already supplied. A call through one must not be
 turned into a direct call of the global's specialization with the call's own
 arguments, which would lose those already supplied: they have to be read back out
-of the closure.
+of the closure. The flag tells whether the global's declared type fixes the types
+of the supplied arguments (`Compiler.Monomorphize.FixedPrefix.isFixed`).
 
 -}
 type MemberOrigin
@@ -3694,7 +3648,7 @@ type MemberOrigin
     | OriginKernel Name Name Name
     | OriginCtor ModuleName.Canonical Name
     | OriginAccessor Name
-    | OriginPap ModuleName.Canonical Name Int
+    | OriginPap ModuleName.Canonical Name Int Bool
 
 
 {-| A port the program uses, found during monomorphization.
@@ -3741,7 +3695,7 @@ payload is therefore boxed at the call.
 -}
 portLeafValueType : MonoType
 portLeafValueType =
-    MVar TypeIds.firstMVarId CEcoValue
+    MVar TypeIds.boxedMVarId CEcoValue
 
 
 {-| Returns the flags type of a `main` of type `mainType` when that is a
@@ -4222,7 +4176,7 @@ for the record ambiguity that function's docstring describes, which the
 representatives keep apart.
 
 It makes the merges the string makes and no others: `MVar _ CNumber` becomes
-`MInt`; every `MVar _ CEcoValue` gets the id `TypeIds.firstMVarId`; every ⊤
+`MInt`; every `MVar _ CEcoValue` gets the id `TypeIds.boxedMVarId`; every ⊤
 becomes `topWiden`; and `LPartial xs` becomes `LSet xs`. A type needing none of
 them is returned as it is, so it keeps its hash slot; a
 composite that is rebuilt is built with the smart constructors, and its
@@ -4250,11 +4204,11 @@ specKeyTypeChanged monoType =
                     Just MInt
 
                 CEcoValue ->
-                    if id == TypeIds.firstMVarId then
+                    if id == TypeIds.boxedMVarId then
                         Nothing
 
                     else
-                        Just (MVar TypeIds.firstMVarId CEcoValue)
+                        Just (MVar TypeIds.boxedMVarId CEcoValue)
 
         MList inner ->
             Maybe.map mList (specKeyTypeChanged (Hash.value inner))

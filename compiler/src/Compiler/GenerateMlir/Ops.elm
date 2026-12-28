@@ -202,8 +202,7 @@ ecoConstantNullCons ctx resultVar tag =
 
 {-| Builds the `eco.constant.spare` of level `level`, a _spare word_: the word of
 the empty constant with the level in bits 43 to 52. The level should be from 1 to 1023;
-nothing here checks it. A spare word is the null word of a nullable type whose field
-can already be the word the type would otherwise take.
+nothing here checks it. A spare word is the null word of a nullable type.
 -}
 ecoConstantSpare : Ctx.Context -> String -> Int -> ( Ctx.Context, MlirOp )
 ecoConstantSpare ctx resultVar level =

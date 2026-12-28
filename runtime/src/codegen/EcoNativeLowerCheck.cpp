@@ -665,7 +665,7 @@ int splitCheck(const std::string &input, llvm::StringRef bundle, mlir::ModuleOp 
     if (!gSplitWarm.empty())
         llvm::outs() << "split-check: found symbols " << st.symbolHits << ", facts " << st.factHits << ", lowered "
                      << st.loweredHits << "; parsed " << st.parsed << "; the store holds " << store.bytes() << " bytes\n";
-    llvm::outs() << "split-check: " << st.parts << " parts, " << st.rerun << " lowered twice, " << st.duplicates
+    llvm::outs() << "split-check: " << st.parts << " parts, " << st.duplicates
                  << " equal copies, " << st.interfaceBytes << " interface bytes; seconds: parse "
                  << llvm::format("%.2f, early %.2f, exchange %.2f, late %.2f, splice %.2f, link %.2f, program %.2f\n",
                                  st.parse, st.early, st.exchange, st.late, st.splice, st.link, st.program);
@@ -936,7 +936,7 @@ int main(int argc, char **argv) {
             if (!plan->units[u].pinned)
                 hotUnits.insert(u);
     eco::SplitFactsParams fp = eco::splitFactsParamsForLevel(level);
-    auto facts = eco::buildSplitFacts(*module, fp.imports, fp.leafMaxOps, fp.soloThreshold);
+    auto facts = eco::buildSplitFacts(*module, fp.imports, fp.leafMaxOps);
     if (!facts) {
         llvm::errs() << "eco-native-lower-check: " << llvm::toString(facts.takeError()) << "\n";
         return 1;
@@ -947,9 +947,8 @@ int main(int argc, char **argv) {
     const eco::SplitFacts *tierFacts = facts->get();
     const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
     if (!hotUnits.empty() || programItems || split) {
-        if (tp.imports != fp.imports || tp.leafMaxOps != fp.leafMaxOps ||
-            tp.soloThreshold != fp.soloThreshold) {
-            auto tf = eco::buildSplitFacts(*module, tp.imports, tp.leafMaxOps, tp.soloThreshold);
+        if (tp.imports != fp.imports || tp.leafMaxOps != fp.leafMaxOps) {
+            auto tf = eco::buildSplitFacts(*module, tp.imports, tp.leafMaxOps);
             if (!tf) {
                 llvm::errs() << "eco-native-lower-check: tier facts: "
                              << llvm::toString(tf.takeError()) << "\n";

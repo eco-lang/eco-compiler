@@ -1960,7 +1960,7 @@ generateCallee ctx func =
     case func of
         Mono.MonoCall region ((Mono.MonoVarKernel _ _ home name _) as kernel) kernelArgs resultType callInfo ->
             if KernelAbi.selectsByResult home name && Types.isUnboxable (Types.monoTypeToAbi resultType) then
-                generateExpr ctx (Mono.MonoCall region kernel kernelArgs (Mono.MVar TypeIds.firstMVarId Mono.CEcoValue) callInfo)
+                generateExpr ctx (Mono.MonoCall region kernel kernelArgs (Mono.MVar TypeIds.boxedMVarId Mono.CEcoValue) callInfo)
 
             else
                 generateExpr ctx func
@@ -3712,10 +3712,11 @@ generateSaturatedCallFusionGate ctx kind func args resultType callInfo =
 call to that worker, or returns `Nothing` to leave it an ordinary call.
 
 A `$psplit` worker takes some tuple or constructor parameters as their fields,
-one argument per field (see `Context.PsplitInfo`). The call is redirected only
-when the argument at every such position can supply its fields without
-reading them from a heap object (`psplitArg`); otherwise the ordinary
-function, which takes the boxed value, is called.
+one argument per field (see `Context.PsplitInfo`). The call is redirected when the
+argument at one such position at least can supply its fields without reading them
+from a heap object (`psplitArg`). The fields of the others are read from their
+objects here, as the ordinary function would do. With no such argument the
+ordinary function, which takes the boxed values, is called.
 
 -}
 tryPsplitCall : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Maybe ExprResult
@@ -3729,20 +3730,38 @@ tryPsplitCall ctx func args =
                 case Dict.get specId ctx.psplitPromoted of
                     Just info ->
                         if List.length args == List.length info.paramPlans then
-                            List.foldr
-                                (\( mPlan, arg ) acc ->
-                                    case mPlan of
-                                        Just plan ->
-                                            Maybe.map2 (\parg rest -> PsplitPromoted plan parg :: rest)
-                                                (psplitArg ctx plan arg)
-                                                acc
+                            let
+                                callArgs : List PsplitCallArg
+                                callArgs =
+                                    List.map2
+                                        (\mPlan arg ->
+                                            case mPlan of
+                                                Just plan ->
+                                                    PsplitPromoted plan (Maybe.withDefault (PsplitBoxed arg) (psplitArg ctx plan arg))
 
-                                        Nothing ->
-                                            Maybe.map ((::) (PsplitPlain arg)) acc
-                                )
-                                (Just [])
-                                (List.map2 Tuple.pair info.paramPlans args)
-                                |> Maybe.map (emitPsplitCall ctx specId)
+                                                Nothing ->
+                                                    PsplitPlain arg
+                                        )
+                                        info.paramPlans
+                                        args
+
+                                inPieces : PsplitCallArg -> Bool
+                                inPieces callArg =
+                                    case callArg of
+                                        PsplitPromoted _ (PsplitBoxed _) ->
+                                            False
+
+                                        PsplitPromoted _ _ ->
+                                            True
+
+                                        PsplitPlain _ ->
+                                            False
+                            in
+                            if List.any inPieces callArgs then
+                                Just (emitPsplitCall ctx specId callArgs)
+
+                            else
+                                Nothing
 
                         else
                             Nothing
@@ -3762,8 +3781,9 @@ type PsplitCallArg
     | PsplitPromoted Ctx.SlotPlan PsplitArg
 
 
-{-| How an argument supplies the slots of a promoted parameter without a heap
-read (`psplitArg`): as `PsplitElements`, the elements of a tuple literal or
+{-| How an argument supplies the slots of a promoted parameter: read from the object
+of an expression with `PsplitBoxed`, and otherwise without a heap read
+(`psplitArg`), as `PsplitElements`, the elements of a tuple literal or
 the arguments of a constructor call, one per slot; as `PsplitSretCall`, the
 results of a call to a global's `$sret` worker with these arguments; as
 `PsplitSlots`, the slots of a variable already held as slots; or as
@@ -3774,6 +3794,7 @@ type PsplitArg
     | PsplitSretCall Int (List Mono.MonoExpr) Ctx.SretInfo
     | PsplitSlots (List ( String, MlirType ))
     | PsplitAggVar Name.Name
+    | PsplitBoxed Mono.MonoExpr
 
 
 {-| Returns how `arg` can supply the slots of `plan` without a heap read, or
@@ -3926,8 +3947,8 @@ emitPsplitCall ctx specId callArgs =
 {-| Generates the slot values an argument supplies for one promoted parameter,
 as `psplitArg` classified it: the elements of a literal or constructor call,
 each coerced to its slot type; the results of a `$sret` call; the slots of a
-variable already held as slots; or projections from a value-aggregate
-variable.
+variable already held as slots; projections from a value-aggregate
+variable; or projections from the object of any other expression.
 -}
 emitPsplitSlotArg : Ctx.Context -> Ctx.SlotPlan -> PsplitArg -> ( List MlirOp, List ( String, MlirType ), Ctx.Context )
 emitPsplitSlotArg ctx plan parg =
@@ -3995,6 +4016,44 @@ emitPsplitSlotArg ctx plan parg =
                         (List.indexedMap Tuple.pair plan.slotTypes)
             in
             ( List.reverse opsRev, List.reverse pairsRev, ctxOut )
+
+        PsplitBoxed arg ->
+            let
+                r =
+                    generateExpr ctx arg
+
+                ( coerceOps, boxedVar, ctxB ) =
+                    coerceResultToType r.ctx r.resultVar r.resultType Types.ecoValue
+
+                -- A split has one slot per field: these kinds are the whole object's.
+                kinds =
+                    Ops.projectionLayout ctx (\_ -> List.map Types.mlirTypeToKind plan.slotTypes)
+
+                ( opsRev, pairsRev, ctxOut ) =
+                    List.foldl
+                        (\( idx, slotTy ) ( oa, pa, ca ) ->
+                            let
+                                ( pv, ca1 ) =
+                                    Ctx.freshVar ca
+
+                                ( ca2, projOp ) =
+                                    case plan.spec of
+                                        Ctx.SplitTuple layout ->
+                                            if Mono.tupleArity layout.elements == 2 then
+                                                Ops.ecoProjectTuple2 ca1 pv idx kinds slotTy boxedVar
+
+                                            else
+                                                Ops.ecoProjectTuple3 ca1 pv idx kinds slotTy boxedVar
+
+                                        Ctx.SplitCtor _ ->
+                                            Ops.ecoProjectCustom ca1 pv idx kinds slotTy boxedVar
+                            in
+                            ( projOp :: oa, ( pv, slotTy ) :: pa, ca2 )
+                        )
+                        ( [], [], ctxB )
+                        (List.indexedMap Tuple.pair plan.slotTypes)
+            in
+            ( r.ops ++ coerceOps ++ List.reverse opsRev, List.reverse pairsRev, ctxOut )
 
 
 {-| Generates a saturated call to a constructor with fields in the caller, instead

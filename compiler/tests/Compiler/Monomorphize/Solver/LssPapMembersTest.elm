@@ -402,7 +402,7 @@ with `supplied` arguments.
 isPapSingleton : String -> Int -> Mono.MonoGraph -> Mono.LambdaSetAnno -> Bool
 isPapSingleton name supplied graph anno =
     case ( anno, originsOf graph anno ) of
-        ( Mono.LSet [ _ ], [ Just (Mono.OriginPap _ n k) ] ) ->
+        ( Mono.LSet [ _ ], [ Just (Mono.OriginPap _ n k _) ] ) ->
             n == name && k == supplied
 
         _ ->

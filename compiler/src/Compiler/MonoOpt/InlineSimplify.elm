@@ -1329,6 +1329,7 @@ optimizeNodes nodesList ctx main registry ctorShapes ports flagsDecoder flagsTyp
         , lssMemberHashes = lssMemberHashes
         , nameCensus = nameCensus
         , listCallbacks = Dict.empty
+        , memberHomes = Dict.empty
         , repr = repr
         }
     , metrics

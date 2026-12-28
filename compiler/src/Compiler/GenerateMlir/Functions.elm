@@ -852,9 +852,10 @@ the closure's parameters and returning the result of `monoType` at its ABI
 type. A definition's closure is made from a top-level function, so it has no
 captures.
 
-With `maybeSret` it instead returns a `$sret` worker and a shim, and with only
-`maybePsplit` a `$psplit` worker and a shim; `maybeSret` wins when both are
-given.
+With `maybeSret` it instead returns a `$sret` worker and a shim, and with
+`maybePsplit` a `$psplit` worker and a shim. With both it returns both workers, each
+with the whole body, and the shim of the `$sret` one: a caller that has the parts of an
+argument at hand and one that takes the result apart both get what they can use.
 
 -}
 generateClosureFunc : Ctx.Context -> String -> Mono.ClosureInfo -> Mono.MonoExpr -> Mono.MonoType -> Maybe Ctx.SretInfo -> Maybe Ctx.PsplitInfo -> ( List MlirOp, Ctx.Context )
@@ -931,8 +932,18 @@ generateClosureFunc ctx funcName closureInfo body monoType maybeSret maybePsplit
         ( Nothing, Nothing ) ->
             ( [ funcOpWithLogical ], ctx2 )
 
-        ( Just sretInfo, _ ) ->
+        ( Just sretInfo, Nothing ) ->
             generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sretInfo
+
+        ( Just sretInfo, Just psplitInfo ) ->
+            let
+                ( sretOps, ctxSret ) =
+                    generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sretInfo
+
+                ( psplitWorker, ctxPsplit ) =
+                    generatePsplitWorker { ctxSret | sretTailCtor = Nothing } funcName closureInfo body extractedReturnType psplitInfo
+            in
+            ( sretOps ++ [ psplitWorker ], ctxPsplit )
 
 
 {-| Returns the list template of `specId`, if it has one. The result is `Nothing`
@@ -1462,19 +1473,35 @@ sretShimConstruct ctx boxVar resultPairs sretInfo =
                     Ops.ecoConstructTuple3 ctx boxVar a b c sretInfo.layout.unboxedBitmap
 
 
-{-| Builds the `$psplit` worker and the shim of the closure `funcName`, whose
-promoted parameters `psplitInfo` describes.
+{-| Builds the `$psplit` worker (`generatePsplitWorker`) and the shim of the closure
+`funcName`, whose promoted parameters `psplitInfo` describes.
 
-The worker `funcName$psplit` takes each promoted parameter as one parameter
-per field, named `<param>_s<index>`, at the type the plan gives the field, and
-every other parameter as it is. In the body, a promoted parameter is bound as
-its fields in `splitAggParams` and has no variable of its own. The shim
-`funcName` takes the original parameters, projects the fields of each promoted
+The shim `funcName` takes the original parameters, projects the fields of each promoted
 one, calls the worker and returns its result.
 
 -}
 generatePsplitWorkerAndShim : Ctx.Context -> String -> Mono.ClosureInfo -> Mono.MonoExpr -> Mono.MonoType -> Ctx.PsplitInfo -> ( List MlirOp, Ctx.Context )
 generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType psplitInfo =
+    let
+        ( workerOp, wCtx ) =
+            generatePsplitWorker ctx funcName closureInfo body extractedReturnType psplitInfo
+
+        ( shimOp, sCtx ) =
+            generatePsplitShim wCtx funcName closureInfo extractedReturnType psplitInfo
+    in
+    ( [ workerOp, shimOp ], sCtx )
+
+
+{-| Builds the `$psplit` worker of the closure `funcName`.
+
+The worker `funcName$psplit` takes each promoted parameter as one parameter
+per field, named `<param>_s<index>`, at the type the plan gives the field, and
+every other parameter as it is. In the body, a promoted parameter is bound as
+its fields in `splitAggParams` and has no variable of its own.
+
+-}
+generatePsplitWorker : Ctx.Context -> String -> Mono.ClosureInfo -> Mono.MonoExpr -> Mono.MonoType -> Ctx.PsplitInfo -> ( MlirOp, Ctx.Context )
+generatePsplitWorker ctx funcName closureInfo body extractedReturnType psplitInfo =
     let
         returnType =
             Types.monoTypeToAbi extractedReturnType
@@ -1540,6 +1567,20 @@ generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType ps
 
         ( wCtx2, workerOp ) =
             Ops.funcFunc { wResCtx | splitAggParams = ctx.splitAggParams } (funcName ++ "$psplit") workerArgPairs returnType workerRegion
+    in
+    ( workerOp, wCtx2 )
+
+
+{-| Builds the shim of the closure `funcName` in front of its `$psplit` worker.
+-}
+generatePsplitShim : Ctx.Context -> String -> Mono.ClosureInfo -> Mono.MonoType -> Ctx.PsplitInfo -> ( MlirOp, Ctx.Context )
+generatePsplitShim ctx funcName closureInfo extractedReturnType psplitInfo =
+    let
+        returnType =
+            Types.monoTypeToAbi extractedReturnType
+
+        paramsWithPlans =
+            List.map2 Tuple.pair closureInfo.params psplitInfo.paramPlans
 
         shimArgPairs =
             List.map
@@ -1547,7 +1588,7 @@ generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType ps
                 closureInfo.params
 
         ctxShim =
-            { wCtx2
+            { ctx
                 | nextVar = List.length closureInfo.params
                 , varMappings = Dict.empty
                 , splitAggParams = Dict.empty
@@ -1616,7 +1657,8 @@ generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType ps
                 extractedReturnType
                 shimOp
     in
-    ( [ workerOp, shimWithLogical ], { ctxS4 | splitAggParams = ctx.splitAggParams } )
+    ( shimWithLogical, { ctxS4 | splitAggParams = ctx.splitAggParams } )
+
 
 
 -- ====== GENERATE TAIL FUNC ======
