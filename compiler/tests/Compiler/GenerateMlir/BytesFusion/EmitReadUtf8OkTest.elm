@@ -86,7 +86,7 @@ expectOkUsed : IR.DecoderProgram -> Expectation
 expectOkUsed program =
     let
         ( ops, _, _ ) =
-            Emit.emitFusedDecoder stubCompile freshContext "%bytes" program
+            Emit.emitFusedDecoder Nothing stubCompile freshContext "%bytes" program
 
         all =
             List.concatMap flatten ops

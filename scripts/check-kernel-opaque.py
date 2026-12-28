@@ -11,14 +11,24 @@ its values, so a reader going by the type table must not take one apart (plans/d
 be in `Visibility.opaqueTypes`, or be one of the types the type table recognises as builtins
 (`TypeTable.builtinTag`: Json.Encode.Value, Bytes and Dynamic's own types).
 
-Usage: check-kernel-opaque.py [--list] PACKAGE_ROOT...   (default: ~/.eco/*/packages, compiler/kernel-overrides)
+Usage: check-kernel-opaque.py [--list] [PACKAGE_ROOT...]
+
+It always reads eco's own packages, from the repository, and each PACKAGE_ROOT: a package cache, `<eco home>/<version>/packages`,
+which has those of elm and elm-explorations. Every build runs it without one (CMake target kernel-visibility-check), and the
+target `full` with the cache its tests used.
 """
 import os, re, sys, glob
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VIS = os.path.join(ROOT, "compiler/src/Compiler/IR/Kernel/Visibility.elm")
 
+# Eco's own packages that may have kernels, by their folder in the repository.
+OWN = {"eco-kernel": "eco/kernel", "system-kernel": "eco/system", "experimental-kernel": "eco/experimental", "eco-test/package": "eco/test"}
+
 def package_of(path):
+    for folder, package in OWN.items():
+        if path.startswith(os.path.join(ROOT, folder, "src", "")):
+            return package
     m = re.search(r"/packages/([^/]+)/([^/]+)/[^/]+/src/", path)
     return f"{m.group(1)}/{m.group(2)}" if m else None
 
@@ -33,6 +43,8 @@ def scan(roots):
                 src = open(path, encoding="utf-8").read()
             except OSError:
                 continue
+            # A comment can have a line that starts with `type`.
+            src = re.sub(r"\{-.*?-\}", "", src, flags=re.S)
             if not re.search(r"^import\s+(Elm|Eco)\.Kernel\.", src, re.M):
                 continue
             mod = re.search(r"^(?:port\s+|effect\s+)?module\s+([\w.]+)", src, re.M)
@@ -83,8 +95,12 @@ def listed():
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    roots = args or glob.glob(os.path.expanduser("~/.eco/*/packages"))
-    found = scan(roots)
+    for root in args:
+        if not os.path.isdir(os.path.join(root, "elm", "core")):
+            sys.exit(f"check-kernel-opaque: {root} has no elm/core, so it is not a package cache in use")
+    found = scan([os.path.join(ROOT, folder, "src") for folder in OWN] + args)
+    if len(found) < 10:
+        sys.exit("check-kernel-opaque: too few types were found; the script no longer fits the packages")
     if "--list" in sys.argv:
         for home, name in sorted(found):
             print(f'( "{home}", "{name}" )')

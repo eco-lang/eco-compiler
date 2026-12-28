@@ -381,7 +381,7 @@ exprIssues arities context expr =
                     List.concatMap (\( c, t ) -> exprIssues arities context c ++ exprIssues arities context t) branches
                         ++ exprIssues arities context final
 
-                TOpt.Let def body _ ->
+                TOpt.Let _ def body _ ->
                     defIssues arities context def
                         ++ exprIssues arities context body
 

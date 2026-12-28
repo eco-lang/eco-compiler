@@ -280,7 +280,7 @@ walk expr =
         TOpt.If branches final _ ->
             List.concatMap (\( c, b ) -> walk c ++ walk b) branches ++ walk final
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             (case def of
                 TOpt.Def _ _ e _ ->
                     walk e

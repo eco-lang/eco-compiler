@@ -12,6 +12,8 @@ function in an unrelated module could change the code of the call. The tests est
   - An alias is looked through, with its arguments in place of its parameters, also where the alias
     is the function type itself.
   - With more arguments than the type has arrows, nothing is fixed.
+  - `parts` gives the arrows and type variables of each argument and of the final result, also through an
+    alias for a function type.
 
 -}
 
@@ -22,6 +24,7 @@ import Compiler.IR.Canonical as Can
 import Compiler.Monomorphize.FixedPrefix as FixedPrefix
 import Dict
 import Expect
+import Set
 import Test exposing (Test, describe, test)
 
 
@@ -103,7 +106,20 @@ suite =
         , is True "Alias a, 1, for Alias p = p -> List p" 1 (alias_ (fn [ var p ] (list (var p))) (var a))
         , is False "Alias a, 1, for Alias p = p -> Int" 1 (alias_ (fn [ var p ] int) (var a))
         , is True "Alias a, 1, for Alias = Int -> Int" 1 (Can.TAlias ModuleName.basics "Alias" [] (Can.Filled (fn [ int ] int)))
+        , test "the parts of (a -> b) -> List a -> List b" <|
+            \_ ->
+                FixedPrefix.parts (fn [ fn [ var a ] (var b), list (var a) ] (list (var b)))
+                    |> Expect.equal [ part True [ a, b ], part False [ a ], part False [ b ] ]
+        , test "the parts of Int -> Alias b, for Alias p = p -> List p" <|
+            \_ ->
+                FixedPrefix.parts (fn [ int ] (alias_ (fn [ var p ] (list (var p))) (var b)))
+                    |> Expect.equal [ part False [], part False [ b ], part False [ b ] ]
         ]
+
+
+part : Bool -> List TypeIds.MVarId -> FixedPrefix.Parts
+part arrow vars =
+    { arrow = arrow, vars = Set.fromList (List.map Id.toComparable vars) }
 
 
 is : Bool -> String -> Int -> Type -> Test

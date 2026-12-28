@@ -109,6 +109,7 @@ import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Monomorphize.Contribution as Contribution
 import Compiler.Monomorphize.FixedPrefix as FixedPrefix
+import Compiler.Monomorphize.LambdaFacts as LambdaFacts
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.ResolveAccessorValues as ResolveAccessorValues
 import Compiler.Monomorphize.Shuffle as Shuffle
@@ -140,6 +141,8 @@ import Dict
 import Eco.Hash
 import Hash
 import Kv exposing (Kv)
+import Set
+import System.Crash exposing (crash)
 
 
 {-| Returns the monomorphized graph of an id-assigned graph, entered from the
@@ -280,6 +283,7 @@ from it, and `stateOut` the state file of this build.
 type alias StageCtx =
     { test : Config.TestConfig
     , names : Config.NamesConfig
+    , program : MemberNames.Program -- what the specs are named from
     , lssConfig : Config.LssConfig
     , flags : EntryPrep.Flags
     , mainMonoType : Mono.MonoType
@@ -382,6 +386,7 @@ stageSetup state test names lssConfig limits entryPointName globalTypeEnv assign
             stageSignatures
                 { test = test
                 , names = names
+                , program = { nodes = nodesWithIds, freeLocals = s0.env.lambdaFreeLocals, annotations = annotationsWithIds, typeEnv = globalTypeEnv }
                 , lssConfig = lssConfig
                 , flags = flags
                 , mainMonoType = mainMonoType
@@ -1282,7 +1287,7 @@ stageNames ctx live sDrained sFinal rawGraph pruned =
             let
                 named =
                     if ctx.names.stable then
-                        MemberNames.nameSpecs holders sFinal.lssMemberTable rawGraph pruned
+                        MemberNames.nameSpecs ctx.program holders sFinal.lssMemberTable rawGraph pruned
 
                     else
                         pruned
@@ -1315,7 +1320,7 @@ stageFinish ctx live sDrained sFinal rawGraph named =
 
         namesRows =
             if names.stable && names.dump /= "" then
-                MemberNames.dumpRows sDrained.env.lambdaHolders sFinal.lssMemberTable rawGraph graph
+                MemberNames.dumpRows ctx.program sDrained.env.lambdaHolders sFinal.lssMemberTable rawGraph graph
                     ++ staleRows
 
             else
@@ -5727,7 +5732,7 @@ assembleRawGraph parts s mainSpecId flagsDecoderSpecId flagsType =
     in
     Mono.MonoGraph
         { nodes = nodesArray
-        , registry = { nextId = nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = s.registry.reverseMapping, countByGlobal = Kv.empty, symbols = s.registry.symbols }
+        , registry = { nextId = nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = s.registry.reverseMapping, countByGlobal = Kv.empty, symbols = s.registry.symbols, lambdaPlaces = s.registry.lambdaPlaces, unitModules = s.registry.unitModules }
         , main = Mono.StaticMain mainSpecId
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = s.lambdaCounter
@@ -5750,6 +5755,7 @@ assembleRawGraph parts s mainSpecId flagsDecoderSpecId flagsType =
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
+        , lambdaFacts = lambdaFactsOf s
         , repr = Mono.emptyReprInfo
         }
 
@@ -5806,6 +5812,69 @@ buildMemberOrigins env table =
         )
         Dict.empty
         table.byKey
+
+
+{-| Returns what the members' keys and the declared types say about the lambdas (`Mono.LambdaFacts`).
+-}
+lambdaFactsOf : S -> Mono.LambdaFacts
+lambdaFactsOf s =
+    let
+        -- One entry per member id, so the fold order does not reach the result.
+        signatures : Dict.Dict Int (List Name)
+        signatures =
+            Kv.foldUnordered
+                (\key mid acc ->
+                    case key of
+                        Engine.KeyLambda _ sig ->
+                            Dict.insert mid (signatureNames sig) acc
+
+                        _ ->
+                            acc
+                )
+                Dict.empty
+                s.lssMemberTable.byKey
+
+        add : Maybe ( Mono.Global, Mono.MonoType ) -> ( Mono.SpecId, Dict.Dict Mono.SpecId Mono.HomeType ) -> ( Mono.SpecId, Dict.Dict Mono.SpecId Mono.HomeType )
+        add entry ( specId, acc ) =
+            ( specId + 1
+            , case entry of
+                Just ( Mono.Global home name, tipe ) ->
+                    case homeType (TOpt.Global home name) tipe of
+                        Just found ->
+                            Dict.insert specId found acc
+
+                        Nothing ->
+                            acc
+
+                _ ->
+                    acc
+            )
+
+        homeType : TOpt.Global -> Mono.MonoType -> Maybe Mono.HomeType
+        homeType g tipe =
+            LambdaFacts.homeType signatures
+                { arity = LssInfer.declaredArityOf g s
+                , declared = Maybe.map (\(Can.Forall _ declared) -> declared) (Engine.annotationOf g s.env)
+                }
+                tipe
+    in
+    { signatures = signatures
+    , homeTypes = Tuple.second (Array.foldl add ( 0, Dict.empty ) s.registry.reverseMapping)
+    , complete = Set.empty
+    , unitModules = Dict.empty
+    }
+
+
+{-| Returns the names in a capture signature.
+-}
+signatureNames : String -> List Name
+signatureNames sig =
+    case Engine.parseCaptureSig sig of
+        Just entries ->
+            List.map Tuple.first entries
+
+        Nothing ->
+            crash ("Compiler.Monomorphize.Solver.Monomorphize.signatureNames: a capture signature that does not parse: " ++ sig)
 
 
 {-| Tells whether the declared type of `g` fixes the types of its first `supplied` arguments

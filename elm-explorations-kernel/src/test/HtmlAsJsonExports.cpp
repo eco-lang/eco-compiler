@@ -45,6 +45,7 @@
 #include "allocator/HeapHelpers.hpp"
 #include "allocator/JsonMapping.hpp"
 #include "allocator/JsonValue.hpp"
+#include "allocator/KernelMaybe.hpp"
 #include "allocator/RootedSlots.hpp"
 #include "allocator/RuntimeExports.h"
 #include "allocator/StringOps.hpp"
@@ -494,12 +495,11 @@ i64 pushNode(RootedSlots& s, size_t at) {
         pushStr(s, "e");
         s.push(s[kidsJsonAt]);
         size_t m = 4;
-        // `Nothing` is an embedded constant, for which `obj` returns null. The member is then left out, where
-        // JavaScript's object has one that is undefined.
-        if (obj(s[nsAt]) != nullptr) {
+        // For `Nothing` the member is left out, where JavaScript's object has one that is undefined.
+        if (alloc::shortPayload(s[nsAt])) {
             pushStr(s, "f");
-            // The address is taken after `pushStr`, which is a GC point.
-            s.push(static_cast<const Custom*>(obj(s[nsAt]))->values[0].p);
+            // The slot is read again after `pushStr`, which is a GC point.
+            s.push(*alloc::shortPayload(s[nsAt]));
             ++m;
         }
         pushStr(s, "b");

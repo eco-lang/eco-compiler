@@ -45,6 +45,7 @@
 
 #include "eco-system/Core/Core.hpp"
 #include "eco-system/Stream/StreamTable.hpp"
+#include "allocator/KernelMaybe.hpp"
 
 #include <cstring>
 #include <string>
@@ -307,9 +308,8 @@ uint64_t Eco_Kernel_Stream_cancelWritable(uint64_t reason, int64_t id) {
 uint64_t Eco_Kernel_Stream_utf8ToString(uint64_t bytes) {
     ECO_KERNEL_GUARD(
         std::string data = toStdBytes(dec(bytes));   // copy out before allocating
-        if (!isValidUtf8(data)) return enc(alloc::nothing());
-        HPointer s = alloc::allocStringFromUTF8(data);
-        return enc(alloc::just(alloc::boxed(s), true));   // fresh: `just` roots it
+        if (!isValidUtf8(data)) return enc(alloc::shortNothing());
+        return enc(alloc::shortJust(alloc::allocStringFromUTF8(data)));
     )
 }
 

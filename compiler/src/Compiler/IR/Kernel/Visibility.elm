@@ -1,7 +1,7 @@
 module Compiler.IR.Kernel.Visibility exposing
     ( TypeRef, KernelUse(..)
     , kernelOwned, isKernelOwned, checkedSafe
-    , kernelUse, managerUses
+    , kernelUse, unlistedKernels, kernelMaybes, managerUses, fixedTypes
     , opaqueTypes, functionBearingTypes
     )
 
@@ -20,21 +20,32 @@ Two kinds of table hold this. Some are about types:
   - `opaqueTypes` and `functionBearingTypes` list types whose values must not be
     read by the type's declaration. That is a separate question from ownership:
     `Dict` is kernel-owned and is not opaque.
+  - `fixedTypes` lists the other types that keep the ordinary form because C++
+    builds or reads them, although Elm code makes values of them too.
 
-The others are about code, and matter only to a program that uses it:
+The others are about code:
 
   - `kernelUse` says what each kernel function does with custom values.
   - `managerUses` lists, for an effect manager, types it reads or builds.
 
-An absent entry in either means the kernel or the manager is taken to build and
-read every type in its signature. `Compiler.MonoOpt.KernelVisible` works out
-from these tables which types a given program must leave alone.
+Which types must be left alone follows from the first kind alone, in
+`Compiler.MonoOpt.KernelVisible.isFixed`, and does not depend on what a program
+uses. The tables about code say what the first kind must hold. A program that uses a
+kernel or a manager without an entry is a compile error, because nobody has said
+which of its types are safe.
+
+A forgotten entry must not go unnoticed, so every build of the compiler runs
+test/scripts/check-kernel-visibility.py. It compares the tables with the Elm
+source of the packages that can have kernels, and fails when a kernel function
+or an effect manager has no entry, or names a type that is in no list of the first
+kind. `kernelMaybes` is there for that script. It cannot tell whether an entry is true:
+only reading the C++ can.
 
 The `.cpp` files named in the comments are native C++ sources.
 
 @docs TypeRef, KernelUse
 @docs kernelOwned, isKernelOwned, checkedSafe
-@docs kernelUse, managerUses
+@docs kernelUse, unlistedKernels, kernelMaybes, managerUses, fixedTypes
 @docs opaqueTypes, functionBearingTypes
 
 -}
@@ -302,14 +313,10 @@ checkedSafe =
 leaves out whether the kernel is `Elm` or `Eco`, so two functions that differ
 only in that would share an entry.
 
-A kernel function that is absent is taken to build and read every type in its
-signature. Among those left out on purpose:
-
-  - functions with no C++ body, such as the listener functions with which
-    eco/system's effect managers work under JavaScript;
-  - `Debugger.unsafeCoerce`, which gives a value a second type without changing
-    its word, so both types have to keep their representation;
-  - `Bytes.write_*`, whose C++ takes other arguments than elm/bytes passes.
+The compiler only asks whether a kernel function has an entry
+(`Compiler.MonoOpt.KernelVisible.unknownNative`). What the entry says is for
+test/scripts/check-kernel-visibility.py. The functions left out on purpose are in
+`unlistedKernels`.
 
 -}
 kernelUse : Dict ( String, String ) KernelUse
@@ -483,6 +490,9 @@ inspectingKernels =
     , -- Tensor: experimental-kernel/src/eco-experimental/Tensor/TensorExports.cpp
       -- These build and read tensors.
       List.map (\n -> ( ( "Tensor", n ), Inspects [ ( "eco/experimental:Tensor", "Tensor" ) ] )) [ "add", "argmax", "cast", "concat", "div", "dot", "dtype", "fill", "fromIntList", "fromList", "getFlat", "map", "matmul", "max", "mean", "mul", "outer", "range", "reshape", "shape", "size", "slice", "sub", "sum", "toIntList", "toList", "transpose" ]
+    , -- TensorMax: spikes/tensor-max/native/TensorMaxExports.cpp
+      -- `run` reads a list of tensors and builds a Task of a new one, or of an ( Int, String ).
+      List.map (\n -> ( ( "TensorMax", n ), Inspects [ ( "eco/experimental:Tensor", "Tensor" ) ] )) [ "run" ]
     , -- Tensor: these copy a tensor's elements into a new Bytes, or those of a Bytes into a new tensor.
       List.map (\n -> ( ( "Tensor", n ), Inspects [ ( "eco/experimental:Tensor", "Tensor" ), ( "elm/bytes:Bytes", "Bytes" ) ] )) [ "fromBytes", "toBytes" ]
     , -- Tensor: `inverse` builds Just of a new tensor, or Nothing.
@@ -635,23 +645,159 @@ platformTypes =
     [ ( "elm/core:Result", "Result" ), ( "elm/core:Platform.Cmd", "Cmd" ), ( "elm/core:Platform.Sub", "Sub" ) ]
 
 
-{-| Types recorded as read or built by an effect manager, by the module that
-declares the manager, named as in a `TypeRef`. A manager that is absent, such as
-eco/system's `WebSocket`, is taken to read every type in its commands and
-subscriptions.
+{-| Types read or built by the C++ of an effect manager, by the module that
+declares the manager, named as in a `TypeRef`.
+
+A C++ manager reads its commands and subscriptions, and builds new ones when a
+`Cmd` or `Sub` is mapped, so the entry has at least the types that the module's
+header names. An empty list says that no C++ reads anything of the manager's: it
+is written in Elm alone, and what it is given is only passed on.
+
+As with `kernelUse`, the compiler only asks whether a manager has an entry, and
+test/scripts/check-kernel-visibility.py reads what the entry says.
+
 -}
 managerUses : Dict String (List TypeRef)
 managerUses =
     Dict.fromList
         [ ( "elm/core:Task", [ ( "elm/core:Task", "MyCmd" ) ] )
+        , -- elm-kernel/src/random/RandomEffectManager.cpp
+          ( "elm/random:Random", [ ( "elm/random:Random", "MyCmd" ), ( "elm/random:Random", "Generator" ), ( "elm/random:Random", "Seed" ) ] )
         , ( "elm/time:Time", [ ( "elm/time:Time", "MySub" ), ( "elm/time:Time", "Posix" ) ] )
         , ( "elm/http:Http", [ ( "elm/http:Http", "MyCmd" ), ( "elm/http:Http", "MySub" ), ( "elm/http:Http", "Response" ), ( "elm/http:Http", "Progress" ), ( "elm/http:Http", "Request" ) ] )
-        , ( "elm/browser:Browser.Events", [ ( "elm/browser:Browser.Events", "MySub" ) ] )
-        , ( "eco/system:System", [ ( "eco/system:System", "MyCmd" ) ] )
+        , ( "elm/browser:Browser.AnimationManager", [] )
+        , ( "elm/browser:Browser.Events", [] )
+        , -- system-kernel/src/eco-system/System/SystemManager.cpp
+          ( "eco/system:System", [ ( "eco/system:System", "MyCmd" ), ( "eco/system:System", "MySub" ) ] )
         , ( "eco/system:FileSystem", [ ( "eco/system:FileSystem", "MySub" ), ( "eco/system:FileSystem", "Event" ) ] )
         , ( "eco/system:Socket", [ ( "eco/system:Socket", "MySub" ), ( "eco/system:Socket", "Event" ) ] )
         , ( "eco/system:Socket.Udp", [ ( "eco/system:Socket.Udp", "MySub" ), ( "eco/system:Socket.Udp", "Event" ) ] )
         , ( "eco/system:Terminal", [ ( "eco/system:Terminal", "MySub" ), ( "eco/system:Terminal", "Event" ) ] )
         , ( "eco/system:Http.Server", [ ( "eco/system:Http.Server", "MyCmd" ), ( "eco/system:Http.Server", "MySub" ), ( "eco/system:Http.Server", "Event" ) ] )
         , ( "eco/system:ChildProcess", [ ( "eco/system:ChildProcess", "MyCmd" ) ] )
+        , -- system-kernel/src/eco-system/WebSocket/WsManager.cpp
+          ( "eco/system:WebSocket", [ ( "eco/system:WebSocket", "MySub" ) ] )
         ]
+
+
+{-| The types with constructors that C++ builds or reads and that are not in
+`kernelOwned`, because Elm code makes values of them too. They have the ordinary form
+in every program. A `Maybe` or `Result` that is fixed only at some type arguments is
+in `Compiler.MonoOpt.KernelVisible.isFixed`.
+-}
+fixedTypes : List TypeRef
+fixedTypes =
+    [ ( "eco/system:Html.Dom", "Fact" )
+    , ( "eco/system:Html.Dom", "Node" )
+    , ( "eco/system:System", "MySub" )
+    , ( "eco/system:WebSocket", "MySub" )
+    , ( "elm/bytes:Bytes", "Endianness" )
+    , ( "elm/bytes:Bytes.Encode", "Encoder" )
+    , ( "elm/core:Array", "Node" )
+    , ( "elm/core:Basics", "Order" )
+    , ( "elm/http:Http", "MyCmd" )
+    , ( "elm/http:Http", "Progress" )
+    , ( "elm/http:Http", "Response" )
+    , ( "elm/json:Json.Decode", "Error" )
+    , ( "elm/random:Random", "Generator" )
+    , ( "elm/random:Random", "MyCmd" )
+    , ( "elm/random:Random", "Seed" )
+    , ( "elm/time:Time", "ZoneName" )
+    , ( "elm/virtual-dom:VirtualDom", "Handler" )
+
+    -- These are in a field of a type that is fixed. Whether they are fixed must not depend on whether
+    -- a program has that type too (`Compiler.MonoOpt.KernelVisible.notFixed`).
+    , ( "eco/system:SeqDict", "Entry" )
+    , ( "eco/system:SeqDict", "Node" )
+    , ( "eco/system:Socket.Address", "Address" )
+    , ( "elm/browser:Browser.Events", "Node" )
+    , ( "elm/core:Basics", "Never" )
+    , ( "elm/core:Dict", "NColor" )
+    ]
+
+
+{-| The kernel functions that `kernelUse` leaves out on purpose, by the reason why
+that harms no value.
+-}
+unlistedKernels : List ( String, List ( String, String ) )
+unlistedKernels =
+    [ ( "JavaScript only: natively the C++ manager does this work and the function has no C++ body"
+      , [ ( "ChildProcess", "spawn" )
+        , ( "FileSystem", "attachWatchListener" )
+        , ( "HttpServer", "attachRequestListener" )
+        , ( "HttpServer", "holdRequest" )
+        , ( "Socket", "attachConnectionListener" )
+        , ( "Socket", "attachMessageListener" )
+        , ( "Socket", "holdConnection" )
+        , ( "Socket", "holdDatagram" )
+        , ( "System", "attachEmptyEventLoopListener" )
+        , ( "System", "attachSignalListener" )
+        , ( "Terminal", "attachResizeListener" )
+        , ( "WebSocket", "attachCloseListener" )
+        , ( "WebSocket", "attachMessageListener" )
+        , ( "WebSocket", "holdClose" )
+        ]
+      )
+    , ( "the browser debugger, which does not exist natively: no C++ body, or one that stops the program"
+      , [ ( "Debugger", "scrollTo" )
+        , ( "Json", "unwrap" )
+        ]
+      )
+    , ( "returns its argument with another type; only the browser debugger uses it, which goes back to the first type"
+      , [ ( "Debugger", "unsafeCoerce" )
+        ]
+      )
+    , ( "never called natively: Bytes.encode runs the encoders in C++, and these take other arguments than elm/bytes passes"
+      , [ ( "Bytes", "write_bytes" )
+        , ( "Bytes", "write_f32" )
+        , ( "Bytes", "write_f64" )
+        , ( "Bytes", "write_i16" )
+        , ( "Bytes", "write_i32" )
+        , ( "Bytes", "write_i8" )
+        , ( "Bytes", "write_string" )
+        , ( "Bytes", "write_u16" )
+        , ( "Bytes", "write_u32" )
+        , ( "Bytes", "write_u8" )
+        ]
+      )
+    ]
+
+
+{-| For each kernel function whose entry in `kernelUse` names `Maybe`, the
+payloads of the `Maybe`s that it builds or reads.
+
+A remark after a colon says why the `Maybe` of that payload has the ordinary form.
+The others have the nullable form, and the kernels build and read them with the helpers
+of runtime/src/allocator/KernelMaybe.hpp. The payload of `Bytes.decode` can be any type,
+and its call tells the kernel the form.
+
+-}
+kernelMaybes : List ( ( String, String ), List String )
+kernelMaybes =
+    [ ( ( "Bytes", "decode" ), [ "any type" ] )
+    , ( ( "Dom", "toString" ), [ "String" ] )
+    , ( ( "HtmlAsJson", "attributeToJson" ), [ "String" ] )
+    , ( ( "HtmlAsJson", "toJson" ), [ "String" ] )
+    , ( ( "Http", "toTask" ), [ "String", "Float: ordinary, a number", "Int: ordinary, a number" ] )
+    , ( ( "HttpServer", "createServerWith" ), [ "(String, String)" ] )
+    , ( ( "HttpServer", "respondHtml" ), [ "String" ] )
+    , ( ( "MJS", "m4x4inverse" ), [ "Mat4: ordinary, a kernel-owned type" ] )
+    , ( ( "Markdown", "toHtml" ), [ "String", "{ breaks, tables }" ] )
+    , ( ( "Regex", "findAtMost" ), [ "String" ] )
+    , ( ( "Regex", "replaceAtMost" ), [ "String" ] )
+    , ( ( "Regex", "fromStringWith" ), [ "Regex: ordinary, a kernel-owned type" ] )
+    , ( ( "Stream", "carryLine" ), [ "Bytes: ordinary, a kernel-owned type" ] )
+    , ( ( "Stream", "utf8ToString" ), [ "String" ] )
+    , ( ( "String", "toFloat" ), [ "Float: ordinary, a number" ] )
+    , ( ( "String", "toInt" ), [ "Int: ordinary, a number" ] )
+    , ( ( "String", "uncons" ), [ "(Char, String): ordinary, EcoUnconsFusion.cpp recognises the calls" ] )
+    , ( ( "Tensor", "inverse" ), [ "Tensor: ordinary, a kernel-owned type" ] )
+    , ( ( "Terminal", "getConfiguration" ), [ "(Int, Int, Int)" ] )
+    , ( ( "Tls", "info" ), [ "String" ] )
+    , ( ( "Url", "percentDecode" ), [ "String" ] )
+    , ( ( "VirtualDom", "keyedNode" ), [ "String" ] )
+    , ( ( "VirtualDom", "keyedNodeNS" ), [ "String" ] )
+    , ( ( "VirtualDom", "node" ), [ "String" ] )
+    , ( ( "VirtualDom", "nodeNS" ), [ "String" ] )
+    , ( ( "WebGL", "toHtml" ), [ "String" ] )
+    ]

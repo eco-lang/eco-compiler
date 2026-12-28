@@ -26,6 +26,7 @@
 
 #include "eco-system/ChildProcess/ChildProcess.hpp"
 #include "eco-system/Stream/Stream.hpp"
+#include "allocator/KernelMaybe.hpp"
 
 #include <cassert>
 #include <cerrno>
@@ -210,12 +211,10 @@ void handleSpawn(HPointer& router, const SpawnCmd& cmd, HPointer& onInit, HPoint
 
     // Step 4.
     if (external) {
-        streams = alloc::just(
-            alloc::boxed(alloc::tuple3(alloc::unboxedInt(ids[0]), alloc::unboxedInt(ids[1]),
-                                       alloc::unboxedInt(ids[2]), 0x15)),
-            /*is_boxed=*/true);
+        streams = alloc::shortJust(alloc::tuple3(alloc::unboxedInt(ids[0]), alloc::unboxedInt(ids[1]),
+                                                 alloc::unboxedInt(ids[2]), 0x15));
     } else {
-        streams = alloc::nothing();
+        streams = alloc::shortNothing();
     }
     arg = alloc::tuple2(alloc::boxed(proc), alloc::boxed(streams), 0);
     {

@@ -33,13 +33,18 @@ identity: nothing says that it is a copy of the member's code, so it _blocks_
 the member. The graph can also list a member as blocked. The index keeps no
 instances of a blocked member, so its sites cannot be given one.
 
+The inliner copies closures, so which instances of a member there are depends on the
+whole program. The index therefore keeps only those in the member's _home_, the one
+specialization that `Compiler.MonoOpt.LambdaHome` has found or made for it
+(`memberHomes` in the graph), and none of a member without a home. The others are only
+checked to be copies of it (`checkCopy`).
+
 A member's instances are divided into _layout groups_, whose instances have the
 same parameter and return types apart from arrow annotations (`Mono.eqLayout`).
-A stamp made from the index names a group's _representative_, the instance with
-the least `owner` (see `Instance`). A group
-is good for a stamp only while its instances agree with the representative on
-their capture types, apart from arrow annotations, and on their _fingerprint_,
-a rendering of the closure that leaves out or renumbers details in which copies
+A stamp made from the index names a group's _representative_, the first of its
+instances in the home. A group is good for a stamp only while its instances agree with
+the representative on their capture types, apart from arrow annotations, and on their
+_fingerprint_, a rendering of the closure that leaves out or renumbers details in which copies
 of the same code differ (`instanceFingerprint`). For a call, unlike a callback,
 the representative must also have no `Char` capture.
 
@@ -101,7 +106,6 @@ import Compiler.IR.DecisionTree.Test as DT
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as MonoTraverse
-import Compiler.MonoOpt.LambdaHome as LambdaHome
 import Compiler.MonoOpt.ListCombinators as ListCombinators
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
@@ -273,8 +277,8 @@ type alias MemberInfo =
 {-| The instances of one member that share a parameter and return layout, with what
 is known about whether a stamp naming `rep` is right for all of them.
 
-`rep` is the instance with the least `owner` (`compareInstances`) and is the one
-a stamp names. `paramCount` is the number of its parameters.
+`rep` is the first instance in the order `collectNode` walks the member's home, and is
+the one a stamp names. `paramCount` is the number of its parameters.
 `unanimous` is whether every instance's capture types equal `rep`'s apart from
 arrow annotations, and `charFree` whether `rep` has no `Char` capture.
 `fpUnanimous` is whether every instance has `rep`'s fingerprint; it is kept up
@@ -300,11 +304,6 @@ return types, the names its captures have in its body, the fingerprint of its co
 when the closure is the capture-free top-level expression of a definition or
 port node, and `Nothing` otherwise (see `fastEvaluatorSpec` on `Mono.CallInfo`).
 
-`owner` is the symbol of the specialization that holds the closure
-(`ownerSymbol`) and the closure's ordinal among that node's closures in the
-order `collectNode` walks them. With `names.stable` off, a symbol ends in the
-SpecId, and the choice of a representative can then depend on SpecIds.
-
 -}
 type alias Instance =
     { lambdaId : Mono.LambdaId
@@ -314,14 +313,12 @@ type alias Instance =
     , returnType : Mono.MonoType
     , print : Fingerprint
     , topLevelSpec : Maybe Mono.SpecId
-    , owner : ( String, Int )
     }
 
 
 {-| A closure with a member, as a fact of the node that holds it: the member it
 counts against, whether that identity is adopted (`instanceMember`), the
-instance, and the node's SpecId. It is a function of the node and of the node's own SpecId and symbol
-alone.
+instance, and the node's SpecId. It is a function of the node and of the node's own SpecId alone.
 -}
 type alias Row =
     { member : Int
@@ -356,10 +353,10 @@ blocked members is not read here.
 `reverseWalk` walks the nodes from the last to the first. It is a probe: the
 representatives should come out the same either way.
 
-Where a member has a sole home (`LambdaHome.soleHomes`), only the closures in the home
-are its instances. The others are copies of them, which are only checked
-(`checkCopy`). Where it has none, every closure is an instance, and which one
-represents the others is a fact of the whole program.
+Only the closures in a member's home (`memberHomes`) are its instances. The others are
+copies of them, which are only checked (`checkCopy`). A member with no home is in the
+index with no instance, so that no call is given one: the choice of one would be a fact
+of the whole program.
 
 -}
 collectInstances : Bool -> Mono.MonoGraph -> Dict Int MemberInfo
@@ -374,15 +371,12 @@ collectInstances reverseWalk ((Mono.MonoGraph record) as graph) =
             Array.toIndexedList record.nodes
                 |> List.filterMap
                     (\( specId, maybeNode ) ->
-                        Maybe.map (rowsOfNode names (ownerSymbol record.registry specId) specId) maybeNode
+                        Maybe.map (rowsOfNode names specId) maybeNode
                     )
     in
     let
-        homes =
-            LambdaHome.soleHomes graph
-
         sort row ( filed, copies ) =
-            case Dict.get row.member homes of
+            case Dict.get row.member record.memberHomes of
                 Just home ->
                     if home == row.spec || row.adopted then
                         ( fileRow row filed, copies )
@@ -391,7 +385,11 @@ collectInstances reverseWalk ((Mono.MonoGraph record) as graph) =
                         ( filed, row :: copies )
 
                 Nothing ->
-                    ( fileRow row filed, copies )
+                    if row.adopted then
+                        ( fileRow row filed, copies )
+
+                    else
+                        ( Dict.update row.member (\present -> Just (Maybe.withDefault noInstances present)) filed, copies )
 
         ( ofHomes, others ) =
             List.foldl (\ofNode acc -> List.foldl sort acc ofNode)
@@ -404,16 +402,21 @@ collectInstances reverseWalk ((Mono.MonoGraph record) as graph) =
                 )
     in
     List.foldl checkCopy ofHomes others
-        |> Dict.map (\_ mi -> { mi | buckets = Dict.map (\_ gs -> sortGroups gs) mi.buckets })
+
+
+{-| What the index holds for a member before any instance of it is filed.
+-}
+noInstances : MemberInfo
+noInstances =
+    { blocked = False, blockedBy = Nothing, buckets = Dict.empty }
 
 
 {-| Returns the rows of a node's closures, in the order `collectNode` walks them.
-`names` writes the specializations and members in the fingerprints, and `symbol` is
-the node's spec symbol.
+`names` writes the specializations and members in the fingerprints.
 -}
-rowsOfNode : PrintNames -> String -> Mono.SpecId -> Mono.MonoNode -> List Row
-rowsOfNode names symbol specId node =
-    List.reverse (collectNode specId node { rows = [], names = names, owner = symbol, ordinal = 0, spec = specId }).rows
+rowsOfNode : PrintNames -> Mono.SpecId -> Mono.MonoNode -> List Row
+rowsOfNode names specId node =
+    List.reverse (collectNode specId node { rows = [], names = names, spec = specId }).rows
 
 
 {-| Checks a copy of a closure against the instances in the closure's home. A stamp
@@ -499,62 +502,16 @@ fileRow row index =
                             Just { mi | buckets = insertInstance row.instance mi.buckets }
 
                     Nothing ->
-                        Just { blocked = False, blockedBy = Nothing, buckets = insertInstance row.instance Dict.empty }
+                        Just { noInstances | buckets = insertInstance row.instance Dict.empty }
             )
             index
 
 
-{-| Sorts the groups of a bucket by their representatives (`compareInstances`). The
-order matters because `papScan` takes the first group that matches.
+{-| Returns the symbol of `specId` (`StableNames.symbolOf`). A SpecId the registry knows
+nothing of gives `""`, where `symbolOf` would crash.
 -}
-sortGroups : List LayoutGroup -> List LayoutGroup
-sortGroups groups =
-    case groups of
-        _ :: _ :: _ ->
-            List.sortWith (\a b -> compareInstances a.rep b.rep) groups
-
-        _ ->
-            groups
-
-
-{-| Compares two instances by `owner`, and where those are equal by the layouts of
-their return, parameter and capture types. The least instance of a layout group
-is its representative.
-
-Owners can be equal where `ownerSymbol` gives `""`, as it does for each
-specialization the registry does not know.
-
--}
-compareInstances : Instance -> Instance -> Order
-compareInstances a b =
-    case compare a.owner b.owner of
-        EQ ->
-            compare (instanceLayoutKey a) (instanceLayoutKey b)
-
-        order ->
-            order
-
-
-{-| Renders the layouts of an instance's return, parameter and capture types.
--}
-instanceLayoutKey : Instance -> List String
-instanceLayoutKey inst =
-    List.map layoutString (inst.returnType :: inst.paramTypes ++ inst.captureTypes)
-
-
-{-| Renders the layout key of a type (`Mono.layoutKeyOf`) in full.
--}
-layoutString : Mono.MonoType -> String
-layoutString t =
-    Mono.toComparableMonoType (Hash.value (Mono.layoutKeyOf t))
-
-
-{-| Returns the symbol of `specId` (`StableNames.symbolOf`), the first part of an
-instance's `owner`. A SpecId the registry knows nothing of gives `""`, where
-`symbolOf` would crash.
--}
-ownerSymbol : Mono.SpecializationRegistry -> Mono.SpecId -> String
-ownerSymbol registry specId =
+symbolIfKnown : Mono.SpecializationRegistry -> Mono.SpecId -> String
+symbolIfKnown registry specId =
     let
         named =
             case Array.get specId registry.symbols of
@@ -579,14 +536,11 @@ ownerSymbol registry specId =
         ""
 
 
-{-| The state of `rowsOfNode`: the rows so far, last first, the node's spec
-symbol and SpecId, and the number of closures of the node already walked.
+{-| The state of `rowsOfNode`: the rows so far, last first, and the node's SpecId.
 -}
 type alias Collect =
     { rows : List Row
     , names : PrintNames
-    , owner : String
-    , ordinal : Int
     , spec : Mono.SpecId
     }
 
@@ -759,7 +713,6 @@ collectClosure topLevelSpec closureInfo body tipe acc =
 
                             else
                                 Nothing
-                        , owner = ( acc.owner, acc.ordinal )
                         }
                     }
                         :: acc.rows
@@ -767,7 +720,7 @@ collectClosure topLevelSpec closureInfo body tipe acc =
                 Nothing ->
                     acc.rows
     in
-    List.foldl (\( _, e, _ ) a -> collectGo e a) { acc | rows = rows, ordinal = acc.ordinal + 1 } closureInfo.captures
+    List.foldl (\( _, e, _ ) a -> collectGo e a) { acc | rows = rows } closureInfo.captures
         |> collectGo body
 
 
@@ -818,11 +771,6 @@ layout, or puts it in a new group of its own, last, as representative.
 Joining a group marks it `multi` and, while `unanimous` and `fpUnanimous` both
 hold, compares the instance's fingerprint with the representative's.
 
-A joining instance that is less than the representative (`compareInstances`)
-takes its place. The flags that say every instance agrees with the
-representative still hold then, because equal layouts and equal fingerprints
-are equivalences.
-
 -}
 joinGroup : Instance -> List LayoutGroup -> List LayoutGroup
 joinGroup inst groups =
@@ -843,24 +791,13 @@ joinGroup inst groups =
                 let
                     uni1 =
                         g.unanimous && sameCaptureLayout g.rep inst
-
-                    joined =
-                        { g
-                            | unanimous = uni1
-                            , multi = True
-                            , fpUnanimous = g.fpUnanimous && (not uni1 || inst.print == g.rep.print)
-                            , count = g.count + 1
-                        }
                 in
-                (if compareInstances inst g.rep == LT then
-                    { joined
-                        | rep = inst
-                        , charFree = not (List.any ((==) Mono.MChar) inst.captureTypes)
-                    }
-
-                 else
-                    joined
-                )
+                { g
+                    | unanimous = uni1
+                    , multi = True
+                    , fpUnanimous = g.fpUnanimous && (not uni1 || inst.print == g.rep.print)
+                    , count = g.count + 1
+                }
                     :: rest
 
             else
@@ -1229,26 +1166,24 @@ listCallbackStamps index ctx0 (Mono.MonoGraph record) =
         (ListCombinators.recognize record.registry)
 
 
-{-| Returns, for a specialization, the sole homes (`LambdaHome.soleHomes`) of the lambdas
+{-| Returns, for a specialization, the homes (`memberHomes`) of the lambdas
 that the pass may make its node refer to: of the one member in the set of a callee's
 type, of the callback of a template kernel call, and, for a `List` function that is
 compiled to a template, of its function parameter.
 
 When inlining has copied a home's body into all its callers, only these references still
-need it. So a prune before the pass must follow them.
+need it, and nothing else ever refers to a home made for a lambda. So a prune before the
+pass must follow them.
 
 -}
 calledHomes : Mono.MonoGraph -> Mono.SpecId -> List Mono.SpecId
-calledHomes ((Mono.MonoGraph record) as graph) =
+calledHomes (Mono.MonoGraph record) =
     let
-        homes =
-            LambdaHome.soleHomes graph
-
         listFunctions =
             ListCombinators.recognize record.registry
 
         ofType tipe acc =
-            case Mono.singletonHeadMember tipe |> Maybe.andThen (\m -> Dict.get m homes) of
+            case Mono.singletonHeadMember tipe |> Maybe.andThen (\m -> Dict.get m record.memberHomes) of
                 Just home ->
                     if List.member home acc then
                         acc
@@ -4183,7 +4118,7 @@ stableNames : Mono.MonoGraph -> PrintNames
 stableNames (Mono.MonoGraph record) =
     { spec =
         \specId ->
-            case ownerSymbol record.registry specId of
+            case symbolIfKnown record.registry specId of
                 "" ->
                     "#" ++ String.fromInt specId
 

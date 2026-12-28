@@ -276,7 +276,7 @@ children expr =
         TOpt.TrackedFunction _ _ body _ ->
             [ body ]
 
-        TOpt.Let _ body _ ->
+        TOpt.Let _ _ body _ ->
             [ body ]
 
         TOpt.If branches final _ ->

@@ -52,6 +52,7 @@
 #include "allocator/RootedSlots.hpp"
 #include "allocator/Heap.hpp"
 #include "allocator/HeapHelpers.hpp"
+#include "allocator/KernelMaybe.hpp"
 #include "allocator/Allocator.hpp"
 #include "allocator/RuntimeExports.h"
 #include "allocator/StringOps.hpp"
@@ -201,17 +202,13 @@ static void* httpOnEffectsEvaluator(void* args[]) {
                 HPointer successCl = makeSuccessHandler(router);
                 Elm::StackRootGuard clRoot(&successCl);
 
-                // `Nothing` is an embedded constant, and `Just` a Custom whose
-                // field 0 is the String. The word is not rooted: nothing
-                // allocates between here and the call, which reads the String
-                // before it allocates.
+                // The word is not rooted: nothing allocates between here and the
+                // call, which reads the String before it allocates.
                 uint64_t trackerEnc = 0;
                 if (void* rp = Allocator::resolveFast(req)) {
                     HPointer mt = static_cast<Record*>(rp)->values[REQ_TRACKER].p;
-                    if (mt.ptr_ind == 0) {
-                        if (void* mp = Allocator::resolveFast(mt)) {
-                            trackerEnc = Export::encode(static_cast<Custom*>(mp)->values[0].p);
-                        }
+                    if (const std::optional<HPointer> tracker = alloc::shortPayload(mt)) {
+                        trackerEnc = Export::encode(*tracker);
                     }
                 }
                 uint64_t taskEnc = Eco_Http_toTaskForSpawn(

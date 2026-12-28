@@ -1,6 +1,7 @@
 ---
-status: not-started
+status: partial
 updated: 2026-12-28
+remaining: "parts A to G are in the tree since 2026-12-28; the big gates (full, full-jvm, bootstrap) and part H are left"
 ---
 
 # Spooky relations, part 2: the rest of the cures

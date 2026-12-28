@@ -934,7 +934,7 @@ HPtr Elm_Kernel_MJS_m4x4inverse(HPtr pm) {
 
     // True for -0 too, and false for NaN, as `det === 0` is in MJS.js.
     if (det == 0) {
-        return HPtr::fromHPointer(alloc::nothing());
+        return HPtr::fromHPointer(alloc::nothing());  // ordinary Maybe: Maybe Mat4, a kernel-owned payload
     }
 
     det = 1.0 / det;
@@ -945,6 +945,7 @@ HPtr Elm_Kernel_MJS_m4x4inverse(HPtr pm) {
 
     // `make16` returns a complete tensor, and `just` roots it across the allocation of the `Just`.
     HPtr t = make16(r);
+    // ordinary Maybe: Maybe Mat4, a kernel-owned payload
     return HPtr::fromHPointer(alloc::just(alloc::boxed(t.toHPointer()), true));
 }
 

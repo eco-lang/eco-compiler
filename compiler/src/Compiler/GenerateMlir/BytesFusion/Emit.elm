@@ -1133,7 +1133,8 @@ nested `scf.if` operations.
 `result` is the placeholder of the value the decoder gives when it reaches its
 end. `varMapping` maps a placeholder to the SSA name of the value produced for it,
 once that value has been emitted, and `varTypes` gives the MLIR type of those SSA
-names.
+names. `nullWord` is the word of `Nothing` where the type of the decoder's result
+is nullable, and `Nothing` where it is not.
 
 -}
 type alias DecoderEmitState =
@@ -1144,6 +1145,7 @@ type alias DecoderEmitState =
     , compileExpr : ExprCompiler
     , varMapping : Dict.Dict String String
     , varTypes : Dict.Dict String MlirType
+    , nullWord : Maybe Mono.NullWord
     }
 
 
@@ -1159,9 +1161,12 @@ out of input, when a counted loop needs more than 2147483647 bytes, or when a
 `result` placeholder. A value held as a raw `i64`, `f64` or `i32` is stored
 unboxed in the `Just`.
 
+`nullWord` tells how the type of the result is held. If it is a word, the type is
+nullable: `Just` a value is that value, and `Nothing` is the word.
+
 -}
-emitFusedDecoder : ExprCompiler -> Context -> String -> IR.DecoderProgram -> ( List MlirOp, String, Context )
-emitFusedDecoder compileExpr ctx bytesVar program =
+emitFusedDecoder : Maybe Mono.NullWord -> ExprCompiler -> Context -> String -> IR.DecoderProgram -> ( List MlirOp, String, Context )
+emitFusedDecoder nullWord compileExpr ctx bytesVar program =
     let
         ( cursorVar, ctx1 ) =
             Context.freshVar ctx
@@ -1184,6 +1189,7 @@ emitFusedDecoder compileExpr ctx bytesVar program =
             , compileExpr = compileExpr
             , varMapping = Dict.empty
             , varTypes = Dict.empty
+            , nullWord = nullWord
             }
 
         ( resultOps, resultVar, finalCtx ) =
@@ -1362,7 +1368,7 @@ emitReadWithNestedScfIf read placeholderVar restOps state =
             Context.freshVar ctx7
 
         ( ctx9, nothingOp ) =
-            Ops.ecoConstantNothing ctx8 nothingVar
+            nothingOf state ctx8 nothingVar
 
         ( ctx10, elseYieldOp ) =
             Ops.mlirOp ctx9 "scf.yield"
@@ -1515,7 +1521,7 @@ emitReadBytesNested lenExpr placeholderVar restOps state =
             Context.freshVar ctx7
 
         ( ctx9, nothingOp ) =
-            Ops.ecoConstantNothing ctx8 nothingVar
+            nothingOf state ctx8 nothingVar
 
         ( ctx10, elseYieldOp ) =
             Ops.mlirOp ctx9 "scf.yield"
@@ -1609,7 +1615,7 @@ emitReadUtf8Nested lenExpr placeholderVar restOps state =
             }
 
         ( validIfOp, validIfVar, ctx6 ) =
-            emitIfElseNothing readOkVar (emitDecoderOpsNested restOps updatedState)
+            emitIfElseNothing state readOkVar (emitDecoderOpsNested restOps updatedState)
 
         ( ctx7, thenYieldOp ) =
             Ops.mlirOp ctx6 "scf.yield"
@@ -1623,7 +1629,7 @@ emitReadUtf8Nested lenExpr placeholderVar restOps state =
             Context.freshVar ctx7
 
         ( ctx9, nothingOp ) =
-            Ops.ecoConstantNothing ctx8 nothingVar
+            nothingOf state ctx8 nothingVar
 
         ( ctx10, elseYieldOp ) =
             Ops.mlirOp ctx9 "scf.yield"
@@ -1733,7 +1739,7 @@ emitReadBytesVarNested lenPlaceholderVar resultPlaceholderVar restOps state =
             Context.freshVar ctx7
 
         ( ctx9, nothingOp ) =
-            Ops.ecoConstantNothing ctx8 nothingVar
+            nothingOf state ctx8 nothingVar
 
         ( ctx10, elseYieldOp ) =
             Ops.mlirOp ctx9 "scf.yield"
@@ -1833,7 +1839,7 @@ emitReadUtf8VarNested lenPlaceholderVar resultPlaceholderVar restOps state =
             }
 
         ( validIfOp, validIfVar, ctx6 ) =
-            emitIfElseNothing readOkVar (emitDecoderOpsNested restOps updatedState)
+            emitIfElseNothing state readOkVar (emitDecoderOpsNested restOps updatedState)
 
         ( ctx7, thenYieldOp ) =
             Ops.mlirOp ctx6 "scf.yield"
@@ -1847,7 +1853,7 @@ emitReadUtf8VarNested lenPlaceholderVar resultPlaceholderVar restOps state =
             Context.freshVar ctx7
 
         ( ctx9, nothingOp ) =
-            Ops.ecoConstantNothing ctx8 nothingVar
+            nothingOf state ctx8 nothingVar
 
         ( ctx10, elseYieldOp ) =
             Ops.mlirOp ctx9 "scf.yield"
@@ -2210,7 +2216,8 @@ emitPushValueNested valueExpr placeholderVar restOps state =
 
 {-| Emits `Just` the value `varName`. A value whose recorded type is `i64`,
 `f64` or `i32` is stored unboxed, with that type's slot kind; anything else,
-including a value of unknown type, is stored as an `!eco.value`.
+including a value of unknown type, is stored as an `!eco.value`. Where the result
+is nullable, `Just` the value is the value itself.
 -}
 emitJustResultWithVar : String -> DecoderEmitState -> ( List MlirOp, String, Context )
 emitJustResultWithVar varName state =
@@ -2219,7 +2226,11 @@ emitJustResultWithVar varName state =
             Dict.get varName state.varTypes
                 |> Maybe.withDefault Types.ecoValue
     in
-    if Types.isUnboxable varType then
+    if state.nullWord /= Nothing then
+        -- The payload of a nullable type is never an Int, Float or Char.
+        ( [], varName, state.ctx )
+
+    else if Types.isUnboxable varType then
         let
             ( justVar, ctx1 ) =
                 Context.freshVar state.ctx
@@ -2242,7 +2253,19 @@ emitJustResultWithVar varName state =
         ( [ justOp ], justVar, ctx2 )
 
 
-{-| Emits the `Nothing` constant as the decoder's result.
+{-| Builds `Nothing` of the decoder's `Maybe`: its null word if that type is nullable.
+-}
+nothingOf : DecoderEmitState -> Context -> String -> ( Context, MlirOp )
+nothingOf state ctx var =
+    case state.nullWord of
+        Just nullWord ->
+            Ops.ecoNullWord ctx var nullWord
+
+        Nothing ->
+            Ops.ecoConstantNothing ctx var
+
+
+{-| Emits `Nothing` as the decoder's result, in the form that `nothingOf` gives it.
 -}
 emitNothingResult : DecoderEmitState -> ( List MlirOp, String, Context )
 emitNothingResult state =
@@ -2251,7 +2274,7 @@ emitNothingResult state =
             Context.freshVar state.ctx
 
         ( ctx2, nothingOp ) =
-            Ops.ecoConstantNothing ctx1 nothingVar
+            nothingOf state ctx1 nothingVar
     in
     ( [ nothingOp ], nothingVar, ctx2 )
 
@@ -2455,8 +2478,8 @@ emitLoopResultThenRest order acc cursor resultPlaceholder restOps state =
 {-| Emits `scf.if %ok` whose then-branch is `thenBody` (its ops and result) and
 whose else-branch is `Nothing`. Returns the op and its result.
 -}
-emitIfElseNothing : String -> ( List MlirOp, String, Context ) -> ( MlirOp, String, Context )
-emitIfElseNothing okVar ( thenOps, thenResult, ctx0 ) =
+emitIfElseNothing : DecoderEmitState -> String -> ( List MlirOp, String, Context ) -> ( MlirOp, String, Context )
+emitIfElseNothing state okVar ( thenOps, thenResult, ctx0 ) =
     let
         ( ctx1, thenYield ) =
             Ops.scfYieldMany ctx0 [ ( thenResult, Types.ecoValue ) ]
@@ -2465,7 +2488,7 @@ emitIfElseNothing okVar ( thenOps, thenResult, ctx0 ) =
             Context.freshVar ctx1
 
         ( ctx3, nothingOp ) =
-            Ops.ecoConstantNothing ctx2 nothingVar
+            nothingOf state ctx2 nothingVar
 
         ( ctx4, elseYield ) =
             Ops.scfYieldMany ctx3 [ ( nothingVar, Types.ecoValue ) ]
@@ -2633,7 +2656,7 @@ emitLoopDecodeListNested count read order resultPlaceholder restOps state =
             emitLoopResultThenRest order whileAcc whileCursor resultPlaceholder restOps { state | ctx = ctx32 }
 
         ( ifOp, ifVar, ctx34 ) =
-            emitIfElseNothing okVar ( [ nilOp, whileOp ] ++ restOps_, restResult, ctx33 )
+            emitIfElseNothing state okVar ( [ nilOp, whileOp ] ++ restOps_, restResult, ctx33 )
     in
     ( countOps
         ++ [ zeroOp, clampOp, limitOp, fitsOp, widthOp, totalOp, truncOp, requireOp, okOp, ifOp ]
@@ -2829,6 +2852,6 @@ emitLoopSentinelDecodeListNested sentinel read order resultPlaceholder restOps s
             emitLoopResultThenRest order whileAcc whileCursor resultPlaceholder restOps { state | ctx = ctx32 }
 
         ( ifOp, ifVar, ctx34 ) =
-            emitIfElseNothing whileFound ( restOps_, restResult, ctx33 )
+            emitIfElseNothing state whileFound ( restOps_, restResult, ctx33 )
     in
     ( [ nilOp, sentinelOp, falseOp, trueOp, widthOp, whileOp, ifOp ], ifVar, ctx34 )

@@ -566,7 +566,7 @@ rewriteExpr ctx expr =
         TOpt.TrackedFunction srcLam params body meta ->
             mapBody ctx body (\b -> TOpt.TrackedFunction srcLam params b meta)
 
-        TOpt.Let def body meta ->
+        TOpt.Let grouping def body meta ->
             let
                 ( def1, c1 ) =
                     rewriteDef ctx def
@@ -574,7 +574,7 @@ rewriteExpr ctx expr =
                 ( body1, c2 ) =
                     rewriteExpr c1 body
             in
-            ( TOpt.Let def1 body1 meta, c2 )
+            ( TOpt.Let grouping def1 body1 meta, c2 )
 
         TOpt.Destruct d body meta ->
             mapBody ctx body (\b -> TOpt.Destruct d b meta)

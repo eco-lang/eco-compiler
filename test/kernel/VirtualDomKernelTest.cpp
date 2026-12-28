@@ -42,6 +42,7 @@
 #include "VirtualDomKernelTest.hpp"
 #include "../../runtime/src/allocator/Heap.hpp"
 #include "../../runtime/src/allocator/HeapHelpers.hpp"
+#include "../../runtime/src/allocator/KernelMaybe.hpp"
 #include "../../runtime/src/allocator/Allocator.hpp"
 #include "../../runtime/src/allocator/RootedSlots.hpp"
 #include "../../runtime/src/allocator/RuntimeExports.h"
@@ -482,15 +483,14 @@ void test_layout() {
     size_t el = node(t, "div", {a}, {tx});
     c = resolveCustom(t, el);
     expectCustom(c, VD::NODE_ELEMENT, 4);
-    TEST_ASSERT(Ex::toPtr(Ex::encode(c->values[VD::EL_NS].p)) == nullptr);   // Nothing
+    TEST_ASSERT(alloc::isShortNothing(c->values[VD::EL_NS].p));
     TEST_ASSERT(utf8Of(Ex::encode(c->values[VD::EL_TAG].p)) == "div");
 
     size_t ns = nodeNS(t, "http://www.w3.org/2000/svg", "svg", {}, {});
     c = resolveCustom(t, ns);
     expectCustom(c, VD::NODE_ELEMENT, 4);
-    Custom* just = static_cast<Custom*>(Ex::toPtr(Ex::encode(c->values[VD::EL_NS].p)));
-    TEST_ASSERT(just != nullptr && just->ctor == 0 && just->header.size == 1);
-    TEST_ASSERT(utf8Of(Ex::encode(just->values[0].p)) == "http://www.w3.org/2000/svg");
+    const std::optional<HPointer> namespaceOf = alloc::shortPayload(c->values[VD::EL_NS].p);
+    TEST_ASSERT(namespaceOf && utf8Of(Ex::encode(*namespaceOf)) == "http://www.w3.org/2000/svg");
 
     size_t k = keyed(t, "ul", {}, {{"a", tx}});
     expectCustom(resolveCustom(t, k), VD::NODE_KEYED_ELEMENT, 4);

@@ -6,7 +6,7 @@ module Compiler.GenerateMlir.Context exposing
     , extractNodeSignature, signatureOf, kernelFuncSignatureFromType
     , KernelDeclInfo
     , registerKernelInstance
-    , PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec(..), SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref(..), withArity0BySpec, withCtorCensus, withReprInfo, withLayoutGuard, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted, withHashedPromoted
+    , PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec(..), SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref(..), withArity0BySpec, withCtorCensus, withReprInfo, withLayoutGuard, printShapesOf, hasLayout, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted, withHashedPromoted
     )
 
 {-| MLIR code generation is written as pure functions, so the state it needs
@@ -89,7 +89,7 @@ descriptions. How the output refers to a type depends on the configuration;
 
 # Promotions and constant tables
 
-@docs PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec, SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref, withArity0BySpec, withCtorCensus, withReprInfo, withLayoutGuard, printShapesOf, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted
+@docs PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec, SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref, withArity0BySpec, withCtorCensus, withReprInfo, withLayoutGuard, printShapesOf, hasLayout, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted
 
 -}
 
@@ -651,6 +651,14 @@ nullable (`Layouts.describedNullable`).
 nullableOfPrintType : TypeRegistry -> Mono.MonoType -> Maybe Mono.NullableInfo
 nullableOfPrintType reg printType =
     Layouts.describedNullable printType reg.layouts
+
+
+{-| Returns whether the custom type `t` occurs in the program. `reader` names the caller
+(`Compiler.GenerateMlir.Layouts`).
+-}
+hasLayout : String -> Context -> Mono.MonoType -> Bool
+hasLayout reader ctx t =
+    Layouts.ctorShapes reader t ctx.layouts /= Nothing
 
 
 {-| Returns how the type `t` is represented when `Compiler.MonoOpt.NullableMaybe`

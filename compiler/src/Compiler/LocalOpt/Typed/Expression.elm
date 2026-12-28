@@ -416,8 +416,8 @@ optimizeExpr : KernelTypes.KernelTypeEnv -> Annotations -> ExprTypes -> ExprVars
 optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tvar expr =
     case expr of
         Can.VarLocal name ->
-            Names.lookupLocalType name
-                |> Names.map (\localType -> TOpt.TrackedVarLocal region name { tipe = localType, tvar = tvar })
+            -- The type of this use. That of a `let` name's definition can be more general.
+            Names.pure (TOpt.TrackedVarLocal region name { tipe = tipe, tvar = tvar })
 
         Can.VarTopLevel varHome name ->
             let
@@ -633,7 +633,7 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
             in
             Names.withVarTypes [ ( defName, defType ) ]
                 (optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars body))
-                |> Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle def tipe defNodeTvar)
+                |> Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle TOpt.Alone def tipe defNodeTvar)
 
         Can.LetRec defs body ->
             -- Every name of the group is in scope in every definition and the body.
@@ -649,17 +649,17 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
                             (\tailCallDef ->
                                 Names.withVarTypes defBindings
                                     (optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars body))
-                                    |> Names.map (\obody -> TOpt.Let tailCallDef obody { tipe = tipe, tvar = tvar })
+                                    |> Names.map (\obody -> TOpt.Let TOpt.Alone tailCallDef obody { tipe = tipe, tvar = tvar })
                             )
 
                 _ ->
                     Names.withVarTypes defBindings
                         (List.foldl
-                            (\def bod ->
-                                Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle def tipe Nothing) bod
+                            (\( grouping, def ) bod ->
+                                Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle grouping def tipe Nothing) bod
                             )
                             (optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars body))
-                            defs
+                            (groupings defs)
                         )
 
         Can.LetDestruct pattern boundExpr body ->
@@ -680,12 +680,8 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
                                         (optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars body))
                                         |> Names.map
                                             (\obody ->
-                                                let
-                                                    boundExprType =
-                                                        TOpt.typeOf oBoundExpr
-                                                in
-                                                TOpt.Let
-                                                    (TOpt.Def nameRegion name oBoundExpr boundExprType)
+                                                TOpt.Let TOpt.Alone
+                                                    (TOpt.Def nameRegion name oBoundExpr patternType)
                                                     (List.foldr (wrapDestruct tipe) obody destructs)
                                                     { tipe = tipe, tvar = tvar }
                                             )
@@ -715,10 +711,11 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
                 |> Names.andThen
                     (\temp ->
                         optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars scrutinee)
+                            |> Names.andThen scrutineeRoot
                             |> Names.andThen
-                                (\optScrutinee ->
-                                    case optScrutinee of
-                                        TOpt.TrackedVarLocal _ root _ ->
+                                (\( optScrutinee, maybeRoot ) ->
+                                    case maybeRoot of
+                                        Just root ->
                                             Names.traverse (optimizeBranch root) branches
                                                 |> Names.map (\optBranches -> Case.optimize temp root optBranches tipe tvar)
 
@@ -730,7 +727,7 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
                                                             scrutineeType =
                                                                 TOpt.typeOf optScrutinee
                                                         in
-                                                        TOpt.Let
+                                                        TOpt.Let TOpt.Alone
                                                             (TOpt.Def region temp optScrutinee scrutineeType)
                                                             (Case.optimize temp temp optBranches tipe tvar)
                                                             { tipe = tipe, tvar = tvar }
@@ -961,7 +958,7 @@ optimizeTailExpr kernelEnv annotations exprTypes exprVars home cycle rootName ar
             in
             Names.withVarTypes [ ( defName, defType ) ]
                 (optimizeTail kernelEnv annotations exprTypes exprVars home cycle rootName argNames resultType (TCanBuild.toTypedExpr exprTypes exprVars body))
-                |> Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle def tipe defNodeTvar)
+                |> Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle TOpt.Alone def tipe defNodeTvar)
 
         Can.LetRec defs body ->
             -- Every name of the group is in scope in every definition and the body.
@@ -977,17 +974,17 @@ optimizeTailExpr kernelEnv annotations exprTypes exprVars home cycle rootName ar
                             (\tailCallDef ->
                                 Names.withVarTypes defBindings
                                     (optimizeTail kernelEnv annotations exprTypes exprVars home cycle rootName argNames resultType (TCanBuild.toTypedExpr exprTypes exprVars body))
-                                    |> Names.map (\obody -> TOpt.Let tailCallDef obody { tipe = tipe, tvar = tvar })
+                                    |> Names.map (\obody -> TOpt.Let TOpt.Alone tailCallDef obody { tipe = tipe, tvar = tvar })
                             )
 
                 _ ->
                     Names.withVarTypes defBindings
                         (List.foldl
-                            (\def bod ->
-                                Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle def tipe Nothing) bod
+                            (\( grouping, def ) bod ->
+                                Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle grouping def tipe Nothing) bod
                             )
                             (optimizeTail kernelEnv annotations exprTypes exprVars home cycle rootName argNames resultType (TCanBuild.toTypedExpr exprTypes exprVars body))
-                            defs
+                            (groupings defs)
                         )
 
         Can.LetDestruct pattern boundExpr body ->
@@ -1008,12 +1005,8 @@ optimizeTailExpr kernelEnv annotations exprTypes exprVars home cycle rootName ar
                                         (optimizeTail kernelEnv annotations exprTypes exprVars home cycle rootName argNames resultType (TCanBuild.toTypedExpr exprTypes exprVars body))
                                         |> Names.map
                                             (\obody ->
-                                                let
-                                                    boundExprType =
-                                                        TOpt.typeOf oBoundExpr
-                                                in
-                                                TOpt.Let
-                                                    (TOpt.Def nameRegion name oBoundExpr boundExprType)
+                                                TOpt.Let TOpt.Alone
+                                                    (TOpt.Def nameRegion name oBoundExpr patternType)
                                                     (List.foldr (wrapDestruct tipe) obody destructs)
                                                     { tipe = tipe, tvar = tvar }
                                             )
@@ -1042,10 +1035,11 @@ optimizeTailExpr kernelEnv annotations exprTypes exprVars home cycle rootName ar
                 |> Names.andThen
                     (\temp ->
                         optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars scrutinee)
+                            |> Names.andThen scrutineeRoot
                             |> Names.andThen
-                                (\optScrutinee ->
-                                    case optScrutinee of
-                                        TOpt.TrackedVarLocal _ root _ ->
+                                (\( optScrutinee, maybeRoot ) ->
+                                    case maybeRoot of
+                                        Just root ->
                                             Names.traverse (optimizeBranch root) branches
                                                 |> Names.map (\optBranches -> Case.optimize temp root optBranches tipe tvar)
 
@@ -1057,7 +1051,7 @@ optimizeTailExpr kernelEnv annotations exprTypes exprVars home cycle rootName ar
                                                             scrutineeType =
                                                                 TOpt.typeOf optScrutinee
                                                         in
-                                                        TOpt.Let
+                                                        TOpt.Let TOpt.Alone
                                                             (TOpt.Def region temp optScrutinee scrutineeType)
                                                             (Case.optimize temp temp optBranches tipe tvar)
                                                             { tipe = tipe, tvar = tvar }
@@ -1109,6 +1103,24 @@ getDefNameAndType exprTypes def =
             fromNodes name (List.map Tuple.first typedArgs) body
 
 
+{-| Pairs each definition of a recursive group with the grouping of its `Let`. The
+first definition gets the innermost `Let`, so it alone has no next one.
+-}
+groupings : List Can.Def -> List ( TOpt.Grouping, Can.Def )
+groupings defs =
+    List.indexedMap
+        (\i def ->
+            ( if i == 0 then
+                TOpt.Alone
+
+              else
+                TOpt.WithNext
+            , def
+            )
+        )
+        defs
+
+
 {-| Returns the already lowered `body` inside a `Let` binding the lowered
 definition `def`, typed `resultType`.
 
@@ -1123,18 +1135,19 @@ optimizeDef :
     -> ExprVars
     -> ModuleName.Canonical
     -> Cycle
+    -> TOpt.Grouping
     -> Can.Def
     -> Can.Type Name
     -> Maybe Vars.Variable
     -> TOpt.Expr Name
     -> Names.Tracker (TOpt.Expr Name)
-optimizeDef kernelEnv annotations exprTypes exprVars home cycle def resultType defNodeTvar body =
+optimizeDef kernelEnv annotations exprTypes exprVars home cycle grouping def resultType defNodeTvar body =
     case def of
         Can.Def (A.At region name) args expr ->
-            optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle region name args expr resultType defNodeTvar body
+            optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle grouping region name args expr resultType defNodeTvar body
 
         Can.TypedDef (A.At region name) _ typedArgs expr _ ->
-            optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle region name (List.map Tuple.first typedArgs) expr resultType defNodeTvar body
+            optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle grouping region name (List.map Tuple.first typedArgs) expr resultType defNodeTvar body
 
 
 {-| Builds the `Let` for `optimizeDef` from a definition's parts.
@@ -1153,6 +1166,7 @@ optimizeDefHelp :
     -> ExprVars
     -> ModuleName.Canonical
     -> Cycle
+    -> TOpt.Grouping
     -> A.Region
     -> Name
     -> List Can.Pattern
@@ -1161,7 +1175,7 @@ optimizeDefHelp :
     -> Maybe Vars.Variable
     -> TOpt.Expr Name
     -> Names.Tracker (TOpt.Expr Name)
-optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle region name args expr resultType defNodeTvar body =
+optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle grouping region name args expr resultType defNodeTvar body =
     let
         defBodyTvar : Maybe Vars.Variable
         defBodyTvar =
@@ -1194,7 +1208,7 @@ optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle region name 
                             exprType =
                                 TOpt.typeOf oexpr
                         in
-                        TOpt.Let (TOpt.Def region name oexpr exprType) body { tipe = resultType, tvar = letTvar }
+                        TOpt.Let grouping (TOpt.Def region name oexpr exprType) body { tipe = resultType, tvar = letTvar }
                     )
 
         _ ->
@@ -1231,7 +1245,7 @@ optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle region name 
                                         ofunc =
                                             TOpt.TrackedFunction Nothing argNamesWithTypes wrappedBody { tipe = funcType, tvar = funcTvar }
                                     in
-                                    TOpt.Let (TOpt.Def region name ofunc funcType) body { tipe = resultType, tvar = letTvar }
+                                    TOpt.Let grouping (TOpt.Def region name ofunc funcType) body { tipe = resultType, tvar = letTvar }
                                 )
                     )
 
@@ -1378,7 +1392,7 @@ hasTailCall funcName expr =
             List.any (\( _, branch ) -> hasTailCall funcName branch) branches
                 || hasTailCall funcName final
 
-        TOpt.Let _ body _ ->
+        TOpt.Let _ _ body _ ->
             hasTailCall funcName body
 
         TOpt.Destruct _ body _ ->
@@ -1410,6 +1424,30 @@ decidecHasTailCall funcName decider =
 
         TOpt.FanOut _ tests fallback ->
             decidecHasTailCall funcName fallback || List.any (Tuple.second >> decidecHasTailCall funcName) (NE.toList tests)
+
+
+{-| Returns the scrutinee of a `case`, with its name when it is a local that the `case` can
+read as it is. A local of a `let` can be used at another type than it is bound at; such a use
+has to stay a reference, so that the monomorphizer sees its type.
+-}
+scrutineeRoot : TOpt.Expr Name -> Names.Tracker ( TOpt.Expr Name, Maybe Name )
+scrutineeRoot scrutinee =
+    case scrutinee of
+        TOpt.TrackedVarLocal _ root meta ->
+            Names.lookupLocalType root
+                |> Names.map
+                    (\bound ->
+                        ( scrutinee
+                        , if bound == meta.tipe then
+                            Just root
+
+                          else
+                            Nothing
+                        )
+                    )
+
+        _ ->
+            Names.pure ( scrutinee, Nothing )
 
 
 {-| Wraps `expr` in a `Destruct` applying `destructor`, typed `bodyType` and

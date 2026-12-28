@@ -44,6 +44,7 @@
 #include "../ExportHelpers.hpp"
 #include "allocator/Heap.hpp"
 #include "allocator/HeapHelpers.hpp"
+#include "allocator/KernelMaybe.hpp"
 #include "allocator/RuntimeExports.h"
 #include "allocator/StringOps.hpp"
 #include "../../vendor/srell.hpp"
@@ -256,12 +257,11 @@ HPointer createMatch(const char16_t* matchUnits, size_t matchLen, int64_t index,
     for (auto it = submatches.rbegin(); it != submatches.rend(); ++it) {
         HPointer submatchValue;
         if (it->first) {
-            HPointer str = u16ToElmString(it->second);
-            submatchValue = just(boxed(str), true);
+            submatchValue = shortJust(u16ToElmString(it->second));
         } else {
-            submatchValue = nothing();
+            submatchValue = shortNothing();
         }
-        // `just` and `cons` root their own arguments, so neither `str` nor `submatchValue` needs a guard.
+        // `cons` roots its own arguments, so `submatchValue` needs no guard.
         submatchList = cons(boxed(submatchValue), submatchList, true);
     }
 
@@ -299,7 +299,7 @@ HPtr Elm_Kernel_Regex_never() {
         static const int64_t id = internRegex(u"(?!)", false, false);
         return HPtr::fromBits(Export::encode(regexValue(id, false, false)));
     } catch (const srell::regex_error&) {
-        return HPtr::fromBits(Export::encode(nothing()));
+        return HPtr::fromBits(Export::encode(nothing()));  // ordinary Maybe: none, a stand-in for a Regex
     }
 }
 
@@ -317,7 +317,7 @@ HPtr Elm_Kernel_Regex_fromStringWith(HPtr options, HPtr pattern) {
 
     void* optPtr = Export::toPtr(optionsEnc);
     if (!optPtr) {
-        return HPtr::fromBits(Export::encode(nothing()));
+        return HPtr::fromBits(Export::encode(nothing()));  // ordinary Maybe: Maybe Regex, a kernel-owned payload
     }
 
     Record* opts = static_cast<Record*>(optPtr);
@@ -330,11 +330,11 @@ HPtr Elm_Kernel_Regex_fromStringWith(HPtr options, HPtr pattern) {
     try {
         id = internRegex(patternU16, caseInsensitive, multiline);
     } catch (const srell::regex_error&) {
-        return HPtr::fromBits(Export::encode(nothing()));
+        return HPtr::fromBits(Export::encode(nothing()));  // ordinary Maybe: Maybe Regex, a kernel-owned payload
     }
 
     HPointer regex = regexValue(id, caseInsensitive, multiline);
-    HPointer result = just(boxed(regex), true);
+    HPointer result = just(boxed(regex), true);  // ordinary Maybe: Maybe Regex, a kernel-owned payload
     return HPtr::fromBits(Export::encode(result));
 }
 

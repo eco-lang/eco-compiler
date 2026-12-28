@@ -57,6 +57,7 @@ an exceeded limit. It does not check the limits.
 import Array
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono exposing (Global, MonoType, SpecId, SpecializationRegistry)
+import Dict
 import Kv
 import System.Crash
 
@@ -98,6 +99,8 @@ emptyRegistry =
     , reverseMapping = Array.empty
     , countByGlobal = Kv.empty
     , symbols = Array.empty
+    , lambdaPlaces = Dict.empty
+    , unitModules = Dict.empty
     }
 
 

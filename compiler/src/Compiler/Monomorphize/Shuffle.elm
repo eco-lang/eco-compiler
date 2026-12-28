@@ -226,6 +226,10 @@ shuffleGraph seed ((Mono.MonoGraph g) as graph) =
             listCallbacks : Dict Int Mono.CallbackStamp
             listCallbacks =
                 Dict.foldl (\k v acc -> Dict.insert (sp k) (stamp v) acc) Dict.empty g.listCallbacks
+
+            homeTypes : Dict Mono.SpecId Mono.HomeType
+            homeTypes =
+                Dict.foldl (\k v acc -> Dict.insert (sp k) v acc) Dict.empty g.lambdaFacts.homeTypes
         in
         Mono.MonoGraph
             { g
@@ -235,6 +239,7 @@ shuffleGraph seed ((Mono.MonoGraph g) as graph) =
                         | mapping = mapping
                         , reverseMapping = moveArray Nothing identity reg.reverseMapping
                         , symbols = moveArray "" identity reg.symbols
+                        , unitModules = Dict.foldl (\specId home acc -> Dict.insert (sp specId) home acc) Dict.empty reg.unitModules
                     }
                 , main = mainInfo
                 , callEdges = moveArray Nothing (Maybe.map (List.map sp)) g.callEdges
@@ -242,5 +247,6 @@ shuffleGraph seed ((Mono.MonoGraph g) as graph) =
                 , specValueUsed = moveBits g.specValueUsed
                 , flagsDecoder = Maybe.map sp g.flagsDecoder
                 , listCallbacks = listCallbacks
-                , memberHomes = Dict.map (\_ homes -> List.map sp homes) g.memberHomes
+                , memberHomes = Dict.map (\_ home -> sp home) g.memberHomes
+                , lambdaFacts = { signatures = g.lambdaFacts.signatures, homeTypes = homeTypes, complete = g.lambdaFacts.complete, unitModules = g.lambdaFacts.unitModules }
             }

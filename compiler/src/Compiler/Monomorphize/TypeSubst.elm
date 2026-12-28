@@ -5,6 +5,7 @@ module Compiler.Monomorphize.TypeSubst exposing
     , buildSchemeInfo, refreshSchemeInfo
     , applySubstFiltered
     , refreshConstraints
+    , collectMVarIds
     )
 
 {-| The substitution engine, one of the two monomorphizers, needs the concrete
@@ -64,6 +65,7 @@ fresh ids, so bindings made at one call site do not reach another.
 
 # Substitution
 
+@docs collectMVarIds
 @docs applySubstPure, applySubstPureRO
 
 

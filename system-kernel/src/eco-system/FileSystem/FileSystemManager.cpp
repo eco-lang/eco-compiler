@@ -16,6 +16,7 @@
 #include "eco-system/Core/Core.hpp"
 #include "eco-system/Core/Registry.hpp"
 #include "eco-system/FileSystem/WatchService.hpp"
+#include "allocator/KernelMaybe.hpp"
 
 #include <map>
 #include <string>
@@ -115,11 +116,9 @@ void deliver(const WatchEvent& ev) {
     for (size_t i = 0; i < taggers.size(); ++i) {
         if (ev.hasPath) {
             str = alloc::allocStringFromUTF8(ev.path);
-            // The result of `just` needs no root of its own: `tuple2` roots its arguments.
-            arg = alloc::tuple2(alloc::unboxedInt(ev.kind),
-                                alloc::boxed(alloc::just(alloc::boxed(str), true)), 0x1);
+            arg = alloc::tuple2(alloc::unboxedInt(ev.kind), alloc::boxed(alloc::shortJust(str)), 0x1);
         } else {
-            arg = alloc::tuple2(alloc::unboxedInt(ev.kind), alloc::boxed(alloc::nothing()), 0x1);
+            arg = alloc::tuple2(alloc::unboxedInt(ev.kind), alloc::boxed(alloc::shortNothing()), 0x1);
         }
         {
             // The message goes on in the kind the tagger returns it in, since a message type that wraps one Int, Float

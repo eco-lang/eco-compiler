@@ -1,19 +1,18 @@
 module SubstInnerLetUnboxedTest exposing (main)
 
 {-| An inner `let` of a local function without a type annotation, where the function is used at a
-type with an unboxed field, compiled with the `subst` monomorphization engine.
+type with an unboxed field.
 
 The element type of `order` is one type variable in the type of `order` itself and another in the
 type of the inner `keyed`. An engine that binds only the first reads the raw Int in each pair of
 `keyed` as a pointer, and the program aborts when `List.sortBy` compares two of them.
 
-The CHECK lines give the sorted list and the sum of its Ints. The JIT harness compiles the program
-with the `subst` engine, as the CONFIG line asks; the other runners ignore that line and use the
-default engine.
+The CHECK lines give the sorted list and the sum of its Ints. The substitution engine once had this
+fault. The test ran it natively until 2026-12-28; since then native code is made with the solver
+engine only (invariant MONO_053).
 
 -}
 
--- CONFIG: { "mono": { "engine": "subst" } }
 -- CHECK: sorted: [(1,"c"),(2,"b"),(3,"a")]
 -- CHECK: sum: 6
 

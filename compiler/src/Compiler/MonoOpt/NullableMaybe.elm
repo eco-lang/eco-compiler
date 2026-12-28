@@ -39,7 +39,6 @@ import Compiler.IR.Kernel.Visibility as Visibility
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.MonoOpt.KernelVisible as KernelVisible
-import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Data.NonEmptyList as NE
 import Dict
 import Set
@@ -219,8 +218,7 @@ censusClass t =
 
 `candidates` counts the candidates of `choose`, before any of them is left out.
 One that is left out is counted under the first reason that applies: `excludedKv`
-if kernel code can see it, `excludedMeets` if it meets a differing type, and
-`excludedRecursive` if it is left without a null word, because of a cycle or
+if kernel code can see it, and `excludedRecursive` if it is left without a null word, because of a cycle or
 because it is nested too deeply. `testsRewritten` also counts tests that were for the
 constructor without fields already.
 
@@ -229,7 +227,6 @@ type alias NullStats =
     { candidates : Int
     , nullable : Int
     , excludedKv : Int
-    , excludedMeets : Int
     , excludedRecursive : Int
     , testsRewritten : Int
     }
@@ -245,8 +242,6 @@ renderStats s =
         ++ String.fromInt s.candidates
         ++ " admissible types made nullable; excluded kernel-visible "
         ++ String.fromInt s.excludedKv
-        ++ ", meeting another view "
-        ++ String.fromInt s.excludedMeets
         ++ ", recursive "
         ++ String.fromInt s.excludedRecursive
         ++ "; rewrote "
@@ -297,14 +292,14 @@ and rewrites its decision trees, as `rewriteStep` does.
 
 The expressions that build a value or read its payload are left as they are. They
 take the nullable form in code generation, from the graph's `repr.nullable`. The
-types in `kv` and `meets` must be written as this graph has them.
+types in `kv` must be written as this graph has them.
 
 -}
-run : { userTypes : Bool } -> KernelVisible.KvSet -> List RepresentationMeets.Meet -> Mono.MonoGraph -> ( Mono.MonoGraph, NullStats )
-run opts kv meets (Mono.MonoGraph g) =
+run : { userTypes : Bool } -> KernelVisible.KvSet -> Mono.MonoGraph -> ( Mono.MonoGraph, NullStats )
+run opts kv (Mono.MonoGraph g) =
     let
         choice =
-            choose opts kv meets g.ctorShapes
+            choose opts kv g.ctorShapes
 
         ( nodes1, rewritten ) =
             if Mono.layoutMapIsEmpty choice.nullable then
@@ -369,16 +364,14 @@ A candidate is a `Maybe`, or with `userTypes` another Maybe-shaped type that is
 not kernel-owned, whose payload is an `admissiblePayload`. It is left out if:
 
   - `kv` holds it, so that kernel code may build or read it;
-  - `meets` pairs it with a type of another layout key, since one value could then
-    be read in two representations;
   - no null word can be found for it, because its payload leads back to it through
     nullable types or because it is nested too deeply.
 
 `assignNullWords` gives the null words.
 
 -}
-choose : { userTypes : Bool } -> KernelVisible.KvSet -> List RepresentationMeets.Meet -> Mono.LayoutMap (List Mono.CtorShape) -> Choice
-choose opts kv meets ctorShapes =
+choose : { userTypes : Bool } -> KernelVisible.KvSet -> Mono.LayoutMap (List Mono.CtorShape) -> Choice
+choose opts kv ctorShapes =
     let
         admissibleCands : List ( Mono.MonoType, ( Info, Mono.MonoType ) )
         admissibleCands =
@@ -425,46 +418,8 @@ choose opts kv meets ctorShapes =
         notKv =
             List.filter (\( key, _ ) -> not (KernelVisible.isVisibleInstance kv key)) admissibleCands
 
-        candKeys =
-            List.map Tuple.first notKv |> Mono.layoutSetFromList
-
-        isCand t =
-            case t of
-                Mono.MCustom _ _ _ ->
-                    Mono.layoutSetMember t candKeys
-
-                _ ->
-                    False
-
-        excluded =
-            List.foldl
-                (\m acc ->
-                    if (isCand m.a || isCand m.b) && not (Mono.eqKeyLayout m.a m.b) then
-                        acc
-                            |> (if isCand m.a then
-                                    Mono.layoutSetInsert m.a
-
-                                else
-                                    identity
-                               )
-                            |> (if isCand m.b then
-                                    Mono.layoutSetInsert m.b
-
-                                else
-                                    identity
-                               )
-
-                    else
-                        acc
-                )
-                Mono.layoutSetEmpty
-                meets
-
-        unexcluded =
-            List.filter (\( key, _ ) -> not (Mono.layoutSetMember key excluded)) notKv
-
         ( nullWords, recursive ) =
-            assignNullWords (List.map (\( key, ( _, payload ) ) -> ( key, payload )) unexcluded)
+            assignNullWords (List.map (\( key, ( _, payload ) ) -> ( key, payload )) notKv)
 
         chosen =
             List.filterMap
@@ -479,7 +434,7 @@ choose opts kv meets ctorShapes =
                                 ( key, { info | info = { unplaced | nullWord = nullWord } } )
                             )
                 )
-                unexcluded
+                notKv
 
         nullable : Mono.LayoutMap Info
         nullable =
@@ -490,7 +445,6 @@ choose opts kv meets ctorShapes =
         { candidates = List.length admissibleCands
         , nullable = List.length chosen
         , excludedKv = List.length admissibleCands - List.length notKv
-        , excludedMeets = List.length notKv - List.length unexcluded
         , excludedRecursive = List.length recursive
         , testsRewritten = 0
         }

@@ -59,7 +59,7 @@ def elm_test_packages():
 STRESS_SUITES = {'stress-elm'}
 
 REGISTERED_LEGACY = {'elm', 'elm-bytes', 'eco-kernel', 'eco-system', 'elm-core', 'elm-html', 'elm-http',
-              'elm-json', 'elm-parser', 'elm-regex', 'elm-time', 'elm-url', 'elm-conformance',
+              'elm-json', 'elm-parser', 'elm-random', 'elm-regex', 'elm-time', 'elm-url', 'elm-conformance',
               'elm-compile-errors', 'eco-divergence', 'eco-mlir', 'eco-elm', 'eco-elm-bytes',
               'eco-elm-core', 'eco-elm-json', 'eco-elm-regex', 'eco-elm-conformance',
               'elm-explorations', 'eco-elm-explorations'}

@@ -33,6 +33,7 @@ bool knownFuncAttr(llvm::StringRef n) {
         "eco.gc_leaf",
         "eco.list_chunks", // Not used: it turns on chunked lists in the native lowering.
         "eco.flags_type", "eco.flags_schema",
+        "eco.ordinary_maybes", // Not used: every `Maybe` in the ordinary form is what the JVM's kernels take.
     };
     for (const char *k : known) {
         if (n == k) {

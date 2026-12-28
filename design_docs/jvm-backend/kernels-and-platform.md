@@ -226,7 +226,7 @@ A missing owner or factory prints `eco: eco/system manager '<Home>' is not imple
 
 `@__eco_register_ports` calls `registerIncomingPort(name, typeId)` and `registerOutgoingPort(name, typeId)`
 before `Platform.worker` (JVM_PORT_001). Each port is a manager keyed by its name; a name already taken by
-a manager (Time, Http, Task included) or a port prints the native collision or duplicate message and exits
+a manager (Time, Http, Task, Random included) or a port prints the native collision or duplicate message and exits
 134. An outgoing port hands a batch's payloads to its listeners last first, keeps payloads sent before the
 first subscription for it and drops later ones nobody hears. An incoming port's `Ports.send` (any thread)
 queues under a PORT hold, and an async source delivers each payload queued when the drain starts to every

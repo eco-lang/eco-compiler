@@ -45,6 +45,7 @@ functions.
 
 -}
 
+import Compiler.Config as Config
 import Compiler.Core.Annotation as A
 import Compiler.Core.Name as Name
 import Compiler.Elm.ModuleName as ModuleName
@@ -143,8 +144,11 @@ effect managers to register. `@main` carries the host flags' type id as the
 `i64` attribute `eco.flags_type` (when `Ctx.typeDescsOn`, the symbol of
 the flags type's descriptor), or `noFlagsType` when there is none, and,
 under chunked lists, the `eco.list_chunks` attribute, which tells lowering that
-the program uses chunked lists. The returned context records the registration
-kernels as kernel declarations.
+the program uses chunked lists. If `Config.ordinaryMaybes` gives a reason,
+`@main` carries it as the string attribute `eco.ordinary_maybes`, with which the
+native back end refuses the program. If it gives none, the compile crashes unless
+the types of `exchangedMaybes` are nullable. The returned context records the
+registration kernels as kernel declarations.
 
 -}
 generateMainEntry : Ctx.Context -> RuntimeTypeIds -> List Mono.PortRegistration -> Maybe Mono.SpecId -> Set.Set String -> Mono.MainInfo -> ( List MlirOp, Ctx.Context )
@@ -200,6 +204,14 @@ generateMainEntry ctx typeIds ports flagsDecoder managers mainInfo =
                     else
                         mainOp0
 
+                mainOp2 =
+                    case Config.ordinaryMaybes ctx.ecoConfig of
+                        Just reason ->
+                            { mainOp1 | attrs = Dict.insert "eco.ordinary_maybes" (StringAttr reason) mainOp1.attrs }
+
+                        Nothing ->
+                            checkExchangedMaybes ctx mainOp1
+
                 -- The host flags' type, which lowering bakes into `__eco_program_info`
                 -- so that a host can build the flags before the program starts. With type
                 -- descriptors on, it is the flags type's descriptor symbol.
@@ -216,12 +228,53 @@ generateMainEntry ctx typeIds ports flagsDecoder managers mainInfo =
                             IntAttr (Just I64) noFlagsType
 
                 mainOp =
-                    { mainOp1
+                    { mainOp2
                         | attrs =
-                            Dict.insert "eco.flags_type" flagsTypeAttr mainOp1.attrs
+                            Dict.insert "eco.flags_type" flagsTypeAttr mainOp2.attrs
                     }
             in
             ( portFnOps ++ [ mainOp ], ctx4 )
+
+
+{-| Returns `mainOp`, and crashes the compile if the program has a type of `exchangedMaybes` that is not
+nullable. A native kernel would misread its values.
+-}
+checkExchangedMaybes : Ctx.Context -> MlirOp -> MlirOp
+checkExchangedMaybes ctx mainOp =
+    let
+        isOrdinary : ( String, Mono.MonoType ) -> Bool
+        isOrdinary ( _, t ) =
+            Ctx.hasLayout "Functions.checkExchangedMaybes" ctx t
+                && (Ctx.nullableInfo "Functions.checkExchangedMaybes" ctx t == Nothing)
+    in
+    case List.filter isOrdinary exchangedMaybes of
+        [] ->
+            mainOp
+
+        ordinary ->
+            crash
+                ("Functions.checkExchangedMaybes: kernels take these types in the nullable form only, and they are not nullable: "
+                    ++ String.join ", " (List.map Tuple.first ordinary)
+                )
+
+
+{-| The `Maybe` types that the native kernels build or read in the nullable form only, with the
+helpers of runtime/src/allocator/KernelMaybe.hpp. `Visibility.kernelMaybes` says which kernel uses
+which. The result of `Bytes.decode` is not among them, since the call tells that kernel the form.
+Each comes with its Elm source.
+-}
+exchangedMaybes : List ( String, Mono.MonoType )
+exchangedMaybes =
+    let
+        maybeOf : Mono.MonoType -> Mono.MonoType
+        maybeOf payload =
+            Mono.mCustom ModuleName.maybe "Maybe" [ payload ]
+    in
+    [ ( "Maybe String", maybeOf Mono.MString )
+    , ( "Maybe ( String, String )", maybeOf (Mono.mTuple (Mono.T2 Mono.MString Mono.MString)) )
+    , ( "Maybe ( Int, Int, Int )", maybeOf (Mono.mTuple (Mono.T3 Mono.MInt Mono.MInt Mono.MInt)) )
+    , ( "Maybe { breaks : Bool, tables : Bool }", maybeOf (Mono.mRecord (Dict.fromList [ ( "breaks", Mono.MBool ), ( "tables", Mono.MBool ) ])) )
+    ]
 
 
 {-| Builds the `@__eco_register_ports` function, which registers the program's

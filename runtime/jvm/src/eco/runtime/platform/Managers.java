@@ -27,7 +27,7 @@ public final class Managers {
 
     /**
      * Declares a built-in manager: one the native runtime registers before {@code main} for every
-     * program (Time, Http, Task in that order, EffectManagerRegistry.cpp:13-22). {@code factory} runs
+     * program (Time, Http, Task, Random in that order, EffectManagerRegistry.cpp). {@code factory} runs
      * at program start, in native order, so the dispatch order of a program with several managers is
      * the native one whatever order the classes load in. {@code home} is one of
      * {@link Effects#BUILTIN_ORDER}. Any thread; normally a static initialiser.

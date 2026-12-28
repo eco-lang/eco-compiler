@@ -803,7 +803,7 @@ rewriteExpr ctx expr =
             in
             ( TOpt.If newBranches newFinal newMeta, ctx3 )
 
-        TOpt.Let def body meta ->
+        TOpt.Let grouping def body meta ->
             let
                 ( newMeta, ctx1 ) =
                     rewriteMeta ctx meta
@@ -814,7 +814,7 @@ rewriteExpr ctx expr =
                 ( newBody, ctx3 ) =
                     rewriteExpr ctx2 body
             in
-            ( TOpt.Let newDef newBody newMeta, ctx3 )
+            ( TOpt.Let grouping newDef newBody newMeta, ctx3 )
 
         TOpt.Destruct destructor body meta ->
             let

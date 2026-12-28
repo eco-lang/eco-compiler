@@ -1,8 +1,7 @@
 module PolymorphicLocalBoxedIntChoiceTest exposing (main)
 
-{-| Generic local functions used at function types must not make the program box an Int. This
-program does: it is marked as an expected failure, because the native runtime aborts with "a boxed
-Int was created".
+{-| Generic local functions used at function types must not make the program box an Int. The native
+runtime aborts with "a boxed Int was created" where one is.
 
 The shape under test is in `v20`, which uses local functions that ignore an argument, such as `q3`
 and `q19`, beside `Maybe.withDefault` at a function type. The brackets around
@@ -10,13 +9,11 @@ and `q19`, beside `Maybe.withDefault` at a function type. The brackets around
 and without them the program does not fail. Do not run elm-format on this file: it removes them.
 
 The names carry no meaning, and some of the helpers are not used. `PolymorphicLocalBoxedIntTest` is
-another program with the same failure. The fault is thought to lie in how generic local functions
-are specialized, not in lambda sets, because the program also fails with lambda sets off.
+another program that failed in the same way. The copies of the local functions were made without the
+types of `v20` around them, so the types of `pf` and `pg` were unknown in them.
 
 -}
 
--- XFAIL-NATIVE: a generic local function is given a boxed Int, aborts (REP_BOX_002)
--- SKIP-JVM: the same front-end fault
 -- CHECK: v20a: 19
 
 import Html exposing (text)

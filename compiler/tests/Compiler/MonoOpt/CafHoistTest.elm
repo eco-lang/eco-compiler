@@ -342,6 +342,8 @@ testGraph =
                     , Just ( Mono.Global home "n", fnTy )
                     ]
             , countByGlobal = Kv.empty
+            , lambdaPlaces = Dict.empty
+            , unitModules = Dict.empty
             , symbols = Array.empty
             }
         , ctorShapes = Mono.layoutMapEmpty
@@ -359,6 +361,7 @@ testGraph =
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
+        , lambdaFacts = Mono.noLambdaFacts
         , repr = Mono.emptyReprInfo
         }
 
@@ -479,6 +482,8 @@ debugGraph =
                 , reverseMapping =
                     Array.fromList (List.map (\n -> Just ( Mono.Global home n, fnTy )) names)
                 , countByGlobal = Kv.empty
+                , lambdaPlaces = Dict.empty
+                , unitModules = Dict.empty
                 , symbols = Array.empty
                 }
             , nextLambdaIndex = 17
@@ -695,6 +700,8 @@ dataGraph closed =
                         , Just ( Mono.Global home "f", fnTy )
                         ]
                 , countByGlobal = Kv.empty
+                , lambdaPlaces = Dict.empty
+                , unitModules = Dict.empty
                 , symbols = Array.empty
                 }
         }

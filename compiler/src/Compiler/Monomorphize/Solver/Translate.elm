@@ -88,6 +88,7 @@ import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Monomorphize.Analysis as Analysis
 import Compiler.Monomorphize.KernelAbi as KernelAbi
+import Compiler.Monomorphize.LambdaFacts as LambdaFacts
 import System.Crash
 import Compiler.Monomorphize.ResolveAccessorValues as ResolveAccessorValues
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (Failure(..), Step)
@@ -96,7 +97,9 @@ import Compiler.Monomorphize.Solver.LssInfer as LssInfer
 import Compiler.Monomorphize.Solver.Store as Store
 import Compiler.Monomorphize.Solver.Zonk as Zonk
 import Compiler.Monomorphize.State as State
+import Compiler.Monomorphize.TypeSubst as TypeSubst
 import Compiler.Type.UnionFind as UF
+import Data.Graph as Graph
 import Data.Map as DMap
 import Data.NonEmptyList as NE
 import Data.Set as EverySet
@@ -165,7 +168,7 @@ also kept for that census (`qSigRoot`), whatever the body.
 -}
 demandUnifyRoot : Can.Type TypeIds.MVarId -> Mono.MonoType -> TOpt.Expr TypeIds.MVarId -> Engine.S -> Engine.S
 demandUnifyRoot annCanType demand expr s0 =
-    case demandUnifyVar annCanType demand s0 of
+    case demandUnifyVar annCanType demand (encloses annCanType s0) of
         ( annVar, s1 ) ->
             let
                 -- Not limited to lambdas: a value such as `fns = [ incr, decr ]` has arrows too.
@@ -569,7 +572,7 @@ producerKey expr s =
         TOpt.Case _ _ _ _ _ ->
             "branch"
 
-        TOpt.Let _ _ _ ->
+        TOpt.Let _ _ _ _ ->
             "let"
 
         TOpt.Destruct _ _ _ ->
@@ -925,10 +928,10 @@ translateDispatch expr s0 =
             -- An update has exactly its record's type; unconnected, a let-polymorphic record's variables stay open.
             translateUpdate record updates meta.tipe (connectTypes (TOpt.typeOf record) meta.tipe s0)
 
-        TOpt.Let def body meta ->
+        TOpt.Let grouping def body meta ->
             -- Same type to the type checker, but the two occurrences can have separate set slots;
             -- see the Destruct arm.
-            translateLet def body meta.tipe (connectTypes (TOpt.typeOf body) meta.tipe s0)
+            translateLet grouping def body meta.tipe (connectTypes (TOpt.typeOf body) meta.tipe s0)
 
         TOpt.Case label root decider jumps meta ->
             case classifyAs Mono.tkClassCase meta.tipe s0 of
@@ -1759,7 +1762,7 @@ translateLocalMultiCall region name funcCanType args callCanType s0 =
         argCount =
             List.length args
     in
-    case instantiate funcCanType s0 of
+    case instantiateUse (TOpt.VarLocal name { tipe = funcCanType, tvar = Nothing }) s0 of
         ( funcVar, s1 ) ->
             case unifyParamsCollect funcVar args s1 of
                 ( argStash, s2 ) ->
@@ -3148,7 +3151,7 @@ argShapeName arg =
         TOpt.TrackedVarLocal _ _ _ ->
             "local"
 
-        TOpt.Let _ _ _ ->
+        TOpt.Let _ _ _ _ ->
             "letWrapped"
 
         TOpt.If _ _ _ ->
@@ -3539,7 +3542,7 @@ unifyParamsCollect funcVar args s0 =
                                     case maybeLM of
                                         Just _ ->
                                             -- No `injectArgLambdaMember` here: `translateArgsWith` writes the instance's member.
-                                            case instantiate (TOpt.typeOf arg) s2 of
+                                            case instantiateUse arg s2 of
                                                 ( freshVar0, s3 ) ->
                                                     case unifyStepBestEffort pParam freshVar0 s3 of
                                                         s4 ->
@@ -3551,7 +3554,7 @@ unifyParamsCollect funcVar args s0 =
                                             case numberMultiArgName arg s2 of
                                                 ( Just _, s2n ) ->
                                                     -- A let-bound number: each use gets its own copy of the type, so an `Int` use and a `Float` use do not meet.
-                                                    case instantiate (TOpt.typeOf arg) s2n of
+                                                    case instantiateUse arg s2n of
                                                         ( freshVar0, s3 ) ->
                                                             case unifyStepBestEffort pParam freshVar0 s3 of
                                                                 s4 ->
@@ -4421,8 +4424,15 @@ hold `g` partially applied. The head arrow gets the kernel's `k|` member when
 `g` is an alias of a kernel, the `c|` member when `g` is a constructor or box,
 and otherwise `g`'s own member, minted under the key of the demand with
 its sets widened. The arrow at depth `d` below it gets the partial-application
-member `p|<g>|<d>`. Arrows past the declared arity belong to whatever the body
-returns and are not touched.
+member `p|<g>|<d>`.
+
+Arrows past the declared arity belong to whatever the body returns. When `g`
+takes no function, at any stage, and its final result has none in it, they lose
+their sets: what the body returns follows from the body alone, so a set there
+says only what the user of `g` puts beside it, as in `if c then g n else h`, and
+would make another specialization of `g` for each such company. Callers know the
+functions `g` returns from its signature. When a later stage takes a function,
+the arrows are not touched, as the sets on that function are for the body to use.
 
 The declared arity is `LssInfer.declaredArityOf`, which is 1 for a definition
 with no parameters, so its head arrow is stamped too. Whatever an arrow had is
@@ -4443,8 +4453,16 @@ stampSelfSpine g monoType s0 =
             -- of a plain global reads the key.
             groundKey =
                 Just (\() -> Engine.specWidenedKeyOf (Mono.widenSets monoType))
+
+            arity =
+                LssInfer.declaredArityOf g s0
         in
-        stampSpineGo g groundKey (LssInfer.declaredArityOf g s0) 0 monoType s0
+        stampSpineGo g
+            groundKey
+            arity
+            0
+            (LambdaFacts.widenResult arity monoType)
+            s0
 
 
 {-| Stamps the arrows of `monoType`'s result spine from depth `d` up to
@@ -4828,6 +4846,58 @@ instantiate canType =
     Store.loadTypeIsolated canType
 
 
+{-| Notes the type that the `let`-bound name `name` has where it is bound (see `instantiateUse`).
+-}
+withBoundType : Name -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
+withBoundType name tipe s =
+    let
+        aux =
+            s.itemAux
+    in
+    { s | itemAux = { aux | boundTypes = Dict.insert name tipe aux.boundTypes } }
+
+
+{-| Loads the type of `use`, a reference to a let-bound function or number, as `instantiate` does. A
+type variable that the bound value's own type has too is one of an enclosing definition, and stays
+the item's: in
+
+    f : List a -> Int
+    f list =
+        let
+            get _ =
+                List.head list
+        in
+        count get
+
+the call of `count` does not say what `a` is, but `f` does.
+
+-}
+instantiateUse : TOpt.Expr TypeIds.MVarId -> Engine.S -> ( Vars.Variable, Engine.S )
+instantiateUse use s =
+    let
+        useType =
+            TOpt.typeOf use
+
+        boundType name =
+            case Dict.get name s.localCanTypes of
+                Just t ->
+                    Just t
+
+                Nothing ->
+                    Dict.get name s.itemAux.boundTypes
+    in
+    case accessedLocalName use |> Maybe.andThen boundType of
+        Just defType ->
+            let
+                own =
+                    List.map Engine.mvarIdKey (TypeSubst.collectMVarIds defType [])
+            in
+            Store.loadTypeOfUse (List.filter (\v -> List.member (Engine.mvarIdKey v) own) (TypeSubst.collectMVarIds useType [])) useType s
+
+        Nothing ->
+            instantiate useType s
+
+
 {-| Instantiates a global's type afresh, as `instantiate` does, and with LSS
 on applies the global's signature facts to the new arrows
 (`LssInfer.instantiateWithSignature`).
@@ -5177,11 +5247,27 @@ translated once under its own name (`translateTailDefSingle`); used at two or
 more, once per type (`translateTailDefInstances`).
 
 -}
-translateLet : TOpt.Def TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
-translateLet def body letCanType sTop =
+translateLet : TOpt.Grouping -> TOpt.Def TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
+translateLet grouping def body letCanType sTop =
+    case groupOf grouping def body sTop of
+        Just ( members, groupBody ) ->
+            translateGroup members groupBody letCanType sTop
+
+        Nothing ->
+            translateLetAlone def body letCanType sTop
+
+
+{-| Translates a `let` whose definition does not belong to a group of functions that call one
+another and are used at several types.
+-}
+translateLetAlone : TOpt.Def TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
+translateLetAlone def body letCanType sTop =
     case def of
         TOpt.Def region name defBody defCanType ->
-            if isFunctionType defCanType || (typeContainsCanLambda defCanType && KernelAbiFacts.hasAnyFreeVar defCanType) then
+            if opensNames name defCanType body sTop then
+                translateOpenDestructuring name defBody defCanType body letCanType sTop
+
+            else if isFunctionType defCanType || (typeContainsCanLambda defCanType && KernelAbiFacts.hasAnyFreeVar defCanType) then
                 translateLocalMultiLet name defBody body letCanType sTop
 
             else
@@ -5207,7 +5293,7 @@ translateLet def body letCanType sTop =
                             ( declType, s1 ) ->
                                 Engine.scoped (\sx -> translate body (Engine.insertVar name declType sx)) s1
                     )
-                    sTop
+                    { sTop | localCanTypes = Dict.insert name defCanType sTop.localCanTypes }
             of
                 ( ( monoBody0, entry ), s3 ) ->
                     -- Takes part in handing nested let-functions' use-site overlays up (see `flushLocalMultiEnrich`).
@@ -5219,6 +5305,268 @@ translateLet def body letCanType sTop =
 
                                 Nothing ->
                                     translateTailDefSingle name typedArgs tailBody defCanType entry monoBody letCanType s4
+
+
+{-| Returns the functions of a recursive group whose outermost `Let` is that of `def`, and the
+expression that the group's `Let`s are around.
+
+The result is `Nothing` for a `Let` that is `Alone`. It is also `Nothing` when no member's type has a
+type variable of its own: each function then has one type, and `translateLetAlone` will do.
+-}
+groupOf : TOpt.Grouping -> TOpt.Def TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Engine.S -> Maybe ( List ( Name, TOpt.Expr TypeIds.MVarId ), TOpt.Expr TypeIds.MVarId )
+groupOf grouping0 def0 body0 s =
+    let
+        ownVariable ( _, rhs ) =
+            List.any (\v -> not (Dict.member (Engine.mvarIdKey v) s.itemAux.enclosing)) (TypeSubst.collectMVarIds (TOpt.typeOf rhs) [])
+
+        go grouping def body members =
+            case ( grouping, def, body ) of
+                ( TOpt.WithNext, TOpt.Def _ name rhs _, TOpt.Let next def1 body1 _ ) ->
+                    go next def1 body1 (( name, rhs ) :: members)
+
+                ( TOpt.Alone, TOpt.Def _ name rhs _, _ ) ->
+                    ( List.reverse (( name, rhs ) :: members), body )
+
+                _ ->
+                    -- A `TailDef` is never of a group (`LocalOpt.Typed.Expression`).
+                    ( [], body )
+    in
+    case go grouping0 def0 body0 [] of
+        ( (_ :: _ :: _) as members, body ) ->
+            if List.any ownVariable members then
+                Just ( members, body )
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
+
+
+{-| Translates a group of local functions that call one another, with one copy of a function for each
+type it is used at in `body` or in a copy of a member.
+
+The body is translated first, then a copy for each recorded type, which can record further types,
+until none is new. While a member is translated its own entry is off the stack, so that a use of
+itself keeps its name, as in `buildLocalDefs`.
+-}
+translateGroup : List ( Name, TOpt.Expr TypeIds.MVarId ) -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
+translateGroup members body letCanType s0 =
+    let
+        entryOf ( name, rhs ) =
+            { defName = name
+            , instances = Mono.specMapEmpty
+            , rhsLam = rhsLamOf rhs
+            , rhsPap = Nothing
+            , grouped = True
+            , pendingEnrich = Dict.empty
+            }
+
+        count =
+            List.length members
+
+        withNames sx =
+            List.foldl
+                (\( name, rhs ) st ->
+                    case classifyAs Mono.tkClassLet (TOpt.typeOf rhs) st of
+                        ( t, st1 ) ->
+                            Engine.insertVar name t st1
+                )
+                sx
+                members
+
+        sA =
+            { s0
+                | localCanTypes = List.foldl (\( name, rhs ) acc -> Dict.insert name (TOpt.typeOf rhs) acc) s0.localCanTypes members
+                , localMulti = List.map entryOf members ++ s0.localMulti
+            }
+
+        instancesOf name st =
+            List.take count st.localMulti
+                |> List.filter (\e -> e.defName == name)
+                |> List.concatMap (\e -> Mono.specMapValues e.instances)
+
+        copy ( name, rhs ) inst st =
+            let
+                own =
+                    List.filter (\e -> e.defName == name) (List.take count st.localMulti)
+
+                others =
+                    List.filter (\e -> e.defName /= name) (List.take count st.localMulti)
+
+                outer =
+                    List.drop count st.localMulti
+
+                back st1 =
+                    { st1 | localMulti = own ++ st1.localMulti }
+
+                off =
+                    { st | localMulti = others ++ outer }
+            in
+            case retranslateAtInstance name inst.ordinal rhs inst.monoType off of
+                ( e, st1 ) ->
+                    ( Mono.MonoDef inst.freshName (MonoTraverse.renameLocal name inst.freshName e), back st1 )
+
+        allInstances st =
+            List.concatMap (\member -> List.map (Tuple.pair member) (instancesOf (Tuple.first member) st)) members
+
+        -- `parents` gives for each copy the copy that asked for it, with that one's function and type.
+        go parents built defs st =
+            let
+                before =
+                    allInstances st
+            in
+            case List.filter (\( _, inst ) -> not (Dict.member inst.freshName built)) before of
+                [] ->
+                    ( defs, st )
+
+                ( ( name, _ ) as member, inst ) :: _ ->
+                    if growsWithoutEnd name inst parents then
+                        ( defs
+                        , Engine.notePendingFailure
+                            (Engine.LimitExceeded
+                                ("polymorphic recursion cannot be monomorphized: the local function "
+                                    ++ name
+                                    ++ " calls itself, through other local functions, at ever larger types."
+                                )
+                            )
+                            st
+                        )
+
+                    else
+                        case copy member inst st of
+                            ( d, st1 ) ->
+                                go
+                                    (List.foldl
+                                        (\( _, i ) acc ->
+                                            if List.any (\( _, o ) -> o.freshName == i.freshName) before then
+                                                acc
+
+                                            else
+                                                Dict.insert i.freshName ( name, inst ) acc
+                                        )
+                                        parents
+                                        (allInstances st1)
+                                    )
+                                    (Dict.insert inst.freshName () built)
+                                    (d :: defs)
+                                    st1
+
+        growsWithoutEnd name inst parents =
+            let
+                ancestors i acc =
+                    case Dict.get i.freshName parents of
+                        Just ( n, p ) ->
+                            ancestors p
+                                (if n == name then
+                                    p.monoType :: acc
+
+                                 else
+                                    acc
+                                )
+
+                        Nothing ->
+                            acc
+
+                above =
+                    ancestors inst []
+            in
+            List.any
+                (\t1 -> Engine.strictlyContains t1 inst.monoType && List.any (\t0 -> Engine.strictlyContains t0 t1) above)
+                above
+    in
+    case Engine.scoped (\sx -> translate body (withNames sx)) sA of
+        ( monoBody, s1 ) ->
+            case go Dict.empty Dict.empty [] s1 of
+                ( defs, s2 ) ->
+                    let
+                        entries =
+                            List.take count s2.localMulti
+
+                        entry =
+                            { defName = String.join "+" (List.map Tuple.first members)
+                            , instances = Mono.specMapEmpty
+                            , rhsLam = Nothing
+                            , rhsPap = Nothing
+                            , grouped = True
+                            , pendingEnrich = List.foldl (\e acc -> Dict.union e.pendingEnrich acc) Dict.empty entries
+                            }
+
+                        wrapped =
+                            List.foldl (\d acc -> Mono.MonoLet d acc (Mono.typeOf acc)) monoBody (List.reverse (inOrderOfUse (List.reverse defs)))
+                    in
+                    case flushLocalMultiEnrich entry.defName entry [] wrapped { s2 | localMulti = List.drop count s2.localMulti } of
+                        ( expr, s3 ) ->
+                            case classifyAs Mono.tkClassLet letCanType s3 of
+                                ( letType0, s4 ) ->
+                                    ( retypeLet
+                                        (if
+                                            Mono.containsAnyMVar letType0
+                                                || (not (monoTypeMentionsEco (Mono.typeOf monoBody)) && numericLeafOnlyDiff letType0 (Mono.typeOf monoBody))
+                                         then
+                                            Mono.typeOf monoBody
+
+                                         else
+                                            letType0
+                                        )
+                                        expr
+                                    , s4
+                                    )
+
+
+{-| Orders the copies of a group so that each one comes after the ones it mentions, with those that
+mention each other next to one another. `Compiler.MonoOpt.LetGroup` finds the closures to build
+together only in that order.
+-}
+inOrderOfUse : List Mono.MonoDef -> List Mono.MonoDef
+inOrderOfUse defs =
+    let
+        nameOf def =
+            case def of
+                Mono.MonoDef n _ ->
+                    n
+
+                Mono.MonoTailDef n _ _ ->
+                    n
+
+        rhsOf def =
+            case def of
+                Mono.MonoDef _ e ->
+                    e
+
+                Mono.MonoTailDef _ _ e ->
+                    e
+
+        names =
+            Set.fromList (List.map nameOf defs)
+
+        mentioned def =
+            MonoTraverse.foldExpr
+                (\e acc ->
+                    case e of
+                        Mono.MonoVarLocal n _ ->
+                            if Set.member n names then
+                                Set.insert n acc
+
+                            else
+                                acc
+
+                        _ ->
+                            acc
+                )
+                Set.empty
+                (rhsOf def)
+    in
+    Graph.stronglyConnComp (List.map (\d -> ( d, nameOf d, Set.toList (mentioned d) )) defs)
+        |> List.concatMap
+            (\scc ->
+                case scc of
+                    Graph.AcyclicSCC d ->
+                        [ d ]
+
+                    Graph.CyclicSCC d ds ->
+                        d :: ds
+            )
 
 
 {-| Builds the `let` of a value that has been translated once.
@@ -5283,6 +5631,425 @@ mayBeOpen defCanType s =
 isOpenAt : Can.Type TypeIds.MVarId -> Engine.S -> Bool
 isOpenAt canType s =
     Mono.containsAnyMVar (Tuple.first (classifyAs Mono.tkClassLet canType s))
+
+
+{-| A name that a destructuring `let` binds: what the right-hand side is bound to, or a name
+that one of the destructors after it binds. `open` says that its type is known only from its
+uses.
+-}
+type alias Bound =
+    { name : Name
+    , path : TOpt.Path
+    , tipe : Can.Type TypeIds.MVarId
+    , open : Bool
+    }
+
+
+{-| One copy of the right-hand side of a destructuring `let`: store variables for its type and for
+the types of the bound names in it, the type each name is taken at, and the instances of the
+names (bound name, name of the instance) that are read from this copy.
+-}
+type alias Copy =
+    { slots : Dict.Dict Name Vars.Variable
+    , taken : Dict.Dict Name Mono.MonoType
+    , reads : List ( Name, Name )
+    }
+
+
+{-| Returns the names a destructuring `let` binds, in order, and the expression they are in
+scope in. The first is the name of the right-hand side.
+-}
+boundBy : Name -> Can.Type TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Engine.S -> ( List Bound, TOpt.Expr TypeIds.MVarId )
+boundBy name defCanType body s =
+    let
+        bound n path tipe =
+            { name = n, path = path, tipe = tipe, open = mayBeOpen tipe s }
+
+        go acc expr =
+            case expr of
+                TOpt.Destruct (TOpt.Destructor n path meta) inner _ ->
+                    if List.any (\b -> b.name == pathRootName path) acc then
+                        go (bound n path meta.tipe :: acc) inner
+
+                    else
+                        ( List.reverse acc, expr )
+
+                _ ->
+                    ( List.reverse acc, expr )
+    in
+    go [ bound name (TOpt.Root name) defCanType ] body
+
+
+{-| Tells whether a `let` takes its value apart and binds a name whose type only the uses of
+the name say. A value made of numbers only is left to `translateNumberMultiLet`.
+-}
+opensNames : Name -> Can.Type TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Engine.S -> Bool
+opensNames name defCanType body s =
+    case body of
+        TOpt.Destruct (TOpt.Destructor _ path _) _ _ ->
+            (pathRootName path == name)
+                && List.any .open (List.drop 1 (Tuple.first (boundBy name defCanType body s)))
+                && not (Tuple.first (isNumberMultiEligible defCanType s))
+
+        _ ->
+            False
+
+
+{-| Translates a `let` that takes a value apart, as `let ( get, set ) = rhs in body`, where the
+type of a name is known only from its uses.
+
+The body is translated first, and each use of such a name records its type. The right-hand side is
+then translated once for each combination of types that is needed: as long as the recorded types fit
+one type of the right-hand side, as they do when each name is used at one type, there is one
+copy.
+-}
+translateOpenDestructuring : Name -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
+translateOpenDestructuring name defBody defCanType letBody letCanType s0 =
+    let
+        ( members, body ) =
+            boundBy name defCanType letBody s0
+    in
+    case translateUsesOf members body (connectTypes (TOpt.typeOf body) letCanType s0) of
+        ( ( monoBody0, entries0 ), s1 ) ->
+            let
+                ( monoBody, entries ) =
+                    Dict.foldl
+                        (\n entry ( b, acc ) -> mergeInstances b entry |> Tuple.mapSecond (\e -> Dict.insert n e acc))
+                        ( monoBody0, Dict.empty )
+                        entries0
+            in
+            case Engine.foldlS (placeMember members entries monoBody) [] members s1 of
+                ( placed, s2 ) ->
+                    case (if List.isEmpty placed then newCopy members s2 |> Tuple.mapFirst List.singleton else ( placed, s2 )) of
+                        ( copies, s3 ) ->
+                            case Engine.foldlS (buildCopy members entries defBody) ( [], Dict.empty ) (List.indexedMap Tuple.pair copies) s3 of
+                                ( ( wrapsRev, types ), s4 ) ->
+                                    case classifyAs Mono.tkClassLet letCanType s4 of
+                                        ( letType0, s5 ) ->
+                                            let
+                                                withSets =
+                                                    if s5.env.lss.enabled then
+                                                        overlayLocalMultiUses Dict.empty types monoBody
+
+                                                    else
+                                                        monoBody
+
+                                                letType =
+                                                    if
+                                                        Mono.containsAnyMVar letType0
+                                                            || (not (monoTypeMentionsEco (Mono.typeOf monoBody)) && numericLeafOnlyDiff letType0 (Mono.typeOf monoBody))
+                                                    then
+                                                        Mono.typeOf monoBody
+
+                                                    else
+                                                        letType0
+                                            in
+                                            ( List.foldl (\wrap acc -> wrap acc) withSets wrapsRev |> retypeLet letType, s5 )
+
+
+{-| Translates `body` with the uses of each open name recorded, and returns it with what was
+recorded, by name.
+-}
+translateUsesOf : List Bound -> TOpt.Expr TypeIds.MVarId -> Step ( Mono.MonoExpr, Dict.Dict Name Engine.NumberMultiEntry )
+translateUsesOf members body s0 =
+    let
+        bind member s =
+            case classifyAs Mono.tkClassDestr member.tipe s of
+                ( t, s1 ) ->
+                    Engine.insertVar member.name t s1
+
+        go rest s =
+            case rest of
+                [] ->
+                    Tuple.mapFirst (\e -> ( e, Dict.empty )) (Engine.scoped (\sx -> translate body (List.foldl bind sx members)) s)
+
+                member :: others ->
+                    if member.open then
+                        case Engine.withLocalMulti Nothing Nothing member.name (go others) (withBoundType member.name member.tipe s) of
+                            ( ( ( e, entries ), entry ), s1 ) ->
+                                case flushLocalMultiEnrich member.name entry [] e s1 of
+                                    ( e1, s2 ) ->
+                                        ( ( e1, Dict.insert member.name entry entries ), s2 )
+
+                    else
+                        go others s
+    in
+    go members s0
+
+
+{-| Adds what is read from the bound name `member` to the copies: each instance of an open name,
+or the name itself when its type is known, to the first copy that can have that type.
+-}
+placeMember : List Bound -> Dict.Dict Name Engine.NumberMultiEntry -> Mono.MonoExpr -> Bound -> List Copy -> Step (List Copy)
+placeMember members entries monoBody member copies s0 =
+    if member.open then
+        case Dict.get member.name entries of
+            Just entry ->
+                case
+                    Engine.foldlS (\inst acc -> placeRead members member.name inst.freshName inst.monoType acc)
+                        copies
+                        (List.sortBy .ordinal (Mono.specMapValues entry.instances))
+                        s0
+                of
+                    ( placed, s1 ) ->
+                        -- A `case` reads a name at its own type without a reference to it. The first
+                        -- instance has the name itself, and then has that type too, since such a name
+                        -- is not generalized.
+                        if not (List.any (\i -> i.freshName == member.name) (Mono.specMapValues entry.instances)) && readAsRoot member.name monoBody then
+                            case classifyAs Mono.tkClassDestr member.tipe s1 of
+                                ( t, s2 ) ->
+                                    placeRead members member.name member.name t placed s2
+
+                        else
+                            ( placed, s1 )
+
+            Nothing ->
+                ( copies, s0 )
+
+    else if pathIsRoot member.path then
+        ( copies, s0 )
+
+    else
+        case classifyAs Mono.tkClassDestr member.tipe s0 of
+            ( t, s1 ) ->
+                placeRead members member.name member.name t copies s1
+
+
+{-| Tells whether a `case` or a destructor in `body` reads from the variable `name` itself.
+-}
+readAsRoot : Name -> Mono.MonoExpr -> Bool
+readAsRoot name body =
+    MonoTraverse.foldExpr
+        (\e acc ->
+            acc
+                || (case e of
+                        Mono.MonoCase _ root _ _ _ ->
+                            root == name
+
+                        Mono.MonoDestruct (Mono.MonoDestructor _ path _) _ _ ->
+                            MonoTraverse.pathRoot path == name
+
+                        Mono.MonoVarLocal n _ ->
+                            n == name
+
+                        _ ->
+                            False
+                   )
+        )
+        False
+        body
+
+
+{-| Tells whether a path is a variable itself and not a part of it.
+-}
+pathIsRoot : TOpt.Path -> Bool
+pathIsRoot path =
+    case path of
+        TOpt.Root _ ->
+            True
+
+        _ ->
+            False
+
+
+{-| Adds the read of the bound name `name` at type `t`, whose name in the output is `instance`, to the
+first of `copies` that can have that type, or to a new copy.
+-}
+placeRead : List Bound -> Name -> Name -> Mono.MonoType -> List Copy -> Step (List Copy)
+placeRead members name instance t copies s0 =
+    let
+        read copy =
+            { copy | reads = ( name, instance ) :: copy.reads, taken = Dict.insert name t copy.taken }
+    in
+    case copies of
+        [] ->
+            case newCopy members s0 of
+                ( copy, s1 ) ->
+                    ( [ read copy ], Tuple.second (takeAt name t copy s1) )
+
+        copy :: rest ->
+            case Dict.get name copy.taken of
+                Just taken ->
+                    if Mono.eqKeyLayout taken t then
+                        ( read copy :: rest, s0 )
+
+                    else
+                        placeRead members name instance t rest s0 |> Tuple.mapFirst ((::) copy)
+
+                Nothing ->
+                    case takeAt name t copy s0 of
+                        ( True, s1 ) ->
+                            ( read copy :: rest, s1 )
+
+                        ( False, s1 ) ->
+                            placeRead members name instance t rest { s1 | store = s0.store } |> Tuple.mapFirst ((::) copy)
+
+
+{-| Gives the slot of `name` in `copy` the type `t`, and tells whether it can have it.
+-}
+takeAt : Name -> Mono.MonoType -> Copy -> Step Bool
+takeAt name t copy s0 =
+    case Dict.get name copy.slots of
+        Just slot ->
+            case Store.monoTypeToVarS t s0 of
+                ( var, s1 ) ->
+                    Store.unifyStep slot var s1
+
+        Nothing ->
+            ( False, s0 )
+
+
+{-| Returns a copy with type variables of its own (but see `knownIn`). The types of all bound names are instantiated
+together, since one variable can be in several of them.
+-}
+newCopy : List Bound -> Step Copy
+newCopy members s0 =
+    let
+        joint =
+            List.foldr (\m acc -> Can.TTuple m.tipe acc Nothing) Can.TUnit members
+
+        slotsOf rest var acc s =
+            case rest of
+                [] ->
+                    ( acc, s )
+
+                m :: others ->
+                    case Engine.liftIO (UF.get var) s of
+                        ( desc, s1 ) ->
+                            case desc.content of
+                                Vars.Structure (Vars.Tuple1 a b _) ->
+                                    slotsOf others b (Dict.insert m.name a acc) s1
+
+                                _ ->
+                                    ( acc, s1 )
+    in
+    case knownIn (TypeSubst.collectMVarIds joint []) s0 of
+        ( known, sK ) ->
+            case Store.loadTypeOfUse known joint sK of
+                ( var, s1 ) ->
+                    case slotsOf members var Dict.empty s1 of
+                        ( slots, s2 ) ->
+                            ( { slots = slots, taken = Dict.empty, reads = [] }, s2 )
+
+
+{-| Returns those of the type variables whose type the item's store knows. They belong to an enclosing
+definition, so all copies share them.
+-}
+knownIn : List TypeIds.MVarId -> Step (List TypeIds.MVarId)
+knownIn ids s0 =
+    List.foldl
+        (\id ( acc, s ) ->
+            case classifyAs Mono.tkClassMisc (Can.TVar id) s of
+                ( t, s1 ) ->
+                    ( if Mono.containsAnyMVar t then
+                        acc
+
+                      else
+                        id :: acc
+                    , s1
+                    )
+        )
+        ( [], s0 )
+        ids
+
+
+{-| Translates the right-hand side for one copy, and returns functions that put its definition and
+the destructors that read from it around an expression, and the types of the instances.
+-}
+buildCopy : List Bound -> Dict.Dict Name Engine.NumberMultiEntry -> TOpt.Expr TypeIds.MVarId -> ( Int, Copy ) -> ( List (Mono.MonoExpr -> Mono.MonoExpr), Dict.Dict Name Mono.MonoType ) -> Step ( List (Mono.MonoExpr -> Mono.MonoExpr), Dict.Dict Name Mono.MonoType )
+buildCopy members entries defBody ( index, copy ) ( wraps0, types0 ) s0 =
+    let
+        -- The name that the other destructors of this copy read a bound name from.
+        rootOf member =
+            if index == 0 && not (Dict.member member.name entries) then
+                member.name
+
+            else
+                member.name ++ "$r" ++ String.fromInt index
+
+        roots =
+            Dict.fromList (List.map (\m -> ( m.name, rootOf m )) members)
+
+        readsOf member =
+            List.filter (\( n, _ ) -> n == member.name) (List.reverse copy.reads) |> List.map Tuple.second
+
+        -- Bound names that are read, or that one that is needed is read from.
+        needed =
+            List.foldr
+                (\m acc ->
+                    if Dict.member m.name acc || not (List.isEmpty (readsOf m)) then
+                        Dict.insert (pathRootName m.path) () (Dict.insert m.name () acc)
+
+                    else
+                        acc
+                )
+                Dict.empty
+                members
+
+        asRoot member =
+            List.any (\m -> not (pathIsRoot m.path) && pathRootName m.path == member.name && Dict.member m.name needed) members
+
+        destruct member ( wraps, types ) s =
+            let
+                path =
+                    replacePathRoot (Maybe.withDefault member.name (Dict.get (pathRootName member.path) roots)) member.path
+
+                names =
+                    EverySet.toList
+                        (EverySet.fromList identity
+                            (readsOf member
+                                ++ (if asRoot member then
+                                        [ rootOf member ]
+
+                                    else
+                                        []
+                                   )
+                            )
+                        )
+            in
+            if List.isEmpty names then
+                ( ( wraps, types ), s )
+
+            else
+                case specializePath path s of
+                    ( monoPath, s1 ) ->
+                        let
+                            t =
+                                Mono.getMonoPathType monoPath
+                        in
+                        ( ( List.foldl (\n acc -> (\e -> Mono.MonoDestruct (Mono.MonoDestructor n monoPath t) e (Mono.typeOf e)) :: acc) wraps names
+                          , List.foldl (\n acc -> Dict.insert n t acc) types names
+                          )
+                        , List.foldl (\n sx -> Engine.insertVar n t sx) s1 names
+                        )
+    in
+    case ( members, List.head members |> Maybe.andThen (\m -> Dict.get m.name copy.slots) ) of
+        ( root :: others, Just rootVar ) ->
+            case Store.zonkToMono rootVar s0 of
+                ( rootType, s1 ) ->
+                    case retranslateAtInstance root.name index defBody rootType s1 of
+                        ( value, s2 ) ->
+                            let
+                                t =
+                                    Mono.typeOf value
+
+                                define n e =
+                                    \inner -> Mono.MonoLet (Mono.MonoDef n e) inner (Mono.typeOf inner)
+
+                                rootWraps =
+                                    List.foldl (\n acc -> define n (Mono.MonoVarLocal (rootOf root) t) :: acc)
+                                        (define (rootOf root) value :: wraps0)
+                                        (readsOf root)
+
+                                rootTypes =
+                                    List.foldl (\n acc -> Dict.insert n t acc) types0 (readsOf root)
+                            in
+                            Engine.scoped
+                                (\sx -> Engine.foldlS destruct ( rootWraps, rootTypes ) others (Engine.insertVar (rootOf root) t sx))
+                                s2
+
+        _ ->
+            ( ( wraps0, types0 ), s0 )
 
 
 {-| Returns the name of a `let` in `ItemAux.openLets`: the bound name and where the
@@ -5432,7 +6199,7 @@ translateTailDefSingle name typedArgs tailBody defCanType entry monoBody letCanT
         ( maybeAnnVar, s5 ) =
             case singleInstance of
                 Just instType ->
-                    case Store.loadTypeS defCanType s4 of
+                    case Store.loadTypeS defCanType (encloses defCanType s4) of
                         ( annVar, sL1 ) ->
                             case Store.monoTypeToVarS instType sL1 of
                                 ( demandVar, sL2 ) ->
@@ -5523,8 +6290,8 @@ retranslateTailAtInstance name ord typedArgs tailBody defCanType instType s0 =
     case Engine.localInstanceTagFor ord s0 of
         ( instTag, sOuter ) ->
             let
-                ( extensions, sT ) =
-                    knownExtensions sOuter
+                ( known, sT ) =
+                    knownVariables sOuter
 
                 clearedA =
                     Engine.clearedAux sT.itemAux
@@ -5537,7 +6304,7 @@ retranslateTailAtInstance name ord typedArgs tailBody defCanType instType s0 =
                         ( annVar, sx1 ) ->
                             case Store.monoTypeToVarS instType sx1 of
                                 ( demandVar, sx2 ) ->
-                                    case tailDefBindingTypes (Just annVar) typedArgs defCanType (poisonTailCallChangedParams name typedArgs tailBody annVar (seedExtensions extensions (unifyStepBestEffort annVar demandVar sx2))) of
+                                    case tailDefBindingTypes (Just annVar) typedArgs defCanType (poisonTailCallChangedParams name typedArgs tailBody annVar (seedVariables known (unifyStepBestEffort annVar demandVar (encloses defCanType sx2)))) of
                                         ( ( monoParams, defType ), sx3 ) ->
                                             case
                                                 withLoopFrame typedArgs
@@ -5652,9 +6419,17 @@ type variables. Each other recorded type gets a copy named `n$v<k>`, translated
 again at that type (`buildFloatDefs`). The eager definition is outermost and the
 copies are nested inside it.
 
+The eager definition is left out when there is a copy and the `let` body does not
+use the bare name. The value is then computed once for each type it is needed at,
+which shows when computing it has an effect, such as `Debug.log`.
+
 -}
 translateNumberMultiLet : Name -> TOpt.Expr TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
-translateNumberMultiLet name defBody body letCanType s0 =
+translateNumberMultiLet name defBody body letCanType sOuter =
+    let
+        s0 =
+            withBoundType name (TOpt.typeOf defBody) sOuter
+    in
     case translate defBody s0 of
         ( eagerBody, s1 ) ->
             case
@@ -5683,10 +6458,25 @@ translateNumberMultiLet name defBody body letCanType s0 =
                                             else
                                                 letType0
 
-                                        bodyWithFloats =
-                                            List.foldl (\d acc -> Mono.MonoLet d acc (Mono.typeOf acc)) monoBody (List.reverse floatDefs)
+                                        eagerDef =
+                                            Mono.MonoDef name eagerBody
+
+                                        ( outerDef, innerDefs ) =
+                                            case floatDefs of
+                                                [] ->
+                                                    ( eagerDef, [] )
+
+                                                first :: rest ->
+                                                    if exprReferencesLocal name monoBody then
+                                                        ( eagerDef, floatDefs )
+
+                                                    else
+                                                        ( first, rest )
+
+                                        bodyWithInner =
+                                            List.foldl (\d acc -> Mono.MonoLet d acc (Mono.typeOf acc)) monoBody (List.reverse innerDefs)
                                     in
-                                    ( Mono.MonoLet (Mono.MonoDef name eagerBody) bodyWithFloats letType, s6 )
+                                    ( Mono.MonoLet outerDef bodyWithInner letType, s6 )
 
 
 {-| Returns a definition for each recorded instance of a let-bound number
@@ -5743,8 +6533,8 @@ because the item's variables mean nothing in the scratch store.
 retranslateWithTag : Int -> Maybe ( Name, TypeIds.SrcLambdaId, Int ) -> TOpt.Expr TypeIds.MVarId -> Mono.MonoType -> Step Mono.MonoExpr
 retranslateWithTag instTag retranslating defBody instType sOuter =
     let
-        ( extensions, s0 ) =
-            knownExtensions sOuter
+        ( known, s0 ) =
+            knownVariables sOuter
 
         clearedA =
             Engine.clearedAux s0.itemAux
@@ -5753,52 +6543,72 @@ retranslateWithTag instTag retranslating defBody instType sOuter =
             { s0 | store = Engine.freshStore, memo = Dict.empty, revMemo = Array.empty, itemAux = { clearedA | currentLocalInstance = instTag, retranslating = retranslating } }
 
         step =
-            \sx -> translate defBody (seedExtensions extensions (demandUnifyRoot (TOpt.typeOf defBody) instType defBody sx))
+            \sx -> translate defBody (seedVariables known (demandUnifyRoot (TOpt.typeOf defBody) instType defBody sx))
     in
     case step sFresh of
         ( monoExpr, s1 ) ->
             ( monoExpr, { s1 | store = s0.store, memo = s0.memo, revMemo = s0.revMemo, itemAux = Engine.restoredAux s0.itemAux s1.itemAux } )
 
 
-{-| Returns the record extensions whose fields the item's store has, each with those
-fields as a record, for a scratch store to start from (`seedExtensions`).
+{-| Notes that the code translated from here on is inside a definition of type `canType`, whose
+type variables are fixed there.
 -}
-knownExtensions : Engine.S -> ( List ( TypeIds.MVarId, Mono.MonoType ), Engine.S )
-knownExtensions s0 =
-    Dict.foldl
-        (\_ extVar ( acc, s ) ->
-            case classifyAs Mono.tkClassMisc (Can.TVar extVar) s of
-                ( (Mono.MRecord _) as fields, s1 ) ->
-                    ( ( extVar, fields ) :: acc, s1 )
+encloses : Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
+encloses canType s =
+    case TypeSubst.collectMVarIds canType [] of
+        [] ->
+            s
 
-                ( _, s1 ) ->
+        ids ->
+            let
+                aux =
+                    s.itemAux
+            in
+            { s | itemAux = { aux | enclosing = List.foldl (\i acc -> Dict.insert (Engine.mvarIdKey i) i acc) aux.enclosing ids } }
+
+
+{-| Returns what the item's store knows of the type variables of the enclosing definitions and of
+the extensions of records, for a scratch store to start from (`seedVariables`).
+-}
+knownVariables : Engine.S -> ( List ( TypeIds.MVarId, Mono.MonoType ), Engine.S )
+knownVariables s0 =
+    Dict.foldl
+        (\key var ( acc, s ) ->
+            case classifyAs Mono.tkClassMisc (Can.TVar var) s of
+                ( Mono.MVar _ _, s1 ) ->
                     ( acc, s1 )
+
+                ( Mono.MRecord fields, s1 ) ->
+                    ( ( var, Mono.MRecord fields ) :: acc, s1 )
+
+                ( t, s1 ) ->
+                    if Dict.member key s0.itemAux.enclosing then
+                        ( ( var, t ) :: acc, s1 )
+
+                    else
+                        ( acc, s1 )
         )
         ( [], s0 )
-        s0.itemAux.extVars
+        (Dict.union s0.itemAux.enclosing s0.itemAux.extVars)
 
 
-{-| Gives record extensions of the enclosing definition the fields that
-`knownExtensions` found, in the scratch store an inner function is translated in.
-
-A scratch store starts without the values of the enclosing definition's type variables.
-Any other variable is then seen to be unknown, and the type of the value it belongs to
-is used instead. A record whose extension is unknown cannot be told from a record with
-no more fields, and reading a field of it at the wrong place gives a wrong value.
-
+{-| Gives the type variables that `knownVariables` found their types, in the scratch store an inner
+definition is translated in. A scratch store starts without them, and a part of the inner definition
+that has such a variable, and that neither its own type nor a variable in scope fixes, would be seen
+to have an unknown type.
 -}
-seedExtensions : List ( TypeIds.MVarId, Mono.MonoType ) -> Engine.S -> Engine.S
-seedExtensions extensions s0 =
+seedVariables : List ( TypeIds.MVarId, Mono.MonoType ) -> Engine.S -> Engine.S
+seedVariables known s0 =
     List.foldl
-        (\( extVar, fields ) s ->
-            case Store.loadTypeS (Can.TVar extVar) s of
+        (\( id, t ) s ->
+            case Store.loadTypeS (Can.TVar id) s of
                 ( var, s1 ) ->
-                    case Store.monoTypeToVarS fields s1 of
-                        ( fieldsVar, s2 ) ->
-                            unifyStepBestEffort var fieldsVar s2
+                    case Store.monoTypeToVarS t s1 of
+                        ( tVar, s2 ) ->
+                            unifyStepBestEffort var tVar s2
         )
         s0
-        extensions
+        known
 
 
 {-| Tells whether a `let` definition of type `defCanType` should be specialized
@@ -6855,7 +7665,16 @@ translateLetUses name defBody body s0 =
 body, as `translateLocalMultiLet` describes.
 -}
 finishLocalMultiLet : Name -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> ( ( Mono.MonoExpr, Engine.NumberMultiEntry ), Engine.S ) -> ( Mono.MonoExpr, Engine.S )
-finishLocalMultiLet name defBody letCanType ( ( monoBody, entry ), s3 ) =
+finishLocalMultiLet name defBody letCanType ( ( monoBody0, entry0 ), s3 ) =
+    let
+        -- A copy of a function costs nothing when it runs, but one of a value is computed again.
+        ( monoBody, entry ) =
+            if exprIsLambda defBody then
+                ( monoBody0, entry0 )
+
+            else
+                mergeInstances monoBody0 entry0
+    in
     case buildLocalDefs name defBody entry s3 of
         ( instanceDefs, s4 ) ->
             case flushLocalMultiEnrich name entry instanceDefs monoBody s4 of
@@ -6877,6 +7696,160 @@ finishLocalMultiLet name defBody letCanType ( ( monoBody, entry ), s3 ) =
                                 |> retypeLet letType
                             , s6
                             )
+
+
+{-| Drops the instances of a value that need no copy of their own, and gives their uses in
+`body` the name and type of another instance:
+
+  - one whose type is laid out like that of another one;
+  - one whose type still has a type variable, when every use of it reads a field that has the same
+    type in the other instance. In `( r.f 1, r.n )` the second use does not say what the type of
+    `r.f` is.
+
+A dropped instance's uses then count as uses of the other one, so each step starts afresh.
+
+-}
+mergeInstances : Mono.MonoExpr -> Engine.NumberMultiEntry -> ( Mono.MonoExpr, Engine.NumberMultiEntry )
+mergeInstances body0 entry =
+    let
+        fits body inst target =
+            (inst.ordinal /= target.ordinal)
+                && (Mono.eqKeyLayout inst.monoType target.monoType
+                        || (Mono.containsAnyMVar inst.monoType && onlyReadsFields inst target body)
+                   )
+
+        go body instances =
+            case firstFit body instances (List.reverse instances) of
+                Just ( inst, target ) ->
+                    go (moveUses (Dict.singleton inst.freshName target) body)
+                        (List.filter (\i -> i.ordinal /= inst.ordinal) instances)
+
+                Nothing ->
+                    ( body, instances )
+
+        firstFit body instances candidates =
+            case candidates of
+                [] ->
+                    Nothing
+
+                inst :: rest ->
+                    case List.filter (fits body inst) instances of
+                        target :: _ ->
+                            Just ( inst, target )
+
+                        [] ->
+                            firstFit body instances rest
+
+        all =
+            List.sortBy .ordinal (Mono.specMapValues entry.instances)
+
+        ( merged, kept ) =
+            go body0 all
+    in
+    if List.length kept == List.length all then
+        ( body0, entry )
+
+    else
+        ( merged, { entry | instances = List.foldl (\i acc -> Mono.specMapInsert i.monoType i acc) Mono.specMapEmpty kept } )
+
+
+{-| Tells whether each use of the instance `inst` in `body` reads a field whose type is the same in
+the instance `target`. The use in the captures of a closure counts for those inside it.
+-}
+onlyReadsFields : Engine.NumberInstance -> Engine.NumberInstance -> Mono.MonoExpr -> Bool
+onlyReadsFields inst target body =
+    let
+        isUse e =
+            case e of
+                Mono.MonoVarLocal n _ ->
+                    n == inst.freshName
+
+                _ ->
+                    False
+
+        count expr acc =
+            case expr of
+                Mono.MonoVarLocal n _ ->
+                    if n == inst.freshName then
+                        acc + 1
+
+                    else
+                        acc
+
+                Mono.MonoRecordAccess record field t ->
+                    if isUse record then
+                        case target.monoType of
+                            Mono.MRecord fields ->
+                                case Dict.get field fields of
+                                    Just ft ->
+                                        if Mono.eqKeyLayout t (Hash.value ft) then
+                                            acc - 1
+
+                                        else
+                                            acc
+
+                                    Nothing ->
+                                        acc
+
+                            _ ->
+                                acc
+
+                    else
+                        acc
+
+                Mono.MonoClosure info _ _ ->
+                    acc - List.length (List.filter (\( _, e, _ ) -> isUse e) info.captures)
+
+                _ ->
+                    acc
+    in
+    MonoTraverse.foldExpr count 0 body == 0
+
+
+{-| Gives each use of an instance in `moved` the name and type of the instance it is mapped to,
+also where a closure captures it. A closure that then captures one name twice keeps the first.
+-}
+moveUses : Dict.Dict Name Engine.NumberInstance -> Mono.MonoExpr -> Mono.MonoExpr
+moveUses moved body =
+    MonoTraverse.mapExpr
+        (\expr ->
+            case expr of
+                Mono.MonoVarLocal n _ ->
+                    Dict.get n moved |> Maybe.map (\i -> Mono.MonoVarLocal i.freshName i.monoType)
+
+                Mono.MonoClosure info inner t ->
+                    if List.any (\( n, _, _ ) -> Dict.member n moved) info.captures then
+                        Just
+                            (Mono.MonoClosure
+                                { info
+                                    | captures =
+                                        List.foldl
+                                            (\( n, e, u ) acc ->
+                                                let
+                                                    name =
+                                                        Dict.get n moved |> Maybe.map .freshName |> Maybe.withDefault n
+                                                in
+                                                if List.any (\( other, _, _ ) -> other == name) acc then
+                                                    acc
+
+                                                else
+                                                    ( name, e, u ) :: acc
+                                            )
+                                            []
+                                            info.captures
+                                            |> List.reverse
+                                }
+                                inner
+                                t
+                            )
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+        )
+        body
 
 
 {-| Returns the expression with the type of its outermost `MonoLet` replaced

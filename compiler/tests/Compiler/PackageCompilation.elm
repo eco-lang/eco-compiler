@@ -614,7 +614,7 @@ monomorphize entry results =
                 (\r env ->
                     let
                         moduleTypeEnv =
-                            TypeEnv.fromCanonical r.canonical
+                            TypeEnv.fromCanonical [] r.canonical
                     in
                     Data.Map.insert ModuleName.toComparableCanonical moduleTypeEnv.home moduleTypeEnv env
                 )
@@ -638,6 +638,7 @@ monomorphize entry results =
                 |> Result.andThen (\( g, _ ) -> Steps.checkStageArity g)
                 |> Result.andThen Steps.checkDynamic
                 |> Result.andThen Steps.checkPortTypes
+                |> Result.andThen Steps.checkNatives
                 |> Result.andThen (Steps.checkLayout cfg)
                 |> Result.andThen (Steps.representation cfg globalTypeEnv >> Result.map Tuple.first)
                 |> Result.mapError MonomorphizeError

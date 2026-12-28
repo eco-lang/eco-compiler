@@ -962,8 +962,8 @@ With `arityRaise` on, some staged specializations are raised first
 (`Mono.widenSets`), because raising removes closures that annotations elsewhere
 can still name.
 
-The result's `callEdges`, `specHasEffects`, `specValueUsed` and `listCallbacks`
-are empty. Its `nextLambdaIndex` is past every lambda id given to a
+The result's `callEdges`, `specHasEffects`, `specValueUsed`, `listCallbacks` and
+`lambdaFacts` are empty. Its `nextLambdaIndex` is past every lambda id given to a
 copied closure. Every other field of the graph is passed through.
 
 -}
@@ -1330,6 +1330,7 @@ optimizeNodes nodesList ctx main registry ctorShapes ports flagsDecoder flagsTyp
         , nameCensus = nameCensus
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
+        , lambdaFacts = Mono.noLambdaFacts
         , repr = repr
         }
     , metrics

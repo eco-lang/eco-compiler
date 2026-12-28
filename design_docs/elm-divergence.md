@@ -577,9 +577,11 @@ written against 32 bits.*
 
 ### 5.6 `Random`
 
-`elm/random` seeds are built from Int and Bitwise operations. Unless both match Elm exactly,
-`Random.step` gives different sequences for the same seed. Tests that hard-code seeds would
-break. *TODO: run elm/random's PCG implementation against JS output. Depends on 5.5.*
+`elm/random` seeds are built from Int and Bitwise operations. Both are 64-bit in eco, so
+`Random.step` gives different sequences for the same seed than Elm does: `shiftRightZfBy 0` does not
+cut a state to 32 bits, and products above 2^53 are exact. Programs and tests that hard-code seeds
+and expect Elm's numbers break (`test/eco-divergence/src/RandomStepTest.elm`). `Random.generate`
+starts from the clock, so it has no fixed numbers to compare. Depends on 5.5.
 
 ### 5.7 Unicode version of `Char` predicates
 

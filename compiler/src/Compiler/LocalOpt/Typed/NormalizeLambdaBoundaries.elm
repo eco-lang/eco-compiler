@@ -268,8 +268,8 @@ renameExpr env expr =
             in
             TOpt.If (List.map renBranch branches) (ren final) meta
 
-        TOpt.Let def body meta ->
-            TOpt.Let (renameDef env def) (renameExpr (removeNames [ defName def ] env) body) meta
+        TOpt.Let grouping def body meta ->
+            TOpt.Let grouping (renameDef env def) (renameExpr (removeNames [ defName def ] env) body) meta
 
         TOpt.Destruct destructor body meta ->
             let
@@ -541,7 +541,7 @@ normalizeExpr expr ctx =
             in
             ( rebuildLambda kind finalParams finalBody lambdaMeta, ctx2 )
 
-        TOpt.Let def body letMeta ->
+        TOpt.Let grouping def body letMeta ->
             let
                 ( d, ctx1 ) =
                     normalizeDef def ctx
@@ -549,7 +549,7 @@ normalizeExpr expr ctx =
                 ( b, ctx2 ) =
                     norm body ctx1
             in
-            ( TOpt.Let d b letMeta, ctx2 )
+            ( TOpt.Let grouping d b letMeta, ctx2 )
 
         TOpt.Case label root decider jumps caseMeta ->
             let
@@ -748,11 +748,11 @@ the chain that is not a `let`.
 `acc` holds definitions in reverse order.
 
 -}
-peelLets : TOpt.Expr Name -> List (TOpt.Def Name) -> ( List (TOpt.Def Name), TOpt.Expr Name )
+peelLets : TOpt.Expr Name -> List ( TOpt.Grouping, TOpt.Def Name ) -> ( List ( TOpt.Grouping, TOpt.Def Name ), TOpt.Expr Name )
 peelLets expr acc =
     case expr of
-        TOpt.Let def inner _ ->
-            peelLets inner (def :: acc)
+        TOpt.Let grouping def inner _ ->
+            peelLets inner (( grouping, def ) :: acc)
 
         _ ->
             ( List.reverse acc, expr )
@@ -761,10 +761,10 @@ peelLets expr acc =
 {-| Wraps `innerBody` in one `let` per definition, the first definition
 outermost. Every `let` carries the metadata of the expression directly inside it.
 -}
-rebuildLets : List (TOpt.Def Name) -> TOpt.Expr Name -> TOpt.Expr Name
+rebuildLets : List ( TOpt.Grouping, TOpt.Def Name ) -> TOpt.Expr Name -> TOpt.Expr Name
 rebuildLets defs innerBody =
     List.foldr
-        (\def body -> TOpt.Let def body (TOpt.metaOf body))
+        (\( grouping, def ) body -> TOpt.Let grouping def body (TOpt.metaOf body))
         innerBody
         defs
 
@@ -789,7 +789,7 @@ tryNormalizeLetBoundary :
 tryNormalizeLetBoundary outerParams body =
     case peelLets body [] of
         ( defs, TOpt.TrackedFunction _ innerParams innerBody _ ) ->
-            if List.isEmpty defs || not (List.all isCheapDef defs) then
+            if List.isEmpty defs || not (List.all (Tuple.second >> isCheapDef) defs) then
                 Nothing
 
             else

@@ -264,10 +264,10 @@ exprCaptures scope expr =
             exprCaptures scope
     in
     case expr of
-        TOpt.Let (TOpt.Def _ n bound _) body _ ->
+        TOpt.Let _ (TOpt.Def _ n bound _) body _ ->
             bindAll scope [ n ] (\inner -> exprCaptures inner bound ++ exprCaptures inner body)
 
-        TOpt.Let (TOpt.TailDef _ n args tailBody _ _) body _ ->
+        TOpt.Let _ (TOpt.TailDef _ n args tailBody _ _) body _ ->
             bindAll scope
                 [ n ]
                 (\withName ->

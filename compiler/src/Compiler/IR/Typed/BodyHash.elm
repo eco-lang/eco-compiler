@@ -868,8 +868,8 @@ expr e acc =
         TOpt.If branches final m ->
             acc |> word 19 |> list (\( c, b ) a -> a |> expr c |> expr b) branches |> expr final |> meta m
 
-        TOpt.Let d body m ->
-            acc |> word 20 |> def d |> expr body |> meta m
+        TOpt.Let grouping d body m ->
+            acc |> word 20 |> bool (grouping == TOpt.WithNext) |> def d |> expr body |> meta m
 
         TOpt.Destruct d body m ->
             acc |> word 21 |> destructor d |> expr body |> meta m

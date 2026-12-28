@@ -47,6 +47,7 @@
 #include "HttpRequestLayout.hpp"
 #include "allocator/Heap.hpp"
 #include "allocator/HeapHelpers.hpp"
+#include "allocator/KernelMaybe.hpp"
 #include "allocator/RuntimeExports.h"
 #include "allocator/StringOps.hpp"
 #include "allocator/Allocator.hpp"
@@ -464,9 +465,8 @@ HPointer buildProgress(bool isUpload, uint64_t now, uint64_t total) {
         cf[0] = boxed(rec);
         return custom(PROGRESS_SENDING, cf, 0);
     }
-    HPointer size = (total > 0)
-        ? justKind(unboxedInt(static_cast<i64>(total)), /*kind=Int*/1)
-        : nothing();
+    // ordinary Maybe: Maybe Int, an unboxed payload
+    HPointer size = (total > 0) ? justKind(unboxedInt(static_cast<i64>(total)), /*kind=Int*/1) : nothing();
     Elm::StackRootGuard sg(&size);
     // The unboxed Int `received` comes before the boxed `size`: kind 01 in slot 0.
     std::vector<Unboxable> rf(2);
@@ -736,9 +736,8 @@ ExtractedRequest extractRequest(HPointer requestHP) {
         out.pod.timeoutMs = static_cast<long>(mt->values[0].f);
     }
 
-    void* trPtr = resolveOrNull(req->values[REQ_TRACKER].p);
-    if (trPtr) {
-        out.trackerHP = static_cast<Custom*>(trPtr)->values[0].p;
+    if (const std::optional<HPointer> tracker = alloc::shortPayload(req->values[REQ_TRACKER].p)) {
+        out.trackerHP = *tracker;
         out.tracked = true;
     }
 

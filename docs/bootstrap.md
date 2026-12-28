@@ -2,8 +2,8 @@
 
 The Eco compiler bootstraps through 9 stages:
 - Stages 1–4 produce a fixed-point JS compiler.
-- Stage 5 uses it to emit MLIR for the native code path, with the light `subst`
-  monomorphization engine.
+- Stage 5 uses it to emit MLIR for the native code path, with lambda-set
+  specialization (LSS) off, which saves memory on Node.
 - Stage 6 compiles that MLIR to a native front-end executable for the host.
 - Stage 7 uses the native compiler to re-emit itself with the optimizing
   default engine (solver + LSS), and Stage 8 verifies a native fixed point.
@@ -15,11 +15,11 @@ The Eco compiler bootstraps through 9 stages:
 
 | MLIR | Produced by | Mono engine | Lowered into |
 |---|---|---|---|
-| `eco-compiler.mlir` | Stage 5 (`eco-boot-2.js`, Node) | `subst` (`ECO_MONO_ENGINE=subst`, set by the recipe) | Stage 6 `eco-compiler` only |
+| `eco-compiler.mlir` | Stage 5 (`eco-boot-2.js`, Node) | solver, without LSS (`ECO_MONO_ENGINE=solver`, `ECO_MONO_LSS=0`, set by the recipe) | Stage 6 `eco-compiler` only |
 | `eco-compiler-boot.mlir` | Stage 7a (`eco-compiler`, native) | default: solver + LSS | Stage 7b `eco-compiler-boot` **and** Stage 9 `eco` |
 | `eco-compiler-boot-2.mlir` | Stage 8a (`eco-compiler-boot`, native) | default: solver + LSS | Stage 8b `eco-compiler-boot-2` (fixed-point check only) |
 
-Stage 5 uses `subst` because it is the lightest engine on the Node heap, and its
+Stage 5 leaves LSS out because that needs the least memory on Node, and its
 only job is a *correct* native front-end. Its output is less optimized than
 solver + LSS, so nothing that ships is built from it.
 
@@ -123,7 +123,8 @@ The fixed-point verified compiler compiles itself to MLIR, exercising the
 native code-generation path.
 - The recipe first wipes any stale `.ecot` typed-object caches, which
   Stages 2–4 do not invalidate.
-- It runs with `ECO_MONO_ENGINE=subst`, which keeps Node's heap pressure down.
+- It runs with `ECO_MONO_LSS=0`, which keeps Node's memory use down (9.0 GB
+  resident at the peak, measured 2026-12-28).
 - This MLIR is used only to build the Stage 6 front-end.
 
 ```bash
@@ -189,7 +190,7 @@ binary called `eco` — the user-facing drop-in replacement for `elm make`. Afte
 9 there is one tool to install, not three.
 
 It reuses Stage 7a's optimized `eco-compiler-boot.mlir`. This is the MLIR whose
-lowering passed the Stage 8 fixed point, not Stage 5's `subst`-engine output.
+lowering passed the Stage 8 fixed point, not Stage 5's output without LSS.
 - **9a:** CMake runs `eco-boot-native --emit=obj
   --internalize-keep=eco_main,__eco_init_globals` on that MLIR, gated on the
   Stage 8c stamp.

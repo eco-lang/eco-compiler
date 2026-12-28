@@ -625,7 +625,7 @@ another outline than their own.
 -}
 loadWithOutline : Reporting.Style -> BW.Scope -> FilePath -> Maybe String -> Maybe String -> Maybe Pkg.Name -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> ( String, Bytes ) -> Task Never (Result Exit.Details Details)
 loadWithOutline style scope root maybeBuildDir maybeConfigHash maybeKernelPackage needsTypedOpt showPackageErrors locals registryPolicy elmJson =
-    File.readBinary detailsDecoder (Stuff.detailsWithBuildDir root maybeBuildDir)
+    File.readBinaryOfVersion detailsOfOtherVersion detailsDecoder (Stuff.detailsWithBuildDir root maybeBuildDir)
         |> Task.andThen (handleCachedDetails style scope root maybeBuildDir maybeConfigHash maybeKernelPackage needsTypedOpt showPackageErrors locals registryPolicy elmJson)
 
 
@@ -1544,7 +1544,7 @@ rebuilds them.
 checkArtifactCache : VerifyDepContext -> Task Never Dep
 checkArtifactCache ctx =
     if ctx.needsTypedOpt then
-        File.readBinary typedArtifactCacheDecoder (Stuff.typedPackageArtifacts ctx.cache ctx.pkg ctx.vsn)
+        File.readBinaryOfVersion typedArtifactsOfOtherVersion typedArtifactCacheDecoder (Stuff.typedPackageArtifacts ctx.cache ctx.pkg ctx.vsn)
             |> Task.andThen (handleTypedArtifactCache ctx)
 
     else
@@ -2717,11 +2717,17 @@ endpointDecoder =
 
 {-| Encodes project details in the format of `d.dat`, whose first byte is the
 version of the format.
+
+The second byte is the version of the format of typed graphs. Details made before that
+format changed count as stale: reusing them would skip the check of the packages'
+`typed-artifacts.dat`, and the build would then stop at files it cannot read.
+
 -}
 detailsEncoder : Details -> Bytes.Encode.Encoder
 detailsEncoder (Details detailsData) =
     Bytes.Encode.sequence
         [ Bytes.Encode.unsignedInt8 detailsFormatVersion
+        , Bytes.Encode.unsignedInt8 TOpt.typedGraphFormatVersion
         , BE.string detailsData.outlineHash
         , validOutlineEncoder detailsData.outline
         , BE.stdDict ModuleName.rawEncoder localEncoder detailsData.locals
@@ -2736,12 +2742,13 @@ detailsEncoder (Details detailsData) =
 
 
 {-| A decoder for project details in the format `detailsEncoder` writes. It
-fails on details stored in another format version, so that `load` makes them
-afresh.
+fails on details stored in another format version, or when typed graphs had
+another one, so that `load` makes them afresh.
 -}
 detailsDecoder : Bytes.Decode.Decoder Details
 detailsDecoder =
     detailsFormatVersionDecoder
+        |> Bytes.Decode.andThen (\() -> TOpt.formatVersionDecoder)
         |> Bytes.Decode.andThen (\() -> BD.string)
         |> Bytes.Decode.andThen
             (\outlineHash ->
@@ -2794,7 +2801,7 @@ layout fail to decode rather than decoding into the wrong values.
 -}
 detailsFormatVersion : Int
 detailsFormatVersion =
-    4
+    5
 
 
 {-| A decoder that reads the format-version byte and fails unless it is
@@ -2811,6 +2818,16 @@ detailsFormatVersionDecoder =
                 else
                     Bytes.Decode.fail
             )
+
+
+{-| A decoder that tells from the two version bytes of `d.dat` whether another
+version of the compiler wrote it.
+-}
+detailsOfOtherVersion : Bytes.Decode.Decoder Bool
+detailsOfOtherVersion =
+    Bytes.Decode.map2 (\details typedGraph -> details /= detailsFormatVersion || typedGraph /= TOpt.typedGraphFormatVersion)
+        Bytes.Decode.unsignedInt8
+        Bytes.Decode.unsignedInt8
 
 
 {-| Encodes the dependencies' interfaces, as stored in `i.dat` and `d.dat`.
@@ -2921,6 +2938,17 @@ typedArtifactCacheDecoder =
         (BD.stdDict ModuleName.rawDecoder I.dependencyInterfaceDecoder)
         TOpt.globalGraphDecoder
         TypeEnv.globalTypeEnvDecoder
+
+
+{-| A decoder that tells whether another version of the compiler wrote a
+`typed-artifacts.dat`, from the version that its typed graph begins with.
+-}
+typedArtifactsOfOtherVersion : Bytes.Decode.Decoder Bool
+typedArtifactsOfOtherVersion =
+    Bytes.Decode.map3 (\_ _ typedGraph -> typedGraph /= TOpt.typedGraphFormatVersion)
+        (BD.everySet toComparableFingerprint fingerprintDecoder)
+        (BD.stdDict ModuleName.rawDecoder I.dependencyInterfaceDecoder)
+        Bytes.Decode.unsignedInt8
 
 
 {-| A decoder for the typed graph and type environment in `typed-artifacts.dat`, with

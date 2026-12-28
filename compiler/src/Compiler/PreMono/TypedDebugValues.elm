@@ -124,18 +124,35 @@ run state graph =
 
 
 {-| Rewrites the expressions of a `Define`, a `TrackedDefine` or a `Cycle`. A
-`Define` or `TrackedDefine` whose whole body is a kernel reference is returned as
-it is, and so is a node of any other kind.
+`Define` or `TrackedDefine` whose whole body is a reference to a kernel other than
+`Debug` is returned as it is, and so is a node of any other kind.
 -}
 rewriteNode : Ctx -> TOpt.Node TypeIds.MVarId -> ( TOpt.Node TypeIds.MVarId, Ctx )
 rewriteNode ctx node =
     case node of
-        TOpt.Define (TOpt.VarKernel _ _ _ _ _) _ _ ->
-            ( node, ctx )
+        TOpt.Define (TOpt.VarKernel _ _ home _ _) _ _ ->
+            if home == "Debug" then
+                rewriteDefine ctx node
 
-        TOpt.TrackedDefine _ (TOpt.VarKernel _ _ _ _ _) _ _ ->
-            ( node, ctx )
+            else
+                ( node, ctx )
 
+        TOpt.TrackedDefine _ (TOpt.VarKernel _ _ home _ _) _ _ ->
+            if home == "Debug" then
+                rewriteDefine ctx node
+
+            else
+                ( node, ctx )
+
+        _ ->
+            rewriteDefine ctx node
+
+
+{-| Rewrites the uses of the `Debug` kernels in one node, also when the node is nothing but such a kernel.
+-}
+rewriteDefine : Ctx -> TOpt.Node TypeIds.MVarId -> ( TOpt.Node TypeIds.MVarId, Ctx )
+rewriteDefine ctx node =
+    case node of
         TOpt.Define expr deps meta ->
             Tuple.mapFirst (\e -> TOpt.Define e deps meta) (rewriteExpr ctx expr)
 
@@ -228,7 +245,7 @@ rewriteExpr ctx expr =
             in
             ( TOpt.If newBranches newFinal meta, ctx2 )
 
-        TOpt.Let def body meta ->
+        TOpt.Let grouping def body meta ->
             let
                 ( newDef, ctx1 ) =
                     rewriteDef ctx def
@@ -236,7 +253,7 @@ rewriteExpr ctx expr =
                 ( newBody, ctx2 ) =
                     rewriteExpr ctx1 body
             in
-            ( TOpt.Let newDef newBody meta, ctx2 )
+            ( TOpt.Let grouping newDef newBody meta, ctx2 )
 
         TOpt.Destruct destructor body meta ->
             Tuple.mapFirst (\b -> TOpt.Destruct destructor b meta) (rewriteExpr ctx body)
@@ -519,7 +536,7 @@ partialLog ctx region ref label callMeta =
                                 TOpt.typeOf label
                         in
                         ( TOpt.VarLocal labelName (plainMeta labelType)
-                        , \e -> TOpt.Let (TOpt.Def region labelName label labelType) e (TOpt.metaOf e)
+                        , \e -> TOpt.Let TOpt.Alone (TOpt.Def region labelName label labelType) e (TOpt.metaOf e)
                         , { ctx1 | fresh = ctx1.fresh + 1 }
                         )
 

@@ -282,15 +282,15 @@ public final class PlatformServicesTest {
         t.ok("isRegistered", Managers.isRegistered("q") && !Managers.isRegistered("zz"));
         worker(f -> Shapes.tuple2(i(0), Platform.batch(NIL)), (msg, model) -> Shapes.tuple2(msg, Platform.batch(NIL)),
                 m -> Platform.batch(NIL));
-        // Expected: the libstdc++ orders for keys Time Http Task a..z (NativeHashOrderTest), letters only.
-        t.eq("setupEffects order (managers_)", letters("y x z w t v s r q o m l Time a n k d Task Http b u p h c i f g e j"),
+        // Expected: the libstdc++ orders for keys Time Http Task Random a..z (NativeHashOrderTest), letters only.
+        t.eq("setupEffects order (managers_)", letters("z i j c p u b Http Random y Task d k h n e a f Time g l m q r s o v t w x"),
                 setup);
         List<String> first = dispatch.subList(0, Math.min(26, dispatch.size()));
         List<String> second = dispatch.size() > 26 ? dispatch.subList(26, dispatch.size()) : List.of();
         t.eq("first dispatch order (effectsScratch_)",
-                letters("j e g f i c h p u b Http Task d k n a y r l x m z w s v t q o Time"), first);
+                letters("x d k Random y Http b Task p u n h c j i z w e a f Time g l m q r s v o t"), first);
         t.eq("second dispatch order (scratch after clear)",
-                letters("j e g f i c h p u b Http Task d k n a Time l m o q r s v t w z x y"), second);
+                letters("x w t v o s r q m l g Time f a e n h k d Task y Random Http b u p c j i z"), second);
 
         // --- Cmd and Sub through a Java manager; subscriptions re-evaluated after each update -----------
         reset();

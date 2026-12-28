@@ -285,7 +285,7 @@ type alias Body =
 -}
 formatVersion : Int
 formatVersion =
-    4
+    7
 
 
 {-| Writes the two parts of a hash as floats. Each part is below 2^52, so a

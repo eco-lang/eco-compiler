@@ -678,12 +678,14 @@ uint64_t Eco_Kernel_Tensor_inverse(uint64_t tw) {
         std::vector<double> inv(nn);
         std::vector<double> work(2 * nn);
         for (size_t i = 0; i < nn; i++) a[i] = ops::readF64(dt, tensorData(t), static_cast<i64>(i));
+        // ordinary Maybe: Maybe Tensor, a kernel-owned payload
         if (!ops::inverseGaussJordan(a.data(), inv.data(), work.data(), n)) return enc(alloc::nothing());
         Shape s = ops::shapeOf(t);
         u8* out;
         HPointer r = ops::newTensor(dt, s, &out);
         for (size_t i = 0; i < nn; i++) ops::writeFromF64(dt, out, static_cast<i64>(i), inv[i]);
         // `just` allocates, and roots the tensor itself while it does.
+        // ordinary Maybe: Maybe Tensor, a kernel-owned payload
         return enc(alloc::just(alloc::boxed(r), true));
     )
 }

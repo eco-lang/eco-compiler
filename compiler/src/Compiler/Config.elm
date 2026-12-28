@@ -3,6 +3,7 @@ module Compiler.Config exposing
     , NativeConfig, ParallelOpt(..), defaultNative, parallelOptFromString, parallelOptToString
     , default, devDefaults, decoder, decoderWith, hash, clamp, stringTemplatesOn
     , ProfileSetting, jvmProfile, forJvm
+    , ordinaryMaybes
     , InlineName, parseInlineName
     , ReprConfig, defaultRepr
     , BorrowConfig, BorrowReify(..), CafHoistConfig, NamesConfig, UnitCache(..), CacheLimits, defaultCacheLimits, typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine(..), SpecLimits, defaultLimits, defaultLss, monoEngineFromString
@@ -54,6 +55,7 @@ order swap their values and still compile.
 @docs NativeConfig, ParallelOpt, defaultNative, parallelOptFromString, parallelOptToString
 @docs default, devDefaults, decoder, decoderWith, hash, clamp, stringTemplatesOn
 @docs ProfileSetting, jvmProfile, forJvm
+@docs ordinaryMaybes
 @docs InlineName, parseInlineName
 @docs ReprConfig, defaultRepr
 @docs BorrowConfig, BorrowReify, CafHoistConfig, NamesConfig, UnitCache, CacheLimits, defaultCacheLimits, typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine, SpecLimits, defaultLimits, defaultLss, monoEngineFromString
@@ -1167,6 +1169,29 @@ jvmProfile =
 forJvm : EcoConfig -> EcoConfig
 forJvm cfg =
     List.foldl (\s c -> s.set s.value c) cfg jvmProfile
+
+
+{-| Returns why a program compiled with `cfg` holds every `Maybe` in the ordinary form, as the end of a
+sentence, and `Nothing` if it does not.
+
+The native kernels build and read some `Maybe` types in the nullable form only
+(runtime/src/allocator/KernelMaybe.hpp), so such a program cannot run natively. Code generation puts
+the text on `@main`, and the native back end refuses the program with it. The JVM's kernels use the
+ordinary form, and `jvmProfile` turns the others off.
+
+Only the solver engine keeps every type, which the choice of a form needs.
+
+-}
+ordinaryMaybes : EcoConfig -> Maybe String
+ordinaryMaybes cfg =
+    if cfg.mono.engine /= EngineSolver then
+        Just "it was compiled with another monomorphization engine than `solver` (setting mono.engine, or ECO_MONO_ENGINE)"
+
+    else if not cfg.repr.nullableMaybe then
+        Just "it was compiled with the setting repr.nullableMaybe off, as for the JVM"
+
+    else
+        Nothing
 
 
 {-| Returns `l` with `chunks` set to `b`.

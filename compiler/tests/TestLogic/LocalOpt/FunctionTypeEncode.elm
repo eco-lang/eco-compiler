@@ -190,7 +190,7 @@ collectExprFunctionTypeChecks context expr =
             List.concatMap (\( c, t ) -> collectExprFunctionTypeChecks context c ++ collectExprFunctionTypeChecks context t) branches
                 ++ collectExprFunctionTypeChecks context elseExpr
 
-        TOpt.Let def bodyExpr _ ->
+        TOpt.Let _ def bodyExpr _ ->
             checkDefFunctionTypes context def
                 ++ collectExprFunctionTypeChecks context bodyExpr
 

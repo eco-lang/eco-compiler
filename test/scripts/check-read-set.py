@@ -62,12 +62,12 @@ def compile_program(eco, out, mode, home, entry, inject=0):
 # The tables of the program in the solver's environment. A translation reads them through an accessor of Engine,
 # which checks that the spec's record names the fact (`Engine.ReadGuard`). Read without one: where the facts are
 # computed (ReadSet), at a read-back, whose variables were checked when their types were loaded (Store), and after
-# the work loop (Monomorphize.pruneGraph). The state file reads no fact for a translation: SpecState names the file by
-# the class of the first type variable and writes the classes of the variables of a finished node, and SpecCodec gives
-# the fresh variables of a stored item their classes. The definitions file (DefFacts) hashes the kernels' aliases whole
+# the work loop (Monomorphize.pruneGraph). The state file reads no fact for a translation: SpecState writes the
+# classes of the variables of a finished node, and SpecCodec gives the fresh variables of a stored item their classes. The definitions file (DefFacts) hashes the kernels' aliases whole
 # into its header, writes the classes of the variables of a signature, and lists the kernels for its own guard.
+# Monomorphize also hands the free locals of the lambdas to MemberNames, which names the specs after the work loop.
 TABLES = r'\benv\.(nodesById|annotationsById|superStatic|kernelAliasArities|lambdaFreeLocals|globalTypeEnv)\b'
-UNCHECKED = {'ReadSet.elm': 2, 'Store.elm': 2, 'Monomorphize.elm': 2, 'SpecState.elm': 2, 'SpecCodec.elm': 1, 'DefFacts.elm': 3}
+UNCHECKED = {'ReadSet.elm': 2, 'Store.elm': 2, 'Monomorphize.elm': 3, 'SpecState.elm': 1, 'SpecCodec.elm': 1, 'DefFacts.elm': 3}
 
 
 def raw_reads():

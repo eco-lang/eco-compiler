@@ -2,7 +2,7 @@ suite	test	gate	tier	kind	reason	noncore_kernels
 conformance	WsAutobahnClient		out	run	conformance scripts (autobahn.sh/h2spec.sh): local only, no output checks	
 eco-divergence	BenchmarkCrashInThunkTest		e2e	run		
 eco-divergence	BitwiseLargeShiftTest	G1	e2e	run		
-eco-divergence	BrowserEventsWorkerSubscriptionCrashTest		e2e	compile-error		
+eco-divergence	BrowserEventsWorkerSubscriptionTest		e2e	run		
 eco-divergence	CaseMappingDivergenceTest	G2	e2e	run		
 eco-divergence	CharAstralRoundTripTest	G1	e2e	run		
 eco-divergence	CharCaseMappedOpsTest	G2	e2e	run		
@@ -26,6 +26,7 @@ eco-divergence	HtmlLargeTreeTest		e2e	run
 eco-divergence	IntNegativeZeroTest	G1	e2e	run		
 eco-divergence	JsonValueEqualityDivergenceTest		e2e	run		
 eco-divergence	LinearAlgebraRecordOrderTest		e2e	run		
+eco-divergence	LocalMutualRecursionGrowingTypeTest		e2e	compile-error		
 eco-divergence	MarkdownAdjacentBlockquotesTest		e2e	run		
 eco-divergence	MarkdownBackslashHardBreakTest		e2e	run		
 eco-divergence	MarkdownBareUrlTest		e2e	run		
@@ -57,6 +58,7 @@ eco-divergence	PortDirectBuildNoCfiTest		e2e	run
 eco-divergence	PortDirectBuildTest		e2e	run		
 eco-divergence	PortTypeTaskTest		e2e	compile-error		
 eco-divergence	PortUnbuiltCtorTest		e2e	run		
+eco-divergence	RandomStepTest		e2e	run		
 eco-divergence	RegexCatchRootingTest		e2e	run		
 eco-divergence	RemainderByZeroTest	G1	e2e	run		
 eco-divergence	ShaderInLambdasReturnedByCaseTest		e2e	run		
@@ -65,6 +67,7 @@ eco-divergence	TimeZoneNamePathTzTest		e2e	run
 eco-divergence	TimeZoneNamePosixTzTest		e2e	run		
 eco-divergence	TypeMismatchResultUsedAtTwoTypesTest		e2e	compile-error		
 eco-divergence	TypeVarNameCollisionTest	G1	e2e	run		
+eco-divergence	UnsupportedManagerTest		e2e	run		
 eco-divergence	WebGLToHtmlCanvasTest		e2e	run		
 eco-divergence	WideClosureArity2047Test	G1	e2e	run		
 eco-divergence	WideCtor1100Test	G1	e2e	run		
@@ -170,6 +173,7 @@ eco-elm	LssGroundStandaloneTest	G1	e2e	run
 eco-elm	LssInstanceQualTest	G1	e2e	run		
 eco-elm	LssInstanceTagCollisionTest	G1	e2e	run		
 eco-elm	LssKeyedFanoutTest	G1	e2e	run		
+eco-elm	LssLambdaOwnParameterTest		e2e	run		
 eco-elm	LssLayoutQualMemberTest	G1	e2e	run		
 eco-elm	LssMixedSigHonestyTest	G1	e2e	run		
 eco-elm	LssSharedSpecJoinTest	G1	e2e	run		
@@ -699,6 +703,7 @@ eco-system	SystemEnvironmentWorkerTest		e2e	run
 eco-system	SystemExitTaskAfterWriteTest		e2e	run		
 eco-system	SystemExitTaskCodeTest		e2e	run		
 eco-system	SystemProgramTest		e2e	run		
+eco-system	SystemSubTest		e2e	run		
 eco-system	TerminalOnResizeTest		e2e	run		
 eco-system	TerminalTest		e2e	run		
 eco-system	UdpBindNoReactorTest		e2e	run		
@@ -790,6 +795,7 @@ elm	CaseMultiFieldExtractTest	G1	e2e	run
 elm	CaseNestedCtorTest	G1	e2e	run		
 elm	CaseNestedRecordAccessTest	G1	e2e	run		
 elm	CaseNestedTest	G1	e2e	run		
+elm	CaseOnBuiltValueLayoutsTest		e2e	run		
 elm	CaseOrderTest	G1	e2e	run		
 elm	CaseResultTest	G1	e2e	run		
 elm	CaseReturnFunctionTest	G1	e2e	run		
@@ -915,6 +921,7 @@ elm	DebugValueContextTest	G1	e2e	run
 elm	DecisionTreeAdvancedDeepNestingWithFallbackTest	G1	e2e	run		
 elm	DeepNestStressTest	G1	e2e	run		
 elm	DestructCaptureTest	G1	e2e	run		
+elm	DestructuredFunctionTwoTypesTest		e2e	run		
 elm	DestructuredOpenFunctionTest		e2e	run		
 elm	DictDiffFoldlStringKeysTest	G1	e2e	run		
 elm	DictMapStagedCaptureTest	G1	e2e	run		
@@ -1044,6 +1051,7 @@ elm	JoinpointABI23Majority3FlatTest	G1	e2e	run
 elm	JsonEncodeBigStringTest		e2e	run		
 elm	KernelCallOverAppliedTest	G1	e2e	run		
 elm	KernelCallbackGlobalRefLambdaSetTest		e2e	run		
+elm	KernelValueHoldsFunctionTest		e2e	run		
 elm	KnownCtorCaseTest	G1	e2e	run		
 elm	LambdaBoundaryCaptureTest	G1	e2e	run		
 elm	LambdaCaseBoundaryTest	G1	e2e	run		
@@ -1072,6 +1080,7 @@ elm	LetNumberBoxedSilentMiscompileTest	G1	e2e	run
 elm	LetNumberCaseLetTest	G1	e2e	run		
 elm	LetNumberCaseTuple3Test	G1	e2e	run		
 elm	LetNumberClosureInRecordTest	G1	e2e	run		
+elm	LetNumberComputedOnceTest		e2e	run		
 elm	LetNumberContainerDualTest	G1	e2e	run		
 elm	LetNumberCustomTriple3Test	G1	e2e	run		
 elm	LetNumberCustomTypeTest	G1	e2e	run		
@@ -1116,6 +1125,7 @@ elm	LetNumberTupleSecondTest	G1	e2e	run
 elm	LetNumberTupleToFnTest	G1	e2e	run		
 elm	LetNumberUnionBranchTest	G1	e2e	run		
 elm	LetNumberWildcardSlotTest	G1	e2e	run		
+elm	LetOpenValueReadOnceTest		e2e	run		
 elm	LetRecClosureTest	G1	e2e	run		
 elm	LetRecMultiArgTest	G1	e2e	run		
 elm	LetSeparatedStagingTest	G1	e2e	run		
@@ -1160,7 +1170,12 @@ elm	ListSortByKindPreservationTest	G1	e2e	run
 elm	ListSortWithFloatCompareTest	G1	e2e	run		
 elm	ListSortWithKindPreservationTest	G1	e2e	run		
 elm	ListTakeDropTest	G1	e2e	run		
+elm	LocalInGenericFunctionTypesTest		e2e	run		
+elm	LocalManyCopiesBoxedTest		e2e	run		
+elm	LocalManyCopiesCaptureFunctionsTest		e2e	run		
+elm	LocalManyCopiesParameterTest		e2e	run		
 elm	LocalMultiNonTailRecTest	G1	e2e	run		
+elm	LocalMutualRecursionTypesTest		e2e	run		
 elm	LocalRecCaptureBoolTest	G1	e2e	run		
 elm	LocalRecCaptureKindsTest	G1	e2e	run		
 elm	LocalRecCaptureSplitParamTest	G1	e2e	run		
@@ -1292,6 +1307,7 @@ elm	RecordNarrow09DirectCallTest	G1	e2e	run
 elm	RecordNarrow10TripleNestingTest	G1	e2e	run		
 elm	RecordNestedAccessTest	G1	e2e	run		
 elm	RecordOpenNarrowFieldIndexTest	G1	e2e	run		
+elm	RecordUpdateLetNothingTest		e2e	run		
 elm	RecordUpdatePolyFieldTest	G1	e2e	run		
 elm	RecordUpdateTest	G1	e2e	run		
 elm	RecordWithFunctionsTest	G1	e2e	run		
@@ -1578,6 +1594,7 @@ elm-bytes	DecodeMap5Test		e2e	run
 elm-bytes	DecodeMapTest		e2e	run		
 elm-bytes	DecodeMixedTupleRoundtripTest		e2e	run		
 elm-bytes	DecodeNegativeLengthTest		e2e	run		
+elm-bytes	DecodeResultFormsTest		e2e	run		
 elm-bytes	DecodeSignedInt16BETest		e2e	run		
 elm-bytes	DecodeSignedInt32BETest		e2e	run		
 elm-bytes	DecodeSignedInt8Test		e2e	run		
@@ -2177,15 +2194,24 @@ elm-parser	ParserSucceedTest		e2e	run
 elm-parser	ParserSymbolTest		e2e	run		
 elm-parser	ParserTokenTest		e2e	run		
 elm-parser	ParserVariableTest		e2e	run		
+elm-random	RandomCharMsgTest		e2e	run		
+elm-random	RandomFloatMsgTest		e2e	run		
+elm-random	RandomGenerateOrderTest		e2e	run		
+elm-random	RandomGenerateTest		e2e	run		
+elm-random	RandomGenerateValuesTest		e2e	run		
+elm-random	RandomIntMsgTest		e2e	run		
+elm-random	RandomMaybeMsgTest		e2e	run		
 elm-regex	RegexContainsTest		e2e	run		
 elm-regex	RegexFindTest		e2e	run		
 elm-regex	RegexFromStringTest		e2e	run		
 elm-regex	RegexNeverTest		e2e	run		
 elm-regex	RegexSplitTest		e2e	run		
+elm-regex	SubmatchFormsTest		e2e	run		
 elm-time	TimeEveryTest		e2e	run		
 elm-time	TimeHereTzUtcTest		e2e	run		
 elm-time	TimePartsTest		e2e	run		
 elm-time	TimePosixTest		e2e	run		
+elm-url	PercentDecodeFormsTest		e2e	run		
 elm-url	UrlPercentDecodeTest		e2e	run		
 elm-url	UrlPercentEncodeTest		e2e	run		
 elm-url	UrlRoundTripTest		e2e	run		

@@ -27,7 +27,9 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
 import Compiler.Monomorphize.Solver.MemberNames as MemberNames
 import Compiler.MonoOpt.AbiCloning as AbiCloning
+import Compiler.MonoOpt.LambdaHome as LambdaHome
 import Data.BitSet as BitSet
+import Data.Map
 import Dict exposing (Dict)
 import Expect
 import Kv
@@ -73,7 +75,7 @@ suite =
                         StableHash.finish (StableHash.string ("L" ++ holder) StableHash.init)
 
                     hashesFor lam =
-                        case MemberNames.nameSpecsWithoutMembers (Dict.singleton lam holder) (graph Dict.empty []) (graph Dict.empty []) of
+                        case MemberNames.nameSpecsWithoutMembers noProgram (Dict.singleton lam holder) (graph Dict.empty []) (graph Dict.empty []) of
                             Mono.MonoGraph g ->
                                 g.lssMemberHashes
                 in
@@ -84,6 +86,13 @@ suite =
 
 
 -- ====== FIXTURE MACHINERY ======
+
+
+{-| A program without definitions.
+-}
+noProgram : MemberNames.Program
+noProgram =
+    { nodes = Data.Map.empty, freeLocals = Array.empty, annotations = Data.Map.empty, typeEnv = Data.Map.empty }
 
 
 {-| The lambda-set member of the first node's closure in the unswapped graph.
@@ -183,11 +192,18 @@ run hashes nodes =
     Tuple.first (AbiCloning.abiCloningPass False False False (graph hashes nodes))
 
 
-{-| Builds a graph of `nodes`, in that order, with `hashes` as its `lssMemberHashes` and an empty
-registry.
+{-| Builds a graph of `nodes`, in that order, with `hashes` as its `lssMemberHashes`, an empty
+registry, and the home of each member where its closure is.
 -}
 graph : Dict Int Int -> List Mono.MonoNode -> Mono.MonoGraph
 graph hashes nodes =
+    case LambdaHome.settle (withoutHomes hashes nodes) of
+        ( Mono.MonoGraph g, homes ) ->
+            Mono.MonoGraph { g | memberHomes = homes }
+
+
+withoutHomes : Dict Int Int -> List Mono.MonoNode -> Mono.MonoGraph
+withoutHomes hashes nodes =
     Mono.MonoGraph
         { nodes = Array.fromList (List.map Just nodes)
         , main = Mono.StaticMain 0
@@ -196,6 +212,8 @@ graph hashes nodes =
             , mapping = Mono.specKeyMapEmpty
             , reverseMapping = Array.empty
             , countByGlobal = Kv.empty
+            , lambdaPlaces = Dict.empty
+            , unitModules = Dict.empty
             , symbols = Array.empty
             }
         , ctorShapes = Mono.layoutMapEmpty
@@ -213,5 +231,6 @@ graph hashes nodes =
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
+        , lambdaFacts = Mono.noLambdaFacts
         , repr = Mono.emptyReprInfo
         }

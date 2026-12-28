@@ -29,6 +29,7 @@
 #include "../ExportHelpers.hpp"
 #include "../json/JsonRead.hpp"
 #include "allocator/HeapHelpers.hpp"
+#include "allocator/KernelMaybe.hpp"
 #include "allocator/StringOps.hpp"
 
 #include <optional>
@@ -58,9 +59,10 @@ Custom* asCustom(uint64_t bits) {
     return static_cast<Custom*>(p);
 }
 
-/// Returns field `i` of `c` as a word, or the word of `Nothing` if `c` has no such field. The field must be boxed.
+/// Returns field `i` of `c` as a word, or that of a `Maybe String`'s `Nothing` if `c` has no such field. The field must
+/// be boxed.
 uint64_t field(Custom* c, u32 i) {
-    if (i >= c->header.size) return Export::encode(alloc::nothing());
+    if (i >= c->header.size) return Export::encode(alloc::shortNothing());
     return Export::encode(c->values[i].p);
 }
 
@@ -72,9 +74,9 @@ std::string str(uint64_t bits) {
 
 /// Returns the text of `s` if the `Maybe String` `bits` is `Just s`, and `std::nullopt` if it is `Nothing`.
 std::optional<std::string> maybeStr(uint64_t bits) {
-    Custom* j = asCustom(bits);
-    if (j == nullptr) return std::nullopt;
-    return str(field(j, 0));
+    const std::optional<HPointer> s = alloc::shortPayload(Export::decode(bits));
+    if (!s) return std::nullopt;
+    return str(Export::encode(*s));
 }
 
 //===----------------------------------------------------------------------===//

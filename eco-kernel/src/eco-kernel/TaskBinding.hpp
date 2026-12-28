@@ -79,14 +79,6 @@ inline HPointer succeedBool(bool b) {
     return Export::decode(taskSucceedBool(b));
 }
 
-/// Returns a new Task that succeeds with `Just` an Elm String holding the UTF-8 text at `value`, or with
-/// `Nothing` when `value` is null. A GC point.
-///
-/// A non-null `value` must point to a NUL-terminated string; it is not kept.
-inline HPointer succeedMaybeString(const char* value) {
-    return Export::decode(taskSucceedMaybeString(value));
-}
-
 /// Returns a new Task that succeeds with a List of Elm Strings holding the UTF-8 texts in `items`, in order.
 /// A GC point.
 inline HPointer succeedStringList(const std::vector<std::string>& items) {

@@ -417,6 +417,8 @@ rebuild live edges closer (Mono.MonoGraph record) =
             , reverseMapping = reverseMapping1
             , countByGlobal = Kv.empty
             , symbols = oldReg.symbols
+            , lambdaPlaces = oldReg.lambdaPlaces
+            , unitModules = oldReg.unitModules
             }
 
         ctorShapes1 : Mono.LayoutMap (List Mono.CtorShape)
@@ -444,5 +446,6 @@ rebuild live edges closer (Mono.MonoGraph record) =
         , nameCensus = record.nameCensus
         , listCallbacks = record.listCallbacks
         , memberHomes = record.memberHomes
+        , lambdaFacts = record.lambdaFacts
         , repr = record.repr
         }

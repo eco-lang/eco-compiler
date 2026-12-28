@@ -132,6 +132,8 @@
 #include "kernel/JsArrayKernelTest.hpp"
 #include "kernel/ExecutableHashTest.hpp"
 #include "kernel/KernelExportsTest.hpp"
+#include "kernel/KernelMaybeTest.hpp"
+#include "kernel/RandomEffectManagerTest.hpp"
 #include "kernel/RegexKernelTest.hpp"
 #include "kernel/TaskEffectManagerTest.hpp"
 #include "kernel/UtilsAppendEqualityTest.hpp"
@@ -175,6 +177,7 @@
 #include "elm-parser/ElmParserTest.hpp"
 #include "elm-regex/ElmRegexTest.hpp"
 #include "elm-url/ElmUrlTest.hpp"
+#include "elm-random/ElmRandomTest.hpp"
 #include "elm-html/ElmHtmlTest.hpp"
 #include "elm-http/ElmHttpTest.hpp"
 #include "elm-time/ElmTimeTest.hpp"
@@ -735,6 +738,8 @@ static IsolatedSuites buildIsolatedSuites() {
     registerComposeTaggersTests(*s.kernelIsolated);
     registerListSortKernelTests(*s.kernelIsolated);
     registerTaskEffectManagerTests(*s.kernelIsolated);
+    registerRandomEffectManagerTests(*s.kernelIsolated);
+    registerKernelMaybeTests(*s.kernelIsolated);
     registerJsArrayKernelTests(*s.kernelIsolated);
     registerRegexKernelTests(*s.kernelIsolated);
     registerBrowserKernelTests(*s.kernelIsolated);
@@ -1714,6 +1719,7 @@ int main(int argc, char* argv[]) {
     auto elmParserTests = ElmParserTest::buildElmParserTestSuite();
     auto elmRegexTests = ElmRegexTest::buildElmRegexTestSuite();
     auto elmUrlTests = ElmUrlTest::buildElmUrlTestSuite();
+    auto elmRandomTests = ElmRandomTest::buildElmRandomTestSuite();
     auto elmHtmlTests = ElmHtmlTest::buildElmHtmlTestSuite();
     auto elmHttpTests = ElmHttpTest::buildElmHttpTestSuite();
     auto elmTimeTests = ElmTimeTest::buildElmTimeTestSuite();
@@ -1841,6 +1847,7 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(elmParserTests));
     suite.add(std::move(elmRegexTests));
     suite.add(std::move(elmUrlTests));
+    suite.add(std::move(elmRandomTests));
     suite.add(std::move(elmHtmlTests));
     suite.add(std::move(elmHttpTests));
     suite.add(std::move(elmTimeTests));

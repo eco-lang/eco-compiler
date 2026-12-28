@@ -47,6 +47,9 @@ What the tests establish:
     of a key already present keeps the key first stored and its place, and a key
     removed and inserted again goes last.
 
+  - `Mono.monoTypeToElm` writes a type as Elm source does, with parentheses only
+    where they are needed.
+
 Among what is not tested: that types that are not `eqLayout` get different
 keys, which the bucketing does not need and which `shallowLayoutKey` does not
 promise; and the iteration order of a layout-keyed map.
@@ -71,6 +74,7 @@ suite : Test
 suite =
     Test.describe "Compiler.IR.Mono"
         [ eqLayoutKeys
+        , elmText
         , specKeyTypes
         , mapKeys
         , Test.test "peelArgs rebuilds a cut stage with its own stored hash" <|
@@ -87,6 +91,33 @@ suite =
                     , Mono.mFunction (Mono.LTop 7) [ Mono.MFloat ] Mono.MString
                     ]
         ]
+
+
+{-| The test of `Mono.monoTypeToElm`.
+-}
+elmText : Test
+elmText =
+    let
+        custom : String -> List Mono.MonoType -> Mono.MonoType
+        custom =
+            Mono.mCustom (ModuleName.Canonical ( "eco", "example" ) "Main")
+
+        function : List Mono.MonoType -> Mono.MonoType -> Mono.MonoType
+        function =
+            Mono.mFunction Mono.topSynth
+    in
+    Test.test "monoTypeToElm writes Elm source" <|
+        \_ ->
+            [ custom "Box" [ custom "Box" [ Mono.MString ], custom "Id" [], Mono.mList Mono.MInt ]
+            , function [ function [ Mono.MInt ] Mono.MFloat, Mono.mList (function [ Mono.MChar ] Mono.MUnit) ] (function [ Mono.MInt ] Mono.MBool)
+            , Mono.mRecord (Dict.fromList [ ( "a", Mono.mTuple (Mono.T2 Mono.MInt (custom "Id" [])) ), ( "b", Mono.MVar (Id.fromComparable 12) Mono.CEcoValue ) ])
+            ]
+                |> List.map Mono.monoTypeToElm
+                |> Expect.equal
+                    [ "Main.Box (Main.Box String) Main.Id (List Int)"
+                    , "(Int -> Float) -> List (Char -> ()) -> Int -> Bool"
+                    , "{ a : ( Int, Main.Id ), b : a12 }"
+                    ]
 
 
 {-| `eqLayout` types share their `shallowLayoutKey` at depth 4.

@@ -443,5 +443,422 @@
         "H.g n 2"
       ]
     ]
+  },
+  "manager-random": {
+    "relation": "R29",
+    "why": "A starts to use Random.generate with messages of type Maybe String. Look uses Maybe String.",
+    "edit": [
+      [
+        "A.elm",
+        "( n, out (String.join \",\" (results n)) )",
+        "( n, Cmd.batch [ out (String.join \",\" (results n)), Random.generate identity (Random.constant (Just \"x\")) ] )"
+      ]
+    ]
+  },
+  "decode-fail": {
+    "relation": "R29",
+    "why": "Far starts to use Bytes.Decode.fail at Decoder (Maybe ( Int, String )). Look uses Maybe ( Int, String ) and is not edited.",
+    "edit": [
+      [
+        "Far.elm",
+        "    else\n        D.map2 (\\a s -> Just ( a, s )) D.unsignedInt8 (D.string n)\n",
+        "    else if n > 200 then\n        D.fail\n\n    else\n        D.map2 (\\a s -> Just ( a, s )) D.unsignedInt8 (D.string n)\n"
+      ]
+    ],
+    "also": {
+      "bytes:Bytes.Decode": "Far asks for a new version of Bytes.Decode.fail, and the code of a function lies in the unit of the module that declares it."
+    }
+  },
+  "case-open-let": {
+    "relation": "R29",
+    "why": "Far takes a let value of an open type apart with case. Look uses Maybe ( Int, String ) and is not edited.",
+    "edit": [
+      [
+        "Far.elm",
+        "    else\n        go (k - 1) ({ n = k, last = Just ( k, \"e\" ) } :: acc)\n",
+        "    else\n        let\n            fact =\n                if k > 3 then\n                    Err k\n\n                else\n                    Ok { n = k, last = Nothing }\n        in\n        case fact of\n            Ok done ->\n                go (k - 1) (done :: acc)\n\n            Err e ->\n                go (k - 1) ({ n = e, last = Just ( e, \"e\" ) } :: acc)\n"
+      ]
+    ]
+  },
+  "rep6n": {
+    "relation": "R42",
+    "why": "Aaa starts to call Lib.tw, which takes a function. Another version of Lib.tw holds another copy of the closure that Mid.run calls. That closure does not capture the function.",
+    "edit": [
+      [
+        "Aaa.elm",
+        "exposing (go)\n",
+        "exposing (go)\n\nimport Lib\n"
+      ],
+      [
+        "Aaa.elm",
+        "    else\n        n\n",
+        "    else\n        Lib.tw (\\y -> y * 2) n 5\n"
+      ]
+    ]
+  },
+  "rep6f": {
+    "relation": "R42",
+    "why": "As rep6n, with the inliner setting of rep6i.",
+    "edit": [
+      [
+        "Aaa.elm",
+        "exposing (go)\n",
+        "exposing (go)\n\nimport Lib\n"
+      ],
+      [
+        "Aaa.elm",
+        "    else\n        n\n",
+        "    else\n        Lib.tw (\\y -> y * 2) n 5\n"
+      ]
+    ],
+    "config": {
+      "inline": {
+        "postMonoThreshold": 25
+      }
+    }
+  },
+  "rep6e": {
+    "relation": "R42",
+    "why": "Aaa starts to call Lib.tw with the function that Bas passes. Lib.tw is copied into its callers with the closure that captures the function, and Mid.run, which calls the closure, is not edited.",
+    "edit": [
+      [
+        "Aaa.elm",
+        "exposing (go)\n",
+        "exposing (go)\n\nimport Lib\n"
+      ],
+      [
+        "Aaa.elm",
+        "    else\n        n\n",
+        "    else\n        Lib.tw Lib.inc n 5\n"
+      ]
+    ],
+    "config": {
+      "inline": {
+        "postMonoThreshold": 60
+      }
+    }
+  },
+  "rep6t": {
+    "relation": "R42",
+    "why": "As rep6e, for a function that takes a list whose type follows from the type of the captured function.",
+    "edit": [
+      [
+        "Aaa.elm",
+        "exposing (go)\n",
+        "exposing (go)\n\nimport Fns\nimport Lib\n"
+      ],
+      [
+        "Aaa.elm",
+        "    else\n        n\n",
+        "    else\n        Lib.tw Fns.call n Fns.all + 1\n"
+      ]
+    ],
+    "config": {
+      "inline": {
+        "postMonoThreshold": 60
+      }
+    }
+  },
+  "rep6s": {
+    "relation": "R42",
+    "why": "Aaa starts to use Lib.intE, whose result is a function, beside another function. The version of Lib.intE that Bas passes to Mid.run is not edited.",
+    "edit": [
+      [
+        "Aaa.elm",
+        "exposing (go)\n",
+        "exposing (go)\n\nimport Lib\n"
+      ],
+      [
+        "Aaa.elm",
+        "    if n > 7 then\n        \\x -> x + n\n",
+        "    if n > 7 then\n        Lib.intE n\n"
+      ],
+      [
+        "Aaa.elm",
+        "    else\n        n\n",
+        "    else\n        pick n 3\n"
+      ]
+    ]
+  },
+  "rename": {
+    "relation": "R34",
+    "why": "B.go, private, is renamed. The versions of G.each and of List.foldr for its lambdas are named after it, and belong to B.",
+    "edit": [
+      [
+        "B.elm",
+        "        go n xs",
+        "        gone n xs"
+      ],
+      [
+        "B.elm",
+        "go : Int",
+        "gone : Int"
+      ],
+      [
+        "B.elm",
+        "\ngo n xs =",
+        "\ngone n xs ="
+      ]
+    ]
+  },
+  "renamefn": {
+    "relation": "R34",
+    "why": "B.go, private and passed to G.each by name, is renamed.",
+    "edit": [
+      [
+        "B.elm",
+        "G.each go xs",
+        "G.each gone xs"
+      ],
+      [
+        "B.elm",
+        "go : Int",
+        "gone : Int"
+      ],
+      [
+        "B.elm",
+        "\ngo x =",
+        "\ngone x ="
+      ],
+      [
+        "B.elm",
+        "        go (x",
+        "        gone (x"
+      ]
+    ]
+  },
+  "caprename": {
+    "relation": "R35",
+    "why": "B.go renames its parameter fun, a function which its lambda captures.",
+    "edit": [
+      [
+        "B.elm",
+        "go fun gun",
+        "go fan gun"
+      ],
+      [
+        "B.elm",
+        "fun y + gun y",
+        "fan y + gun y + 1"
+      ]
+    ]
+  },
+  "capswap": {
+    "relation": "R35",
+    "why": "B.go renames fun to zun, so the captured functions swap places when sorted by name.",
+    "edit": [
+      [
+        "B.elm",
+        "go fun gun",
+        "go zun gun"
+      ],
+      [
+        "B.elm",
+        "fun y + gun y",
+        "zun y + gun y + 1"
+      ]
+    ]
+  },
+  "laminsert2": {
+    "relation": "R35",
+    "why": "B.go gets a lambda more, passed to the same function, before the others.",
+    "edit": [
+      [
+        "B.elm",
+        "        k =\n            n * 3\n",
+        "        k =\n            n * 3\n\n        ys =\n            G.each (\\z -> z + k) xs\n"
+      ],
+      [
+        "B.elm",
+        "[] (G.each",
+        "ys (G.each"
+      ]
+    ]
+  },
+  "letwrap": {
+    "relation": "R35",
+    "why": "The call in B.go is put in a let.",
+    "edit": [
+      [
+        "B.elm",
+        "    List.foldr (\\x acc -> (x + k) :: acc) [] (G.each (\\y -> y * n + 1) xs)\n",
+        "    let\n        r =\n            List.foldr (\\x acc -> (x + k) :: acc) [] (G.each (\\y -> y * n + 2) xs)\n    in\n    r\n"
+      ]
+    ]
+  },
+  "retype": {
+    "relation": "R35",
+    "why": "B.go, not generic, gets an unused parameter.",
+    "edit": [
+      [
+        "B.elm",
+        "        go n xs",
+        "        go True n xs"
+      ],
+      [
+        "B.elm",
+        "go : Int",
+        "go : Bool -> Int"
+      ],
+      [
+        "B.elm",
+        "\ngo n xs =",
+        "\ngo _ n xs ="
+      ]
+    ]
+  },
+  "retypegen": {
+    "relation": "R35",
+    "why": "B.go, generic, gets an unused parameter of a fixed type; its type variable stands for the same type.",
+    "edit": [
+      [
+        "B.elm",
+        "(go n (",
+        "(go True n ("
+      ],
+      [
+        "B.elm",
+        "go : Int",
+        "go : Bool -> Int"
+      ],
+      [
+        "B.elm",
+        "\ngo n xs =",
+        "\ngo _ n xs ="
+      ]
+    ]
+  },
+  "lamedit2": {
+    "relation": "R35",
+    "why": "CONTROL: a constant in the body of the other lambda of B.go changes, which goes to List.foldr.",
+    "edit": [
+      [
+        "B.elm",
+        "(x + k) ::",
+        "(x + k + 1) ::"
+      ]
+    ]
+  },
+  "importadd": {
+    "relation": "R34",
+    "why": "B starts to import G. The version of G.each for B.step, which C asks for, moves from G to B.",
+    "edit": [
+      [
+        "B.elm",
+        "(step)\n",
+        "(step)\n\nimport G\n"
+      ]
+    ],
+    "also": {
+      "G": "loses the version of G.each for B.step to B"
+    }
+  },
+  "importdrop": {
+    "relation": "R34",
+    "why": "B no longer imports G. The version of G.each for B.step, which C asks for, moves from B to G.",
+    "edit": [
+      [
+        "B.elm",
+        "\nimport G\n",
+        ""
+      ]
+    ],
+    "also": {
+      "G": "gets the version of G.each for B.step from B"
+    }
+  },
+  "importfar": {
+    "relation": "R34",
+    "why": "H, which B imports, starts to import G, so B imports it indirectly. The version of G.each for B.step moves from G to B.",
+    "edit": [
+      [
+        "H.elm",
+        "(scale)\n",
+        "(scale)\n\nimport G\n"
+      ]
+    ],
+    "also": {
+      "B": "gets the version of G.each for B.step from G",
+      "G": "loses it"
+    }
+  },
+  "stdhome": {
+    "relation": "R34",
+    "why": "B.go, private, is renamed. The closure in G.tw that captures B's function gets a version of its own, G.tw_std, for that function. It is named after it, and belongs to B.",
+    "edit": [
+      [
+        "B.elm",
+        "        go n",
+        "        gone n"
+      ],
+      [
+        "B.elm",
+        "go : Int",
+        "gone : Int"
+      ],
+      [
+        "B.elm",
+        "go n =",
+        "gone n ="
+      ]
+    ]
+  },
+  "kernel-regex": {
+    "relation": "R29",
+    "why": "Far, imported by A alone, starts to use Regex.find, whose matches hold Maybe String. Look uses Maybe String.",
+    "edit": [
+      [
+        "Far.elm",
+        "go : Int -> Int -> Int\ngo n acc =\n    if n <= 0 then\n        acc\n\n    else\n        go (n - 1) (acc + 2)\n",
+        "go : Int -> Int -> Int\ngo n acc =\n    if n <= 0 then\n        acc\n\n    else\n        go (n - 1) (acc + step n)\n\n\nstep : Int -> Int\nstep n =\n    case Regex.fromString \"[0-9](a)?\" of\n        Just r ->\n            List.length (List.concatMap .submatches (Regex.find r (String.fromInt n)))\n\n        Nothing ->\n            0\n"
+      ]
+    ]
+  },
+  "kernel-url": {
+    "relation": "R29",
+    "why": "Far starts to use Url.percentDecode, which returns Maybe String.",
+    "edit": [
+      [
+        "Far.elm",
+        "go : Int -> Int -> Int\ngo n acc =\n    if n <= 0 then\n        acc\n\n    else\n        go (n - 1) (acc + 2)\n",
+        "go : Int -> Int -> Int\ngo n acc =\n    if n <= 0 then\n        acc\n\n    else\n        go (n - 1) (acc + step n)\n\n\nstep : Int -> Int\nstep n =\n    case Url.percentDecode (String.fromInt n ++ \"%20\") of\n        Just s ->\n            String.length s\n\n        Nothing ->\n            0\n"
+      ]
+    ]
+  },
+  "kernel-decode": {
+    "relation": "R29",
+    "why": "Far starts to decode Bytes into a record. Look uses Maybe of the same record type.",
+    "edit": [
+      [
+        "Far.elm",
+        "go : Int -> Int -> Int\ngo n acc =\n    if n <= 0 then\n        acc\n\n    else\n        go (n - 1) (acc + 2)\n",
+        "go : Int -> Int -> Int\ngo n acc =\n    if n <= 0 then\n        acc\n\n    else\n        go (n - 1) (acc + step n)\n\n\nstep : Int -> Int\nstep n =\n    case D.decode (D.map2 (\\a b -> { a = a, b = b }) (D.string 1) (D.string 1)) (E.encode (E.string (String.fromInt (n + 100)))) of\n        Just r ->\n            String.length r.a + String.length r.b\n\n        Nothing ->\n            0\n"
+      ]
+    ]
+  },
+  "kernel-uncons": {
+    "relation": "R29",
+    "why": "Far starts to use String.uncons. Look uses Maybe ( Char, String ).",
+    "edit": [
+      [
+        "Far.elm",
+        "go : Int -> Int -> Int\ngo n acc =\n    if n <= 0 then\n        acc\n\n    else\n        go (n - 1) (acc + 2)\n",
+        "go : Int -> Int -> Int\ngo n acc =\n    if n <= 0 then\n        acc\n\n    else\n        go (n - 1) (acc + step n)\n\n\nstep : Int -> Int\nstep n =\n    case String.uncons (String.fromInt n) of\n        Just ( c, s ) ->\n            Char.toCode c + String.length s\n\n        Nothing ->\n            0\n"
+      ]
+    ]
+  },
+  "kernel-json": {
+    "relation": "R29",
+    "why": "Far starts to use Json.Decode.decodeString. Look uses Result Json.Decode.Error String.",
+    "edit": [
+      [
+        "Far.elm",
+        "go : Int -> Int -> Int\ngo n acc =\n    if n <= 0 then\n        acc\n\n    else\n        go (n - 1) (acc + 2)\n",
+        "go : Int -> Int -> Int\ngo n acc =\n    if n <= 0 then\n        acc\n\n    else\n        go (n - 1) (acc + step n)\n\n\nstep : Int -> Int\nstep n =\n    case D.decodeString D.string (String.fromInt n) of\n        Ok s ->\n            String.length s\n\n        Err _ ->\n            0\n"
+      ]
+    ],
+    "also": {
+      "json:Json.Decode": "The call in Far adds an instance of decodeString to it."
+    }
   }
 }

@@ -909,6 +909,9 @@ importTokens old toks imp =
                         Engine.SigUnknown ->
                             ( tok, imp )
 
+                        Engine.SigVariable ->
+                            ( tok, imp )
+
                         Engine.SigSet partial ms ->
                             importSigMembers old ms imp
                                 |> Tuple.mapFirst (\xs -> Engine.SigSet partial (List.sortBy sigMemberText xs))
@@ -1500,6 +1503,7 @@ hidden kept (Mono.MonoGraph whole) (Mono.MonoGraph some) results =
             , whole.specValueUsed == some.specValueUsed
             , whole.lssMemberHashes == some.lssMemberHashes
             , whole.lssMemberOrigins == some.lssMemberOrigins
+            , whole.lambdaFacts == some.lambdaFacts
             , whole.main == some.main
             , whole.flagsDecoder == some.flagsDecoder
             , shapes whole.ctorShapes == shapes some.ctorShapes

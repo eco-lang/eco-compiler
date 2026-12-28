@@ -1421,7 +1421,7 @@ HPointer streamCarryLineBody(HPointer captured) {
             id = t->b.i;
         }
         StreamPair* p = streamTable().find(id);
-        if (!p || p->carryPos >= p->carry.size()) return succeed(alloc::nothing());
+        if (!p || p->carryPos >= p->carry.size()) return succeed(alloc::nothing());  // ordinary Maybe: Maybe Bytes, a kernel-owned payload
         std::string line;
         const char* base = p->carry.data() + p->carryPos;
         size_t avail = p->carry.size() - p->carryPos;
@@ -1435,7 +1435,7 @@ HPointer streamCarryLineBody(HPointer captured) {
             line.assign(base, avail);
             p->carryPos = p->carry.size();
         } else {
-            return succeed(alloc::nothing());
+            return succeed(alloc::nothing());  // ordinary Maybe: Maybe Bytes, a kernel-owned payload
         }
         bool drained = false;
         if (p->carryPos >= p->carry.size()) {
@@ -1448,6 +1448,7 @@ HPointer streamCarryLineBody(HPointer captured) {
         }
         if (drained) maybeErase(id);   // an ended pair may have been waiting for this
         HPointer bytes = makeBytes(line);
+        // ordinary Maybe: Maybe Bytes, a kernel-owned payload
         return succeed(alloc::just(alloc::boxed(bytes), true));   // `just` roots `bytes`
     )
 }

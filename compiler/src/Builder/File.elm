@@ -1,6 +1,6 @@
 module Builder.File exposing
     ( Time(..), getTime, zeroTime, timeEncoder, timeDecoder
-    , readBinary, readBinaryHashed, writeBinary
+    , readBinary, readBinaryOfVersion, readBinaryHashed, writeBinary
     , readUtf8, readUtf8OrError, writeUtf8
     , readHashed
     , writePackage, copyPackageSource, fingerprintPackageSource
@@ -31,7 +31,7 @@ only puts error messages in order.
 
 # Binary File Operations
 
-@docs readBinary, readBinaryHashed, writeBinary
+@docs readBinary, readBinaryOfVersion, readBinaryHashed, writeBinary
 
 
 # UTF-8 File Operations
@@ -134,6 +134,29 @@ always 0, the only position `Utils.Main.binaryDecodeFileOrFail` gives.
 readBinary : Bytes.Decode.Decoder a -> FilePath -> Task Never (Maybe a)
 readBinary decoder =
     readBytesWith (Bytes.Decode.decode decoder)
+
+
+{-| `readBinary`, but it prints nothing when `decoder` fails on a file that another
+version of the compiler wrote. `isOther` tells whether it did, from the versions of
+the formats in the file. If it fails itself, the file counts as damaged.
+-}
+readBinaryOfVersion : Bytes.Decode.Decoder Bool -> Bytes.Decode.Decoder a -> FilePath -> Task Never (Maybe a)
+readBinaryOfVersion isOther decoder path =
+    readBytesWith
+        (\bytes ->
+            case Bytes.Decode.decode decoder bytes of
+                Just a ->
+                    Just (Just a)
+
+                Nothing ->
+                    if Bytes.Decode.decode isOther bytes == Just True then
+                        Just Nothing
+
+                    else
+                        Nothing
+        )
+        path
+        |> Task.map (Maybe.andThen identity)
 
 
 {-| `readBinary`, with the hash (`Eco.Hash.bytes128`) of the bytes that were

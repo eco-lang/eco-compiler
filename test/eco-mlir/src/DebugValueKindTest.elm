@@ -30,8 +30,8 @@ CHECK-MLIR-NOT lines that there is none of the same shape with boxed values only
 -- CHECK-MLIR: @DebugValueKindTest_{{[A-Za-z0-9_]+}}_$_{{[0-9]+}}_lambda_{{[0-9]+}}(%arg0: !eco.value, %arg1: f64) -> f64
 -- CHECK-MLIR: @DebugValueKindTest_{{[A-Za-z0-9_]+}}_$_{{[0-9]+}}_lambda_{{[0-9]+}}(%arg0: !eco.value, %arg1: i64) -> i64
 -- CHECK-MLIR: @DebugValueKindTest_{{[A-Za-z0-9_]+}}_$_{{[0-9]+}}_lambda_{{[0-9]+}}(%arg0: i32) -> i32
--- CHECK-MLIR-NOT: @DebugValueKindTest_{{[A-Za-z0-9_]+}}_$_{{[0-9]+}}_lambda_{{[0-9]+}}(%arg0: !eco.value, %arg1: !eco.value) -> !eco.value
--- CHECK-MLIR-NOT: @DebugValueKindTest_{{[A-Za-z0-9_]+}}_$_{{[0-9]+}}_lambda_{{[0-9]+}}(%arg0: !eco.value) -> !eco.value
+-- CHECK-MLIR-NOT: @DebugValueKindTest_{{[A-Za-z0-9_]+}}_$_{{[0-9]+}}_lambda_{{[A-Za-z0-9_]+}}(%arg0: !eco.value, %arg1: !eco.value) -> !eco.value
+-- CHECK-MLIR-NOT: @DebugValueKindTest_{{[A-Za-z0-9_]+}}_$_{{[0-9]+}}_lambda_{{[A-Za-z0-9_]+}}(%arg0: !eco.value) -> !eco.value
 
 
 {-| The list whose elements the mapped lambdas ignore.

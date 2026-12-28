@@ -1,7 +1,7 @@
-module Compiler.Monomorphize.FixedPrefix exposing (isFixed)
+module Compiler.Monomorphize.FixedPrefix exposing (isFixed, parts, Parts)
 
 {-| Tells from a function's declared type alone whether a call of a partial application of it can
-only mean one of its specializations.
+only mean one of its specializations, and what is in the parts of a declared type.
 
 A partial application holds the first arguments of a function. A call through it shows the types of
 the other arguments and of the result, but not those of the arguments it holds. ABI cloning makes
@@ -10,7 +10,7 @@ call, but then a new use of the function in a module that has nothing to do with
 second one, and the call would be compiled in another way (relation R37 of
 `design_docs/incremental-builds/14-relations-between-units.md`). So it asks this module first.
 
-@docs isFixed
+@docs isFixed, parts, Parts
 
 -}
 
@@ -69,10 +69,10 @@ isFixedGo count scope held tipe =
         case tipe of
             Can.TLambda _ arg result ->
                 let
-                    parts =
+                    passed =
                         addParts scope arg { arrow = False, vars = held }
                 in
-                not parts.arrow && isFixedGo (count - 1) scope parts.vars result
+                not passed.arrow && isFixedGo (count - 1) scope passed.vars result
 
             Can.TAlias _ _ _ (Can.Filled inner) ->
                 isFixedGo count scope held inner
@@ -82,6 +82,32 @@ isFixedGo count scope held tipe =
 
             _ ->
                 False
+
+
+{-| Returns what is in each argument of a declared type, and last what is in its final result.
+
+    map : (a -> b) -> List a -> List b --           an arrow, a and b; a; b
+
+-}
+parts : Can.Type TypeIds.MVarId -> List Parts
+parts tipe =
+    partsGo Dict.empty tipe
+
+
+partsGo : Dict Int Parts -> Can.Type TypeIds.MVarId -> List Parts
+partsGo scope tipe =
+    case tipe of
+        Can.TLambda _ arg result ->
+            addParts scope arg none :: partsGo scope result
+
+        Can.TAlias _ _ _ (Can.Filled inner) ->
+            partsGo scope inner
+
+        Can.TAlias _ _ args (Can.Holey inner) ->
+            partsGo (aliasScope scope args) inner
+
+        _ ->
+            [ addParts scope tipe none ]
 
 
 {-| Adds what a type has in it to `acc`. A type variable in `scope` is the parameter of an alias, and
@@ -129,8 +155,8 @@ addParts scope tipe acc =
 addVar : Dict Int Parts -> TypeIds.MVarId -> Parts -> Parts
 addVar scope v acc =
     case Dict.get (Id.toComparable v) scope of
-        Just parts ->
-            { arrow = acc.arrow || parts.arrow, vars = Set.union parts.vars acc.vars }
+        Just found ->
+            { arrow = acc.arrow || found.arrow, vars = Set.union found.vars acc.vars }
 
         Nothing ->
             { acc | vars = Set.insert (Id.toComparable v) acc.vars }

@@ -1,19 +1,16 @@
 module PolymorphicLocalBoxedIntTest exposing (main)
 
-{-| Generic local functions beside a record of functions must not make the program box an Int. This
-program does: it is marked as an expected failure, because the native runtime aborts with "a boxed
-Int was created".
+{-| Generic local functions beside a record of functions must not make the program box an Int. The
+native runtime aborts with "a boxed Int was created" where one is.
 
 The shape under test is in `v19`, whose record `r4` is built with two generic local functions, `go8`
 and `q14`. The names carry no meaning, and some of the helpers are not used.
-`PolymorphicLocalBoxedIntChoiceTest` is another program with the same failure. The fault is thought
-to lie in how generic local functions are specialized, not in lambda sets, because the program also
-fails with lambda sets off.
+`PolymorphicLocalBoxedIntChoiceTest` is another program that failed in the same way. The copy of `go8`
+for the type it is used at was made without the types of `v19` around it, so the type of `pg` was
+unknown in it.
 
 -}
 
--- XFAIL-NATIVE: a generic local function is given a boxed Int, aborts (REP_BOX_002)
--- SKIP-JVM: the same front-end fault
 -- CHECK: v19a: 7
 
 import Html exposing (text)

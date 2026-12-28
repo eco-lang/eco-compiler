@@ -130,7 +130,7 @@ Cancellation releases a hold exactly once. Killing a sleep withdraws its timer, 
 
 An effect manager turns commands and subscriptions into work. It has its own state, an initializer, a handler for each batch of effects, a handler for messages it sends itself, and functions that apply the program's taggers to its commands and subscriptions. The platform runtime keeps a table from each manager's home module to these functions, stored as heap references that its own scanner visits. Entries come from four sources:
 
-1. The three elm/* managers, Time, Http and Task, registered when the eco thread starts.
+1. The four elm/* managers, Time, Http, Task and Random, registered when the eco thread starts.
 2. The system library's managers, registered by a preamble the compiler generates, one for each manager the program uses.
 3. One pseudo-manager for each incoming port.
 4. One pseudo-manager for each outgoing port.
@@ -148,7 +148,7 @@ Starting a headless program (`initWorker`) runs these steps in order:
 
 Setting up a manager spawns its self-process, whose root is a Receive, and builds the router the manager's handlers receive: the delivery closure and the self-process's id as an unboxed Int. Setup then calls the initializer, spawns the Task it returns, drains, and reads the initial state. The initializer is a closure with no arguments, so it is called explicitly as a saturated call. Applying zero arguments the ordinary way returns the closure unchanged, and the closure would then be spawned as if it were a Task.
 
-Dispatch is synchronous and complete. Batches of commands and subscriptions are queued and handled one at a time, and a delivery that happens during dispatch only adds to the queue, so two batches never interleave. Gathering walks each batch and hands every leaf to its owning manager with the taggers applied. Then every manager's effect handler runs, even when its lists are empty: its Task is spawned, the whole run queue is drained, and the manager's updated state is read back from that process by id. Every manager runs on every update so that a manager that sees an empty subscription list can drop its timers or listeners, as elm/core's JavaScript does.
+Dispatch is synchronous and complete. Batches of commands and subscriptions are queued and handled one at a time, and a delivery that happens during dispatch only adds to the queue, so two batches never interleave. Gathering walks each batch and hands every leaf to its owning manager with the taggers applied. A leaf whose manager is not in the table, such as one of elm/browser's, ends the program with a message that names the manager: dropped in silence, it would leave a program waiting for a message that never comes. Then every manager's effect handler runs, even when its lists are empty: its Task is spawned, the whole run queue is drained, and the manager's updated state is read back from that process by id. Every manager runs on every update so that a manager that sees an empty subscription list can drop its timers or listeners, as elm/core's JavaScript does.
 
 Two things depend on dispatch finishing inside the drain that ran the update. The state is read straight back after the drain, so a handler Task that parked would leave the state silently unchanged. And every hold a subscription takes exists before the run queue can empty, so the loop never sees a false moment with nothing to do. No grace hold covering the gap between an update and its subscriptions is needed, because there is no gap.
 
@@ -239,7 +239,7 @@ Code:
 - `runtime/src/platform/Spawn.hpp`, `Spawn.cpp`: child processes.
 - `runtime/src/codegen/eco_entry.cpp`, `runtime/src/embed/eco_embed.cpp`: the eco thread's entry points; both start the program through `eco::runProgram` (`runtime/src/platform/ProgramStart.cpp`, HEAP_104).
 - `runtime/src/allocator/Heap.hpp`: the Process and Task layouts, `ID_BITS`.
-- `elm-kernel/src/EffectManagerRegistry.cpp`, `elm-kernel/src/core/TaskEffectManager.cpp`, `elm-kernel/src/http/HttpExports.cpp`: the elm/* managers, and the per-message drain for HTTP progress.
+- `elm-kernel/src/EffectManagerRegistry.cpp`, `elm-kernel/src/core/TaskEffectManager.cpp`, `elm-kernel/src/random/RandomEffectManager.cpp`, `elm-kernel/src/http/HttpExports.cpp`: the elm/* managers, and the per-message drain for HTTP progress.
 - `test/platform/PlatformServicesTest.cpp`, `test/platform/SpawnTest.cpp`: timer cancellation, wait lanes, quiescence listeners, subscription holds during dispatch, spawning without fork.
 - `ECO_LIVENESS_REPORT=1`: lists open holds by site at exit and during long idle waits. Builds with `!NDEBUG` or `ECO_HEAP_VALIDATE` keep the hold census.
 

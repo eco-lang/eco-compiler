@@ -18,10 +18,10 @@ interfaces that test programs are compiled against have no `Task`, so the progra
 do: a call of it with an Int head becomes a list construction that stores the head raw,
 and not a kernel call.
 
-The two tests make the same checks, one with the solver engine and one with the
-substitution engine: the MLIR text calls `Elm_Kernel_JsArray_singleton_Int`, it does
-not call `Elm_Kernel_JsArray_singleton`, and no line of it boxes an `i64` with
-`eco.box`.
+With the solver engine, the MLIR text calls `Elm_Kernel_JsArray_singleton_Int` and does not call
+`Elm_Kernel_JsArray_singleton`. With the substitution engine it is the other way round: a
+program of that engine has no erased wrappers (`Compiler.Pipeline.Steps.representation`), so
+`MyVar n` is an object. In neither text does a line box an `i64` with `eco.box`.
 
 -}
 
@@ -51,26 +51,25 @@ suite : Test
 suite =
     describe "Compiler.GenerateMlir.KernelAbi.callInstanceArgTypes in a compiled program (step 3)"
         [ test "singleton of an erased phantom wrapper over Int calls singleton_Int (solver engine)" <|
-            \_ -> expectSingletonInt (Pipeline.runToMlir program)
-        , test "singleton of an erased phantom wrapper over Int calls singleton_Int (substitution engine)" <|
-            \_ -> expectSingletonInt (Pipeline.runToMlirStage5 program)
+            \_ -> expectSingleton { called = "singleton_Int", notCalled = "singleton" } (Pipeline.runToMlir program)
+        , test "singleton of a phantom wrapper over Int that is not erased calls singleton (substitution engine)" <|
+            \_ -> expectSingleton { called = "singleton", notCalled = "singleton_Int" } (Pipeline.runToMlirStage5 program)
         ]
 
 
-{-| Passes when `result` is a compiled program whose MLIR text calls the `_Int` variant
-of `JsArray.singleton` and not the kernel without a suffix, and has no `eco.box` of an
-`i64`.
+{-| Passes when `result` is a compiled program whose MLIR text calls the function `called` of the
+kernel module `JsArray` and not `notCalled`, and has no `eco.box` of an `i64`.
 -}
-expectSingletonInt : Result String { a | mlirOutput : String } -> Expect.Expectation
-expectSingletonInt result =
+expectSingleton : { called : String, notCalled : String } -> Result String { a | mlirOutput : String } -> Expect.Expectation
+expectSingleton { called, notCalled } result =
     case result of
         Err msg ->
             Expect.fail ("Compilation failed: " ++ msg)
 
         Ok { mlirOutput } ->
             Expect.all
-                [ \_ -> String.contains "callee = @Elm_Kernel_JsArray_singleton_Int}" mlirOutput |> Expect.equal True
-                , \_ -> String.contains "callee = @Elm_Kernel_JsArray_singleton}" mlirOutput |> Expect.equal False
+                [ \_ -> String.contains ("callee = @Elm_Kernel_JsArray_" ++ called ++ "}") mlirOutput |> Expect.equal True
+                , \_ -> String.contains ("callee = @Elm_Kernel_JsArray_" ++ notCalled ++ "}") mlirOutput |> Expect.equal False
                 , \_ ->
                     mlirOutput
                         |> String.lines

@@ -1075,8 +1075,13 @@ int64_t Elm_Kernel_Bytes_getStringWidth(HPtr str);
 HPtr Elm_Kernel_Bytes_encode(HPtr encoder);
 /// Returns `Just` the value `decoder` reads from `bytes`, starting at offset 0, or Nothing when a read or
 /// `Bytes.decodeFailure` throws `Elm::BytesDecodeFailure`. A `decoder` that returns an embedded constant in place of
-/// a pair also gives Nothing.
+/// a pair also gives Nothing. The `Maybe` is in the ordinary form, so compiled code calls this only where the type of the
+/// result is not nullable.
 HPtr Elm_Kernel_Bytes_decode(HPtr decoder, HPtr bytes);
+/// Does what `Elm_Kernel_Bytes_decode` does where the type of the result is nullable: returns the value itself for `Just`,
+/// and `nullWord`, the null word of that type, for Nothing. The value must be boxed. The compiler puts calls of this in
+/// place of calls of `Bytes.decode`, so no Elm source names it.
+HPtr Elm_Kernel_Bytes_decodeNullable(HPtr decoder, HPtr bytes, HPtr nullWord);
 /// Throws `Elm::BytesDecodeFailure`. It never returns, and implements `Bytes.Decode.fail`.
 HPtr Elm_Kernel_Bytes_decodeFailure();
 
@@ -1226,7 +1231,10 @@ void eco_register_http_effect_manager();
 /// Registers the Task effect manager, which runs `Task.perform` and `Task.attempt` commands, replacing any registered
 /// before. `eco_register_all_effect_managers` says when to call it.
 void eco_register_task_effect_manager();
-/// Registers the Time, Http and Task effect managers, in that order. The call may run a collection.
+/// Registers the Random effect manager, which runs `Random.generate` commands, replacing any registered before.
+/// `eco_register_all_effect_managers` says when to call it.
+void eco_register_random_effect_manager();
+/// Registers the Time, Http, Task and Random effect managers, in that order. The call may run a collection.
 ///
 /// Call it on the eco thread once that thread has a heap, and before `Platform.worker` runs: a manager first
 /// registered after a program has started its managers receives no effects from that program.

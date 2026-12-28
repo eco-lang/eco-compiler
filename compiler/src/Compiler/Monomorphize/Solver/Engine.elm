@@ -2,7 +2,7 @@ module Compiler.Monomorphize.Solver.Engine exposing
     ( S, Step, Failure(..), WorkItem(..)
     , MonoKeys, MonoKeysRecord, MonoKeysCensus, disabledMonoKeys, recordFilingType
     , traverse, traverseNonempty, foldlS, liftIO
-    , freshVar, enqueueSpec, scheduleReferenced
+    , freshVar, enqueueSpec, scheduleReferenced, strictlyContains
     , StaleLog, StaleDemand, emptyStaleLog, recordDemand, LoopWrite(..), recordWrite, familyNumber
     , ReadGuard, withGuard, noteRead, unionFact, targetFact, kernelFact, kernelText, ifaceNodeOf, ifaceNodeOfId, linkedNodeOf, unionOf, classOf, classesFor, kernelAliasesOf
     , freshStore, resetItem, arraySetGrowing
@@ -84,7 +84,7 @@ of `LssStats` do more than count (see its docstring).
 @docs S, Step, Failure, WorkItem
 @docs MonoKeys, MonoKeysRecord, MonoKeysCensus, disabledMonoKeys, recordFilingType
 @docs traverse, traverseNonempty, foldlS, liftIO
-@docs freshVar, enqueueSpec, scheduleReferenced
+@docs freshVar, enqueueSpec, scheduleReferenced, strictlyContains
 @docs StaleLog, StaleDemand, emptyStaleLog, recordDemand, LoopWrite, recordWrite, familyNumber
 @docs ReadGuard, withGuard, noteRead, unionFact, targetFact, kernelFact, kernelText, ifaceNodeOf, ifaceNodeOfId, linkedNodeOf, unionOf, classOf, classesFor, kernelAliasesOf
 @docs freshStore, resetItem, arraySetGrowing
@@ -1682,9 +1682,11 @@ renderCaptureSig familyOf pairs =
 
 
 {-| Renders one arrow annotation for a capture signature: `[m1,m2]` for an
-`LSet`, `~[m1,m2]` for an `LPartial`, and `?` for both `LTop` and `LVar`. A set
-variable is numbered per read-back, so its number would make the same unknown
-render two ways. Members are rendered by `memberTokens`.
+`LSet`, `~[m1,m2]` for an `LPartial`, `?` for an `LTop` and `!` for an `LVar`. A
+set variable is numbered per read-back, so its number would make the same unknown
+render two ways. It has a sign of its own because only `?` says all there is to
+know about the arrow (`Compiler.Monomorphize.LambdaFacts.isExact`). Members are
+rendered by `memberTokens`.
 -}
 annoToken : Kv Int Int -> Mono.LambdaSetAnno -> String
 annoToken familyOf anno =
@@ -1699,7 +1701,7 @@ annoToken familyOf anno =
             "?"
 
         Mono.LVar _ ->
-            "?"
+            "!"
 
 
 {-| Renders the members of a set for a capture signature, sorted as strings and
@@ -1737,12 +1739,13 @@ type alias CaptureSigEntry =
     ( String, List SigToken )
 
 
-{-| One arrow's token in a capture signature: `?` (`SigUnknown`), or a set of
-members, `[...]` (`SigSet False`) or `~[...]` (`SigSet True`), as `annoToken`
-writes them.
+{-| One arrow's token in a capture signature: `?` (`SigUnknown`), `!`
+(`SigVariable`), or a set of members, `[...]` (`SigSet False`) or `~[...]`
+(`SigSet True`), as `annoToken` writes them.
 -}
 type SigToken
     = SigUnknown
+    | SigVariable
     | SigSet Bool (List SigMember)
 
 
@@ -1755,7 +1758,7 @@ type SigMember
 
 
 {-| Parses a capture signature as `renderCaptureSig` writes it:
-`name=tok,tok;name=tok`, where each `tok` is `?`, `[ms]` or `~[ms]` and `ms` is
+`name=tok,tok;name=tok`, where each `tok` is `?`, `!`, `[ms]` or `~[ms]` and `ms` is
 `f<family>` or `<member id>` items joined by `,`. The empty string is the empty
 signature. Returns `Nothing` when an entry has no `=` or one of its tokens does
 not parse; names are not checked.
@@ -1812,6 +1815,9 @@ parseSigTokens rest acc =
     if String.startsWith "?" rest then
         next SigUnknown (String.dropLeft 1 rest)
 
+    else if String.startsWith "!" rest then
+        next SigVariable (String.dropLeft 1 rest)
+
     else if String.startsWith "~[" rest then
         set True (String.dropLeft 2 rest)
 
@@ -1860,6 +1866,9 @@ printCaptureSig entries =
                                 case tok of
                                     SigUnknown ->
                                         "?"
+
+                                    SigVariable ->
+                                        "!"
 
                                     SigSet partial ms ->
                                         (if partial then
@@ -2794,7 +2803,10 @@ an arrow's id to its lambda-set slot. `arrowOfSlot`, `zonkLog`, `qLog` and
 `pendingFailure` is the first failure `notePendingFailure` recorded in the item.
 `openLets` serves the translation of a `let` whose value has an open type.
 `extVars` holds the type variables that the item has loaded as the extension of a
-record, by `mvarIdKey` (see `Translate.seedExtensions`).
+record, and `enclosing` those of the types of the definitions that the code is inside, by
+`mvarIdKey` (see `Translate.seedVariables`). `boundTypes` maps a let-bound number, and a
+name bound by a destructuring whose type is open, to the type it is bound at, as `S.localCanTypes`
+does a let-bound function.
 
 -}
 type alias ItemAux =
@@ -2815,6 +2827,8 @@ type alias ItemAux =
     , pendingFailure : Maybe Failure
     , openLets : OpenLets
     , extVars : CoreDict.Dict Int TypeIds.MVarId
+    , enclosing : CoreDict.Dict Int TypeIds.MVarId
+    , boundTypes : CoreDict.Dict String (Can.Type TypeIds.MVarId)
     }
 
 
@@ -2839,7 +2853,7 @@ type alias OpenLets =
 -}
 emptyItemAux : ItemAux
 emptyItemAux =
-    { lssRootAnn = Nothing, ecoResidualReads = [], ecoResidualKeyReads = [], loopParams = Nothing, currentSpecId = Nothing, demandQualified = CoreDict.empty, currentLocalInstance = 0, retranslating = Nothing, arrowMemo = CoreDict.empty, groundLoads = Kv.empty, arrowOfSlot = CoreDict.empty, zonkLog = [], qLog = [], qSigRoot = Nothing, pendingFailure = Nothing, openLets = { inTrial = False, skipped = False, givenUp = CoreDict.empty }, extVars = CoreDict.empty }
+    { lssRootAnn = Nothing, ecoResidualReads = [], ecoResidualKeyReads = [], loopParams = Nothing, currentSpecId = Nothing, demandQualified = CoreDict.empty, currentLocalInstance = 0, retranslating = Nothing, arrowMemo = CoreDict.empty, groundLoads = Kv.empty, arrowOfSlot = CoreDict.empty, zonkLog = [], qLog = [], qSigRoot = Nothing, pendingFailure = Nothing, openLets = { inTrial = False, skipped = False, givenUp = CoreDict.empty }, extVars = CoreDict.empty, enclosing = CoreDict.empty, boundTypes = CoreDict.empty }
 
 
 {-| Returns `aux` with every store-scoped field emptied (see `ItemAux`), for
@@ -2863,7 +2877,7 @@ with every store-scoped field, and also `currentLocalInstance` and
 -}
 restoredAux : ItemAux -> ItemAux -> ItemAux
 restoredAux outer inner =
-    { inner | ecoResidualReads = outer.ecoResidualReads, ecoResidualKeyReads = outer.ecoResidualKeyReads, arrowMemo = outer.arrowMemo, groundLoads = outer.groundLoads, arrowOfSlot = outer.arrowOfSlot, zonkLog = outer.zonkLog, qLog = outer.qLog, qSigRoot = outer.qSigRoot, currentLocalInstance = outer.currentLocalInstance, retranslating = outer.retranslating }
+    { inner | ecoResidualReads = outer.ecoResidualReads, ecoResidualKeyReads = outer.ecoResidualKeyReads, arrowMemo = outer.arrowMemo, groundLoads = outer.groundLoads, arrowOfSlot = outer.arrowOfSlot, zonkLog = outer.zonkLog, qLog = outer.qLog, qSigRoot = outer.qSigRoot, currentLocalInstance = outer.currentLocalInstance, retranslating = outer.retranslating, enclosing = outer.enclosing }
 
 
 {-| Empties the recorded residual reads, before an item is translated again
@@ -2900,6 +2914,7 @@ type alias NumberMultiEntry =
     , instances : Mono.SpecMap NumberInstance
     , rhsLam : Maybe ( TypeIds.SrcLambdaId, Int )
     , rhsPap : Maybe ( TOpt.Global, Int )
+    , grouped : Bool -- one of several functions that call one another (`Translate.translateGroup`)
     , pendingEnrich : CoreDict.Dict String ( String, Mono.MonoType ) -- instance name -> (its definition's name, the instance's type)
     }
 
@@ -4034,7 +4049,7 @@ pushed one; an empty stack there is an `EngineBug`.
 -}
 withNumberMulti : String -> Step a -> Step ( a, NumberMultiEntry )
 withNumberMulti defName step s0 =
-    case step { s0 | numberMulti = { defName = defName, instances = Mono.specMapEmpty, rhsLam = Nothing, rhsPap = Nothing, pendingEnrich = CoreDict.empty } :: s0.numberMulti } of
+    case step { s0 | numberMulti = { defName = defName, instances = Mono.specMapEmpty, rhsLam = Nothing, rhsPap = Nothing, grouped = False, pendingEnrich = CoreDict.empty } :: s0.numberMulti } of
         ( a, s1 ) ->
             case s1.numberMulti of
                 top :: rest ->
@@ -4094,7 +4109,7 @@ there is an `EngineBug`.
 -}
 withLocalMulti : Maybe ( TypeIds.SrcLambdaId, Int ) -> Maybe ( TOpt.Global, Int ) -> String -> Step a -> Step ( a, NumberMultiEntry )
 withLocalMulti rhsLam rhsPap defName step s0 =
-    case step { s0 | localMulti = { defName = defName, instances = Mono.specMapEmpty, rhsLam = rhsLam, rhsPap = rhsPap, pendingEnrich = CoreDict.empty } :: s0.localMulti } of
+    case step { s0 | localMulti = { defName = defName, instances = Mono.specMapEmpty, rhsLam = rhsLam, rhsPap = rhsPap, grouped = False, pendingEnrich = CoreDict.empty } :: s0.localMulti } of
         ( a, s1 ) ->
             case s1.localMulti of
                 top :: rest ->
@@ -4138,7 +4153,17 @@ function itself, can pass others.
 -}
 recordLocalInstance : String -> Mono.MonoType -> S -> ( ( String, Mono.MonoType, Int ), S )
 recordLocalInstance name monoType s =
-    recordMultiInstance .localMulti (\stk st -> { st | localMulti = stk }) "$" name (widenConsumed True monoType) s
+    let
+        -- The functions of a group are translated one after another, so none can see the lambda sets
+        -- that another one passes.
+        widened =
+            if List.any (\e -> e.grouped && e.defName == name) s.localMulti then
+                Mono.widenSets monoType
+
+            else
+                widenConsumed True monoType
+    in
+    recordMultiInstance .localMulti (\stk st -> { st | localMulti = stk }) "$" name widened s
 
 
 {-| Returns a type with ⊤ in place of each `LSet` at an arrow whose

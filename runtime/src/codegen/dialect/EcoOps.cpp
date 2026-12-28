@@ -1245,7 +1245,8 @@ void CallOp::getEffects(
 ///
 /// An `i1` result is rejected: a Bool field is boxed, so it is read as `!eco.value` and then unboxed.
 /// `constructKinds` holds the slot kinds of the construct that defines the operand, and `layout` must equal it when it
-/// is not empty. It is empty if the operand is not defined directly by a construct, or if that construct has no fields.
+/// is not empty. It is empty if the operand is not defined directly by a construct, if that construct has no fields, or
+/// if the projection can belong to another constructor (`CustomProjectOp::verify`).
 static LogicalResult verifyProjectionLayout(Operation *op, std::optional<ArrayRef<int8_t>> layout, int64_t index,
                                             StringRef indexName, Type resultTy, int64_t maxSlots, bool exact,
                                             ArrayRef<int8_t> constructKinds) {
@@ -1295,9 +1296,15 @@ LogicalResult RecordProjectOp::verify() {
 }
 
 /// Checks the `layout` of a projection from a constructor, if it has one.
+///
+/// The layout is compared with the construct's only in the construct's own block, where the projection always runs. In
+/// another block it can be in the branch for another constructor of the type, which has a layout of its own. Such a
+/// branch never runs, but it is valid: inlining puts a `case` next to a construct, and not every such `case` is folded.
+/// Whether the branch is one of those cannot be told in general, since `eco.get_tag` of a construct folds to a constant.
 LogicalResult CustomProjectOp::verify() {
     SmallVector<int8_t> ctorKinds;
-    if (auto c = getContainer().getDefiningOp<eco::CustomConstructOp>())
+    auto c = getContainer().getDefiningOp<eco::CustomConstructOp>();
+    if (c && c->getBlock() == getOperation()->getBlock())
         ctorKinds.assign(c.getSlotKinds().begin(), c.getSlotKinds().end());
     return verifyProjectionLayout(getOperation(), getLayout(), static_cast<int64_t>(getFieldIndex()),
                                   "field_index", getResult().getType(),

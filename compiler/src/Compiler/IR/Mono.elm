@@ -6,9 +6,10 @@ module Compiler.IR.Mono exposing
     , MonoExpr(..), MonoGraph(..), MonoNode(..), MonoPath(..), MonoType(..), PortRegistration
     , TupleShape(..), tupleArity, tupleContainerKind, tupleIndexedMap, tupleMap, tupleMap2, tupleMapAccum, tupleMapAccumR, tupleOf, tupleToList
     , SpecId, SpecKey(..), SpecKeyMap, SpecMap, SpecializationRegistry
+    , LambdaFacts, HomeType(..), TypePart, noLambdaFacts
     , ReprInfo, NullableInfo, NullWord, emptyNullWord, nullWordMaxIndex, nullMaxDepth, TagForm(..), emptyReprInfo
     , annoCoverage, annoCovers, arrowAnnosInOrder, clearLssTables, collectAnnoMembers
-    , containsAnyMVar, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
+    , containsAnyMVar, afterOneArgument, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
     , enrichAnnotations, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel, layoutKeyOf
     , getMonoPathType, hasTopAnno, headAnno, isFunctionType, isTopAnno
     , portPayloadType, portLeafValueType, programFlagsType
@@ -16,7 +17,7 @@ module Compiler.IR.Mono exposing
     , layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
     , LayoutSet, layoutSetEmpty, layoutSetInsert, layoutSetMember, layoutSetFromList, layoutSetUnion, layoutSetSize
     , hashChild, mCustom, mFunction
-    , mList, mRecord, mTuple, monoTypeToDebugString, nodeType, overlayAnnotations
+    , mList, mRecord, mTuple, monoTypeToDebugString, monoTypeToElm, nodeType, overlayAnnotations
     , recoverStoredSets, resolveNumberType, resultTypeOf, shallowLayoutKey, singletonHeadMember
     , specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList, specKeyType
     , specMapEmpty, specMapFoldl
@@ -93,13 +94,14 @@ made.
 @docs MonoExpr, MonoGraph, MonoNode, MonoPath, MonoType, PortRegistration
 @docs TupleShape, tupleArity, tupleContainerKind, tupleIndexedMap, tupleMap, tupleMap2, tupleMapAccum, tupleMapAccumR, tupleOf, tupleToList
 @docs SpecId, SpecKey, SpecKeyMap, SpecMap, SpecializationRegistry
+@docs LambdaFacts, HomeType, TypePart, noLambdaFacts
 @docs ReprInfo, NullableInfo, NullWord, emptyNullWord, nullWordMaxIndex, nullMaxDepth, TagForm, emptyReprInfo
 
 
 # Functions
 
 @docs annoCoverage, annoCovers, arrowAnnosInOrder, clearLssTables, collectAnnoMembers
-@docs containsAnyMVar, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
+@docs containsAnyMVar, afterOneArgument, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
 @docs enrichAnnotations, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel, layoutKeyOf
 @docs getMonoPathType, hasTopAnno, headAnno, isFunctionType, isTopAnno
 @docs portPayloadType, portLeafValueType, programFlagsType
@@ -107,7 +109,7 @@ made.
 @docs layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
 @docs LayoutSet, layoutSetEmpty, layoutSetInsert, layoutSetMember, layoutSetFromList, layoutSetUnion, layoutSetSize
 @docs hashChild, mCustom, mFunction
-@docs mList, mRecord, mTuple, monoTypeToDebugString, nodeType, overlayAnnotations
+@docs mList, mRecord, mTuple, monoTypeToDebugString, monoTypeToElm, nodeType, overlayAnnotations
 @docs recoverStoredSets, resolveNumberType, resultTypeOf, shallowLayoutKey, singletonHeadMember
 @docs specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList, specKeyType
 @docs specMapEmpty, specMapFoldl
@@ -134,6 +136,7 @@ import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Hash exposing (Hashed)
 import Kv exposing (Kv)
+import Set exposing (Set)
 
 
 
@@ -3381,6 +3384,17 @@ emitted under, or `""` when it has none; `Compiler.IR.Mono.StableNames.symbolOf`
 then gives a name made from the SpecId. It may be shorter than
 `reverseMapping`: a missing index is the same as `""`.
 
+`lambdaPlaces` gives each source lambda, by its number, the name that says where it
+is in the source (`Compiler.IR.Typed.FreeLocals.lambdaHolders`). The symbols of
+closures are made from it.
+
+`unitModules` has the specializations whose code belongs to another module than that
+of their global, each with that module: one made for a function of the module, such as
+`List.map` for a lambda (`Compiler.Monomorphize.Solver.MemberNames`).
+
+`lambdaPlaces` and `unitModules` are filled when the specializations get their
+symbols, and are empty before.
+
 -}
 type alias SpecializationRegistry =
     { nextId : Int
@@ -3388,6 +3402,8 @@ type alias SpecializationRegistry =
     , reverseMapping : Array (Maybe ( Global, MonoType ))
     , countByGlobal : Kv Global Int
     , symbols : Array String
+    , lambdaPlaces : Dict Int String
+    , unitModules : Dict SpecId ModuleName.Canonical
     }
 
 
@@ -3442,9 +3458,12 @@ substitution engine leaves the first three empty. `lssMemberHashes` holds a
 hash of each member's stable key, filled only with `names.stable` on.
 `listCallbacks` is keyed by the SpecId of a `List` function that code generation
 compiles to a template op, and names the code its function parameter can only
-be; ABI cloning fills it in. `memberHomes` gives, for each member that is a
-closure, the specializations whose own source holds it; the inlining step fills it in,
-before it copies anything (see `Compiler.MonoOpt.LambdaHome`).
+be; ABI cloning fills it in. `memberHomes` gives, for a member that is a
+closure, the one specialization whose copy of it a call may name; the inlining step fills
+it in, before it copies anything, and a member that is not in it has none (see
+`Compiler.MonoOpt.LambdaHome`).
+
+`lambdaFacts` is what the monomorphizer says about the lambdas for that step.
 
 `nameCensus` holds counters for the `--stats` report.
 
@@ -3468,9 +3487,67 @@ type MonoGraph
         , lssMemberHashes : Dict Int Int
         , nameCensus : Dict String Int
         , listCallbacks : Dict Int CallbackStamp
-        , memberHomes : Dict Int (List SpecId)
+        , memberHomes : Dict Int SpecId
+        , lambdaFacts : LambdaFacts
         , repr : ReprInfo -- what the representation passes changed
         }
+
+
+{-| What only the monomorphizer knows of the lambdas and that tells whether a lambda can be in
+several specializations: what its member's key says, and what the declared types say.
+
+`signatures` holds every lambda member that is not the root lambda of a definition, with the names
+of the captured values whose lambda sets its key has (invariant LSS_042). A captured value whose type
+has a function in it can be missing there. `homeTypes` holds the specializations whose type a user
+can choose lambda sets in. The type of any other specialization is all there is to know about it.
+`complete` holds the lambda members whose key says all that the code of the lambda depends on. It is
+filled in after monomorphization, before the representation passes
+(`Compiler.Monomorphize.LambdaFacts.markComplete`). `unitModules` holds the module that a
+specialization made for the lambda alone belongs to, where that is not the module the lambda is in
+(as `SpecializationRegistry.unitModules` does for the others). The substitution engine leaves all
+four empty.
+
+-}
+type alias LambdaFacts =
+    { signatures : Dict Int (List Name)
+    , homeTypes : Dict SpecId HomeType
+    , complete : Set Int
+    , unitModules : Dict Int ModuleName.Canonical
+    }
+
+
+{-| The type of a specialization in which there are lambda sets that a user of it can choose.
+
+It is `Parts` with the type's parameters, those of every stage, and then the final result; or
+`Unfixed` when lambda members cannot tell what its sets are: a set is on an arrow that is in no
+part, is a set variable, or has a lambda in it of which a key gives only the family.
+
+-}
+type HomeType
+    = Parts (List TypePart)
+    | Unfixed
+
+
+{-| A parameter or the final result of a specialization: whether a function is in its type, whether
+one is in its declared type, and the type variables of the declared type. Where the declared type is
+not known, `declaredArrow` is `True`.
+-}
+type alias TypePart =
+    { arrow : Bool
+    , declaredArrow : Bool
+    , vars : Set Int
+    }
+
+
+{-| The facts of a graph without lambda members.
+-}
+noLambdaFacts : LambdaFacts
+noLambdaFacts =
+    { signatures = Dict.empty
+    , homeTypes = Dict.empty
+    , complete = Set.empty
+    , unitModules = Dict.empty
+    }
 
 
 {-| What the representation passes chose for the custom types of a graph, for the
@@ -3594,8 +3671,8 @@ emptyReprInfo =
 
 
 {-| Returns the graph with these tables emptied, to free memory:
-`lssMemberKinds`, `lssBlockedMembers`, `lssMemberHashes`, the registry's `mapping` and
-`countByGlobal`, and the `specHasEffects` and `specValueUsed` sets.
+`lssMemberKinds`, `lssBlockedMembers`, `lssMemberHashes`, `lambdaFacts`, the registry's `mapping`
+and `countByGlobal`, and the `specHasEffects` and `specValueUsed` sets.
 `lssMemberOrigins` is emptied too, unless `keepOrigins` is set.
 
 Whether a table is still needed is for the caller to know; this only empties
@@ -3613,6 +3690,7 @@ clearLssTables { keepOrigins } (MonoGraph record) =
             | lssMemberKinds = Dict.empty
             , lssBlockedMembers = Dict.empty
             , lssMemberHashes = Dict.empty
+            , lambdaFacts = noLambdaFacts
             , lssMemberOrigins =
                 if keepOrigins then
                     record.lssMemberOrigins
@@ -4016,6 +4094,78 @@ monoTypeToDebugString monoType =
 
         MVar mvarId _ ->
             "MVar#" ++ String.fromInt (Id.toComparable mvarId)
+
+
+{-| Returns a type as Elm source would write it, for a message to the user. A custom type has its
+module's name before it, and an unknown type is a variable with its number, as `a12`. Lambda sets are
+left out, so two types that differ only in those give the same text.
+-}
+monoTypeToElm : MonoType -> String
+monoTypeToElm monoType =
+    let
+        part : Hashed MonoType -> String
+        part =
+            Hash.value >> monoTypeToElm
+
+        -- A part that needs parentheses after a type's name.
+        argument : Hashed MonoType -> String
+        argument t =
+            case Hash.value t of
+                MList _ ->
+                    "(" ++ part t ++ ")"
+
+                MCustom _ _ (_ :: _) ->
+                    "(" ++ part t ++ ")"
+
+                _ ->
+                    parameter t
+
+        -- A part that needs parentheses before an arrow.
+        parameter : Hashed MonoType -> String
+        parameter t =
+            case Hash.value t of
+                MFunction _ _ _ ->
+                    "(" ++ part t ++ ")"
+
+                _ ->
+                    part t
+    in
+    case monoType of
+        MInt ->
+            "Int"
+
+        MFloat ->
+            "Float"
+
+        MBool ->
+            "Bool"
+
+        MChar ->
+            "Char"
+
+        MString ->
+            "String"
+
+        MUnit ->
+            "()"
+
+        MList element ->
+            "List " ++ argument element
+
+        MTuple elements ->
+            "( " ++ String.join ", " (List.map part (tupleToList elements)) ++ " )"
+
+        MRecord fields ->
+            "{ " ++ String.join ", " (List.map (\( name, t ) -> name ++ " : " ++ part t) (Dict.toList fields)) ++ " }"
+
+        MCustom (ModuleName.Canonical _ home) name args ->
+            String.join " " ((home ++ "." ++ name) :: List.map argument args)
+
+        MFunction _ params result ->
+            String.join " -> " (List.map parameter params ++ [ part result ])
+
+        MVar mvarId _ ->
+            "a" ++ String.fromInt (Id.toComparable mvarId)
 
 
 {-| A path into the value a decision tree tests, like `MonoPath` but without a
@@ -4474,6 +4624,26 @@ stageReturnType monoType =
 
         other ->
             other
+
+
+{-| Returns the first parameter of a function type and the type of what is left when it is given, or
+`Nothing` for a type that is not a function.
+-}
+afterOneArgument : MonoType -> Maybe ( MonoType, MonoType )
+afterOneArgument t =
+    case t of
+        MFunction anno (first :: others) result ->
+            Just
+                ( Hash.value first
+                , if List.isEmpty others then
+                    Hash.value result
+
+                  else
+                    mFunction anno (List.map Hash.value others) (Hash.value result)
+                )
+
+        _ ->
+            Nothing
 
 
 {-| Returns every argument type of a function type, over all its stages in order,

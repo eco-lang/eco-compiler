@@ -166,7 +166,7 @@ mentionsGlobal name expr =
         TOpt.VarGlobal _ (TOpt.Global _ n) _ ->
             n == name
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             (case def of
                 TOpt.Def _ _ bound _ ->
                     mentionsGlobal name bound
@@ -235,7 +235,7 @@ inside a record, a record update or a tail call.
 binders : TOpt.Expr TypeIds.MVarId -> List String
 binders expr =
     case expr of
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             defBinders def ++ binders body
 
         TOpt.Destruct (TOpt.Destructor n _ _) body _ ->

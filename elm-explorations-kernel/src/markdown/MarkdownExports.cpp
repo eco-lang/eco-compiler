@@ -31,6 +31,7 @@
 #include "markdown/MarkdownTree.hpp"
 #include "allocator/Heap.hpp"
 #include "allocator/HeapHelpers.hpp"
+#include "allocator/KernelMaybe.hpp"
 #include "allocator/RootedSlots.hpp"
 #include "allocator/StringOps.hpp"
 
@@ -64,12 +65,10 @@ bool boolField(const Record* r, size_t field) {
 MdOptions readOptions(HPtr options) {
     const Record* opts = static_cast<const Record*>(Export::toPtr(options.toBits()));
     MdOptions o;
-    // Null for `Nothing`, which is a constant with no object behind it.
-    const void* gfm = Export::toPtr(Export::encode(opts->values[1].p));
-    o.gfm = gfm != nullptr;
-    if (gfm != nullptr) {
-        const Custom* just = static_cast<const Custom*>(gfm);
-        const Record* flags = static_cast<const Record*>(Export::toPtr(Export::encode(just->values[0].p)));
+    const std::optional<HPointer> gfm = alloc::shortPayload(opts->values[1].p);
+    o.gfm = gfm.has_value();
+    if (gfm) {
+        const Record* flags = static_cast<const Record*>(Export::toPtr(Export::encode(*gfm)));
         o.breaks = boolField(flags, 0);
         o.tables = boolField(flags, 1);
     }

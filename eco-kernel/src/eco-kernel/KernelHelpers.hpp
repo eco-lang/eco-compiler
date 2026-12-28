@@ -209,21 +209,6 @@ inline uint64_t taskSucceedString(const std::string& s) {
     return taskSucceed(str);
 }
 
-/// Returns the word of a new Task that succeeds with `Just` the UTF-8 text at `value`, or with `Nothing` if `value` is
-/// null. A GC point.
-///
-/// A `value` that is not null must be NUL-terminated. It is not kept.
-inline uint64_t taskSucceedMaybeString(const char* value) {
-    if (value) {
-        HPointer str = allocStringFromUTF8(std::string(value));
-        Elm::StackRootGuard guard(&str);
-        HPointer wrapped = just(boxed(str), true);
-        return taskSucceed(wrapped);
-    } else {
-        return taskSucceed(nothing());
-    }
-}
-
 /// Returns the word of a new Task that succeeds with the List of the UTF-8 texts in `items`, in order. A GC point.
 inline uint64_t taskSucceedStringList(const std::vector<std::string>& items) {
     std::vector<HPointer> ptrs(items.size(), listNil());

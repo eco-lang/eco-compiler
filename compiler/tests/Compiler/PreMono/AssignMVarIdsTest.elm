@@ -274,10 +274,10 @@ typeVariables =
             \_ ->
                 let
                     (TOpt.GlobalGraph nodes _ _ _) =
-                        assign [ ( "f", TOpt.Define (TOpt.Let (def "x" "t") (TOpt.VarLocal "r" (meta "t")) (meta "t")) EverySet.empty (meta "t") ) ] [] []
+                        assign [ ( "f", TOpt.Define (TOpt.Let TOpt.Alone (def "x" "t") (TOpt.VarLocal "r" (meta "t")) (meta "t")) EverySet.empty (meta "t") ) ] [] []
                 in
                 case DMap.get TOpt.toComparableGlobal (global "f") nodes of
-                    Just (TOpt.Define (TOpt.Let (TOpt.Def _ _ (TOpt.VarLocal _ value) defType) (TOpt.VarLocal _ body) _) _ whole) ->
+                    Just (TOpt.Define (TOpt.Let _ (TOpt.Def _ _ (TOpt.VarLocal _ value) defType) (TOpt.VarLocal _ body) _) _ whole) ->
                         [ value.tipe, defType, body.tipe ] |> Expect.equal [ whole.tipe, whole.tipe, whole.tipe ]
 
                     _ ->

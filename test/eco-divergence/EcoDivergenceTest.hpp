@@ -20,13 +20,13 @@
 //   `Dict`, `Set` and custom types; a program with `Bytes` in its flags type is only started without flags;
 // - some Markdown, such as a bare URL or raw HTML, is rendered differently from the JavaScript library that the Elm
 //   package uses;
-// - some programs that Elm accepts are refused by the compiler: one with polymorphic recursion, and one that is
+// - some programs that Elm accepts are refused by the compiler: two with polymorphic recursion, and one that is
 //   ill-typed and that Elm accepts through a fault of its own;
+// - a worker that subscribes to a browser event ends with an error when it runs, as there is no page;
 // - deep recursion, and very wide closures and constructors, work where the JavaScript that Elm generates overflows the
 //   stack of Node.js.
 //
-// `BrowserEventsWorkerSubscriptionCrashTest` records a known fault: it passes as long as the compiler crashes on a
-// valid program with the message in its CHECK line. `ShaderInLambdasReturnedByCaseTest` shows no difference from Elm.
+// `ShaderInLambdasReturnedByCaseTest` shows no difference from Elm.
 //
 // The JVM and ahead-of-time runners run these programs too, except those that a directive such as `SKIP-JVM` or
 // `SKIP-AOT` leaves out. The ahead-of-time runner also skips the programs with a `-- COMPILE-ERROR:` line. The

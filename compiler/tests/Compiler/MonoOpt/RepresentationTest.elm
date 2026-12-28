@@ -41,11 +41,11 @@ import Compiler.AST.SourceBuilder
 import Array
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
+import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.MonoOpt.EraseWrappers as EraseWrappers
 import Compiler.MonoOpt.KernelVisible as KernelVisible
 import Compiler.MonoOpt.NullableMaybe as NullableMaybe
 import Compiler.MonoOpt.Representation as Representation
-import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Expect
 import Hash
 import Set
@@ -67,36 +67,30 @@ suite =
                     Ok { globalTypeEnv, monoGraph } ->
                         let
                             kv =
-                                KernelVisible.compute globalTypeEnv monoGraph
-
-                            meets =
-                                RepresentationMeets.collect monoGraph
+                                visibleTypes globalTypeEnv monoGraph
 
                             opts =
-                                { allowUnboxed = False, meets = meets }
+                                { allowUnboxed = False }
 
                             nullOpts =
                                 { userTypes = False }
 
                             -- Two passes, one after the other.
-                            ( erased, eraseStats1, e ) =
-                                EraseWrappers.eraseKeeping opts kv monoGraph
+                            ( erased, eraseStats1 ) =
+                                EraseWrappers.erase opts kv monoGraph
 
                             kvErased =
-                                EraseWrappers.translateKv e kv
-
-                            meetsErased =
-                                RepresentationMeets.translate (EraseWrappers.eraseType e) meets
+                                visibleTypes globalTypeEnv erased
 
                             ( Mono.MonoGraph sequential, nullStats1 ) =
-                                NullableMaybe.run nullOpts kvErased meetsErased erased
+                                NullableMaybe.run nullOpts kvErased erased
 
                             -- One loop.
                             plan =
                                 EraseWrappers.plan opts kv monoGraph
 
                             ( Mono.MonoGraph fused, eraseStats2, nullStats2 ) =
-                                Representation.run plan (Just (NullableMaybe.choose nullOpts kvErased meetsErased plan.ctorShapes)) monoGraph
+                                Representation.run plan (Just (NullableMaybe.choose nullOpts kvErased plan.ctorShapes)) monoGraph
 
                             nullableKeys g =
                                 Mono.layoutMapFoldl (\t _ acc -> Mono.toComparableLayoutType t :: acc) [] g.repr.nullable
@@ -122,13 +116,10 @@ suite =
                     Ok { globalTypeEnv, monoGraph } ->
                         let
                             kv =
-                                KernelVisible.compute globalTypeEnv monoGraph
-
-                            meets =
-                                RepresentationMeets.collect monoGraph
+                                visibleTypes globalTypeEnv monoGraph
 
                             plan =
-                                EraseWrappers.plan { allowUnboxed = False, meets = meets } kv monoGraph
+                                EraseWrappers.plan { allowUnboxed = False } kv monoGraph
 
                             rewritten =
                                 EraseWrappers.rewriteNodes plan (\_ -> False) (\x _ -> ( Nothing, x )) () monoGraph
@@ -168,6 +159,13 @@ suite =
                             ]
                             ()
         ]
+
+
+{-| Returns the kernel-visible types of a graph.
+-}
+visibleTypes : TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> KernelVisible.KvSet
+visibleTypes typeEnv (Mono.MonoGraph g) =
+    KernelVisible.ofShapes typeEnv g.ctorShapes
 
 
 {-| The fixture:

@@ -198,6 +198,7 @@ generate leaves withFlags =
                 , nameCensus = Dict.empty
                 , listCallbacks = Dict.empty
                 , memberHomes = Dict.empty
+                , lambdaFacts = Mono.noLambdaFacts
                 , repr = Mono.emptyReprInfo
                 }
     in

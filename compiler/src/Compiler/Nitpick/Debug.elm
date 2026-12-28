@@ -337,7 +337,7 @@ typedHasDebug expression =
         TOpt.If conds finally _ ->
             List.any (\( c, e ) -> typedHasDebug c || typedHasDebug e) conds || typedHasDebug finally
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             typedDefHasDebug def || typedHasDebug body
 
         TOpt.Destruct _ expr _ ->

@@ -16,6 +16,7 @@
 #include "eco-system/Terminal/Terminal.hpp"
 
 #include "eco-system/Core/SignalService.hpp"
+#include "allocator/KernelMaybe.hpp"
 #include "platform/Fatal.hpp"
 
 #include <cerrno>
@@ -263,16 +264,13 @@ HPointer terminalSetTitleBody(HPointer) {
 
 HPointer terminalGetConfigurationBody(HPointer /*captured*/) {
     ECO_SYSTEM_BODY_GUARD(Never,
-        if (!::isatty(1)) return succeed(alloc::nothing());
+        if (!::isatty(1)) return succeed(alloc::shortNothing());
         int columns = 0, rows = 0;
         (void)terminalSize(columns, rows);
         int depth = terminalColorDepth();
-        // The tuple is passed straight to `just`, which roots its argument, so it needs no guard. Mask 0x15 gives
-        // each of the three slots kind 1, a raw Int.
-        return succeed(alloc::just(
-            alloc::boxed(alloc::tuple3(alloc::unboxedInt(depth), alloc::unboxedInt(columns),
-                                       alloc::unboxedInt(rows), 0x15)),
-            /*is_boxed=*/true));
+        // Mask 0x15 gives each of the three slots kind 1, a raw Int.
+        return succeed(alloc::shortJust(alloc::tuple3(alloc::unboxedInt(depth), alloc::unboxedInt(columns),
+                                                      alloc::unboxedInt(rows), 0x15)));
     )
 }
 

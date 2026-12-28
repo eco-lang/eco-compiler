@@ -19,6 +19,9 @@ What the tests establish:
     units, with the same symbols in the same order.
   - "plan: hoisted constants do not divide their module": 400 more constants hoisted from `B` leave
     it with one bucket.
+  - "plan: a spec made for a function of another module goes to that module": with an entry in
+    `unitModules`, a spec of `B` is in a unit of `A` and counts for `A`, and so is the constant
+    split off it.
   - "sortOps": three ops come back in the order of their `sym_name`s.
 
 Among what is not tested: that a constant split off a spec is not counted among its module's specs
@@ -96,6 +99,21 @@ suite =
                 in
                 Dict.get "author/proj:B" (planOf (entries ++ hoists)).buckets
                     |> Expect.equal (Just 1)
+        , test "plan: a spec made for a function of another module goes to that module" <|
+            \_ ->
+                let
+                    es =
+                        List.take 256 entries ++ [ ( Mono.Global (modu "B") "b", "B_b_$_1" ), ( Mono.Global (modu "B") "b_caf", "B_b_caf_$_1" ) ]
+
+                    p =
+                        planWith (Dict.fromList [ ( 256, modu "A" ), ( 257, modu "A" ) ]) es
+                in
+                Expect.all
+                    [ \_ -> Expect.equal [ ( "author/proj:A", 2 ) ] (Dict.toList p.buckets)
+                    , \_ -> Expect.equal (Units.unitOfSymbol p "B_b_$_1") (Units.unitOfSymbol p "B_b_caf_$_1")
+                    , \_ -> Expect.equal (Units.unitOfSymbol p "B_b_$_1" |> (\( kind, name, _ ) -> ( kind, name ))) ( 0, "author/proj:A" )
+                    ]
+                    ()
         , test "sortOps" <|
             \_ ->
                 [ op "b", op "a", op "c" ]
@@ -129,12 +147,19 @@ modu name =
 extern node.
 -}
 planOf : List ( Mono.Global, String ) -> Units.Plan
-planOf es =
+planOf =
+    planWith Dict.empty
+
+
+{-| `planOf` with the given `unitModules`.
+-}
+planWith : Dict.Dict Mono.SpecId ModuleName.Canonical -> List ( Mono.Global, String ) -> Units.Plan
+planWith unitModules es =
     let
         registry0 =
             List.foldl (\( g, sym ) reg -> Tuple.second (Registry.getOrCreateSpecId g Mono.MInt reg)) Registry.emptyRegistry es
     in
-    Units.plan { registry0 | symbols = Array.fromList (List.map Tuple.second es) }
+    Units.plan { registry0 | unitModules = unitModules, symbols = Array.fromList (List.map Tuple.second es) }
         (Array.fromList (List.map (\_ -> Just (Mono.MonoExtern Mono.MInt)) es))
 
 

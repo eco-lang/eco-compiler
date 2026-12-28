@@ -48,6 +48,14 @@ static inline bool hpIsConstant(HPointer h) {
     std::abort();
 }
 
+/// Ends the process with status 1 and a message, because an effect belongs to the effect manager `home`, which is not
+/// registered. To drop the effect would leave a program that waits for its message with no sign of what is wrong.
+[[noreturn]] static void unknownManager(const std::string& home) {
+    eco_output_text(("This program uses the effect manager " + home +
+                     ", which this version of eco does not support.\n").c_str());
+    eco_terminate_process(1);
+}
+
 /// Returns the address of the object `h` refers to, or null for an embedded constant. The address is stale after a call
 /// that may collect.
 static inline void* resolveHP(HPointer h) {
@@ -344,9 +352,7 @@ static HPointer listFromEncoded(const std::vector<KSlot>& slots) {
 }
 
 void PlatformRuntime::dispatchEffects() {
-    if (managers_.empty()) return;
-
-    // `gatherEffects` drops a leaf whose home has no entry.
+    // Every manager gets an entry, because `gatherEffects` ends the process at a leaf whose home has none.
     effectsScratch_.clear();
     for (auto& [home, _] : managers_) {
         effectsScratch_[home];
@@ -444,7 +450,7 @@ void PlatformRuntime::gatherEffects(
             std::string home = elmStringToStd(homePtr);
 
             auto it = effects.find(home);
-            if (it == effects.end()) continue;
+            if (it == effects.end()) unknownManager(home);
 
             if (valueKind != 0) {
                 uint64_t rawBits;

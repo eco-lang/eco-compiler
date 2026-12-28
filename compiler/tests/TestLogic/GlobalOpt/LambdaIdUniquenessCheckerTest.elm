@@ -102,6 +102,8 @@ graphWithIds a b =
                     , Just ( Mono.Global home "g", fnTy )
                     ]
             , countByGlobal = Kv.empty
+            , lambdaPlaces = Dict.empty
+            , unitModules = Dict.empty
             , symbols = Array.empty
             }
         , ctorShapes = Mono.layoutMapEmpty
@@ -119,5 +121,6 @@ graphWithIds a b =
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
+        , lambdaFacts = Mono.noLambdaFacts
         , repr = Mono.emptyReprInfo
         }

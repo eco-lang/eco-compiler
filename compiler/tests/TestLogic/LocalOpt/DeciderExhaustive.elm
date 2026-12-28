@@ -416,7 +416,7 @@ children expr =
         TOpt.If branches final _ ->
             List.concatMap (\( c, t ) -> [ c, t ]) branches ++ [ final ]
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             [ defBody def, body ]
 
         TOpt.Destruct _ body _ ->

@@ -575,6 +575,9 @@ sigW reg sig acc =
                                 Engine.SigUnknown ->
                                     kword 0 a2
 
+                                Engine.SigVariable ->
+                                    kword 3 a2
+
                                 Engine.SigSet partial ms ->
                                     a2
                                         |> kword
@@ -855,6 +858,9 @@ memberTreeGo reg mk depth seen mid =
                                                 case tok of
                                                     Engine.SigUnknown ->
                                                         KLeaf "?"
+
+                                                    Engine.SigVariable ->
+                                                        KLeaf "!"
 
                                                     Engine.SigSet partial ms ->
                                                         KNode

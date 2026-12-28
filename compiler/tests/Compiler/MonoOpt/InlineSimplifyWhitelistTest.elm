@@ -102,6 +102,8 @@ testGraph =
                     , Just ( Mono.Global seqDict "member", ty )
                     ]
             , countByGlobal = Kv.empty
+            , lambdaPlaces = Dict.empty
+            , unitModules = Dict.empty
             , symbols = Array.empty
             }
         , ctorShapes = Mono.layoutMapEmpty
@@ -119,5 +121,6 @@ testGraph =
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
+        , lambdaFacts = Mono.noLambdaFacts
         , repr = Mono.emptyReprInfo
         }

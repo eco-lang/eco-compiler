@@ -1,6 +1,6 @@
 module Compiler.MonoOpt.CafHoist exposing
     ( run, Stats, emptyStats, renderStats
-    , hoistPrefix, zeroRegions, kindTagOf, typeTouchesBytes
+    , hoistPrefix, homeOf, zeroRegions, kindTagOf, typeTouchesBytes
     )
 
 {-| A function body that evaluates the same closed expression on every call
@@ -104,7 +104,7 @@ number but from its content key, or, without one, from the stable symbol of a
 spec that refers to it, if that has one.
 
 @docs run, Stats, emptyStats, renderStats
-@docs hoistPrefix, zeroRegions, kindTagOf, typeTouchesBytes
+@docs hoistPrefix, homeOf, zeroRegions, kindTagOf, typeTouchesBytes
 
 -}
 
@@ -446,13 +446,17 @@ hoistPrefix =
     "hoist$"
 
 
-{-| Returns the module of a spec. A spec without one, such as a record accessor,
-counts as one of `elm/kernel`, as in `Compiler.GenerateMlir.Units`.
+{-| Returns the module that the code of a spec belongs to: the one in
+`registry.unitModules` if there is one, and otherwise that of its global. A spec
+without a module, such as a record accessor, counts as one of `elm/kernel`.
 -}
 homeOf : Mono.SpecializationRegistry -> Int -> ModuleName.Canonical
 homeOf registry specId =
-    case Array.get specId registry.reverseMapping of
-        Just (Just ( Mono.Global home _, _ )) ->
+    case ( Dict.get specId registry.unitModules, Array.get specId registry.reverseMapping ) of
+        ( Just home, _ ) ->
+            home
+
+        ( Nothing, Just (Just ( Mono.Global home _, _ )) ) ->
             home
 
         _ ->

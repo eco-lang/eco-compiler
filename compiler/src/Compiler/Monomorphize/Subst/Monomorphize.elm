@@ -52,6 +52,7 @@ import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.ResolveAccessorValues as ResolveAccessorValues
 import Compiler.Monomorphize.Solver.MemberNames as MemberNames
 import Compiler.Monomorphize.State as State exposing (WorkItem(..))
+import Compiler.Monomorphize.Subst.BindingTypes as BindingTypes
 import Compiler.Monomorphize.Subst.Specialize as Specialize
 import Compiler.Monomorphize.TypeSubst as TypeSubst
 import Compiler.PreMono.EntryPrep as EntryPrep
@@ -87,8 +88,11 @@ symbol, made from its global and the type recorded for it before pruning
 monomorphizeWithLimitsAssigned : Bool -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String Mono.MonoGraph
 monomorphizeWithLimitsAssigned stableNames limits entryPointName globalTypeEnv assigned =
     let
-        (TOpt.GlobalGraph nodesWithIds _ annotationsWithIds _) =
+        (TOpt.GlobalGraph nodesAtUse _ annotationsWithIds _) =
             assigned.graph
+
+        nodesWithIds =
+            DMap.map (\_ -> BindingTypes.usesAtBindingType) nodesAtUse
 
         mvarEnv =
             State.initMVarEnv assigned.mvarState.nextId assigned.mvarState.superVars
@@ -171,7 +175,7 @@ monomorphizeFromEntryWith stableNames limits flags mainGlobal mainType globalTyp
                             Prune.pruneUnreachableSpecs finalState.ctx.mvarEnv finalState.ctx.globalTypeEnv (Contribution.ofNodes raw.nodes) rawGraph
             in
             if stableNames then
-                Ok (MemberNames.nameSpecsWithoutMembers (FreeLocals.lambdaHolders nodes) rawGraph prunedGraph)
+                Ok (MemberNames.nameSpecsWithoutMembers { nodes = nodes, freeLocals = Array.empty, annotations = annotations, typeEnv = globalTypeEnv } (FreeLocals.lambdaHolders nodes) rawGraph prunedGraph)
 
             else
                 Ok prunedGraph
@@ -295,7 +299,7 @@ assembleRawGraphFrom finalAccum lambdaCounter mainSpecIdVal flagsDecoderSpecId f
     in
     Mono.MonoGraph
         { nodes = nodesArray
-        , registry = { nextId = finalAccum.registry.nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = finalAccum.registry.reverseMapping, countByGlobal = Kv.empty, symbols = finalAccum.registry.symbols }
+        , registry = { nextId = finalAccum.registry.nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = finalAccum.registry.reverseMapping, countByGlobal = Kv.empty, symbols = finalAccum.registry.symbols, lambdaPlaces = finalAccum.registry.lambdaPlaces, unitModules = finalAccum.registry.unitModules }
         , main = mainInfo
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = lambdaCounter
@@ -312,6 +316,7 @@ assembleRawGraphFrom finalAccum lambdaCounter mainSpecIdVal flagsDecoderSpecId f
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
+        , lambdaFacts = Mono.noLambdaFacts
         , repr = Mono.emptyReprInfo
         }
 

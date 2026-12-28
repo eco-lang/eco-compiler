@@ -28,6 +28,7 @@
 #include "eco-system/Socket/Socket.hpp"
 #include "eco-system/Tls/TlsContext.hpp"
 #include "eco-system/Tls/TlsTransport.hpp"
+#include "allocator/KernelMaybe.hpp"
 #include "virtual-dom/HtmlWriter.hpp"
 
 #include <cstring>
@@ -241,11 +242,10 @@ HPointer httpServerCreateServerWithBody(HPointer captured, HPointer resume) {
             spec.port = ap->b.i;
             protocols = hm->a.i;
             spec.maxConnections = hm->b.i;
-            hasTls = !alloc::isConstant(tlsHP);   // Nothing is an embedded constant
-            if (hasTls) {
-                // Just, whose one value is the pair.
-                auto* just = static_cast<Custom*>(Allocator::resolveFast(tlsHP));
-                Tuple2* pair = asTuple2(just->values[0].p);
+            const std::optional<HPointer> tls = alloc::shortPayload(tlsHP);
+            hasTls = tls.has_value();
+            if (tls) {
+                Tuple2* pair = asTuple2(*tls);
                 spec.certificateChain = toStdString(pair->a.p);
                 spec.privateKey = toStdString(pair->b.p);
             }

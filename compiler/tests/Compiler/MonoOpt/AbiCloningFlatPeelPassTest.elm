@@ -266,6 +266,8 @@ statsOf exprs =
                     , mapping = Mono.specKeyMapEmpty
                     , reverseMapping = Array.empty
                     , countByGlobal = Kv.empty
+                    , lambdaPlaces = Dict.empty
+                    , unitModules = Dict.empty
                     , symbols = Array.empty
                     }
                 , ctorShapes = Mono.layoutMapEmpty
@@ -282,7 +284,8 @@ statsOf exprs =
                 , lssMemberHashes = Dict.empty
                 , nameCensus = Dict.empty
                 , listCallbacks = Dict.empty
-                , memberHomes = Dict.empty
+                , memberHomes = Dict.singleton member 0
+                , lambdaFacts = Mono.noLambdaFacts
                 , repr = Mono.emptyReprInfo
                 }
             )

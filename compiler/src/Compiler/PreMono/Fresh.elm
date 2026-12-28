@@ -36,8 +36,8 @@ and `Can.tLambda`, which leaves the slot `NoArrow`; `mintNewNode` then assigns
 ids where they are missing and keeps those that are there.
 
 `assertMinted` checks the `Define` and `TrackedDefine` bodies of a graph for
-lambdas and arrows without an id, and for lambda and arrow ids that occur
-twice. The second check is the one for a copy that kept its ids.
+lambdas and arrows without an id, for lambda ids that occur twice, and for arrow
+ids that occur in two modules. The last two are for a copy that kept its ids.
 
 New ids are drawn from the supplies in `AssignMVarIds.GlobalMVarState`, so the
 state a function returns must be the one used from then on. Term-level names are
@@ -56,6 +56,7 @@ import Compiler.Core.Annotation as A
 import Compiler.Core.Id as Id
 import Compiler.Core.Name exposing (Name)
 import Compiler.Core.TypeIds as TypeIds
+import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.PreMono.AssignMVarIds as AssignMVarIds
@@ -581,7 +582,7 @@ copyExpr env expr =
             in
             ( TOpt.If (List.reverse newBranches) newFinal m, env3 )
 
-        TOpt.Let def body meta ->
+        TOpt.Let grouping def body meta ->
             let
                 ( newDef, env1 ) =
                     copyDef env def
@@ -592,7 +593,7 @@ copyExpr env expr =
                 ( m, env3 ) =
                     copyMeta env2 meta
             in
-            ( TOpt.Let newDef newBody m, env3 )
+            ( TOpt.Let grouping newDef newBody m, env3 )
 
         TOpt.Destruct (TOpt.Destructor n path dmeta) body meta ->
             let
@@ -1193,7 +1194,7 @@ mintExpr state expr =
             in
             ( TOpt.If (List.reverse newBranches) newFinal m, st3 )
 
-        TOpt.Let def body meta ->
+        TOpt.Let grouping def body meta ->
             let
                 ( newDef, st1 ) =
                     mintDef state def
@@ -1204,7 +1205,7 @@ mintExpr state expr =
                 ( m, st3 ) =
                     mintMeta st2 meta
             in
-            ( TOpt.Let newDef newBody m, st3 )
+            ( TOpt.Let grouping newDef newBody m, st3 )
 
         TOpt.Destruct (TOpt.Destructor n path dmeta) body meta ->
             let
@@ -1489,14 +1490,20 @@ mintDecider state decider =
 `Err` with a message naming the global at the first failure.
 
 It fails on a `Function` or `TrackedFunction` with no lambda id, on an arrow
-slot that is `NoArrow` or `SolverRoot`, and on any lambda id or arrow id met a
-second time anywhere in the walked bodies. The repeat check is the one that
-catches a copy that kept its ids. The types checked are each expression's own
-type, function parameter types, `let` definition types and destructor types.
+slot that is `NoArrow` or `SolverRoot`, on a lambda id met a second time anywhere
+in the walked bodies, and on an arrow id met in definitions of two modules. The
+repeat checks are the ones that catch a copy that kept its ids. The types checked
+are each expression's own type, function parameter types, `let` definition types
+and destructor types.
 
-A `Cycle` node is not checked, although it holds expressions. A repeated
-`ArrowId` fails even where the repeat is intended, as for arrows that
-`AssignMVarIds` gave one id because they share a solver root.
+In one module an arrow id may occur many times: arrows that the type checker found
+to be one have one id (`AssignMVarIds.ensureArrowIdForRoot`), as in the type of a local
+function and those of its uses, or in two definitions that call one function that is
+not polymorphic. Each module is checked on its own, so no arrow is one with an arrow of
+another module. A copy inside its own module is thus caught only if there is a lambda
+in it.
+
+A `Cycle` node is not checked, although it holds expressions.
 
 -}
 assertMinted : TOpt.GlobalGraph TypeIds.MVarId -> Result String ()
@@ -1515,7 +1522,11 @@ assertMinted (TOpt.GlobalGraph nodes _ _ _) =
                                     acc
 
                                 Just expr ->
-                                    checkExpr (TOpt.toComparableGlobal g) expr seen
+                                    let
+                                        (TOpt.Global home _) =
+                                            g
+                                    in
+                                    checkExpr (TOpt.toComparableGlobal g) expr { seen | home = ModuleName.toComparableCanonical home }
                 )
                 (Ok emptySeen)
                 nodes
@@ -1524,11 +1535,13 @@ assertMinted (TOpt.GlobalGraph nodes _ _ _) =
 
 
 {-| The lambda ids and arrow ids met so far during `assertMinted`, keyed by
-`Id.toComparable`.
+`Id.toComparable`, the arrow ids with the module they were met in. `home` is the
+module of the definition being checked.
 -}
 type alias Seen =
     { lams : Dict Int ()
-    , arrows : Dict Int ()
+    , arrows : Dict Int String
+    , home : String
     }
 
 
@@ -1536,7 +1549,7 @@ type alias Seen =
 -}
 emptySeen : Seen
 emptySeen =
-    { lams = Dict.empty, arrows = Dict.empty }
+    { lams = Dict.empty, arrows = Dict.empty, home = "" }
 
 
 {-| Returns the body of a `Define` or `TrackedDefine` node, and `Nothing` for any
@@ -1571,8 +1584,8 @@ seeLam who lamId seen =
         Ok { seen | lams = Dict.insert key () seen.lams }
 
 
-{-| Records an arrow id as seen, or returns `Err` if it was already seen. `who`
-names the global in the message.
+{-| Records an arrow id as seen, or returns `Err` if it was already seen in another
+module. `who` names the global in the message.
 -}
 seeArrow : String -> TypeIds.ArrowId -> Seen -> Result String Seen
 seeArrow who arrowId seen =
@@ -1580,15 +1593,20 @@ seeArrow who arrowId seen =
         key =
             Id.toComparable arrowId
     in
-    if Dict.member key seen.arrows then
-        Err (who ++ ": ArrowId " ++ String.fromInt key ++ " occurs twice — a copied type kept its arrow identity. Use Fresh.freshenCopy.")
+    case Dict.get key seen.arrows of
+        Just first ->
+            if first == seen.home then
+                Ok seen
 
-    else
-        Ok { seen | arrows = Dict.insert key () seen.arrows }
+            else
+                Err (who ++ ": ArrowId " ++ String.fromInt key ++ " is also in the module " ++ first ++ " — a copied type kept its arrow identity. Use Fresh.freshenCopy.")
+
+        Nothing ->
+            Ok { seen | arrows = Dict.insert key seen.home seen.arrows }
 
 
-{-| Checks every arrow slot in a type, recording each `ArrowId` and failing on a
-repeat or on a slot that is not `Arrow`.
+{-| Checks every arrow slot in a type, recording each `ArrowId` and failing on one of
+another module or on a slot that is not `Arrow`.
 -}
 checkType : String -> Can.Type TypeIds.MVarId -> Seen -> Result String Seen
 checkType who tipe seen =
@@ -1674,7 +1692,7 @@ checkExpr who expr seen =
                     seeLam who lamId seen
                         |> (\acc -> List.foldl (\( _, t ) r -> Result.andThen (checkType who t) r) acc params)
 
-        TOpt.Let def _ _ ->
+        TOpt.Let _ def _ _ ->
             case def of
                 TOpt.Def _ _ _ t ->
                     checkType who t seen
@@ -1717,7 +1735,7 @@ exprChildren expr =
         TOpt.If branches final _ ->
             List.concatMap (\( c, t ) -> [ c, t ]) branches ++ [ final ]
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             (case def of
                 TOpt.Def _ _ bound _ ->
                     [ bound ]

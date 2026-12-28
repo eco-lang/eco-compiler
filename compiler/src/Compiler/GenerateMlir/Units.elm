@@ -18,7 +18,8 @@ specialization (a _spec_) follows from its home module, its symbol
   - A spec of a module goes to one of that module's _buckets_, unless a rule below
     says otherwise. `bucketCount` gives the number of buckets, `k`, from the number
     of the module's specs, and the spec's bucket is the hash of its symbol modulo
-    `k`. When `k` doubles, bucket `b` divides into the new buckets `b` and `b + k`.
+    `k`. The module is that of the spec's global, or the one of a function that the
+    spec is made for, where `registry.unitModules` has one. When `k` doubles, bucket `b` divides into the new buckets `b` and `b + k`.
   - A record accessor, or a spec of a module of `elm/kernel`, goes to the
     _synthetic pool_, a fixed number of units, by the hash of its symbol.
   - A constant hoisted by `Compiler.MonoOpt.CafHoist` goes to a bucket of the module
@@ -177,22 +178,18 @@ type Home
     | SyntheticHome
 
 
-{-| Returns the group of units that the spec `specId` belongs to by its global. A
-spec without an entry in the registry belongs to the synthetic pool, as a record
-accessor does.
+{-| Returns the group of units that the spec `specId` belongs to: the buckets of its
+module (`CafHoist.homeOf`), or the synthetic pool if that is one of `elm/kernel`.
 -}
 homeOf : Mono.SpecializationRegistry -> Int -> Home
 homeOf registry specId =
-    case Array.get specId registry.reverseMapping of
-        Just (Just ( Mono.Global (ModuleName.Canonical pkg moduleName) _, _ )) ->
+    case CafHoist.homeOf registry specId of
+        ModuleName.Canonical pkg moduleName ->
             if pkg == Pkg.kernel then
                 SyntheticHome
 
             else
                 ModuleHome (Pkg.toChars pkg ++ ":" ++ moduleName)
-
-        _ ->
-            SyntheticHome
 
 
 {-| Tells whether a spec is a constant that `Compiler.MonoOpt.CafHoist` moved out of

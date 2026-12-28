@@ -20,6 +20,7 @@
 #include "../ExportHelpers.hpp"
 #include "allocator/Heap.hpp"
 #include "allocator/HeapHelpers.hpp"
+#include "allocator/KernelMaybe.hpp"
 #include "allocator/StringOps.hpp"
 #include <string>
 #include <sstream>
@@ -151,12 +152,12 @@ HPtr Elm_Kernel_Url_percentDecode(HPtr str) {
     for (size_t i = 0; i < input.length(); i++) {
         if (input[i] == '%') {
             if (i + 2 >= input.length()) {
-                return HPtr::fromBits(Export::encode(alloc::nothing()));
+                return HPtr::fromBits(Export::encode(alloc::shortNothing()));
             }
             int high = hexToInt(input[i + 1]);
             int low = hexToInt(input[i + 2]);
             if (high < 0 || low < 0) {
-                return HPtr::fromBits(Export::encode(alloc::nothing()));
+                return HPtr::fromBits(Export::encode(alloc::shortNothing()));
             }
             decoded += static_cast<char>((high << 4) | low);
             i += 2;
@@ -167,15 +168,11 @@ HPtr Elm_Kernel_Url_percentDecode(HPtr str) {
 
     std::vector<u16> units;
     if (!utf8ToUtf16(decoded, units)) {
-        return HPtr::fromBits(Export::encode(alloc::nothing()));
+        return HPtr::fromBits(Export::encode(alloc::shortNothing()));
     }
 
-    // `decodedStr` needs no root here: `alloc::just` roots its argument while it allocates.
     HPointer decodedStr = alloc::allocString(units.data(), units.size());
-    Unboxable val;
-    val.p = decodedStr;
-    HPointer result = alloc::just(val, true);  // true: the value is a heap word
-    return HPtr::fromBits(Export::encode(result));
+    return HPtr::fromBits(Export::encode(alloc::shortJust(decodedStr)));
 }
 
 } // extern "C"

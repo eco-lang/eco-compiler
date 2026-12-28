@@ -838,7 +838,7 @@ children expr =
         TOpt.If branches final _ ->
             List.concatMap (\( c, t ) -> [ c, t ]) branches ++ [ final ]
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             defChildren def ++ [ body ]
 
         TOpt.Destruct _ body _ ->
@@ -1119,7 +1119,7 @@ cost expr =
         TOpt.If branches final _ ->
             2 + sumBy (\( c, t ) -> cost c + cost t) branches + cost final
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             2 + costDef def + cost body
 
         TOpt.Destruct _ body _ ->
@@ -1295,7 +1295,7 @@ rewriteExpr ctx expr =
         TOpt.TrackedFunction srcLam params body meta ->
             mapBody ctx body (\b -> TOpt.TrackedFunction srcLam params b meta)
 
-        TOpt.Let def body meta ->
+        TOpt.Let grouping def body meta ->
             let
                 ( def1, c1 ) =
                     rewriteDef ctx def
@@ -1303,7 +1303,7 @@ rewriteExpr ctx expr =
                 ( body1, c2 ) =
                     rewriteExpr c1 body
             in
-            ( TOpt.Let def1 body1 meta, c2 )
+            ( TOpt.Let grouping def1 body1 meta, c2 )
 
         TOpt.Destruct d body meta ->
             mapBody ctx body (\b -> TOpt.Destruct d b meta)
@@ -1832,7 +1832,7 @@ doInline ctx region cand args subst =
         wrapped =
             List.foldr
                 (\( ( pname, ptype ), arg ) acc ->
-                    TOpt.Let (TOpt.Def region pname arg ptype) acc (TOpt.metaOf acc)
+                    TOpt.Let TOpt.Alone (TOpt.Def region pname arg ptype) acc (TOpt.metaOf acc)
                 )
                 freshBody
                 (List.map2 Tuple.pair freshParams args)
@@ -1982,8 +1982,8 @@ suffixExpr sfx expr =
                 (go final)
                 meta
 
-        TOpt.Let def body meta ->
-            TOpt.Let (suffixDef sfx def) (go body) meta
+        TOpt.Let grouping def body meta ->
+            TOpt.Let grouping (suffixDef sfx def) (go body) meta
 
         TOpt.Destruct (TOpt.Destructor n path dmeta) body meta ->
             TOpt.Destruct

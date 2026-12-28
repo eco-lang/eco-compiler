@@ -297,6 +297,8 @@ graphOf body =
             , mapping = Mono.specKeyMapEmpty
             , reverseMapping = Array.fromList [ Just ( Mono.Global home "f", bodyTy ) ]
             , countByGlobal = Kv.empty
+            , lambdaPlaces = Dict.empty
+            , unitModules = Dict.empty
             , symbols = Array.empty
             }
         , ctorShapes = Mono.layoutMapEmpty
@@ -314,6 +316,7 @@ graphOf body =
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
+        , lambdaFacts = Mono.noLambdaFacts
         , repr = Mono.emptyReprInfo
         }
 

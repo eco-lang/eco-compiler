@@ -374,7 +374,7 @@ rewriteExpr ctx expr =
             in
             ( TOpt.If newBranches newFinal meta, ctx2 )
 
-        TOpt.Let def body meta ->
+        TOpt.Let grouping def body meta ->
             let
                 ( newDef, ctx1 ) =
                     rewriteDef ctx def
@@ -382,7 +382,7 @@ rewriteExpr ctx expr =
                 ( newBody, ctx2 ) =
                     rewriteExpr ctx1 body
             in
-            ( TOpt.Let newDef newBody meta, ctx2 )
+            ( TOpt.Let grouping newDef newBody meta, ctx2 )
 
         TOpt.Destruct destructor body meta ->
             Tuple.mapFirst (\b -> TOpt.Destruct destructor b meta) (rewriteExpr ctx body)
@@ -787,7 +787,7 @@ partialLambda ctx region ref args callMeta =
                                     clearArrows (TOpt.typeOf arg)
                             in
                             ( TOpt.VarLocal argName (plainMeta argType) :: refs
-                            , (\e -> TOpt.Let (TOpt.Def region argName arg argType) e (TOpt.metaOf e)) :: ws
+                            , (\e -> TOpt.Let TOpt.Alone (TOpt.Def region argName arg argType) e (TOpt.metaOf e)) :: ws
                             , { c | fresh = c.fresh + 1 }
                             )
                     )

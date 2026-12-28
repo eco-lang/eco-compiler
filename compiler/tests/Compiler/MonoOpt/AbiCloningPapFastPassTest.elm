@@ -520,6 +520,8 @@ registryOf entries =
     , mapping = Mono.specKeyMapEmpty
     , reverseMapping = Array.fromList entries
     , countByGlobal = Kv.empty
+    , lambdaPlaces = Dict.empty
+    , unitModules = Dict.empty
     , symbols = Array.empty
     }
 
@@ -610,6 +612,7 @@ run memberOrigins registry specNodes exprs =
             , nameCensus = Dict.empty
             , listCallbacks = Dict.empty
             , memberHomes = Dict.empty
+            , lambdaFacts = Mono.noLambdaFacts
             , repr = Mono.emptyReprInfo
             }
         )

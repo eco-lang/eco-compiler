@@ -108,11 +108,11 @@ Keep these; each was found by a wrong result.
 
 ## Risks
 - **An unrecorded read** gives wrong code without an error. Hence the dry run before anything is skipped, and a verify mode that stays.
-- **Two whole-program inputs are left:** types that a C++ kernel sees (R29), and closures of lambdas whose home takes functions (R42, about 70 % of them). An edit that changes these reaches further. The follow-up plan would remove both.
+- **No whole-program input of these kinds is left** since 2026-12-28: types that a C++ kernel sees (R29) and closures of lambdas whose home takes functions (R42) no longer depend on the rest of the program (`spooky-relation-cures-followup.md`).
 - **Large edits gain nothing.** `x12-e4`, a new field in a widely used record, really changes 138 of 557 units.
 - **Small projects gain nothing.** The store stays off below some size.
 
 ## Open questions
 1. Should development mode be the first target? It is what people edit in and it has no lambda sets, so less must be stored. But there is less to gain (13.7 s after `nl-e1`, M on the older compiler).
 2. Is a first build up to 5 s slower acceptable? It is paid again after each new compiler version or change of settings.
-3. Do R29 and R42 first, or live with their wider reach?
+3. Settled: R29 and R42 were done first (2026-12-28).

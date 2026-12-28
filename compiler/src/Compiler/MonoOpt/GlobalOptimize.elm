@@ -444,7 +444,8 @@ rather than a closure that calls it.
 The new defines are appended to `nodes` and the registry's `reverseMapping`,
 numbered from its `nextId`. The forward `mapping`, `countByGlobal` and `callEdges`
 are not extended. A new define's stable symbol is made from the original's
-(`StableNames.cafSymbols`), and it has none when the original has none.
+(`StableNames.cafSymbols`), and it has none when the original has none. Its code
+belongs to the same module as the original's (`registry.unitModules`).
 
 -}
 wrapTopLevelCallables : Mono.MonoGraph -> Mono.MonoGraph
@@ -535,6 +536,18 @@ wrapTopLevelCallables (Mono.MonoGraph record0) =
                         StableNames.cafSymbols registry0
                             (List.map (\c -> ( c.specId, c.cafId )) cafsInOrder)
                             registry0.symbols
+                    , unitModules =
+                        List.foldl
+                            (\c acc ->
+                                case Dict.get c.specId registry0.unitModules of
+                                    Just unitHome ->
+                                        Dict.insert c.cafId unitHome acc
+
+                                    Nothing ->
+                                        acc
+                            )
+                            registry0.unitModules
+                            cafsInOrder
                 }
             , nextLambdaIndex = finalCtx.lambdaCounter
         }

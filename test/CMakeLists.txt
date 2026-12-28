@@ -26,6 +26,7 @@ set(ELM_TEST_PACKAGES
     elm-http
     elm-json
     elm-parser
+    elm-random
     elm-regex
     elm-time
     elm-url
@@ -262,6 +263,8 @@ add_executable(test
         kernel/ListSortKernelTest.cpp
         kernel/JsArrayKernelTest.cpp
         kernel/KernelExportsTest.cpp
+        kernel/KernelMaybeTest.cpp
+        kernel/RandomEffectManagerTest.cpp
         kernel/RegexKernelTest.cpp
         kernel/TaskEffectManagerTest.cpp
         kernel/UtilsAppendEqualityTest.cpp

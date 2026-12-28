@@ -329,12 +329,9 @@ hashedRow ctx ht sc =
 
 
 {-| Returns the row of a type variable, and whether it is the one that stands in
-a filing type for the boxed variables (`Mono.specKeyType`). That one is the
-variable with id 0, and is not numbered in the item.
-
-It cannot be told apart from the first variable of the program, so its row gives
-no class. `SpecState.entryOf` therefore tells programs where it is a number from
-the others.
+a filing type for the boxed variables (`Mono.specKeyType`). That one has an id
+that no variable of the program has (`TypeIds.boxedMVarId`), so its row gives no
+class, and it is not numbered in the item.
 
 -}
 varRow : Ctx -> Int -> Mono.Constraint -> Scope -> ( Int, Bool, Scope )
@@ -610,8 +607,8 @@ familyNumberRow ctx fam t0 =
 the names and, in `kids`, the rows of the members after that of the family.
 
 The shape has for each entry the number of its tokens. After it comes, for each
-token, 0 if it is unknown, or 1 for a complete and 2 for a partial set followed
-by the size of the set.
+token, 0 if it is unknown, 3 if it is a set variable, or 1 for a complete and 2
+for a partial set followed by the size of the set.
 
 -}
 type alias SigParts =
@@ -641,6 +638,9 @@ lambdaRow ctx fk sig t0 =
             case k of
                 Engine.SigUnknown ->
                     { p | shape = 0 :: p.shape }
+
+                Engine.SigVariable ->
+                    { p | shape = 3 :: p.shape }
 
                 Engine.SigSet partial ms ->
                     case sigMemberRows ctx ms p.t of
@@ -1896,6 +1896,9 @@ importTokens vals count shape members acc s =
         case shape of
             0 :: rest ->
                 importTokens vals (count - 1) rest members (Engine.SigUnknown :: acc) s
+
+            3 :: rest ->
+                importTokens vals (count - 1) rest members (Engine.SigVariable :: acc) s
 
             kind :: size :: rest ->
                 case importSigMembers vals (List.take size members) [] s of

@@ -38,7 +38,8 @@ What a graph must satisfy:
   - _hygienic_: every `MonoVarLocal` is in scope where it occurs, under the rules
     of `MonoGraphIntegrity.localVarScopingChecks`;
   - _pruned_ (pruned graph only): every live spec is reachable from the roots
-    over those same references;
+    over those same references and the homes of the lambdas its calls can reach, which
+    ABI cloning will make them name (`Compiler.MonoOpt.AbiCloning.calledHomes`);
   - _registry agrees_ (pruned graph only): a spec has a `reverseMapping` entry
     exactly when it is live.
 
@@ -56,6 +57,7 @@ import Array exposing (Array)
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source as Src
+import Compiler.MonoOpt.AbiCloning as AbiCloning
 import Compiler.Pipeline.Steps as Steps
 import Expect exposing (Expectation)
 import Set exposing (Set)
@@ -218,7 +220,7 @@ closedIssues label graph =
 
 
 {-| Returns a message for each live spec that is not reachable from the roots
-over the references of live bodies.
+over the references of live bodies and the homes of the lambdas they call.
 -}
 unreachableIssues : Mono.MonoGraph -> List String
 unreachableIssues ((Mono.MonoGraph g) as graph) =
@@ -230,8 +232,14 @@ unreachableIssues ((Mono.MonoGraph g) as graph) =
             mainSpecId
                 :: (Maybe.map List.singleton g.flagsDecoder |> Maybe.withDefault [])
 
+        homes =
+            AbiCloning.calledHomes graph
+
+        withHomes =
+            Array.indexedMap (\specId -> Maybe.map (\refs -> homes specId ++ refs)) (references graph)
+
         reached =
-            reach (references graph) roots Set.empty
+            reach withHomes roots Set.empty
     in
     Array.foldl
         (\entry ( specId, acc ) ->

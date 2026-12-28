@@ -1,7 +1,7 @@
 module Compiler.Monomorphize.Solver.Store exposing
     ( loadType, unifyStep, zonkToMono
     , rezonkSettled
-    , LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundNoArrowWith, isGroundNoArrow, loadTypeC, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
+    , LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundNoArrowWith, isGroundNoArrow, loadTypeC, loadTypeOfUse, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
     )
 
 {-| The solver engine specializes a definition by unifying types in a union-find
@@ -65,7 +65,7 @@ statistics.
 
 @docs loadType, unifyStep, zonkToMono
 @docs rezonkSettled
-@docs LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundNoArrowWith, isGroundNoArrow, loadTypeC, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
+@docs LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundNoArrowWith, isGroundNoArrow, loadTypeC, loadTypeOfUse, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
 
 -}
 
@@ -294,6 +294,32 @@ loadTypeIsolated canType s =
             loadTypeC (Engine.classesFor canType s.env) canType (isolatedLoadCtx s)
     in
     ( v, writeBackIsolated c s )
+
+
+{-| Loads the type of a use of a let-bound function as `loadTypeIsolated` does, except that the
+type variables `shared` are the item's. Those are the ones of the function's own type that are not
+its own to choose, because they belong to an enclosing definition.
+-}
+loadTypeOfUse : List TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Engine.S -> ( Vars.Variable, Engine.S )
+loadTypeOfUse shared canType s0 =
+    let
+        ( memo, s ) =
+            List.foldl
+                (\id ( acc, sx ) ->
+                    case loadTypeS (Can.TVar id) sx of
+                        ( v, sx1 ) ->
+                            ( Dict.insert (Engine.mvarIdKey id) v acc, sx1 )
+                )
+                ( Dict.empty, s0 )
+                shared
+
+        isolated =
+            isolatedLoadCtx s
+
+        ( var, c ) =
+            loadTypeC (Engine.classesFor canType s.env) canType { isolated | memo = memo }
+    in
+    ( var, writeBackIsolated c s )
 
 
 {-| Loads a canonical type into `c0`'s store, returning its root Point and the

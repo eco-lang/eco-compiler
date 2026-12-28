@@ -8,7 +8,7 @@
 # the output directory so the bootstrap's own eco-stuff is untouched) with ECO_BOX_CENSUS_OUT set, and prints the
 # scripts/box-census.py report. Output in build/box-census/LABEL/.
 #
-# ECO_CENSUS_MLIR picks the MLIR to lower: by default Stage 5's bin/eco-compiler.mlir (the subst engine). The
+# ECO_CENSUS_MLIR picks the MLIR to lower: by default Stage 5's bin/eco-compiler.mlir (without lambda-set specialization). The
 # workload's own output, LABEL/workload.mlir, is the compiler as the default engine (solver and LSS) compiles it,
 # as Stage 7a does: pass it as ECO_CENSUS_MLIR to census the shipped compiler. The [ENV=VAL ...] arguments are set
 # for the lowering.

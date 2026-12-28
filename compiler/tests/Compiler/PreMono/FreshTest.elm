@@ -48,12 +48,14 @@ What the tests establish:
   - `assertMinted` returns an `Err` for a call of one lambda on another, both
     with lambda id 0 and arrow id 0. Only the `Err` is checked, so the test
     does not show which of the two repeats is caught.
+  - `assertMinted` returns `Ok` for two definitions of one module with arrow id 0
+    in both, as two that call one function have, and an `Err` when the two are in
+    two modules.
 
 Among what is not tested: `freshenType` and `freshenArrows`; copying a
 `TrackedFunction`, a record, an alias, a tuple or a record extension variable;
 the types of parameters and `let` definitions, which the walkers do not read;
-`mintNewNode` on a `SolverRoot` arrow; a repeated arrow id on its own; and any
-graph node other than a single `Define`.
+`mintNewNode` on a `SolverRoot` arrow; and any graph node other than a `Define`.
 
 -}
 
@@ -216,7 +218,8 @@ mintNewNodeSuite =
 
 
 {-| The tests of `assertMinted`, each on a graph built by `graphOf`: one
-minted lambda passes, and a lambda with no ids and a repeated lambda both fail.
+minted lambda passes, and a lambda with no ids and a repeated lambda both fail. The
+last two have a graph of two definitions, each a local with the same arrow in its type.
 -}
 assertMintedSuite : Test
 assertMintedSuite =
@@ -230,6 +233,12 @@ assertMintedSuite =
         , Test.test "rejects a REPEATED lambda id — the copy-without-mint case" <|
             \_ ->
                 expectErr (Fresh.assertMinted (graphOf duplicatedLambda))
+        , Test.test "accepts an arrow id that two definitions of one module have" <|
+            \_ ->
+                expectOk (Fresh.assertMinted (graphOfTwo ModuleName.basics ModuleName.basics))
+        , Test.test "rejects an arrow id that definitions of two modules have" <|
+            \_ ->
+                expectErr (Fresh.assertMinted (graphOfTwo ModuleName.basics ModuleName.list))
         ]
 
 
@@ -437,6 +446,26 @@ graphOf expr =
         (DMap.singleton TOpt.toComparableGlobal
             (TOpt.Global ModuleName.basics "probe")
             (TOpt.Define expr EverySet.empty (meta intType))
+        )
+        Dict.empty
+        DMap.empty
+        DMap.empty
+
+
+{-| Builds a global graph that defines `probe` in the module `a` and `other` in `b`, both as
+a local of type `Int -> Int` with arrow id 0.
+-}
+graphOfTwo : ModuleName.Canonical -> ModuleName.Canonical -> TOpt.GlobalGraph TypeIds.MVarId
+graphOfTwo a b =
+    let
+        node =
+            TOpt.Define (TOpt.VarLocal "f" (meta (arrow intType intType 0))) EverySet.empty (meta intType)
+    in
+    TOpt.GlobalGraph
+        (DMap.insert TOpt.toComparableGlobal
+            (TOpt.Global b "other")
+            node
+            (DMap.singleton TOpt.toComparableGlobal (TOpt.Global a "probe") node)
         )
         Dict.empty
         DMap.empty

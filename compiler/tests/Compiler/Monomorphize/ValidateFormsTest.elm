@@ -15,6 +15,8 @@ its body puts `known` in a place of type `Maybe a`, for an unknown `a`. They est
   - A use of a kernel function that only moves its values has no fault, whether its node is the
     kernel function itself or a function that passes its arguments on. A use of an unknown kernel
     function has one.
+  - The same use has no fault when the node has the types of the use in place of variables, and the
+    values hold a function of two arguments, as `Maybe (Int -> Int -> Int)` does.
   - Of two functions defined one after the other, the first can use the second.
   - A variable that is not bound is a fault.
 
@@ -158,6 +160,7 @@ graphOf nullable nodes =
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
+        , lambdaFacts = Mono.noLambdaFacts
         , repr = { repr | nullable = List.foldl (\t acc -> Mono.layoutMapInsert t info acc) Mono.layoutMapEmpty nullable }
         }
 
@@ -224,6 +227,13 @@ faultsOfUse node =
     ValidateForms.validate (graphOf [ known ] [ Mono.MonoDefine (Mono.MonoVarGlobal A.zero 1 t) t, node ])
 
 
+{-| The type `Maybe (Int -> Int -> Int)`, with one stage for each argument.
+-}
+withFunction : Mono.MonoType
+withFunction =
+    maybe (functionOf Mono.MInt (functionOf Mono.MInt Mono.MInt))
+
+
 suite : Test
 suite =
     describe "Compiler.Monomorphize.ValidateForms"
@@ -247,6 +257,19 @@ suite =
         , test "a kernel function that only moves its values" <|
             \_ ->
                 List.concatMap faultsOfUse [ alias_ "reverse", forwarder "reverse" ]
+                    |> Expect.equal []
+        , test "a kernel function at known types, whose values hold a function of two arguments" <|
+            \_ ->
+                let
+                    t =
+                        functionOf (Mono.mList withFunction) (Mono.mList withFunction)
+                in
+                ValidateForms.validate
+                    (graphOf [ withFunction ]
+                        [ Mono.MonoDefine (Mono.MonoVarGlobal A.zero 1 t) t
+                        , Mono.MonoDefine (Mono.MonoVarKernel A.zero "Elm" "List" "reverse" t) t
+                        ]
+                    )
                     |> Expect.equal []
         , test "a kernel function that is not listed" <|
             \_ ->

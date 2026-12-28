@@ -212,7 +212,7 @@ compileTyped pkg ifaces modul =
                         let
                             moduleTypeEnv : TypeEnv.ModuleTypeEnv
                             moduleTypeEnv =
-                                TypeEnv.fromCanonical canonical
+                                TypeEnv.fromCanonical (importedModules ifaces modul) canonical
                         in
                         phase
                             |> Task.andThen (\_ -> stampGuardEnabled)
@@ -268,6 +268,25 @@ compileTyped pkg ifaces modul =
 
 
 -- ====== Internal Compilation Phases ======
+
+
+{-| Returns the modules that `modul` imports, by their names in the whole program.
+`ifaces` has the interface of each, by the name the import uses. Kernel modules have
+none and are left out.
+-}
+importedModules : Dict.Dict ModuleName.Raw I.Interface -> Src.Module -> List ModuleName.Canonical
+importedModules ifaces (Src.Module modul) =
+    List.filterMap
+        (\import_ ->
+            let
+                name : Name
+                name =
+                    Src.getImportName import_
+            in
+            Dict.get name ifaces
+                |> Maybe.map (\(I.Interface iface) -> ModuleName.Canonical iface.home name)
+        )
+        modul.imports
 
 
 {-| Canonicalizes `modul` with its ports checked for `target`, wrapping any

@@ -1,14 +1,15 @@
 module Compiler.IR.Typed.LambdaHoldersTest exposing (suite)
 
 {-| Tests `Compiler.IR.Typed.FreeLocals.lambdaHolders`, which names each source
-lambda by where it is in the program. Source-lambda ids are counted across the
+lambda by where it is in the program, and `lambdaSites`, which has the locals around it. Source-lambda ids are counted across the
 whole program, so an edit in one place can change them elsewhere. If two lambdas
 shared a name, or a name moved with an unrelated edit, the symbols the compiler
 builds from these names could clash or change.
 
 A name is `<author>/<project>/<Module>.<holder>#<path>:<place><k>`: the global that
-holds the lambda, the `let` definitions around it, which argument of which function
-it is, if it is one, and its position among the lambdas with that path and place. The fixtures are small modules named `Test`, given their
+holds the lambda, the local functions around it, which argument of which function or
+which field of a record it is, if it is one, and its position among the lambdas with that
+path and place. The fixtures are small modules named `Test`, given their
 ids by `TestPipeline.runToAssigned`. The first is
 
     f = \x -> \y -> [ x, y ]
@@ -32,13 +33,23 @@ What the tests establish:
   - In `g = [ h (\a -> \b -> b) (\a -> a), \a -> a ]` the arguments of `h` are
     `:Test.h@0~0` and `:Test.h@1~0`, the lambda in the first is `/Test.h@0~0:0`, and
     the last one is `:0`. So the last keeps its name when the call is taken away.
+  - A call has the same names for its lambdas in a `let` as without one, because only
+    the `let` of a function is a step of the path.
+  - In `g = { b = \a -> a, c = \a -> a }` the lambdas are `:.b~0` and `:.c~0`.
+  - In `g p = let q = p in [ \r -> [ \s -> r ] ]` the site of the outer lambda has `p` before `q`,
+    and that of the inner one has them and then `r`. Both have `g` as holder.
+  - A local that is bound again has the depth of the binding that is in scope.
+  - In `g p = let one x = h (\y -> two y) x; two x = h (\y -> one y) x in one` all four lambdas, also
+    those of the function that is bound first, have `p`, `one` and `two` in scope.
+  - The lambda in `let q = [ \a -> a ] in q` is marked as one that can be copied, and the
+    one in `let q = p in [ \a -> a ]` is not.
 
-Among what is not tested: nested `let` definitions, recursive groups, and names
-that start with `_`.
+Among what is not tested: nested `let` definitions, the names of lambdas in recursive groups, and
+names that start with `_`.
 
 -}
 
-import Compiler.AST.SourceBuilder exposing (callExpr, define, intExpr, lambdaExpr, letExpr, listExpr, makeModuleWithDefs, pVar, varExpr)
+import Compiler.AST.SourceBuilder exposing (callExpr, define, intExpr, lambdaExpr, letExpr, listExpr, makeModuleWithDefs, pVar, recordExpr, varExpr)
 import Compiler.IR.Source as Src
 import Compiler.IR.Typed.FreeLocals as FreeLocals
 import Compiler.IR.Typed.Optimized as TOpt
@@ -146,7 +157,82 @@ suite =
 
                     ( _, Err msg ) ->
                         Expect.fail ("Compilation of the module without it failed: " ++ msg)
+        , test "a let definition that is no function is no step of the path" <|
+            \_ ->
+                let
+                    call =
+                        callExpr (varExpr "h") [ intExpr 1, idLam ]
+
+                    module_ body =
+                        makeModuleWithDefs "Test"
+                            [ ( "h", [ pVar "p", pVar "q" ], varExpr "q" )
+                            , ( "g", [], body )
+                            , ( "testValue", [], varExpr "g" )
+                            ]
+                in
+                ( Pipeline.runToAssigned (module_ call), Pipeline.runToAssigned (module_ (letExpr [ define "v" [] call ] (varExpr "v"))) )
+                    |> Tuple.mapBoth (Result.map (holdersOf >> gPaths >> Set.toList)) (Result.map (holdersOf >> gPaths >> Set.toList))
+                    |> Expect.equal ( Ok [ ":Test.h@1~0" ], Ok [ ":Test.h@1~0" ] )
+        , test "a lambda in a record has its field in its name" <|
+            \_ ->
+                Pipeline.runToAssigned (siblings [ recordExpr [ ( "b", idLam ), ( "c", idLam ) ] ])
+                    |> Result.map (holdersOf >> gPaths >> Set.toList)
+                    |> Expect.equal (Ok [ ":.b~0", ":.c~0" ])
+        , test "lambdaSites has the locals in scope in the order they are bound" <|
+            \_ ->
+                sitesOfG (letExpr [ define "q" [] (varExpr "p") ] (listExpr [ lambdaExpr [ pVar "r" ] (listExpr [ lambdaExpr [ pVar "s" ] (varExpr "r") ]) ]))
+                    |> Expect.equal (Ok [ [ "p", "q" ], [ "p", "q", "r" ] ])
+        , test "lambdaSites gives a local that is bound again its last place" <|
+            \_ ->
+                sitesOfG (lambdaExpr [ pVar "b" ] (callExpr (lambdaExpr [ pVar "a" ] (lambdaExpr [ pVar "c" ] (varExpr "a"))) [ varExpr "b" ]))
+                    |> Expect.equal (Ok [ [ "p" ], [ "p", "b" ], [ "p", "b", "a" ] ])
+        , test "lambdaSites has all functions of a group in scope in each of them" <|
+            \_ ->
+                let
+                    calls name =
+                        callExpr (varExpr "h") [ lambdaExpr [ pVar "y" ] (callExpr (varExpr name) [ varExpr "y" ]), varExpr "x" ]
+                in
+                sitesOfG (letExpr [ define "one" [ pVar "x" ] (calls "two"), define "two" [ pVar "x" ] (calls "one") ] (varExpr "one"))
+                    |> Result.map (List.map List.sort)
+                    |> Expect.equal (Ok [ [ "one", "p", "two" ], [ "one", "p", "two" ], [ "one", "p", "two", "x" ], [ "one", "p", "two", "x" ] ])
+        , test "lambdaSites tells the lambdas in what a let binds" <|
+            \_ ->
+                let
+                    copied body =
+                        gSites body |> Result.map (List.map .copied)
+                in
+                ( copied (letExpr [ define "q" [] (listExpr [ idLam ]) ] (varExpr "q")), copied (letExpr [ define "q" [] (varExpr "p") ] (listExpr [ idLam ])) )
+                    |> Expect.equal ( Ok [ True ], Ok [ False ] )
         ]
+
+
+{-| Returns the locals in scope at each lambda of `g p = <body>`, other than `g` itself, in
+the order of their depths, for the lambdas in the order of how many that are.
+-}
+sitesOfG : Src.Expr -> Result String (List (List String))
+sitesOfG body =
+    gSites body
+        |> Result.map
+            (List.map (\site -> Dict.toList site.depths |> List.sortBy Tuple.second |> List.map Tuple.first)
+                >> List.sortBy List.length
+            )
+
+
+{-| Returns the sites of the lambdas in `<body>` of `g p = <body>`.
+-}
+gSites : Src.Expr -> Result String (List FreeLocals.LambdaSite)
+gSites body =
+    Pipeline.runToAssigned (makeModuleWithDefs "Test" [ ( "g", [ pVar "p" ], body ), ( "h", [ pVar "f", pVar "x" ], varExpr "x" ), ( "testValue", [], varExpr "g" ) ])
+        |> Result.map
+            (\assigned ->
+                let
+                    (TOpt.GlobalGraph nodes _ _ _) =
+                        assigned.graph
+                in
+                FreeLocals.lambdaSites nodes
+                    |> Dict.values
+                    |> List.filter (\site -> (\(TOpt.Global _ name) -> name) site.holder == "g" && not (Dict.isEmpty site.depths))
+            )
 
 
 {-| The lambda `\a -> a`.

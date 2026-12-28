@@ -3,9 +3,9 @@ module Alias exposing (first, plain, renamed)
 import Base
 
 
-{-| Has the first type variable of the program, so that no edit of another module
-changes that one's class: the state file is not used when it does
-(`SpecState.entryOf`).
+{-| Has the first type variable of the program, whose id is where the supply
+starts. The state file must treat it as any other, and not as the one that stands
+for the boxed variables (`TypeIds.boxedMVarId`).
 -}
 first : a -> a
 first x =

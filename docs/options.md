@@ -176,7 +176,7 @@ All reads go through `Utils.envLookupEnv`, which reads eco/system's `System.envi
 | `ECO_OPT_LEVEL` | `--opt-level`, `-O` | `0`..`3`; 0 in dev mode, 2 with `--optimize` | `native.optLevel` (no-hash) |
 | `ECO_SPLIT_CODEGEN` | `--split-codegen` | int >= 0; 0 | `native.splitCodegen` (no-hash) |
 | `ECO_PARALLEL_OPT` | `--parallel-opt` | `none\|dev\|cgu`; cgu | `native.parallelOpt` (no-hash) |
-| `ECO_MONO_ENGINE` | `--mono-engine` | `subst\|solver\|diff`; solver | `mono.engine`; `diff` runs both engines and asserts they match |
+| `ECO_MONO_ENGINE` | `--mono-engine` | `subst\|solver\|diff`; solver | `mono.engine`; `diff` runs both engines and asserts they match. The program of `subst` and of `diff` runs on the JVM only (see `repr.nullableMaybe` in §3) |
 | `ECO_MONO_LSS` | `--mono-lss` | switch; off in dev mode, on with `--optimize` | `mono.lss.enabled` |
 | `ECO_REPORT_LSS` | `--mono-lss-report` | switch; off | `mono.lss.report` (no-hash) |
 | `ECO_INLINE_THRESHOLD` | `--inline-threshold` | int >= 0; 10 | `inline.preMonoThreshold`, `inline.postMonoThreshold` and `inline.etaThreshold` together; `0` means no inlining |
@@ -257,7 +257,7 @@ All reads go through `Utils.envLookupEnv`, which reads eco/system's `System.envi
 | `names.cacheMaxKB`, `names.cacheGraceMinutes` | 524288 / 1440 | The most that a build leaves in `mlir-cache`, in kilobytes (0: nothing is ever removed), and how long a file that none of the last three builds of an entry point used is kept after it was written. A build that finds a file which its last three builds did not use starts that time again | compiler/src/Compiler/Config.elm (`CacheLimits`) |
 | `constThunks` | 0..2; 2 | Constant-thunk folding level | compiler/src/Compiler/Config.elm |
 | `gc.{preLink,report}` | true / false | The pre-link collection and its report line | compiler/src/Compiler/Config.elm |
-| `repr.eraseWrappers`, `repr.eraseUnboxed`, `repr.nullableMaybe`, `repr.nullableUser`, `repr.knownCtorCase`, `repr.sretCtors`, `repr.taggedUnions`, `repr.validate` | bool; all true but `validate` | The representation switches of plans/constructor-representation-levels.md. `repr.validate` checks that each type is stored in one form everywhere (invariant MONO_052), and stops the build where it is not | compiler/src/Compiler/Config.elm (`defaultRepr`) |
+| `repr.eraseWrappers`, `repr.eraseUnboxed`, `repr.nullableMaybe`, `repr.nullableUser`, `repr.knownCtorCase`, `repr.sretCtors`, `repr.taggedUnions`, `repr.validate` | bool; all true but `validate` | The representation switches of plans/constructor-representation-levels.md. `repr.validate` checks that each type is stored in one form everywhere (invariant MONO_052), and stops the build where it is not. With `repr.nullableMaybe` off, or with another `mono.engine` than `solver`, every `Maybe` has the ordinary form. The JVM's kernels take that form, but the native ones do not, so `eco-run`, `eco-boot-native` and a native `eco make` refuse the program and name the setting (`Config.ordinaryMaybes`) | compiler/src/Compiler/Config.elm (`defaultRepr`) |
 | `repr.census` | string; unset | The constructor census table path (also `ECO_REPORT_CTOR`) | compiler/src/Compiler/Config.elm |
 | `native.{optLevel,splitCodegen,parallelOpt}` | 2 (0 in dev mode) / 0 / `"cgu"` (`none\|dev\|cgu`) | The native backend's settings, passed to `Eco.NativeDriver.lowerAndLink`; `optLevel` is clamped to 0..3. No cache token | compiler/src/Compiler/Config.elm (`NativeConfig`) |
 
@@ -917,7 +917,7 @@ These come from `CMakePresets.json`. Every configure preset uses the Ninja gener
 | `PATH` | inherited | `elm-tests` puts `build/toolchain/bin` first so elm-test-rs can find `elm`. elm-test-rs runs with a fixed `--fuzz 1` and reads no env knobs. | `compiler/CMakeLists.txt:179-180` |
 | `GUIDA_JS_PATH` (set by the build) | build-tree `guida.js` | Stage 2: tells `bin/index.js` where the Stage 1 compiler is. | `compiler/CMakeLists.txt:294` |
 | `NODE_OPTIONS` (set by the build) | `--max-old-space-size=16384` | Set on the Stage 9b `eco → eco-2` command. That command runs a native binary, so the setting has no effect. | `compiler/CMakeLists.txt:984` |
-| `ECO_MONO_ENGINE` | compiler default | Not read by CMake. The comment recommends `subst` for the Node-hosted stages on hosts with about 15 GB RAM (runtime compiler env). | `compiler/CMakeLists.txt:423` |
+| `ECO_MONO_ENGINE`, `ECO_MONO_LSS` (set by the build) | `solver`, `0` | Set on the Stage 5 command, which runs the compiler on Node: without lambda sets it needs less memory. Other stages use the compiler's defaults. | `compiler/CMakeLists.txt:627` |
 | `ECO_TEXT_MLIR` | unset (bytecode) | When set and not `0`, the E2E harness passes `--text-mlir` to the compiler. | `test/TestSuite.hpp:24` |
 | `AOT_E2E_JOBS` | runner default | Parallel job count for `aot-e2e-runner`. | `test/aot_e2e_main.cpp:539` |
 | `ECO_AOT_EXTRA_FLAGS` | unset | Extra `eco-boot-native` flags injected into every AOT E2E compile. | `test/aot_e2e_main.cpp:392` |

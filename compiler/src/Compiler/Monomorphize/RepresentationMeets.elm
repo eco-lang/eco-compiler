@@ -1,5 +1,5 @@
 module Compiler.Monomorphize.RepresentationMeets exposing
-    ( Meet, Via(..), collect, collectWithMoveOnly, translate, Components, components, componentOf
+    ( Meet, Via(..), collect, collectWithMoveOnly, Components, components, componentOf
     , SlotKind(..), slotKindOf
     , movesOnly
     , validate
@@ -29,9 +29,9 @@ built.
 connect, and `validate` checks the meets of a finished graph.
 
 The arguments and result of a direct kernel call are left out.
-`Compiler.MonoOpt.KernelVisible` finds the types that kernels build or read.
+`Compiler.MonoOpt.KernelVisible` says which types kernels build or read.
 
-@docs Meet, Via, collect, collectWithMoveOnly, translate, Components, components, componentOf
+@docs Meet, Via, collect, collectWithMoveOnly, Components, components, componentOf
 @docs SlotKind, slotKindOf
 @docs movesOnly
 @docs validate
@@ -80,24 +80,22 @@ type Via
     | ViaOther
 
 
-{-| Tells whether the meet `m` only moves a value through a kernel, so that it
-does not limit how the value is represented.
+{-| Tells whether the meet `m` is one between a use of a kernel and the type in the kernel's own
+declaration, so that it does not limit how the value is represented.
 
-That is so when the meet is between a use of a kernel alias (`ViaKernelAlias`)
-and the alias's node, and the node has a type variable there. The kernel must
-also be listed in `Compiler.IR.Kernel.Visibility.kernelUse`, which says what a
-kernel does with custom values. A kernel that is not listed is taken to look inside
-the values it is given, and the `Debug` kernels are left out although they are
-listed.
+The kernel must be listed in `Compiler.IR.Kernel.Visibility.kernelUse`, which says what a kernel
+does with custom values: the types it looks inside or builds are fixed by their own type
+(`Compiler.MonoOpt.KernelVisible.isFixed`), and it handles all others in any form. Of a kernel that is
+not listed nobody has said so.
 
 -}
 movesOnly : Meet -> Bool
 movesOnly m =
-    case ( m.via, m.b ) of
-        ( ViaKernelAlias home name, Mono.MVar _ _ ) ->
-            home /= "Debug" && Dict.member ( home, name ) Visibility.kernelUse
+    case m.via of
+        ViaKernelAlias home name ->
+            Dict.member ( home, name ) Visibility.kernelUse
 
-        _ ->
+        ViaOther ->
             False
 
 
@@ -322,45 +320,6 @@ tailFuncType params body =
     Mono.mFunction Mono.topSynth (List.map Tuple.second params) (Mono.typeOf body)
 
 
-{-| Returns `meets` with both types of each rewritten by `f` and compared again:
-a pair that `f` makes alike is dropped, and parts that newly differ are added. A
-meet that only moves a value (`movesOnly`) after the rewrite is dropped too.
-
-It serves a pass that rewrites the types of a graph, in place of collecting
-again. The two can differ, since the meets of an expression that the pass
-removed stay here.
-
--}
-translate : (Mono.MonoType -> Mono.MonoType) -> List Meet -> List Meet
-translate f meets =
-    List.foldl
-        (\m acc ->
-            List.filterMap
-                (\m1 ->
-                    let
-                        m2 =
-                            { m1 | spec = m.spec, via = m.via }
-                    in
-                    if movesOnly m2 then
-                        Nothing
-
-                    else
-                        Just m2
-                )
-                (splitAt m.site (f m.a) (f m.b) m.root [])
-                ++ acc
-        )
-        []
-        meets
-
-
-{-| Does what `splitAt` does, with an empty site.
--}
-split : Mono.MonoType -> Mono.MonoType -> Bool -> List Meet -> List Meet
-split a b root acc =
-    splitAt "" a b root acc
-
-
 {-| Adds to `acc` the meet of `a` and `b`, and those of their corresponding parts,
 unless the two lay a value out alike (`Mono.eqKeyLayout`).
 
@@ -451,6 +410,22 @@ applied n t =
                 Nothing
 
 
+{-| Adds to `acc` the meets of the value `expr` with the type `t` that is wanted where it goes.
+
+A kernel function that is passed as a value keeps the type variables of its declaration, as a
+kernel alias's node does, so a meet with it is marked `ViaKernelAlias` in the same way.
+
+-}
+valueMeets : String -> Mono.MonoExpr -> Mono.MonoType -> List Meet -> List Meet
+valueMeets site expr t acc =
+    case expr of
+        Mono.MonoVarKernel _ _ home name own ->
+            List.map (\m -> { m | via = ViaKernelAlias home name }) (splitAt site t own True []) ++ acc
+
+        _ ->
+            splitAt site (Mono.typeOf expr) t True acc
+
+
 {-| Adds to `acc` the meets in `expr` and the expressions inside it. `env` holds the
 types of the local variables in scope; a use of a variable that is not in it adds
 no meet, and neither does a use of a global (`ofFacts` adds those).
@@ -486,7 +461,7 @@ exprMeets env expr acc =
                     Mono.decomposeFunctionType ft
 
                 acc1 =
-                    List.foldl (\( arg, p ) ac -> splitAt "callArg" (Mono.typeOf arg) p True ac)
+                    List.foldl (\( arg, p ) ac -> valueMeets "callArg" arg p ac)
                         acc
                         (List.map2 Tuple.pair args params)
 
@@ -526,7 +501,7 @@ exprMeets env expr acc =
                             in
                             ( withName, exprMeets (List.foldl (\( n, pt ) d -> Dict.insert n pt d) withName params) e acc )
             in
-            splitAt "letBody" (Mono.typeOf body) t True (exprMeets env1 body acc1)
+            valueMeets "letBody" body t (exprMeets env1 body acc1)
 
         Mono.MonoDestruct (Mono.MonoDestructor name path ty) inner t ->
             let
@@ -536,7 +511,7 @@ exprMeets env expr acc =
                 acc1 =
                     pathRootMeet env path (splitAt "destructPath" (Mono.getMonoPathType path) ty True acc)
             in
-            splitAt "destructBody" (Mono.typeOf inner) t True (exprMeets env1 inner acc1)
+            valueMeets "destructBody" inner t (exprMeets env1 inner acc1)
 
         Mono.MonoCase _ _ decider jumps t ->
             let
@@ -555,14 +530,14 @@ exprMeets env expr acc =
         Mono.MonoIf branches final t ->
             let
                 acc1 =
-                    List.foldl (\( _, e ) ac -> splitAt "if" (Mono.typeOf e) t True ac) (split (Mono.typeOf final) t True acc) branches
+                    List.foldl (\( _, e ) ac -> valueMeets "if" e t ac) (valueMeets "if" final t acc) branches
             in
             children acc1
 
         Mono.MonoList _ items t ->
             case t of
                 Mono.MList elem ->
-                    children (List.foldl (\i ac -> splitAt "list" (Mono.typeOf i) (Hash.value elem) True ac) acc items)
+                    children (List.foldl (\i ac -> valueMeets "list" i (Hash.value elem) ac) acc items)
 
                 _ ->
                     children acc
@@ -570,7 +545,7 @@ exprMeets env expr acc =
         Mono.MonoTupleCreate _ elems t ->
             case t of
                 Mono.MTuple slots ->
-                    children (List.foldl (\( e, s ) ac -> splitAt "tuple" (Mono.typeOf e) (Hash.value s) True ac) acc (List.map2 Tuple.pair (Mono.tupleToList elems) (Mono.tupleToList slots)))
+                    children (List.foldl (\( e, s ) ac -> valueMeets "tuple" e (Hash.value s) ac) acc (List.map2 Tuple.pair (Mono.tupleToList elems) (Mono.tupleToList slots)))
 
                 _ ->
                     children acc
@@ -583,7 +558,7 @@ exprMeets env expr acc =
                             (\( n, e ) ac ->
                                 case Dict.get n fts of
                                     Just ft ->
-                                        splitAt "record" (Mono.typeOf e) (Hash.value ft) True ac
+                                        valueMeets "record" e (Hash.value ft) ac
 
                                     Nothing ->
                                         ac
@@ -602,7 +577,7 @@ exprMeets env expr acc =
                     (\( name, e ) ac ->
                         case Dict.get name env of
                             Just param ->
-                                splitAt "tailArg" (Mono.typeOf e) param True ac
+                                valueMeets "tailArg" e param ac
 
                             Nothing ->
                                 ac
@@ -619,7 +594,7 @@ exprMeets env expr acc =
                             (\( name, e ) ac ->
                                 case Dict.get name fts of
                                     Just ft ->
-                                        splitAt "update" (Mono.typeOf e) (Hash.value ft) True ac
+                                        valueMeets "update" e (Hash.value ft) ac
 
                                     Nothing ->
                                         ac

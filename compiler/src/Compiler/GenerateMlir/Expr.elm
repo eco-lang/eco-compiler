@@ -1305,7 +1305,7 @@ generateClosure ctx closureInfo body monoType =
 
 
 {-| Returns the MLIR function name of an anonymous lambda: its stable symbol
-`<owner>_lambda_<k>` when `Ctx.lambdaSymbols` has one, and otherwise its legacy
+(`StableNames.lambdaSymbols`) when `Ctx.lambdaSymbols` has one, and otherwise its legacy
 symbol `<home>_lambda_<uid>` (`StableNames.legacyLambdaSymbol`).
 
 The uid in a legacy symbol comes from a counter that runs over the whole
@@ -3284,7 +3284,7 @@ tryDecodeFusionWithBindings ctx bindings body =
                                     bfExprCompiler (fusedLetsFromChain bindings body)
 
                                 ( mlirOps, resultVar, ctx2 ) =
-                                    BFEmit.emitFusedDecoder exprCompiler ctx1 bytesVar decoderOps
+                                    BFEmit.emitFusedDecoder (nullWordOf ctx (Mono.typeOf innerBody)) exprCompiler ctx1 bytesVar decoderOps
                             in
                             Just
                                 { ops = bindingOps ++ bytesOps ++ mlirOps
@@ -3649,6 +3649,40 @@ globalBytesFunction ctx specId =
 
         _ ->
             Nothing
+
+
+{-| Returns the null word of the type `t` if it is nullable.
+-}
+nullWordOf : Ctx.Context -> Mono.MonoType -> Maybe Mono.NullWord
+nullWordOf ctx t =
+    Ctx.nullableInfo "Expr.nullWordOf" ctx t |> Maybe.map .nullWord
+
+
+{-| Generates the call of the kernel `Bytes.decode` with a decoder function and the bytes, whose result `resVar` is a
+`Maybe` of type `resultType`. If that type is nullable the kernel is given the null word and returns the value itself.
+-}
+decodeCall : Ctx.Context -> String -> List ( String, MlirType ) -> Mono.MonoType -> ( List MlirOp, Ctx.Context )
+decodeCall ctx resVar args resultType =
+    case nullWordOf ctx resultType of
+        Just nullWord ->
+            let
+                ( nullVar, ctx1 ) =
+                    Ctx.freshVar ctx
+
+                ( ctx2, nullOp ) =
+                    Ops.ecoNullWord ctx1 nullVar nullWord
+
+                ( ctx3, callOp ) =
+                    Ops.ecoCallNamed ctx2 resVar "Elm_Kernel_Bytes_decodeNullable" (args ++ [ ( nullVar, Types.ecoValue ) ]) Types.ecoValue
+            in
+            ( [ nullOp, callOp ], ctx3 )
+
+        Nothing ->
+            let
+                ( ctx1, callOp ) =
+                    Ops.ecoCallNamed ctx resVar "Elm_Kernel_Bytes_decode" args Types.ecoValue
+            in
+            ( [ callOp ], ctx1 )
 
 
 {-| Returns the bytes argument of a two-argument kernel `Bytes.decode` call,
@@ -4369,7 +4403,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                     bfExprCompiler (Dict.union (fusedLetsFromExprs args) (decoderLets ctx decoderExpr))
 
                                 ( mlirOps, resultVar, ctx2 ) =
-                                    BFEmit.emitFusedDecoder exprCompiler ctx1 (Tuple.first bytesArg) decoderOps
+                                    BFEmit.emitFusedDecoder (nullWordOf ctx resultType) exprCompiler ctx1 (Tuple.first bytesArg) decoderOps
                             in
                             { ops = argOps ++ mlirOps
                             , resultVar = resultVar
@@ -4402,17 +4436,13 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                 ( resVar, ctx2 ) =
                                     Ctx.freshVar ctx1d
 
-                                kernelName : String
-                                kernelName =
-                                    "Elm_Kernel_Bytes_decode"
-
                                 callResultType =
                                     Types.ecoValue
 
-                                ( ctx3, callOp ) =
-                                    Ops.ecoCallNamed ctx2 resVar kernelName kernelArgPairs callResultType
+                                ( callOps, ctx3 ) =
+                                    decodeCall ctx2 resVar kernelArgPairs resultType
                             in
-                            { ops = argOps ++ decoderBoxOps ++ bytesBoxOps ++ [ projectOp, callOp ]
+                            { ops = argOps ++ decoderBoxOps ++ bytesBoxOps ++ (projectOp :: callOps)
                             , resultVar = resVar
                             , resultType = callResultType
                             , ctx = ctx3
@@ -4809,7 +4839,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                     bfExprCompiler (Dict.union (fusedLetsFromExprs args) (decoderLets ctx decoderExpr))
 
                                 ( mlirOps, resultVar, ctx2 ) =
-                                    BFEmit.emitFusedDecoder exprCompiler ctx1 bytesVar decoderOps
+                                    BFEmit.emitFusedDecoder (nullWordOf ctx resultType) exprCompiler ctx1 bytesVar decoderOps
                             in
                             { ops = argOps ++ mlirOps
                             , resultVar = resultVar
@@ -4825,10 +4855,10 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                 ( resVar, ctx2 ) =
                                     Ctx.freshVar ctx1b
 
-                                ( ctx3, callOp ) =
-                                    Ops.ecoCallNamed ctx2 resVar "Elm_Kernel_Bytes_decode" argVarPairs Types.ecoValue
+                                ( callOps, ctx3 ) =
+                                    decodeCall ctx2 resVar argVarPairs resultType
                             in
-                            { ops = argOps ++ boxOps ++ [ callOp ]
+                            { ops = argOps ++ boxOps ++ callOps
                             , resultVar = resVar
                             , resultType = Types.ecoValue
                             , ctx = ctx3

@@ -8,13 +8,12 @@ at two types, `String` with `start` = 1 and `Float` with `start` = 10, giving 4 
 
 ## eco
 
-Exercises verbatim-copy representative stamping in lambda-set specialization
+Exercises stamps for a lambda with several copies in lambda-set specialization
 (plans/lss-lambda-set-specialization.md). `runWith` is polymorphic in a parameter the lambda never
 uses, so its two specializations each contain a verbatim copy of the capturing lambda: the same
 source lambda and layout, but distinct lambda ids. The shared `applyN` specialization's `f acc`
-call sees a singleton set with two instances, which AbiCloning
-(compiler/src/Compiler/MonoOpt/AbiCloning.elm) may upgrade using either copy as representative,
-since they are interchangeable. Captured values differ per closure (1 and 10) and the fast clone
+call sees a singleton set with two instances. It is stamped with the copy in the lambda's home
+(compiler/src/Compiler/MonoOpt/LambdaHome.elm), which stands for all, since they are interchangeable. Captured values differ per closure (1 and 10) and the fast clone
 loads them from the closure, so the output must be the same with lambda-set specialization on or off.
 
 -}

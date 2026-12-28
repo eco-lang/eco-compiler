@@ -42,15 +42,16 @@ for test 3:
     run time it returns the function it is given.
   - `mixedLambdaModule` is the same with `pickL` and `dl`, and with the lambda
     `\x -> x + 1` in place of `incr`.
-  - `mk2Module` defines `mk2 s = if s then (\x -> x + 1) else (\y -> y + 2)`,
-    whose result can be either of two lambdas and which takes no function
-    argument for a source to come from.
+  - `mk2Module` defines `mk2 g s = if s then (\x -> x + 1) else (\y -> y + 2)`,
+    whose result can be either of two lambdas and does not depend on the function
+    argument, so that there is no unwritten source. It has that argument because the
+    result of a function that takes none is ⊤ in its stored type anyway.
 
-In each mixed fixture the widening happens on the signature side: one
-signature fact crosses an unwritten source and is made ⊤, and the demand side
-meets no mixed crossing. The unwritten source stands for a value of unknown
-origin, which flows into the signature through a deferred edge (a link to
-another slot, followed when the slot is read). Tests 1 and 2 check the property the rule protects,
+In the mixed fixtures nothing has to be widened: the solver finds both functions
+that the result can be, the argument of `testValue`'s call and the known member.
+For that the use of the parameter `f` in the body of `d` has to be tied to the
+parameter, which it is by its type (TOPT_004). When it was not, one source was
+unwritten and the result was ⊤. Tests 1 and 2 check the property the rule protects,
 whichever way the solver reaches it. The rule is tested directly, on a
 hand-built store, in `Compiler.Monomorphize.Solver.LssHonestSourcesTest`.
 
@@ -62,7 +63,7 @@ What the tests establish:
   - 2: the same for `dl`, whose known member is a source lambda rather than a
     global.
   - 3: for both mixed fixtures a report is rendered, and its first line starting
-    `honestSources:` ends with the word `topMixedFlex=1/0`.
+    `honestSources:` ends with the word `topMixedFlex=0/0`.
   - 4: some annotation in some stored demand type of `mk2` is an `LSet` of
     exactly two members, so a rule that widened every set to ⊤ would fail here.
   - 5: `TestLogic.Monomorphize.LambdaSetWellFormed.lambdaSetIssues`
@@ -74,10 +75,9 @@ What the tests establish:
     `TestLogic.Monomorphize.LambdaSetWellFormedTest`; it is kept here because
     these fixtures run without the pre-monomorphization passes.
 
-Among what is not tested: a pipeline run in which the demand side meets a mixed
-crossing; annotations of `d` and `dl` other than the one on the innermost
-result arrow, beyond test 5's check that none is an empty set; and the
-generated code.
+Among what is not tested: a pipeline run with a mixed crossing on either side;
+annotations of `d` and `dl` other than the one on the innermost result arrow,
+beyond test 5's check that none is an empty set; and the generated code.
 
 -}
 
@@ -152,7 +152,7 @@ suite =
             \() ->
                 case ( runReport mixedSigModule, runReport mixedLambdaModule ) of
                     ( Ok ( _, r1 ), Ok ( _, r2 ) ) ->
-                        Expect.equal ( "topMixedFlex=1/0", "topMixedFlex=1/0" )
+                        Expect.equal ( "topMixedFlex=0/0", "topMixedFlex=0/0" )
                             ( lastWord (reportLine "honestSources:" r1)
                             , lastWord (reportLine "honestSources:" r2)
                             )
@@ -492,14 +492,14 @@ mixedLambdaModule =
 
 
 {-| A module whose `mk2` returns one of two lambdas, chosen by its `Bool`
-argument, and which takes no function argument for a source to come from.
+argument, and does not use its function argument.
 -}
 mk2Module : Src.Module
 mk2Module =
     makeModuleWithTypedDefs "Test"
         [ { name = "mk2"
-          , args = [ pVar "s" ]
-          , tipe = tLambda (tType "Bool" []) hInt
+          , args = [ pVar "g", pVar "s" ]
+          , tipe = tLambda hInt (tLambda (tType "Bool" []) hInt)
           , body =
                 ifExpr (varExpr "s")
                     (lambdaExpr [ pVar "x" ] (binopsExpr [ ( varExpr "x", "+" ) ] (intExpr 1)))
@@ -508,6 +508,6 @@ mk2Module =
         , { name = "testValue"
           , args = []
           , tipe = tType "Int" []
-          , body = callExpr (callExpr (varExpr "mk2") [ boolExpr True ]) [ intExpr 4 ]
+          , body = callExpr (callExpr (varExpr "mk2") [ lambdaExpr [ pVar "z" ] (varExpr "z"), boolExpr True ]) [ intExpr 4 ]
           }
         ]

@@ -432,9 +432,9 @@ HPtr Elm_Kernel_Bytes_encode(HPtr encoderVal) {
     return HPtr::fromBits(Export::encode(dst.hp));
 }
 
-HPtr Elm_Kernel_Bytes_decode(HPtr decoder, HPtr bytes) {
-    auto& allocator = Allocator::instance();
-
+/// Runs the decoder function `decoder` on `bytes` from offset 0. Returns whether it succeeded, and then sets `pair` to
+/// the pair of the new offset and the value, which is not rooted. May collect.
+static bool runDecoder(HPtr decoder, HPtr bytes, HPointer& pair) {
     // The arguments are the Bytes, a boxed value, and the offset 0, a raw Int. The decoder may be a closure that
     // already holds some arguments, such as a multi-byte read holding its `isLE`, and `eco_apply_closure_typed`
     // handles that.
@@ -454,13 +454,18 @@ HPtr Elm_Kernel_Bytes_decode(HPtr decoder, HPtr bytes) {
     } catch (const Elm::BytesDecodeFailure&) {
         ecoRootRelease(rootMark);
         eco_scratch_abandon(scratchMark);
-        return HPtr::fromBits(Export::encode(alloc::nothing()));
+        return false;
     }
 
     // An embedded constant in place of the pair has no object to resolve, and is taken as a failure.
-    HPointer resultHP = Export::decode(result);
-    if (resultHP.ptr_ind != 0) {
-        return HPtr::fromBits(Export::encode(alloc::nothing()));
+    pair = Export::decode(result);
+    return pair.ptr_ind == 0;
+}
+
+HPtr Elm_Kernel_Bytes_decode(HPtr decoder, HPtr bytes) {
+    HPointer pair;
+    if (!runDecoder(decoder, bytes, pair)) {
+        return HPtr::fromBits(Export::encode(alloc::nothing()));  // ordinary Maybe: any type, the caller knows it is not nullable
     }
 
     // The value is copied from the pair to the `Just` with its slot kind, so a raw Int, Float or Char stays raw. The
@@ -469,20 +474,28 @@ HPtr Elm_Kernel_Bytes_decode(HPtr decoder, HPtr bytes) {
     justSize = (justSize + 7) & ~7;
 
     uint64_t roots[1];
-    std::memcpy(&roots[0], &resultHP, sizeof(resultHP));
+    std::memcpy(&roots[0], &pair, sizeof(pair));
     Custom* just = static_cast<Custom*>(
         eco_alloc_with_roots(Tag_Custom, justSize, roots, 1, 0x1));
-    std::memcpy(&resultHP, &roots[0], sizeof(resultHP));
+    std::memcpy(&pair, &roots[0], sizeof(pair));
     just->header.size = 1;
     just->ctor = 0;  // Just
 
-    Tuple2* tuple = static_cast<Tuple2*>(Allocator::resolveFast(resultHP));
+    Tuple2* tuple = static_cast<Tuple2*>(Allocator::resolveFast(pair));
 
     uint32_t bKind = Elm::tupleFieldKind(tuple->header.unboxed, 1);
     just->unboxed = bKind;
     just->values[0] = tuple->b;
 
-    return HPtr::fromBits(Export::encode(allocator.wrap(just)));
+    return HPtr::fromBits(Export::encode(Allocator::instance().wrap(just)));
+}
+
+HPtr Elm_Kernel_Bytes_decodeNullable(HPtr decoder, HPtr bytes, HPtr nullWord) {
+    HPointer pair;
+    if (!runDecoder(decoder, bytes, pair)) return nullWord;
+    const Tuple2* tuple = static_cast<const Tuple2*>(Allocator::resolveFast(pair));
+    assert(Elm::tupleFieldKind(tuple->header.unboxed, 1) == 0 && "the payload of a nullable type is boxed");
+    return HPtr::fromHPointer(tuple->b.p);
 }
 
 HPtr Elm_Kernel_Bytes_decodeFailure() {

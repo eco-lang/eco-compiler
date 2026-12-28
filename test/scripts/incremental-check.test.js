@@ -22,7 +22,8 @@
 //   (s5) a project copied to another place;
 //   (s6) a module moved to another source directory;
 //   (s7) a local package with a file that is not text;
-//   (n) an importer is compiled again when something it asks an import for has changed, and only then.
+//   (n) an importer is compiled again when something it asks an import for has changed, and only then;
+//   (u) a project and an ECO_HOME that a compiler with another format of typed graphs wrote, and a damaged d.dat.
 // The modules a build compiled are those whose .ecot file it wrote.
 // Run: cmake --build build --target run-compiler-io-tests (`full` runs it), or
 //      node --test test/scripts/incremental-check.test.js
@@ -35,6 +36,7 @@ const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 
 const ECO = path.resolve(__dirname, "../../compiler/bin/index.js");
+const GUIDA = path.resolve(process.env.GUIDA_JS_PATH || path.join(__dirname, "../../build/compiler/build-xhr/bin/guida.js"));
 const APP_ELM_JSON = path.resolve(__dirname, "../elm/elm.json");
 const MAKE = ["make", "src/Main.elm", "--optimize", "--stats", "--output=out.mlir"];
 
@@ -56,12 +58,12 @@ function plain(r) {
 }
 // Runs `eco make` for `entry`, without --optimize when `dev` is set. `mlir` is what it wrote, or null when
 // it failed.
-// `home` is the ECO_HOME to use, or else that of the environment.
-function build(dir, { entry = "Main", args = [], dev = false, home = null } = {}) {
+// `home` is the ECO_HOME to use, or else that of the environment, and `guida` the compiler's JavaScript.
+function build(dir, { entry = "Main", args = [], dev = false, home = null, guida = GUIDA } = {}) {
   const out = path.join(dir, "out.mlir");
   fs.rmSync(out, { force: true });
   const cmd = MAKE.filter((a) => !dev || a !== "--optimize").map((a) => (a === "src/Main.elm" ? `src/${entry}.elm` : a));
-  const env = home ? { ...process.env, ECO_HOME: home } : process.env;
+  const env = { ...process.env, GUIDA_JS_PATH: guida, ...(home ? { ECO_HOME: home } : {}) };
   const r = plain(spawnSync(process.execPath, [ECO, ...cmd, ...args], { cwd: dir, encoding: "utf8", timeout: 600000, env }));
   r.mlir = r.status === 0 ? fs.readFileSync(out) : null;
   // Every module compiled against the parts of its imports that it asks for (CANON_007).
@@ -728,6 +730,52 @@ test("(n) an error that an edit of the import made is reported until it is gone"
   const r = build(dir);
   passes(r, "build 5");
   assertAsClean(dir, r, "build 5");
+  fs.rmSync(dir, { recursive: true });
+});
+
+// ---- (u): the files of another compiler ----
+
+const CORRUPT_FILE = /Corrupt File/;
+
+// The compiler with an older version of the format of typed graphs. It writes the same layout under that version.
+function olderCompiler(dir) {
+  const source = fs.readFileSync(GUIDA, "utf8");
+  const older = source.replace(/(typedGraphFormatVersion = )(\d+);/, (_, name, version) => `${name}${version - 1};`);
+  assert.notStrictEqual(older, source, "the version of the format is not found in the compiler");
+  const file = path.join(dir, "older.js");
+  fs.writeFileSync(file, older);
+  return file;
+}
+
+// The project's own files are d.dat and the .ecot files; those of its packages are typed-artifacts.dat in the ECO_HOME.
+test("(u) what a compiler with another format of typed graphs wrote is made again, and nothing is said of it", () => {
+  const dir = project(CHAIN);
+  const home = path.join(dir, "eco-home");
+  const realHome = process.env.ECO_HOME || path.join(os.homedir(), ".eco");
+  if (fs.existsSync(realHome)) fs.cpSync(realHome, home, { recursive: true });
+  passes(build(dir, { home, guida: olderCompiler(dir) }), "build 1");
+  const before = ecots(dir);
+  const packages = path.join(home, fs.readdirSync(path.join(dir, "eco-stuff"))[0], "packages", "elm");
+  const typed = () => fs.readdirSync(packages).flatMap((p) => fs.readdirSync(path.join(packages, p)).map((v) => mtime(path.join(packages, p, v, "typed-artifacts.dat"))));
+  const packagesBefore = typed();
+  const r = build(dir, { home });
+  passes(r, "build 2");
+  assert.doesNotMatch(r.out, CORRUPT_FILE);
+  assert.deepStrictEqual(written(before, ecots(dir)), ["Kk", "Main", "Mid", "Util"]);
+  assert.notDeepStrictEqual(typed(), packagesBefore, "no package was made again: nothing was tested");
+  assertAsClean(dir, r, "build 2", { home });
+  fs.rmSync(dir, { recursive: true });
+});
+
+test("(u) a damaged d.dat of the version of now is reported and made again", () => {
+  const dir = project(CHAIN);
+  passes(build(dir), "build 1");
+  const file = stuff(dir, "d.dat");
+  fs.writeFileSync(file, fs.readFileSync(file).subarray(0, 40));
+  const r = build(dir);
+  passes(r, "build 2");
+  assert.match(r.out, CORRUPT_FILE);
+  assertAsClean(dir, r, "build 2");
   fs.rmSync(dir, { recursive: true });
 });
 

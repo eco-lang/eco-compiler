@@ -243,7 +243,7 @@ walk ctx expr =
             in
             List.foldl (\e c -> walk c e) (walk ctx2 callee) args
 
-        TOpt.Let (TOpt.TailDef _ _ _ tailBody _ _) body _ ->
+        TOpt.Let _ (TOpt.TailDef _ _ _ tailBody _ _) body _ ->
             let
                 ctxT =
                     walk { ctx | scope = InTailDef } tailBody

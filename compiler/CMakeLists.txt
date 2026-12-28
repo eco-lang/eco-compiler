@@ -608,17 +608,23 @@ add_custom_command(
     # that, so all node-hosted bootstrap stages are pinned to 12 GiB.
     # RAISED to 16 GiB (V8's maximum) on 2026-09-14: under solver+LSS the
     # self-compile's V8 peak is ~11.8 GB and a 12 GiB cap GC-death-spirals
-    # (benchmarks/lss-opt.md); on a 15 GB host run the JS-hosted stages with
-    # ECO_MONO_ENGINE=subst (the compiler reads it at runtime).
+    # (benchmarks/lss-opt.md).
     #
-    # Stage 5 therefore pins ECO_MONO_ENGINE=subst: it is the lightest engine
-    # on the Node heap, and Stage 5's only job is to produce a CORRECT native
-    # front-end (Stage 6). Its MLIR is less optimized than the solver+LSS
-    # default, so nothing shipped is built from it: Stage 7a re-emits the
-    # compiler with the native front-end at the default engine (solver+LSS),
-    # and Stages 7b, 8 and 9a all lower THAT MLIR.
+    # Stage 5 therefore turns lambda-set specialization off (ECO_MONO_LSS=0).
+    # The solver engine without it is the lightest setting: measured
+    # 2026-12-28 with this heap limit, 9.0 GB resident at the peak, while the
+    # substitution engine passed 13 GB and was killed (a 29 GB host that ran
+    # other builds too). That engine cannot be used here anyway: it loses
+    # types, so its programs hold every Maybe in the ordinary form, which the
+    # native kernels do not take (invariant MONO_053).
+    #
+    # Stage 5's only job is to produce a CORRECT native front-end (Stage 6).
+    # Its MLIR is less optimized than the solver+LSS default, so nothing
+    # shipped is built from it: Stage 7a re-emits the compiler with the native
+    # front-end at the default setting, and Stages 7b, 8 and 9a all lower THAT
+    # MLIR.
     COMMAND ${_stage5_time_prefix}
-        ${CMAKE_COMMAND} -E env ECO_MONO_ENGINE=subst
+        ${CMAKE_COMMAND} -E env ECO_MONO_ENGINE=solver ECO_MONO_LSS=0
         ${NODE_EXECUTABLE} --stack-size=65536 --max-old-space-size=16384 --expose-gc
         bin/eco-boot-2-runner.js make
         --optimize
@@ -636,7 +642,7 @@ add_custom_command(
         ${ECO_BOOT_VERIFY_STAMP}
         ${ELM_SOURCES} ${KERNEL_SOURCES}
     WORKING_DIRECTORY ${BUILD_KERNEL_DIR}
-    COMMENT "Stage 5: eco-boot-2.js → eco-compiler.mlir (subst engine, timed)"
+    COMMENT "Stage 5: eco-boot-2.js → eco-compiler.mlir (no lambda sets, timed)"
 )
 
 add_custom_target(eco-compiler-mlir DEPENDS ${ECO_COMPILER_MLIR})
@@ -813,7 +819,7 @@ endif()
 # Phase 1: build eco-compiler-boot.mlir → eco-stage9.o (eco-boot-native
 # --emit=obj). The input is Stage 7a's solver+LSS MLIR — the same MLIR whose
 # lowering (Stage 7b) passed the Stage 8c fixed point — NOT Stage 5's
-# subst-engine eco-compiler.mlir, which only exists to build Stage 6.
+# eco-compiler.mlir without lambda sets, which only exists to build Stage 6.
 # → link with EcoEntryStatic + EcoRuntimeStatic + all kernels +
 # EcoNativeDriverStatic (under --whole-archive so the strong
 # eco_native_lower_and_link symbol is pulled in to satisfy the weak undef

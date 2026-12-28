@@ -43,6 +43,7 @@
 #include "XssFilters.hpp"
 #include "../json/JsonRead.hpp"
 #include "allocator/HeapHelpers.hpp"
+#include "allocator/KernelMaybe.hpp"
 #include "allocator/RuntimeExports.h"
 #include "allocator/StringOps.hpp"
 #include <initializer_list>
@@ -80,11 +81,7 @@ HPointer make(u16 ctor, std::initializer_list<HPointer> fields) {
 /// `ctor` must be `NODE_ELEMENT` or `NODE_KEYED_ELEMENT`, and `kids` a list of what that constructor takes. This may
 /// run a collection, after which the caller's words are stale.
 HPointer makeNS(u16 ctor, HPtr ns, HPtr tag, HPtr facts, HPtr kids) {
-    HPointer n = dec(ns), t = dec(tag), f = dec(facts), k = dec(kids);
-    Elm::StackRootGuard g(&t, &f, &k);
-    // `n` needs no guard: `just` roots it, and it is not used again.
-    HPointer justNs = alloc::just(alloc::boxed(n), true);
-    return make(ctor, {justNs, t, f, k});
+    return make(ctor, {alloc::shortJust(dec(ns)), dec(tag), dec(facts), dec(kids)});
 }
 
 /// Returns a copy of the UTF-16 units of the String `s`. The copy is in C++ memory, so a collection does not affect it.
@@ -111,7 +108,7 @@ HPtr Elm_Kernel_VirtualDom_text(HPtr str) {
 }
 
 HPtr Elm_Kernel_VirtualDom_node(HPtr tag, HPtr factList, HPtr kidList) {
-    return enc(make(NODE_ELEMENT, {alloc::nothing(), dec(tag), dec(factList), dec(kidList)}));
+    return enc(make(NODE_ELEMENT, {alloc::shortNothing(), dec(tag), dec(factList), dec(kidList)}));
 }
 
 HPtr Elm_Kernel_VirtualDom_nodeNS(HPtr ns, HPtr tag, HPtr factList, HPtr kidList) {
@@ -120,7 +117,7 @@ HPtr Elm_Kernel_VirtualDom_nodeNS(HPtr ns, HPtr tag, HPtr factList, HPtr kidList
 
 HPtr Elm_Kernel_VirtualDom_keyedNode(HPtr tag, HPtr factList, HPtr keyedKidList) {
     return enc(make(NODE_KEYED_ELEMENT,
-                    {alloc::nothing(), dec(tag), dec(factList), dec(keyedKidList)}));
+                    {alloc::shortNothing(), dec(tag), dec(factList), dec(keyedKidList)}));
 }
 
 HPtr Elm_Kernel_VirtualDom_keyedNodeNS(HPtr ns, HPtr tag, HPtr factList, HPtr keyedKidList) {

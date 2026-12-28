@@ -782,7 +782,7 @@ rewriteExpr ctx expr =
             in
             ( TOpt.If newBranches newFinal meta, ctx2 )
 
-        TOpt.Let def body meta ->
+        TOpt.Let grouping def body meta ->
             let
                 ( newDef, ctx1 ) =
                     rewriteDef ctx def
@@ -790,7 +790,7 @@ rewriteExpr ctx expr =
                 ( newBody, ctx2 ) =
                     rewriteExpr ctx1 body
             in
-            ( TOpt.Let newDef newBody meta, ctx2 )
+            ( TOpt.Let grouping newDef newBody meta, ctx2 )
 
         TOpt.Destruct destructor body meta ->
             let
@@ -1174,12 +1174,12 @@ apply ctx e args resultType =
                 else
                     ( TOpt.Call (regionOf e) e args newMeta, ctx )
 
-            TOpt.Let def body _ ->
+            TOpt.Let grouping def body _ ->
                 let
                     ( newBody, ctx1 ) =
                         apply ctx body args resultType
                 in
-                ( TOpt.Let def newBody newMeta, bump (\m -> { m | pushed = m.pushed + 1 }) ctx1 )
+                ( TOpt.Let grouping def newBody newMeta, bump (\m -> { m | pushed = m.pushed + 1 }) ctx1 )
 
             TOpt.Destruct destructor body _ ->
                 let
@@ -1273,7 +1273,7 @@ betaLambda ctx params body args resultType =
                 (\( ( pname, ptype ), arg ) acc ->
                     -- The `Let`'s copy of its body's type is a second
                     -- occurrence, so its arrow slots are cleared.
-                    TOpt.Let (TOpt.Def A.zero pname arg ptype)
+                    TOpt.Let TOpt.Alone (TOpt.Def A.zero pname arg ptype)
                         acc
                         { tipe = clearArrows (TOpt.typeOf acc)
                         , tvar = (TOpt.metaOf acc).tvar
@@ -1373,7 +1373,7 @@ cheap ctx expr =
         TOpt.Access inner _ _ _ ->
             cheap ctx inner
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             cheapDef ctx def && cheap ctx body
 
         TOpt.Destruct _ body _ ->
@@ -1775,7 +1775,7 @@ cost expr =
         TOpt.If branches final _ ->
             2 + sumBy (\( c, t ) -> cost c + cost t) branches + cost final
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             2 + costDef def + cost body
 
         TOpt.Destruct _ body _ ->
@@ -1946,8 +1946,8 @@ peelType n tipe =
 
 {-| Returns a type with every arrow slot, including those inside alias
 arguments and bodies, set to `Can.noArrow`, so that `Fresh.mintNewNode` gives
-each a fresh `ArrowId`. A copied type is a second occurrence, and keeping the
-old ids would put one id at two occurrences, which `Fresh.assertMinted` rejects.
+each a fresh `ArrowId`. Where the old ids stayed in a copied type, its arrows would
+share their lambda sets with those of the original.
 -}
 clearArrows : Can.Type TypeIds.MVarId -> Can.Type TypeIds.MVarId
 clearArrows tipe =

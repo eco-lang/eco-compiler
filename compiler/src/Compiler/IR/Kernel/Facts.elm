@@ -1215,7 +1215,19 @@ rows =
 
             -- Applies the decoder, which is an Elm function value.
             , callsBack = HofYes
-            , evidence = "elm-kernel/src/bytes/BytesExports.cpp:418"
+            , evidence = "elm-kernel/src/bytes/BytesExports.cpp:465 (runDecoder :437)"
+        }
+      )
+    , -- The same for a nullable result type. Code generation calls it in place of `decode`
+      -- (GenerateMlir/Expr.elm), so no Elm source names it.
+      ( ( "Elm", "Bytes", "decodeNullable" )
+      , { unaudited
+            | params = [ PBorrowed, PBorrowed, PBorrowed ]
+            , resultAliases = [ 0, 1, 2 ]
+
+            -- Applies the decoder, which is an Elm function value.
+            , callsBack = HofYes
+            , evidence = "elm-kernel/src/bytes/BytesExports.cpp:493 (runDecoder :437)"
         }
       )
     , ( ( "Elm", "String", "uncons" )

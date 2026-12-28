@@ -356,9 +356,9 @@ statsOf =
 
 {-| Returns the counters from `AbiCloning.abiCloningPass`, run with its census
 and report switches on, over a graph whose one node is a `MonoDefine` of a list
-of `exprs` typed `List Int`. The rewritten graph is dropped. The registry is empty and no
-member is blocked or has an origin, so the closures in `exprs` are all the
-pass has to resolve a call against.
+of `exprs` typed `List Int`. The rewritten graph is dropped. The registry is empty, no
+member is blocked or has an origin, and the node is the home of `member`, so the closures
+in `exprs` are all the pass has to resolve a call against.
 -}
 statsWithFence : List Mono.MonoExpr -> AbiCloning.AbiCloningStats
 statsWithFence =
@@ -390,6 +390,8 @@ statsWithSwitches report exprs =
                     , mapping = Mono.specKeyMapEmpty
                     , reverseMapping = Array.empty
                     , countByGlobal = Kv.empty
+                    , lambdaPlaces = Dict.empty
+                    , unitModules = Dict.empty
                     , symbols = Array.empty
                     }
                 , ctorShapes = Mono.layoutMapEmpty
@@ -406,7 +408,8 @@ statsWithSwitches report exprs =
                 , lssMemberHashes = Dict.empty
                 , nameCensus = Dict.empty
                 , listCallbacks = Dict.empty
-                , memberHomes = Dict.empty
+                , memberHomes = Dict.singleton member 0
+                , lambdaFacts = Mono.noLambdaFacts
                 , repr = Mono.emptyReprInfo
                 }
             )

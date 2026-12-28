@@ -12,8 +12,8 @@ alongside it. This module holds them.
 
 A _type environment_ is the type declarations of one module, keyed by type
 name: its custom types, which the compiler calls _unions_, and its type
-aliases. `ModuleTypeEnv` is the environment of one module, taken from a
-canonical module by `fromCanonical`. `GlobalTypeEnv` holds the environments of
+aliases. It also says which modules that module imports. `ModuleTypeEnv` is the
+environment of one module, taken from a canonical module by `fromCanonical`. `GlobalTypeEnv` holds the environments of
 many modules, each under its module's canonical name.
 
 The binary codecs intern their strings through a string table, as
@@ -60,12 +60,17 @@ import Utils.Bytes.Encode as BE
 {-| The type environment of one module: the custom types and type aliases it
 declares, keyed by name, and `home`, the module that declares them.
 
+`imports` holds the modules that `home` imports, the default imports included and
+kernel modules left out, each once and in the order of
+`ModuleName.toComparableCanonical`.
+
 `aliases` is empty in an environment read back by `moduleTypeEnvDecoder` or
 `globalTypeEnvDecoder`, because the encoders do not write it.
 
 -}
 type alias ModuleTypeEnv =
     { home : ModuleName.Canonical
+    , imports : List ModuleName.Canonical
     , unions : Dict Name Can.Union
     , aliases : Dict Name Can.Alias
     }
@@ -87,11 +92,15 @@ type alias GlobalTypeEnv =
 
 
 {-| Returns the type environment of a canonical module: every custom type and
-type alias it declares, with the module's name as `home`.
+type alias it declares, with the module's name as `home`. The canonical module does
+not list its imports, so they are given, in any order.
 -}
-fromCanonical : Can.Module -> ModuleTypeEnv
-fromCanonical (Can.Module moduleData) =
+fromCanonical : List ModuleName.Canonical -> Can.Module -> ModuleTypeEnv
+fromCanonical imports (Can.Module moduleData) =
     { home = moduleData.name
+    , imports =
+        List.foldl (\m acc -> Dict.insert (ModuleName.toComparableCanonical m) m acc) Dict.empty imports
+            |> Dict.values
     , unions = moduleData.unions
     , aliases = moduleData.aliases
     }
@@ -126,7 +135,8 @@ mergeGlobalTypeEnv env1 env2 =
 
 
 {-| Encodes a module type environment as a string-table preamble followed by
-`home` and the custom types, each string written as its index in that table.
+`home`, the imports and the custom types, each string written as its index in that
+table.
 
 The table is built from the strings the body writes. The `aliases` are not
 written, so `moduleTypeEnvDecoder` reads them back as empty.
@@ -141,8 +151,7 @@ moduleTypeEnvEncoder env =
     in
     Bytes.Encode.sequence
         [ StringTable.tableEncoder st
-        , ModuleName.canonicalEncoderS st env.home
-        , BE.stdDict (StringTable.string st) (Can.unionEncoderS st) env.unions
+        , moduleTypeEnvBodyEncoderS st env
         ]
 
 
@@ -152,15 +161,7 @@ giving it an empty `aliases`.
 moduleTypeEnvDecoder : Bytes.Decode.Decoder ModuleTypeEnv
 moduleTypeEnvDecoder =
     StringTable.tableDecoder
-        |> Bytes.Decode.andThen
-            (\st ->
-                Bytes.Decode.map2
-                    (\home unions ->
-                        { home = home, unions = unions, aliases = Dict.empty }
-                    )
-                    (ModuleName.canonicalDecoderS st)
-                    (BD.stdDict (StringTable.stringDec st) (Can.unionDecoderS st))
-            )
+        |> Bytes.Decode.andThen moduleTypeEnvBodyDecoderS
 
 
 {-| Encodes a global type environment as one string-table preamble, built from
@@ -203,7 +204,7 @@ globalTypeEnvDecoder =
             )
 
 
-{-| Encodes a module type environment's `home` and custom types, each string
+{-| Encodes a module type environment's `home`, imports and custom types, each string
 written through `st`, with no preamble and without the aliases.
 
 In `globalTypeEnvEncoder` each module's canonical name is written twice, once as
@@ -214,6 +215,7 @@ moduleTypeEnvBodyEncoderS : StringTable -> ModuleTypeEnv -> Bytes.Encode.Encoder
 moduleTypeEnvBodyEncoderS st env =
     Bytes.Encode.sequence
         [ ModuleName.canonicalEncoderS st env.home
+        , BE.list (ModuleName.canonicalEncoderS st) env.imports
         , BE.stdDict (StringTable.string st) (Can.unionEncoderS st) env.unions
         ]
 
@@ -223,11 +225,12 @@ moduleTypeEnvBodyEncoderS st env =
 -}
 moduleTypeEnvBodyDecoderS : StringTable -> Bytes.Decode.Decoder ModuleTypeEnv
 moduleTypeEnvBodyDecoderS st =
-    Bytes.Decode.map2
-        (\home unions ->
-            { home = home, unions = unions, aliases = Dict.empty }
+    Bytes.Decode.map3
+        (\home imports unions ->
+            { home = home, imports = imports, unions = unions, aliases = Dict.empty }
         )
         (ModuleName.canonicalDecoderS st)
+        (BD.list (ModuleName.canonicalDecoderS st))
         (BD.stdDict (StringTable.stringDec st) (Can.unionDecoderS st))
 
 
@@ -236,14 +239,15 @@ moduleTypeEnvBodyDecoderS st =
 
 
 {-| Returns the collector `acc` after giving it every string
-`moduleTypeEnvEncoder` writes after its preamble: the parts of `home`, and each
-custom type's name and the strings of its declaration. It keeps each as its own
+`moduleTypeEnvEncoder` writes after its preamble: the parts of `home` and of the
+imports, and each custom type's name and the strings of its declaration. It keeps each as its own
 rule decides.
 -}
 collectStringsFromModuleTypeEnv : ModuleTypeEnv -> StringTable.Collector -> StringTable.Collector
 collectStringsFromModuleTypeEnv env acc =
     acc
         |> ModuleName.collectStringsFromCanonical env.home
+        |> (\a -> List.foldl ModuleName.collectStringsFromCanonical a env.imports)
         |> (\a ->
                 Dict.foldl
                     (\name union a2 ->

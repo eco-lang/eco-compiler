@@ -22,9 +22,10 @@ What `suite` establishes for those programs:
     made disagree, and code generation met no test of `Just` left on a nullable
     value, on which it crashes;
   - under the substitution engine (bootstrap Stage 5's), the pipeline returns no
-    error through global optimization, where it stops, so the same check of
-    `Steps.representation` passed. `expectReprPassesToGlobalOpt` says why it
-    goes no further.
+    error through global optimization, where it stops, and no type got a cheaper
+    form, although the settings ask for it. That engine can give one value two
+    types, so only the ordinary form is right (`Steps.representation`).
+    `expectOrdinaryForms` says why the test goes no further.
 
 Among what is not tested: that the check still holds after the known-constructor
 and `$sret` passes, which run later; and running the programs, which the E2E
@@ -34,6 +35,7 @@ programs `test/elm/src/EraseWrapper*Test.elm`, `Nullable*Test.elm`,
 -}
 
 import Compiler.Config as Config
+import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Expect exposing (Expectation)
 import SourceIR.Suite.StandardTestSuites as StandardTestSuites
@@ -79,28 +81,34 @@ expectReprPasses cfg srcModule =
             Expect.fail ("Compilation failed with every representation pass on: " ++ msg)
 
 
-{-| Does as `expectReprPasses`, but through global optimization only. MLIR
+{-| Passes when `srcModule` compiles through global optimization under `allOn cfg` and every
+type keeps its ordinary form. MLIR
 generation under the substitution engine crashes on two catalogue programs with
 or without the representation passes ("cannot coerce i64 to f64", in the groups
 "Mono refine coverage" and "Number through a compound field"), which is not this
 suite's concern.
 -}
-expectReprPassesToGlobalOpt : Config.EcoConfig -> Src.Module -> Expectation
-expectReprPassesToGlobalOpt cfg srcModule =
+expectOrdinaryForms : Config.EcoConfig -> Src.Module -> Expectation
+expectOrdinaryForms cfg srcModule =
     case Pipeline.runToGlobalOptWith (allOn cfg) srcModule of
-        Ok _ ->
-            Expect.pass
+        Ok { optimizedMonoGraph } ->
+            let
+                (Mono.MonoGraph { repr }) =
+                    optimizedMonoGraph
+            in
+            ( Mono.layoutMapSize repr.erasedKeys, Mono.layoutMapSize repr.nullable, Mono.layoutMapSize repr.tagged )
+                |> Expect.equal ( 0, 0, 0 )
 
         Err msg ->
             Expect.fail ("Compilation failed with every representation pass on: " ++ msg)
 
 
 {-| The test group that compiles every program of the standard `SourceIR`
-catalogue with the representation passes on, under both engines.
+catalogue with the representation passes asked for, under both engines.
 -}
 suite : Test
 suite =
     Test.describe "Representation passes (plans/constructor-representation-levels.md)"
         [ StandardTestSuites.expectSuite (expectReprPasses Pipeline.productionConfig) "compiles with every representation pass on (solver)"
-        , StandardTestSuites.expectSuite (expectReprPassesToGlobalOpt Pipeline.stage5Config) "compiles with every representation pass on (subst)"
+        , StandardTestSuites.expectSuite (expectOrdinaryForms Pipeline.stage5Config) "keeps every value in its ordinary form (subst)"
         ]

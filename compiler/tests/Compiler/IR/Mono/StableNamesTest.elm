@@ -33,10 +33,14 @@ What the tests establish:
     `cafSymbols`).
   - "legacySymbolCount": counts the specs with a node and no symbol.
   - "legacyLambdaSymbol": the legacy `<home>_lambda_<uid>`.
-  - "lambdaSymbols: owner symbol and fold ordinal, not the uid": a closure is
-    `<owner>_lambda_<k>`, `k` counting the owner's closures children first, so
+  - "lambdaSymbols: closures the compiler made are counted, whatever the uid": such a
+    closure is `<owner>_lambda_w<k>`, `k` counting those of the owner, children first, so
     other uids, in the other order, give the same names; an owner without a
     stable symbol names none of its closures.
+  - "lambdaSymbols: a source lambda is named by its place": it is `<owner>_lambda_<P>`,
+    with `P` the hash of its place, and a second copy has `_1` appended. Neither another
+    lambda nor a closure the compiler made changes it, and its number does not matter. One
+    whose number has no place counts as made by the compiler.
   - "lambdaSymbols: a uid under two owners keeps the smaller symbol", counted
     once in `dupOwners`.
   - "lambdaCensus counts the closures without a stable symbol": the closures
@@ -54,6 +58,8 @@ Among what is not tested: `checkUnique`, `renderSpecKey` on its own, and
 
 import Array
 import Compiler.IR.Mono.Registry as Registry
+import Compiler.Core.Id as Id
+import Compiler.Core.StableHash as StableHash
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.StableNames as StableNames
@@ -97,10 +103,12 @@ suite =
                 List.map StableNames.insertCafTag [ "M_x_$_123", "plain" ]
                     |> Expect.equal [ "M_x_caf_$_123", "plain_caf" ]
         , test "lambdaSymbol" <|
-            \_ -> StableNames.lambdaSymbol "M_f_$_9" 2 |> Expect.equal "M_f_$_9_lambda_2"
+            \_ ->
+                [ StableNames.lambdaSymbol "M_f_$_9" 77 0, StableNames.lambdaSymbol "M_f_$_9" 77 2, StableNames.madeLambdaSymbol "M_f_$_9" 2 ]
+                    |> Expect.equal [ "M_f_$_9_lambda_77", "M_f_$_9_lambda_77_2", "M_f_$_9_lambda_w2" ]
         , test "legacyLambdaSymbol" <|
             \_ -> StableNames.legacyLambdaSymbol (Mono.AnonymousLambda home 12) |> Expect.equal "Data_Thing_lambda_12"
-        , test "lambdaSymbols: owner symbol and fold ordinal, not the uid" <|
+        , test "lambdaSymbols: closures the compiler made are counted, whatever the uid" <|
             \_ ->
                 let
                     naming a b =
@@ -112,10 +120,40 @@ suite =
                 , (naming 9 3).dupOwners
                 )
                     |> Expect.equal
-                        ( [ ( 3, "Data_Thing_g_$_777_lambda_0" ), ( 9, "Data_Thing_g_$_777_lambda_1" ) ]
-                        , [ ( 2, "Data_Thing_g_$_777_lambda_1" ), ( 40, "Data_Thing_g_$_777_lambda_0" ) ]
+                        ( [ ( 3, "Data_Thing_g_$_777_lambda_w0" ), ( 9, "Data_Thing_g_$_777_lambda_w1" ) ]
+                        , [ ( 2, "Data_Thing_g_$_777_lambda_w1" ), ( 40, "Data_Thing_g_$_777_lambda_w0" ) ]
                         , 0
                         )
+        , test "lambdaSymbols: a source lambda is named by its place" <|
+            \_ ->
+                let
+                    -- The symbols of the closures `closures`, each a uid and the source lambda, one inside the next.
+                    naming places closures =
+                        let
+                            nested =
+                                List.foldr (\( uid, lam ) body -> fromSource lam (closure uid body)) varX closures
+                        in
+                        StableNames.lambdaSymbols { registry | lambdaPlaces = Dict.fromList places }
+                            (Array.fromList [ Nothing, Just (Mono.MonoDefine nested fnTy) ])
+                            |> .symbols
+                            |> Dict.toList
+
+                    symbolAt place =
+                        "Data_Thing_g_$_777_lambda_" ++ String.fromInt (StableHash.finish (StableHash.string place StableHash.init))
+                in
+                Expect.all
+                    [ \_ ->
+                        naming [ ( 5, "M.g#0" ), ( 6, "M.g#1" ) ] [ ( 1, Just 5 ), ( 2, Just 6 ), ( 3, Just 5 ), ( 4, Nothing ) ]
+                            |> Expect.equal
+                                [ ( 1, symbolAt "M.g#0" ++ "_1" )
+                                , ( 2, symbolAt "M.g#1" )
+                                , ( 3, symbolAt "M.g#0" )
+                                , ( 4, "Data_Thing_g_$_777_lambda_w0" )
+                                ]
+                    , \_ -> naming [ ( 9, "M.g#1" ) ] [ ( 2, Just 9 ) ] |> Expect.equal [ ( 2, symbolAt "M.g#1" ) ]
+                    , \_ -> naming [] [ ( 2, Just 9 ) ] |> Expect.equal [ ( 2, "Data_Thing_g_$_777_lambda_w0" ) ]
+                    ]
+                    ()
         , test "lambdaSymbols: a uid under two owners keeps the smaller symbol" <|
             \_ ->
                 let
@@ -127,7 +165,7 @@ suite =
                             (Array.fromList [ Just (defineClosure 4 varX), Just (defineClosure 4 varX) ])
                 in
                 ( Dict.toList naming.symbols, naming.dupOwners )
-                    |> Expect.equal ( [ ( 4, "Data_Thing_a_$_2_lambda_0" ) ], 1 )
+                    |> Expect.equal ( [ ( 4, "Data_Thing_a_$_2_lambda_w0" ) ], 1 )
         , test "typeKeyPair: the second lane is independent of the first" <|
             \_ ->
                 let
@@ -186,7 +224,7 @@ suite =
                                 Array.fromList (List.map Just entries)
 
                             ( reg, _, _ ) =
-                                StableNames.assignSpecSymbols { hasher = hasher, fullMember = String.fromInt } () keys (\_ -> True) (registryOf entries)
+                                StableNames.assignSpecSymbols { keyToken = \_ t c -> StableNames.typeToken hasher t c, fullMember = String.fromInt } () keys (\_ -> True) (registryOf entries)
                         in
                         reg.symbols
 
@@ -235,7 +273,7 @@ suite =
                         ]
 
                     ( reg, _, clashes ) =
-                        StableNames.assignSpecSymbols { hasher = hasher, fullMember = String.fromInt }
+                        StableNames.assignSpecSymbols { keyToken = \_ t c -> StableNames.typeToken hasher t c, fullMember = String.fromInt }
                             ()
                             (Array.fromList (List.map Just entries))
                             (\i -> i /= 2)
@@ -295,6 +333,18 @@ closure uid body =
         fnTy
 
 
+{-| Returns a closure of `closure` as one made from the source lambda `lam`, if it is one.
+-}
+fromSource : Maybe Int -> Mono.MonoExpr -> Mono.MonoExpr
+fromSource lam expr =
+    case expr of
+        Mono.MonoClosure info body t ->
+            Mono.MonoClosure { info | srcLambda = Maybe.map Id.fromComparable lam } body t
+
+        _ ->
+            expr
+
+
 {-| A define whose expression is `closure uid body`.
 -}
 defineClosure : Int -> Mono.MonoExpr -> Mono.MonoNode
@@ -337,6 +387,8 @@ registry =
             , Just ( Mono.Global home "h", Mono.MInt )
             ]
     , countByGlobal = Kv.empty
+    , lambdaPlaces = Dict.empty
+    , unitModules = Dict.empty
     , symbols = Array.fromList [ "", "Data_Thing_g_$_777" ]
     }
 

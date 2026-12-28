@@ -17,12 +17,16 @@ tail-recursive definitions and their parameters, `let` definitions (in their
 own bodies too, for a recursive one), destructured names, and the names a
 recursive group defines, which its members refer to as `VarCycle`. Types are
 compared with `TestLogic.LocalOpt.Typed.TypeEq.alphaEqStrict`, under which a
-type variable matches only another type variable.
+type variable matches only another type variable. A `let` definition can be used
+at several types, and each use carries its own (TOPT\_006), so there the use has to be
+an instance of the recorded type (`TypeEq.isInstanceOf`).
 
 The check reports:
 
-  - a local variable use whose type differs from the type recorded for the
-    name in the environment;
+  - a use of a function parameter, or of a name destructured from one, whose
+    type differs from the type recorded for the name in the environment;
+  - a use of a `let` definition, or of a name destructured from one, whose type
+    is not an instance of the type recorded for the name;
   - a reference to a value or function of a recursive group (`VarCycle`)
     whose type differs from the type recorded for that name;
   - a kernel reference whose type differs from that kernel's entry in the
@@ -107,14 +111,23 @@ type alias Violation =
 {-| What the walk knows at an expression.
 
 `locals` maps each local name in scope, and each name of the recursive group
-being checked, to the type recorded where it is bound. `annotations` are the
+being checked, to what is known where it is bound. `annotations` are the
 annotations of the module's top-level names.
 
 -}
 type alias TypeEnv =
-    { locals : Dict Name.Name (Can.Type Name)
+    { locals : Dict Name.Name Binding
     , kernelEnv : KernelTypes.KernelTypeEnv
     , annotations : Dict Name.Name (Can.Annotation Name)
+    }
+
+
+{-| The type recorded where a name is bound. `general` says that the name can be
+used at any instance of it, as a `let` definition can and a parameter cannot.
+-}
+type alias Binding =
+    { tipe : Can.Type Name
+    , general : Bool
     }
 
 
@@ -209,7 +222,7 @@ checkNode env context node =
                 cycleEnv =
                     List.foldl
                         (\( name, valExpr ) e ->
-                            { e | locals = Dict.insert name (TOpt.typeOf valExpr) e.locals }
+                            { e | locals = Dict.insert name { tipe = TOpt.typeOf valExpr, general = False } e.locals }
                         )
                         env
                         values
@@ -221,7 +234,7 @@ checkNode env context node =
                                 ( name, defType ) =
                                     getDefNameAndType def
                             in
-                            { e | locals = Dict.insert name defType e.locals }
+                            { e | locals = Dict.insert name { tipe = defType, general = False } e.locals }
                         )
                         cycleEnv
                         defs
@@ -278,36 +291,10 @@ checkExpr env context expr =
             checkLiteralType context "Unit" meta.tipe Can.TUnit
 
         TOpt.VarLocal name meta ->
-            let
-                tipe =
-                    meta.tipe
-            in
-            case Dict.get name env.locals of
-                Just envType ->
-                    if TypeEq.alphaEqStrict tipe envType then
-                        []
-
-                    else
-                        [ violation context "VarLocal" tipe envType ("Variable '" ++ name ++ "' type doesn't match binding (strict)") ]
-
-                Nothing ->
-                    []
+            checkUse env context "VarLocal" name meta.tipe
 
         TOpt.TrackedVarLocal _ name meta ->
-            let
-                tipe =
-                    meta.tipe
-            in
-            case Dict.get name env.locals of
-                Just envType ->
-                    if TypeEq.alphaEqStrict tipe envType then
-                        []
-
-                    else
-                        [ violation context "TrackedVarLocal" tipe envType ("Variable '" ++ name ++ "' type doesn't match binding (strict)") ]
-
-                Nothing ->
-                    []
+            checkUse env context "TrackedVarLocal" name meta.tipe
 
         TOpt.VarKernel _ prefix home name meta ->
             let
@@ -334,7 +321,7 @@ checkExpr env context expr =
                     { env
                         | locals =
                             List.foldl
-                                (\( name, paramType ) acc -> Dict.insert name paramType acc)
+                                (\( name, paramType ) acc -> Dict.insert name { tipe = paramType, general = False } acc)
                                 env.locals
                                 params
                     }
@@ -347,7 +334,7 @@ checkExpr env context expr =
                     { env
                         | locals =
                             List.foldl
-                                (\( A.At _ name, paramType ) acc -> Dict.insert name paramType acc)
+                                (\( A.At _ name, paramType ) acc -> Dict.insert name { tipe = paramType, general = False } acc)
                                 env.locals
                                 params
                     }
@@ -361,24 +348,27 @@ checkExpr env context expr =
         TOpt.TailCall _ args _ ->
             List.concatMap (\( _, argExpr ) -> checkExpr env context argExpr) args
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             let
                 ( defName, defType ) =
                     getDefNameAndType def
 
                 extendedEnv =
-                    { env | locals = Dict.insert defName defType env.locals }
+                    { env | locals = Dict.insert defName { tipe = defType, general = True } env.locals }
             in
             checkDef extendedEnv context def
                 ++ checkExpr extendedEnv context body
 
         TOpt.Destruct destructor body _ ->
             let
-                (TOpt.Destructor destructName _ destructMeta) =
+                (TOpt.Destructor destructName path destructMeta) =
                     destructor
 
+                general =
+                    Dict.get (rootOf path) env.locals |> Maybe.map .general |> Maybe.withDefault True
+
                 extendedEnv =
-                    { env | locals = Dict.insert destructName destructMeta.tipe env.locals }
+                    { env | locals = Dict.insert destructName { tipe = destructMeta.tipe, general = general } env.locals }
             in
             checkExpr extendedEnv context body
 
@@ -429,11 +419,11 @@ checkExpr env context expr =
         TOpt.VarCycle _ _ name meta ->
             case Dict.get name env.locals of
                 Just envType ->
-                    if TypeEq.alphaEqStrict meta.tipe envType then
+                    if TypeEq.alphaEqStrict meta.tipe envType.tipe then
                         []
 
                     else
-                        [ violation context "VarCycle" meta.tipe envType ("Recursive-group reference '" ++ name ++ "' type doesn't match its definition (strict)") ]
+                        [ violation context "VarCycle" meta.tipe envType.tipe ("Recursive-group reference '" ++ name ++ "' type doesn't match its definition (strict)") ]
 
                 Nothing ->
                     []
@@ -446,6 +436,49 @@ checkExpr env context expr =
 
         TOpt.Shader _ _ _ _ ->
             []
+
+
+
+{-| Returns a violation if a local variable is used at a type that its binding does
+not allow. `kind` is the constructor of the use.
+-}
+checkUse : TypeEnv -> String -> String -> Name -> Can.Type Name -> List Violation
+checkUse env context kind name tipe =
+    case Dict.get name env.locals of
+        Just bound ->
+            if bound.general then
+                if TypeEq.isInstanceOf bound.tipe tipe then
+                    []
+
+                else
+                    [ violation context kind tipe bound.tipe ("Variable '" ++ name ++ "' type is no instance of its binding's") ]
+
+            else if TypeEq.alphaEqStrict tipe bound.tipe then
+                []
+
+            else
+                [ violation context kind tipe bound.tipe ("Variable '" ++ name ++ "' type doesn't match binding (strict)") ]
+
+        Nothing ->
+            []
+
+
+{-| Returns the local name that a path starts at.
+-}
+rootOf : TOpt.Path -> Name
+rootOf path =
+    case path of
+        TOpt.Index _ _ inner ->
+            rootOf inner
+
+        TOpt.Field _ inner ->
+            rootOf inner
+
+        TOpt.Unbox inner ->
+            rootOf inner
+
+        TOpt.Root name ->
+            name
 
 
 
@@ -473,12 +506,12 @@ checkDef env context def =
         TOpt.TailDef _ name params expr defType _ ->
             let
                 envWithSelf =
-                    { env | locals = Dict.insert name defType env.locals }
+                    { env | locals = Dict.insert name { tipe = defType, general = True } env.locals }
 
                 extendedEnv =
                     List.foldl
                         (\( A.At _ paramName, paramType ) e ->
-                            { e | locals = Dict.insert paramName paramType e.locals }
+                            { e | locals = Dict.insert paramName { tipe = paramType, general = False } e.locals }
                         )
                         envWithSelf
                         params

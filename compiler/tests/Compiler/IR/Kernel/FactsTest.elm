@@ -144,7 +144,7 @@ suite =
                     ]
                     ()
         , Test.test "7. the table has the expected size and no duplicate keys" <|
-            \_ -> Expect.equal ( 108, 108 ) ( List.length KF.rows, List.length (uniqueKeys KF.rows) )
+            \_ -> Expect.equal ( 109, 109 ) ( List.length KF.rows, List.length (uniqueKeys KF.rows) )
         , Test.test "8. the kernel prefix is part of the key (SD-16)" <|
             \_ ->
                 Expect.all
@@ -253,7 +253,8 @@ kernels; no test checks the signatures it gives for them.
 -}
 wave3BorrowAdditions : List ( String, String, String )
 wave3BorrowAdditions =
-    [ ( "Eco", "Bitmap", "index" )
+    [ ( "Elm", "Bytes", "decodeNullable" )
+    , ( "Eco", "Bitmap", "index" )
     , ( "Eco", "Bitmap", "popCount32" )
     , ( "Eco", "Dynamic", "childAt" )
     , ( "Eco", "Dynamic", "children" )

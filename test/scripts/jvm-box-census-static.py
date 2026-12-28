@@ -109,7 +109,7 @@ def norm_fn(name):
     n = re.sub(r'_\$_\d+', '', n)
     n = re.sub(r'~(entry|clo)\d*$|~p\d+$|~v\d+$', '', n)
     n = re.sub(r'\$cap(_n\d+)?', '', n)
-    n = re.sub(r'_lambda_\d+', '_lambda', n)
+    n = re.sub(r'_lambda_w?\d+(?:_\d+)?', '_lambda', n)
     return n
 
 

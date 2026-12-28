@@ -30,9 +30,6 @@ holds. The first that does is the one reported.
     and the highest 256 numbers are for the null words of nullable types
     (`Compiler.MonoOpt.NullableMaybe`), so that a tagged union can be the field of one.
   - `nullable`: `Compiler.MonoOpt.NullableMaybe` chose it already.
-  - `meets`: one of the given meets pairs it with a type of another layout. A
-    _meet_ is a place where one value is seen at two types
-    (`Compiler.Monomorphize.RepresentationMeets`).
   - `no-bare`: none of its constructors can be bare.
 
 Whether a constructor can be bare depends on which types are tagged, because the
@@ -50,7 +47,6 @@ import Compiler.IR.Kernel.Visibility as Visibility
 import Compiler.IR.Mono as Mono
 import Compiler.MonoOpt.KernelVisible as KernelVisible
 import Compiler.MonoOpt.NullableMaybe as NullableMaybe
-import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Dict
 
 
@@ -92,31 +88,16 @@ type alias TagChoice =
 the module docstring.
 
 The table must be the one left after erasure, and `nullable` the nullable types
-chosen from it. Any of the `meets` that pairs two types of different layout
-excludes both, so meets that do no harm have to be left out by the caller.
+chosen from it.
 
 -}
 choose :
     KernelVisible.KvSet
-    -> List RepresentationMeets.Meet
     -> Mono.LayoutMap Mono.NullableInfo
     -> Mono.LayoutMap (List Mono.CtorShape)
     -> TagChoice
-choose kv meets nullable ctorShapes =
+choose kv nullable ctorShapes =
     let
-        meetsOther : Mono.LayoutSet
-        meetsOther =
-            List.foldl
-                (\m acc ->
-                    if Mono.eqKeyLayout m.a m.b then
-                        acc
-
-                    else
-                        acc |> Mono.layoutSetInsert m.a |> Mono.layoutSetInsert m.b
-                )
-                Mono.layoutSetEmpty
-                meets
-
         exclusion : Mono.MonoType -> List Mono.CtorShape -> Maybe String
         exclusion key shapes =
             case key of
@@ -135,9 +116,6 @@ choose kv meets nullable ctorShapes =
 
                     else if Mono.layoutMapMember key nullable then
                         Just "nullable"
-
-                    else if Mono.layoutSetMember key meetsOther then
-                        Just "meets"
 
                     else
                         Nothing

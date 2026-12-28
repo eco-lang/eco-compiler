@@ -401,6 +401,19 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
         EcoCFContext cfCtx;
         cfCtx.clear();
 
+        // The compiler puts `eco.ordinary_maybes`, a text with the reason, on the `@main` of a program that holds every
+        // `Maybe` in the ordinary form (`Compiler.Config.ordinaryMaybes`). The C++ kernels build and read some of them
+        // in the nullable form only (KernelMaybe.hpp), so such a program would run with wrong values. The JVM back end
+        // takes it, since its kernels use the ordinary form.
+        if (auto mainFn = module.lookupSymbol<func::FuncOp>("main")) {
+            if (auto reason = mainFn->getAttrOfType<StringAttr>("eco.ordinary_maybes")) {
+                mainFn.emitError("this program cannot be compiled to native code: ")
+                    << reason.getValue() << ", and the native kernels cannot read its Maybe values";
+                signalPassFailure();
+                return;
+            }
+        }
+
         // The attribute on the module or on any function (below) turns chunked lists on. A list may then start with
         // a chunk view, which the lowerings of list head and tail must handle.
         runtime.listChunks = module->hasAttr("eco.list_chunks");

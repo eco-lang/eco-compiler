@@ -9,6 +9,8 @@ and also building the value when nothing uses it any more.
 
 A _known_ local is one that a `let` binds to a constructor given all its arguments, `C a b`, or to a
 constructor that takes none, where the constructor has a `MonoCtor` or `MonoEnum` node in the graph.
+A local that a `let` binds to a known local is known too. A `case` on a local that is used at another
+type than it is bound at has such a second name for its value.
 A _site_ is a `case` on a known local, in the scope of its `let` and not inside a closure that the
 scope contains. A site is folded, which means replaced by the branch it takes, when these hold:
 
@@ -271,6 +273,34 @@ knownOf env e =
             Nothing
 
 
+{-| Returns what is known of the value of the local `name`, bound to `e`, where `knowns` are the known
+locals in scope: as `knownOf`, and for a reference to one of `knowns` what is known of that one. It is
+`Nothing` when `name` is also among the arguments, since they mean another local where `name` is in scope.
+-}
+knownBinding : Env -> Dict String Known -> String -> MonoExpr -> Maybe Known
+knownBinding env knowns name e =
+    let
+        value : Maybe Known
+        value =
+            case e of
+                MonoVarLocal n _ ->
+                    Dict.get n knowns
+
+                _ ->
+                    knownOf env e
+    in
+    case value of
+        Just k ->
+            if List.member name (argNames k) then
+                Nothing
+
+            else
+                value
+
+        Nothing ->
+            Nothing
+
+
 {-| Returns the names of the local variables among the arguments of `known`.
 -}
 argNames : Known -> List String
@@ -359,9 +389,13 @@ walk env knowns expr st =
                         ( bound1, st1 ) =
                             walk env knowns bound st
 
+                        known : Maybe Known
+                        known =
+                            knownBinding env knowns name bound1
+
                         knowns1 =
                             shadow [ name ] knowns
-                                |> (case knownOf env bound1 of
+                                |> (case known of
                                         Just k ->
                                             Dict.insert name k
 
@@ -372,7 +406,7 @@ walk env knowns expr st =
                         ( body1, st2 ) =
                             walk env knowns1 body st1
                     in
-                    if env.fold && knownOf env bound1 /= Nothing && st2.folded > st1.folded && not (usesName name body1) then
+                    if env.fold && known /= Nothing && st2.folded > st1.folded && not (usesName name body1) then
                         ( body1, { st2 | bindingsDropped = st2.bindingsDropped + 1 } )
 
                     else

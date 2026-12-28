@@ -35,7 +35,6 @@ import Compiler.MonoOpt.MemberArity as MemberArity
 import Compiler.MonoOpt.RepresentationChoice as RepresentationChoice
 import Compiler.Monomorphize.Analysis as Analysis
 import Compiler.Monomorphize.Contribution as Contribution
-import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Dict exposing (Dict)
 import Hash
 import Kv exposing (Kv)
@@ -178,8 +177,6 @@ were leaves those decisions as they were. The kinds are:
 
   - `custom`, a custom type of a node;
   - `closure`, a closure's member, number of parameters and result;
-  - `meet`, two types with different keys that one value is viewed at;
-  - `kernel`, a type that a kernel can see;
   - `ctor`, a constructor that is a spec.
 
 Types are compared without their lambda sets.
@@ -195,35 +192,6 @@ unions (Mono.MonoGraph g) =
         facts : Array (Maybe RepresentationChoice.Facts)
         facts =
             Array.map (Maybe.map RepresentationChoice.factsOfNode) g.nodes
-
-        meetKey : RepresentationMeets.Meet -> Maybe ( String, String )
-        meetKey m =
-            let
-                ( ka, kb ) =
-                    ( key m.a, key m.b )
-            in
-            if ka == kb then
-                Nothing
-
-            else
-                Just
-                    ( "meet"
-                    , digest
-                        [ ka
-                        , kb
-                        , if m.root then
-                            "root"
-
-                          else
-                            "in"
-                        ]
-                    )
-
-        meetsOf : Dict Int (List ( String, String ))
-        meetsOf =
-            List.foldl (\m acc -> Maybe.withDefault acc (Maybe.map (\k -> add m.spec k acc) (meetKey m)))
-                Dict.empty
-                (RepresentationMeets.ofFacts False (Array.map (Maybe.map .meets) facts))
 
         closureKey : Contribution.Closure -> ( String, String )
         closureKey c =
@@ -244,18 +212,15 @@ unions (Mono.MonoGraph g) =
 
                 ofFacts : RepresentationChoice.Facts -> List ( String, String )
                 ofFacts f =
-                    List.map (\( _, t ) -> ( "kernel", digest [ key t ] )) f.kernel.roots
-                        ++ (case f.ctor of
-                                Just ( ModuleName.Canonical _ home, shape, t ) ->
-                                    [ ( "ctor", digest (home :: shape.name :: key t :: List.map key shape.fieldTypes) ) ]
+                    case f.ctor of
+                        Just ( ModuleName.Canonical _ home, shape, t ) ->
+                            [ ( "ctor", digest (home :: shape.name :: key t :: List.map key shape.fieldTypes) ) ]
 
-                                Nothing ->
-                                    []
-                           )
+                        Nothing ->
+                            []
             in
             List.map (\t -> ( "custom", digest [ key t ] )) part.customs
                 ++ List.map closureKey part.closures
-                ++ Maybe.withDefault [] (Dict.get specId meetsOf)
                 ++ Maybe.withDefault [] (Maybe.map ofFacts (Array.get specId facts |> Maybe.andThen identity))
                 |> Set.fromList
 
@@ -424,10 +389,6 @@ the one they made.
 types : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> Mono.MonoGraph -> Mentioned -> List String
 types ecoConfig typeEnv (Mono.MonoGraph before) after mentioned =
     let
-        program : RepresentationChoice.Program
-        program =
-            { ctorShapes = before.ctorShapes, flagsDecoder = before.flagsDecoder }
-
         facts : Array (Maybe RepresentationChoice.Facts)
         facts =
             Array.map (Maybe.map RepresentationChoice.factsOfNode) before.nodes
@@ -436,8 +397,7 @@ types ecoConfig typeEnv (Mono.MonoGraph before) after mentioned =
         choices =
             RepresentationChoice.choose ecoConfig
                 typeEnv
-                program
-                (RepresentationChoice.inputsOf program facts)
+                before.ctorShapes
                 (Array.map (Maybe.andThen .ctor) facts)
 
         ctx : Ctx.Context
@@ -563,8 +523,8 @@ results ((Mono.MonoGraph g) as graph) =
             List.foldl (\t ( acc, m ) -> Tuple.mapFirst (\d -> d :: acc) (Slices.nestedDigest ctx t m)) ( [], memo ) ts
                 |> Tuple.mapFirst (String.join " ")
 
-        closureText : AbiCloning.Row -> Slices.Memo -> ( String, Slices.Memo )
-        closureText r memo0 =
+        closureText : String -> Int -> AbiCloning.Row -> Slices.Memo -> ( String, Slices.Memo )
+        closureText symbol ordinal r memo0 =
             let
                 ( captures, memo1 ) =
                     typesText r.instance.captureTypes memo0
@@ -576,8 +536,8 @@ results ((Mono.MonoGraph g) as graph) =
                     typesText (List.map Hash.value r.instance.print.types) memo2
             in
             ( digest
-                [ Tuple.first r.instance.owner
-                , String.fromInt (Tuple.second r.instance.owner)
+                [ symbol
+                , String.fromInt ordinal
                 , if r.adopted then
                     "adopted"
 
@@ -638,9 +598,9 @@ results ((Mono.MonoGraph g) as graph) =
 
                 ( closures, memo2 ) =
                     List.foldl
-                        (\r ( dict, m ) -> Tuple.mapFirst (\text -> add r.member text dict) (closureText r m))
+                        (\( ordinal, r ) ( dict, m ) -> Tuple.mapFirst (\text -> add r.member text dict) (closureText symbol ordinal r m))
                         ( acc.closures, memo1 )
-                        (AbiCloning.rowsOfNode names symbol specId node)
+                        (List.indexedMap Tuple.pair (AbiCloning.rowsOfNode names specId node))
             in
             { rows = row [ "callee", String.fromInt specId, own ] :: acc.rows
             , closures = closures

@@ -1,25 +1,26 @@
 module Compiler.MonoOpt.RepresentationChoice exposing
     ( Facts, factsOfNode
-    , Program, Inputs, inputsOf, distinct
-    , Choices, choose, kernelVisibleAfter, differences
+    , Choices, choose, conflicts
     )
 
 {-| Decides how the custom types of a program are represented: which are erased,
 which are nullable and which are tagged unions (`Compiler.MonoOpt.EraseWrappers`,
 `Compiler.MonoOpt.NullableMaybe`, `Compiler.MonoOpt.TaggedUnions`).
 
-The decisions are about the program as a whole, but they need only a little of each
-node, its _facts_, and of the facts only what they come to together, the _inputs_: which
-types the kernels see, and which types one value is viewed at. `choose` gets the inputs and
-no node. It does not matter in what order they are or how many nodes give the same one, so
-they can be kept from an earlier build and brought up to date for the nodes that changed.
+The decision about a type follows from the type: its constructors with their fields, and
+whether kernels rely on how it is laid out (`Compiler.MonoOpt.KernelVisible.isFixed`). The
+functions of the program have no part in it, so an edit of one cannot change the form of a type in
+the others. `choose` gets the constructors of the program's types and no node.
 `Compiler.MonoOpt.Representation` applies the decisions to the nodes.
+
+A value can be recorded with two types, which is a _meet_
+(`Compiler.Monomorphize.RepresentationMeets`). The decisions do not look at the meets: if
+they did, a use of a type in one module would change how it is held in all others.
+`conflicts` finds the meets for which the decisions then give two forms. There must be none.
 
 @docs Facts, factsOfNode
 
-@docs Program, Inputs, inputsOf, distinct
-
-@docs Choices, choose, kernelVisibleAfter, differences
+@docs Choices, choose, conflicts
 
 -}
 
@@ -32,15 +33,16 @@ import Compiler.MonoOpt.KernelVisible as KernelVisible
 import Compiler.MonoOpt.NullableMaybe as NullableMaybe
 import Compiler.MonoOpt.TaggedUnions as TaggedUnions
 import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
+import Dict
+import Hash
 import Set
 
 
-{-| What the decisions read of one node: what its meets and the kernel-visible types
-take from it, and the constructor it is, if it is one.
+{-| What is needed of one node: its meets, which `conflicts` checks the decisions with, and the
+constructor it is, if it is one.
 -}
 type alias Facts =
     { meets : RepresentationMeets.NodeFacts
-    , kernel : KernelVisible.NodeFacts
     , ctor : Maybe EraseWrappers.CtorSpec
     }
 
@@ -49,88 +51,8 @@ type alias Facts =
 -}
 factsOfNode : Mono.MonoNode -> Facts
 factsOfNode node =
-    let
-        meets : RepresentationMeets.NodeFacts
-        meets =
-            RepresentationMeets.factsOfNode node
-    in
-    { meets = meets
-    , kernel = KernelVisible.withRoots node meets
+    { meets = RepresentationMeets.factsOfNode node
     , ctor = EraseWrappers.ctorSpecOf node
-    }
-
-
-{-| What the decisions read of a graph besides its nodes.
--}
-type alias Program =
-    { ctorShapes : Mono.LayoutMap (List Mono.CtorShape)
-    , flagsDecoder : Maybe Mono.SpecId
-    }
-
-
-{-| What the decisions are made from besides the constructors: the types that kernels see
-and the meets.
--}
-type alias Inputs =
-    { roots : List KernelVisible.Root
-    , meets : List RepresentationMeets.Meet
-    }
-
-
-{-| Returns the inputs of the program whose nodes have the facts `facts`, by `SpecId`.
--}
-inputsOf : Program -> Array (Maybe Facts) -> Inputs
-inputsOf program facts =
-    { roots = KernelVisible.rootsOf program (Array.map (Maybe.map .kernel) facts)
-    , meets = RepresentationMeets.ofFacts False (Array.map (Maybe.map .meets) facts)
-    }
-
-
-{-| Returns the inputs with one of each, in the reverse of the order they are first met in.
-Where two meets differ only in the node or the place they are from, the first is kept.
--}
-distinct : Inputs -> Inputs
-distinct inputs =
-    let
-        meetKey : RepresentationMeets.Meet -> String
-        meetKey m =
-            String.join " | "
-                [ Mono.toComparableLayoutType m.a
-                , Mono.toComparableLayoutType m.b
-                , if m.root then
-                    "root"
-
-                  else
-                    "interior"
-                , case m.via of
-                    RepresentationMeets.ViaKernelAlias home name ->
-                        home ++ "." ++ name
-
-                    RepresentationMeets.ViaOther ->
-                        ""
-                ]
-
-        once : (a -> String) -> List a -> List a
-        once keyOf items =
-            List.foldl
-                (\item ( kept, seen ) ->
-                    let
-                        key : String
-                        key =
-                            keyOf item
-                    in
-                    if Set.member key seen then
-                        ( kept, seen )
-
-                    else
-                        ( item :: kept, Set.insert key seen )
-                )
-                ( [], Set.empty )
-                items
-                |> Tuple.first
-    in
-    { roots = once KernelVisible.rootKey inputs.roots
-    , meets = once meetKey inputs.meets
     }
 
 
@@ -139,13 +61,12 @@ distinct inputs =
   - `plan` is the erasure, which erases nothing with `repr.eraseWrappers` off.
   - `nullable` are the nullable types, if `repr.nullableMaybe` is on.
   - `tagged` are the tagged unions, if `repr.taggedUnions` or `repr.census` is on.
-  - `kernelVisible` and `meets` are those of the program as it is.
-  - `kernelVisibleErased` and `meetsErased` are the same two carried over the
-    erasure, from which the nullable types were chosen. The tagged unions were chosen
-    from the meets, and from `kernelVisibleFinal`.
-  - `kernelVisibleFinal` is closed again from the erased roots. A carried set can miss
-    a type that the erasure exposes: a wrapper of a type variable, whose field the
-    closure does not follow, erased to a type whose fields it does.
+  - `kernelVisible` are the kernel-visible types of the program as it is, from which the
+    erasure was chosen.
+  - `kernelVisibleErased` are those of the program with its types erased, from which the
+    nullable types and the tagged unions were chosen. It is made from the erased types, since the
+    erasure can turn a type into a fixed one: `Maybe W` with `type W = W ( Char, String )` becomes
+    the `Maybe ( Char, String )` that `String.uncons` returns.
 
 -}
 type alias Choices =
@@ -154,83 +75,56 @@ type alias Choices =
     , tagged : Maybe TaggedUnions.TagChoice
     , kernelVisible : KernelVisible.KvSet
     , kernelVisibleErased : KernelVisible.KvSet
-    , kernelVisibleFinal : KernelVisible.KvSet
-    , meets : List RepresentationMeets.Meet
-    , meetsErased : List RepresentationMeets.Meet
     }
 
 
-{-| Makes the decisions that `config` asks for about a program with these inputs. `ctors` has,
-by `SpecId`, the constructors that are nodes. They decide nothing: the plan keeps those of the
-erased types.
+{-| Makes the decisions that `config` asks for about a program with the custom types of
+`ctorShapes`. `ctors` has, by `SpecId`, the constructors that are nodes. They decide nothing: the
+plan keeps those of the erased types.
 -}
-choose : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Program -> Inputs -> Array (Maybe EraseWrappers.CtorSpec) -> Choices
-choose config typeEnv program inputs ctors =
+choose : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Mono.LayoutMap (List Mono.CtorShape) -> Array (Maybe EraseWrappers.CtorSpec) -> Choices
+choose config typeEnv ctorShapes ctors =
     let
         kernelVisible : KernelVisible.KvSet
         kernelVisible =
-            KernelVisible.ofRoots typeEnv program.ctorShapes inputs.roots
-
-        meets : List RepresentationMeets.Meet
-        meets =
-            inputs.meets
+            KernelVisible.ofShapes typeEnv ctorShapes
 
         plan : EraseWrappers.Plan
         plan =
             if config.repr.eraseWrappers then
                 EraseWrappers.planFrom
-                    { allowUnboxed = config.repr.eraseUnboxed
-                    , meets = meets
-                    }
+                    { allowUnboxed = config.repr.eraseUnboxed }
                     kernelVisible
-                    program.ctorShapes
+                    ctorShapes
                     ctors
 
             else
-                EraseWrappers.planNothing program.ctorShapes
+                EraseWrappers.planNothing ctorShapes
 
-        erasing : Bool
-        erasing =
-            not (EraseWrappers.erasableIsEmpty plan.erasable)
-
-        ( kernelVisibleErased, meetsErased ) =
-            if erasing then
-                ( EraseWrappers.translateKv plan.erasable kernelVisible
-                , RepresentationMeets.translate (EraseWrappers.eraseType plan.erasable) meets
-                )
+        kernelVisibleErased : KernelVisible.KvSet
+        kernelVisibleErased =
+            if EraseWrappers.erasableIsEmpty plan.erasable then
+                kernelVisible
 
             else
-                ( kernelVisible, meets )
+                KernelVisible.ofShapes typeEnv plan.ctorShapes
 
         -- The form of a type depends on the types in it, and never on a type that holds it. So the
         -- nullable types are chosen first, and the tagged unions among the rest.
         nullable : Maybe NullableMaybe.Choice
         nullable =
             if config.repr.nullableMaybe then
-                Just (NullableMaybe.choose { userTypes = config.repr.nullableUser } kernelVisibleErased meetsErased plan.ctorShapes)
+                Just (NullableMaybe.choose { userTypes = config.repr.nullableUser } kernelVisibleErased plan.ctorShapes)
 
             else
                 Nothing
-
-        tagNeeded : Bool
-        tagNeeded =
-            config.repr.taggedUnions || config.repr.census /= Nothing
-
-        kernelVisibleFinal : KernelVisible.KvSet
-        kernelVisibleFinal =
-            if erasing && tagNeeded then
-                kernelVisibleAfter typeEnv inputs plan
-
-            else
-                kernelVisibleErased
     in
     { plan = plan
     , nullable = nullable
     , tagged =
-        if tagNeeded then
+        if config.repr.taggedUnions || config.repr.census /= Nothing then
             Just
-                (TaggedUnions.choose kernelVisibleFinal
-                    meetsErased
+                (TaggedUnions.choose kernelVisibleErased
                     (Maybe.map NullableMaybe.chosenInfos nullable |> Maybe.withDefault Mono.layoutMapEmpty)
                     plan.ctorShapes
                 )
@@ -239,70 +133,118 @@ choose config typeEnv program inputs ctors =
             Nothing
     , kernelVisible = kernelVisible
     , kernelVisibleErased = kernelVisibleErased
-    , kernelVisibleFinal = kernelVisibleFinal
-    , meets = meets
-    , meetsErased = meetsErased
     }
 
 
-{-| Returns the kernel-visible types of the program once the erasure `plan` is
-applied, closed from the roots of the program with their types erased.
+{-| What `conflicts` compares of a type: whether its values are held as the field of the wrapper, the
+form of the value or of that field, and the kind of a slot that holds it.
 -}
-kernelVisibleAfter : TypeEnv.GlobalTypeEnv -> Inputs -> EraseWrappers.Plan -> KernelVisible.KvSet
-kernelVisibleAfter typeEnv inputs plan =
-    KernelVisible.ofRoots typeEnv
-        plan.ctorShapes
-        (List.map (Tuple.mapSecond (EraseWrappers.eraseType plan.erasable)) inputs.roots)
+type alias Held =
+    { erased : Bool
+    , nullable : Maybe Mono.NullableInfo
+    , tagged : Maybe (List ( String, Mono.TagForm ))
+    , slot : RepresentationMeets.SlotKind
+    }
 
 
-{-| Returns what differs between the decisions of two runs, for a few types: which are erased and
-to what, which are nullable, which are tagged unions and how, and which the kernels see.
+{-| Returns those of `meets` whose two types `choices` hold in different forms. No code is right
+for such a value, so each is a fault of the compiler: some step lost a type.
+
+`ctorShapes` must be the constructors of the program before the erasure, as the types of the
+meets are. The fields of a custom type are compared too, since their types are not among its
+arguments: with `type T a = T (Maybe a)`, a meet of `T String` with `T b` has a `Maybe String`
+where the other side expects a `Maybe b`.
+
 -}
-differences : Choices -> Choices -> List String
-differences one other =
+conflicts : Mono.LayoutMap (List Mono.CtorShape) -> Choices -> List RepresentationMeets.Meet -> List RepresentationMeets.Meet
+conflicts ctorShapes choices meets =
     let
-        compare : String -> (a -> a -> Bool) -> Mono.LayoutMap a -> Mono.LayoutMap a -> List String
-        compare what same first second =
+        nullableInfos : Mono.LayoutMap Mono.NullableInfo
+        nullableInfos =
+            choices.nullable |> Maybe.map NullableMaybe.chosenInfos |> Maybe.withDefault Mono.layoutMapEmpty
+
+        taggedForms : Mono.LayoutMap (List ( String, Mono.TagForm ))
+        taggedForms =
+            choices.tagged |> Maybe.map TaggedUnions.taggedForms |> Maybe.withDefault Mono.layoutMapEmpty
+
+        heldBy : Mono.MonoType -> Held
+        heldBy t =
             let
-                missing : Mono.LayoutMap a -> Mono.LayoutMap a -> List String
-                missing from to =
-                    Mono.layoutMapFoldl
-                        (\t v acc ->
-                            case Mono.layoutMapGet t to of
-                                Just w ->
-                                    if same v w then
-                                        acc
-
-                                    else
-                                        (what ++ " " ++ Mono.toComparableLayoutType t) :: acc
-
-                                Nothing ->
-                                    (what ++ " " ++ Mono.toComparableLayoutType t) :: acc
-                        )
-                        []
-                        from
+                inside : Mono.MonoType
+                inside =
+                    EraseWrappers.eraseType choices.plan.erasable t
             in
-            List.take 5 (missing first second ++ missing second first)
+            { erased = EraseWrappers.isErasable choices.plan.erasable t
+            , nullable = Mono.layoutMapGet inside nullableInfos
+            , tagged = Mono.layoutMapGet inside taggedForms
+            , slot = RepresentationMeets.slotKindOf inside
+            }
 
-        nullable : Choices -> Mono.LayoutMap Mono.NullableInfo
-        nullable choices =
-            Maybe.withDefault Mono.layoutMapEmpty (Maybe.map NullableMaybe.chosenInfos choices.nullable)
+        fieldsOf : Mono.MonoType -> List Mono.MonoType
+        fieldsOf t =
+            Mono.layoutMapGet t ctorShapes |> Maybe.withDefault [] |> List.concatMap .fieldTypes
 
-        sameTag : Result x a -> Result x a -> Bool
-        sameTag a b =
-            case ( a, b ) of
-                ( Err _, Err _ ) ->
-                    True
-
-                _ ->
-                    a == b
-    in
-    compare "erased" (\( _, a ) ( _, b ) -> Mono.eqLayout a b) one.plan.erasable.types other.plan.erasable.types
-        ++ compare "nullable" (==) (nullable one) (nullable other)
-        ++ compare "tagged" sameTag (Maybe.withDefault Mono.layoutMapEmpty one.tagged) (Maybe.withDefault Mono.layoutMapEmpty other.tagged)
-        ++ (if KernelVisible.sameAs one.kernelVisibleFinal other.kernelVisibleFinal then
-                []
+        -- `seen` has the pairs of custom types whose fields are being compared, for recursive types.
+        differ : Set.Set String -> Bool -> Mono.MonoType -> Mono.MonoType -> Bool
+        differ seen root a b =
+            if Mono.eqKeyLayout a b then
+                False
 
             else
-                [ "the kernel-visible types" ]
-           )
+                let
+                    ( heldA, heldB ) =
+                        ( heldBy a, heldBy b )
+                in
+                if { heldA | slot = heldB.slot } /= heldB || (not root && heldA.slot /= heldB.slot) then
+                    True
+
+                else
+                    case ( a, b ) of
+                        ( Mono.MCustom _ _ _, Mono.MCustom _ _ _ ) ->
+                            let
+                                pair : String
+                                pair =
+                                    Mono.toComparableLayoutType a ++ " | " ++ Mono.toComparableLayoutType b
+                            in
+                            not (Set.member pair seen) && anyPart (Set.insert pair seen) (fieldsOf a) (fieldsOf b)
+
+                        ( Mono.MList x, Mono.MList y ) ->
+                            differ seen False (Hash.value x) (Hash.value y)
+
+                        ( Mono.MTuple xs, Mono.MTuple ys ) ->
+                            anyPart seen (List.map Hash.value (Mono.tupleToList xs)) (List.map Hash.value (Mono.tupleToList ys))
+
+                        ( Mono.MRecord xs, Mono.MRecord ys ) ->
+                            Dict.toList xs
+                                |> List.any
+                                    (\( name, x ) ->
+                                        case Dict.get name ys of
+                                            Just y ->
+                                                differ seen False (Hash.value x) (Hash.value y)
+
+                                            Nothing ->
+                                                False
+                                    )
+
+                        ( Mono.MFunction _ _ _, Mono.MFunction _ _ _ ) ->
+                            functionsDiffer seen a b
+
+                        _ ->
+                            False
+
+        -- One arrow at a time, since the same function can be recorded with its parameters in one stage or in
+        -- several.
+        functionsDiffer : Set.Set String -> Mono.MonoType -> Mono.MonoType -> Bool
+        functionsDiffer seen a b =
+            case ( Mono.afterOneArgument a, Mono.afterOneArgument b ) of
+                ( Just ( paramA, restA ), Just ( paramB, restB ) ) ->
+                    differ seen False paramA paramB || functionsDiffer seen restA restB
+
+                _ ->
+                    differ seen False a b
+
+        anyPart : Set.Set String -> List Mono.MonoType -> List Mono.MonoType -> Bool
+        anyPart seen xs ys =
+            List.map2 (differ seen False) xs ys |> List.any identity
+    in
+    List.filter (\m -> differ Set.empty m.root m.a m.b) meets

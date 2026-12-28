@@ -111,7 +111,7 @@ stamp. It must be raised when either changes.
 -}
 cacheFormatVersion : Int
 cacheFormatVersion =
-    2
+    4
 
 
 {-| A hash that stands for the compiler and its settings, as 32 hex digits. `stamp` says

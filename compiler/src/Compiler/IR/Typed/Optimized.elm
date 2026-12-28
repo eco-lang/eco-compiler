@@ -1,6 +1,6 @@
 module Compiler.IR.Typed.Optimized exposing
     ( Expr(..), Global(..), Annotations, AnnotationsByGlobal, SchemeRootsByGlobal, Meta
-    , Def(..), Destructor(..), Path(..)
+    , Def(..), Grouping(..), Destructor(..), Path(..)
     , ContainerHint(..)
     , Decider(..), Choice(..)
     , GlobalGraph(..), LocalGraph(..), LocalGraphData, Node(..), Main(..)
@@ -9,6 +9,7 @@ module Compiler.IR.Typed.Optimized exposing
     , typeOf, metaOf, tvarOf
     , globalGraphEncoder, globalGraphDecoder, localGraphEncoder, localGraphDecoder
     , globalGraphDecoderWith, localGraphDecoderWith
+    , typedGraphFormatVersion, formatVersionDecoder
     )
 
 {-| Monomorphization, which native and JVM output need, specializes each
@@ -58,7 +59,7 @@ of `elm/core` and no optional name. The scheme roots and the solver variable of 
 
 # Definitions and Destructuring
 
-@docs Def, Destructor, Path
+@docs Def, Grouping, Destructor, Path
 
 
 # Container Hints
@@ -95,6 +96,7 @@ of `elm/core` and no optional name. The scheme roots and the solver variable of 
 
 @docs globalGraphEncoder, globalGraphDecoder, localGraphEncoder, localGraphDecoder
 @docs globalGraphDecoderWith, localGraphDecoderWith
+@docs typedGraphFormatVersion, formatVersionDecoder
 
 -}
 
@@ -208,8 +210,9 @@ the body; the lambda id is not encoded, so it is `Nothing` after decoding.
 parameter name with its new argument. `If` is a list of condition and branch
 pairs followed by the final `else` branch.
 
-`Let` binds one definition in its body, and `Destruct` binds one name to a part
-of a value.
+`Let` binds one definition in its body, and its `Grouping` says whether that
+definition belongs with the next one. `Destruct` binds one name to a part of a
+value.
 
 `Case` is a compiled `case`: a label name, the name of the variable inspected,
 the decision tree, and the jump list, the branch bodies the tree reaches through
@@ -243,7 +246,7 @@ type Expr id
     | Call A.Region (Expr id) (List (Expr id)) (Meta id)
     | TailCall Name (List ( Name, Expr id )) (Meta id)
     | If (List ( Expr id, Expr id )) (Expr id) (Meta id)
-    | Let (Def id) (Expr id) (Meta id)
+    | Let Grouping (Def id) (Expr id) (Meta id)
     | Destruct (Destructor id) (Expr id) (Meta id)
     | Case Name Name (Decider (Choice id)) (List ( Int, Expr id )) (Meta id)
     | Accessor A.Region Name (Meta id)
@@ -325,7 +328,7 @@ metaOf expr =
         If _ _ meta ->
             meta
 
-        Let _ _ meta ->
+        Let _ _ _ meta ->
             meta
 
         Destruct _ _ meta ->
@@ -428,6 +431,20 @@ which, unlike the one in a `Meta`, is encoded.
 type Def id
     = Def A.Region Name (Expr id) (Can.Type id)
     | TailDef A.Region Name (List ( A.Located Name, Can.Type id )) (Expr id) (Can.Type id) (Maybe Vars.Variable)
+
+
+{-| Says whether the definition of a `Let` belongs with that of the next `Let`.
+
+Local functions that call one another are bound by `Let`s inside one another, so an
+outer one names inner ones that are not in scope there. Each `Let` of such a group
+is `WithNext`, except the innermost: its body is the `Let` of another function of
+the group. Every other `Let` is `Alone`, also that of a function that only calls
+itself.
+
+-}
+type Grouping
+    = Alone
+    | WithNext
 
 
 {-| One binding made by a destructuring pattern: the name bound, the path to the
@@ -988,7 +1005,8 @@ exprDecoderS st tdt =
                             (metaDecoderS tdt)
 
                     19 ->
-                        Bytes.Decode.map3 Let
+                        Bytes.Decode.map4 Let
+                            groupingDecoder
                             (defDecoderS st tdt)
                             (exprDecoderS st tdt)
                             (metaDecoderS tdt)
@@ -1059,6 +1077,21 @@ exprDecoderS st tdt =
                     _ ->
                         Bytes.Decode.fail
             )
+
+
+{-| Decodes the `Grouping` of a `Let`, written as whether it is `WithNext`.
+-}
+groupingDecoder : Bytes.Decode.Decoder Grouping
+groupingDecoder =
+    Bytes.Decode.map
+        (\withNext ->
+            if withNext then
+                WithNext
+
+            else
+                Alone
+        )
+        BD.bool
 
 
 {-| Produces a decoder for a definition as `defEncoderD` writes it. Any non-zero
@@ -1738,7 +1771,7 @@ exprEncoderD expr tb =
             , tb3
             )
 
-        Let def body meta ->
+        Let grouping def body meta ->
             let
                 ( dDef, tb1 ) =
                     defEncoderD def tb
@@ -1752,6 +1785,7 @@ exprEncoderD expr tb =
             ( \st tt ->
                 Bytes.Encode.sequence
                     [ Bytes.Encode.unsignedInt8 19
+                    , BE.bool (grouping == WithNext)
                     , dDef st tt
                     , dBody st tt
                     , TypeTable.reference tt id
@@ -2131,11 +2165,13 @@ choiceEncoderD choice tb =
 
 {-| The version of the binary format of both graphs, written as their first
 byte. It must change with any change to the layout, so that an artifact in an
-older layout fails to decode rather than decoding into the wrong values.
+older layout fails to decode rather than decoding into the wrong values. The type
+environment that a file holds after a graph (`Compiler.IR.Typed.TypeEnv`) has no
+version of its own, so a change to its layout counts too.
 -}
 typedGraphFormatVersion : Int
 typedGraphFormatVersion =
-    9
+    11
 
 
 {-| A decoder that reads the format-version byte and fails unless it is
@@ -2550,7 +2586,7 @@ collectStringsFromExpr expr acc =
                 (acc |> collectStringsFromExpr final)
                 branches
 
-        Let def body _ ->
+        Let _ def body _ ->
             acc
                 |> collectStringsFromDef def
                 |> collectStringsFromExpr body

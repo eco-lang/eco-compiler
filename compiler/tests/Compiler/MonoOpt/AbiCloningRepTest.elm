@@ -1,31 +1,32 @@
 module Compiler.MonoOpt.AbiCloningRepTest exposing (suite)
 
 {-| Tests which closure `Compiler.MonoOpt.AbiCloning` names in a stamp when several
-would do. If the choice followed SpecIds, which are handed out in discovery order,
-an edit in one place could change the code generated for another.
+would do. If it chose among them, by SpecIds or by symbols, an edit in one place could
+change the code generated for another.
 
 A _lambda-set member_ stands for one function value, and a graph can hold several
 closures that are instances of it. A call whose callee can only be that member can
 be stamped with one of them, the _representative_: its lambda id goes in the call's
-`fastEvaluator`. Among instances of one layout the representative is the one whose
-holding spec has the least symbol, and within one spec the closure walked first.
+`fastEvaluator`. The representative is the one in the member's home, which the graph
+names, and within the home the closure walked first. A member without a home has none.
 
 The fixture, `graph`, has three definitions. Each is a list of a closure of the
 member `m` and a call of a local `f` whose type carries `m`'s singleton set. The
-closures differ only in lambda number. The specs' symbols sort in another order
-than their SpecIds: `M_c_$_1` is at 0, `M_a_$_2` at 1 and `M_b_$_3` at 2. The
-graph is not a runnable program.
+closures differ only in lambda number. The specs' symbols are `M_c_$_1` at 0, `M_a_$_2` at
+1 and `M_b_$_3` at 2, and `M_b_$_3` is the member's home, which is neither the first in
+SpecId order nor the least symbol. The graph is not a runnable program.
 
 The tests establish:
 
   - The call in each of the three nodes is stamped with the closure held by
-    `M_a_$_2`, which is not the first in SpecId order.
+    `M_b_$_3`.
+  - Without a home for the member, no call is stamped.
   - After `Compiler.Monomorphize.Shuffle.shuffleGraph` has renumbered SpecIds and
     closures, for the seeds 1 to 5, the stamps name closures of the same nodes, by
     symbol, as without renumbering.
 
-Among what is not tested: two instances in one spec, instances of different
-layouts, and specs without a stable symbol.
+Among what is not tested: two instances in one spec, and instances of different
+layouts.
 
 -}
 
@@ -42,15 +43,19 @@ import Kv
 import Test exposing (Test)
 
 
-{-| The two tests, in the order the module docstring lists them.
+{-| The three tests, in the order the module docstring lists them.
 -}
 suite : Test
 suite =
-    Test.describe "AbiCloning representative: least (owner symbol, ordinal) (B3)"
-        [ Test.test "every site is stamped with the instance of the least owner symbol" <|
+    Test.describe "AbiCloning representative: the instance in the member's home"
+        [ Test.test "every site is stamped with the instance in the home" <|
             \() ->
                 stampOwners (run 0)
-                    |> Expect.equal (Dict.fromList [ ( "M_a_$_2", [ "M_a_$_2" ] ), ( "M_b_$_3", [ "M_a_$_2" ] ), ( "M_c_$_1", [ "M_a_$_2" ] ) ])
+                    |> Expect.equal (allWith "M_b_$_3")
+        , Test.test "no site is stamped when the member has no home" <|
+            \() ->
+                stampOwners (Tuple.first (AbiCloning.abiCloningPass False False False (graph Dict.empty)))
+                    |> Expect.equal (allWith "unstamped")
         , Test.test "the stamps do not change when SpecIds and closures are renumbered" <|
             \() ->
                 List.map (\seed -> stampOwners (run seed)) [ 1, 2, 3, 4, 5 ]
@@ -60,6 +65,13 @@ suite =
 
 
 -- ====== FIXTURE MACHINERY ======
+
+
+{-| What `stampOwners` returns when the call in each node has the stamp `owner`.
+-}
+allWith : String -> Dict String (List String)
+allWith owner =
+    Dict.fromList [ ( "M_a_$_2", [ owner ] ), ( "M_b_$_3", [ owner ] ), ( "M_c_$_1", [ owner ] ) ]
 
 
 {-| The lambda-set member that the three closures are instances of.
@@ -119,14 +131,13 @@ renumbers nothing.
 -}
 run : Int -> Mono.MonoGraph
 run seed =
-    Tuple.first (AbiCloning.abiCloningPass False False False (Shuffle.shuffleGraph seed graph))
+    Tuple.first (AbiCloning.abiCloningPass False False False (Shuffle.shuffleGraph seed (graph (Dict.singleton m 2))))
 
 
-{-| The three definitions, with stable symbols whose order differs from that of the
-SpecIds. The registry has no other entries.
+{-| The three definitions, with the home of the member. The registry has no other entries.
 -}
-graph : Mono.MonoGraph
-graph =
+graph : Dict Int Mono.SpecId -> Mono.MonoGraph
+graph homes =
     Mono.MonoGraph
         { nodes = Array.fromList [ Just (node 10), Just (node 11), Just (node 12) ]
         , main = Mono.StaticMain 0
@@ -135,6 +146,8 @@ graph =
             , mapping = Mono.specKeyMapEmpty
             , reverseMapping = Array.empty
             , countByGlobal = Kv.empty
+            , lambdaPlaces = Dict.empty
+            , unitModules = Dict.empty
             , symbols = Array.fromList [ "M_c_$_1", "M_a_$_2", "M_b_$_3" ]
             }
         , ctorShapes = Mono.layoutMapEmpty
@@ -151,7 +164,8 @@ graph =
         , lssMemberHashes = Dict.singleton m 4111222333444
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
-        , memberHomes = Dict.empty
+        , memberHomes = homes
+        , lambdaFacts = Mono.noLambdaFacts
         , repr = Mono.emptyReprInfo
         }
 

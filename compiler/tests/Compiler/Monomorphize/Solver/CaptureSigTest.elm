@@ -57,11 +57,12 @@ suite =
                     sig
         , test "parsed form" <|
             \_ ->
-                Engine.parseCaptureSig "a=[1,f2],?;b=~[]"
+                Engine.parseCaptureSig "a=[1,f2],?;b=~[];c=!,?"
                     |> Expect.equal
                         (Just
                             [ ( "a", [ SigSet False [ SigMember 1, SigFamily 2 ], SigUnknown ] )
                             , ( "b", [ SigSet True [] ] )
+                            , ( "c", [ SigVariable, SigUnknown ] )
                             ]
                         )
         , test "empty and malformed" <|

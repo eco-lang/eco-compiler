@@ -1857,7 +1857,7 @@ walkExpr letEnv expr s0 =
         TOpt.TrackedVarLocal _ name meta ->
             joinLetUse letEnv name meta s0
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             case def of
                 TOpt.Def _ name rhs defType ->
                     case walkExpr letEnv rhs s0 of
@@ -3778,7 +3778,7 @@ directChildren expr =
         TOpt.If branches finally _ ->
             List.concatMap (\( c, b ) -> [ c, b ]) branches ++ [ finally ]
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             (case def of
                 TOpt.Def _ _ rhs _ ->
                     [ rhs ]

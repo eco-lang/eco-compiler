@@ -445,6 +445,8 @@ registryOf entries =
     , mapping = Mono.specKeyMapEmpty
     , reverseMapping = Array.fromList entries
     , countByGlobal = Kv.empty
+    , lambdaPlaces = Dict.empty
+    , unitModules = Dict.empty
     , symbols = Array.empty
     }
 
@@ -569,6 +571,7 @@ runNodes memberOrigins registry extra exprs =
             , nameCensus = Dict.empty
             , listCallbacks = Dict.empty
             , memberHomes = Dict.empty
+            , lambdaFacts = Mono.noLambdaFacts
             , repr = Mono.emptyReprInfo
             }
         )

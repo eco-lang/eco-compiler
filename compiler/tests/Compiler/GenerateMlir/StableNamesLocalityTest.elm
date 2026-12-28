@@ -6,7 +6,7 @@ tests compile two variants of a module to MLIR and compare the names in them. Th
 those of `Compiler.IR.Mono.StableNames`; a _spec_ is one global at one type, and a spec symbol ends
 in the hash of the spec's global and type.
 
-There are three pairs of variants. In each, the second variant defines one more function, before the
+There are three pairs of variants, and then one function with several edits. In each pair, the second variant defines one more function, before the
 others, and its `testValue` calls that function too.
 
 The first pair has local tail-recursive functions:
@@ -55,6 +55,24 @@ The second variant adds `dq m = Elm.Kernel.Debug.toString [ m ]`, at the type `L
 `testValue y = dq y ++ dp y`. The new type is put first, so that ids given out in the order of first
 use would shift.
 
+The function with the edits is `k`:
+
+    apply : (Int -> Int) -> Int -> Int
+    apply h n =
+        if n <= 0 then 0 else h n + apply h (n - 1)
+
+    k : Int -> Int
+    k n =
+        let
+            p i = i + n
+            q i = i * n
+        in
+        apply (\x -> p (q x)) n
+
+    testValue : Int -> Int
+    testValue y =
+        k y
+
 What the tests establish, under `Config.default` where no setting is named:
 
   - "adding an unrelated function before f leaves f's tail symbols unchanged": the `_tail_` symbols
@@ -65,7 +83,13 @@ What the tests establish, under `Config.default` where no setting is named:
     global the first has no spec of, such as one that only `g` reaches.
   - "adding an unrelated function leaves the other lambda symbols unchanged": the first variant
     has a `TestMod` closure, the `TestMod` closures of both variants are named
-    `TestMod_<name>_$_<digits>_lambda_<digits>`, and those of the first are all in the second.
+    `TestMod_<name>_$_<digits>_lambda_<digits>`, or end in a counter as
+    `StableNames.lambdaSymbols` describes, and those of the first are all in the second.
+  - "an edit of k leaves the symbols of apply unchanged": the specs of `apply`, of which there is
+    at least one, have the same symbols when `p` is renamed, when `p` and `q` swap their names,
+    when the call of `apply` is put in a `let`, and when `k` gets another parameter. This shows that
+    the lambda in the key of `apply` is named without the names and types around it. When the call
+    is moved into a local function, which is a part of the lambda's name, the symbols differ.
   - "adding an unrelated type leaves the other type keys unchanged": with `names.typeDescs` off, the
     first variant has an `arith.constant` marked `eco.type_key`, the marked values of both variants
     are at least 2^32, those of the first are all in the second, and the second has at least one
@@ -198,6 +222,27 @@ suite =
 
                     ( _, Err msg ) ->
                         Expect.fail ("Compilation of the second variant failed: " ++ msg)
+        , test "an edit of k leaves the symbols of apply unchanged" <|
+            \_ ->
+                let
+                    applySymbols modul =
+                        Pipeline.runToMlirWith Config.default modul
+                            |> Result.map (.mlirOutput >> specSymbols >> Set.toList >> List.filter (String.startsWith "TestMod_apply_$_"))
+
+                    base =
+                        applySymbols (withK [] "p" "q" identity)
+                in
+                Expect.all
+                    [ \_ -> Expect.equal (Ok False) (Result.map List.isEmpty base)
+                    , \_ -> applySymbols (withK [] "z" "q" identity) |> Expect.equal base
+                    , \_ -> applySymbols (withK [] "q" "p" identity) |> Expect.equal base
+                    , \_ -> applySymbols (withK [] "p" "q" (\call -> letExpr [ define "r" [] call ] (varExpr "r"))) |> Expect.equal base
+                    , \_ -> applySymbols (withK [ "m" ] "p" "q" identity) |> Expect.equal base
+                    , \_ ->
+                        applySymbols (withK [] "p" "q" (\call -> letExpr [ define "r" [ pVar "u" ] call ] (callExpr (varExpr "r") [ intExpr 0 ])))
+                            |> Expect.notEqual base
+                    ]
+                    ()
         , test "adding an unrelated type leaves the other type keys unchanged" <|
             \_ ->
                 case ( Pipeline.runToMlirWith stableOnly typesA, Pipeline.runToMlirWith stableOnly typesB ) of
@@ -499,7 +544,8 @@ lambdaSymbols mlir =
 
 
 {-| Whether `sym` is a stable lambda symbol of a `TestMod` spec:
-`TestMod_<name>_$_<digits>_lambda_<digits>`.
+`TestMod_<name>_$_<digits>_lambda_<digits>`, with `_` and digits after it for a copy, or
+`TestMod_<name>_$_<digits>_lambda_w<digits>`.
 -}
 isStableLambda : String -> Bool
 isStableLambda sym =
@@ -511,7 +557,7 @@ isStableLambda sym =
         [ owner, k ] ->
             case String.split "_$_" owner of
                 [ base, hash ] ->
-                    String.startsWith "TestMod_" base && allDigits hash && allDigits k
+                    String.startsWith "TestMod_" base && allDigits hash && (List.all allDigits (String.split "_" k) || (String.startsWith "w" k && allDigits (String.dropLeft 1 k)))
 
                 _ ->
                     False
@@ -641,6 +687,42 @@ fs =
             , lambdaExpr [ pVar "x" ] (binopsExpr [ ( varExpr "x", "*" ) ] (varExpr "k"))
             ]
     }
+
+
+{-| Returns the module with `apply` and `k` that the module docstring shows. `more` are the names of
+more `Int` parameters of `k`, before its own, `p` and `q` the names of its local functions,
+and `wrap` is applied to its call of `apply`.
+-}
+withK : List String -> String -> String -> (Src.Expr -> Src.Expr) -> Src.Module
+withK more p q wrap =
+    let
+        local name op =
+            define name [ pVar "i" ] (binopsExpr [ ( varExpr "i", op ) ] (varExpr "n"))
+    in
+    makeModuleWithTypedDefs "TestMod"
+        [ { name = "apply"
+          , args = [ pVar "h", pVar "n" ]
+          , tipe = tLambda intToInt intToInt
+          , body =
+                ifExpr (binopsExpr [ ( varExpr "n", "<=" ) ] (intExpr 0))
+                    (intExpr 0)
+                    (binopsExpr [ ( callExpr (varExpr "h") [ varExpr "n" ], "+" ) ]
+                        (callExpr (varExpr "apply") [ varExpr "h", binopsExpr [ ( varExpr "n", "-" ) ] (intExpr 1) ])
+                    )
+          }
+        , { name = "k"
+          , args = List.map pVar more ++ [ pVar "n" ]
+          , tipe = List.foldl (\_ t -> tLambda int t) intToInt more
+          , body =
+                letExpr [ local p "+", local q "*" ]
+                    (wrap (callExpr (varExpr "apply") [ lambdaExpr [ pVar "x" ] (callExpr (varExpr p) [ callExpr (varExpr q) [ varExpr "x" ] ]), varExpr "n" ]))
+          }
+        , { name = "testValue"
+          , args = [ pVar "y" ]
+          , tipe = intToInt
+          , body = callExpr (varExpr "k") (List.map (\_ -> intExpr 1) more ++ [ varExpr "y" ])
+          }
+        ]
 
 
 {-| `hs m = [ \z -> z - m ]`.

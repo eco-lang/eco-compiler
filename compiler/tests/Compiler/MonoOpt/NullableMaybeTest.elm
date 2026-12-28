@@ -14,7 +14,7 @@ The tests establish:
     variable. It accepts `Bool`, `String`, unit, a list, a tuple, a function, two records, a custom
     type and a `Maybe`.
   - `censusClass` says "adm" for the admissible payloads tested and "inadm" for `Int`.
-  - `choose`, with no kernel-visible types and no meets, gives these null words:
+  - `choose`, with no kernel-visible types, gives these null words:
       - The spare word of the highest level, 1,023, for a `Maybe` or an `Opt` whose payload is not
         nullable itself, whatever words the payload can be: `Maybe Rec`, `Maybe String`,
         `Maybe Color`, `Opt Bool`, `Opt String` and `Opt Color`.
@@ -129,7 +129,6 @@ choiceOf : List ( Mono.MonoType, List Mono.CtorShape ) -> NullableMaybe.Choice
 choiceOf types =
     NullableMaybe.choose { userTypes = True }
         KernelVisible.empty
-        []
         (List.foldl (\( k, s ) acc -> Mono.layoutMapInsert k s acc) Mono.layoutMapEmpty types)
 
 

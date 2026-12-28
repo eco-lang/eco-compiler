@@ -3165,7 +3165,7 @@ specializeExpr expr subst state =
             in
             ( Mono.MonoIf monoBranches monoFinal monoType, state2 )
 
-        TOpt.Let def body meta ->
+        TOpt.Let _ def body meta ->
             let
                 substDef =
                     bindEnclosingVars def subst state

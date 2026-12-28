@@ -38,10 +38,10 @@ The tests establish:
     `plus2` itself and at depth 1 the singleton of `plus2` applied to one
     argument. It fails if `plus2` has no stored function type.
   - Test 2b (`retModule`): `ret1 x = plus2 x`, one parameter under two
-    arrows, has its own singleton at depth 0, and at depth 1 the singleton of
-    `plus2` applied to one argument, which is what it returns; no member is
-    recorded as `ret1` applied to one argument, so the stamp stopped at the
-    declared arity.
+    arrows, has its own singleton at depth 0. At depth 1 it has ⊤, since it takes no
+    function: what it returns follows from its body, and a set there would only say
+    what its user puts beside it. No member is recorded as `ret1` applied to one
+    argument, so the stamp stopped at the declared arity.
   - Test 3 (`consModule`, whose `testValue` is `double :: []`): a global
     named `cons` is registered, and every head annotation of its stored
     function types is `LTop` or the singleton of the `List.cons` kernel.
@@ -136,7 +136,7 @@ suite =
                                 ("expected plus2's own singleton at depth 0 and p|plus2|1's at depth 1: "
                                     ++ String.join "; " (List.map (\( h, r ) -> describeAnno h ++ " / " ++ describeMaybe r) spines)
                                 )
-        , Test.test "2b. ARITY BOUND: a 1-ary def under two arrows is stamped at depth 0 only" <|
+        , Test.test "2b. ARITY BOUND: a 1-ary def under two arrows is stamped at depth 0, and has ⊤ below" <|
             \() ->
                 case runWith retModule of
                     Err e ->
@@ -153,14 +153,13 @@ suite =
                         else
                             Expect.all
                                 [ \_ ->
-                                    -- Depth 1 is what `ret1 x` returns, the partial
-                                    -- application `plus2 x`, never `ret1` applied to
-                                    -- one argument.
+                                    -- Depth 1 is what `ret1 x` returns, never `ret1`
+                                    -- applied to one argument.
                                     if
                                         List.all
                                             (\( h, r ) ->
                                                 isSingletonOf (isGlobalNamed "ret1") g h
-                                                    && (Maybe.map (isSingletonOf (isPapNamed "plus2" 1) g) r == Just True)
+                                                    && (Maybe.map Mono.isTopAnno r == Just True)
                                             )
                                             spines
                                     then
@@ -168,7 +167,7 @@ suite =
 
                                     else
                                         Expect.fail
-                                            ("expected ret1's own singleton at depth 0 and p|plus2|1's at depth 1: "
+                                            ("expected ret1's own singleton at depth 0 and ⊤ at depth 1: "
                                                 ++ String.join "; " (List.map (\( h, r ) -> describeAnno h ++ " / " ++ describeMaybe r) spines)
                                             )
                                 , \_ -> Expect.equal [] (membersWhere (isPapNamed "ret1" 1) g)

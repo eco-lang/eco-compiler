@@ -861,6 +861,9 @@ closeMembers s direct =
 
                                                         Engine.SigUnknown ->
                                                             []
+
+                                                        Engine.SigVariable ->
+                                                            []
                                                 )
                                                 toks
                                         )

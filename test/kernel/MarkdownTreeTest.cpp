@@ -29,6 +29,7 @@
 #include "../../runtime/src/allocator/Allocator.hpp"
 #include "../../runtime/src/allocator/Heap.hpp"
 #include "../../runtime/src/allocator/HeapHelpers.hpp"
+#include "../../runtime/src/allocator/KernelMaybe.hpp"
 #include "../../runtime/src/allocator/RootedSlots.hpp"
 #include "../../elm-kernel/src/ExportHelpers.hpp"
 #include "../../elm-kernel/src/KernelExports.h"
@@ -210,12 +211,11 @@ size_t options(alloc::RootedSlots& slots, bool gfm, bool tables, bool sanitize, 
     };
     // Returns the Elm Bool for `v`.
     auto b = [](bool v) { return v ? alloc::elmTrue() : alloc::elmFalse(); };
-    HPointer gfmField = alloc::nothing();
+    HPointer gfmField = alloc::shortNothing();
     if (gfm) {
-        HPointer flags = alloc::record({boxed(b(false)), boxed(b(tables))}, u64{0});
-        gfmField = alloc::just(boxed(flags), true);
+        gfmField = alloc::shortJust(alloc::record({boxed(b(false)), boxed(b(tables))}, u64{0}));
     }
-    slots.push(alloc::record({boxed(alloc::nothing()), boxed(gfmField), boxed(b(sanitize)), boxed(b(smartypants))},
+    slots.push(alloc::record({boxed(alloc::shortNothing()), boxed(gfmField), boxed(b(sanitize)), boxed(b(smartypants))},
                              u64{0}));
     return slots.size() - 1;
 }

@@ -2,7 +2,7 @@ module Compiler.IR.Mono.StableNames exposing
     ( specSymbol, legacySpecSymbol, symbolOf, insertCafTag
     , assignSpecSymbols, SpecNaming, TypeHasher, typeToken, childToken, walkType, walkGlobal, hashSpecKey, renderSpecKey
     , setSymbol, derivedSymbol, cafSymbols, checkUnique, legacySymbolCount
-    , lambdaSymbol, legacyLambdaSymbol, LambdaNaming, closureUids, lambdaSymbols, lambdaSymbolsOf, lambdaCensus
+    , lambdaSymbol, madeLambdaSymbol, legacyLambdaSymbol, LambdaNaming, closureUids, lambdaSymbols, lambdaSymbolsOf, lambdaCensus
     , tailSymbol, lazySymbol, legacyTailSymbol, legacyLazySymbol
     , typeKey, typeKeyPair, typeDescSymbol
     , displayName, canonicalToMLIRName, sanitizeName
@@ -21,9 +21,8 @@ A _specialization_ (spec) is one global at one type, and a _CAF_ is a definition
 without arguments. This module has the rules for these stable names:
 
   - A specialization is `<Mod>_<name>_$_<H>`, or `accessor_<field>_$_<H>` for a
-    record accessor (`specSymbol`), where `H` is the `StableHash` of its key: its
-    global and its type, with every lambda-set member written by a token that the
-    caller supplies (`assignSpecSymbols`). Of specs that would so get one symbol,
+    record accessor (`specSymbol`), where `H` is the `StableHash` of its global and
+    of a token for its type, which the caller supplies (`assignSpecSymbols`). Of specs that would so get one symbol,
     all but the first in key order get `_<j>` appended. A CAF that global
     optimization splits off a define is the define's symbol with `_caf` before its
     `_$_` (`insertCafTag`). `Compiler.MonoOpt.CafHoist` names the CAFs it hoists out
@@ -34,9 +33,13 @@ without arguments. This module has the rules for these stable names:
     functions and thunks minted in that function, from 0, and `<disp>` is the
     `displayName` of the local's Elm name. `displayName` contains no `$`, so the
     first `$` ends it.
-  - A closure is `<owner>_lambda_<k>` (`lambdaSymbols`), where `<owner>` is the
-    symbol of the specialization whose final body holds it and `<k>` its
-    ordinal, from 0, in that body's `Traverse.foldExprAccFirst` order.
+  - A closure made from a lambda of the source is `<owner>_lambda_<P>`
+    (`lambdaSymbols`), where `<owner>` is the symbol of the specialization whose final
+    body holds it and `<P>` the `StableHash` of the lambda's place in the source
+    (`registry.lambdaPlaces`). Further copies of one lambda in that body get `_<j>`
+    appended, with `j` from 1. A closure the compiler made is `<owner>_lambda_w<k>`,
+    where `<k>` counts those of the body, from 0. Both follow the body's
+    `Traverse.foldExprAccFirst` order.
   - A type is named by its descriptor symbol `__eco_type_<A>_<B>`
     (`typeDescSymbol` of `typeKeyPair`) with `names.typeDescs` on as well, which is
     the default. With `names.stable` alone, a type id written in a function body is
@@ -52,7 +55,7 @@ to the back end.
 @docs specSymbol, legacySpecSymbol, symbolOf, insertCafTag
 @docs assignSpecSymbols, SpecNaming, TypeHasher, typeToken, childToken, walkType, walkGlobal, hashSpecKey, renderSpecKey
 @docs setSymbol, derivedSymbol, cafSymbols, checkUnique, legacySymbolCount
-@docs lambdaSymbol, legacyLambdaSymbol, LambdaNaming, closureUids, lambdaSymbols, lambdaSymbolsOf, lambdaCensus
+@docs lambdaSymbol, madeLambdaSymbol, legacyLambdaSymbol, LambdaNaming, closureUids, lambdaSymbols, lambdaSymbolsOf, lambdaCensus
 @docs tailSymbol, lazySymbol, legacyTailSymbol, legacyLazySymbol
 @docs typeKey, typeKeyPair, typeDescSymbol
 @docs displayName, canonicalToMLIRName, sanitizeName
@@ -60,6 +63,7 @@ to the back end.
 -}
 
 import Array exposing (Array)
+import Compiler.Core.Id as Id
 import Compiler.Core.Name exposing (Name)
 import Compiler.Core.StableHash as StableHash
 import Compiler.Elm.ModuleName as ModuleName
@@ -135,8 +139,10 @@ insertCafTag sym =
 -- ====== STABLE SPEC SYMBOLS ======
 
 
-{-| How specs' keys are named: `hasher` gives the tokens of types and of the
-lambda-set members inside them, threading a state `c` (memos, a census);
+{-| How specs' keys are named, threading a state `c` (memos, a census).
+`keyToken` gives the token of a spec's type, which stands for the type in the
+spec's symbol: two types of one global should have the same token only when they are
+the same type to `typeToken`.
 `fullMember` gives another rendering of a member's key, used only to order
 specs whose symbols clash.
 
@@ -146,7 +152,7 @@ whole-run counter.
 
 -}
 type alias SpecNaming c =
-    { hasher : TypeHasher c
+    { keyToken : Global -> MonoType -> c -> ( String, c )
     , fullMember : Int -> String
     }
 
@@ -450,12 +456,12 @@ walkMembers emit member ms acc =
     emit "]" (List.foldl emit acc1 (List.sort tokens))
 
 
-{-| Returns the hash of a spec key: its global's fragments then its type's
-token (`typeToken`), and the state after it.
+{-| Returns the hash of a spec key: its global's fragments, then the token that
+`keyToken` gives its type, and the state after it.
 -}
-hashSpecKey : TypeHasher c -> Global -> MonoType -> c -> ( Int, c )
-hashSpecKey h global mt c =
-    case typeToken h mt c of
+hashSpecKey : (Global -> MonoType -> c -> ( String, c )) -> Global -> MonoType -> c -> ( Int, c )
+hashSpecKey keyToken global mt c =
+    case keyToken global mt c of
         ( tok, c1 ) ->
             ( StableHash.finish
                 (StableHash.init
@@ -502,7 +508,7 @@ assignSpecSymbols naming c0 keys isLive registry =
                     case entry of
                         Just ( global, mt ) ->
                             if isLive i then
-                                case hashSpecKey naming.hasher global mt c of
+                                case hashSpecKey naming.keyToken global mt c of
                                     ( h, c2 ) ->
                                         ( i + 1, ( i, specSymbol global h ) :: acc, c2 )
 
@@ -690,12 +696,29 @@ legacySymbolCount nodes registry =
 -- ====== LAMBDAS ======
 
 
-{-| Returns the symbol of the `k`-th closure, counted from 0, of the function
-whose symbol is `owner`: `<owner>_lambda_<k>`.
+{-| Returns the symbol of the `j`-th copy, counted from 0, of the source lambda whose
+place has the hash `placeHash`, in the function whose symbol is `owner`:
+`<owner>_lambda_<placeHash>`, with `_<j>` appended unless `j` is 0.
 -}
-lambdaSymbol : String -> Int -> String
-lambdaSymbol owner k =
-    owner ++ "_lambda_" ++ String.fromInt k
+lambdaSymbol : String -> Int -> Int -> String
+lambdaSymbol owner placeHash j =
+    owner
+        ++ "_lambda_"
+        ++ String.fromInt placeHash
+        ++ (if j == 0 then
+                ""
+
+            else
+                "_" ++ String.fromInt j
+           )
+
+
+{-| Returns the symbol of the `k`-th closure, counted from 0, that the compiler made in
+the function whose symbol is `owner`: `<owner>_lambda_w<k>`.
+-}
+madeLambdaSymbol : String -> Int -> String
+madeLambdaSymbol owner k =
+    owner ++ "_lambda_w" ++ String.fromInt k
 
 
 {-| Returns the legacy symbol of a closure: its home module's MLIR name, then
@@ -725,11 +748,12 @@ type alias LambdaNaming =
     }
 
 
-{-| Returns the LambdaId uids of the closures of a node, in
+{-| Returns the LambdaId uids of the closures of a node, each with the number of the
+source lambda it was made from, if it was made from one. They are in
 `Traverse.foldExprAccFirst` order: children before the node, so a node's own
 top-level closure comes last.
 -}
-closureUids : Mono.MonoNode -> List Int
+closureUids : Mono.MonoNode -> List ( Int, Maybe Int )
 closureUids node =
     case nodeExpr node of
         Just expr ->
@@ -741,7 +765,7 @@ closureUids node =
                                 (Mono.AnonymousLambda _ uid) =
                                     info.lambdaId
                             in
-                            uid :: acc
+                            ( uid, Maybe.map Id.toComparable info.srcLambda ) :: acc
 
                         _ ->
                             acc
@@ -765,33 +789,61 @@ lambdaSymbols registry nodes =
 (`closureUids`) by SpecId. The owner of a closure is the
 specialization whose node holds it: a CAF that global optimization split off a
 define, or a hoisted CAF, owns the closures moved into it, and an inlined copy of
-a closure is owned by the specialization it was copied into. The `k`-th closure
-of an owner, counted from 0, is
-`lambdaSymbol ownerSym k`, where `ownerSym` is the owner's `registry.symbols`
-entry.
+a closure is owned by the specialization it was copied into. The first part of a
+symbol is `ownerSym`, the owner's `registry.symbols` entry.
 
-So the symbol of a closure whose uid occurs once depends on its owner's symbol and
-its owner's body, and not on the uid, a SpecId or the order the nodes are visited
-in. A uid found again keeps the smaller symbol, and is counted in `dupOwners`,
+A closure made from a source lambda with a place in `registry.lambdaPlaces` is
+`lambdaSymbol ownerSym placeHash j`. A `j` other than 0 is rare: it takes inlining or
+unrolling to put a lambda in one body twice. Any other closure is
+`madeLambdaSymbol ownerSym k`.
+
+So a closure of the source keeps its symbol when others are added or removed around
+it. The symbol of a closure whose uid occurs once depends on its owner's symbol, its
+place and its owner's body, and not on the uid, a SpecId or the order the nodes are
+visited in. A uid found again keeps the smaller symbol, and is counted in `dupOwners`,
 and in `crossOwners` too when the two owners differ. The closures of an owner
 without a stable symbol get no entry.
 
 The top-level closure of a define is named too, although it is emitted under
-the specialization's own symbol; counting it keeps the ordinals simple.
+the specialization's own symbol.
 
 -}
-lambdaSymbolsOf : SpecializationRegistry -> Array (Maybe (List Int)) -> LambdaNaming
+lambdaSymbolsOf : SpecializationRegistry -> Array (Maybe (List ( Int, Maybe Int ))) -> LambdaNaming
 lambdaSymbolsOf registry closures =
     let
-        name : String -> Int -> ( Int, LambdaNaming ) -> ( Int, LambdaNaming )
-        name owner uid ( k, naming ) =
+        -- `counts` has the closures of `owner` named so far by the hash of their place, and
+        -- those without one under -1, which no hash is.
+        name : String -> ( Int, Maybe Int ) -> ( Dict Int Int, LambdaNaming ) -> ( Dict Int Int, LambdaNaming )
+        name owner ( uid, srcLambda ) ( counts, naming ) =
             let
+                slot : Int
+                slot =
+                    case Maybe.andThen (\lam -> Dict.get lam registry.lambdaPlaces) srcLambda of
+                        Just place ->
+                            StableHash.finish (StableHash.string place StableHash.init)
+
+                        Nothing ->
+                            -1
+
+                k : Int
+                k =
+                    Maybe.withDefault 0 (Dict.get slot counts)
+
+                counts1 : Dict Int Int
+                counts1 =
+                    Dict.insert slot (k + 1) counts
+
+                sym : String
                 sym =
-                    lambdaSymbol owner k
+                    if slot == -1 then
+                        madeLambdaSymbol owner k
+
+                    else
+                        lambdaSymbol owner slot k
             in
             case Dict.get uid naming.symbols of
                 Nothing ->
-                    ( k + 1
+                    ( counts1
                     , { naming
                         | symbols = Dict.insert uid sym naming.symbols
                         , owners = Dict.insert sym owner naming.owners
@@ -806,7 +858,7 @@ lambdaSymbolsOf registry closures =
                         otherOwner =
                             Dict.get other naming.owners
                     in
-                    ( k + 1
+                    ( counts1
                     , { symbols = Dict.insert uid kept naming.symbols
                       , dupOwners = naming.dupOwners + 1
                       , crossOwners =
@@ -827,7 +879,7 @@ lambdaSymbolsOf registry closures =
                       }
                     )
 
-        nameAll : Int -> List Int -> LambdaNaming -> LambdaNaming
+        nameAll : Int -> List ( Int, Maybe Int ) -> LambdaNaming -> LambdaNaming
         nameAll specId uids naming =
             case Array.get specId registry.symbols of
                 Just owner ->
@@ -835,7 +887,7 @@ lambdaSymbolsOf registry closures =
                         naming
 
                     else
-                        Tuple.second (List.foldl (name owner) ( 0, naming ) uids)
+                        Tuple.second (List.foldl (name owner) ( Dict.empty, naming ) uids)
 
                 Nothing ->
                     naming

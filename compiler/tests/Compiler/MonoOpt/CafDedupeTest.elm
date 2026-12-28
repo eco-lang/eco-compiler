@@ -272,6 +272,8 @@ baseRegistry n =
                 (List.range 0 (n - 1))
             )
     , countByGlobal = Kv.empty
+    , lambdaPlaces = Dict.empty
+    , unitModules = Dict.empty
     , symbols = Array.empty
     }
 
@@ -301,6 +303,7 @@ mkGraph nodes ports =
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
+        , lambdaFacts = Mono.noLambdaFacts
         , repr = Mono.emptyReprInfo
         }
 

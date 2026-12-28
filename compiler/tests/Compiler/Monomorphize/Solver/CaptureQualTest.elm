@@ -51,7 +51,7 @@ The tests establish:
   - An empty pair list, or pairs whose types have no arrow, render the empty
     signature, and `withCaptureSig` leaves a key unchanged for it.
   - Members are written sorted and once; a member with a family as `f<n>`; ⊤
-    and a set variable alike as `?`; a partial set as `~[...]`; a function's own
+    as `?` and a set variable as `!`; a partial set as `~[...]`; a function's own
     annotation before those in its argument types; names joined with `;` in
     the order given.
   - In each agreement fixture, the check above finds no disagreement and has at
@@ -134,11 +134,10 @@ renderPins =
         \() -> Expect.equal "" (Engine.renderCaptureSig Kv.empty [ ( "x", Mono.MInt ), ( "s", Mono.MString ) ])
     , Test.test "members are sorted and written once" <|
         \() -> Expect.equal "f=[3,5]" (Engine.renderCaptureSig Kv.empty [ ( "f", intFn (Mono.LSet [ 5, 3, 3 ]) ) ])
-    , Test.test "top and a set variable render alike" <|
+    , Test.test "a set variable renders as ! whatever its number" <|
         \() ->
-            Expect.equal
-                (Engine.renderCaptureSig Kv.empty [ ( "f", intFn Mono.topLegacy ) ])
-                (Engine.renderCaptureSig Kv.empty [ ( "f", intFn (Mono.LVar 4) ) ])
+            Expect.equal [ "f=!", "f=!" ]
+                (List.map (\n -> Engine.renderCaptureSig Kv.empty [ ( "f", intFn (Mono.LVar n) ) ]) [ 4, 5 ])
     , Test.test "top renders as ?" <|
         \() -> Expect.equal "f=?" (Engine.renderCaptureSig Kv.empty [ ( "f", intFn Mono.topLegacy ) ])
     , Test.test "a partial set renders with ~" <|

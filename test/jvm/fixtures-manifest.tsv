@@ -268,6 +268,7 @@ codegen	musttail_call.mlir	A	jit	b1-pass	run	-	1	jit
 codegen	nested_joinpoint.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
 codegen	null_cons_constant.mlir	A	jit+ir	b1-pass	run	-	2	llvm,jit	JIT part only: RUN 1 (-emit=llvm) not run (native IR shape)
 codegen	order_from_sign.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	ordinary_maybes_refused.mlir	C	late-rejection	d-native	out	late-rejection	-	!mlir-llvm	
 codegen	pap_arity_63.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
 codegen	pap_basic.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
 codegen	pap_chain.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
@@ -311,10 +312,12 @@ codegen	project_fields.mlir	A	jit	b1-pass	run	-	1	jit
 codegen	project_large_index.mlir	A	jit	b1-pass	run	-	1	jit	
 codegen	project_layout_bad_kind_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
 codegen	project_layout_construct_mismatch_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	project_layout_custom_mismatch_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
 codegen	project_layout_i1_result_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
 codegen	project_layout_index_out_of_range_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
 codegen	project_layout_jit.mlir	A	jit	b1-pass	run	-	1	jit	
 codegen	project_layout_kind_mismatch_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
+codegen	project_layout_other_constructor_jit.mlir	A	jit	b1-pass	run	-	1	jit	
 codegen	project_layout_record_2048_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
 codegen	project_layout_tuple_size_rejected.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
 codegen	project_out_of_bounds.mlir	A	jit	b1-pass	run	-	1	jit	
@@ -549,6 +552,7 @@ jvm/lowering	kernel-binding.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none
 jvm/lowering	kernel-twins.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	lists-direct.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	lists.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	ordinary-maybes.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	scalar.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	shapes-wide.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	shapes.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	

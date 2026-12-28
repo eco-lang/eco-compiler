@@ -505,7 +505,25 @@ resultOf label body =
 -}
 into : Ctx -> String -> Mono.MonoExpr -> Mono.MonoType -> Faults -> Faults
 into ctx place expr t acc =
-    checkExpr ctx expr (same ctx place (Mono.typeOf expr) t acc)
+    checkExpr ctx expr (same ctx place (movedType expr t) t acc)
+
+
+{-| Returns the type of `expr` where a value of type `t` is wanted. A kernel function that only
+moves some of its values has type variables for them (`global`), and gets the types that `t` has
+there.
+-}
+movedType : Mono.MonoExpr -> Mono.MonoType -> Mono.MonoType
+movedType expr t =
+    case expr of
+        Mono.MonoVarKernel _ _ home name own ->
+            if Dict.member ( home, name ) Visibility.kernelUse then
+                fill own t
+
+            else
+                own
+
+        _ ->
+            Mono.typeOf expr
 
 
 {-| Adds the fault `fault`, and those inside `exprs`.
@@ -571,7 +589,7 @@ global ctx specId t acc =
         Just node ->
             case kernelOf node of
                 Just ( home, name ) ->
-                    if home /= "Debug" && Dict.member ( home, name ) Visibility.kernelUse then
+                    if Dict.member ( home, name ) Visibility.kernelUse then
                         same ctx place (fill (Mono.nodeType node) t) t acc
 
                     else
@@ -647,20 +665,14 @@ fill t known =
             else
                 t
 
-        ( Mono.MFunction _ _ _, Mono.MFunction _ _ _ ) ->
-            let
-                ( params1, result1 ) =
-                    Mono.decomposeFunctionType t
-
-                ( params2, result2 ) =
-                    Mono.decomposeFunctionType known
-            in
-            -- `known` can have more arguments, where the variable stands for a function.
-            if List.length params1 <= List.length params2 then
-                functionOf (List.map2 fill params1 params2) (fill result1 (functionOf (List.drop (List.length params1) params2) result2))
-
-            else
-                t
+        ( Mono.MFunction anno _ _, Mono.MFunction _ _ _ ) ->
+            -- One stage for each argument, as the solver writes function types. The key of a type that has the
+            -- function in it, as `Maybe (Int -> Int -> Int)`, depends on the stages.
+            Maybe.map2
+                (\( param1, rest1 ) ( param2, rest2 ) -> Mono.mFunction anno [ fill param1 param2 ] (fill rest1 rest2))
+                (Mono.afterOneArgument t)
+                (Mono.afterOneArgument known)
+                |> Maybe.withDefault t
 
         _ ->
             t

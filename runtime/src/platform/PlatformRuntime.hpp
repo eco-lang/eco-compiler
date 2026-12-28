@@ -142,7 +142,7 @@ public:
     /// commands and subscriptions, either of which may be an empty list, and the Task it returns is run by draining the
     /// scheduler. If the Task succeeds during the drain, its value becomes the manager's new state; otherwise the state
     /// is kept. The managers are visited in the iteration order of a hash map. A leaf whose home names no registered
-    /// manager is dropped.
+    /// manager ends the process with status 1 and a message.
     ///
     /// A call made while a dispatch is already running, from Elm code that the dispatch runs, only queues its bags. The
     /// outermost call dispatches the queued batches in order and returns when the queue is empty.
@@ -286,7 +286,7 @@ private:
     /// `taggers` is the list of functions from the `Fx_Map` nodes above `bag`, innermost first. A leaf with no taggers
     /// is appended as it is, and so is a raw command of a manager whose `cmdMapIsIdentity` is set. For any other leaf
     /// the value appended is what the manager's map function returns for it, or what `applyTaggers` returns if it has
-    /// none. A leaf whose home has no entry in `effects` is dropped.
+    /// none. A leaf whose home has no entry in `effects` ends the process with status 1 and a message.
     ///
     /// The walk can collect after a value is appended, so `effects` must be `effectsScratch_`, with `dispatchActive_`
     /// set for the scanner to update it.

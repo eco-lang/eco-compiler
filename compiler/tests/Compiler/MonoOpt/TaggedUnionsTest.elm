@@ -7,7 +7,7 @@ constructor whose field uses them called bare, two different values could get th
 word.
 
 The tests read the choice as the labels `censusLabels` gives the constructors. The
-fixture is a table of constructor shapes, with no kernel-visible types and no meets.
+fixture is a table of constructor shapes, with no kernel-visible types.
 In it `Rec` is the record `{ n : Int }`.
 
   - `type T = A String | B Int | C | D Int Int`: `A` is `bare`, `B`
@@ -116,7 +116,7 @@ nullable =
 -}
 labels : Mono.LayoutMap (List ( String, String ))
 labels =
-    TaggedUnions.censusLabels shapes (TaggedUnions.choose KernelVisible.empty [] nullable shapes)
+    TaggedUnions.censusLabels shapes (TaggedUnions.choose KernelVisible.empty nullable shapes)
 
 
 {-| Returns the constructors of the fixture type `name` with their labels.

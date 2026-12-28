@@ -1384,7 +1384,7 @@ them, runs the checks of the monomorphized graph, and returns the graph with the
 rows for the names dump.
 
 Stage arity, Dynamic types and port types are checked in every build, and layout
-under `mono.validate`. An error of the engine and a failed check both fail with
+and the homes of lambdas under `mono.validate`. An error of the engine and a failed check both fail with
 `GenerateMonomorphizationError`. `timings` are the engine's stages, to which the
 checks' times are added for `--stats`.
 
@@ -1408,7 +1408,9 @@ monoChecks ecoConfig stats ( outcome, timings0 ) =
                 |> Task.andThen (\_ -> timedCheck stats "check: stage arity" Steps.checkStageArity ( monoGraph0, timings0 ))
                 |> Task.andThen (timedCheck stats "check: Dynamic" Steps.checkDynamic)
                 |> Task.andThen (timedCheck stats "check: port types" Steps.checkPortTypes)
+                |> Task.andThen (timedCheck stats "check: kernels and managers" Steps.checkNatives)
                 |> Task.andThen (timedCheck stats "check: layout" (Steps.checkLayout ecoConfig))
+                |> Task.andThen (timedCheck stats "check: lambda homes" (Steps.checkLambdaHomes ecoConfig))
                 |> Task.andThen
                     (\( g, timings ) ->
                         FEStats.recordDetails stats FEStats.PhaseMono timings

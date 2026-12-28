@@ -45,7 +45,8 @@ import Kv exposing (Kv)
     `$sret`, `$psplit` and `$hashed` worker.
   - `thunk` is its body, if it is a value that may be a constant thunk.
   - `listTemplate` is for the choice of the `List` functions that become one op.
-  - `closures` are the uids of its closures in the order that numbers them.
+  - `closures` are its closures as `StableNames.closureUids` gives them, for their
+    symbols.
   - `copyable` is whether bytes fusion may copy its body, if it is not recursive.
 
 -}
@@ -57,7 +58,7 @@ type alias Facts =
     , thunk : Maybe Mono.MonoExpr
     , hashed : HashedSpine.Facts
     , listTemplate : Maybe ListTemplate.Facts
-    , closures : List Int
+    , closures : List ( Int, Maybe Int )
     , copyable : Bool
     }
 

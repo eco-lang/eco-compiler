@@ -25,8 +25,8 @@ what `key` and `owner` are for each:
     symbol. A hoisted CAF named by its content has a `spec` line instead.
   - `legacy`: a specialization without a stable symbol. The key is its SpecId and
     the owner its global.
-  - `lambda`: a closure, `<owner>_lambda_<k>`. The key is `k` and the owner the
-    symbol of the specialization that holds it.
+  - `lambda`: a closure, `<owner>_lambda_<key>` (`StableNames.lambdaSymbols`), where
+    `<owner>` is the symbol of the specialization that holds it.
   - `tail` and `lazy`, with `names.stable` on: a local tail-recursive function,
     `_tail_<disp>$<k>$<owner>`, and a `VirtualDom.lazy` thunk,
     `_lazy<n>$<k>$<owner>`. The key is `<disp>$<k>` or `<n>$<k>`, and the owner the
@@ -150,8 +150,8 @@ graphRows (Mono.MonoGraph { nodes, registry }) =
                 |> List.map
                     (\sym ->
                         case splitLast "_lambda_" sym of
-                            Just ( owner, k ) ->
-                                row [ "lambda", k, owner, sym ]
+                            Just ( owner, key ) ->
+                                row [ "lambda", key, owner, sym ]
 
                             Nothing ->
                                 row [ "lambda", "?", "?", sym ]

@@ -16,6 +16,7 @@
 #include "eco-system/Socket/SocketTables.hpp"
 #include "eco-system/Tls/TlsContext.hpp"
 #include "eco-system/Tls/TlsTransport.hpp"
+#include "allocator/KernelMaybe.hpp"
 
 #include <string>
 #include <unordered_map>
@@ -325,10 +326,9 @@ HPointer tlsInfoBody(uint64_t captured) {
         Elm::StackRootGuard g({&protocol, &alpn, &cipher});
         protocol = alloc::allocStringFromUTF8(info.protocol);
         if (info.alpn.empty()) {
-            alpn = alloc::nothing();
+            alpn = alloc::shortNothing();
         } else {
-            HPointer s = alloc::allocStringFromUTF8(info.alpn);
-            alpn = alloc::just(alloc::boxed(s), true);
+            alpn = alloc::shortJust(alloc::allocStringFromUTF8(info.alpn));
         }
         cipher = alloc::allocStringFromUTF8(info.cipher);
         return succeed(alloc::tuple3(alloc::boxed(protocol), alloc::boxed(alpn), alloc::boxed(cipher), 0));

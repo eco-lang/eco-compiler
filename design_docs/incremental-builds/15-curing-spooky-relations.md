@@ -1,6 +1,6 @@
 # 15: Curing the spooky relations between compilation units
 
-**Status:** built into the compiler, 2026-12-28 (`plans/spooky-relation-cures.md`; not committed yet). **Section 11 says what was built, what differs from the text below, and what it costs.** Sections 1 to 10 are the research of 2026-12-27 and describe the compiler before that; "today" there means the old compiler, and its numbers are those of the prototypes.
+**Status:** built into the compiler, 2026-12-28 (`plans/spooky-relation-cures.md`; not committed yet). **Sections 11 and 12 say what was built, what differs from the text below, and what it costs. Section 12, the follow-up, closes what section 11 leaves open (R29, R42) and is the latest.** Sections 1 to 10 are the research of 2026-12-27 and describe the compiler before that; "today" there means the old compiler, and its numbers are those of the prototypes.
 **Spooky** means: an edit in one module changes the code of another, and neither needs to import the other. The 27 relations come from `14-relations-between-units.md`; the R numbers are the same.
 **Evidence:** `experiments/x16-spooky-cures/`: five reports, all patches, the test programs and the scripts.
 
@@ -245,7 +245,7 @@ All cures of section 1 are in the compiler, written anew and not taken over from
 ### Bugs
 B1 to B8 are fixed, B5 too. Each has a test that agrees with stock Elm.
 - **B9 (new, fixed).** `let ( get, set ) = ( .a, \x m -> { m | a = x } ) in ..` crashed or read the wrong field, because the type of `get` was closed before its uses were looked at.
-- **Open.** The same `get` used at two record types still crashes, as before. It is in `plans/spooky-relation-cures-followup.md`.
+- **Open.** The same `get` used at two record types still crashes, as before. Fixed by the follow-up (section 12).
 
 ### What it costs
 Clean compile of the compiler, quiet machine (i5-12600H), three rounds in turn. All but the last row are built from the same, old source and give the same output, byte for byte.
@@ -271,3 +271,18 @@ Fast calls through function values that were lost, in the compiler itself: R37 (
 
 ### Not checked
 macOS and Windows. Other programs than the compiler were run for their output, not timed.
+
+## 12. The follow-up (2026-12-28, `plans/spooky-relation-cures-followup.md`)
+
+**R29 and R42 are cured in full, and with them all of the 27 that need a cure.** Also cured, although they follow the imports: R35, R43, and the part of R34 that concerns functions made for a lambda. The gate has 57 cases; `rename` is among them now.
+
+- **R29, lost types.** The typed graph gives each use of a local its own type, and the monomorphizer makes a copy of a local value for each type it is used at, also through a destructured `let` and in a group of local functions that call one another. No value reaches a place that does not know its type: 0 cases in the compiler, 1,849 test programs and 1,011 random ones. The ordinary form is therefore no fallback any more, and a value with two forms stops the compile (MONO_052).
+- **R29, kernels.** The C++ kernels build and read `Maybe` in the short form (`runtime/src/allocator/KernelMaybe.hpp`, MONO_053). Whether a type keeps the ordinary form follows from the type alone, not from the kernels that a program uses (MONO_032). A kernel or an effect manager without an entry in the tables fails the build of the compiler.
+- **R42.** `MonoOpt/LambdaHome.elm`. Where a lambda has no home by its own type, a specialization `<definition>_std` is made for it, named from its key (LSS_047). A lambda with a function among its own parameters or in its result gets none, and neither does one that two copies of a local function share.
+- **R35, R43.** A lambda's symbol is a hash of its place, the captured values are counted and not named, and the name of a version says how its type differs from the declared one (NAME_001).
+- **R34.** A version made for a lambda is stored with the module of the lambda, if that module imports the function's module. In the compiler's build, versions with a lambda in their type that are called only from other modules fell from 4,066 to 270, of about 9,000.
+- **Bootstrap.** Stage 5 runs the solver engine without lambda sets, no longer the substitution engine. That one loses types, so its programs keep the ordinary forms, and native code refuses them.
+- **Limits.** A local function that calls itself at ever larger types is a compile error; stock Elm accepts it. `repr.nullableMaybe` off is for the JVM only.
+- **Price in the compiler itself.** 27,482 of 27,942 fast lambda calls are left (-1.6 %), and there are 1.9 % more functions.
+
+Found on the way: `Random.generate` did nothing at all, natively and on the JVM, and gave no message. It works now, and a program that uses an effect manager without native support stops with an error.

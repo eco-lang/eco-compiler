@@ -19,6 +19,7 @@ void eco_register_all_effect_managers() {
     eco_register_time_effect_manager();
     eco_register_http_effect_manager();
     eco_register_task_effect_manager();
+    eco_register_random_effect_manager();
 }
 
 } // extern "C"

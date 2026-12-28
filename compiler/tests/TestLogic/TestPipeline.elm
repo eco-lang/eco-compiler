@@ -624,8 +624,9 @@ moduleHome (Can.Module m) =
 {-| Runs `runToTypedOpt` on `srcModule` and then the build's steps up to and
 including the representation passes (`Compiler.Pipeline.Steps`: `prepareRoot`,
 `preMono`, `checkMinted`, `monomorphize`, `checkStageArity`, `checkDynamic`,
-`checkPortTypes`, `checkLayout`, `representation`) under
-`ecoConfig`. The `Maybe String` is the LSS report, when the configuration asks
+`checkPortTypes`, `checkLayout`, `checkLambdaHomes`, `representation`) under
+`ecoConfig`. `checkNatives` is left out, since the packages of the test programs name kernel functions that do
+not exist. The `Maybe String` is the LSS report, when the configuration asks
 for one.
 -}
 monoWith : Config.EcoConfig -> PreMonoPasses -> Src.Module -> Result String ( MonoArtifacts, Maybe String )
@@ -675,6 +676,7 @@ monoStepsFrom ecoConfig passes { canonical, annotations, nodeTypes, kernelEnv, l
                     |> Result.andThen Steps.checkDynamic
                     |> Result.andThen Steps.checkPortTypes
                     |> Result.andThen (Steps.checkLayout ecoConfig)
+                    |> Result.andThen (Steps.checkLambdaHomes ecoConfig)
                     |> Result.andThen (Steps.representation ecoConfig globalTypeEnv >> Result.map Tuple.first)
                     |> Result.map (\g1 -> ( ( registryOf g, g1 ), report ))
             )
@@ -1516,6 +1518,7 @@ interfacesTypeEnv ifaces =
             let
                 moduleTypeEnv =
                     { home = ModuleName.Canonical data.home moduleName
+                    , imports = []
                     , unions = Dict.map (\_ iUnion -> I.extractUnion iUnion) data.unions
                     , aliases = Dict.map (\_ iAlias -> I.extractAlias iAlias) data.aliases
                     }
@@ -1637,7 +1640,7 @@ buildGlobalTypeEnv : Can.Module -> TypeEnv.GlobalTypeEnv
 buildGlobalTypeEnv canModule =
     let
         moduleTypeEnv =
-            TypeEnv.fromCanonical canModule
+            TypeEnv.fromCanonical [] canModule
 
         interfaceTypeEnv =
             interfacesTypeEnv Basic.testIfaces

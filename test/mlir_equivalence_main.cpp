@@ -166,6 +166,7 @@ const std::vector<std::string>& test_package_dirs() {
         BUILD_DIR "/test/elm-http",
         BUILD_DIR "/test/elm-json",
         BUILD_DIR "/test/elm-parser",
+        BUILD_DIR "/test/elm-random",
         BUILD_DIR "/test/elm-regex",
         BUILD_DIR "/test/elm-time",
         BUILD_DIR "/test/elm-url",

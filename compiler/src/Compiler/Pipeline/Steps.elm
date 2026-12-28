@@ -1,7 +1,7 @@
 module Compiler.Pipeline.Steps exposing
     ( assignFlagsFor, prepareRoot
     , PreMono, preMono, checkMinted
-    , monomorphize, monomorphizeEntry, monomorphizeWithDump, monomorphizeStaged, monomorphizeWithState, checkStageArity, checkDynamic, checkPortTypes, checkLayout
+    , monomorphize, monomorphizeEntry, monomorphizeWithDump, monomorphizeStaged, monomorphizeWithState, checkStageArity, checkDynamic, checkPortTypes, checkNatives, checkLayout, checkLambdaHomes
     , representation
     , inline, knownCtorCase, prune, checkPruned
     , GlobalOptResult, globalOptCore, cse, dedupe, hoist, checkClosureStaging, checkForms
@@ -31,8 +31,8 @@ The steps, in order:
     hoisting of constants.
 
 The `check*` functions return `Err` with a message when they
-find a violation. `checkStageArity`, `checkDynamic` and `checkPortTypes` check
-whatever the configuration, and `checkDynamic` also records types in the graph that
+find a violation. `checkStageArity`, `checkDynamic`, `checkPortTypes` and `checkNatives`
+check whatever the configuration, and `checkDynamic` also records types in the graph that
 code generation needs. The others look for mistakes of the compiler's own, and check
 only under `mono.validate`, `checkForms` also under `repr.validate`.
 
@@ -49,7 +49,7 @@ only under `mono.validate`, `checkForms` also under `repr.validate`.
 
 # Monomorphization
 
-@docs monomorphize, monomorphizeEntry, monomorphizeWithDump, monomorphizeStaged, monomorphizeWithState, checkStageArity, checkDynamic, checkPortTypes, checkLayout
+@docs monomorphize, monomorphizeEntry, monomorphizeWithDump, monomorphizeStaged, monomorphizeWithState, checkStageArity, checkDynamic, checkPortTypes, checkNatives, checkLayout, checkLambdaHomes
 
 
 # Representation
@@ -99,6 +99,7 @@ import Compiler.MonoOpt.Representation as Representation
 import Compiler.MonoOpt.RepresentationChoice as RepresentationChoice
 import Compiler.MonoOpt.Staging as Staging
 import Compiler.Monomorphize.Diff as MonoDiff
+import Compiler.Monomorphize.LambdaFacts as LambdaFacts
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Compiler.Monomorphize.Shuffle as Shuffle
@@ -286,8 +287,8 @@ nodes for missing or repeated lambda and arrow ids, with
 `mono.validate` is off.
 
 A repeated id is the failure this exists for: a copy that kept its ids leaves
-two bodies under one id. Nodes of other kinds are not checked. Arrows that share
-a solver root, and so one arrow id, also fail.
+two bodies under one id. Nodes of other kinds are not checked. An arrow id may be
+repeated in one module, where it says that the type checker found the arrows to be one.
 
 -}
 checkMinted : Config.EcoConfig -> EntryPrep.Assigned -> Result String ()
@@ -451,6 +452,21 @@ checkPortTypes =
     PortTypes.check
 
 
+{-| Returns the graph unchanged, or `Err` with a message for the kernel functions and effect
+managers of the program that the compiler's tables do not know
+(`Compiler.MonoOpt.KernelVisible.unknownNative`). It must run before `representation`, which could
+not choose the forms of their types. The check does not depend on `mono.validate`.
+-}
+checkNatives : Mono.MonoGraph -> Result String Mono.MonoGraph
+checkNatives ((Mono.MonoGraph g) as graph) =
+    case Array.foldr (\node acc -> Maybe.withDefault [] (Maybe.map KernelVisible.unknownNative node) ++ acc) [] g.nodes of
+        [] ->
+            Ok graph
+
+        unknown ->
+            Err (String.join "\n" (Set.toList (Set.fromList unknown)))
+
+
 {-| Under `mono.validate`, returns the graph unchanged or `Err` with every
 layout disagreement `Compiler.Monomorphize.ValidateLayout.validate` finds.
 Returns the graph unchanged when `mono.validate` is off.
@@ -467,6 +483,30 @@ checkLayout ecoConfig g =
                     ("ECO_VALIDATE_MONO: "
                         ++ String.fromInt (List.length violations)
                         ++ " MONO_029 layout violations\n"
+                        ++ String.join "\n" violations
+                    )
+
+    else
+        Ok g
+
+
+
+{-| Under `mono.validate`, returns the graph unchanged or `Err` with every lambda for which
+`Compiler.MonoOpt.LambdaHome.check` finds that a home was not proven right. Returns the graph
+unchanged when `mono.validate` is off.
+-}
+checkLambdaHomes : Config.EcoConfig -> Mono.MonoGraph -> Result String Mono.MonoGraph
+checkLambdaHomes ecoConfig g =
+    if ecoConfig.mono.validate then
+        case LambdaHome.check g of
+            [] ->
+                Ok g
+
+            violations ->
+                Err
+                    ("ECO_VALIDATE_MONO: "
+                        ++ String.fromInt (List.length violations)
+                        ++ " LSS_047 violations\n"
                         ++ String.join "\n" violations
                     )
 
@@ -497,21 +537,33 @@ too.
 
 A value can reach a place that knows it by another type than the one it was built
 with. Such a pair of types is a _meet_
-(`Compiler.Monomorphize.RepresentationMeets`), and is a fault when the two are
-represented differently in a way the module rules out. Under `mono.validate` or
-`repr.validate` the meets are checked. When erasure or the nullable choice is on,
-the result is `Err` for a fault that is reported after the passes and not before them.
-It is also `Err` when `EraseWrappers.check` finds a fault, or when the meets of the erased
-graph, or a choice made from them, are not what the passes worked with. When both are
-off, the faults found are a report line. Last, `Compiler.Monomorphize.ValidateForms` checks,
+(`Compiler.Monomorphize.RepresentationMeets`). The choices do not depend on the meets,
+and where they give the two types different forms, no code is right. Then the result
+is `Err` in every build (`RepresentationChoice.conflicts`), with the function, the kind of
+place and the two types.
+
+Under `mono.validate` or `repr.validate` there are more checks. When erasure or the
+nullable choice is on, the result is `Err` for a fault that `RepresentationMeets.validate`
+reports after the passes and not before them, for one of `EraseWrappers.check`, and for
+a type that `KernelVisible.notFixed` finds. When both are off, the
+faults found are a report line. Last, `Compiler.Monomorphize.ValidateForms` checks,
 without the meets, that every value has one form, where `checksForms` says so.
 
-With all these settings off, the graph is returned unchanged.
+First, `LambdaFacts.markComplete` notes what it can only tell from the types as they were. With all
+these settings off, nothing else is changed. They count as off for a graph that is not the solver
+engine's (`formsOfEngine`).
 
 -}
 representation : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> Result String ( Mono.MonoGraph, List String )
-representation ecoConfig typeEnv graph =
+representation givenConfig typeEnv unmarked =
     let
+        ecoConfig : Config.EcoConfig
+        ecoConfig =
+            formsOfEngine givenConfig
+
+        graph =
+            LambdaFacts.markComplete unmarked
+
         anyPass =
             ecoConfig.repr.eraseWrappers || ecoConfig.repr.nullableMaybe
 
@@ -529,55 +581,31 @@ representation ecoConfig typeEnv graph =
             (Mono.MonoGraph given) =
                 graph
 
-            program : RepresentationChoice.Program
-            program =
-                { ctorShapes = given.ctorShapes, flagsDecoder = given.flagsDecoder }
-
             facts : Array.Array (Maybe RepresentationChoice.Facts)
             facts =
                 Array.map (Maybe.map RepresentationChoice.factsOfNode) given.nodes
 
-            -- The decisions first, from the facts alone, then one rewrite of the nodes for the erasure and
+            -- The decisions first, from the types alone, then one rewrite of the nodes for the erasure and
             -- the nullable types (`Representation.run`).
-            inputs : RepresentationChoice.Inputs
-            inputs =
-                RepresentationChoice.inputsOf program facts
-
-            decide : RepresentationChoice.Inputs -> RepresentationChoice.Choices
-            decide given1 =
-                RepresentationChoice.choose ecoConfig typeEnv program given1 (Array.map (Maybe.andThen .ctor) facts)
-
             choices : RepresentationChoice.Choices
             choices =
-                decide inputs
-
-            plan =
-                choices.plan
-
-            erasing =
-                not (EraseWrappers.erasableIsEmpty plan.erasable)
-
-            nullOpts =
-                { userTypes = ecoConfig.repr.nullableUser }
+                RepresentationChoice.choose ecoConfig typeEnv given.ctorShapes (Array.map (Maybe.andThen .ctor) facts)
 
             ( nulled, eraseStats, nullStats ) =
-                Representation.run plan choices.nullable graph
+                Representation.run choices.plan choices.nullable graph
 
-            -- Built only under `inline.report`, since the census walks every meet.
-            -- The passes never see a move-only meet (`RepresentationMeets.ofFacts`); the report counts
-            -- them from a collection that keeps them.
+            -- Built only under `inline.report`, since the census walks every meet, with those that only
+            -- move a value, which `twoForms` leaves out.
             eraseReport =
                 if ecoConfig.repr.eraseWrappers && ecoConfig.inline.report then
                     let
                         allMeets =
                             RepresentationMeets.ofFacts True (Array.map (Maybe.map .meets) facts)
                     in
-                    [ EraseWrappers.renderStats { eraseStats | skippedMoveOnly = List.length (List.filter RepresentationMeets.movesOnly allMeets) }
+                    [ EraseWrappers.renderStats eraseStats
                         ++ "; kernel-visible type constructors "
                         ++ String.fromInt (KernelVisible.size choices.kernelVisible)
-                        ++ " (from "
-                        ++ String.fromInt (KernelVisible.rootCount choices.kernelVisible)
-                        ++ " root types); meets "
+                        ++ "; meets "
                         ++ String.fromInt (List.length allMeets)
                     , meetsVarCensus allMeets
                     ]
@@ -593,118 +621,19 @@ representation ecoConfig typeEnv graph =
                     Nothing ->
                         []
 
-            -- The carried-over meets against a second collection on the erased graph: every meet of the
-            -- second must be among the carried ones (by layout keys and `root`), and the nullable and
-            -- tagged-union decisions taken from the two must be the same. The carried list may hold more,
-            -- those of an expression that the erasure removed (`RepresentationMeets.translate`). The kernel-visibility set is not compared: a
-            -- second collection can hold more (it descends into the field of an erased wrapper
-            -- standing for a kernel's type variable, e.g. `Maybe String` in `Bytes.decode`'s `Maybe W`,
-            -- `type W = W (Maybe String)`), so each comparison uses one set on both sides.
-            carryViolations =
-                case ( checks, erasing ) of
-                    ( True, True ) ->
-                        let
-                            ( erased, _, _ ) =
-                                Representation.run plan Nothing graph
-
-                            kvRecollected =
-                                KernelVisible.compute typeEnv erased
-
-                            meetsRecollected =
-                                RepresentationMeets.collect erased
-
-                            meetKeys ms =
-                                List.map
-                                    (\m ->
-                                        Mono.toComparableLayoutType m.a
-                                            ++ " | "
-                                            ++ Mono.toComparableLayoutType m.b
-                                            ++ (if m.root then
-                                                    " | root"
-
-                                                else
-                                                    " | interior"
-                                               )
-                                    )
-                                    ms
-                                    |> Set.fromList
-
-                            carriedKeys =
-                                meetKeys choices.meetsErased
-
-                            missing =
-                                Set.diff (meetKeys meetsRecollected) carriedKeys
-
-                            nullableKeys (Mono.MonoGraph r) =
-                                Mono.layoutMapFoldl (\t _ acc -> Mono.toComparableLayoutType t :: acc) [] r.repr.nullable
-                                    |> Set.fromList
-
-                            decisionDiffers =
-                                ecoConfig.repr.nullableMaybe
-                                    && (nullableKeys (Tuple.first (NullableMaybe.run nullOpts choices.kernelVisibleErased meetsRecollected erased))
-                                            /= nullableKeys nulled
-                                       )
-
-                            tagKeys kvX meetsX =
-                                Mono.layoutMapFoldl
-                                    (\t decision acc ->
-                                        case decision of
-                                            Ok _ ->
-                                                Mono.toComparableLayoutType t :: acc
-
-                                            Err _ ->
-                                                acc
-                                    )
-                                    []
-                                    (TaggedUnions.choose kvX meetsX ((\(Mono.MonoGraph r) -> r.repr.nullable) nulled) ((\(Mono.MonoGraph r) -> r.ctorShapes) nulled))
-                                    |> Set.fromList
-
-                            tagDiffers =
-                                tagNeeded && tagKeys kvRecollected choices.meetsErased /= tagKeys kvRecollected meetsRecollected
-
-                            sample keys =
-                                Set.toList keys |> List.take 5 |> String.join "; "
-                        in
-                        List.filterMap identity
-                            [ if Set.isEmpty missing then
-                                Nothing
-
-                              else
-                                Just ("representation: the meets carried over the erasure lack some of a second collection: " ++ sample missing)
-                            , if decisionDiffers then
-                                Just "representation: the nullable types chosen from the kernel-visibility set and meets carried over the erasure differ from those chosen from a second collection"
-
-                              else
-                                Nothing
-                            , if KernelVisible.sameAs kvRecollected (RepresentationChoice.kernelVisibleAfter typeEnv inputs plan) then
-                                Nothing
-
-                              else
-                                Just "representation: the kernel-visible types closed from the erased roots differ from those of the erased graph"
-                            , if tagDiffers then
-                                Just "representation: the tagged unions chosen with the meets carried over the erasure differ from those chosen with a second collection"
-
-                              else
-                                Nothing
-                            ]
-
-                    _ ->
-                        []
-
-            -- The decisions may not depend on the order of the inputs or on how often each is given: a build that
-            -- keeps the inputs of the last one has neither.
-            orderViolations : List String
-            orderViolations =
+            -- Whether a type is fixed must follow from the type. This one is so only for the type that holds it.
+            fixedByHolder : List String
+            fixedByHolder =
                 if checks then
-                    List.map ((++) "representation: decided otherwise from the same inputs, each once and in reverse: ")
-                        (RepresentationChoice.differences choices (decide (RepresentationChoice.distinct inputs)))
+                    List.concatMap KernelVisible.notFixed [ choices.kernelVisible, choices.kernelVisibleErased ]
+                        |> List.map (\( home, name ) -> "representation: " ++ home ++ "." ++ name ++ " is in a field of a type that kernels read, and is not in Visibility.fixedTypes")
+                        |> Set.fromList
+                        |> Set.toList
 
                 else
                     []
 
-            -- RepresentationMeets reports the meets of the graph as it is. Some exist before any pass
-            -- (a spec that keeps a type variable nothing fixed, reached by a concrete view whose values
-            -- it never reads), so with a pass on only the violations it introduced count.
+            -- With a pass on, only the violations it introduced count.
             ( violations, baselineReport ) =
                 if checks then
                     let
@@ -716,21 +645,33 @@ representation ecoConfig typeEnv graph =
                             before =
                                 Set.fromList (RepresentationMeets.validate graph)
                         in
-                        ( orderViolations ++ carryViolations ++ EraseWrappers.check nulled ++ List.filter (\v -> not (Set.member v before)) after, [] )
+                        ( fixedByHolder ++ EraseWrappers.check nulled ++ List.filter (\v -> not (Set.member v before)) after, [] )
 
                     else
                         ( [], [ "repr-validate: " ++ String.fromInt (List.length after) ++ " pre-existing interior meets of differing slot kinds" ++ String.concat (List.map (\v -> "\n  " ++ v) after) ] )
 
                 else
                     ( [], [] )
+
+            -- Not a check to turn on: a program with such a value would run with wrong data. With no form to
+            -- choose, every value has the ordinary one.
+            twoForms : List String
+            twoForms =
+                if anyPass || ecoConfig.repr.taggedUnions then
+                    RepresentationChoice.conflicts given.ctorShapes choices (RepresentationMeets.ofFacts False (Array.map (Maybe.map .meets) facts))
+                        |> List.take 20
+                        |> List.map (describeTwoForms given.registry)
+
+                else
+                    []
         in
-        case violations of
+        case violations ++ twoForms of
             [] ->
                 let
                     ( final, tagReport ) =
                         case choices.tagged of
                             Just tagged ->
-                                recordTagged ecoConfig choices.kernelVisibleFinal tagged nulled
+                                recordTagged ecoConfig choices.kernelVisibleErased tagged nulled
 
                             Nothing ->
                                 ( nulled, [] )
@@ -743,14 +684,45 @@ representation ecoConfig typeEnv graph =
                 )
                     |> Result.map (\checked -> ( checked, eraseReport ++ nullReport ++ tagReport ++ baselineReport ))
 
-            _ ->
+            faults ->
                 Err
-                    ("ECO_VALIDATE_REPR: "
-                        ++ String.fromInt (List.length violations)
-                        ++ " representation violations\n"
-                        ++ String.join "\n" violations
+                    (String.fromInt (List.length faults)
+                        ++ " representation faults\n"
+                        ++ String.join "\n" faults
                     )
 
+
+
+{-| Returns the configuration with the settings that choose cheaper forms off, unless the graph
+comes from the solver engine.
+
+The substitution engine loses types: it can leave a type variable where a value of a known type
+goes. A use of `never` at the type `Never -> Error`, for example, can get the version made for
+`Never -> a`. A form chosen from the type would then differ between the two places. In the ordinary form a value is held alike
+under both types. This engine only has to make a correct program, as in stage 5 of the bootstrap.
+
+-}
+formsOfEngine : Config.EcoConfig -> Config.EcoConfig
+formsOfEngine ecoConfig =
+    if ecoConfig.mono.engine == Config.EngineSolver then
+        ecoConfig
+
+    else
+        let
+            repr : Config.ReprConfig
+            repr =
+                ecoConfig.repr
+        in
+        { ecoConfig
+            | repr =
+                { repr
+                    | eraseWrappers = False
+                    , eraseUnboxed = False
+                    , nullableMaybe = False
+                    , nullableUser = False
+                    , taggedUnions = False
+                }
+        }
 
 
 {-| Records the tagged unions in the graph, if they are used, and what the census of the
@@ -809,20 +781,21 @@ specialization of a function on it.
 
 Before anything is copied, `LetGroup.orderGroupCaptures` puts the captures of each closure in
 the order they will be stored in, so that every copy holds them in that order (invariant
-LSS_047), and `LambdaHome.recordFrom` notes which specialization each closure was written in.
+LSS_047), and `LambdaHome.settle` finds or makes for each closure the specialization whose
+copy a call may name.
 
 -}
 inline : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoInlineSimplify.Metrics )
 inline ecoConfig given =
     let
-        ordered =
-            LetGroup.orderGroupCaptures given
+        ( settled, homes ) =
+            LambdaHome.settle (LetGroup.orderGroupCaptures given)
     in
-    inlineBodies ecoConfig ordered
-        |> Tuple.mapFirst (LambdaHome.recordFrom ordered)
+    inlineBodies ecoConfig settled
+        |> Tuple.mapFirst (\(Mono.MonoGraph inlined) -> Mono.MonoGraph { inlined | memberHomes = homes })
 
 
-{-| Does what `inline` says, but for the notes about closures.
+{-| Does what `inline` says, but for the homes of closures.
 -}
 inlineBodies : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoInlineSimplify.Metrics )
 inlineBodies ecoConfig monoGraph0 =
@@ -1185,14 +1158,15 @@ checksForms ecoConfig =
     (ecoConfig.mono.validate || ecoConfig.repr.validate) && ecoConfig.mono.engine == Config.EngineSolver
 
 
-{-| Renders a census of the meets with a type variable on either side, which can stop
-a representation choice, as one line that starts with `repr-meets-var:`.
+{-| Renders a census of the meets with a type variable on either side, as one line that
+starts with `repr-meets-var:`. Where such a meet is not skipped, monomorphization lost a
+type: the value has one, and one of its places does not know it. There should be none.
 
 The meets are counted by where their second type comes from: `Home.name` for a
 kernel alias (`RepresentationMeets.ViaKernelAlias`), otherwise `other:` and the
 meet's site up to any `->`. An entry is `<label>=<count>/<skipped>`, where `skipped`
-counts the meets that the passes leave out (`RepresentationMeets.movesOnly`). The 20
-largest entries are shown.
+counts the meets that are no fault (`RepresentationMeets.movesOnly`). 20 entries are
+shown, those with the most meets that are not skipped first.
 
 -}
 meetsVarCensus : List RepresentationMeets.Meet -> String
@@ -1243,8 +1217,36 @@ meetsVarCensus meets =
     in
     "repr-meets-var: "
         ++ (Dict.toList counts
-                |> List.sortBy (\( _, ( n, _ ) ) -> negate n)
+                |> List.sortBy (\( _, ( n, skipped ) ) -> ( skipped - n, negate n ))
                 |> List.take 20
                 |> List.map (\( l, ( n, skipped ) ) -> l ++ "=" ++ String.fromInt n ++ "/" ++ String.fromInt skipped)
                 |> String.join " "
            )
+
+
+{-| Returns the message for a meet whose two types are held in different forms: the function
+and the kind of place it was found in, and the types.
+-}
+describeTwoForms : Mono.SpecializationRegistry -> RepresentationMeets.Meet -> String
+describeTwoForms registry m =
+    let
+        function : String
+        function =
+            case Array.get m.spec registry.reverseMapping |> Maybe.andThen identity of
+                Just ( Mono.Global (ModuleName.Canonical _ home) name, _ ) ->
+                    home ++ "." ++ name
+
+                Just ( Mono.Accessor field, _ ) ->
+                    "." ++ field
+
+                Nothing ->
+                    "?"
+    in
+    "representation: one value in two forms in "
+        ++ function
+        ++ " ("
+        ++ m.site
+        ++ "): "
+        ++ Mono.monoTypeToElm m.a
+        ++ " and "
+        ++ Mono.monoTypeToElm m.b

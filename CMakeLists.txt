@@ -1784,6 +1784,57 @@ add_custom_target(kernel-license-check ALL
         DEPENDS "${CMAKE_BINARY_DIR}/kernel-license-manifest.stamp")
 
 # ============================================================================
+# The tables of what kernels and effect managers read and build
+#
+# Compiler/IR/Kernel/Visibility.elm says, by hand, which types the C++ depends
+# on; the compiler stores every other type in a shorter form where it can. A
+# kernel function or a manager that nobody entered there can give a program
+# wrong data, so `guida` is not built while one is missing. Two checks: the
+# tables against the packages' Elm source and the C++ (with a test of that
+# check), and the types with one constructor of modules that import a kernel.
+# A few tenths of a second, only when an input changed.
+#
+# The elm and elm-explorations packages are not in the repository:
+# compiler/kernel-inventory.csv lists what they contain. `full` compares it
+# with the packages its tests have downloaded.
+# ============================================================================
+if(TARGET guida)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(KERNEL_VISIBILITY_DEPS
+            "${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-visibility.py"
+            "${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-visibility-test.py"
+            "${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-maybe.py"
+            "${CMAKE_SOURCE_DIR}/scripts/check-kernel-opaque.py"
+            "${CMAKE_SOURCE_DIR}/compiler/kernel-inventory.csv"
+            "${CMAKE_SOURCE_DIR}/compiler/src/Compiler/IR/Kernel/Visibility.elm")
+    # CONFIGURE_DEPENDS: a new kernel module or manager must run the check too.
+    foreach(_dir eco-kernel system-kernel experimental-kernel eco-test/package)
+        file(GLOB_RECURSE _files CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/${_dir}/src/*.elm")
+        list(APPEND KERNEL_VISIBILITY_DEPS ${_files})
+    endforeach()
+    foreach(_dir elm-kernel/src elm-explorations-kernel/src system-kernel/src eco-kernel/src experimental-kernel/src
+                 eco-test/package/cpp runtime/src/platform)
+        file(GLOB_RECURSE _files CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/${_dir}/*.cpp" "${CMAKE_SOURCE_DIR}/${_dir}/*.hpp")
+        list(APPEND KERNEL_VISIBILITY_DEPS ${_files})
+    endforeach()
+    add_custom_command(
+            OUTPUT "${CMAKE_BINARY_DIR}/kernel-visibility.stamp"
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-visibility.py" "${CMAKE_SOURCE_DIR}"
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-visibility-test.py" "${CMAKE_SOURCE_DIR}"
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-maybe.py" --self-test
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-maybe.py" "${CMAKE_SOURCE_DIR}"
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check-kernel-opaque.py"
+            COMMAND ${CMAKE_COMMAND} -E touch "${CMAKE_BINARY_DIR}/kernel-visibility.stamp"
+            DEPENDS ${KERNEL_VISIBILITY_DEPS}
+            COMMENT "Checking the entries of kernels and effect managers in Visibility.elm, and the Maybes that kernels build"
+            VERBATIM
+    )
+    add_custom_target(kernel-visibility-check ALL
+            DEPENDS "${CMAKE_BINARY_DIR}/kernel-visibility.stamp")
+    add_dependencies(guida kernel-visibility-check)
+endif()
+
+# ============================================================================
 # The TLA+ model canary, see test/tla/README.md "The canary"
 # (plans/threaded-gc-tla-verification.md section 7).
 #
@@ -2064,6 +2115,18 @@ if(NOT WIN32 AND TARGET eco-run)
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         USES_TERMINAL
         COMMENT "Running the relations gate (an edit must not reach unrelated modules)"
+    )
+endif()
+# One symbol, one code (test/scripts/check-same-symbol.py): a fixed set of test programs is compiled, and a function that several of
+# them have must name the same symbols in all. Less than a minute; local only. Needs RELATIONS_ECO, as above, and an ECO_HOME with
+# the packages of the test programs.
+if(NOT WIN32)
+    add_custom_target(same-symbol
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-same-symbol.py --eco $$RELATIONS_ECO
+            --out ${CMAKE_BINARY_DIR}/test/same-symbol
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Checking that a symbol stands for one code in every program"
     )
 endif()
 
@@ -2362,6 +2425,10 @@ add_custom_target(full
     COMMAND ${CMAKE_BINARY_DIR}/system-kernel/eco-system-core-test
     ${_full_time_test}
     COMMAND sh -c "${CMAKE_BINARY_DIR}/test/test $\${TEST_FILTER:+--filter \"$$TEST_FILTER\"}"
+    # The checks of kernel-visibility-check again, against the packages that the tests above have downloaded,
+    # so that a new version of one is noticed.
+    COMMAND sh -c "python3 ${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-visibility.py ${CMAKE_SOURCE_DIR} --packages \"$\${ECO_HOME:-$$HOME/.eco}/${ECO_VERSION_BASE}/packages\""
+    COMMAND sh -c "python3 ${CMAKE_SOURCE_DIR}/scripts/check-kernel-opaque.py \"$\${ECO_HOME:-$$HOME/.eco}/${ECO_VERSION_BASE}/packages\""
     # The eco-run quick leg reads the MLIR the `test` run above wrote (plans/eco-run-jit-10-parity-gate.md).
     ${_full_eco_run_quick}
     # The eco-system and elm-conformance suites on the JS target (plans/eco-system-library.md

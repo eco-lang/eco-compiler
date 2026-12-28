@@ -692,8 +692,8 @@ inline std::string verifyPatterns(const std::string& output,
 //                    ECO_TEXT_MLIR=1 asks for the same in every such compile.
 //   -- CONFIG: <json>
 //                    The JSON becomes the compiler's `--config` file, for a test of a setting that is not the default,
-//                    such as `{ "mono": { "engine": "subst" } }`. The other runners that compile the test do so without
-//                    it, so the CHECK lines must hold there too.
+//                    such as `{ "aggPromote": false }`. A setting that native code refuses cannot be used. The other
+//                    runners that compile the test do so without it, so the CHECK lines must hold there too.
 //   -- CHECK-MODE: optimized
 //                    The test's CHECK-MLIR lines, which are CHECK directives with the prefix `-- CHECK-MLIR:` that the
 //                    JIT harness matches against the compiled MLIR, describe what the compiler makes in optimized
