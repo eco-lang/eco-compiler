@@ -21,6 +21,7 @@ import sys
 
 # Paths read under GenerateMlir that change no emitted byte.
 NOT_OUTPUT = {
+    "incremental": "whether the fragment cache is used at all (Backend.unitCacheMode); a unit from it is the unit code generation makes",
     "names": "passed whole to typeDescsOn and bundleOn, whose fields have tokens",
     "hashedCensus": "counts for --stats only",
     "names.dump": "a report file (names dump)",

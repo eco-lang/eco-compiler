@@ -78,7 +78,7 @@ Every cached file for a project lives under one directory in the project root, n
 
 Per module the cache holds an interface file and one compiled graph, untyped or typed. The typed graph is the larger. Stored naively it would dominate a cold front-end run, mostly because the same types repeat throughout a module, so each typed file stores every distinct string and type once, in tables at the head of the file ([front-end.md](front-end.md) describes the format). A typed file also holds less than the graph in memory: fields that can be rebuilt are dropped, and come back as inert defaults on load.
 
-Writes go to a temporary file that is then renamed into place, so a crash or a concurrent reader never sees half a file. Each build holds an exclusive lock on its cache directory. Builds that run side by side, such as the end-to-end tests, would otherwise race on the shared cache files, so an option gives each build its own subdirectory with its own lock. Another option runs a one-shot build that writes no cache at all.
+Writes go to a temporary file that is then renamed into place, so a crash or a concurrent reader never sees half a file. Each build holds an exclusive lock on its cache directory. Builds that run side by side, such as the end-to-end tests, would otherwise race on the shared cache files, so an option gives each build its own subdirectory with its own lock. A native, MLIR or jar build of everything pays for these caches and gets nothing back, so the setting `incremental` decides whether one keeps them: off by default with `--optimize`, on otherwise and for `eco run`. The output is the same either way, so the setting has no part in the settings hash. A one-shot build still reads the module files an earlier build left, and changes none.
 
 ## Three hosts, one source
 
@@ -126,7 +126,7 @@ Code:
 - `compiler/src/Builder/Reporting/Exit.elm`: error reports.
 - `compiler/bin/index.js`: the loader of stage 1, which stock `elm make` builds and `compiler/scripts/post-process-stock-elm.js` links eco's JavaScript kernels into (`plans/stage1-direct-kernel-linking.md`).
 - `compiler/src-version/`: the version baseline. `compiler/CMakeLists.txt`: the self-compilation stages and the `build-xhr` and `build-kernel` roots.
-- Options: `--builddir`, `--no-cache`, `--config`, `--local-package`, `--kernel-package`.
+- Options: `--builddir`, `--no-cache`, `--incremental` (`Terminal/Make.elm`'s `incrementalByDefault`), `--config`, `--local-package`, `--kernel-package`.
 
 Documents:
 

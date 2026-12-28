@@ -687,9 +687,10 @@ else()
     set(_stage7a_time_prefix "")
     set(_stage7a_byproducts "")
 endif()
-# The native stages compile without the front end's caches of an earlier build (the fragment cache and the state file, which
-# are on by default). With them, a stage run again would take what it wrote before, and the fixed point would compare a
-# bundle with itself. The compilers that run on Node have no such caches.
+# The native stages compile without the front end's caches of an earlier build (the fragment cache and the state file). With
+# them, a stage run again would take what it wrote before, and the fixed point would compare a bundle with itself. A build with
+# --optimize keeps no caches by default (the setting `incremental`), and so writes no module files either; the file turns the
+# two caches off whatever that default is. The compilers that run on Node have no such caches.
 set(ECO_CACHES_OFF_CONFIG "${COMPILER_DIR}/cmake/bootstrap/caches-off.json")
 
 add_custom_command(

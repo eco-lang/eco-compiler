@@ -526,6 +526,10 @@ results ((Mono.MonoGraph g) as graph) =
         closureText : String -> Int -> AbiCloning.Row -> Slices.Memo -> ( String, Slices.Memo )
         closureText symbol ordinal r memo0 =
             let
+                print : AbiCloning.Fingerprint
+                print =
+                    r.instance.print ()
+
                 ( captures, memo1 ) =
                     typesText r.instance.captureTypes memo0
 
@@ -533,7 +537,7 @@ results ((Mono.MonoGraph g) as graph) =
                     typesText (r.instance.returnType :: r.instance.paramTypes) memo1
 
                 ( printed, memo3 ) =
-                    typesText (List.map Hash.value r.instance.print.types) memo2
+                    typesText (List.map Hash.value print.types) memo2
             in
             ( digest
                 [ symbol
@@ -545,7 +549,7 @@ results ((Mono.MonoGraph g) as graph) =
                     "own"
                 , captures
                 , params
-                , r.instance.print.text
+                , print.text
                 , printed
                 ]
             , memo3

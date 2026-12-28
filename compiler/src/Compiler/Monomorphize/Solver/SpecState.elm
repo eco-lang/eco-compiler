@@ -158,6 +158,7 @@ computedLine o =
 `CacheOff` where a record would not cover what the loop reads, or something else
 needs the specs to be translated:
 
+  - in a build that keeps nothing for a later one (`incremental` off);
   - without the solver engine or without stable names, or when the compiler has
     no build id or hash of its own executable;
   - with a spec budget, which makes a filing key depend on the specs before it;
@@ -178,8 +179,12 @@ modeFor ecoConfig =
         plain =
             Config.default.test
     in
+    -- The first two come first so that a build without the file does not ask for `executableHash`,
+    -- which can hash the whole executable.
     if
-        (ecoConfig.mono.engine == Config.EngineSolver)
+        ecoConfig.incremental
+            && (ecoConfig.names.specState /= Config.CacheOff)
+            && (ecoConfig.mono.engine == Config.EngineSolver)
             && ecoConfig.names.stable
             && (Eco.Hash.executableHash /= "")
             && (ecoConfig.mono.lss.maxSpecsPerGlobal <= 0)

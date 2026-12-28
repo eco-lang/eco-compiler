@@ -142,6 +142,14 @@ the places that reference it; 1 and 2 are the levels that
 above 0. `constThunksReport` prints a census of constant thunks on stderr; it is
 off in `default` and has no token.
 
+`incremental` decides whether a native, MLIR or jar build keeps what only a later
+build would use. Off, it writes no module files and no list of them, and uses
+neither the MLIR fragment cache nor the solver's state file, whatever
+`names.unitCache` and `names.specState` say. It still reads the module files an
+earlier build left. The output is the same either way, so the setting has no
+token. It is off in `default` and on in `devDefaults`; `Terminal.Make` turns it
+on for `eco run`. Builds of JavaScript and HTML ignore it.
+
 -}
 type alias EcoConfig =
     { inline : InlineConfig
@@ -180,6 +188,7 @@ type alias EcoConfig =
     , native : NativeConfig
     , names : NamesConfig
     , test : TestConfig
+    , incremental : Bool
     }
 
 
@@ -1034,6 +1043,7 @@ default =
     , native = defaultNative
     , names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = CacheOn, specState = CacheOn, cacheLimits = defaultCacheLimits }
     , test = { shuffle = 0, shuffleSolver = False, staleCheck = False, pruneDead = False, inject = 0, freshVars = False, permutePicks = 0, itemTimes = False, loopCheck = 0, loopSample = 0, loopDump = "" }
+    , incremental = False
     }
 
 
@@ -1051,8 +1061,9 @@ It is `default` with these settings changed:
     `cafMemo.hoist.constData`, `aggPromote`, `ctorInline`, `sretResults`,
     `psplitParams` and `sretFresh` are off: front-end passes that only make the
     program run faster. `inline.postMono` stays on.
+  - `incremental` is on: a dev build is one of many, each after a small edit.
 
-All of these but `native.optLevel` change `hash`, so the two modes have
+All of these but `native.optLevel` and `incremental` change `hash`, so the two modes have
 different cache keys.
 
 -}
@@ -1094,6 +1105,7 @@ devDefaults =
         , sretResults = False
         , psplitParams = False
         , sretFresh = False
+        , incremental = True
     }
 
 
@@ -1299,6 +1311,7 @@ decoderWith base =
         |> D.apply (D.optionalField "native" (nativeDecoder base.native) base.native)
         |> D.apply (D.optionalField "names" (namesDecoder base.names) base.names)
         |> D.apply (D.optionalField "test" (testDecoder base.test) base.test)
+        |> D.apply (D.optionalField "incremental" D.bool base.incremental)
 
 
 {-| Produces a decoder for the `test` object, each key falling back to `base`.
@@ -1794,7 +1807,7 @@ build's mode gets the same key as no file at all. No token comes from any
 `report` setting, `cafMemo.census`, `constThunksReport`, `hashedCensus`,
 `mono.diffDump`, `mono.validate`, `mono.limits`, `repr.validate`, `gc`, any
 `borrow` setting, any `native` setting, `monoKeysParts`, the dump files and the
-two caches of `names`, or any `test` setting but the two shuffles.
+two caches of `names`, `incremental`, or any `test` setting but the two shuffles.
 
 Many switches have a token only when on, some only when off, and many limits
 only when they differ from `default`. Among the engines, `EngineSolver` and

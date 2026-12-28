@@ -930,6 +930,7 @@ type alias Lookup =
 except that the cache is off where a unit's key does not cover its output, or where a
 reused unit would leave something out:
 
+  - in a build that keeps nothing for a later one (`incremental` off);
   - without a bundle, a unit has no fragment;
   - without a build id or hash of the running executable, the stamp does not name
     the compiler;
@@ -942,8 +943,12 @@ reused unit would leave something out:
 -}
 unitCacheMode : Config.EcoConfig -> Config.UnitCache
 unitCacheMode ecoConfig =
+    -- The first two come first so that a build without the cache does not ask for `executableHash`,
+    -- which can hash the whole executable.
     if
-        Config.bundleOn ecoConfig.names
+        ecoConfig.incremental
+            && (ecoConfig.names.unitCache /= Config.CacheOff)
+            && Config.bundleOn ecoConfig.names
             && (Eco.Hash.executableHash /= "")
             && (ecoConfig.repr.census == Nothing)
             && (ecoConfig.test.inject == 0)

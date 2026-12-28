@@ -1,7 +1,8 @@
 #!/bin/bash
 # fe-loop-run.sh ARM REFMLIR [REGVER]  — Phase 2 of benchmarks/fe-opt-loop.md:
 # three cold timed self-compiles of $BK/bin/$ARM, then determinism + fixed-point checks
-# (EXTRA_FLAGS="--no-cache" adds make flags, e.g. the S4 leg)
+# (EXTRA_FLAGS adds make flags). The timed runs keep no caches, as every build with --optimize does by default;
+# EXTRA_FLAGS="--incremental=on" times a cold build that writes them all (.ecot bytes are 0 without it)
 # and a one-line-per-run stat table (lss-loop-extract.sh stats + --stats phase split + .ecot bytes).
 set -u
 ARM=${1:?arm}; REFMLIR=${2:?reference mlir (fixed point)}; REGVER=${3:-$(cat "$(dirname "$0")/../version.txt")}

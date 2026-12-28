@@ -24,9 +24,12 @@ What the tests establish:
   - `Config.decoder` and `decoderWith Config.default` agree on an empty
     document.
   - `ECO_OPT_LEVEL` applied to `testBase` changes `native.optLevel` alone.
-  - Dev mode's defaults are `Config.default` with `native.optLevel` 0 and the
-    nine switches of `frontEndSwitches` off, and nothing else, so
-    `inline.postMono` stays on. The cache key differs between the modes.
+  - Dev mode's defaults are `Config.default` with `native.optLevel` 0, the
+    nine switches of `frontEndSwitches` off and `incremental` on, and nothing
+    else, so `inline.postMono` stays on. The cache key differs between the modes.
+  - `incremental` has no part in the cache key, since a build with it off must not
+    throw away the list of modules of a build with it on. The file sets it, and
+    `ECO_INCREMENTAL` or the flag sets it both ways.
   - For those switches and `native.optLevel`, a value from the file wins over
     either mode's default. So does one from the environment or the command
     line, tested for `mono.lss.enabled` and `native.optLevel`.
@@ -176,9 +179,35 @@ suite =
                     Config.devDefaults
                         |> withOptLevel Config.default.native.optLevel
                         |> withFrontEndSwitches True
+                        |> withIncremental False
                         |> Expect.equal Config.default
             , test "the cache keys of the two modes differ" <|
                 \_ -> Config.hash Config.devDefaults |> Expect.notEqual (Config.hash Config.default)
+            , test "dev mode keeps caches for the next build, optimized mode does not" <|
+                \_ ->
+                    ( Config.devDefaults.incremental, Config.default.incremental )
+                        |> Expect.equal ( True, False )
+            , test "incremental has no part in the cache key" <|
+                \_ ->
+                    [ Config.default, Config.devDefaults ]
+                        |> List.map (\cfg -> Config.hash (withIncremental True cfg) == Config.hash (withIncremental False cfg))
+                        |> Expect.equal [ True, True ]
+            , test "a file's incremental wins in either mode" <|
+                \_ ->
+                    [ decodeWith Config.default """{ "incremental": true }"""
+                    , decodeWith Config.devDefaults """{ "incremental": false }"""
+                    ]
+                        |> List.map (Result.map .incremental)
+                        |> Expect.equal [ Ok True, Ok False ]
+            , test "ECO_INCREMENTAL or --incremental wins in either mode" <|
+                \_ ->
+                    [ applySetting "ECO_INCREMENTAL" "1" Config.default
+                    , applySetting "ECO_INCREMENTAL" "on" Config.default
+                    , applySetting "ECO_INCREMENTAL" "0" Config.devDefaults
+                    , applySetting "ECO_INCREMENTAL" "off" Config.devDefaults
+                    ]
+                        |> List.map (Maybe.map .incremental)
+                        |> Expect.equal [ Just True, Just True, Just False, Just False ]
             , test "a file's switches win in dev mode" <|
                 \_ ->
                     decodeWith Config.devDefaults
@@ -238,6 +267,13 @@ withOptLevel level cfg =
             cfg.native
     in
     { cfg | native = { native | optLevel = level } }
+
+
+{-| Returns `cfg` with `incremental` set to `on`.
+-}
+withIncremental : Bool -> Config.EcoConfig -> Config.EcoConfig
+withIncremental on cfg =
+    { cfg | incremental = on }
 
 
 {-| Returns the nine front-end optimization switches that dev mode turns off, in a

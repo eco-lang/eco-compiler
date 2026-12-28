@@ -356,7 +356,7 @@ make =
                     )
                 |> Terminal.more
                     (Terminal.onOff "no-cache"
-                        "Do not write per-module caches (.eci/.eco/.ecot) or the local build state (d.dat); the next build sees nothing compiled by this one."
+                        "Do not write per-module caches (.eci/.eco/.ecot) or the local build state (d.dat); the next build sees nothing compiled by this one. For native, MLIR and jar output this is --incremental=off, and it wins over --incremental=on."
                     )
                 |> Make.addSettingFlags
     in

@@ -283,7 +283,9 @@ the one a stamp names. `paramCount` is the number of its parameters.
 arrow annotations, and `charFree` whether `rep` has no `Char` capture.
 `fpUnanimous` is whether every instance has `rep`'s fingerprint; it is kept up
 to date only while it and `unanimous` are both `True`, and once either is
-`False` the group is not used for a stamp.
+`False` the group is not used for a stamp. `repPrint` is `rep`'s fingerprint once
+an instance has been compared with it, so that it is made once and not for each
+instance, and `Nothing` before that.
 
 -}
 type alias LayoutGroup =
@@ -293,12 +295,17 @@ type alias LayoutGroup =
     , charFree : Bool
     , multi : Bool -- statistics only
     , fpUnanimous : Bool
+    , repPrint : Maybe Fingerprint
     , count : Int -- statistics only
     }
 
 
 {-| One closure as the index records it: its lambda id, its capture, parameter and
 return types, the names its captures have in its body, the fingerprint of its code, and where it is.
+
+`print` makes the fingerprint each time it is called. It walks the closure's whole
+body, and most closures are alone in their layout group and never need one. As it is a
+function, two instances cannot be compared with `==`.
 
 `topLevelSpec` is the SpecId whose function this closure is emitted as, set
 when the closure is the capture-free top-level expression of a definition or
@@ -311,7 +318,7 @@ type alias Instance =
     , captureNames : List Name
     , paramTypes : List Mono.MonoType
     , returnType : Mono.MonoType
-    , print : Fingerprint
+    , print : () -> Fingerprint
     , topLevelSpec : Maybe Mono.SpecId
     }
 
@@ -693,6 +700,11 @@ captures.
 collectClosure : Maybe Mono.SpecId -> Mono.ClosureInfo -> Mono.MonoExpr -> Mono.MonoType -> Collect -> Collect
 collectClosure topLevelSpec closureInfo body tipe acc =
     let
+        -- A name of its own, so that `print` does not hold on to `acc`.
+        names : PrintNames
+        names =
+            acc.names
+
         rows : List Row
         rows =
             case instanceMember closureInfo tipe of
@@ -706,7 +718,7 @@ collectClosure topLevelSpec closureInfo body tipe acc =
                         , captureNames = List.map (\( n, _, _ ) -> n) closureInfo.captures
                         , paramTypes = List.map Tuple.second closureInfo.params
                         , returnType = Mono.typeOf body
-                        , print = fingerprintWith acc.names closureInfo body
+                        , print = \() -> fingerprintWith names closureInfo body
                         , topLevelSpec =
                             if List.isEmpty closureInfo.captures then
                                 topLevelSpec
@@ -769,7 +781,8 @@ insertInstance inst buckets =
 layout, or puts it in a new group of its own, last, as representative.
 
 Joining a group marks it `multi` and, while `unanimous` and `fpUnanimous` both
-hold, compares the instance's fingerprint with the representative's.
+hold, compares the instance's fingerprint with the representative's. No other
+fingerprint is made.
 
 -}
 joinGroup : Instance -> List LayoutGroup -> List LayoutGroup
@@ -782,6 +795,7 @@ joinGroup inst groups =
               , charFree = not (List.any ((==) Mono.MChar) inst.captureTypes)
               , multi = False
               , fpUnanimous = True
+              , repPrint = Nothing
               , count = 1
               }
             ]
@@ -791,11 +805,29 @@ joinGroup inst groups =
                 let
                     uni1 =
                         g.unanimous && sameCaptureLayout g.rep inst
+
+                    ( fpUni1, repPrint1 ) =
+                        if g.fpUnanimous && uni1 then
+                            let
+                                repPrint : Fingerprint
+                                repPrint =
+                                    case g.repPrint of
+                                        Just made ->
+                                            made
+
+                                        Nothing ->
+                                            g.rep.print ()
+                            in
+                            ( inst.print () == repPrint, Just repPrint )
+
+                        else
+                            ( g.fpUnanimous, g.repPrint )
                 in
                 { g
                     | unanimous = uni1
                     , multi = True
-                    , fpUnanimous = g.fpUnanimous && (not uni1 || inst.print == g.rep.print)
+                    , fpUnanimous = fpUni1
+                    , repPrint = repPrint1
                     , count = g.count + 1
                 }
                     :: rest

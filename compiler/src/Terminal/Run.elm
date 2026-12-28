@@ -16,7 +16,7 @@ the program's arguments. `Terminal.Make.run` builds the program and starts it wi
 another executable, eco-run.
 
 The flags are some of `eco make`'s, and their values are read as `eco make` reads
-them. Here `--no-cache` also keeps eco-run from using its cache of compiled code,
+them. Here `--no-cache`, like `--incremental=off`, also keeps eco-run from using its cache of compiled code,
 and `--split-codegen` and `--parallel-opt` do not change how the program is run. A
 flag of `eco make` that is not among them, such as `--output`, is reported as unknown.
 
@@ -47,7 +47,7 @@ flags =
         |> Terminal.more (Terminal.flag "local-package" Make.localPackage "Resolve a package dependency from a local filesystem path (e.g. eco/kernel=../eco-kernel). May be given more than once.")
         |> Terminal.more (Terminal.flag "config" Make.configFlag "Path to an eco-config.json with tunable compiler settings (default: eco-config.json beside elm.json).")
         |> Terminal.more (Terminal.onOff "stats" "Print front-end timing stats to stderr before the program starts.")
-        |> Terminal.more (Terminal.onOff "no-cache" "Write no per-module caches (.eci/.eco/.ecot) or build state (d.dat), and keep no compiled-program cache for eco-run.")
+        |> Terminal.more (Terminal.onOff "no-cache" "Write no per-module caches (.eci/.eco/.ecot) or build state (d.dat), and keep no compiled-program cache for eco-run. The same as --incremental=off, and it wins over --incremental=on.")
         |> Make.addSettingFlags
 
 

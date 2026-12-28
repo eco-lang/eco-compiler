@@ -38,7 +38,8 @@ const { spawn, spawnSync } = require("child_process");
 const ECO = path.resolve(__dirname, "../../compiler/bin/index.js");
 const GUIDA = path.resolve(process.env.GUIDA_JS_PATH || path.join(__dirname, "../../build/compiler/build-xhr/bin/guida.js"));
 const APP_ELM_JSON = path.resolve(__dirname, "../elm/elm.json");
-const MAKE = ["make", "src/Main.elm", "--optimize", "--stats", "--output=out.mlir"];
+// An optimized build keeps its module files only with --incremental=on.
+const MAKE = ["make", "src/Main.elm", "--optimize", "--incremental=on", "--stats", "--output=out.mlir"];
 
 // ---- projects ----
 

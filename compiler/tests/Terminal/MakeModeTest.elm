@@ -21,6 +21,11 @@ What the tests establish:
   - Dev mode starts from `Config.devDefaults` and optimized mode from
     `Config.default`.
   - Jar output is always in optimized mode, and allows `--optimize --debug`.
+  - A native, MLIR or jar build keeps caches for the next build by default only
+    without `--optimize`, and `eco run` always. For a jar that differs from what its
+    mode's defaults say. A build's settings start from its mode's defaults with that
+    value. With the wrong one, a build of everything would pay for caches that nothing
+    reads, or each `eco run` would compile the whole program again.
   - `runLevel`: an optimized-mode build at the default level hands eco-run, the
     program that runs the MLIR, the code `-2` (`--optimize`), and a dev-mode or
     debug-mode build at its default level the code `-1` (no level). With either,
@@ -138,6 +143,39 @@ suite =
             \_ -> Make.modeDefaults Make.DevSettings |> Expect.equal Config.devDefaults
         , test "optimized mode starts from Config.default" <|
             \_ -> Make.modeDefaults Make.OptimizedSettings |> Expect.equal Config.default
+        , describe "incrementalByDefault: off with --optimize, but always on for eco run"
+            (List.concatMap
+                (\( kind, out ) ->
+                    List.map
+                        (\( debug, optimize, mode ) ->
+                            test (kind ++ " debug=" ++ boolStr debug ++ " optimize=" ++ boolStr optimize) <|
+                                \_ ->
+                                    Make.incrementalByDefault out mode
+                                        |> Expect.equal (kind == "run" || not optimize)
+                        )
+                        flagRows
+                )
+                (( "jar", Make.parseOutput "app.jar" ) :: outputs)
+            )
+        , describe "startSettings: the mode's defaults, with incremental as incrementalByDefault has it"
+            (List.concatMap
+                (\( kind, out ) ->
+                    List.map
+                        (\( debug, optimize, mode ) ->
+                            test (kind ++ " debug=" ++ boolStr debug ++ " optimize=" ++ boolStr optimize) <|
+                                \_ ->
+                                    let
+                                        defaults : Config.EcoConfig
+                                        defaults =
+                                            Make.modeDefaults (Make.settingsMode out mode)
+                                    in
+                                    Make.startSettings out mode (Make.settingsMode out mode)
+                                        |> Expect.equal { defaults | incremental = Make.incrementalByDefault out mode }
+                        )
+                        flagRows
+                )
+                (( "jar", Make.parseOutput "app.jar" ) :: outputs)
+            )
         , describe "modeBuildDir"
             [ test "optimized, no --builddir" <|
                 \_ -> Make.modeBuildDir Make.OptimizedSettings Nothing |> Expect.equal Nothing

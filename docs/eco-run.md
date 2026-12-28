@@ -14,7 +14,7 @@ read the warning under "Platform support" first.
 
 `eco run` takes the flags of `eco make` that choose how the program is built: `--optimize`,
 `--debug`, `--builddir=<name>`, `--local-package=<pkg=path>`, `--config=<file>`, `--stats`,
-`--no-cache`, and the settings flags (`--opt-level`/`-O`, `--mono-engine`, `--mono-lss`,
+`--no-cache`, and the settings flags (`--incremental`, `--opt-level`/`-O`, `--mono-engine`, `--mono-lss`,
 `--mono-lss-report`, `--inline-threshold`, `--inline-report`, `--borrow`). `--split-codegen` and
 `--parallel-opt` are accepted and ignored: they apply to `eco make` only. `--output`, `--report`,
 `--docs`, `--sourcemaps` and the other flags that only make sense for `eco make` are refused.
@@ -348,7 +348,7 @@ touched are compiled again; the block of stubs is rebuilt on every run. A hit sk
 unit. Each directory is capped at 1 GiB (`ECO_RUN_CACHE_MAX_SIZE=<n>[K|M|G]`); above the cap the
 least recently used entries go.
 
-`eco run --no-cache` uses no object cache, and no front-end caches either. `ECO_RUN_CACHE=0` turns
+`eco run --no-cache`, or `--incremental=off`, uses no object cache, and no front-end caches either. `ECO_RUN_CACHE=0` turns
 off only the object cache. `ECO_RUN_CACHE_REPORT=<file>` appends one line per cache decision to
 the file. `eco-run --verbose` prints `eco-run: cache: ...` lines. To clear the cache, delete the
 `jit-cache` folder, or `eco-stuff`. `eco-run` alone has no cache unless it is given

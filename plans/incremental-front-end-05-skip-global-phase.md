@@ -1522,8 +1522,8 @@ than those collected again, which closes the open point of S11.
 
 Output against the step before, for each of the two: 1,958 programs and the self-compile equal.
 Full build of the compiler, caches off, idle machine, two rounds: S12 52.1 and 51.4 s, S13 52.5 and 52.4, S14 52.4 and
-52.5; peak memory 7.04, 7.22 and 7.24 GB. S13's fingerprints of all closures cost 1.0 s of global optimization. Open, for
-S15: compute them on need in a build that stores no facts.
+52.5; peak memory 7.04, 7.22 and 7.24 GB. S13's fingerprints of all closures cost 1.0 s of global optimization. Closed
+2026-12-28: they are computed on need in every build (`incremental-build-costs-00-master.md`, step 6).
 
 ### S16 as built (2026-12-26)
 

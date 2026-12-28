@@ -96,7 +96,8 @@ Flag syntax, from `compiler/src/Terminal/Terminal/Chomp.elm:404-442`: a value fl
 | `--refresh-registry` | on/off; off | Ignores the 30-minute registry TTL (`Registry.ForceRefresh`) | compiler/src/Terminal/Main.elm:300; compiler/src/Builder/Deps/Registry.elm:94 |
 | `--config` | any non-empty path; default `<root>/eco-config.json` | Path to the tunable `eco-config.json` (see §3). A missing explicit path is a hard error; a missing default file is silently ignored | compiler/src/Terminal/Main.elm:304; compiler/src/Builder/Eco/Config.elm:36-72 |
 | `--stats` | on/off; off | Collects front-end per-phase and per-module timing stats and prints them to stderr | compiler/src/Terminal/Main.elm:309 |
-| `--no-cache` | on/off; off | Writes no per-module caches and no local build state, and turns `names.unitCache` and `names.specState` off | compiler/src/Terminal/Main.elm |
+| `--no-cache` | on/off; off | Writes no per-module caches and no local build state. For native, MLIR and jar output it is `--incremental=off`, and wins over `--incremental=on` | compiler/src/Terminal/Main.elm |
+| `--incremental` | on/off value; off with `--optimize`, on without it and for `eco run` | `incremental`: whether a native, MLIR or jar build keeps caches for the next build. Off compiles everything once and is the fastest build from nothing; the output is the same either way. JavaScript and HTML output ignore it | compiler/src/Builder/Eco/Config.elm (`subset`), compiler/src/Terminal/Make.elm (`incrementalByDefault`) |
 | `--opt-level`, `-O` | `0`..`3`; 0 in dev mode, 2 with `--optimize` | `native.optLevel`: the LLVM optimization level of native output. `-O2`, `-O=2` and `-O 2` are `--opt-level=2` (`Chomp.expandShortFlags`) | compiler/src/Builder/Eco/Config.elm (`subset`) |
 | `--split-codegen` | int >= 0; 0 | `native.splitCodegen`: partitions native output is lowered in, in parallel. `0` chooses, `1` splits nothing | compiler/src/Builder/Eco/Config.elm |
 | `--parallel-opt` | `none\|dev\|cgu`; cgu | `native.parallelOpt`: how a split program is optimized | compiler/src/Builder/Eco/Config.elm |
@@ -108,8 +109,9 @@ Flag syntax, from `compiler/src/Terminal/Terminal/Chomp.elm:404-442`: a value fl
 | `--borrow` | `on\|off\|rc`; off | `borrow.enabled` (and `borrow.reify` for `rc`) | compiler/src/Builder/Eco/Config.elm |
 
 **`run` flags**: those of `make` that choose how the program is built, with the same meaning:
-`--debug`, `--optimize`, `--builddir`, `--local-package`, `--config`, `--stats`, `--no-cache` (also
-no object cache for `eco-run`), `--opt-level`/`-O` (the level every unit is lowered at),
+`--debug`, `--optimize`, `--builddir`, `--local-package`, `--config`, `--stats`, `--no-cache` and
+`--incremental=off` (also no object cache for `eco-run`; `eco run` is incremental by default, with
+`--optimize` too), `--opt-level`/`-O` (the level every unit is lowered at),
 `--mono-engine`, `--mono-lss`, `--mono-lss-report`, `--inline-threshold`, `--inline-report`,
 `--borrow`. `--split-codegen` and `--parallel-opt` are accepted and ignored. The output-only flags
 (`--output`, `--report`, `--docs`, `--sourcemaps`, ...) are refused. For `eco run`, `--optimize`
@@ -182,6 +184,7 @@ All reads go through `Utils.envLookupEnv`, which reads eco/system's `System.envi
 | `ECO_INLINE_THRESHOLD` | `--inline-threshold` | int >= 0; 10 | `inline.preMonoThreshold`, `inline.postMonoThreshold` and `inline.etaThreshold` together; `0` means no inlining |
 | `ECO_REPORT_INLINE` | `--inline-report` | switch; off | `inline.report` (no-hash) |
 | `ECO_BORROW` | `--borrow` | switch, or `rc`; off | `borrow.enabled`; `rc` also sets `borrow.reify` to `rc` (no-hash) |
+| `ECO_INCREMENTAL` | `--incremental` | switch; off with `--optimize`, on without it and for `eco run` | `incremental` (no-hash) |
 
 #### 2b. Diagnostics (environment only)
 
@@ -252,8 +255,9 @@ All reads go through `Utils.envLookupEnv`, which reads eco/system's `System.envi
 | `aggPromote`, `ctorInline`, `sretResults`, `psplitParams`, `sretFresh`, `sretTailFuncs`, `stringLengthOp`, `appendSplit`, `stringOrderIntrinsic`, `valueEq`, `hashIntrinsic`, `hashedSpine`, `kernelGcLeaf`, `callPurityAttrs` | bool; all true (in dev mode `aggPromote`, `ctorInline`, `sretResults`, `psplitParams` and `sretFresh` are false) | Top-level code-generator rewrites (`Compiler.Config.EcoConfig` documents each) | compiler/src/Compiler/Config.elm |
 | `projectionLayouts` | bool; false | **JSON-only (no env var); on in the JVM profile.** Gives every `eco.project.record/custom/tuple2/tuple3` a `layout` attribute (the slot kinds of the object read), which the JVM backend keys its per-layout classes by and the native lowering ignores; hash token `playout=1` only when on, so default MLIR and the default settings hash are unchanged (JVM_CGEN_009) | compiler/src/Compiler/Config.elm; compiler/src/Compiler/GenerateMlir/Ops.elm (`withLayout`) |
 | `hashedCensus`, `constThunksReport` | false / false | Censuses on stderr | compiler/src/Compiler/Config.elm |
-| `names.unitCache` | `"on"` / `"off"` / `"verify"`; `"on"` | Whether a native or MLIR build takes the MLIR of unchanged output units from the last builds' (`eco-stuff/…/mlir-cache`). `"verify"` makes every unit and fails if the cache holds another under its key. Off on a host without an executable (Node), and with `--no-cache` | compiler/src/Compiler/Config.elm (`NamesConfig`) |
-| `names.specState` | `"on"` / `"off"` / `"verify"`; `"on"` | The same for the specializations of the monomorphizer, from the state file of the last build (`mlir-cache` too) | compiler/src/Compiler/Config.elm (`NamesConfig`) |
+| `incremental` | bool; false with `--optimize`, true without it and for `eco run` | Whether a native, MLIR or jar build writes its module files (`.eci`, `.ecot`, and their list in `d.dat`) and uses `names.unitCache` and `names.specState`. Off, it still reads the module files that an earlier build left, and changes none of them | compiler/src/Compiler/Config.elm (`EcoConfig`), compiler/src/Terminal/Make.elm |
+| `names.unitCache` | `"on"` / `"off"` / `"verify"`; `"on"` | Only in an incremental build (`incremental`). Whether a native or MLIR build takes the MLIR of unchanged output units from the last builds' (`eco-stuff/…/mlir-cache`). `"verify"` makes every unit and fails if the cache holds another under its key. Off on a host without an executable (Node), and with `--no-cache` | compiler/src/Compiler/Config.elm (`NamesConfig`) |
+| `names.specState` | `"on"` / `"off"` / `"verify"`; `"on"` | Only in an incremental build. The same for the specializations of the monomorphizer, from the state file of the last build (`mlir-cache` too) | compiler/src/Compiler/Config.elm (`NamesConfig`) |
 | `names.cacheMaxKB`, `names.cacheGraceMinutes` | 524288 / 1440 | The most that a build leaves in `mlir-cache`, in kilobytes (0: nothing is ever removed), and how long a file that none of the last three builds of an entry point used is kept after it was written. A build that finds a file which its last three builds did not use starts that time again | compiler/src/Compiler/Config.elm (`CacheLimits`) |
 | `constThunks` | 0..2; 2 | Constant-thunk folding level | compiler/src/Compiler/Config.elm |
 | `gc.{preLink,report}` | true / false | The pre-link collection and its report line | compiler/src/Compiler/Config.elm |

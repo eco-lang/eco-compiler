@@ -434,7 +434,7 @@ check monoGraph =
                 Just node ->
                     AbiCloning.rowsOfNode names holder node
                         |> List.filter (\row -> row.member == member && not row.adopted)
-                        |> List.map (\row -> row.instance.print)
+                        |> List.map (\row -> row.instance.print ())
 
                 Nothing ->
                     []

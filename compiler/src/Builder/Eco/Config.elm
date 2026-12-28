@@ -280,6 +280,9 @@ both set:
   - `--borrow` / `ECO_BORROW`: `borrow.enabled`; `rc` turns it on with
     `borrow.reify` `rc`, on turns it on with `off`, and off turns it off and
     leaves `borrow.reify` as it was.
+  - `--incremental` / `ECO_INCREMENTAL`: `incremental`, on or off. The flag takes
+    a value, because the default differs between builds and a switch could only
+    turn it on.
 
 -}
 subset : List Setting
@@ -331,6 +334,10 @@ subset =
                                     updateBorrow (\b -> { b | enabled = False })
                             )
       }
+    , boolSetting (valueFlag "incremental" "on-or-off" "Keep caches that make the next build faster, on or off (default off with --optimize, on in dev mode and for eco run). Off compiles everything once, fastest; the output is the same either way.")
+        "ECO_INCREMENTAL"
+        "incremental"
+        (\b cfg -> { cfg | incremental = b })
     ]
 
 

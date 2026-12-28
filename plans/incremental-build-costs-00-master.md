@@ -1,6 +1,7 @@
 ---
-status: not-started
+status: partial
 updated: 2026-12-28
+remaining: "steps 0 to 9 and the light checks of step 10 are done; the bootstrap, full, the eco run E2E targets, full-jvm, the heap-validate build and a self-build session for the history await the user's go"
 ---
 
 # Incremental build costs: the `incremental` setting
@@ -411,6 +412,31 @@ module caches it wrote, it checks:
    the fixed point a stronger check. (That they reused stage 7a's files was read from the CMake
    file, not observed.)
 6. A self-build session for the history (`selfbuild.sh`), after the bootstrap.
+
+## As built (2026-12-28)
+
+Built on top of the spooky-relations work, from this text: the reference diff was not on the machine.
+Differences from the steps:
+
+- `Compiler/MonoOpt/LambdaHome.elm`, `check`, reads `Instance.print` too (step 6). It runs only
+  under `mono.validate`.
+- In step 6 `print` closes over the names and not over the collector, which holds every row.
+- `test/scripts/check-relations.py` sets `ECO_INCREMENTAL` too (step 8). It is newer than this
+  plan and builds with `--optimize` and the unit cache on.
+
+Self-compile of one frozen source, one run each, by the method of step 0 in a project folder of its
+own. All outputs are the same bytes (24,607,656), before and after.
+
+| Build | Before | After |
+|---|---|---|
+| Default, cold | 91.0 s | 75.9 s |
+| `--no-cache`, cold | 76.1 s | |
+| `--incremental=on`, cold | | 90.9 s |
+| `--incremental=on`, warm | | 18.0 s, 546 units and 57,359 specs taken |
+| Default, over those caches | | 49.0 s, none of 1,765 files changed |
+
+Global optimization: 2.3 to 1.2 s. The compiler built from the changed source compiles that source to
+the bytes that the compiler before it made.
 
 ## Tried and not kept
 

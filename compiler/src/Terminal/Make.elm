@@ -8,7 +8,7 @@ module Terminal.Make exposing
     , addSettingFlags, settingsChomper, shortFlags
     , kernelPackage, parseKernelPackage
     , localPackage, parseLocalPackage
-    , DesiredMode(..), SettingsMode(..), getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, modeBuildDir, runLevel
+    , DesiredMode(..), SettingsMode(..), getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, startSettings, incrementalByDefault, modeBuildDir, runLevel
     )
 
 {-| The `eco make` command: it compiles a project's Elm code and writes the
@@ -52,7 +52,8 @@ A _build dir_ is a name, given with `--builddir`, for a subdirectory of
 side by side. Nothing keeps two builds out of the same directory: no lock is
 taken. Builds in dev mode (`SettingsMode`) keep their caches in a folder `dev`
 inside the build dir, or inside the project's own cache folder when no build dir
-is given.
+is given. A build with the setting `incremental` off, as with `--optimize` it is by
+default, writes no such caches (`incrementalByDefault`).
 
 Most of the file is the chain of steps from the flags to a finished build, and
 the parsers for the flags' values.
@@ -97,7 +98,7 @@ the parsers for the flags' values.
 
 # Build Modes
 
-@docs DesiredMode, SettingsMode, getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, modeBuildDir, runLevel
+@docs DesiredMode, SettingsMode, getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, startSettings, incrementalByDefault, modeBuildDir, runLevel
 
 -}
 
@@ -337,7 +338,8 @@ type SettingsMode
 
 
 {-| Everything about the build that the output step needs once the files are built.
-`paths` are the files as typed, and `noCache` is `--no-cache`. Under `eco run`
+`paths` are the files as typed. `noCache` says that the build keeps nothing for a
+later one, by `--no-cache` or with `incremental` off (`loadDetailsAndBuild`). Under `eco run`
 the first path is the name the program is started under, its `argv[0]`.
 -}
 type alias BuildContext =
@@ -430,25 +432,35 @@ runHelpWithScope root paths style stats noCache desiredMode mode withSourceMaps 
         )
 
 
-{-| Loads the eco config, starting from the defaults of `mode` and, for jar
-output, forced to the JVM profile (`EcoConfigLoader.loadForJar`), and the
-project details, then builds.
+{-| Loads the eco config, starting from `startSettings` and, for jar output,
+forced to the JVM profile (`EcoConfigLoader.loadForJar`), and the project
+details, then builds.
+
+The build writes no caches with `noCache`, and on the typed path
+(`shouldUseTypedOpt`) also with `incremental` off. JavaScript and HTML output
+ignore `incremental`.
+
 -}
 loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> SettingsMode -> Task Exit.Make (Maybe RunLaunch)
 loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode mode =
     (case maybeOutput of
         Just (Jar _) ->
-            EcoConfigLoader.loadForJar (modeDefaults mode) configSource root
+            EcoConfigLoader.loadForJar (startSettings maybeOutput desiredMode mode) configSource root
 
         _ ->
-            EcoConfigLoader.load (modeDefaults mode) configSource root
+            EcoConfigLoader.load (startSettings maybeOutput desiredMode mode) configSource root
     )
         |> Task.andThen
             (\ecoConfig ->
+                let
+                    oneShot : Bool
+                    oneShot =
+                        noCache || (shouldUseTypedOpt maybeOutput && not ecoConfig.incremental)
+                in
                 FEStats.withPhase stats
                     FEStats.PhaseDeps
                     (Task.eio Exit.MakeBadDetails (Details.load style scope root maybeBuildDir (Just (Config.hash ecoConfig)) maybeKernelPackage (shouldUseTypedOpt maybeOutput) showPackageErrors localPackages registryPolicy))
-                    |> Task.andThen (buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode)
+                    |> Task.andThen (buildWithDetails root paths style stats oneShot withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode)
             )
 
 
@@ -473,19 +485,14 @@ buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybe
                 |> Task.andThen (handleArtifacts ctx)
 
 
-{-| Returns the configuration with the MLIR fragment cache and the monomorphizer's
-state file turned off when `noCache` is set, and unchanged otherwise. Neither
-setting has a part in `Config.hash`.
+{-| Returns the configuration with `incremental` turned off when `noCache` is set, and
+unchanged otherwise. That turns off the MLIR fragment cache and the monomorphizer's
+state file. The setting has no part in `Config.hash`.
 -}
 withoutCaches : Bool -> Config.EcoConfig -> Config.EcoConfig
 withoutCaches noCache ecoConfig =
-    let
-        names : Config.NamesConfig
-        names =
-            ecoConfig.names
-    in
     if noCache then
-        { ecoConfig | names = { names | unitCache = Config.CacheOff, specState = Config.CacheOff } }
+        { ecoConfig | incremental = False }
 
     else
         ecoConfig
@@ -1118,6 +1125,37 @@ modeDefaults mode =
 
         OptimizedSettings ->
             Config.default
+
+
+{-| Returns the settings a build starts from: its mode's defaults (`modeDefaults`) with
+`incremental` as `incrementalByDefault` has it.
+-}
+startSettings : Maybe Output -> DesiredMode -> SettingsMode -> Config.EcoConfig
+startSettings maybeOutput desiredMode mode =
+    let
+        defaults : Config.EcoConfig
+        defaults =
+            modeDefaults mode
+    in
+    { defaults | incremental = incrementalByDefault maybeOutput desiredMode }
+
+
+{-| Tells whether a build keeps caches for a later one unless told otherwise. It does
+without `--optimize`, and always under `eco run`, since a program is run again and
+again. It goes by the flag and not by the `SettingsMode`, because a jar has optimized
+settings with or without `--optimize`.
+-}
+incrementalByDefault : Maybe Output -> DesiredMode -> Bool
+incrementalByDefault maybeOutput desiredMode =
+    case ( maybeOutput, desiredMode ) of
+        ( Just (Run _), _ ) ->
+            True
+
+        ( _, Prod _ ) ->
+            False
+
+        _ ->
+            True
 
 
 {-| Returns the build dir a mode keeps its build state in, given the build's own.

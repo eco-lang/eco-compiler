@@ -29,6 +29,9 @@ import subprocess
 import sys
 import time
 
+# An optimized build keeps caches only when it is asked to (the setting `incremental`), and this gate is about them.
+os.environ["ECO_INCREMENTAL"] = "1"
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 OFF = {"names": {"specState": "off", "unitCache": "off"}}
 ON = {"names": {"specState": "on", "unitCache": "off"}}
