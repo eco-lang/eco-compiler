@@ -53,6 +53,7 @@ import Data.Map
 import Data.NonEmptyList as NE
 import Dict
 import Hash
+import Kv exposing (Kv)
 import System.Crash
 
 
@@ -67,48 +68,95 @@ type alias CustomType =
     ( ModuleName.Canonical, Name, List Mono.MonoType )
 
 
-{-| Returns `acc` with every `MCustom` type found in `monoType` added, including
-those nested in type arguments, list elements, tuples, record fields and
-function types.
-
-A custom type already in `acc` is not entered again, so its arguments are only
-walked the first time it is met.
-
+{-| The layout map still chooses the first representative and the order in
+which constructor shapes are built. The exact-type set is only a shortcut:
+within one traversal the map grows monotonically, so revisiting the same
+composite cannot contribute any new custom types. Never enumerate this set.
 -}
-collectCustomTypesFromMonoType : Mono.MonoType -> Mono.LayoutMap CustomType -> Mono.LayoutMap CustomType
-collectCustomTypesFromMonoType monoType acc =
-    case monoType of
-        Mono.MCustom home name args ->
-            if Mono.layoutMapMember monoType acc then
+type alias Collected =
+    { layouts : Mono.LayoutMap CustomType
+    , seen : Kv Mono.MonoType ()
+    }
+
+
+emptyCollection : Collected
+emptyCollection =
+    { layouts = Mono.layoutMapEmpty, seen = Kv.empty }
+
+
+{-| Collect custom types from a type and its children. Only a new custom
+layout needs to contribute its arguments, even on an exact-type miss.
+-}
+collectCustomTypesFromMonoType : Mono.MonoType -> Collected -> Collected
+collectCustomTypesFromMonoType monoType previous =
+    if isLeaf monoType || Kv.member monoType previous.seen then
+        previous
+
+    else
+        let
+            acc =
+                { previous | seen = Kv.insert monoType () previous.seen }
+        in
+        case monoType of
+            Mono.MCustom home name args ->
+                if Mono.layoutMapMember monoType acc.layouts then
+                    acc
+
+                else
+                    List.foldl (\t a -> collectCustomTypesFromMonoType (Hash.value t) a)
+                        { acc | layouts = Mono.layoutMapInsert monoType ( home, name, List.map Hash.value args ) acc.layouts }
+                        args
+
+            Mono.MList elem ->
+                collectCustomTypesFromMonoType (Hash.value elem) acc
+
+            Mono.MTuple elementTypes ->
+                List.foldl (\t a -> collectCustomTypesFromMonoType (Hash.value t) a) acc (Mono.tupleToList elementTypes)
+
+            Mono.MRecord fields ->
+                Dict.foldl (\_ t a -> collectCustomTypesFromMonoType (Hash.value t) a) acc fields
+
+            Mono.MFunction _ argTypes resultType ->
+                List.foldl (\t a -> collectCustomTypesFromMonoType (Hash.value t) a)
+                    (collectCustomTypesFromMonoType (Hash.value resultType) acc)
+                    argTypes
+
+            _ ->
                 acc
 
-            else
-                List.foldl (\t a -> collectCustomTypesFromMonoType (Hash.value t) a)
-                    (Mono.layoutMapInsert monoType ( home, name, List.map Hash.value args ) acc)
-                    args
 
-        Mono.MList elem ->
-            collectCustomTypesFromMonoType (Hash.value elem) acc
+isLeaf : Mono.MonoType -> Bool
+isLeaf t =
+    case t of
+        Mono.MInt ->
+            True
 
-        Mono.MTuple elementTypes ->
-            List.foldl (\t a -> collectCustomTypesFromMonoType (Hash.value t) a) acc (Mono.tupleToList elementTypes)
+        Mono.MFloat ->
+            True
 
-        Mono.MRecord fields ->
-            Dict.foldl (\_ t a -> collectCustomTypesFromMonoType (Hash.value t) a) acc fields
+        Mono.MBool ->
+            True
 
-        Mono.MFunction _ argTypes resultType ->
-            List.foldl (\t a -> collectCustomTypesFromMonoType (Hash.value t) a)
-                (collectCustomTypesFromMonoType (Hash.value resultType) acc)
-                argTypes
+        Mono.MChar ->
+            True
+
+        Mono.MString ->
+            True
+
+        Mono.MUnit ->
+            True
+
+        Mono.MVar _ _ ->
+            True
 
         _ ->
-            acc
+            False
 
 
 {-| Returns `acc` with every `MCustom` type found in the types along `path` added:
 the root's type and the result type of each step.
 -}
-collectCustomTypesFromPath : Mono.MonoPath -> Mono.LayoutMap CustomType -> Mono.LayoutMap CustomType
+collectCustomTypesFromPath : Mono.MonoPath -> Collected -> Collected
 collectCustomTypesFromPath path acc =
     case path of
         Mono.MonoRoot _ rootType ->
@@ -135,34 +183,11 @@ destructuring paths and decision-tree paths. A record or tuple construction's
 or record update's own type already holds its field or element types.
 
 -}
-collectCustomTypesFromExpr : Mono.MonoExpr -> Mono.LayoutMap CustomType -> Mono.LayoutMap CustomType
+collectCustomTypesFromExpr : Mono.MonoExpr -> Collected -> Collected
 collectCustomTypesFromExpr expr acc =
     let
-        exprType =
-            Mono.typeOf expr
-
         accWithType =
-            case exprType of
-                Mono.MInt ->
-                    acc
-
-                Mono.MFloat ->
-                    acc
-
-                Mono.MBool ->
-                    acc
-
-                Mono.MChar ->
-                    acc
-
-                Mono.MString ->
-                    acc
-
-                Mono.MUnit ->
-                    acc
-
-                _ ->
-                    collectCustomTypesFromMonoType exprType acc
+            collectCustomTypesFromMonoType (Mono.typeOf expr) acc
     in
     case expr of
         Mono.MonoLiteral _ _ ->
@@ -274,7 +299,7 @@ collectCustomTypesFromExpr expr acc =
 paths it tests and in its inline leaf expressions. A leaf that jumps to a shared
 branch adds nothing; the branch itself is walked with the `case` expression.
 -}
-collectCustomTypesFromDecider : Mono.Decider Mono.MonoChoice -> Mono.LayoutMap CustomType -> Mono.LayoutMap CustomType
+collectCustomTypesFromDecider : Mono.Decider Mono.MonoChoice -> Collected -> Collected
 collectCustomTypesFromDecider decider acc =
     case decider of
         Mono.Leaf choice ->
@@ -306,7 +331,7 @@ collectCustomTypesFromDecider decider acc =
 {-| Returns `acc` with every `MCustom` type found in the types along the
 decision-tree path `dtPath` added.
 -}
-collectCustomTypesFromDtPath : Mono.MonoDtPath -> Mono.LayoutMap CustomType -> Mono.LayoutMap CustomType
+collectCustomTypesFromDtPath : Mono.MonoDtPath -> Collected -> Collected
 collectCustomTypesFromDtPath dtPath acc =
     case dtPath of
         Mono.DtRoot _ rootType ->
@@ -324,7 +349,7 @@ collectCustomTypesFromDtPath dtPath acc =
 {-| Returns every distinct `MCustom` type found in `nodes`, in their declared
 types and, for nodes that have one, in their bodies. Empty slots are skipped.
 -}
-collectAllCustomTypes : Array (Maybe Mono.MonoNode) -> Mono.LayoutMap CustomType
+collectAllCustomTypes : Array (Maybe Mono.MonoNode) -> Collected
 collectAllCustomTypes nodes =
     Array.foldl
         (\maybeNode acc ->
@@ -368,7 +393,7 @@ collectAllCustomTypes nodes =
                             collectCustomTypesFromExpr expr
                                 (collectCustomTypesFromMonoType monoType acc)
         )
-        Mono.layoutMapEmpty
+        emptyCollection
         nodes
 
 
@@ -660,7 +685,7 @@ computeCtorShapesForGraph globalTypeEnv roots nodes =
         ( direct, directFieldTypes ) =
             Mono.layoutMapFoldl processCustomType
                 ( Mono.layoutMapEmpty, [] )
-                customTypes
+                customTypes.layouts
     in
     closeOverFields shapesFor directFieldTypes direct
 
@@ -679,7 +704,7 @@ closeOverFields shapesFor pending acc =
         t :: rest ->
             let
                 found =
-                    collectCustomTypesFromMonoType t Mono.layoutMapEmpty
+                    collectCustomTypesFromMonoType t emptyCollection
 
                 ( acc1, newFieldTypes ) =
                     Mono.layoutMapFoldl
@@ -698,7 +723,7 @@ closeOverFields shapesFor pending acc =
                                         ( a, more )
                         )
                         ( acc, [] )
-                        found
+                        found.layouts
             in
             closeOverFields shapesFor (newFieldTypes ++ rest) acc1
 
