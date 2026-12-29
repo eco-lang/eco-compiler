@@ -489,10 +489,9 @@ public:
     StackUnwind::Context* hostBoundary() const { return host_boundary_; }
     void setHostBoundary(StackUnwind::Context* ctx) { host_boundary_ = ctx; }
     // The GC stack walk's floor (HEAP_101): an address in the frame of eco::runProgram's runWithWalkFloor
-    // (around initGlobals and around main), or 0. While it is set, a frame-record walk and the check walks stop
-    // at the first frame whose sp is above it, and a walk that ends below it, at a frame no unwinder can step or
-    // at an outermost frame, is fatal. Mutator only, like
-    // setHostBoundary.
+    // (around initGlobals and around main), or 0. While it is set, every walk stops at the first frame whose sp is
+    // above it, and a frame-record or check walk that ends below it, at a frame no unwinder can step or at an
+    // outermost frame, is fatal. Mutator only, like setHostBoundary.
     void setStackWalkFloor(uintptr_t floor) { stack_walk_floor_ = floor; }
     uintptr_t stackWalkFloor() const { return stack_walk_floor_; }
     // The resolver's check walk (HEAP_101): unless walk checking is on (ECO_GC_WALK_CHECK=1, or an

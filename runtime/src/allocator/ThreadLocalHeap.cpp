@@ -1566,10 +1566,9 @@ const StackUnwind::StackBounds& ThreadLocalHeap::stackBoundsForWalk() {
 
 // The GC stack walk (HEAP_020, HEAP_101). In a process with JIT code (`JitCode::any()`, Linux x86-64) the walk is a
 // Fast one: it leaves the JIT frames that have a stack-map record by their frame record and steps every other frame
-// with the private libunwind copy, so its cost does not depend on how many JIT FDEs are registered; it stops at the
-// walk floor that eco::runProgram sets around the program's main. Elsewhere it steps every frame with the unwinder,
-// as it always did. In check mode (`walkCheckEnabled`) the other walk runs too, from the same start, and the two
-// are compared.
+// with the private libunwind copy, so its cost does not depend on how many JIT FDEs are registered. Elsewhere it steps
+// every frame with the unwinder. Both stop at the walk floor that eco::runProgram sets around the program's main. In
+// check mode (`walkCheckEnabled`) the other walk runs too, from the same start, and the two are compared.
 ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap() {
     StackWalkCounts counts;
     // The one check per walk that the stack map is indexed, and the one snapshot of its sections this
@@ -1606,10 +1605,10 @@ ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap(
     const bool jit = ECO_FP_WALK && JitCode::any();
     const bool checking = walkCheckEnabled();
     WalkOptions opts;
-    if (jit || checking) {
-        opts.floor = stack_walk_floor_;
-        if (ECO_FP_WALK) opts.bounds = stackBoundsForWalk();
-    }
+    // Every walk stops at the floor. An unwinder walk that went on would reach the thread's entry function, which may
+    // have no unwind information (musl's `start`), and libunwind searches all of .eh_frame for such an address.
+    opts.floor = stack_walk_floor_;
+    if (ECO_FP_WALK && (jit || checking)) opts.bounds = stackBoundsForWalk();
 
     Allocator& alloc = Allocator::instance();
     StackWalkCheck::Trace keptTrace;
