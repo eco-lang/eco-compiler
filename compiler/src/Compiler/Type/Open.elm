@@ -37,17 +37,19 @@ import Utils.Main as Utils
 content is the ground type `id`, by the type's outermost level. The rank, mark
 and copy stay as they are.
 
-An alias's arguments are made first, and its body is then built over those same
-variables, as `fromCanType` builds a written use of the alias: what the solver
-learns of an argument it learns of the body.
+An alias's arguments are made first. If `copies` is `Vars.Joined`, its body is
+then built over those same variables, as `fromCanType` builds a written use of
+the alias: what the solver learns of an argument it learns of the body. If it is
+`Vars.Separate`, the body has variables of its own, as the body of a use that
+`Compiler.Type.Instantiate` converts does. The parts pass `copies` on.
 
 -}
-open : Vars.Variable -> Vars.Descriptor -> Int -> List Vars.Variable -> IO.State -> ( List Vars.Variable, IO.State )
-open variable desc id vars s0 =
+open : Vars.Variable -> Vars.Descriptor -> Vars.Copies -> Int -> List Vars.Variable -> IO.State -> ( List Vars.Variable, IO.State )
+open variable desc copies id vars s0 =
     let
         ground : Int -> List Vars.Variable -> IO.State -> ( Vars.Variable, List Vars.Variable, IO.State )
         ground i vs s =
-            make desc.rank (Ground.contentOf i s.ground) vs s
+            make desc.rank (Ground.contentOf copies i s.ground) vs s
 
         ( content, vars1, s1 ) =
             case Ground.child id s0.ground of
@@ -96,11 +98,11 @@ open variable desc id vars s0 =
                             traverse (named ground) args vars s0
 
                         ( bodyVar, vs2, s3 ) =
-                            case maybeSource of
-                                Just source ->
-                                    fromCanType desc.rank (Dict.fromList argVars) source vs1 s2
+                            case ( copies, maybeSource ) of
+                                ( Vars.Joined, Just source ) ->
+                                    fromCanType copies desc.rank (Dict.fromList argVars) source vs1 s2
 
-                                Nothing ->
+                                _ ->
                                     ground body vs1 s2
                     in
                     ( Vars.Alias home name argVars bodyVar, vs2, s3 )
@@ -111,18 +113,45 @@ open variable desc id vars s0 =
 {-| Returns a variable for the written type `tipe`, with its type variables taken
 from `flexVars` and each structure a new variable at `rank`.
 
-A use of a ground alias is one variable, `Vars.Ground`. Any other alias use is
+A use of a ground alias is one `Vars.Ground` variable. Any other alias use is
 written out: the arguments first, then the body, which for a `Holey` one has only
-the alias's own arguments in scope. A type variable or record extension missing
-from `flexVars` crashes.
+the alias's own arguments in scope. Where the body names a parameter, `copies`
+says whether the argument's variable is used again or the argument is converted
+again. A type variable or record extension missing from `flexVars` crashes.
 
 -}
-fromCanType : Int -> Dict Name Vars.Variable -> Can.Type Name -> List Vars.Variable -> IO.State -> ( Vars.Variable, List Vars.Variable, IO.State )
-fromCanType rank flexVars tipe vars s0 =
+fromCanType : Vars.Copies -> Int -> Dict Name Vars.Variable -> Can.Type Name -> List Vars.Variable -> IO.State -> ( Vars.Variable, List Vars.Variable, IO.State )
+fromCanType copies rank flexVars tipe vars s0 =
+    convert copies rank (Dict.map (\_ var -> Made var) flexVars) tipe vars s0
+
+
+{-| What a type variable of a written type stands for: a variable already made,
+or a written type to convert at each place, with what its own type variables
+stand for.
+-}
+type Meaning
+    = Made Vars.Variable
+    | Written (Dict Name Meaning) (Can.Type Name)
+
+
+{-| Does the work of `fromCanType`, with what each type variable of `tipe`
+stands for in `env`.
+-}
+convert : Vars.Copies -> Int -> Dict Name Meaning -> Can.Type Name -> List Vars.Variable -> IO.State -> ( Vars.Variable, List Vars.Variable, IO.State )
+convert copies rank env tipe vars s0 =
     let
         go : Can.Type Name -> List Vars.Variable -> IO.State -> ( Vars.Variable, List Vars.Variable, IO.State )
         go =
-            fromCanType rank flexVars
+            convert copies rank env
+
+        place : Name -> List Vars.Variable -> IO.State -> ( Vars.Variable, List Vars.Variable, IO.State )
+        place name vs s =
+            case Utils.dictFind name env of
+                Made var ->
+                    ( var, vs, s )
+
+                Written env1 t ->
+                    convert copies rank env1 t vs s
     in
     case tipe of
         Can.TLambda _ argument result ->
@@ -136,7 +165,7 @@ fromCanType rank flexVars tipe vars s0 =
             make rank (Vars.Structure (Vars.Fun1 argVar resultVar)) vars2 s2
 
         Can.TVar name ->
-            ( Utils.dictFind name flexVars, vars, s0 )
+            place name vars s0
 
         Can.TType home name args ->
             let
@@ -156,7 +185,7 @@ fromCanType rank flexVars tipe vars s0 =
                             make rank (Vars.Structure Vars.EmptyRecord1) vars1 s1
 
                         Just ext ->
-                            ( Utils.dictFind ext flexVars, vars1, s1 )
+                            place ext vars1 s1
             in
             make rank (Vars.Structure (Vars.Record1 (Dict.fromList fieldVars) extVar)) vars2 s2
 
@@ -193,7 +222,7 @@ fromCanType rank flexVars tipe vars s0 =
             in
             case groundId of
                 Just id ->
-                    make rank (Vars.Ground id) vars s1
+                    make rank (Vars.Ground copies id) vars s1
 
                 Nothing ->
                     let
@@ -203,7 +232,17 @@ fromCanType rank flexVars tipe vars s0 =
                         ( bodyVar, vars2, s3 ) =
                             case aliasType of
                                 Can.Holey body ->
-                                    fromCanType rank (Dict.fromList argVars) body vars1 s2
+                                    let
+                                        params : List ( Name, Meaning )
+                                        params =
+                                            case copies of
+                                                Vars.Joined ->
+                                                    List.map (Tuple.mapSecond Made) argVars
+
+                                                Vars.Separate ->
+                                                    List.map (Tuple.mapSecond (Written env)) args
+                                    in
+                                    convert copies rank (Dict.fromList params) body vars1 s2
 
                                 Can.Filled body ->
                                     go body vars1 s2

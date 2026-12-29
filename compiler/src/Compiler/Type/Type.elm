@@ -124,7 +124,9 @@ environment of names in scope at this point.
 `CEqual` requires a type to equal an expected type, and `CPattern` does the same
 for a pattern. `CLocal` requires the type of a name bound locally to equal the
 expected type; the name's type is copied from its scheme first. `CForeign` does
-the same for a name defined elsewhere, whose type is given as its annotation.
+the same for a name defined elsewhere, whose type is given as its annotation,
+together with how the aliases in it are written out in variables
+(`Compiler.IR.Typed.TypeVars.Copies`).
 Each carries the region and the expectation an error is reported with.
 
 `CAnd` requires all of its constraints.
@@ -142,7 +144,7 @@ type Constraint
     | CSaveTheEnvironment
     | CEqual A.Region E.Category Type (E.Expected Type)
     | CLocal A.Region Name (E.Expected Type)
-    | CForeign A.Region Name (Can.Annotation Name) (E.Expected Type)
+    | CForeign A.Region Name Vars.Copies (Can.Annotation Name) (E.Expected Type)
     | CPattern A.Region E.PCategory Type (E.PExpected Type)
     | CAnd (List Constraint)
     | CLet (List Variable) (List Variable) (Dict Name (A.Located Type)) Constraint Constraint
@@ -856,7 +858,7 @@ variableToCanTypeMiss rootIdx variable =
                                 )
                             |> IO.andThen (rememberCanType rootIdx)
 
-                    Ground id ->
+                    Ground _ id ->
                         -- The table's own object, so every use shares it.
                         \s -> ( s, Ground.canType id s.ground )
 
@@ -1052,7 +1054,7 @@ contentToErrorType variable content =
                                 )
                     )
 
-        Ground id ->
+        Ground _ id ->
             \s -> ( s, groundToErrorType (Ground.canType id s.ground) )
 
         Error ->
@@ -1386,7 +1388,7 @@ getVarNamesAvoiding reserved var takenNames =
                                     Error ->
                                         IO.pure takenNames
 
-                                    Ground _ ->
+                                    Ground _ _ ->
                                         IO.pure takenNames
 
                                     FlexVar maybeName ->
@@ -1502,7 +1504,7 @@ isIntVariable variable =
                     Alias _ _ _ realVariable ->
                         isIntVariable realVariable
 
-                    Ground id ->
+                    Ground _ id ->
                         \s -> ( s, Ground.isInt id s.ground )
 
                     _ ->

@@ -389,7 +389,7 @@ stampArrowRoots state canType var =
 
         Can.TAlias home name args (Can.Filled innerType) ->
             case lookupContent state rootIdx of
-                Just (Vars.Ground _) ->
+                Just (Vars.Ground _ _) ->
                     canType
 
                 _ ->
@@ -627,7 +627,7 @@ literal the type `String` even where the solver found an alias of it.
 stampInternMiss : SolverState -> Can.Type Name.Name -> Int -> Vars.Variable -> StampIntern -> ( Can.Type Name.Name, Int, StampIntern )
 stampInternMiss state canType rootIdx var st =
     case lookupContent state rootIdx of
-        Just (Vars.Ground id) ->
+        Just (Vars.Ground _ id) ->
             if Ground.canType id st.ground == canType then
                 ( canType, id, st )
 

@@ -1,5 +1,5 @@
 module Compiler.PreMono.AssignMVarIds exposing
-    ( GlobalMVarState, assignIds
+    ( GlobalMVarState, assignIds, assignIdsUnshared
     , freshMVarId, mintLamId, mintArrowId
     )
 
@@ -39,12 +39,20 @@ every arrow stamped with one `SolverRoot` of one module gets one `ArrowId`.
 Otherwise, and for any arrow without a `SolverRoot` stamp, each occurrence gets
 a fresh `ArrowId`.
 
+Within a scope, a type met again gives back the copy made of it the first time,
+and a type with no type variable does so throughout its module
+(`rewriteShared`). Every expression carries its type, so without this each
+expression of type `Page msg` would hold a copy of the whole `Page`. A type with
+an arrow that gets a fresh `ArrowId` at each occurrence is never shared. The
+sharing changes no id: rewriting such a type again would draw none and build an
+equal type.
+
 The walk visits the annotations and then the nodes, each in key order, so the
 ids are the same every time a given graph is processed. The returned state
 holds the supplies where the walk left them; `freshMVarId`, `mintLamId` and
 `mintArrowId` draw further ids from it that collide with none assigned here.
 
-@docs GlobalMVarState, assignIds
+@docs GlobalMVarState, assignIds, assignIdsUnshared
 @docs freshMVarId, mintLamId, mintArrowId
 
 -}
@@ -77,6 +85,13 @@ are empty in the state `assignIds` returns.
 `rewriteClosedAlias`), or `Nothing` for one that can't be shared, and is empty in
 the state `assignIds` returns too.
 
+`moduleMemo` holds the types with no type variable rewritten so far in the module
+`memoModule`, and is empty in the state `assignIds` returns too. `variablesSeen`
+and `looseArrows` count the type variables met and the arrows given an `ArrowId`
+of their own rather than their root's. Only their change across a rewrite means
+anything: it tells what the type held (`rewriteShared`). `sharesTypes` is `False`
+only under `assignIdsUnshared`, and leaves the two tables of types empty.
+
 The census, kept only when `stampCensusOn` is set, classifies each type the walk
 starts on (not each subtree) by the number of new `ArrowId`s it drew from the
 supply: all of them stamped (`typesAll`), none (`typesNone`, with
@@ -94,6 +109,11 @@ type alias GlobalMVarState =
     , nextArrow : TypeIds.ArrowId
     , arrowRootEnv : Dict ( String, Int ) TypeIds.ArrowId
     , closedAliases : Dict ( String, String ) (Maybe (Can.Type TypeIds.MVarId))
+    , sharesTypes : Bool
+    , moduleMemo : Memo
+    , memoModule : String
+    , variablesSeen : Int
+    , looseArrows : Int
 
     -- The census
     , stampCensusOn : Bool
@@ -116,11 +136,29 @@ type alias SchemeEnv =
     Dict Name TypeIds.MVarId
 
 
+{-| Rewritten types to give back when the same type is met again, each with the
+type it was made from, under a key two equal types share (`rewriteShared`). The
+list under a key is newest first and holds at most `memoLimit` types.
+-}
+type alias Memo =
+    Dict String (List ( Can.Type Name, Can.Type TypeIds.MVarId ))
+
+
+{-| How many types a `Memo` keeps under one key. A type that is not there costs a
+comparison with each.
+-}
+memoLimit : Int
+memoLimit =
+    4
+
+
 {-| The current scope, the state being threaded, and what the walk knows about
-the global it is inside: its scheme roots and its home module's key.
+the global it is inside: its scheme roots and its home module's key. `scopeMemo`
+holds the types with a type variable rewritten so far in the scope.
 -}
 type alias Ctx =
     { env : SchemeEnv
+    , scopeMemo : Memo
     , state : GlobalMVarState
     , schemeRootsForDef : SolverRoots.SchemeRootsForDef
     , moduleKey : String
@@ -182,6 +220,21 @@ freshArrowId ctx =
     ( arrowId, { ctx | state = { st | nextArrow = Id.succ arrowId } } )
 
 
+{-| Returns a fresh `ArrowId` for an occurrence of an arrow that shares it with no
+other, and the context with the arrow counted in `looseArrows`.
+-}
+looseArrowId : Ctx -> ( TypeIds.ArrowId, Ctx )
+looseArrowId ctx =
+    let
+        st =
+            ctx.state
+
+        arrowId =
+            st.nextArrow
+    in
+    ( arrowId, { ctx | state = { st | nextArrow = Id.succ arrowId, looseArrows = st.looseArrows + 1 } } )
+
+
 {-| Returns the `ArrowId` of the solver root `rootIdx` of the current module,
 giving the root a fresh one the first time it is met.
 
@@ -218,7 +271,7 @@ withFreshBinding : Ctx -> (Ctx -> ( a, Ctx )) -> ( a, Ctx )
 withFreshBinding outerCtx work =
     let
         bindingCtx =
-            { outerCtx | env = Dict.empty }
+            { outerCtx | env = Dict.empty, scopeMemo = Dict.empty }
 
         ( result, bindingCtx1 ) =
             work bindingCtx
@@ -236,11 +289,29 @@ withFreshBinding outerCtx work =
 arrow, as the module docstring describes, and the state the supplies ended in.
 
 The first flag makes arrows stamped with the same `SolverRoot` share an `ArrowId`; the
-second turns the census on. The output graph's scheme-roots table is empty, and so are `rootEnv` and `arrowRootEnv` in the returned state.
+second turns the census on. The output graph's scheme-roots table is empty, and so are `rootEnv`,
+`arrowRootEnv` and the tables of rewritten types in the returned state.
 
 -}
 assignIds : Bool -> Bool -> TOpt.GlobalGraph Name -> ( TOpt.GlobalGraph TypeIds.MVarId, GlobalMVarState )
-assignIds useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations allSchemeRoots) =
+assignIds =
+    assignIdsHelp True
+
+
+{-| `assignIds`, rewriting every type that is not a finished alias at each place
+it occurs. The result is equal to that of `assignIds`, and takes more memory; it
+exists so that tests can compare the two.
+-}
+assignIdsUnshared : Bool -> Bool -> TOpt.GlobalGraph Name -> ( TOpt.GlobalGraph TypeIds.MVarId, GlobalMVarState )
+assignIdsUnshared =
+    assignIdsHelp False
+
+
+{-| Does the work of `assignIds`, giving back types already rewritten if the first
+flag is set.
+-}
+assignIdsHelp : Bool -> Bool -> Bool -> TOpt.GlobalGraph Name -> ( TOpt.GlobalGraph TypeIds.MVarId, GlobalMVarState )
+assignIdsHelp sharesTypes useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations allSchemeRoots) =
     let
         state0 =
             { nextId = TypeIds.firstMVarId
@@ -250,6 +321,11 @@ assignIds useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations all
             , nextArrow = TypeIds.firstArrowId
             , arrowRootEnv = Dict.empty
             , closedAliases = Dict.empty
+            , sharesTypes = sharesTypes
+            , moduleMemo = Dict.empty
+            , memoModule = ""
+            , variablesSeen = 0
+            , looseArrows = 0
             , stampCensusOn = censusOn
             , arrowsStamped = 0
             , typesAll = 0
@@ -266,7 +342,7 @@ assignIds useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations all
             rewriteNodes useSolverRoots allSchemeRoots nodes state1
     in
     ( TOpt.GlobalGraph newNodes fields newAnnotations DMap.empty
-    , { state2 | rootEnv = Dict.empty, arrowRootEnv = Dict.empty, closedAliases = Dict.empty }
+    , { state2 | rootEnv = Dict.empty, arrowRootEnv = Dict.empty, closedAliases = Dict.empty, moduleMemo = Dict.empty }
     )
 
 
@@ -381,13 +457,28 @@ ensureMVarIdForRoot rooted ctx =
 the global's scheme roots record one, and through the current scope otherwise.
 -}
 ensureBinder : Name -> Ctx -> ( TypeIds.MVarId, Ctx )
-ensureBinder name ctx =
+ensureBinder name ctx0 =
+    let
+        ctx =
+            sawVariable ctx0
+    in
     case Dict.get name ctx.schemeRootsForDef of
         Just rooted ->
             ensureMVarIdForRoot rooted ctx
 
         Nothing ->
             ensureMVarId name ctx
+
+
+{-| Returns the context with one more type variable counted.
+-}
+sawVariable : Ctx -> Ctx
+sawVariable ctx =
+    let
+        st =
+            ctx.state
+    in
+    { ctx | state = { st | variablesSeen = st.variablesSeen + 1 } }
 
 
 
@@ -444,6 +535,7 @@ rewriteAnnotation useSolverRoots moduleKey schemeRootsForDef (Can.Forall freeVar
     let
         ctx0 =
             { env = Dict.empty
+            , scopeMemo = Dict.empty
             , state = state
             , schemeRootsForDef = schemeRootsForDef
             , moduleKey = moduleKey
@@ -488,6 +580,7 @@ rewriteNodes useSolverRoots allSchemeRoots nodes state =
 
                 ctx =
                     { env = Dict.empty
+                    , scopeMemo = Dict.empty
                     , state = st
                     , schemeRootsForDef = schemeRootsForDef
                     , moduleKey = moduleKeyOf global
@@ -1206,7 +1299,19 @@ rewriteCanTypeTop ctx canType =
             ctx.state.arrowsStamped
 
         ( out, ctx1 ) =
-            rewriteCanType ctx canType
+            case canType of
+                Can.TLambda _ _ _ ->
+                    rewriteShared canType rewriteStructure ctx
+
+                Can.TTuple _ _ _ ->
+                    rewriteShared canType rewriteStructure ctx
+
+                Can.TType _ _ (_ :: _) ->
+                    rewriteShared canType rewriteStructure ctx
+
+                _ ->
+                    -- A record or an alias is looked up there, wherever it occurs.
+                    rewriteCanType ctx canType
 
         st =
             ctx1.state
@@ -1249,11 +1354,30 @@ rewriteCanTypeTop ctx canType =
 
 
 {-| Returns `canType` with every variable resolved by `ensureBinder` and every
-arrow given an `ArrowId`. An alias's parameter names are resolved like any
-other variable.
+arrow given an `ArrowId`. A record or alias already rewritten in reach is given
+back rather than rewritten.
 -}
 rewriteCanType : Ctx -> Can.Type Name -> ( Can.Type TypeIds.MVarId, Ctx )
 rewriteCanType ctx canType =
+    case canType of
+        Can.TRecord _ _ ->
+            rewriteShared canType rewriteStructure ctx
+
+        Can.TAlias canonical name [] aliasType ->
+            rewriteClosedAlias canonical name canType aliasType ctx
+
+        Can.TAlias _ _ _ _ ->
+            rewriteShared canType rewriteStructure ctx
+
+        _ ->
+            rewriteStructure ctx canType
+
+
+{-| Does the work of `rewriteCanType` for a type that is not looked up. An
+alias's parameter names are resolved like any other variable.
+-}
+rewriteStructure : Ctx -> Can.Type Name -> ( Can.Type TypeIds.MVarId, Ctx )
+rewriteStructure ctx canType =
     case canType of
         Can.TVar name ->
             let
@@ -1272,10 +1396,10 @@ rewriteCanType ctx canType =
                                 ensureArrowIdForRoot rootIdx ctx
 
                             else
-                                freshArrowId ctx
+                                looseArrowId ctx
 
                         _ ->
-                            freshArrowId ctx
+                            looseArrowId ctx
 
                 ( newFrom, ctx1 ) =
                     rewriteCanType ctx0 from
@@ -1332,9 +1456,6 @@ rewriteCanType ctx canType =
             in
             ( Can.TTuple newA newB newRest, ctx3 )
 
-        Can.TAlias canonical name [] aliasType ->
-            rewriteClosedAlias canonical name canType aliasType ctx
-
         Can.TAlias canonical name args aliasType ->
             let
                 ( newArgs, ctx1 ) =
@@ -1357,6 +1478,158 @@ rewriteCanType ctx canType =
                     rewriteAliasType ctx1 aliasType
             in
             ( Can.TAlias canonical name newArgs newAliasType, ctx2 )
+
+
+{-| Returns `tipe` with ids assigned: the type made the last time it was met, if
+that can serve here, and otherwise the result of `rewrite`, which is kept for the
+next time when it can.
+
+What a type becomes depends on what its variables and stamped arrows mean where
+it stands. A variable keeps its meaning within the scope, and a stamped arrow
+within the module, so a type with a variable is kept for the scope and one with
+none for the module. A type with an arrow whose `ArrowId` belongs to one
+occurrence is not kept.
+
+What the type held is read from the counts in the state, before and after. A type
+given back from `scopeMemo` counts as a variable, since the type around it then
+holds one too.
+
+-}
+rewriteShared : Can.Type Name -> (Ctx -> Can.Type Name -> ( Can.Type TypeIds.MVarId, Ctx )) -> Ctx -> ( Can.Type TypeIds.MVarId, Ctx )
+rewriteShared tipe rewrite ctx0 =
+    if ctx0.state.sharesTypes then
+        rewriteLookedUp tipe rewrite ctx0
+
+    else
+        rewrite ctx0 tipe
+
+
+{-| Does the work of `rewriteShared` when types are given back.
+-}
+rewriteLookedUp : Can.Type Name -> (Ctx -> Can.Type Name -> ( Can.Type TypeIds.MVarId, Ctx )) -> Ctx -> ( Can.Type TypeIds.MVarId, Ctx )
+rewriteLookedUp tipe rewrite ctx0 =
+    let
+        key : String
+        key =
+            memoKey tipe
+
+        ctx : Ctx
+        ctx =
+            enterModule ctx0
+    in
+    case memoFind tipe (Dict.get key ctx.state.moduleMemo) of
+        Just out ->
+            ( out, ctx )
+
+        Nothing ->
+            case memoFind tipe (Dict.get key ctx.scopeMemo) of
+                Just out ->
+                    ( out, sawVariable ctx )
+
+                Nothing ->
+                    let
+                        ( out, ctx1 ) =
+                            rewrite ctx tipe
+
+                        st : GlobalMVarState
+                        st =
+                            ctx1.state
+                    in
+                    if st.looseArrows /= ctx.state.looseArrows then
+                        ( out, ctx1 )
+
+                    else if st.variablesSeen /= ctx.state.variablesSeen then
+                        ( out, { ctx1 | scopeMemo = memoAdd key tipe out ctx1.scopeMemo } )
+
+                    else
+                        ( out, { ctx1 | state = { st | moduleMemo = memoAdd key tipe out st.moduleMemo } } )
+
+
+{-| Returns the context with `moduleMemo` belonging to the current module, which
+empties it when it held another module's types.
+-}
+enterModule : Ctx -> Ctx
+enterModule ctx =
+    let
+        st =
+            ctx.state
+    in
+    if st.memoModule == ctx.moduleKey then
+        ctx
+
+    else
+        { ctx | state = { st | moduleMemo = Dict.empty, memoModule = ctx.moduleKey } }
+
+
+{-| Returns a key equal types have in common, and unequal types seldom do.
+-}
+memoKey : Can.Type Name -> String
+memoKey tipe =
+    case tipe of
+        Can.TAlias _ name _ _ ->
+            name
+
+        Can.TType _ name _ ->
+            name
+
+        Can.TRecord fields _ ->
+            -- The name of its first field.
+            Dict.foldr (\name _ _ -> name) "{}" fields
+
+        Can.TLambda (TypeIds.SolverRoot root) _ _ ->
+            String.fromInt root
+
+        Can.TLambda _ _ _ ->
+            "->"
+
+        Can.TTuple _ _ _ ->
+            "(,)"
+
+        Can.TUnit ->
+            "()"
+
+        Can.TVar name ->
+            name
+
+
+{-| Returns the type made from one equal to `tipe`, if `entries` holds one.
+-}
+memoFind : Can.Type Name -> Maybe (List ( Can.Type Name, Can.Type TypeIds.MVarId )) -> Maybe (Can.Type TypeIds.MVarId)
+memoFind tipe entries =
+    case entries of
+        Nothing ->
+            Nothing
+
+        Just list ->
+            memoFindIn tipe list
+
+
+{-| Does the work of `memoFind` for the entries under a key.
+-}
+memoFindIn : Can.Type Name -> List ( Can.Type Name, Can.Type TypeIds.MVarId ) -> Maybe (Can.Type TypeIds.MVarId)
+memoFindIn tipe entries =
+    case entries of
+        [] ->
+            Nothing
+
+        ( input, out ) :: rest ->
+            if input == tipe then
+                Just out
+
+            else
+                memoFindIn tipe rest
+
+
+{-| Returns `memo` with `out`, made from `tipe`, added under `key`, in place of
+the oldest there if there is no room.
+-}
+memoAdd : String -> Can.Type Name -> Can.Type TypeIds.MVarId -> Memo -> Memo
+memoAdd key tipe out memo =
+    let
+        entries =
+            Maybe.withDefault [] (Dict.get key memo)
+    in
+    Dict.insert key (( tipe, out ) :: List.take (memoLimit - 1) entries) memo
 
 
 {-| Returns the types with ids assigned, in order.
@@ -1392,30 +1665,42 @@ rewriteFieldTypes ctx fields =
         fields
 
 
-{-| Returns the alias's expansion with ids assigned.
+{-| Returns the alias's expansion with ids assigned. If it is a record, it is not
+looked up: its alias just was.
 -}
 rewriteAliasType : Ctx -> Can.AliasType Name -> ( Can.AliasType TypeIds.MVarId, Ctx )
 rewriteAliasType ctx aliasType =
+    let
+        rewriteBody : Can.Type Name -> ( Can.Type TypeIds.MVarId, Ctx )
+        rewriteBody t =
+            case t of
+                Can.TRecord _ _ ->
+                    rewriteStructure ctx t
+
+                _ ->
+                    rewriteCanType ctx t
+    in
     case aliasType of
         Can.Holey t ->
             let
                 ( newT, ctx1 ) =
-                    rewriteCanType ctx t
+                    rewriteBody t
             in
             ( Can.Holey newT, ctx1 )
 
         Can.Filled t ->
             let
                 ( newT, ctx1 ) =
-                    rewriteCanType ctx t
+                    rewriteBody t
             in
             ( Can.Filled newT, ctx1 )
 
 
 {-| Returns an alias without arguments with ids assigned. Such an alias names the same type
-everywhere, and unless that type holds an arrow, whose id is its occurrence's own, one rewritten copy
-serves every occurrence of the alias in the program. Every expression carries its type, so without
-the sharing an expression whose type is a large record alias would cost a copy of the whole record.
+everywhere, and unless that type holds an arrow, whose id is its module's or its occurrence's own, one
+rewritten copy serves every occurrence of the alias in the program. Every expression carries its type, so
+without the sharing an expression whose type is a large record alias would cost a copy of the whole record.
+An alias that holds an arrow is left to `rewriteShared`.
 -}
 rewriteClosedAlias : ModuleName.Canonical -> Name -> Can.Type Name -> Can.AliasType Name -> Ctx -> ( Can.Type TypeIds.MVarId, Ctx )
 rewriteClosedAlias canonical name canType aliasType ctx =
@@ -1432,7 +1717,7 @@ rewriteClosedAlias canonical name canType aliasType ctx =
             ( shared, ctx )
 
         Just Nothing ->
-            rewrite ctx
+            rewriteShared canType (\c _ -> rewrite c) ctx
 
         Nothing ->
             let

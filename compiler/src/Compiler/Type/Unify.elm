@@ -473,23 +473,23 @@ guardedUnifyS left right vars s0 =
                     Unify k ->
                         k vars s3
 
-            openThenUnify : Vars.Variable -> Vars.Descriptor -> Int -> ( IO.State, Result UnifyErr (UnifyOk ()) )
-            openThenUnify var desc id =
+            openThenUnify : Vars.Variable -> Vars.Descriptor -> Vars.Copies -> Int -> ( IO.State, Result UnifyErr (UnifyOk ()) )
+            openThenUnify var desc copies id =
                 let
                     ( vars1, s4 ) =
-                        Open.open var desc id vars s3
+                        Open.open var desc copies id vars s3
                 in
                 guardedUnifyS left right vars1 s4
         in
         case leftDesc.content of
-            Vars.Ground leftId ->
+            Vars.Ground copies leftId ->
                 case rightDesc.content of
-                    Vars.Ground rightId ->
+                    Vars.Ground _ rightId ->
                         if leftId == rightId then
                             run (\ctx -> merge ctx rightDesc.content)
 
                         else
-                            openThenUnify left leftDesc leftId
+                            openThenUnify left leftDesc copies leftId
 
                     Vars.FlexVar _ ->
                         run (\ctx -> merge ctx leftDesc.content)
@@ -498,11 +498,11 @@ guardedUnifyS left right vars s0 =
                         run (\ctx -> merge ctx Vars.Error)
 
                     _ ->
-                        openThenUnify left leftDesc leftId
+                        openThenUnify left leftDesc copies leftId
 
             _ ->
                 case rightDesc.content of
-                    Vars.Ground rightId ->
+                    Vars.Ground copies rightId ->
                         case leftDesc.content of
                             Vars.FlexVar _ ->
                                 run (\ctx -> merge ctx rightDesc.content)
@@ -511,7 +511,7 @@ guardedUnifyS left right vars s0 =
                                 run (\ctx -> merge ctx Vars.Error)
 
                             _ ->
-                                openThenUnify right rightDesc rightId
+                                openThenUnify right rightDesc copies rightId
 
                     _ ->
                         run actuallyUnify
@@ -588,7 +588,7 @@ actuallyUnify ctx =
         Vars.Structure flatType ->
             unifyStructure ctx flatType firstContent secondContent
 
-        Vars.Ground _ ->
+        Vars.Ground _ _ ->
             startAgain ctx
 
         Vars.Error ->
@@ -633,7 +633,7 @@ unifyFlex context content otherContent =
         Vars.Structure _ ->
             merge context otherContent
 
-        Vars.Ground _ ->
+        Vars.Ground _ _ ->
             merge context otherContent
 
 
@@ -676,7 +676,7 @@ unifyRigid context maybeSuper content otherContent =
         Vars.Structure _ ->
             mismatch
 
-        Vars.Ground _ ->
+        Vars.Ground _ _ ->
             startAgain context
 
         Vars.Error ->
@@ -774,7 +774,7 @@ unifyFlexSuper ctx super content otherContent =
         Vars.Alias _ _ _ realVar ->
             subUnify first realVar
 
-        Vars.Ground _ ->
+        Vars.Ground _ _ ->
             startAgain ctx
 
         Vars.Error ->
@@ -952,7 +952,7 @@ unifyAlias ctx home name args realVar otherContent =
         Vars.Structure _ ->
             subUnify realVar second
 
-        Vars.Ground _ ->
+        Vars.Ground _ _ ->
             startAgain ctx
 
         Vars.Error ->
@@ -1113,7 +1113,7 @@ unifyStructure ctx flatType content otherContent =
                 _ ->
                     mismatch
 
-        Vars.Ground _ ->
+        Vars.Ground _ _ ->
             startAgain ctx
 
         Vars.Error ->
@@ -1311,10 +1311,10 @@ gatherFields fields variable vars s0 =
             -- TODO may be dropping useful alias info here
             gatherFields fields var vars s1
 
-        Vars.Ground id ->
+        Vars.Ground copies id ->
             let
                 ( vars1, s2 ) =
-                    Open.open variable desc id vars s1
+                    Open.open variable desc copies id vars s1
             in
             gatherFields fields variable vars1 s2
 

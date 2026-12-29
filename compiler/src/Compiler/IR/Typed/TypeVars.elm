@@ -1,6 +1,6 @@
 module Compiler.IR.Typed.TypeVars exposing
     ( Variable, Point(..), PointCell(..), RootedVar
-    , Descriptor, Content(..), SuperType(..), Mark(..)
+    , Descriptor, Content(..), Copies(..), SuperType(..), Mark(..)
     , FlatType(..), LambdaSet(..), SortedRel(..)
     )
 
@@ -38,7 +38,7 @@ carries a lambda set is a `FunL`, whose third point, the _set slot_, holds the
 arrow's lambda set as a `LambdaSet1` content. The type checker builds neither.
 
 @docs Variable, Point, PointCell, RootedVar
-@docs Descriptor, Content, SuperType, Mark
+@docs Descriptor, Content, Copies, SuperType, Mark
 @docs FlatType, LambdaSet, SortedRel
 
 -}
@@ -129,7 +129,8 @@ holds the type the alias expands to.
 
 `Ground` is a finished type that has not been written out in variables: a use of
 a type alias whose type has no variable and no arrow in it, or a part of one. It
-carries the type's id in the solver's `Compiler.Type.State.Ground` table.
+carries the type's id in the solver's `Compiler.Type.State.Ground` table, and how
+the arguments of the aliases inside it are to be written out.
 `Compiler.Type.Unify` replaces it by an `Alias` or a `Structure`, one level at a
 time, before it looks inside. Only the type checker makes it, never the
 monomorphization solver.
@@ -146,8 +147,27 @@ type Content
     | RigidSuper SuperType String
     | Structure FlatType
     | Alias Canonical String (List ( String, Variable )) Variable
-    | Ground Int
+    | Ground Copies Int
     | Error
+
+
+{-| What writing out the use of an alias in variables does where the alias's body
+mentions a parameter more than once.
+
+`Separate` gives each place, and the argument itself, variables of its own.
+`Joined` gives all of them the argument's one variable. The types are equal
+either way, but an alias is transparent, so unification can replace the
+`List Name` at one place by the `List String` it met there. Whether the other
+places, and the argument an error message shows, follow it depends on this.
+
+An annotation in the module being checked is `Separate`, and so is the type of a
+value from another module, which the solver found there and gave every place its
+own type. The type of a constructor is `Joined`.
+
+-}
+type Copies
+    = Separate
+    | Joined
 
 
 {-| A constraint on what a type variable may stand for, which Elm expresses by

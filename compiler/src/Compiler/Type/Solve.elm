@@ -297,8 +297,8 @@ solveGo env rank pools ((State _ sMark sErrors) as state) constraint cont s0 =
             )
                 s0
 
-        CForeign region name (Can.Forall freeVars srcType) expectation ->
-            (srcTypeToVariable rank pools freeVars srcType
+        CForeign region name copies (Can.Forall freeVars srcType) expectation ->
+            (srcTypeToVariable rank pools copies freeVars srcType
                 |> IO.andThen
                     (\actual ->
                         expectedToVariable rank pools expectation
@@ -791,7 +791,7 @@ adjustRankContent youngMark visitMark groupRank content =
             -- THEORY: anything in the realVar would be outermostRank
             IO.foldM (\rank ( _, argVar ) -> IO.map (max rank) (go argVar)) Type.outermostRank args
 
-        Vars.Ground _ ->
+        Vars.Ground _ _ ->
             -- A finished type has nothing to generalize, as for an alias
             -- without arguments.
             IO.pure Type.outermostRank
@@ -888,7 +888,7 @@ typeToVar rank pools tipe =
                     )
 
         Type.GroundN id ->
-            register rank pools (Vars.Ground id)
+            register rank pools (Vars.Ground Vars.Separate id)
 
         Type.EmptyRecordN ->
             register rank pools emptyRecord1
@@ -948,11 +948,11 @@ whose free type variables are `freeVars`, made at `rank`.
 Each free variable gets a fresh flexible variable, which is the instantiation.
 Its kind is read from its name: one starting `number`, `comparable`,
 `appendable` or `compappend` is constrained to that class. The type itself is
-converted by `Compiler.Type.Open.fromCanType`.
+converted by `Compiler.Type.Open.fromCanType`, which `copies` is for.
 
 -}
-srcTypeToVariable : Int -> Pools -> Dict Name.Name () -> Can.Type Name -> IO Variable
-srcTypeToVariable rank pools freeVars srcType =
+srcTypeToVariable : Int -> Pools -> Vars.Copies -> Dict Name.Name () -> Can.Type Name -> IO Variable
+srcTypeToVariable rank pools copies freeVars srcType =
     let
         nameToContent : Name.Name -> Content
         nameToContent name =
@@ -983,7 +983,7 @@ srcTypeToVariable rank pools freeVars srcType =
                         (\_ s0 ->
                             let
                                 ( var, vars, s1 ) =
-                                    Open.fromCanType rank flexVars srcType [] s0
+                                    Open.fromCanType copies rank flexVars srcType [] s0
                             in
                             MVector.modify pools (\a -> vars ++ a) rank s1
                                 |> Tuple.mapSecond (\_ -> var)
@@ -1087,7 +1087,7 @@ makeCopyHelp maxRank pools variable =
                                                                                             )
                                                                                 )
 
-                                                                    Vars.Ground _ ->
+                                                                    Vars.Ground _ _ ->
                                                                         IO.pure copy
 
                                                                     Vars.Error ->
@@ -1173,7 +1173,7 @@ restoreContent content =
             IO.mapM_ restore (List.map Tuple.second args)
                 |> IO.andThen (\_ -> restore var)
 
-        Vars.Ground _ ->
+        Vars.Ground _ _ ->
             IO.pure ()
 
         Vars.Error ->

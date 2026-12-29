@@ -473,22 +473,24 @@ constrainWithIds rtv ((A.At region exprInfo) as expr) expected =
             constrainGenericWithIds region exprInfo.id expected <|
                 case KernelIntrinsics.lookup prefix home name of
                     Just row ->
-                        IO.pure (CForeign region (kernelErrorName prefix home name) row.annotation expected)
+                        IO.pure (CForeign region (kernelErrorName prefix home name) Vars.Joined row.annotation expected)
 
                     Nothing ->
                         IO.pure CTrue
 
         Can.VarForeign _ name annotation ->
-            constrainGenericWithIds region exprInfo.id expected (IO.pure (CForeign region name annotation expected))
+            constrainGenericWithIds region exprInfo.id expected (IO.pure (CForeign region name Vars.Separate annotation expected))
 
         Can.VarCtor _ _ name _ annotation ->
-            constrainGenericWithIds region exprInfo.id expected (IO.pure (CForeign region name annotation expected))
+            -- Its type is a written one. Those of the names around it were
+            -- solved, which gave every place in an alias's body its own type.
+            constrainGenericWithIds region exprInfo.id expected (IO.pure (CForeign region name Vars.Joined annotation expected))
 
         Can.VarDebug _ name annotation ->
-            constrainGenericWithIds region exprInfo.id expected (IO.pure (CForeign region name annotation expected))
+            constrainGenericWithIds region exprInfo.id expected (IO.pure (CForeign region name Vars.Separate annotation expected))
 
         Can.VarOperator op _ _ annotation ->
-            constrainGenericWithIds region exprInfo.id expected (IO.pure (CForeign region op annotation expected))
+            constrainGenericWithIds region exprInfo.id expected (IO.pure (CForeign region op Vars.Separate annotation expected))
 
         Can.Str _ ->
             constrainGenericWithIds region exprInfo.id expected (IO.pure (CEqual region String Type.string expected))
@@ -867,7 +869,7 @@ binopSpineGo rtv { region, id, op, annotation, left, right } expected frames s0 
         level =
             { region = region
             , op = op
-            , opCon = CForeign region op annotation (NoExpectation binopType)
+            , opCon = CForeign region op Vars.Separate annotation (NoExpectation binopType)
             , leftVar = leftVar
             , rightVar = rightVar
             , answerVar = answerVar

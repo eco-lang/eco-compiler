@@ -15,8 +15,8 @@ extensible record and no function arrow. (An arrow is left out because each of
 its occurrences needs an identity of its own.) Every use of a ground type is the
 same type, whatever the solver learns, so the solver can share one description
 of it. A `Table` holds those descriptions, one for each distinct ground type,
-numbered by its _ground id_. A solver variable whose content is `Vars.Ground id`
-stands for the type with that id. `Compiler.Type.Open` replaces such a content
+numbered by its _ground id_. A solver variable whose content is a `Vars.Ground`
+stands for the type with the id it carries. `Compiler.Type.Open` replaces such a content
 by one level of ordinary contents when unification has to look inside.
 
 Types get into the table only through `internAlias`, which decides whether an
@@ -308,11 +308,12 @@ canType id table =
 
 
 {-| Returns the content of a solver variable that stands for the type with ground
-id `id`. A type with no parts, such as `Int` or `()`, is given its ordinary
-content, which costs no more than a `Vars.Ground` and never needs opening.
+id `id`, whose aliases are to be written out as `copies` says. A type with no
+parts, such as `Int` or `()`, is given its ordinary content, which costs no more
+than a `Vars.Ground` and never needs opening.
 -}
-contentOf : Int -> Table -> Vars.Content
-contentOf id table =
+contentOf : Vars.Copies -> Int -> Table -> Vars.Content
+contentOf copies id table =
     case canType id table of
         Can.TUnit ->
             Vars.Structure Vars.Unit1
@@ -321,7 +322,7 @@ contentOf id table =
             Vars.Structure (Vars.App1 home name [])
 
         _ ->
-            Vars.Ground id
+            Vars.Ground copies id
 
 
 {-| One level of a ground type, with its parts as ground ids.

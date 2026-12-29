@@ -25,6 +25,9 @@ establish:
   - A finished type is converted to the same `Can.Type` as the written-out one.
   - 100 functions that pass a 100-field record on make fewer than 3,000 solver
     variables; written out, the record alone would make over 20,000.
+  - An error message shows the argument of an alias as the program writes it,
+    although another place of the alias's body met an equal type under another
+    name.
   - `Ground.internAlias` refuses arrows, type variables and extensible records,
     accepts an alias with arguments once they are given, and gives one id to one
     alias.
@@ -42,6 +45,7 @@ import Compiler.Error as E
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Source as Src
 import Compiler.Parse.Module as Parse
+import Compiler.Reporting.CompileReport as CompileReport
 import Compiler.Reporting.Result as RResult
 import Compiler.Type.State.Ground as Ground
 import Data.NonEmptyList as NE
@@ -95,6 +99,12 @@ suite =
 
                     Err problem ->
                         Expect.fail problem
+        , Test.describe "an error shows the argument as it is written"
+            [ Test.test "in an alias inside a finished alias" <|
+                \_ -> CompileReport.expectReportContains "Pair (List Name)" (wrongArgument "Holder" "h.names")
+            , Test.test "in an alias used directly" <|
+                \_ -> CompileReport.expectReportContains "Pair (List Name)" (wrongArgument "Pair (List Name)" "h")
+            ]
         , Test.describe "Ground.internAlias"
             [ Test.test "refuses an arrow" <|
                 \_ -> Expect.equal Nothing (groundId (Can.tLambda int int))
@@ -227,6 +237,30 @@ rejectedCases =
     , ( "extension without a field", 1, "x : Extensible Model\nx = { extra = 1 }\n" )
     , ( "one wrong use does not spoil the next", 2, "x : Holder\nx = model\n\ny : Model\ny = { model | name = 1 }\n\nz : Model\nz = model\n" )
     ]
+
+
+{-| A program with a function on a value `h` of the given type, in which `pair`
+is a `Pair (List Name)`. The program unifies the `List Name` of one of its fields
+with a `List Int`, and then uses the pair as a number, which is the error.
+-}
+wrongArgument : String -> String -> String
+wrongArgument tipe pair =
+    """module Main exposing (..)
+
+type alias Name = Int
+
+type alias Pair a = { first : a, second : a }
+
+type alias Holder = { names : Pair (List Name), count : Int }
+
+"""
+        ++ "f : Int -> "
+        ++ tipe
+        ++ " -> Bool\nf n h = [ n ] == "
+        ++ pair
+        ++ ".first && "
+        ++ pair
+        ++ " + 1 > 0\n"
 
 
 {-| A 100-field record, and 100 functions that pass one on.

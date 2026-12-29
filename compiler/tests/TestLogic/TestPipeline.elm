@@ -15,6 +15,7 @@ module TestLogic.TestPipeline exposing
     , globalOpt
     , interfaceAnnotations
     , interfacesTypeEnv
+    , localGraphToGlobalGraph
     , productionConfig
     , runSolverMonoWithLimits
     , runSolverMonoWithLimitsNoPreMono
