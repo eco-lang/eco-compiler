@@ -612,7 +612,7 @@ after both, the one whose first occurrence in the rows comes first wins.
 -}
 pickPath : List Branch -> NE.Nonempty Path -> Path
 pickPath branches allPaths =
-    case bests (addWeights (smallDefaults branches) allPaths) of
+    case bests (addWeights (smallDefaults branches) (distinct allPaths)) of
         NE.Nonempty path [] ->
             path
 
@@ -622,6 +622,26 @@ pickPath branches allPaths =
                     bests (addWeights (smallBranchingFactor branches) tiedPaths)
             in
             path
+
+
+{-| Drops the repeated paths, keeping the first of each. A `case` lists the same path once for each
+of its branches, and weighing every one of them takes time cubic in the number of branches.
+-}
+distinct : NE.Nonempty Path -> NE.Nonempty Path
+distinct (NE.Nonempty first rest) =
+    NE.Nonempty first
+        (List.foldl
+            (\path seen ->
+                if path == first || List.member path seen then
+                    seen
+
+                else
+                    path :: seen
+            )
+            []
+            rest
+            |> List.reverse
+        )
 
 
 {-| Returns the position when its pattern needs a test.
