@@ -129,6 +129,23 @@ struct ReturnOpLowering : public OpConversionPattern<ReturnOp> {
 // eco.get_tag -> Extract constructor tag from ADT value
 //===----------------------------------------------------------------------===//
 
+// Returns the `tag_form` of `op`, an `eco.case` or `eco.get_tag`, or an empty
+// string when it has none (CGEN_114).
+static StringRef tagFormOf(Operation *op) {
+    auto form = op->getAttrOfType<StringAttr>(kTagFormAttr);
+    return form ? form.getValue() : StringRef();
+}
+
+// Returns, as an `i64`, the constructor index that the null-cons word `bits`
+// carries (HEAP_044).
+static Value nullConsIndex(ConversionPatternRewriter &rewriter, Location loc, Value bits) {
+    auto i64Ty = rewriter.getI64Type();
+    Value shift = LLVM::ConstantOp::create(rewriter, loc, i64Ty, value_enc::NullConsShift);
+    Value max = LLVM::ConstantOp::create(rewriter, loc, i64Ty,
+                                         static_cast<int64_t>(value_enc::NullConsMax));
+    return LLVM::AndOp::create(rewriter, loc, LLVM::LShrOp::create(rewriter, loc, bits, shift), max);
+}
+
 /**
  * The pattern that turns `eco.get_tag` into a call that returns the value's
  * constructor tag.
@@ -160,9 +177,16 @@ struct GetTagOpLowering : public OpConversionPattern<GetTagOp> {
             return success();
         }
 
+        StringRef form = tagFormOf(op);
+        if (form == "enum") {
+            Value idx = nullConsIndex(rewriter, loc, valueToI64(rewriter, loc, value));
+            rewriter.replaceOpWithNewOp<LLVM::TruncOp>(op, rewriter.getI32Type(), idx);
+            return success();
+        }
+
         // A marker, not inline blocks: this op may be inside an scf region,
         // which must stay a single block.
-        auto markerFunc = runtime.getOrCreateGetTagInlineMarker(rewriter);
+        auto markerFunc = runtime.getOrCreateGetTagInlineMarker(rewriter, form);
         auto call = LLVM::CallOp::create(rewriter, loc, markerFunc, ValueRange{value});
         rewriter.replaceOp(op, call.getResult());
         return success();
@@ -805,8 +829,15 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
         Block *embConstBlock = nullptr;
         Block *embHeapBlock = nullptr;
 
+        // What the scrutinee's type says of its words (CGEN_114).
+        StringRef form = tagFormOf(op);
+
         if (isI1Scrutinee) {
             ctorTag = LLVM::ZExtOp::create(rewriter, loc, i32Ty, scrutinee);
+        } else if (form == "enum" || (form == "boxed" && inlineDerefExtEnabled())) {
+            auto tag = GetTagOp::create(rewriter, loc, i32Ty, op.getScrutinee());
+            tag->setAttr(kTagFormAttr, op->getAttr(kTagFormAttr));
+            ctorTag = tag;
         } else {
             // The integer form of the scrutinee is used only in this block;
             // every shift and mask on it is done here (REP_LLVM_001(d)), and
@@ -854,8 +885,13 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             auto isNullCons = LLVM::ICmpOp::create(rewriter,
                 loc, LLVM::ICmpPredicate::eq, constField, nullConsConst);
             auto legacyTag64 = LLVM::SelectOp::create(rewriter, loc, isBool, boolTag64, constantTagC);
-            auto constTag64 = LLVM::SelectOp::create(rewriter,
+            Value constTag64 = LLVM::SelectOp::create(rewriter,
                 loc, isNullCons, nullConsIdx64, legacyTag64);
+            // The selects above are dead when the type gives the answer.
+            if (form == "union")
+                constTag64 = nullConsIdx64;
+            else if (form == "maybe")
+                constTag64 = constantTagC;
             auto constTag = LLVM::TruncOp::create(rewriter, loc, i32Ty, constTag64);
             cf::BranchOp::create(rewriter, loc, tagMergeBlock, ValueRange{constTag});
 
@@ -931,7 +967,7 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
         }
 
         // Create CondBranchOp for embedded constant handling
-        if (!isI1Scrutinee) {
+        if (embConstBlock) {
             rewriter.setInsertionPointToEnd(originalOpBlock);
             cf::CondBranchOp::create(rewriter, loc, isConstant, embConstBlock, embHeapBlock);
         }

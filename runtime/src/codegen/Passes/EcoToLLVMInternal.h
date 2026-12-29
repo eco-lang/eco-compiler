@@ -1046,7 +1046,11 @@ struct EcoRuntime {
     mlir::LLVM::LLVMFuncOp getOrCreateGetTag(mlir::OpBuilder &builder) const;
     // Declares the marker `__eco_get_tag_inline`, gc-leaf, which the backend
     // replaces with inline code computing what `eco_get_tag` returns.
-    mlir::LLVM::LLVMFuncOp getOrCreateGetTagInlineMarker(mlir::OpBuilder &builder) const;
+    // `form` is the `tag_form` of the value (CGEN_114), empty when it is
+    // unknown; `union`, `maybe`, `boxed` and `list` have a marker each,
+    // `__eco_get_tag_<form>_inline`, whose code tests less.
+    mlir::LLVM::LLVMFuncOp getOrCreateGetTagInlineMarker(mlir::OpBuilder &builder,
+                                                         llvm::StringRef form = "") const;
     // Declares the marker `__eco_alloc_inline(bytes)`, gc-leaf, which the
     // backend replaces with an inline nursery allocation; see
     // `emitInlineAllocWithHeader`.

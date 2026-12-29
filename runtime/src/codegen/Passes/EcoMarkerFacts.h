@@ -168,7 +168,7 @@ inline Final finalView(llvm::StringRef c) {
         return Final::Poison;
     if (c == "__eco_value_eq")
         return Final::ValueEq;
-    if (c == "__eco_resolve_fwd" || c == "__eco_reresolve_fwd" || c == "__eco_get_tag_inline" ||
+    if (c == "__eco_resolve_fwd" || c == "__eco_reresolve_fwd" || c.starts_with("__eco_get_tag_") ||
         c == "__eco_list_head_inline" || c == "__eco_string_len_inline" ||
         c == "__eco_string_shape_inline" || c == "__eco_string_data_inline" ||
         c == "__eco_list_node_kind_inline" ||

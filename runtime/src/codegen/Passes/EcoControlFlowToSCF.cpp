@@ -67,6 +67,16 @@ using namespace ::eco;
 
 namespace {
 
+// Creates the `eco.get_tag` that reads the tag `op` branches on from
+// `scrutinee`, with the `tag_form` of `op`, if it has one (CGEN_114).
+GetTagOp createCaseTag(OpBuilder &builder, Location loc, CaseOp op, Value scrutinee) {
+    auto tag = GetTagOp::create(builder, loc, builder.getI32Type(), scrutinee);
+    if (Attribute form = op->getAttr(kTagFormAttr))
+        tag->setAttr(kTagFormAttr, form);
+    return tag;
+}
+
+
 //===----------------------------------------------------------------------===//
 // Helpers
 //===----------------------------------------------------------------------===//
@@ -239,8 +249,7 @@ struct CaseToScfIfPattern : public OpRewritePattern<CaseOp> {
             cond = arith::CmpIOp::create(rewriter,
                 loc, arith::CmpIPredicate::eq, charVal, tagConstant);
         } else {
-            auto tag = GetTagOp::create(rewriter, loc, rewriter.getI32Type(),
-                                                 op.getScrutinee());
+            auto tag = createCaseTag(rewriter, loc, op, op.getScrutinee());
 
             auto tagConstant = arith::ConstantOp::create(rewriter,
                 loc, rewriter.getI32IntegerAttr(tags[1]));
@@ -414,8 +423,7 @@ struct CaseToScfIndexSwitchPattern : public OpRewritePattern<CaseOp> {
             indexTag = arith::IndexCastOp::create(rewriter,
                 loc, rewriter.getIndexType(), clamped);
         } else {
-            auto tag = GetTagOp::create(rewriter, loc, rewriter.getI32Type(),
-                                                 scrutinee);
+            auto tag = createCaseTag(rewriter, loc, op, scrutinee);
             indexTag = arith::IndexCastOp::create(rewriter,
                 loc, rewriter.getIndexType(), tag);
         }
@@ -988,7 +996,7 @@ struct JoinpointToScfWhilePattern : public OpRewritePattern<JoinpointOp> {
             Value scrutinee = topCase.getScrutinee();
             Value mappedScrutinee = condMapping.lookupOrDefault(scrutinee);
 
-            auto tag = GetTagOp::create(rewriter, loc, rewriter.getI32Type(), mappedScrutinee);
+            auto tag = createCaseTag(rewriter, loc, topCase, mappedScrutinee);
 
             auto exitTagConst = arith::ConstantOp::create(rewriter,
                 loc, rewriter.getI32IntegerAttr(exitTag));

@@ -1810,6 +1810,15 @@ extern "C" HPtr eco_intern_closure0(void* func_ptr, uint32_t arity,
     });
 }
 
+extern "C" HPtr eco_intern_closure0_slot(void* func_ptr, uint32_t arity, uint64_t packed,
+                                         uint64_t* slot) {
+    HPtr closure = eco_intern_closure0(func_ptr, arity, packed);
+    // Release, so that a thread that reads the word from the slot sees the closure's contents.
+    if (Elm::PermanentSpace::instance().contains(reinterpret_cast<void*>(closure.toBits())))
+        __atomic_store_n(slot, closure.toBits(), __ATOMIC_RELEASE);
+    return closure;
+}
+
 extern "C" HPtr eco_alloc_int(int64_t value) {
     void* obj = eco_alloc_with_roots(Tag_Int, sizeof(ElmInt), nullptr, 0, 0);
     if (!obj) return HPtr::fromBits(0);

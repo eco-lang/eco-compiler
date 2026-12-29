@@ -1420,6 +1420,7 @@ compileCaseFanOutStep ctx loopSpec path ((NE.Nonempty ( firstTest, _ ) _) as non
                         tags
                         allRegions
                         caseResultPairs
+                        |> Patterns.withCaseTagForm caseKind path firstTest
 
         nextParamVars =
             List.take numParams caseResultPairs

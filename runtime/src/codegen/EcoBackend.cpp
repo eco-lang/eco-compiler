@@ -3874,6 +3874,157 @@ static void expandListProjMarkers(Module &m) {
                          "eco_list_tail_hybrid", /*slowIsGcLeaf=*/false);
 }
 
+// Replaces the marker calls `__eco_get_tag_<form>_inline` in `m`, the tag reads
+// of values whose type says which words they can be (CGEN_114), with the part of
+// `eco_get_tag` that such a value needs:
+//
+//   list:  constant -> CONSTANT_TAG, heap -> 1;
+//   boxed: the ctor of the Custom;
+//   union: null-cons constant -> its index, heap -> the ctor of the Custom;
+//   maybe: constant -> CONSTANT_TAG, heap -> the ctor of the Custom.
+//
+// The same rules hold as for expandGetTagMarkers, which runs just after.
+static void expandTypedGetTagMarkers(Module &m) {
+    LLVMContext &ctx = m.getContext();
+    Type *u16Ty = Type::getInt16Ty(ctx);  // Custom.ctor is u16 (not Char)
+    Type *i32Ty = Type::getInt32Ty(ctx);
+    Type *i64Ty = Type::getInt64Ty(ctx);
+    Type *i8Ty = Type::getInt8Ty(ctx);
+    PointerType *as1 = PointerType::get(ctx, 1);
+
+    for (StringRef form : {"list", "boxed", "union", "maybe"}) {
+        Function *marker = m.getFunction(("__eco_get_tag_" + form + "_inline").str());
+        if (!marker)
+            continue;
+        for (CallInst *ci : markerCalls(marker)) {
+            Value *v = ci->getArgOperand(0);
+            IRBuilder<> b(ci);
+            Value *constantTag = ConstantInt::get(i32Ty, (uint64_t)CONSTANT_TAG);
+
+            Value *isConst = nullptr, *constTag = constantTag;
+            if (form != "boxed") {
+                // Direct users of the ptrtoint stay in this block (REP_LLVM_001(d)).
+                Value *bits = b.CreatePtrToInt(v, i64Ty, "eco.tagbits");
+                isConst = b.CreateICmpNE(b.CreateAnd(bits, 4), ConstantInt::get(i64Ty, 0),
+                                         "eco.isconst");
+                if (form == "union")
+                    constTag = b.CreateTrunc(
+                        b.CreateAnd(b.CreateLShr(bits, NULL_CONS_SHIFT),
+                                    ConstantInt::get(i64Ty, NULL_CONS_MAX)),
+                        i32Ty, "eco.nullconsidx");
+            }
+
+            if (form == "list") {
+                ci->replaceAllUsesWith(b.CreateSelect(
+                    isConst, constantTag, ConstantInt::get(i32Ty, 1), "eco.gettag"));
+                ci->eraseFromParent();
+                continue;
+            }
+
+            Instruction *at = ci;
+            BasicBlock *entryBB = ci->getParent();
+            if (isConst)
+                at = SplitBlockAndInsertIfThen(b.CreateNot(isConst), ci, /*Unreachable=*/false);
+
+            FunctionCallee fwdMarker = m.getOrInsertFunction(
+                "__eco_resolve_fwd", FunctionType::get(as1, {as1}, /*isVarArg=*/false));
+            if (auto *ff = dyn_cast<Function>(fwdMarker.getCallee()))
+                ff->addFnAttr("gc-leaf-function");
+            IRBuilder<> hb(at);
+            CallInst *base = hb.CreateCall(fwdMarker, {v}, "eco.tagbase");
+            Value *ctorPtr =
+                hb.CreateGEP(i8Ty, base, ConstantInt::get(i64Ty, 8), "eco.ctorp");
+            Value *result = hb.CreateZExt(
+                hb.CreateAlignedLoad(u16Ty, ctorPtr, Align(8), "eco.ctor"), i32Ty);
+            if (isConst) {
+                IRBuilder<> pb(ci);
+                PHINode *phi = pb.CreatePHI(i32Ty, 2, "eco.gettag");
+                phi->addIncoming(constTag, entryBB);
+                phi->addIncoming(result, at->getParent());
+                result = phi;
+            }
+            ci->replaceAllUsesWith(result);
+            ci->eraseFromParent();
+        }
+        if (!marker->use_empty())
+            report_fatal_error("expandTypedGetTagMarkers: a marker use survives");
+        marker->eraseFromParent();
+    }
+}
+
+// Replaces each `eco_intern_closure0` call in `m` that names its descriptor
+// directly with a load of a slot the module keeps for that descriptor, and a
+// call to `eco_intern_closure0_slot`, which fills the slot, taken only while the
+// slot is null (HEAP_033). A filled slot holds a PermanentSpace word, which no
+// collection moves, so it is no root and the load needs no relocation source.
+//
+// The branch is why this runs here and not in the MLIR lowering: the op can sit
+// in a single-block scf region. MUST run before RS4GC, as the call may collect.
+// `partition` says that `m` is a part of an EcoSplit program: its locals become
+// external, so the parts' slots for one descriptor are merged by the linker.
+//
+// A function with more than kMaxInlineClosure0Sites calls keeps them. Such a
+// function builds a table of functions, usually once, and each expansion adds a
+// call that may collect to a block of its own: a table of 512 emulator opcodes
+// took 25 s more to compile.
+// ECO_INLINE_CLOSURE0=0 keeps all the calls.
+static constexpr unsigned kMaxInlineClosure0Sites = 16;
+static void expandInternedClosures(Module &m, bool partition) {
+    Function *intern = m.getFunction("eco_intern_closure0");
+    const char *e = std::getenv("ECO_INLINE_CLOSURE0");
+    if (!intern || (e && StringRef(e) == "0"))
+        return;
+
+    LLVMContext &ctx = m.getContext();
+    Type *hptrTy = PointerType::get(ctx, 1);
+    Type *ptrTy = PointerType::get(ctx, 0);
+    FunctionCallee fill = m.getOrInsertFunction(
+        "eco_intern_closure0_slot",
+        FunctionType::get(hptrTy, {ptrTy, Type::getInt32Ty(ctx), Type::getInt64Ty(ctx), ptrTy},
+                          /*isVarArg=*/false));
+    MDNode *unlikely = MDBuilder(ctx).createUnlikelyBranchWeights();
+    DenseMap<Value *, GlobalVariable *> slots;
+
+    SmallVector<CallInst *, 64> calls = markerCalls(intern);
+    DenseMap<Function *, unsigned> sites;
+    for (CallInst *ci : calls)
+        ++sites[ci->getFunction()];
+
+    for (CallInst *ci : calls) {
+        if (sites[ci->getFunction()] > kMaxInlineClosure0Sites)
+            continue;
+        auto *desc = dyn_cast<GlobalValue>(ci->getArgOperand(0));
+        if (ci->getCalledFunction() != intern || !desc)
+            continue;
+        GlobalVariable *&slot = slots[desc];
+        if (!slot) {
+            slot = new GlobalVariable(m, hptrTy, /*isConstant=*/false,
+                                      partition ? GlobalValue::LinkOnceODRLinkage
+                                                : GlobalValue::InternalLinkage,
+                                      ConstantPointerNull::get(cast<PointerType>(hptrTy)),
+                                      desc->getName() + ".closure0");
+            slot->setAlignment(Align(8));
+            if (partition)
+                slot->setVisibility(GlobalValue::HiddenVisibility);
+        }
+        IRBuilder<> b(ci);
+        LoadInst *word = b.CreateAlignedLoad(hptrTy, slot, Align(8), "eco.closure0");
+        word->setAtomic(AtomicOrdering::Monotonic);
+        BasicBlock *entryBB = ci->getParent();
+        Instruction *term = SplitBlockAndInsertIfThen(
+            b.CreateICmpEQ(word, Constant::getNullValue(hptrTy)), ci, /*Unreachable=*/false, unlikely);
+        IRBuilder<> cb(term);
+        CallInst *filled = cb.CreateCall(
+            fill, {ci->getArgOperand(0), ci->getArgOperand(1), ci->getArgOperand(2), slot});
+        IRBuilder<> pb(ci);
+        PHINode *phi = pb.CreatePHI(hptrTy, 2);
+        phi->addIncoming(word, entryBB);
+        phi->addIncoming(filled, term->getParent());
+        ci->replaceAllUsesWith(phi);
+        ci->eraseFromParent();
+    }
+}
+
 // Replaces each `__eco_get_tag_inline` marker call in `m` with open-coded
 // `eco_get_tag` semantics, which must stay identical to the runtime's
 // `eco_get_tag`:
@@ -5616,7 +5767,9 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
 
     // Expand get_tag markers FIRST (their heap arms emit
     // __eco_resolve_fwd calls the next expansion consumes).
+    expandTypedGetTagMarkers(m);
     expandGetTagMarkers(m);
+    expandInternedClosures(m, job.partition != nullptr);
     // Chunked-list projection markers (must precede expandInlineDerefs —
     // both this and get_tag emit __eco_resolve_fwd calls it then expands).
     expandListProjMarkers(m);

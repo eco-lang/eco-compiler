@@ -623,10 +623,14 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateAllocInlineMarker(OpBuilder &builder) co
     return getOrCreateFunc(builder, "__eco_alloc_inline", funcTy, /*gcLeaf=*/true);
 }
 
-LLVM::LLVMFuncOp EcoRuntime::getOrCreateGetTagInlineMarker(OpBuilder &builder) const {
+LLVM::LLVMFuncOp EcoRuntime::getOrCreateGetTagInlineMarker(OpBuilder &builder,
+                                                             llvm::StringRef form) const {
     // __eco_get_tag_inline(hptr) -> i32 constructor tag. Declaration only:
     // EcoBackend's expandGetTagMarkers replaces every call with inline code.
     auto funcTy = LLVM::LLVMFunctionType::get(I32_TY, {HPTR_TY});
+    if (form == "union" || form == "maybe" || form == "boxed" || form == "list")
+        return getOrCreateFunc(builder, ("__eco_get_tag_" + form + "_inline").str(), funcTy,
+                               /*gcLeaf=*/true);
     return getOrCreateFunc(builder, "__eco_get_tag_inline", funcTy, /*gcLeaf=*/true);
 }
 

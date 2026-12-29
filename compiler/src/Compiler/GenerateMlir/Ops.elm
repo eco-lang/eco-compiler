@@ -3,7 +3,7 @@ module Compiler.GenerateMlir.Ops exposing
     , ecoConstantUnit, ecoConstantEmptyRec, ecoConstantNil, ecoConstantNothing, ecoConstantEmptyString, ecoConstantNullCons, ecoConstantSpare, ecoNullWord
     , ecoConstructList, ecoConstructTuple2, ecoConstructTuple3, ecoConstructRecord, ecoConstructCustom, withCensusId
     , ecoProjectListHead, ecoProjectListTail, ecoProjectTuple2, ecoProjectTuple3, ecoProjectRecord, ecoProjectCustom, layoutAttrs, projectionLayout
-    , ecoCallNamed, ecoReturn, ecoYield, ecoStringLiteral, ecoUnaryOp, ecoBinaryOp, ecoCase, ecoCaseString, ecoGetTag, ecoIsWord, ecoWordTag, ecoTagWord, ecoUntag
+    , ecoCallNamed, ecoReturn, ecoYield, ecoStringLiteral, ecoUnaryOp, ecoBinaryOp, ecoCase, ecoCaseString, ecoGetTag, withTagForm, ecoIsWord, ecoWordTag, ecoTagWord, ecoUntag
     , arithConstantInt, arithConstantInt32, arithConstantFloat, arithConstantBool, arithConstantChar, CmpIPred(..), arithCmpI
     , scfWhile, scfCondition
     , ecoCaseMany, ecoCaseStringMany, ecoYieldMany, scfYieldMany
@@ -63,7 +63,7 @@ Several facts recur across the builders:
 
 # Eco Operations
 
-@docs ecoCallNamed, ecoReturn, ecoYield, ecoStringLiteral, ecoUnaryOp, ecoBinaryOp, ecoCase, ecoCaseString, ecoGetTag, ecoIsWord, ecoWordTag, ecoTagWord, ecoUntag
+@docs ecoCallNamed, ecoReturn, ecoYield, ecoStringLiteral, ecoUnaryOp, ecoBinaryOp, ecoCase, ecoCaseString, ecoGetTag, withTagForm, ecoIsWord, ecoWordTag, ecoTagWord, ecoUntag
 
 
 
@@ -1174,6 +1174,16 @@ ecoGetTag ctx resultVar operand =
         |> opBuilder.withResults [ ( resultVar, I32 ) ]
         |> opBuilder.withAttrs attrs
         |> opBuilder.build
+
+
+{-| Returns `op`, an `eco.case` of kind `ctor` or an `eco.get_tag`, with the
+`tag_form` attribute `form`, which says what words the scrutinee's type has
+(`Patterns.ctorTagForm`) so that the lowering reads the tag without the tests its
+type makes needless (CGEN_114).
+-}
+withTagForm : String -> ( Ctx.Context, MlirOp ) -> ( Ctx.Context, MlirOp )
+withTagForm form ( ctx, op ) =
+    ( ctx, { op | attrs = Dict.insert "tag_form" (StringAttr form) op.attrs } )
 
 
 {-| Builds the `eco.word_tag` that reads the constructor index a tagged-union

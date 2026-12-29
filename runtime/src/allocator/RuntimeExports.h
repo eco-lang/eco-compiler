@@ -505,6 +505,11 @@ HPtr eco_alloc_closure_k(void* func_ptr, uint32_t num_captures,
 // `func_ptr`. The closure must never be written: applying it copies it.
 HPtr eco_intern_closure0(void* func_ptr, uint32_t arity, uint64_t packed);
 
+// Returns what `eco_intern_closure0(func_ptr, arity, packed)` returns, and stores the word in `*slot` when
+// the closure is in `PermanentSpace`, so valid on every thread for the life of the process. Compiled code
+// calls it only while its slot for `func_ptr` holds 0 (HEAP_033).
+HPtr eco_intern_closure0_slot(void* func_ptr, uint32_t arity, uint64_t packed, uint64_t* slot);
+
 // The box census (ECO_BOX_CENSUS_OUT, a diagnostic): whether it is on, and the note every boxed Int, Float or
 // Char allocation the runtime makes takes, with that box's tag. It counts the boxes by the stack that made them
 // and writes the counts to the file at exit. Compiled code's boxes reach it only when the program was lowered with

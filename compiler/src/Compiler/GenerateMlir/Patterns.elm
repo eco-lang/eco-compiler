@@ -1,5 +1,5 @@
 module Compiler.GenerateMlir.Patterns exposing
-    ( generateMonoPath, generateMonoDtPath, generateMonoTest, generateWordTagScrutinee, tagIndexOfTest, firstUnusedIndex, testToTagInt, caseKindFromTest, scrutineeTypeFromCaseKind, computeFallbackTag, resolvePathResultType
+    ( generateMonoPath, generateMonoDtPath, generateMonoTest, generateWordTagScrutinee, tagIndexOfTest, firstUnusedIndex, testToTagInt, caseKindFromTest, withCaseTagForm, scrutineeTypeFromCaseKind, computeFallbackTag, resolvePathResultType
     , materializeSplitParam
     )
 
@@ -30,7 +30,7 @@ constructor that a tail-recursive loop holds as one SSA variable per field
 variable directly. A path never reads the whole value or tests its shape;
 `materializeSplitParam` rebuilds it on the heap for the expression code.
 
-@docs generateMonoPath, generateMonoDtPath, generateMonoTest, generateWordTagScrutinee, tagIndexOfTest, firstUnusedIndex, testToTagInt, caseKindFromTest, scrutineeTypeFromCaseKind, computeFallbackTag, resolvePathResultType
+@docs generateMonoPath, generateMonoDtPath, generateMonoTest, generateWordTagScrutinee, tagIndexOfTest, firstUnusedIndex, testToTagInt, caseKindFromTest, withCaseTagForm, scrutineeTypeFromCaseKind, computeFallbackTag, resolvePathResultType
 @docs materializeSplitParam
 
 -}
@@ -43,6 +43,7 @@ import Compiler.GenerateMlir.CtorCensus as CtorCensus
 import Compiler.GenerateMlir.Intrinsics as Intrinsics
 import Compiler.GenerateMlir.Ops as Ops
 import Compiler.GenerateMlir.Types as Types
+import Compiler.IR.Canonical as Can
 import Compiler.IR.DecisionTree.Test as Test
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Runtime.CtorTag as CtorTag
@@ -165,7 +166,7 @@ generateMonoTest ctx ( dtPath, test ) =
             generateMonoDtPath ctx dtPath targetType
     in
     case test of
-        Test.IsCtor home ctorName index _ _ ->
+        Test.IsCtor home ctorName index _ opts ->
             case Ctx.nullableInfo ctx1 (Mono.dtPathType dtPath) of
                 Just info ->
                     if ctorName /= info.nullCtor then
@@ -189,7 +190,7 @@ generateMonoTest ctx ( dtPath, test ) =
                             generateWordTagTest ctx1 pathOps valVar tagIndex
 
                         Nothing ->
-                            generateCtorTagTest ctx1 pathOps valVar home ctorName index
+                            generateCtorTagTest ctx1 pathOps valVar home ctorName index (ctorTagForm ctx1 (Mono.dtPathType dtPath) home opts)
 
         Test.IsBool expected ->
             generateMonoTestRest ctx1 pathOps valVar test
@@ -201,8 +202,8 @@ generateMonoTest ctx ( dtPath, test ) =
 {-| The `eco.get_tag` comparison that tests whether `valVar` is the
 constructor `ctorName`, with the tag an `eco.case` dispatch uses.
 -}
-generateCtorTagTest : Ctx.Context -> List MlirOp -> String -> ModuleName.Canonical -> Name.Name -> Index.ZeroBased -> ( List MlirOp, String, Ctx.Context )
-generateCtorTagTest ctx1 pathOps valVar home ctorName index =
+generateCtorTagTest : Ctx.Context -> List MlirOp -> String -> ModuleName.Canonical -> Name.Name -> Index.ZeroBased -> String -> ( List MlirOp, String, Ctx.Context )
+generateCtorTagTest ctx1 pathOps valVar home ctorName index tagForm =
             let
                 -- The same tag an eco.case dispatch uses, so both agree.
                 expectedTag =
@@ -213,6 +214,7 @@ generateCtorTagTest ctx1 pathOps valVar home ctorName index =
 
                 ( ctx3, tagOp ) =
                     Ops.ecoGetTag ctx2 tagVar valVar
+                        |> Ops.withTagForm tagForm
 
                 ( constVar, ctx4 ) =
                     Ctx.freshVar ctx3
@@ -302,8 +304,8 @@ firstUnusedIndex used =
 generateMonoTestRest : Ctx.Context -> List MlirOp -> String -> DT.Test -> ( List MlirOp, String, Ctx.Context )
 generateMonoTestRest ctx1 pathOps valVar test =
     case test of
-        Test.IsCtor home ctorName index _ _ ->
-            generateCtorTagTest ctx1 pathOps valVar home ctorName index
+        Test.IsCtor home ctorName index _ opts ->
+            generateCtorTagTest ctx1 pathOps valVar home ctorName index (declaredTagForm home opts)
 
         Test.IsBool expected ->
             if expected then
@@ -407,6 +409,7 @@ generateMonoTestRest ctx1 pathOps valVar test =
 
                 ( ctx3, tagOp ) =
                     Ops.ecoGetTag ctx2 tagVar valVar
+                        |> Ops.withTagForm "list"
 
                 ( constVar, ctx4 ) =
                     Ctx.freshVar ctx3
@@ -429,6 +432,7 @@ generateMonoTestRest ctx1 pathOps valVar test =
 
                 ( ctx3, tagOp ) =
                     Ops.ecoGetTag ctx2 tagVar valVar
+                        |> Ops.withTagForm "list"
 
                 ( constVar, ctx4 ) =
                     Ctx.freshVar ctx3
@@ -1238,6 +1242,63 @@ decodeChrPatternCode c =
 
         _ ->
             System.Crash.crash ("Patterns.decodeChrPatternCode: Char pattern text is not one code point: " ++ c)
+
+
+{-| Returns the `tag_form` of a value of the custom type `tipe`, declared in
+module `home` with constructors represented as `opts` says. It tells the
+lowering which words such a value can be (CGEN\_114):
+
+  - `enum`: a null-cons constant, as no constructor has fields.
+  - `maybe`: the empty constant (`Nothing`) or a heap custom (`Just`).
+  - `boxed`: a heap custom, as every constructor has fields.
+  - `union`: a null-cons constant or a heap custom.
+
+-}
+ctorTagForm : Ctx.Context -> Mono.MonoType -> ModuleName.Canonical -> Can.CtorOpts -> String
+ctorTagForm ctx tipe home opts =
+    case declaredTagForm home opts of
+        "union" ->
+            case Mono.layoutMapGet tipe ctx.typeRegistry.ctorShapes of
+                Just ((_ :: _) as shapes) ->
+                    if List.any (\shape -> List.isEmpty shape.fieldTypes) shapes then
+                        "union"
+
+                    else
+                        "boxed"
+
+                _ ->
+                    "union"
+
+        form ->
+            form
+
+
+{-| Returns the `tag_form` that `home` and `opts` alone give, `union` when they
+do not say whether some constructor lacks fields.
+-}
+declaredTagForm : ModuleName.Canonical -> Can.CtorOpts -> String
+declaredTagForm home opts =
+    if home == ModuleName.maybe then
+        "maybe"
+
+    else if opts == Can.Enum then
+        "enum"
+
+    else
+        "union"
+
+
+{-| Returns `caseOp`, a fan-out on the value at `path`, with the `tag_form` of
+that value's type when its case kind is `ctor`. `test` is the test of any edge.
+-}
+withCaseTagForm : String -> Mono.MonoDtPath -> Test.FanTest -> ( Ctx.Context, MlirOp ) -> ( Ctx.Context, MlirOp )
+withCaseTagForm caseKind path test (( ctx, _ ) as caseOp) =
+    case ( caseKind, test ) of
+        ( "ctor", Test.FCtor home _ _ _ opts ) ->
+            Ops.withTagForm (ctorTagForm ctx (Mono.dtPathType path) home opts) caseOp
+
+        _ ->
+            caseOp
 
 
 {-| Returns the `case_kind` attribute of an `eco.case` whose alternatives are

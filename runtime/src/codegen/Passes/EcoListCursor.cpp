@@ -109,7 +109,7 @@ const char *curMarkerFor(StringRef callee) {
 
 // Returns whether `callee` reads a value's tag; such a read of a walked argument is left unchanged.
 bool isGetTagCallee(StringRef callee) {
-    return callee == "__eco_get_tag_inline" || callee == "eco_get_tag";
+    return callee == "__eco_get_tag_inline" || callee == "__eco_get_tag_list_inline" || callee == "eco_get_tag";
 }
 
 /**
