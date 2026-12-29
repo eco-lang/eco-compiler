@@ -6499,6 +6499,7 @@ generateFanOutWithJumps ctx path ((NE.Nonempty ( firstTest, _ ) _) as nonemptyEd
 
                         Nothing ->
                             Ops.ecoCase cS vS scrutineeVar scrutineeType caseKind tags allRegions tS
+                                |> Patterns.withCaseTagForm caseKind path firstTest
                 )
                 (\cM pairsM ->
                     case stringPatterns of
@@ -6507,6 +6508,7 @@ generateFanOutWithJumps ctx path ((NE.Nonempty ( firstTest, _ ) _) as nonemptyEd
 
                         Nothing ->
                             Ops.ecoCaseMany cM scrutineeVar scrutineeType caseKind tags allRegions pairsM
+                                |> Patterns.withCaseTagForm caseKind path firstTest
                 )
     in
     Valued

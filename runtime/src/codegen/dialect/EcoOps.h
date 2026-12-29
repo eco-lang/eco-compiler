@@ -46,6 +46,13 @@ namespace eco {
 // `createEcoGCPreparePass` removes it from every call, so no pass after that one may rely on it.
 inline constexpr llvm::StringLiteral kCseSafeAttrName{"eco.cse_safe"};
 
+// The string attribute on an `eco.get_tag`, or an `eco.case` of kind `ctor`,
+// that says which words a value of the scrutinee's type can be, so that the
+// lowering reads its tag with no needless test (CGEN_114): `enum`, a null-cons
+// constant; `boxed`, a heap custom; `union`, either of those; `maybe`, the empty
+// constant or a heap custom; `list`, the empty constant or a list cell.
+inline constexpr llvm::StringLiteral kTagFormAttr{"tag_form"};
+
 // Bit width of Elm Char in SSA, ABI and LLVM aggregate fields: one Unicode
 // code point 0..0x10FFFF (KERN_008) held in i32 (Eco_Char, CGEN_015, REP_ABI_001). A kind-3 (Char)
 // heap/closure word holds it zero-extended to 64 bits (REP_HEAP_002).
