@@ -3952,6 +3952,79 @@ static void expandTypedGetTagMarkers(Module &m) {
     }
 }
 
+// Replaces each `eco_intern_closure0` call in `m` that names its descriptor
+// directly with a load of a slot the module keeps for that descriptor, and a
+// call to `eco_intern_closure0_slot`, which fills the slot, taken only while the
+// slot is null (HEAP_033). A filled slot holds a PermanentSpace word, which no
+// collection moves, so it is no root and the load needs no relocation source.
+//
+// The branch is why this runs here and not in the MLIR lowering: the op can sit
+// in a single-block scf region. MUST run before RS4GC, as the call may collect.
+// `partition` says that `m` is a part of an EcoSplit program: its locals become
+// external, so the parts' slots for one descriptor are merged by the linker.
+//
+// A function with more than kMaxInlineClosure0Sites calls keeps them. Such a
+// function builds a table of functions, usually once, and each expansion adds a
+// call that may collect to a block of its own: a table of 512 emulator opcodes
+// took 25 s more to compile.
+// ECO_INLINE_CLOSURE0=0 keeps all the calls.
+static constexpr unsigned kMaxInlineClosure0Sites = 16;
+static void expandInternedClosures(Module &m, bool partition) {
+    Function *intern = m.getFunction("eco_intern_closure0");
+    const char *e = std::getenv("ECO_INLINE_CLOSURE0");
+    if (!intern || (e && StringRef(e) == "0"))
+        return;
+
+    LLVMContext &ctx = m.getContext();
+    Type *hptrTy = PointerType::get(ctx, 1);
+    Type *ptrTy = PointerType::get(ctx, 0);
+    FunctionCallee fill = m.getOrInsertFunction(
+        "eco_intern_closure0_slot",
+        FunctionType::get(hptrTy, {ptrTy, Type::getInt32Ty(ctx), Type::getInt64Ty(ctx), ptrTy},
+                          /*isVarArg=*/false));
+    MDNode *unlikely = MDBuilder(ctx).createUnlikelyBranchWeights();
+    DenseMap<Value *, GlobalVariable *> slots;
+
+    SmallVector<CallInst *, 64> calls = markerCalls(intern);
+    DenseMap<Function *, unsigned> sites;
+    for (CallInst *ci : calls)
+        ++sites[ci->getFunction()];
+
+    for (CallInst *ci : calls) {
+        if (sites[ci->getFunction()] > kMaxInlineClosure0Sites)
+            continue;
+        auto *desc = dyn_cast<GlobalValue>(ci->getArgOperand(0));
+        if (ci->getCalledFunction() != intern || !desc)
+            continue;
+        GlobalVariable *&slot = slots[desc];
+        if (!slot) {
+            slot = new GlobalVariable(m, hptrTy, /*isConstant=*/false,
+                                      partition ? GlobalValue::LinkOnceODRLinkage
+                                                : GlobalValue::InternalLinkage,
+                                      ConstantPointerNull::get(cast<PointerType>(hptrTy)),
+                                      desc->getName() + ".closure0");
+            slot->setAlignment(Align(8));
+            if (partition)
+                slot->setVisibility(GlobalValue::HiddenVisibility);
+        }
+        IRBuilder<> b(ci);
+        LoadInst *word = b.CreateAlignedLoad(hptrTy, slot, Align(8), "eco.closure0");
+        word->setAtomic(AtomicOrdering::Monotonic);
+        BasicBlock *entryBB = ci->getParent();
+        Instruction *term = SplitBlockAndInsertIfThen(
+            b.CreateICmpEQ(word, Constant::getNullValue(hptrTy)), ci, /*Unreachable=*/false, unlikely);
+        IRBuilder<> cb(term);
+        CallInst *filled = cb.CreateCall(
+            fill, {ci->getArgOperand(0), ci->getArgOperand(1), ci->getArgOperand(2), slot});
+        IRBuilder<> pb(ci);
+        PHINode *phi = pb.CreatePHI(hptrTy, 2);
+        phi->addIncoming(word, entryBB);
+        phi->addIncoming(filled, term->getParent());
+        ci->replaceAllUsesWith(phi);
+        ci->eraseFromParent();
+    }
+}
+
 // Replaces each `__eco_get_tag_inline` marker call in `m` with open-coded
 // `eco_get_tag` semantics, which must stay identical to the runtime's
 // `eco_get_tag`:
@@ -5696,6 +5769,7 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // __eco_resolve_fwd calls the next expansion consumes).
     expandTypedGetTagMarkers(m);
     expandGetTagMarkers(m);
+    expandInternedClosures(m, job.partition != nullptr);
     // Chunked-list projection markers (must precede expandInlineDerefs —
     // both this and get_tag emit __eco_resolve_fwd calls it then expands).
     expandListProjMarkers(m);
