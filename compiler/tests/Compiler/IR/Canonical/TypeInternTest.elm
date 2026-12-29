@@ -1,6 +1,6 @@
-module Compiler.IR.Typed.TypeInternTest exposing (suite)
+module Compiler.IR.Canonical.TypeInternTest exposing (suite)
 
-{-| Tests for `Compiler.IR.Typed.TypeIntern`, which hash-conses a module's types bottom-up so that the
+{-| Tests for `Compiler.IR.Canonical.TypeIntern`, which hash-conses a module's types bottom-up so that the
 type table can find a type's row by its interned id. If two types the table must keep apart got one id,
 the table would merge them and a cached artifact would decode to the wrong types; if equal types got two
 ids, the table would hold duplicate rows and its bytes would change.
@@ -25,7 +25,7 @@ import Compiler.Core.Name exposing (Name)
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
-import Compiler.IR.Typed.TypeIntern as TypeIntern
+import Compiler.IR.Canonical.TypeIntern as TypeIntern
 import Dict
 import Expect
 import Fuzz exposing (Fuzzer)
@@ -108,7 +108,7 @@ typeFuzzer depth =
 
 suite : Test
 suite =
-    Test.describe "Compiler.IR.Typed.TypeIntern"
+    Test.describe "Compiler.IR.Canonical.TypeIntern"
         [ Test.describe "merging"
             [ Test.test "a separately built copy gets the same id and adds no row" <|
                 \_ ->

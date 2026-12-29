@@ -10,7 +10,7 @@ programs to check for that.
 An encoded graph begins with a format-version byte, then a _string table_, the
 distinct strings the rest of the encoding refers to by index (see
 `Compiler.Core.StringTable`), then a _type table_, the distinct types it refers
-to by id (see `Compiler.IR.Typed.TypeTable`), and then the graph itself.
+to by id (see `Compiler.IR.Canonical.TypeTable`), and then the graph itself.
 
 The fixture is the programs that `SourceIR.Suite.StandardTestSuites` hands to
 the check it is given. Each is compiled by `TestLogic.TestPipeline.runToTypedOpt`
@@ -57,9 +57,9 @@ import Bytes.Encode as BE
 import Compiler.Core.Name exposing (Name)
 import Compiler.Core.StringTable as StringTable
 import Compiler.IR.Canonical as Can
+import Compiler.IR.Canonical.TypeTable as TypeTable
 import Compiler.IR.Source as Src
 import Compiler.IR.Typed.Optimized as TOpt
-import Compiler.IR.Typed.TypeTable as TypeTable
 import Data.Map
 import Expect exposing (Expectation)
 import Maybe.Extra as Maybe

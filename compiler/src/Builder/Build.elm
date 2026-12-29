@@ -2100,7 +2100,12 @@ writeObjectsAndFinalizeCompile ctx =
                 let
                     changed : Bool
                     changed =
-                        maybeOld /= Just ctx.iface
+                        case maybeOld of
+                            Just old ->
+                                not (I.same old ctx.iface)
+
+                            Nothing ->
+                                True
                 in
                 (if changed && ctx.cacheMode == WriteCaches then
                     File.writeBinary I.interfaceEncoder eciPath ctx.iface

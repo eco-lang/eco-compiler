@@ -54,14 +54,20 @@ concatenated, keeping the first occurrence of each point. No cap on the size of
 a set is applied here. A `Fun1` arrow agrees with a `FunL` arrow whose argument
 and result agree, and the join keeps the `FunL`.
 
+A `Ground` content, a finished type not written out in variables, stands for the
+`Alias` or `Structure` it abbreviates. Two of them with one id are the same type
+and agree at once, and a `Ground` meets a flexible variable or `Error` as any
+type does. In every other case it is opened first, by one level
+(`Compiler.Type.Open`), so the rules here never see one.
+
 Records are unified field by field, through extension chains: each side's
 fields are gathered by following `Record1` extensions and aliases. Fields both
 sides have are unified; fields only one side has are pushed into the other
 side's extension as a fresh record, sharing a fresh extension variable when
 both sides have fields of their own.
 
-The fresh variables made along the way, by records and by comparable element
-checks, are collected and returned with the answer, on failure as well as on
+The fresh variables made along the way, by records, by opening ground types and
+by comparable element checks, are collected and returned with the answer, on failure as well as on
 success, so that the caller can give them a rank. Where a failure in one part
 would otherwise skip the rest, the arguments of a type application and of an
 alias are all unified before the failure is reported, and so are the shared
@@ -87,6 +93,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Type.ErrorType as Error
 import Compiler.Type.Occurs as Occurs
+import Compiler.Type.Open as Open
 import Compiler.Type.State.IO as IO exposing (IO)
 import Compiler.Type.Type as Type
 import Compiler.Type.UnionFind as UF
@@ -171,7 +178,8 @@ unifyBoolS v1 v2 s0 =
 
 
 {-| Returns `AnswerOk vars`, using one shared value when `vars` is empty, which
-is the common case because only records and comparable checks make variables.
+is the common case because only records, ground types and comparable checks make
+variables.
 -}
 answerOk : List Vars.Variable -> Answer
 answerOk vars =
@@ -433,6 +441,11 @@ guardedUnify left right =
 {-| Unifies two variables in the given state, given the fresh variables made
 so far, doing nothing when they are already one class.
 
+A `Ground` content is dealt with here. Unless the other side makes it
+unnecessary, it is opened, and the two variables are started on again so that
+both descriptors are read afresh. Two different ground ids prove nothing about
+the types, since an alias is transparent, so they never mismatch by themselves.
+
 Unlike `unifyS`, the state comes first in the result, as in an `IO` action.
 
 -}
@@ -452,10 +465,65 @@ guardedUnifyS left right vars s0 =
 
             ( rightDesc, s3 ) =
                 UF.getS s2 right
+
+            -- Each a function, so that the common case builds nothing.
+            run : (Context -> Unify ()) -> ( IO.State, Result UnifyErr (UnifyOk ()) )
+            run step =
+                case step (makeContext left leftDesc right rightDesc) of
+                    Unify k ->
+                        k vars s3
+
+            openThenUnify : Vars.Variable -> Vars.Descriptor -> Int -> ( IO.State, Result UnifyErr (UnifyOk ()) )
+            openThenUnify var desc id =
+                let
+                    ( vars1, s4 ) =
+                        Open.open var desc id vars s3
+                in
+                guardedUnifyS left right vars1 s4
         in
-        case actuallyUnify (makeContext left leftDesc right rightDesc) of
-            Unify k ->
-                k vars s3
+        case leftDesc.content of
+            Vars.Ground leftId ->
+                case rightDesc.content of
+                    Vars.Ground rightId ->
+                        if leftId == rightId then
+                            run (\ctx -> merge ctx rightDesc.content)
+
+                        else
+                            openThenUnify left leftDesc leftId
+
+                    Vars.FlexVar _ ->
+                        run (\ctx -> merge ctx leftDesc.content)
+
+                    Vars.Error ->
+                        run (\ctx -> merge ctx Vars.Error)
+
+                    _ ->
+                        openThenUnify left leftDesc leftId
+
+            _ ->
+                case rightDesc.content of
+                    Vars.Ground rightId ->
+                        case leftDesc.content of
+                            Vars.FlexVar _ ->
+                                run (\ctx -> merge ctx rightDesc.content)
+
+                            Vars.Error ->
+                                run (\ctx -> merge ctx Vars.Error)
+
+                            _ ->
+                                openThenUnify right rightDesc rightId
+
+                    _ ->
+                        run actuallyUnify
+
+
+{-| Returns a step that starts again on the two variables of a context in which
+one side is `Ground`. `guardedUnifyS` opens such a side before it chooses a rule,
+so no rule meets one; this keeps the rules total.
+-}
+startAgain : Context -> Unify ()
+startAgain ctx =
+    guardedUnify ctx.var1 ctx.var2
 
 
 {-| Returns a step that unifies two parts of the structures being unified.
@@ -520,6 +588,9 @@ actuallyUnify ctx =
         Vars.Structure flatType ->
             unifyStructure ctx flatType firstContent secondContent
 
+        Vars.Ground _ ->
+            startAgain ctx
+
         Vars.Error ->
             merge ctx Vars.Error
 
@@ -562,6 +633,9 @@ unifyFlex context content otherContent =
         Vars.Structure _ ->
             merge context otherContent
 
+        Vars.Ground _ ->
+            merge context otherContent
+
 
 
 -- ====== UNIFY RIGID VARIABLES ======
@@ -601,6 +675,9 @@ unifyRigid context maybeSuper content otherContent =
 
         Vars.Structure _ ->
             mismatch
+
+        Vars.Ground _ ->
+            startAgain context
 
         Vars.Error ->
             merge context Vars.Error
@@ -696,6 +773,9 @@ unifyFlexSuper ctx super content otherContent =
 
         Vars.Alias _ _ _ realVar ->
             subUnify first realVar
+
+        Vars.Ground _ ->
+            startAgain ctx
 
         Vars.Error ->
             merge ctx Vars.Error
@@ -872,6 +952,9 @@ unifyAlias ctx home name args realVar otherContent =
         Vars.Structure _ ->
             subUnify realVar second
 
+        Vars.Ground _ ->
+            startAgain ctx
+
         Vars.Error ->
             merge ctx Vars.Error
 
@@ -1006,18 +1089,17 @@ unifyStructure ctx flatType content otherContent =
 
                 ( Vars.Record1 fields1 ext1, Vars.Record1 fields2 ext2 ) ->
                     Unify
-                        (\vars ->
-                            gatherFields fields1 ext1
-                                |> IO.andThen
-                                    (\structure1 ->
-                                        gatherFields fields2 ext2
-                                            |> IO.andThen
-                                                (\structure2 ->
-                                                    case unifyRecord ctx structure1 structure2 of
-                                                        Unify k ->
-                                                            k vars
-                                                )
-                                    )
+                        (\vars s0 ->
+                            let
+                                ( structure1, vars1, s1 ) =
+                                    gatherFields fields1 ext1 vars s0
+
+                                ( structure2, vars2, s2 ) =
+                                    gatherFields fields2 ext2 vars1 s1
+                            in
+                            case unifyRecord ctx structure1 structure2 of
+                                Unify k ->
+                                    k vars2 s2
                         )
 
                 ( Vars.Tuple1 a b cs, Vars.Tuple1 x y zs ) ->
@@ -1030,6 +1112,9 @@ unifyStructure ctx flatType content otherContent =
 
                 _ ->
                     mismatch
+
+        Vars.Ground _ ->
+            startAgain ctx
 
         Vars.Error ->
             merge ctx Vars.Error
@@ -1207,20 +1292,31 @@ dedupeSourcesGo sources seen =
 {-| Gathers the fields of a record whose own fields are `fields` and whose
 extension is `variable`, following `Record1` extensions and aliases. Where a
 field name appears more than once, the outermost occurrence wins.
+
+A `Ground` extension, such as the `Model` of `Extensible Model`, is opened, and
+the variables that makes are added to `vars`.
+
 -}
-gatherFields : Dict Name.Name Vars.Variable -> Vars.Variable -> IO RecordStructure
-gatherFields fields variable =
-    UF.get variable
-        |> IO.andThen
-            (\descProps ->
-                case descProps.content of
-                    Vars.Structure (Vars.Record1 subFields subExt) ->
-                        gatherFields (Dict.union fields subFields) subExt
+gatherFields : Dict Name.Name Vars.Variable -> Vars.Variable -> List Vars.Variable -> IO.State -> ( RecordStructure, List Vars.Variable, IO.State )
+gatherFields fields variable vars s0 =
+    let
+        ( desc, s1 ) =
+            UF.getS s0 variable
+    in
+    case desc.content of
+        Vars.Structure (Vars.Record1 subFields subExt) ->
+            gatherFields (Dict.union fields subFields) subExt vars s1
 
-                    Vars.Alias _ _ _ var ->
-                        -- TODO may be dropping useful alias info here
-                        gatherFields fields var
+        Vars.Alias _ _ _ var ->
+            -- TODO may be dropping useful alias info here
+            gatherFields fields var vars s1
 
-                    _ ->
-                        IO.pure (RecordStructure fields variable)
-            )
+        Vars.Ground id ->
+            let
+                ( vars1, s2 ) =
+                    Open.open variable desc id vars s1
+            in
+            gatherFields fields variable vars1 s2
+
+        _ ->
+            ( RecordStructure fields variable, vars, s1 )

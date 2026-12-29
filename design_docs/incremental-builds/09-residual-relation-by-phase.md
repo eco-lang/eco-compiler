@@ -11,7 +11,7 @@ F-*, G-*, B-*) and the measurements in `exp-x*.md`.
 ## 1. Removing identity relations
 
 These disappear under stable naming:
-- **Front end and pre-mono:** F-2 (solver roots in `.eci`), F-12, F-13, F-17.
+- **Front end and pre-mono:** F-2 (solver roots in `.eci`; cured 2026-12-28), F-12, F-13, F-17.
 - **Mono:** F-23, F-29's minted ids, F-31's *ordering*, F-32, F-33, F-35, F-36, F-37.
 - **GlobalOpt and codegen:** G-8, G-9, G-10, G-20, G-26, G-28's counter, G-31, G-44, G-45, G-48.
 - **Back end:** B-23, B-24, B-32, and the order half of B-21 (export-late).

@@ -19,6 +19,9 @@ arguments substituted in, so it is converted with the caller's `FreeVars` too. A
 `Holey` expansion is written in terms of the alias's own parameter names, so it
 is converted with a map from those names to the converted arguments instead.
 
+A use of an alias without arguments whose type is finished (_ground_, see
+`Compiler.Type.State.Ground`) is not expanded at all: it becomes a `GroundN`.
+
 
 # Types
 
@@ -60,8 +63,8 @@ variable by its entry in `freeVars`.
 A function arrow's slot annotation is dropped, a tuple of any arity becomes a
 `TupleN`, and a closed record gets `EmptyRecordN` as its extension. A type
 variable or record extension name that is not in `freeVars` crashes. Aliases
-are handled as the module docstring describes. The `IO` result creates nothing;
-it only threads the solver state.
+are handled as the module docstring describes. The `IO` result creates no
+variable; it threads the solver state, whose table of ground types may grow.
 
 -}
 fromSrcType : FreeVars -> Can.Type Name -> IO Type
@@ -78,6 +81,23 @@ fromSrcType freeVars sourceType =
         Can.TType home name args ->
             IO.map (AppN home name)
                 (IO.traverseList (fromSrcType freeVars) args)
+
+        Can.TAlias home name [] aliasedType ->
+            \s0 ->
+                case IO.internAliasS home name aliasedType s0 of
+                    ( Just id, s1 ) ->
+                        ( s1, GroundN id )
+
+                    ( Nothing, s1 ) ->
+                        IO.map (AliasN home name [])
+                            (case aliasedType of
+                                Can.Filled realType ->
+                                    fromSrcType freeVars realType
+
+                                Can.Holey realType ->
+                                    fromSrcType Dict.empty realType
+                            )
+                            s1
 
         Can.TAlias home name args aliasedType ->
             IO.traverseList (IO.traverseTuple (fromSrcType freeVars)) args

@@ -32,7 +32,7 @@ scheme the solver root it had and the super constraint recorded there.
 Most of the file is the binary format. An encoding of either graph is a
 format-version byte, a string table, a type table and then the body, in which
 every string is an index into the string table and every type an id in the
-type table (see `Compiler.Core.StringTable` and `Compiler.IR.Typed.TypeTable`). A
+type table (see `Compiler.Core.StringTable` and `Compiler.IR.Canonical.TypeTable`). A
 version byte other than the current one fails the whole decode. Both tables
 precede the body, so the body is prepared first, as a `Deferred` part: preparing
 it interns every type it writes and keeps the id (see `exprEncoderD`). The
@@ -111,8 +111,8 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.DecisionTree.Test as DT
 import Compiler.IR.DecisionTree.TypedPath as DT
 import Compiler.IR.Source.Shader as Shader
-import Compiler.IR.Typed.TypeIntern as TypeIntern
-import Compiler.IR.Typed.TypeTable as TypeTable exposing (TypeTable)
+import Compiler.IR.Canonical.TypeIntern as TypeIntern
+import Compiler.IR.Canonical.TypeTable as TypeTable exposing (TypeTable)
 import Compiler.IR.Typed.TypeVars as Vars
 import Data.Map
 import Data.NonEmptyList as NE
@@ -1303,6 +1303,20 @@ annotationEncoderD (Can.Forall freeVars tipe) tb =
     )
 
 
+{-| Returns the id of an expression's type and the builder with the type in it,
+given the expression's root solver variable, if it has one, by which the type is
+usually found without a walk (`TypeTable.internStamped`).
+-}
+internMeta : Maybe Vars.Variable -> Can.Type Name -> TypeTable.Builder -> ( Int, TypeTable.Builder )
+internMeta maybeVar tipe tb =
+    case maybeVar of
+        Just (Vars.Pt v) ->
+            TypeTable.internStamped v tipe tb
+
+        Nothing ->
+            TypeTable.intern tipe tb
+
+
 {-| Prepares a node's encoding: a tag byte, then its fields. Dependency sets are
 not written, so a `Manager` node is its tag alone. Tag 2 is not used.
 -}
@@ -1315,7 +1329,7 @@ nodeEncoderD node tb =
                     exprEncoderD expr tb
 
                 ( id, tb2 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb1
+                    internMeta meta.tvar meta.tipe tb1
             in
             ( \st tt ->
                 Bytes.Encode.sequence
@@ -1332,7 +1346,7 @@ nodeEncoderD node tb =
                     exprEncoderD expr tb
 
                 ( id, tb2 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb1
+                    internMeta meta.tvar meta.tipe tb1
             in
             ( \st tt ->
                 Bytes.Encode.sequence
@@ -1419,7 +1433,7 @@ nodeEncoderD node tb =
         PortIncoming meta ->
             let
                 ( id, tb1 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb
+                    internMeta meta.tvar meta.tipe tb
             in
             ( \_ tt ->
                 Bytes.Encode.sequence
@@ -1432,7 +1446,7 @@ nodeEncoderD node tb =
         PortOutgoing meta ->
             let
                 ( id, tb1 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb
+                    internMeta meta.tvar meta.tipe tb
             in
             ( \_ tt ->
                 Bytes.Encode.sequence
@@ -1504,7 +1518,7 @@ leafExprD : Int -> (StringTable -> List Bytes.Encode.Encoder) -> Meta Name -> Ty
 leafExprD tag fields meta tb =
     let
         ( id, tb1 ) =
-            TypeTable.internMeta meta.tvar meta.tipe tb
+            internMeta meta.tvar meta.tipe tb
     in
     ( \st tt ->
         Bytes.Encode.sequence
@@ -1581,7 +1595,7 @@ exprEncoderD expr tb =
         List region value meta ->
             let
                 ( id, tb1 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb
+                    internMeta meta.tvar meta.tipe tb
 
                 ( dValues, tb2 ) =
                     deferList exprEncoderD value tb1
@@ -1605,7 +1619,7 @@ exprEncoderD expr tb =
                     exprEncoderD body tb1
 
                 ( id, tb3 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb2
+                    internMeta meta.tvar meta.tipe tb2
             in
             ( \st tt ->
                 Bytes.Encode.sequence
@@ -1626,7 +1640,7 @@ exprEncoderD expr tb =
                     exprEncoderD body tb1
 
                 ( id, tb3 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb2
+                    internMeta meta.tvar meta.tipe tb2
             in
             ( \st tt ->
                 Bytes.Encode.sequence
@@ -1644,7 +1658,7 @@ exprEncoderD expr tb =
                     exprEncoderD func tb
 
                 ( id, tb2 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb1
+                    internMeta meta.tvar meta.tipe tb1
 
                 ( dArgs, tb3 ) =
                     deferList exprEncoderD args tb2
@@ -1663,7 +1677,7 @@ exprEncoderD expr tb =
         TailCall name args meta ->
             let
                 ( id, tb1 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb
+                    internMeta meta.tvar meta.tipe tb
 
                 ( dArgs, tb2 ) =
                     deferList namedExprEncoderD args tb1
@@ -1684,7 +1698,7 @@ exprEncoderD expr tb =
                     exprEncoderD final tb
 
                 ( id, tb2 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb1
+                    internMeta meta.tvar meta.tipe tb1
 
                 ( dBranches, tb3 ) =
                     deferList exprPairEncoderD branches tb2
@@ -1708,7 +1722,7 @@ exprEncoderD expr tb =
                     exprEncoderD body tb1
 
                 ( id, tb3 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb2
+                    internMeta meta.tvar meta.tipe tb2
             in
             ( \st tt ->
                 Bytes.Encode.sequence
@@ -1729,7 +1743,7 @@ exprEncoderD expr tb =
                     exprEncoderD body tb1
 
                 ( id, tb3 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb2
+                    internMeta meta.tvar meta.tipe tb2
             in
             ( \st tt ->
                 Bytes.Encode.sequence
@@ -1752,7 +1766,7 @@ exprEncoderD expr tb =
                     deferList jumpEncoderD jumps tb1
 
                 ( id, tb3 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb2
+                    internMeta meta.tvar meta.tipe tb2
             in
             ( \st tt ->
                 Bytes.Encode.sequence
@@ -1775,7 +1789,7 @@ exprEncoderD expr tb =
                     exprEncoderD record tb
 
                 ( id, tb2 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb1
+                    internMeta meta.tvar meta.tipe tb1
             in
             ( \st tt ->
                 Bytes.Encode.sequence
@@ -1797,7 +1811,7 @@ exprEncoderD expr tb =
                     deferList locatedFieldEncoderD (Data.Map.toList fields) tb1
 
                 ( id, tb3 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb2
+                    internMeta meta.tvar meta.tipe tb2
             in
             ( \st tt ->
                 Bytes.Encode.sequence
@@ -1816,7 +1830,7 @@ exprEncoderD expr tb =
                     deferList namedExprEncoderD (Dict.toList value) tb
 
                 ( id, tb2 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb1
+                    internMeta meta.tvar meta.tipe tb1
             in
             ( \st tt ->
                 Bytes.Encode.sequence
@@ -1833,7 +1847,7 @@ exprEncoderD expr tb =
                     deferList locatedFieldEncoderD (Data.Map.toList value) tb
 
                 ( id, tb2 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb1
+                    internMeta meta.tvar meta.tipe tb1
             in
             ( \st tt ->
                 Bytes.Encode.sequence
@@ -1857,7 +1871,7 @@ exprEncoderD expr tb =
                     exprEncoderD b tb1
 
                 ( id, tb3 ) =
-                    TypeTable.internMeta meta.tvar meta.tipe tb2
+                    internMeta meta.tvar meta.tipe tb2
 
                 ( dC, tb4 ) =
                     case cs of

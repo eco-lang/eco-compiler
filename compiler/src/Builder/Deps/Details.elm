@@ -2614,10 +2614,15 @@ detailsDecoder =
 {-| The version of the format of `d.dat`, written as its first byte. It must
 change with any change to the layout of `Details`, so that details in an older
 layout fail to decode rather than decoding into the wrong values.
+
+It changes with `Compiler.IR.Canonical.Interface`'s format version too, even
+where `d.dat` itself holds no interface: a `d.dat` that decodes beside `.eci`
+files that do not would send the build looking for modules it cannot load.
+
 -}
 detailsFormatVersion : Int
 detailsFormatVersion =
-    1
+    2
 
 
 {-| A decoder that reads the format-version byte and fails unless it is

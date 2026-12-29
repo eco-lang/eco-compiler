@@ -97,6 +97,7 @@ import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Monomorphize.Solver.GlobalIds as GlobalIds exposing (GlobalIds)
+import Compiler.Type.State.Ground as Ground
 import Compiler.Type.State.IO as IO
 import Compiler.Type.Type as Type
 import Compiler.Type.UnionFind as UF
@@ -3083,6 +3084,10 @@ enqueueSpecKeyed global monoType sIn =
 
 
 {-| An empty point store, with no Points and node-id recording off.
+
+Its table of ground types is empty and stays so: translation never makes a
+`Vars.Ground` content, so no reader of contents in this solver handles one.
+
 -}
 freshStore : IO.State
 freshStore =
@@ -3105,6 +3110,7 @@ freshStore =
         , trackSynthetic = False
         , wideIntLiterals = []
         }
+    , ground = Ground.empty
     }
 
 

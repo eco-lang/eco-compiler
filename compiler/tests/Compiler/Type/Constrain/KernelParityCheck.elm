@@ -42,6 +42,7 @@ import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Type.Constrain.Erased.Module as ConstrainErased
 import Compiler.Type.Constrain.Typed.Module as ConstrainTyped
 import Compiler.Type.Solve as Solve
+import Compiler.Type.State.Ground as Ground
 import Compiler.Type.State.IO as IO
 import Data.Map
 import Data.NonEmptyList as NE
@@ -166,6 +167,7 @@ runWithIdsPath :
                 , solverState :
                     { cells : Array.Array Vars.PointCell
                     }
+                , ground : Ground.Table
                 }
             )
 runWithIdsPath modul =

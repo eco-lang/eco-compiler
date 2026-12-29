@@ -1,6 +1,6 @@
-module Compiler.IR.Typed.TypeTableTest exposing (suite)
+module Compiler.IR.Canonical.TypeTableTest exposing (suite)
 
-{-| Tests for `Compiler.IR.Typed.TypeTable`, the table of distinct types that a typed
+{-| Tests for `Compiler.IR.Canonical.TypeTable`, the table of distinct types that a typed
 artifact stores once per file and refers to by id. Without them, a change that
 merged two types the table must keep apart, or that broke the table's encoding,
 could make a cached artifact decode to the wrong types or not decode at all.
@@ -43,7 +43,7 @@ The tests establish:
     `Int`, and for `Int -> List Int` against one holding `Int` and `List Int`.
   - Ids: adding `Int -> List a` numbers `Int`, `a`, `List a` and the arrow 0
     to 3, children first in row order.
-  - Stamped ids: with `TypeTable.fromIds` and `internMeta`, a type found
+  - Stamped ids: with `TypeTable.fromIds` and `internStamped`, a type found
     through its variable's stamped types, as that object or an equal copy, gets
     the ids `intern` gives into an empty builder. A type that is not its
     variable's stamped type, a variable with none, and a variable past the
@@ -66,9 +66,8 @@ import Compiler.Core.StringTable as StringTable exposing (StringTable)
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
-import Compiler.IR.Typed.TypeIntern as TypeIntern
-import Compiler.IR.Typed.TypeTable as TypeTable
-import Compiler.IR.Typed.TypeVars as Vars
+import Compiler.IR.Canonical.TypeIntern as TypeIntern
+import Compiler.IR.Canonical.TypeTable as TypeTable
 import Dict
 import Expect
 import Fuzz exposing (Fuzzer)
@@ -404,7 +403,7 @@ stampedIds =
 
 
 {-| Returns the ids and the entry count of filing each `( variable, type )` in order with
-`internMeta` into `TypeTable.fromIds stampedIds`.
+`internStamped` into `TypeTable.fromIds stampedIds`.
 -}
 fileMeta : List ( Maybe Int, Can.Type Name ) -> ( List Int, Int )
 fileMeta xs =
@@ -414,7 +413,13 @@ fileMeta xs =
                 (\( v, t ) ( acc, bb ) ->
                     let
                         ( i, bb1 ) =
-                            TypeTable.internMeta (Maybe.map Vars.Pt v) t bb
+                            (case v of
+                                Just n ->
+                                    TypeTable.internStamped n t bb
+
+                                Nothing ->
+                                    TypeTable.intern t bb
+                            )
                     in
                     ( i :: acc, bb1 )
                 )
@@ -436,12 +441,12 @@ fileStructural ts =
     ( List.reverse rev, TypeTable.size b )
 
 
-{-| `fromIds` and `internMeta`: a type found through its variable's stamped types gets the id
+{-| `fromIds` and `internStamped`: a type found through its variable's stamped types gets the id
 structural interning gives it, and a type that is not one of them is interned as itself.
 -}
 stampedIdsTests : Test
 stampedIdsTests =
-    Test.describe "stamped ids (fromIds, internMeta)"
+    Test.describe "stamped ids (fromIds, internStamped)"
         [ Test.test "the stamped type found by its variable gets intern's ids" <|
             \_ ->
                 Expect.equal (fileStructural [ stamped, int, stamped ])

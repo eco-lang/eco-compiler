@@ -127,6 +127,13 @@ it fails.
 its parameter names paired with the argument given for it, and the point that
 holds the type the alias expands to.
 
+`Ground` is a finished type that has not been written out in variables: a use of
+a type alias whose type has no variable and no arrow in it, or a part of one. It
+carries the type's id in the solver's `Compiler.Type.State.Ground` table.
+`Compiler.Type.Unify` replaces it by an `Alias` or a `Structure`, one level at a
+time, before it looks inside. Only the type checker makes it, never the
+monomorphization solver.
+
 `Error` marks a class that unification or the occurs check has found
 inconsistent. Unifying anything with it succeeds and leaves `Error`, so one
 mistake produces one error report rather than many.
@@ -139,6 +146,7 @@ type Content
     | RigidSuper SuperType String
     | Structure FlatType
     | Alias Canonical String (List ( String, Variable )) Variable
+    | Ground Int
     | Error
 
 

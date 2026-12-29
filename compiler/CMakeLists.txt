@@ -300,6 +300,8 @@ if(NOT WIN32)
     # of input. test/scripts/compiler-io.test.js builds test/compiler-io/IoProbe.elm from compiler/src
     # with Stage 1, and its local-package test adds and removes its own entry in the eco home's package
     # cache. `full` runs it after run-js-kernel-override-tests.
+    # It also runs test/scripts/interface-cutoff.test.js, which checks which modules a build compiles
+    # again after an edit (plans/typecheck-type-interning.md, part A).
     # It also runs test/scripts/jar-output.test.js (`eco make --output=x.jar`,
     # plans/jvm-phase2-08-driver.md): its cases that need no JVM tools always run; those that need
     # eco-jvmc, eco-runtime.jar and java run only when they are already built (run-jar-output-tests
@@ -308,6 +310,7 @@ if(NOT WIN32)
         COMMAND ${CMAKE_COMMAND} -E env GUIDA_JS_PATH=${BUILD_XHR_DIR}/bin/guida.js
             ECO_BUILD_DIR=${CMAKE_BINARY_DIR}
             ${NODE_EXECUTABLE} --test ${CMAKE_SOURCE_DIR}/test/scripts/compiler-io.test.js
+                ${CMAKE_SOURCE_DIR}/test/scripts/interface-cutoff.test.js
                 ${CMAKE_SOURCE_DIR}/test/scripts/jar-output.test.js
         DEPENDS guida
         COMMENT "Running the compiler IO tests (node)"

@@ -109,6 +109,10 @@ occursHelp seen var foundCycle =
                         Vars.Alias _ _ args _ ->
                             IO.foldrM (occursHelp (var :: seen)) foundCycle (List.map Tuple.second args)
 
+                        Vars.Ground _ ->
+                            -- A finished type holds no variable to come back to.
+                            IO.pure foundCycle
+
                         Vars.Error ->
                             IO.pure foundCycle
                 )

@@ -54,6 +54,8 @@ import Compiler.Reporting.Render.Type.Localizer as L
 import Compiler.Type.Error as Error
 import Compiler.Type.ErrorType as ET
 import Compiler.Type.Occurs as Occurs
+import Compiler.Type.Open as Open
+import Compiler.Type.State.Ground as Ground
 import Compiler.Type.State.IO as IO exposing (IO)
 import Compiler.Type.State.IORef exposing (IORef)
 import Compiler.Type.State.Vector as Vector
@@ -111,7 +113,8 @@ that avoids the names the annotations use (`Type.toCanTypeBatch`). `nodeVars`
 is returned unchanged.
 
 `solverState.cells` is the store's point cells as they are at the end, after
-the conversions, which write generated names into the store.
+the conversions, which write generated names into the store. `ground` is the
+table of finished types that the `Vars.Ground` contents of those cells refer to.
 
 -}
 runWithIds :
@@ -127,6 +130,7 @@ runWithIds :
                 , solverState :
                     { cells : Array Vars.PointCell
                     }
+                , ground : Ground.Table
                 }
             )
 runWithIds constraint nodeVars =
@@ -153,6 +157,7 @@ runWithIds constraint nodeVars =
                                                                     , solverState =
                                                                         { cells = s.ioRefsPoint
                                                                         }
+                                                                    , ground = s.ground
                                                                     }
                                                                 )
                                                         )
@@ -786,6 +791,11 @@ adjustRankContent youngMark visitMark groupRank content =
             -- THEORY: anything in the realVar would be outermostRank
             IO.foldM (\rank ( _, argVar ) -> IO.map (max rank) (go argVar)) Type.outermostRank args
 
+        Vars.Ground _ ->
+            -- A finished type has nothing to generalize, as for an alias
+            -- without arguments.
+            IO.pure Type.outermostRank
+
         Vars.Error ->
             IO.pure groupRank
 
@@ -877,6 +887,9 @@ typeToVar rank pools tipe =
                                 )
                     )
 
+        Type.GroundN id ->
+            register rank pools (Vars.Ground id)
+
         Type.EmptyRecordN ->
             register rank pools emptyRecord1
 
@@ -934,7 +947,8 @@ whose free type variables are `freeVars`, made at `rank`.
 
 Each free variable gets a fresh flexible variable, which is the instantiation.
 Its kind is read from its name: one starting `number`, `comparable`,
-`appendable` or `compappend` is constrained to that class.
+`appendable` or `compappend` is constrained to that class. The type itself is
+converted by `Compiler.Type.Open.fromCanType`.
 
 -}
 srcTypeToVariable : Int -> Pools -> Dict Name.Name () -> Can.Type Name -> IO Variable
@@ -965,104 +979,16 @@ srcTypeToVariable rank pools freeVars srcType =
         |> IO.andThen
             (\flexVars ->
                 MVector.modify pools (\a -> Dict.values flexVars ++ a) rank
-                    |> IO.andThen (\_ -> srcTypeToVar rank pools flexVars srcType)
+                    |> IO.andThen
+                        (\_ s0 ->
+                            let
+                                ( var, vars, s1 ) =
+                                    Open.fromCanType rank flexVars srcType [] s0
+                            in
+                            MVector.modify pools (\a -> vars ++ a) rank s1
+                                |> Tuple.mapSecond (\_ -> var)
+                        )
             )
-
-
-{-| Returns a variable for `srcType`, with its type variables taken from
-`flexVars` and each structure a new variable at `rank`.
-
-The body of a holey alias is converted with only the alias's own arguments in
-scope. A type variable or record extension missing from `flexVars` crashes.
-
--}
-srcTypeToVar : Int -> Pools -> Dict Name.Name Variable -> Can.Type Name -> IO Variable
-srcTypeToVar rank pools flexVars srcType =
-    let
-        go : Can.Type Name -> IO Variable
-        go =
-            srcTypeToVar rank pools flexVars
-    in
-    case srcType of
-        Can.TLambda _ argument result ->
-            go argument
-                |> IO.andThen
-                    (\argVar ->
-                        go result
-                            |> IO.andThen
-                                (\resultVar ->
-                                    register rank pools (Vars.Structure (Vars.Fun1 argVar resultVar))
-                                )
-                    )
-
-        Can.TVar name ->
-            IO.pure (Utils.dictFind name flexVars)
-
-        Can.TType home name args ->
-            IO.traverseList go args
-                |> IO.andThen
-                    (\argVars ->
-                        register rank pools (Vars.Structure (Vars.App1 home name argVars))
-                    )
-
-        Can.TRecord fields maybeExt ->
-            traverseDictIO (srcFieldTypeToVar rank pools flexVars) fields
-                |> IO.andThen
-                    (\fieldVars ->
-                        (case maybeExt of
-                            Nothing ->
-                                register rank pools emptyRecord1
-
-                            Just ext ->
-                                IO.pure (Utils.dictFind ext flexVars)
-                        )
-                            |> IO.andThen
-                                (\extVar ->
-                                    register rank pools (Vars.Structure (Vars.Record1 fieldVars extVar))
-                                )
-                    )
-
-        Can.TUnit ->
-            register rank pools unit1
-
-        Can.TTuple a b cs ->
-            go a
-                |> IO.andThen
-                    (\aVar ->
-                        go b
-                            |> IO.andThen
-                                (\bVar ->
-                                    IO.traverseMaybe go cs
-                                        |> IO.andThen
-                                            (\cVars ->
-                                                register rank pools (Vars.Structure (Vars.Tuple1 aVar bVar cVars))
-                                            )
-                                )
-                    )
-
-        Can.TAlias home name args aliasType ->
-            IO.traverseList (IO.traverseTuple go) args
-                |> IO.andThen
-                    (\argVars ->
-                        (case aliasType of
-                            Can.Holey tipe ->
-                                srcTypeToVar rank pools (Dict.fromList argVars) tipe
-
-                            Can.Filled tipe ->
-                                go tipe
-                        )
-                            |> IO.andThen
-                                (\aliasVar ->
-                                    register rank pools (Vars.Alias home name argVars aliasVar)
-                                )
-                    )
-
-
-{-| Returns a variable for the type of a record field, as `srcTypeToVar` does.
--}
-srcFieldTypeToVar : Int -> Pools -> Dict Name.Name Variable -> Can.FieldType Name -> IO Variable
-srcFieldTypeToVar rank pools flexVars (Can.FieldType _ srcTipe) =
-    srcTypeToVar rank pools flexVars srcTipe
 
 
 
@@ -1161,6 +1087,9 @@ makeCopyHelp maxRank pools variable =
                                                                                             )
                                                                                 )
 
+                                                                    Vars.Ground _ ->
+                                                                        IO.pure copy
+
                                                                     Vars.Error ->
                                                                         IO.pure copy
                                                             )
@@ -1243,6 +1172,9 @@ restoreContent content =
         Vars.Alias _ _ args var ->
             IO.mapM_ restore (List.map Tuple.second args)
                 |> IO.andThen (\_ -> restore var)
+
+        Vars.Ground _ ->
+            IO.pure ()
 
         Vars.Error ->
             IO.pure ()

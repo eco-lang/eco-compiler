@@ -155,6 +155,7 @@ import Compiler.Type.KernelTypes as KernelTypes
 import Compiler.Type.PostSolve as PostSolve
 import Compiler.Type.Solve as Solve
 import Compiler.Type.SolverRoots as SolverRoots
+import Compiler.Type.State.Ground as Ground
 import Compiler.Type.State.IO as IO
 import Compiler.Type.TypedCanonical as TCanBuild
 import Data.Map
@@ -198,6 +199,7 @@ type alias TypeCheckArtifacts =
     , nodeTypes : Array (Maybe (Can.Type Name))
     , nodeVars : Array (Maybe Vars.Variable)
     , solverState : { cells : Array Vars.PointCell }
+    , ground : Ground.Table
     , annotationVars : Dict Name.Name Vars.Variable
     , schemeBinderVars : Dict Name.Name (Dict Name.Name Vars.Variable)
     }
@@ -215,6 +217,7 @@ type alias PostSolveArtifacts =
     , kernelEnv : KernelTypes.KernelTypeEnv
     , nodeVars : Array (Maybe Vars.Variable)
     , solverState : { cells : Array Vars.PointCell }
+    , ground : Ground.Table
     , annotationVars : Dict Name.Name Vars.Variable
     , schemeBinderVars : Dict Name.Name (Dict Name.Name Vars.Variable)
     }
@@ -350,13 +353,14 @@ runToTypeCheck srcModule =
                 Err (NE.Nonempty _ rest) ->
                     Err ("Type checking failed with " ++ String.fromInt (1 + List.length rest) ++ " error(s)")
 
-                Ok { annotations, nodeTypes, nodeVars, solverState, annotationVars, schemeBinderVars } ->
+                Ok { annotations, nodeTypes, nodeVars, solverState, ground, annotationVars, schemeBinderVars } ->
                     Ok
                         { canonical = canonical
                         , annotations = annotations
                         , nodeTypes = nodeTypes
                         , nodeVars = nodeVars
                         , solverState = solverState
+                        , ground = ground
                         , annotationVars = annotationVars
                         , schemeBinderVars = schemeBinderVars
                         }
@@ -374,7 +378,7 @@ runToPostSolve srcModule =
 node types from both before and after.
 -}
 postSolveFrom : TypeCheckArtifacts -> PostSolveArtifacts
-postSolveFrom { canonical, annotations, nodeTypes, nodeVars, solverState, annotationVars, schemeBinderVars } =
+postSolveFrom { canonical, annotations, nodeTypes, nodeVars, solverState, ground, annotationVars, schemeBinderVars } =
     let
         postSolveResult =
             PostSolve.postSolve
@@ -389,6 +393,7 @@ postSolveFrom { canonical, annotations, nodeTypes, nodeVars, solverState, annota
     , kernelEnv = postSolveResult.kernelEnv
     , nodeVars = nodeVars
     , solverState = solverState
+    , ground = ground
     , annotationVars = annotationVars
     , schemeBinderVars = schemeBinderVars
     }
@@ -418,11 +423,12 @@ runToTypedOpt srcModule =
 as `runToTypedOpt` describes, or gives the typed optimizer's errors.
 -}
 typedOptFrom : PostSolveArtifacts -> Result (OneOrMore.OneOrMore MainError.Error) TypedOptArtifacts
-typedOptFrom { canonical, annotations, nodeTypesPost, kernelEnv, nodeVars, solverState, annotationVars, schemeBinderVars } =
+typedOptFrom { canonical, annotations, nodeTypesPost, kernelEnv, nodeVars, solverState, ground, annotationVars, schemeBinderVars } =
     let
         stamped =
             stampLikeCompile
                 { solverState = solverState
+                , ground = ground
                 , annotations = annotations
                 , annotationVars = annotationVars
                 , nodeTypes = nodeTypesPost
@@ -468,6 +474,7 @@ roots extracted from its inferred annotation, if there are any.
 -}
 stampLikeCompile :
     { solverState : { cells : Array Vars.PointCell }
+    , ground : Ground.Table
     , annotations : Dict Name.Name (Can.Annotation Name)
     , annotationVars : Dict Name.Name Vars.Variable
     , nodeTypes : Array (Maybe (Can.Type Name))
@@ -522,7 +529,7 @@ stampLikeCompile input =
 
         -- Stamped as `Compile.typeCheckTyped` stamps them; the interned types are not needed here.
         stampedNodeTypes =
-            Tuple.first (SolverRoots.stampAndInternNodes solverState input.nodeTypes rootedNodeVars)
+            Tuple.first (SolverRoots.stampAndInternNodes solverState input.ground input.nodeTypes rootedNodeVars)
 
         stampedAnnotations =
             Dict.map
@@ -1076,6 +1083,7 @@ typedOptimizeForReports :
         , nodeTypes : Array (Maybe (Can.Type Name))
         , nodeVars : Array (Maybe Vars.Variable)
         , solverState : { cells : Array Vars.PointCell }
+        , ground : Ground.Table
         , annotationVars : Dict Name.Name Vars.Variable
         , schemeBinderVars : Dict Name.Name (Dict Name.Name Vars.Variable)
         }
@@ -1088,6 +1096,7 @@ typedOptimizeForReports last localizer srcModule canonical tc =
             , nodeTypes = tc.nodeTypes
             , nodeVars = tc.nodeVars
             , solverState = tc.solverState
+            , ground = tc.ground
             , annotationVars = tc.annotationVars
             , schemeBinderVars = tc.schemeBinderVars
             }
@@ -1271,7 +1280,7 @@ dropWhileChar c s =
 {-| Builds the IO action that generates `modul`'s constraints with node ids
 recorded and solves them, giving the solver's results or the type errors.
 -}
-runWithIdsTypeCheck : Can.Module -> IO.IO (Result (NE.Nonempty TypeError.Error) { annotations : Dict Name.Name (Can.Annotation Name), nodeTypes : Array (Maybe (Can.Type Name)), nodeVars : Array (Maybe Vars.Variable), solverState : { cells : Array Vars.PointCell }, annotationVars : Dict Name.Name Vars.Variable, schemeBinderVars : Dict Name.Name (Dict Name.Name Vars.Variable) })
+runWithIdsTypeCheck : Can.Module -> IO.IO (Result (NE.Nonempty TypeError.Error) { annotations : Dict Name.Name (Can.Annotation Name), nodeTypes : Array (Maybe (Can.Type Name)), nodeVars : Array (Maybe Vars.Variable), solverState : { cells : Array Vars.PointCell }, ground : Ground.Table, annotationVars : Dict Name.Name Vars.Variable, schemeBinderVars : Dict Name.Name (Dict Name.Name Vars.Variable) })
 runWithIdsTypeCheck modul =
     ConstrainTyped.constrainWithIds modul
         |> IO.andThen
@@ -1288,6 +1297,7 @@ runWithIdsTypeCheck modul =
                             , nodeTypes = data.nodeTypes
                             , nodeVars = data.nodeVars
                             , solverState = data.solverState
+                            , ground = data.ground
                             , annotationVars = Dict.map (\_ entry -> entry.var) data.annotations
                             , schemeBinderVars = schemeBinderVars
                             }

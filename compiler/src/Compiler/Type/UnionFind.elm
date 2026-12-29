@@ -1,6 +1,6 @@
 module Compiler.Type.UnionFind exposing
     ( fresh, repr, get, set, modify, unionS, equivalent, redundant
-    , getS, equivalentS
+    , freshS, getS, setS, equivalentS
     )
 
 {-| Type inference decides which type variables must be equal, and this module
@@ -37,7 +37,7 @@ The plain forms are wrappers over the `S` forms.
 # Operations
 
 @docs fresh, repr, get, set, modify, unionS, equivalent, redundant
-@docs getS, equivalentS
+@docs freshS, getS, setS, equivalentS
 
 -}
 

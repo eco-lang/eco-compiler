@@ -1,5 +1,6 @@
-module Compiler.IR.Typed.TypeTable exposing
-    ( Builder, empty, fromIds, intern, internMeta, add, size, collectStrings
+module Compiler.IR.Canonical.TypeTable exposing
+    ( Builder, empty, fromIds, intern, internStamped, internShared, add, size, collectStrings
+    , Entry, rows
     , TypeTable, freeze, reference, refMaybe, encoder
     , Decoded, decoder, refDecoder, decodedTypes
     )
@@ -42,11 +43,11 @@ back into a `Decoded` in one forward pass, and `refDecoder` reads a reference
 against it.
 
 A builder finds a type's id through the module's interned types
-(`Compiler.IR.Typed.TypeIntern`), which number each distinct type once: a
+(`Compiler.IR.Canonical.TypeIntern`), which number each distinct type once: a
 type's interned id says which row it is, and an `Array` maps interned ids to
 row ids. The arrow-root stamping interns every node type as it stamps it and
 hands the builder those types, by root solver variable, as `TypeIds`
-(`fromIds`), so `internMeta` usually finds an expression's id with one pointer
+(`fromIds`), so `internStamped` usually finds an expression's id with one pointer
 compare and no walk. A type it does not find there is interned structurally.
 Interned ids never reach the bytes: rows are numbered in the order the body
 first finishes each type, as described above.
@@ -54,7 +55,8 @@ first finishes each type, as described above.
 
 # Building
 
-@docs Builder, empty, fromIds, intern, internMeta, add, size, collectStrings
+@docs Builder, empty, fromIds, intern, internStamped, internShared, add, size, collectStrings
+@docs Entry, rows
 
 
 # Encoding
@@ -76,8 +78,7 @@ import Compiler.Core.Name exposing (Name)
 import Compiler.Core.StringTable as StringTable exposing (StringTable)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
-import Compiler.IR.Typed.TypeIntern as TypeIntern
-import Compiler.IR.Typed.TypeVars as Vars
+import Compiler.IR.Canonical.TypeIntern as TypeIntern
 import Dict
 import Utils.Bytes.Decode as UBD
 import Utils.Bytes.Encode as UBE
@@ -124,12 +125,14 @@ type Entry
 its id.
 
 A builder starts as `empty` or `fromIds` and grows by `add`, `intern` and
-`internMeta`. It holds each `==`-distinct type once, its ids run from 0 upward
+`internStamped`. It holds each `==`-distinct type once, its ids run from 0 upward
 without gaps, and every type has a larger id than each of its children.
 
 It keeps the module's interned types, the stamped types of each root solver
 variable (indexed by the variable) with their interned ids, and for each
-interned id the row id it was given, or -1.
+interned id the row id it was given, or -1. `aliasIds` is the memo of
+`internShared`, and stays empty in a builder that is filled only by `intern` and
+`internStamped`.
 
 -}
 type Builder
@@ -139,6 +142,7 @@ type Builder
         , rowOf : Array Int
         , rev : List Entry
         , count : Int
+        , aliasIds : TypeIntern.AliasIds
         }
 
 
@@ -155,7 +159,7 @@ for the module (`SolverRoots.stampAndInternNodes`).
 -}
 fromIds : TypeIntern.TypeIds -> Builder
 fromIds ids =
-    Builder { types = ids.types, byVar = ids.byVar, rowOf = Array.repeat (TypeIntern.size ids.types) (-1), rev = [], count = 0 }
+    Builder { types = ids.types, byVar = ids.byVar, rowOf = Array.repeat (TypeIntern.size ids.types) (-1), rev = [], count = 0, aliasIds = Dict.empty }
 
 
 {-| Returns the number of distinct types interned so far.
@@ -197,8 +201,37 @@ intern t (Builder r) =
     fileGid gid (Builder { r | types = types1 })
 
 
+{-| Returns the id of `t` and the builder with `t` in it, as `intern` does, but
+walks the body of an alias without arguments only the first time the builder
+meets the alias (`TypeIntern.internTypeShared`), so that aliases nested in one
+another do not cost their expanded size.
+
+It is right only for types in which every use of such an alias has an equal
+body, as in an interface made by `Compiler.IR.Canonical.Interface.fromModule`,
+and only while one builder is given the types of one interface. Of two bodies
+for one alias, the second would silently get the first one's id.
+
+-}
+internShared : Can.Type Name -> Builder -> ( Int, Builder )
+internShared t (Builder r) =
+    let
+        ( gid, ( aliasIds1, types1 ) ) =
+            TypeIntern.internTypeShared t ( r.aliasIds, r.types )
+    in
+    fileGid gid (Builder { r | types = types1, aliasIds = aliasIds1 })
+
+
+{-| Returns the rows of the builder in id order. A row depends only on the
+structure of its type and on the types interned before it, so two builders given
+equal lists of types in one order have equal rows.
+-}
+rows : Builder -> List Entry
+rows (Builder r) =
+    List.reverse r.rev
+
+
 {-| Returns the id of `t`, the type of an expression whose root solver
-variable is `maybeVar`, and the builder with `t` in it, as `intern` does.
+variable is number `v`, and the builder with `t` in it, as `intern` does.
 
 When `t` is one of the types the stamping made for that variable, their
 interned id is used, found with `==`, which is one pointer compare when `t` is
@@ -206,16 +239,11 @@ that very object, as it is for an expression the stamping typed. Otherwise
 `t` is interned structurally.
 
 -}
-internMeta : Maybe Vars.Variable -> Can.Type Name -> Builder -> ( Int, Builder )
-internMeta maybeVar t ((Builder r) as b) =
-    case maybeVar of
-        Just (Vars.Pt v) ->
-            case findStamped t (Maybe.withDefault [] (Array.get v r.byVar)) of
-                Just gid ->
-                    fileGid gid b
-
-                Nothing ->
-                    intern t b
+internStamped : Int -> Can.Type Name -> Builder -> ( Int, Builder )
+internStamped v t ((Builder r) as b) =
+    case findStamped t (Maybe.withDefault [] (Array.get v r.byVar)) of
+        Just gid ->
+            fileGid gid b
 
         Nothing ->
             intern t b

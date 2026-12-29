@@ -10,7 +10,7 @@ changes or decodes to the wrong types:
     hands back a stamped type only for an input equal to the one it was made from);
   - every stamped type is already in the interner, with the id its variable's entry gives it, so
     interning it structurally adds nothing and gives that id;
-  - filing the node types with `TypeTable.internMeta` into `TypeTable.fromIds` gives the ids and the
+  - filing the node types with `TypeTable.internStamped` into `TypeTable.fromIds` gives the ids and the
     entry count that `TypeTable.intern` gives into an empty builder.
 
 `expectStampAndIntern` runs a module through `TestLogic.TestPipeline.runToPostSolve` and checks the
@@ -23,11 +23,12 @@ import Array exposing (Array)
 import Compiler.Core.Name exposing (Name)
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Source as Src
-import Compiler.IR.Typed.TypeIntern as TypeIntern
-import Compiler.IR.Typed.TypeTable as TypeTable
+import Compiler.IR.Canonical.TypeIntern as TypeIntern
+import Compiler.IR.Canonical.TypeTable as TypeTable
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Type.SolverRoots as SolverRoots
 import Compiler.Type.SolverSnapshot exposing (SolverState)
+import Compiler.Type.State.Ground as Ground
 import Expect
 import TestLogic.TestPipeline as Pipeline
 
@@ -51,7 +52,7 @@ expectStampAndIntern srcModule =
 the pipeline's message when the module does not get through PostSolve.
 -}
 problems :
-    (SolverState -> Array (Maybe (Can.Type Name)) -> Array (Maybe Vars.Variable) -> ( Array (Maybe (Can.Type Name)), TypeIntern.TypeIds ))
+    (SolverState -> Ground.Table -> Array (Maybe (Can.Type Name)) -> Array (Maybe Vars.Variable) -> ( Array (Maybe (Can.Type Name)), TypeIntern.TypeIds ))
     -> Src.Module
     -> Result String (List String)
 problems stamp srcModule =
@@ -62,7 +63,7 @@ problems stamp srcModule =
                     SolverRoots.normalizeNodeVars r.solverState r.nodeVars
 
                 ( stamped, ids ) =
-                    stamp r.solverState r.nodeTypesPost roots
+                    stamp r.solverState r.ground r.nodeTypesPost roots
 
                 expected =
                     Array.indexedMap
@@ -139,7 +140,7 @@ problems stamp srcModule =
 
                 fileMeta =
                     List.foldl
-                        (\( _, v, t ) ( acc, b ) -> let ( id, b1 ) = TypeTable.internMeta (Just v) t b in ( id :: acc, b1 ))
+                        (\( _, Vars.Pt v, t ) ( acc, b ) -> let ( id, b1 ) = TypeTable.internStamped v t b in ( id :: acc, b1 ))
                         ( [], TypeTable.fromIds ids )
                         withVar
 
@@ -151,7 +152,7 @@ problems stamp srcModule =
 
                 tableProblems =
                     if Tuple.first fileMeta /= Tuple.first fileStructural || TypeTable.size (Tuple.second fileMeta) /= TypeTable.size (Tuple.second fileStructural) then
-                        [ "internMeta over the stamped ids gives other table ids than intern" ]
+                        [ "internStamped over the stamped ids gives other table ids than intern" ]
 
                     else
                         []

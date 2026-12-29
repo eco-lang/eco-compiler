@@ -35,10 +35,10 @@ import Compiler.Core.Annotation as A
 import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
+import Compiler.IR.Canonical.TypeIntern as TypeIntern
 import Compiler.IR.DecisionTree.Test as DT
 import Compiler.IR.DecisionTree.TypedPath as DTPath
 import Compiler.IR.Typed.Optimized as TOpt
-import Compiler.IR.Typed.TypeIntern as TypeIntern
 import Compiler.LocalOpt.Typed.NormalizeLambdaBoundaries as NLB
 import Data.Map
 import Data.NonEmptyList as NE

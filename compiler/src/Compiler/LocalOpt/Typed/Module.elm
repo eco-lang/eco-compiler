@@ -66,7 +66,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Canonical.Alias as Type
 import Compiler.IR.Runtime.EcoEnvironment as EcoEnvironment
-import Compiler.IR.Typed.TypeIntern as TypeIntern
+import Compiler.IR.Canonical.TypeIntern as TypeIntern
 import Compiler.IR.Typed.Canonical as TCan exposing (ExprTypes, ExprVars)
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeVars as Vars

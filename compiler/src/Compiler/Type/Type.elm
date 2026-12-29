@@ -102,6 +102,7 @@ import Compiler.IR.Canonical.Alias as Type
 import Compiler.IR.Typed.TypeVars as Vars exposing (Content(..), Descriptor, FlatType(..), Mark(..), SuperType(..), Variable)
 import Compiler.Type.Error as E
 import Compiler.Type.ErrorType as ET
+import Compiler.Type.State.Ground as Ground
 import Compiler.Type.State.IO as IO exposing (IO, NameState)
 import Compiler.Type.UnionFind as UF
 import Dict exposing (Dict)
@@ -170,6 +171,8 @@ variable. `AppN` is a named type applied to arguments. `FunN` is a function
 type from its first type to its second. `RecordN` is a record's fields and the
 type it extends, which is `EmptyRecordN` for a closed record. `UnitN` is the
 unit type `()`. `TupleN` holds a tuple's first two types and its third, if any.
+`GroundN` is a use of an alias without arguments whose type is finished, by its
+id in the solver's table (`Compiler.Type.State.Ground`).
 
 -}
 type Type
@@ -181,6 +184,7 @@ type Type
     | RecordN (Dict Name Type) Type
     | UnitN
     | TupleN Type Type (Maybe Type)
+    | GroundN Int
 
 
 
@@ -611,7 +615,8 @@ contentVarName content =
 record extension variables and the arguments and body of an alias included.
 
 Every alias in `tipe` is `Filled`, as `variableToCanType` builds it; a `Holey`
-body, written in the alias's own parameter names, would add those names too.
+body, written in the alias's own parameter names, would add those names too. An
+alias without arguments mentions no variable, so its body is not walked.
 
 -}
 addTypeVarNames : Can.Type Name -> Dict Name () -> Dict Name ()
@@ -642,6 +647,9 @@ addTypeVarNames tipe names =
 
         Can.TTuple a b cs ->
             List.foldl addTypeVarNames names (a :: b :: Maybe.toList cs)
+
+        Can.TAlias _ _ [] _ ->
+            names
 
         Can.TAlias _ _ args aliasType ->
             let
@@ -848,6 +856,10 @@ variableToCanTypeMiss rootIdx variable =
                                 )
                             |> IO.andThen (rememberCanType rootIdx)
 
+                    Ground id ->
+                        -- The table's own object, so every use shares it.
+                        \s -> ( s, Ground.canType id s.ground )
+
                     Error ->
                         crash "cannot handle Error types in variableToCanType"
             )
@@ -1040,8 +1052,48 @@ contentToErrorType variable content =
                                 )
                     )
 
+        Ground id ->
+            \s -> ( s, groundToErrorType (Ground.canType id s.ground) )
+
         Error ->
             IO.pure ET.Error
+
+
+{-| Converts a ground type of the solver's table to an error type, giving what
+`contentToErrorType` would give for the type written out in variables.
+-}
+groundToErrorType : Can.Type Name -> ET.Type
+groundToErrorType tipe =
+    case tipe of
+        Can.TType home name args ->
+            ET.Type home name (List.map groundToErrorType args)
+
+        Can.TRecord fields _ ->
+            ET.Record (Dict.map (\_ (Can.FieldType _ fieldType) -> groundToErrorType fieldType) fields) ET.Closed
+
+        Can.TUnit ->
+            ET.Unit
+
+        Can.TTuple a b maybeC ->
+            ET.Tuple (groundToErrorType a) (groundToErrorType b) (Maybe.map groundToErrorType maybeC)
+
+        Can.TAlias home name args aliasType ->
+            ET.Alias home
+                name
+                (List.map (Tuple.mapSecond groundToErrorType) args)
+                (case aliasType of
+                    Can.Holey body ->
+                        groundToErrorType body
+
+                    Can.Filled body ->
+                        groundToErrorType body
+                )
+
+        Can.TLambda _ _ _ ->
+            crash "a ground type holds an arrow in groundToErrorType"
+
+        Can.TVar _ ->
+            crash "a ground type holds a type variable in groundToErrorType"
 
 
 {-| Returns the error type's form of a super-type.
@@ -1334,6 +1386,9 @@ getVarNamesAvoiding reserved var takenNames =
                                     Error ->
                                         IO.pure takenNames
 
+                                    Ground _ ->
+                                        IO.pure takenNames
+
                                     FlexVar maybeName ->
                                         case maybeName of
                                             Nothing ->
@@ -1446,6 +1501,9 @@ isIntVariable variable =
 
                     Alias _ _ _ realVariable ->
                         isIntVariable realVariable
+
+                    Ground id ->
+                        \s -> ( s, Ground.isInt id s.ground )
 
                     _ ->
                         IO.pure False

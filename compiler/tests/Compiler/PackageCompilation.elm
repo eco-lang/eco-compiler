@@ -505,7 +505,7 @@ typeCheckTyped canonical =
 
         ( Ok solved, schemeBinderVars ) ->
             let
-                { nodeTypes, nodeVars, solverState } =
+                { nodeTypes, nodeVars, solverState, ground } =
                     solved
 
                 annotations =
@@ -520,6 +520,7 @@ typeCheckTyped canonical =
                 stamped =
                     Pipeline.stampLikeCompile
                         { solverState = solverState
+                        , ground = ground
                         , annotations = annotations
                         , annotationVars = annotationVars
                         , nodeTypes = postSolveResult.nodeTypes

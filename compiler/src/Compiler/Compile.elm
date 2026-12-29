@@ -62,7 +62,7 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Optimized as Opt
 import Compiler.IR.Source as Src
-import Compiler.IR.Typed.TypeIntern as TypeIntern
+import Compiler.IR.Canonical.TypeIntern as TypeIntern
 import Compiler.IR.Typed.Canonical as TCan
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
@@ -393,7 +393,7 @@ typeCheckTyped modul canonical census =
         ( Err errors, _ ) ->
             Err (E.BadTypes (Localizer.fromModule modul) errors)
 
-        ( Ok { annotations, nodeTypes, nodeVars, solverState }, schemeBinderVars ) ->
+        ( Ok { annotations, nodeTypes, nodeVars, solverState, ground }, schemeBinderVars ) ->
             let
                 solvedAnnotations : Dict.Dict Name (Can.Annotation Name)
                 solvedAnnotations =
@@ -450,7 +450,7 @@ typeCheckTyped modul canonical census =
                 -- is live. Unconditional: the stamps are part of the cached artifact.
                 -- Each stamped type is interned too, for the typed-graph encoder.
                 ( stampedNodeTypes, typeIds ) =
-                    SolverRoots.stampAndInternNodes solverState fixedNodeTypes rootedNodeVars
+                    SolverRoots.stampAndInternNodes solverState ground fixedNodeTypes rootedNodeVars
 
                 -- Counted with the same condition as the stamping above.
                 stampGuardCounts =

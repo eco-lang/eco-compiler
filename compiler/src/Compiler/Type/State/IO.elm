@@ -3,7 +3,7 @@ module Compiler.Type.State.IO exposing
     , IO, State, pure, apply, map, andThen, foldrM, foldM, traverseMapWithKey, forM_, mapM_
     , mapM, traverseList, traverseTuple, traverseMaybe
     , traverseArrayMaybe, foldMArray
-    , makeDescriptor
+    , makeDescriptor, internAliasS
     , NameState, getNames, putNames, withFreshNames
     , NodeIdState, getNodeIds, modifyNodeIds, withNodeIds
     , classifySorted, lsTopContent, lsTopContentK, pointKey, unionSortedAsc
@@ -26,7 +26,8 @@ their cells. The point store is an ordinary immutable `Array`, so a state kept
 from before an action is a snapshot: going back to it undoes everything the
 action did. Alongside the point store, the state holds a table of vectors, the
 state of fresh-name generation, and the record of which variable stands for
-each node of the syntax tree.
+each node of the syntax tree, and the table of finished types that variables
+stand for whole (`Compiler.Type.State.Ground`).
 
 Because every step may change the state, the order in which an iterator visits
 elements is part of what it computes. It decides, for instance, which index each
@@ -53,7 +54,7 @@ point as a key, and shared contents for the top lambda set.
 
 # Descriptor Utilities
 
-@docs makeDescriptor
+@docs makeDescriptor, internAliasS
 
 
 # Name State
@@ -73,8 +74,11 @@ point as a key, and shared contents for the top lambda set.
 -}
 
 import Array exposing (Array)
+import Compiler.Core.Name exposing (Name)
+import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Typed.TypeVars exposing (Content(..), Descriptor, FlatType(..), LambdaSet(..), Mark, Point(..), PointCell, SortedRel(..), Variable)
+import Compiler.Type.State.Ground as Ground
 import Data.Map as Dict exposing (Dict)
 import Data.Set as EverySet exposing (EverySet)
 import Dict as CoreDict
@@ -88,8 +92,8 @@ unsafePerformIO ioA =
     Tuple.second (ioA emptyState)
 
 
-{-| A state with an empty point store, no vectors, the empty name state, and the
-empty node-id state, in which recording is off.
+{-| A state with an empty point store, no vectors, the empty name state, the
+empty node-id state, in which recording is off, and no ground types.
 -}
 emptyState : State
 emptyState =
@@ -97,6 +101,7 @@ emptyState =
     , ioRefsMVector = Array.empty
     , names = emptyNameState
     , nodeIds = emptyNodeIds
+    , ground = Ground.empty
     }
 
 
@@ -122,12 +127,16 @@ back the point store from before it.
 as the solver's pools of variables by rank. A reference to a vector is its
 position in this array.
 
+`ground` holds the types that `Vars.Ground` contents refer to. It only grows, so
+a state kept from before an action has every type its own contents refer to.
+
 -}
 type alias State =
     { ioRefsPoint : Array PointCell
     , ioRefsMVector : Array (Array (List Variable))
     , names : NameState
     , nodeIds : NodeIdState
+    , ground : Ground.Table
     }
 
 
@@ -525,6 +534,19 @@ order.
 makeDescriptor : Content -> Int -> Mark -> Maybe Variable -> Descriptor
 makeDescriptor content rank mark copy =
     { content = content, rank = rank, mark = mark, copy = copy }
+
+
+{-| Returns the ground id of an alias without arguments, or `Nothing` if it is not
+ground, and the state with the alias remembered
+(`Compiler.Type.State.Ground.internAlias`). The result comes first in the pair.
+-}
+internAliasS : ModuleName.Canonical -> Name -> Can.AliasType Name -> State -> ( Maybe Int, State )
+internAliasS home name aliasType s =
+    let
+        ( result, ground1 ) =
+            Ground.internAlias home name aliasType s.ground
+    in
+    ( result, { s | ground = ground1 } )
 
 
 {-| Returns the index of a point in its store, for use as a key.

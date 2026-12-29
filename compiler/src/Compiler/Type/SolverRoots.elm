@@ -39,7 +39,7 @@ The module produces three things from a snapshot.
     `Compiler.Core.TypeIds.ArrowSlot` says what the index means, and that it
     means something only together with its module.
     `stampAndInternNodes` stamps a module's node types the same way and
-    interns each stamped type (`Compiler.IR.Typed.TypeIntern`), so that the
+    interns each stamped type (`Compiler.IR.Canonical.TypeIntern`), so that the
     typed-graph encoder finds their type-table rows by interned id.
 
 The last two rest on a _lockstep walk_, which descends a `Can.Type` and a
@@ -54,7 +54,8 @@ arrows keep the slot they had. The one exception, a `Holey` alias whose
 arguments do not match the solver's in number, is given at `stampArrowRoots`.
 A `Filled` alias is walked through with the alias's own variable. Of a `Holey`
 alias only the arguments are walked, against the arguments of the solver's
-alias.
+alias. A root whose content is `Vars.Ground` holds no variable and no arrow, so
+a walk that reaches one has nothing more to find.
 
 @docs AllSchemeRoots, SchemeRootsForDef
 @docs normalizeNodeVars, normalizeAnnotationVars, normalizeAllSchemeRoots
@@ -67,9 +68,10 @@ import Array exposing (Array)
 import Compiler.Core.Name as Name
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.IR.Canonical as Can
-import Compiler.IR.Typed.TypeIntern as TypeIntern
+import Compiler.IR.Canonical.TypeIntern as TypeIntern
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Type.SolverSnapshot as SolverSnapshot exposing (SolverState)
+import Compiler.Type.State.Ground as Ground
 import Dict exposing (Dict)
 
 
@@ -386,8 +388,13 @@ stampArrowRoots state canType var =
             canType
 
         Can.TAlias home name args (Can.Filled innerType) ->
-            -- The filled body is the type the alias's own variable stands for.
-            Can.TAlias home name args (Can.Filled (stampArrowRoots state innerType var))
+            case lookupContent state rootIdx of
+                Just (Vars.Ground _) ->
+                    canType
+
+                _ ->
+                    -- The filled body is the type the alias's own variable stands for.
+                    Can.TAlias home name args (Can.Filled (stampArrowRoots state innerType var))
 
         Can.TAlias home name args (Can.Holey innerType) ->
             case lookupContent state rootIdx of
@@ -486,10 +493,12 @@ lookupFlatType state rootIdx =
 {-| The state of `stampAndInternNodes`: the module's interned types, and for
 each root variable, indexed by the variable, every `( input, stamped, id )` it
 has been stamped with: the type given, the stamped type made from it, and that
-type's interned id.
+type's interned id. `types` starts as the types of `ground`, whose ids are ids
+in it.
 -}
 type alias StampIntern =
     { types : TypeIntern.Types
+    , ground : Ground.Table
     , memo : Array (List ( Can.Type Name.Name, Can.Type Name.Name, Int ))
     }
 
@@ -506,9 +515,12 @@ variable, so the `==` that finds it is usually one pointer compare. Stamping
 depends only on the type and the variable, so the result is the one
 `stampArrowRoots` would give, and nodes of one variable share it.
 
+`ground` is the solver's table of finished types. The interner starts from its
+types, so the type of a variable that stands for one is interned already.
+
 -}
-stampAndInternNodes : SolverState -> Array (Maybe (Can.Type Name.Name)) -> Array (Maybe Vars.Variable) -> ( Array (Maybe (Can.Type Name.Name)), TypeIntern.TypeIds )
-stampAndInternNodes state nodeTypes nodeVars =
+stampAndInternNodes : SolverState -> Ground.Table -> Array (Maybe (Can.Type Name.Name)) -> Array (Maybe Vars.Variable) -> ( Array (Maybe (Can.Type Name.Name)), TypeIntern.TypeIds )
+stampAndInternNodes state ground nodeTypes nodeVars =
     let
         ( revOut, st ) =
             Array.foldl
@@ -524,7 +536,7 @@ stampAndInternNodes state nodeTypes nodeVars =
                         _ ->
                             ( ( i + 1, maybeType :: acc ), s )
                 )
-                ( ( 0, [] ), { types = TypeIntern.emptyTypes, memo = Array.repeat (Array.length state.cells) [] } )
+                ( ( 0, [] ), { types = ground.types, ground = ground, memo = Array.repeat (Array.length state.cells) [] } )
                 nodeTypes
     in
     ( Array.fromList (List.reverse (Tuple.second revOut))
@@ -606,9 +618,31 @@ same case of `stampArrowRoots` does, its children against the variables the
 root's content pairs them with, and interns the stamped node from its
 children's ids. A part `stampArrowRoots` leaves as it is is interned
 structurally.
+
+A root that stands for a finished type gives that type's id, once the type is
+checked to be `canType`. It may not be: `Compiler.Type.PostSolve` gives a string
+literal the type `String` even where the solver found an alias of it.
+
 -}
 stampInternMiss : SolverState -> Can.Type Name.Name -> Int -> Vars.Variable -> StampIntern -> ( Can.Type Name.Name, Int, StampIntern )
 stampInternMiss state canType rootIdx var st =
+    case lookupContent state rootIdx of
+        Just (Vars.Ground id) ->
+            if Ground.canType id st.ground == canType then
+                ( canType, id, st )
+
+            else
+                plain canType st
+
+        _ ->
+            stampInternWalk state canType rootIdx var st
+
+
+{-| Does the work of `stampInternMiss` for a root that does not stand for a
+finished type.
+-}
+stampInternWalk : SolverState -> Can.Type Name.Name -> Int -> Vars.Variable -> StampIntern -> ( Can.Type Name.Name, Int, StampIntern )
+stampInternWalk state canType rootIdx var st =
     case canType of
         Can.TVar n ->
             row (TypeIntern.RVar n) canType st

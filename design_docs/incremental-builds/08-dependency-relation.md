@@ -155,7 +155,7 @@ under `compiler/src/Compiler/` (F, G) or `runtime/src/codegen/` (B).
 | id | Name | X ⇐ Y | Str | Dir | Fixpoint | Where | Tr |
 |---|---|---|---|---|---|---|---|
 | F-1 | imports-interface | module ⇐ imported module's `.eci` | S | c→C ✕ | acyclic (import cycles rejected) | `Builder/Build.elm:783-785`, cutoff `:1618-1627` | K |
-| F-2 | interface-carries-solver-roots | `.eci`/`.ecot` types ⇐ the module's whole solve order (`SolverRoot` index) | I | order, leaks out through F-1 | module counter | `Compile.elm:477-487`; `AST/Canonical.elm:405-443` | R (**may defeat `.eci` early cutoff on private edits**: verify) |
+| F-2 | interface-carries-solver-roots | `.eci`/`.ecot` types ⇐ the module's whole solve order (`SolverRoot` index) | I | order, leaks out through F-1 | module counter | `Compile.elm:477-487`; `AST/Canonical.elm:405-443` | R (**cured for `.eci` 2026-12-28**: interfaces hold no solver roots; `.ecot` still does) |
 | F-3 | type-from-interface | expr ⇐ foreign annotation | S | c→C ✕ | instantiate | `Canonicalize/Environment/Foreign.elm:128-275` | K |
 | F-4 | type-from-generalized-scc | def ⇐ earlier SCC's scheme (same module) | S | c→C | union-find solve | `Type/Constrain/Typed/Module.elm:141-159`; `Type/Solve.elm:344-397` | K |
 | F-5 | scc-membership | def ↔ its SCC peers | I | sym, intra-module | SCC | `Canonicalize/Module.elm:198-218` | K |
@@ -311,7 +311,8 @@ c→C pair. Each is broken by the §4 cure in brackets.
 
 ## 7. New findings and corrections from the sweeps
 
-- **F-2: a front-end cutoff leak (to verify).** Interface types carry `SolverRoot` cell indices
+- **F-2: a front-end cutoff leak (confirmed, and cured 2026-12-28 by `plans/typecheck-type-interning.md` part A).**
+  `test/scripts/interface-cutoff.test.js` shows it on the typed path before the cure. As first written: Interface types carry `SolverRoot` cell indices
   that depend on the module's whole solve order (`Compile.elm:477-487`), and `.eci` equality
   compares them. A private edit that shifts solve order could therefore change the `.eci` and
   recompile every importer, defeating Elm's early cutoff. X6's literal edit did not trigger it,
